@@ -1526,3 +1526,177 @@ def test_a_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(mon
 
     with pytest.raises(RuntimeError, match="board"):
         prepare(build_tree(_rack(pegs=2)), mesh=True)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+def test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh(scale, tmp_path, monkeypatch):
+    """Nor takes the mesh off it: every kind of a part is written from the one mesh,
+    in whatever order the kinds are written. At a thousand times the size too,
+    where a writer left to judge the mesh finds every one too coarse."""
+    from build123d import exporters3d
+    from build123d.topology import shape_core
+    from OCP import BRepMesh
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import EXPORTERS, MESHED_KINDS, prepare
+    from tests.mesh_figures import face_meshes
+
+    prepared = prepare(build_tree(_rack(pegs=3), scale=scale), mesh=True)
+    before = [face_meshes(part.wrapped) for part in prepared.meshed]
+
+    def started(*args):
+        raise AssertionError("a writer started the mesher")
+
+    for module in (shape_core, exporters3d, BRepMesh):
+        monkeypatch.setattr(module, "BRepMesh_IncrementalMesh", started)
+
+    for kind in MESHED_KINDS:
+        for index, part in enumerate(prepared.meshed):
+            assert os.path.getsize(EXPORTERS[kind](part, str(tmp_path), f"model_p{index}")) > 0
+
+    after = [face_meshes(part.wrapped) for part in prepared.meshed]
+    for index, (was, now) in enumerate(zip(before, after, strict=True)):
+        assert len(now) == len(was)
+        assert all(a is b for a, b in zip(was, now, strict=True)), f"part {index}"
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+def test_each_mesh_kind_draws_a_prepared_part_where_the_tree_s_part_is(scale, tmp_path):
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_glb, export_obj, export_stl, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import furthest_from, obj_mesh, shape_mesh, stl_mesh
+
+    tree = build_tree(_handed(), scale=scale)
+    prepared = prepare(tree, mesh=True)
+
+    for part, meshed in zip(tree.parts, prepared.meshed, strict=True):
+        name = f"model_p{part.index}"
+        carried = len(shape_mesh(meshed.wrapped)[1])
+        (drawn,) = glb_parts(export_glb(meshed, str(tmp_path), name))
+        stl = stl_mesh(export_stl(meshed, str(tmp_path), name))
+        obj = obj_mesh(export_obj(meshed, str(tmp_path), name))
+        assert (len(stl[1]), len(obj[1])) == (carried, carried), part.name
+        # A GLB holds metres in single precision, so its points are held to the
+        # part a little less closely than the others'.
+        for points, off in ((drawn["points"], 0.01), (stl[0], 0.001), (obj[0], 0.001)):
+            assert furthest_from(part.solid.wrapped, points) <= off * scale, part.name
+
+
+def test_parts_that_share_faces_are_each_written_closed_at_the_export_scale(tmp_path):
+    """Scaled, and cut from and added to one another: where a mesh made for one part
+    is judged or cut again for another, or at another scale, it opens along the
+    faces they share."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_stl, prepare
+    from tests.mesh_figures import open_edges, signed_volume, stl_mesh, volume_of
+
+    tree = build_tree(_family(), scale=1000.0)
+    prepared = prepare(tree, mesh=True)
+
+    for part, meshed in zip(tree.parts, prepared.meshed, strict=True):
+        mesh = stl_mesh(export_stl(meshed, str(tmp_path), f"model_p{part.index}"))
+        assert open_edges(mesh) == 0, part.name
+        assert signed_volume(mesh) == pytest.approx(volume_of(part.solid.wrapped), rel=0.01)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+def test_a_part_placed_by_a_mirror_or_a_scale_is_written_as_the_solid_it_is(scale, tmp_path):
+    """Closed, the right way out and of its own size: the mirror and the scale are in
+    the part's geometry, not carried over onto a mesh made without them."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_obj, export_stl, prepare
+    from tests.mesh_figures import obj_mesh, open_edges, signed_volume, stl_mesh, volume_of
+
+    tree = build_tree(_odd(), scale=scale)
+    prepared = prepare(tree, mesh=True)
+
+    for index in (1, 2):
+        part, meshed = tree.parts[index], prepared.meshed[index]
+        volume = volume_of(part.solid.wrapped)
+        assert volume > 0
+        written = (
+            stl_mesh(export_stl(meshed, str(tmp_path), f"model_p{index}")),
+            obj_mesh(export_obj(meshed, str(tmp_path), f"model_p{index}")),
+        )
+        for mesh in written:
+            assert open_edges(mesh) == 0, part.name
+            assert signed_volume(mesh) == pytest.approx(volume, rel=0.01), part.name
+
+
+def test_an_unmoved_part_is_written_as_it_was_from_the_tree_s_own_part(tmp_path):
+    """The same triangles in the same order, to the byte: a part where its script made
+    it keeps the stl and the obj it has always had."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import EXPORTERS, prepare
+
+    as_before = build_tree(_rack(pegs=2)).parts[0].solid
+    prepared = prepare(build_tree(_rack(pegs=2)), mesh=True)
+
+    for kind in ("stl", "obj"):
+        before = Path(EXPORTERS[kind](as_before, str(tmp_path / "before"))).read_bytes()
+        now = Path(EXPORTERS[kind](prepared.meshed[0], str(tmp_path / "now"))).read_bytes()
+        assert now == before, kind
+
+
+def test_a_part_s_files_do_not_turn_on_how_often_its_solid_is_placed(tmp_path):
+    """A solid placed once is meshed as one placed twelve times is, so adding a second
+    placement to a build changes no file of the first."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import EXPORTERS, MESHED_KINDS, prepare
+
+    once = prepare(build_tree(_rack(pegs=1)), mesh=True)
+    often = prepare(build_tree(_rack(pegs=12)), mesh=True)
+
+    for kind in MESHED_KINDS:
+        alone = Path(EXPORTERS[kind](once.meshed[1], str(tmp_path / "once"))).read_bytes()
+        among = Path(EXPORTERS[kind](often.meshed[1], str(tmp_path / "often"))).read_bytes()
+        assert among == alone, kind
+
+
+def test_a_copy_of_a_prepared_part_is_written_as_any_shape_handed_bare_is(tmp_path, monkeypatch):
+    """A copy keeps what was noted on the part and not its mesh, so the note alone
+    does not say a part can be written as it is."""
+    import copy
+
+    from build123d import exporters3d
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_stl, prepare
+    from tests.mesh_figures import open_edges, signed_volume, stl_mesh, volume_of
+
+    copied = copy.deepcopy(prepare(build_tree(_rack(pegs=1)), mesh=True).meshed[1])
+    mesher = exporters3d.BRepMesh_IncrementalMesh
+    started: list = []
+
+    def counted(*args):
+        started.append(args)
+        return mesher(*args)
+
+    monkeypatch.setattr(exporters3d, "BRepMesh_IncrementalMesh", counted)
+
+    mesh = stl_mesh(export_stl(copied, str(tmp_path)))
+
+    assert len(started) == 1
+    assert open_edges(mesh) == 0
+    assert signed_volume(mesh) == pytest.approx(volume_of(copied.wrapped), rel=0.01)
+
+
+def test_a_fineness_asked_of_a_prepared_part_is_cut_for_it(tmp_path):
+    """A part carries the mesh every file of a run is written at. Asked for a finer
+    one, a writer cuts it, as it does for any shape."""
+    from build123d import Compound, Pos
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_stl, prepare
+    from tests.mesh_figures import stl_mesh
+
+    key = _key()
+    pair = Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * key])
+    part = prepare(build_tree(pair), mesh=True).meshed[0]
+
+    as_carried = len(stl_mesh(export_stl(part, str(tmp_path / "carried")))[1])
+    # Fine enough that the hole's rim is cut by its length and no longer by its turn.
+    finer = len(stl_mesh(export_stl(part, str(tmp_path / "finer"), tolerance=0.0001))[1])
+
+    assert finer > as_carried

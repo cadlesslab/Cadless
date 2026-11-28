@@ -294,7 +294,57 @@ def _xcaf_document(shape, *, auto_naming: bool, instanced: bool = False):
     return doc
 
 
-def _write_glb(shape, path: str, deflection: float, *, instanced: bool = False) -> None:
+def _carries_its_mesh(result) -> bool:
+    """Whether ``result`` is a part ``prepare`` meshed, with that mesh still on it.
+
+    Both are asked. A copy of such a part keeps what ``prepare`` noted on it and
+    not its mesh, and is then a shape like any other: written as it is, its
+    file would hold nothing.
+    """
+    if getattr(result, "mesh_is_prepared", False) is not True:
+        return False
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+
+    return all(
+        BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location()) is not None
+        for face in result.faces()
+    )
+
+
+def _mesh_of(result) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """The mesh ``result`` carries, as points and triangles.
+
+    As ``Shape.tessellate`` gives them, face by face in its order with a
+    reversed face's triangles turned over, but read and never cut:
+    ``tessellate`` cuts the mesh again where it judges the one it finds too
+    coarse, and it judges by a length, so every mesh of a large part is.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_Orientation
+    from OCP.TopLoc import TopLoc_Location
+
+    points: list[tuple[float, float, float]] = []
+    triangles: list[tuple[int, int, int]] = []
+    for face in result.faces():
+        location = TopLoc_Location()
+        mesh = BRep_Tool.Triangulation_s(face.wrapped, location)
+        placed = location.Transformation()
+        first = len(points)
+        for index in range(1, mesh.NbNodes() + 1):
+            node = mesh.Node(index).Transformed(placed)
+            points.append((node.X(), node.Y(), node.Z()))
+        turned = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+        for index in range(1, mesh.NbTriangles() + 1):
+            triangle = mesh.Triangle(index)
+            a, b, c = (triangle.Value(corner) + first - 1 for corner in (1, 2, 3))
+            triangles.append((a, c, b) if turned else (a, b, c))
+    return points, triangles
+
+
+def _write_glb(
+    shape, path: str, deflection: float, *, instanced: bool = False, meshed: bool = False
+) -> None:
     """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``, which
     is handed ``instanced``.
 
@@ -305,6 +355,10 @@ def _write_glb(shape, path: str, deflection: float, *, instanced: bool = False) 
     same shape later would otherwise be cut from this mesh rather than its own.
     Raises when the writer reports it wrote nothing: a path returned for a file
     that is not there would be served as one that is.
+
+    ``meshed`` says every shape of the tree carries the mesh it is to be written
+    from. Then none is meshed here, whatever ``deflection`` is, and none has its
+    mesh taken off: the mesh is there for the files written after this one too.
     """
     from build123d import Location
     from OCP.BRepTools import BRepTools
@@ -317,7 +371,7 @@ def _write_glb(shape, path: str, deflection: float, *, instanced: bool = False) 
     placed = shape.location
     shape.location = placed * Location((0, 0, 0), (1, 0, 0), -90)
     try:
-        stack = [shape]
+        stack = [] if meshed else [shape]
         while stack:
             node = stack.pop()
             if node.wrapped is not None:
@@ -330,7 +384,8 @@ def _write_glb(shape, path: str, deflection: float, *, instanced: bool = False) 
             doc, TColStd_IndexedDataMapOfStringString(), Message_ProgressRange()
         )
     finally:
-        BRepTools.Clean_s(shape.wrapped)
+        if not meshed:
+            BRepTools.Clean_s(shape.wrapped)
         shape.location = placed
     if not written:
         raise RuntimeError(f"the glTF writer did not write {path}")
@@ -417,14 +472,19 @@ def export_glb(
     """Tessellate `result` to a binary glTF (.glb) and return the path.
 
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection``.
+    ``settings.gltf_deflection``. A part ``prepare`` meshed is written from the
+    mesh it carries, unless a deflection is asked: that mesh was cut at the
+    default.
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.glb")
+    shape = _location_as_a_child(result)
     _write_glb(
-        _location_as_a_child(result),
+        shape,
         path,
         deflection if deflection is not None else settings.gltf_deflection,
+        # Only as it was handed: put under a compound, it is a copy without the mesh.
+        meshed=deflection is None and shape is result and _carries_its_mesh(result),
     )
     return path
 
@@ -439,12 +499,24 @@ def export_stl(
     """Write `result` to a binary STL (.stl) and return the path.
 
     `tolerance` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection`` so STL and GLB share one mesh-fineness knob.
+    ``settings.gltf_deflection`` so STL and GLB share one mesh-fineness knob. A
+    part ``prepare`` meshed is written from the mesh it carries, unless a
+    tolerance is asked, by the kernel's writer alone: build123d's starts the
+    mesher on whatever it is handed, and the mesher cuts again what it judges
+    too coarse for the place the part is in.
     """
     from build123d import export_stl as _export_stl
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.stl")
+    if tolerance is None and _carries_its_mesh(result):
+        from OCP.StlAPI import StlAPI_Writer
+
+        writer = StlAPI_Writer()
+        writer.ASCIIMode = False
+        if not writer.Write(result.wrapped, path):
+            raise RuntimeError(f"the STL writer did not write {path}")
+        return path
     _export_stl(
         result,
         path,
@@ -464,17 +536,23 @@ def export_obj(
 
     build123d has no OBJ writer, so we tessellate to triangles and emit the
     minimal ``v``/``f`` form (OBJ face indices are 1-based). `tolerance` is the
-    tessellation linear deflection; defaults to ``settings.gltf_deflection``.
+    tessellation linear deflection; defaults to ``settings.gltf_deflection``. A
+    part ``prepare`` meshed is written from the mesh it carries, unless a
+    tolerance is asked.
     """
-    tol = tolerance if tolerance is not None else settings.gltf_deflection
-    vertices, triangles = result.tessellate(tol)
+    if tolerance is None and _carries_its_mesh(result):
+        points, triangles = _mesh_of(result)
+    else:
+        tol = tolerance if tolerance is not None else settings.gltf_deflection
+        vertices, triangles = result.tessellate(tol)
+        points = [(v.X, v.Y, v.Z) for v in vertices]
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.obj")
     with open(path, "w") as fh:
         fh.write(f"# Cadless export: {name}\n")
-        for v in vertices:
-            fh.write(f"v {v.X:.6g} {v.Y:.6g} {v.Z:.6g}\n")
+        for x, y, z in points:
+            fh.write(f"v {x:.6g} {y:.6g} {z:.6g}\n")
         for tri in triangles:
             a, b, c = tri  # 0-based -> OBJ is 1-based
             fh.write(f"f {a + 1} {b + 1} {c + 1}\n")
