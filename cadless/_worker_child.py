@@ -218,7 +218,10 @@ def _parts_to_export(shape, tree) -> list:
     keeps a single-part export identical to what it was before parts existed --
     which is what the upgrade path rests on. A build of several parts exports
     each part with its placement already in its geometry, so no reader of a
-    part's file has a Location to compose.
+    part's file has a Location to compose. Those parts are what is measured and
+    what a kind that reads no mesh is written from; a kind that reads one is
+    written from the same parts as the export meshed them, a list beside this
+    one in the same order.
     """
     if tree is None or len(tree.parts) < 2:
         return [shape]
@@ -402,11 +405,25 @@ def main(argv: list[str]) -> int:
             for kind in registry:
                 if kind not in writers:
                     _clear_previous(export_dir, kind)
+            # A build of several parts is sorted by the solid each part places,
+            # and each solid meshed once, before any file is written. Every kind
+            # that reads a mesh is then written from that one whatever else the
+            # run writes, and a solid that cannot be meshed fails the build with
+            # no file of it written. The tree's own parts are left bare: they are
+            # what was measured, and what every other kind is written from.
+            several = tree is not None and len(tree.parts) > 1
+            prepared = None
+            if several:
+                reads_a_mesh = any(kind in exporters.MESHED_KINDS for kind in writers)
+                prepared = exporters.prepare(tree, mesh=reads_a_mesh)
             for kind, export in writers.items():
                 _clear_previous(export_dir, kind)
+                handed = parts
+                if prepared is not None and kind in exporters.MESHED_KINDS:
+                    handed = prepared.meshed
                 paths = [
                     export(part, export_dir, exporters.part_name(i, len(parts)))
-                    for i, part in enumerate(parts)
+                    for i, part in enumerate(handed)
                 ]
                 # The scalar stays the first part. For a one-solid build that is
                 # the whole model, which is what every reader of it was written
@@ -425,8 +442,8 @@ def main(argv: list[str]) -> int:
             # A whole file that cannot be written fails the build, as a part file
             # would, rather than reporting a build of several parts with its
             # whole files missing and nothing said.
-            if tree is not None and len(tree.parts) > 1:
-                whole = exporters.export_assembly(tree, export_dir, kinds)
+            if several:
+                whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
     except BaseException as exc:  # noqa: BLE001
