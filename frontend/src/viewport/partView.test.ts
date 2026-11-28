@@ -23,7 +23,7 @@ function part(color = 0x808080): { group: THREE.Group; material: THREE.MeshStand
 
 afterEach(() => viewportStore.resetParts());
 
-/** What the list says: hidden `hidden`, picked out `lit`, selected `selected`. */
+/** What the store says: hidden `hidden`, picked out `lit`, selected `selected`. */
 function view(hidden: number[], lit: number[] = [], selected: number | null = null) {
   return { hiddenParts: hidden, highlightedParts: lit, selectedPart: selected };
 }
@@ -93,6 +93,14 @@ describe("followPartView", () => {
     stop();
     viewportStore.togglePart(1);
     expect(b.group.visible).toBe(false);
+  });
+
+  it("lights a part as soon as it is selected", () => {
+    const a = part();
+    const stop = followPartView(new Map([[0, a.group]]), () => BLUE);
+    viewportStore.selectPart(0);
+    expect(a.material.emissive.getHex()).toBe(0x0000ff);
+    stop();
   });
 });
 
@@ -177,7 +185,8 @@ describe("picking a part in the canvas", () => {
 
   it("is no pick at the end of a drag, or while measuring", () => {
     const { model, groups, meshes, hit } = scene();
-    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 12, tool: "none" })).toBeUndefined();
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 2, tool: "none" })).toBe(0);
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 3, tool: "none" })).toBeUndefined();
     expect(pickedPart([hit(meshes[0])], model, groups, { delta: 0, tool: "measure" })).toBeUndefined();
   });
 });

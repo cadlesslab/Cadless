@@ -1,4 +1,5 @@
-/** Each part drawn as the part list says: shown or hidden, picked out or not.
+/** Each part drawn as the store says: shown or hidden, and lit while it is
+ * picked out from the part list or selected in the viewport.
  *
  * Applied to the group each part is drawn in, so it works the same whether the
  * parts came from one whole-assembly file or a file each. Picking a part out
@@ -38,7 +39,8 @@ function light(root: THREE.Object3D, color: THREE.Color | null): void {
   });
 }
 
-/** What the parts are drawn as: which are hidden, and which are picked out. */
+/** What the parts are drawn as: which are hidden, which are picked out, and
+ * which one is selected. */
 export interface PartViewState {
   hiddenParts: readonly number[];
   highlightedParts: readonly number[];
@@ -61,7 +63,7 @@ export function restorePart(group: THREE.Object3D): void {
 /** Keep every part in `groups` as the store says, from now until the returned
  * function is called.
  *
- * Applied only when what is hidden or picked out changes: the store also
+ * Applied only when what is hidden, picked out or selected changes: the store also
  * changes on every frame an assembly plays, and walking every mesh of the
  * model on each of those would be work that changes nothing. */
 export function followPartView(
@@ -123,10 +125,11 @@ export function partUnder(object: THREE.Object3D, groups: ReadonlyMap<number, TH
   return null;
 }
 
-/** How far, in pixels, the pointer may travel between press and release for
- * the release to still be a click. Past it the press was an orbit or a pan,
- * and ending one is not choosing a part. */
-export const CLICK_SLOP_PX = 4;
+/** How far, in pixels, a release may lie from its press for it to still be a
+ * click. Past it the press was an orbit or a pan, and ending one is not
+ * choosing a part. The canvas lets go of the selection only for a click on
+ * nothing within this distance, so a click picks and lets go alike. */
+export const CLICK_SLOP_PX = 2;
 
 /** What a click in the canvas does to the selection: the part it lands on, null
  * where it lands on nothing drawn, or undefined where it is no pick at all —

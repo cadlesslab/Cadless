@@ -75,6 +75,24 @@ describe("partTree", () => {
     ]);
   });
 
+  it("keeps one solid under two names as two rows", async () => {
+    const wheel = [cube()];
+    const tree = await treeOf([
+      { name: "wheel_fl", translation: [1, 0, 0], primitives: wheel },
+      { name: "wheel_fr", translation: [2, 0, 0], primitives: wheel },
+    ]);
+    expect(tree).toBeNull();
+  });
+
+  it("keeps one solid in two colours as two rows", async () => {
+    const bolt = [cube()];
+    const tree = await treeOf([
+      { name: "bolt", translation: [1, 0, 0], color: [1, 0, 0, 1], primitives: bolt },
+      { name: "bolt", translation: [2, 0, 0], color: [0, 0, 1, 1], primitives: bolt },
+    ]);
+    expect(tree).toBeNull();
+  });
+
   it("does not take a shared name for one solid", async () => {
     const tree = await treeOf([
       { name: "bolt", primitives: [cube()] },

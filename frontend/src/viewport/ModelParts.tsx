@@ -77,10 +77,10 @@ function WholeAssembly({
   // The part list shows the file's groups while the file is what is drawn, and
   // goes back to a flat list when it is not.
   const ordinals = JSON.stringify(parts);
-  const tree = useMemo(
-    () => (owned ? partTree(gltf.scene, partNodes(gltf), JSON.parse(ordinals) as number[]) : null),
-    [owned, gltf, ordinals],
-  );
+  const tree = useMemo(() => {
+    const nodes = owned ? partTree(gltf.scene, partNodes(gltf), JSON.parse(ordinals) as number[]) : null;
+    return nodes ? { url, nodes } : null;
+  }, [owned, gltf, ordinals, url]);
   useEffect(() => {
     viewportStore.setPartTree(tree);
     return () => viewportStore.setPartTree(null);

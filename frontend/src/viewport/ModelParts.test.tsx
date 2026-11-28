@@ -114,7 +114,8 @@ describe("ModelParts drawing a whole-assembly file", () => {
         <ModelParts urls={["/x"]} parts={[3, 5]} fromAssemblyFile names={["a", "b"]} />
       </Suspense>,
     );
-    expect(viewportStore.get().partTree?.map((node) => [node.name, node.parts])).toEqual([
+    expect(viewportStore.get().partTree?.url).toBe("/x");
+    expect(viewportStore.get().partTree?.nodes.map((node) => [node.name, node.parts])).toEqual([
       ["a", [3]],
       ["g", [5]],
     ]);

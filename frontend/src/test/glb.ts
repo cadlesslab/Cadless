@@ -6,8 +6,8 @@
  * as the exporter writes them -- and a node with children is a group. Nodes of
  * one colour share one material, as the exporter writes them, and a node with no
  * colour has no material at all. A geometry given to more than one node is
- * written once and its accessors shared, as the exporter writes a solid placed
- * more than once. */
+ * written once and its accessors shared, as a file that keeps a solid placed
+ * more than once as one solid holds it. */
 import type * as THREE from "three";
 import { type GLTF, GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 

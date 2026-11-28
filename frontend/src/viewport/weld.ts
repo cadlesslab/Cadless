@@ -18,10 +18,11 @@ const WELDED = "__welded";
 /** Welded geometry by what it was welded from, for the parts of one file.
  *
  * The loader hands every primitive that reads the same accessors the same
- * geometry, and the engine writes a solid placed more than once as one mesh per
- * place over the same accessors. Keyed by the loaded geometries, so a solid at
- * many places is merged and welded once and drawn from one geometry at all of
- * them; keying by the file's mesh would share nothing. */
+ * geometry, so a file that keeps a solid placed more than once as one set of
+ * accessors, with one mesh per place over them, loads as one geometry at every
+ * place. Keyed by the loaded geometries, so such a solid is merged and welded
+ * once and drawn from one geometry at all of its places; keying by the file's
+ * mesh would share nothing, there being one mesh a place. */
 export type WeldCache = Map<string, THREE.BufferGeometry>;
 
 function isPlainMesh(o: THREE.Object3D): o is THREE.Mesh {

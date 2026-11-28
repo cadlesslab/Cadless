@@ -8,7 +8,7 @@ import { useSyncExternalStore } from "react";
 
 import { nextJoint } from "./assemblyMotion";
 import type { ViewName } from "./math";
-import type { PartTreeNode } from "./partTree";
+import type { PublishedPartTree } from "./partTree";
 
 export type Projection = "perspective" | "orthographic";
 export type DisplayMode = "shaded" | "wireframe" | "xray";
@@ -58,8 +58,8 @@ export interface ViewportState {
   // parts, by the ordinal their files are numbered by
   hiddenParts: number[]; // not drawn
   highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
-  selectedPart: number | null; // picked in the viewport or the list, until another is
-  partTree: PartTreeNode[] | null; // the parts as the drawn file groups them; null for a flat list
+  selectedPart: number | null; // picked in the viewport, until another is or a click lands on nothing
+  partTree: PublishedPartTree | null; // the parts as the drawn file groups them; null for a flat list
 }
 
 /** No parts: one list, so an unchanged "none" never reads as a change. */
@@ -215,7 +215,7 @@ export class ViewportStore {
   selectPart(part: number | null) {
     if (this.state.selectedPart !== part) this.set({ selectedPart: part });
   }
-  setPartTree(partTree: PartTreeNode[] | null) {
+  setPartTree(partTree: PublishedPartTree | null) {
     if (this.state.partTree !== partTree) this.set({ partTree });
   }
   /** Forget what was hidden, picked out and selected. Each names parts by

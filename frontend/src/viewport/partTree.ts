@@ -7,7 +7,7 @@
 import type * as THREE from "three";
 
 export interface PartTreeNode {
-  /** What the row is called: a group's name, or a part's as the file spells it. */
+  /** The node's own name in the file: a group's, or a part's. */
   name: string;
   /** Every part below this row, by ordinal, in part order. */
   parts: number[];
@@ -25,18 +25,21 @@ function nameOf(object: THREE.Object3D): string {
   return ((object.userData.name as string | undefined) ?? object.name).trim();
 }
 
-/** The geometry a part node draws, and where each piece sits inside it.
+/** The geometry a part node draws, what it is drawn in, and where each piece
+ * sits inside it.
  *
  * Two parts drawn from the same loaded geometry are the same solid: the loader
- * hands every primitive that reads the same accessors one geometry, and the
- * engine writes a solid placed twice over the same accessors. Nothing short of
- * that is taken as sameness — a shared name is not. */
+ * hands every primitive that reads the same accessors one geometry. Nothing
+ * short of that is taken as sameness — a shared name is not — and the same
+ * solid in two colours is two rows, since one row shows one swatch. */
 function identityOf(node: THREE.Object3D): string | null {
   const pieces: string[] = [];
   node.traverse((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
-    pieces.push(o === node ? mesh.geometry.uuid : `${mesh.geometry.uuid}@${o.matrix.elements.join(",")}`);
+    const drawn = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).map((m) => m?.uuid);
+    const piece = `${mesh.geometry.uuid}:${drawn.join("+")}`;
+    pieces.push(o === node ? piece : `${piece}@${o.matrix.elements.join(",")}`);
   });
   return pieces.length ? pieces.sort().join(";") : null;
 }
@@ -61,6 +64,14 @@ function folded(nodes: Building[]): Building[] {
     out.push(node);
   }
   return out;
+}
+
+/** A tree as the part list is handed it: with the file it was read from, so a
+ * list showing another version's parts never shows it while that file is still
+ * what is drawn. */
+export interface PublishedPartTree {
+  url: string;
+  nodes: PartTreeNode[];
 }
 
 function bare(node: Building): PartTreeNode {

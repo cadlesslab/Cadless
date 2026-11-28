@@ -133,10 +133,11 @@ export function Viewport() {
         dpr={[1, 2]}
         shadows
         gl={{ preserveDrawingBuffer: true, logarithmicDepthBuffer: true }}
-        // A click on nothing lets go of the part picked; three's handlers call
-        // this only for a click, never for the end of an orbit.
-        onPointerMissed={() => {
-          if (viewportStore.get().tool === "none") viewportStore.selectPart(null);
+        // A click on nothing lets go of the part picked. react-three-fiber
+        // calls this for a release close to its press, and for a right or a
+        // double click as well, which choose nothing.
+        onPointerMissed={(e: MouseEvent) => {
+          if (e.type === "click" && viewportStore.get().tool === "none") viewportStore.selectPart(null);
         }}
       >
         <color attach="background" args={[bg]} />

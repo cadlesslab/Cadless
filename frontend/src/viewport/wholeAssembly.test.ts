@@ -207,9 +207,9 @@ function geometries(object: THREE.Object3D): Set<THREE.BufferGeometry> {
 }
 
 describe("a solid placed more than once", () => {
-  // One solid at two places, as the writer places it: two nodes, two meshes,
-  // the same accessors. The loader hands both the same geometry, and so should
-  // the weld, rather than a welded copy each.
+  // One solid at two places, kept as one solid: two nodes, two meshes, the same
+  // accessors. The loader hands both the same geometry, and so should the weld,
+  // rather than a welded copy each.
   const bolt = box([0, 0, 0], 1, 3);
   const PLACED: GlbNode[] = [
     { name: "plate", primitives: box([0, 0, 0], 4) },
@@ -223,6 +223,23 @@ describe("a solid placed more than once", () => {
     expect(a.size).toBe(1);
     expect([...b][0]).toBe([...a][0]);
     expect([...plate].some((g) => a.has(g))).toBe(false);
+  });
+
+  it("is welded once when it is a single face", async () => {
+    // A part of one primitive is welded by the weld pass, not the merge.
+    const ball = box([0, 0, 0], 1, 1);
+    const owned = assemblyParts(
+      await parseGlb(
+        encodeGlb([
+          { name: "plate", primitives: box([0, 0, 0], 4, 1) },
+          { name: "ball_a", translation: [3, 0, 0], primitives: ball },
+          { name: "ball_b", translation: [-3, 0, 0], primitives: ball },
+        ]),
+      ),
+      3,
+    )!;
+    const [, a, b] = owned.objects.map(geometries);
+    expect([...b][0]).toBe([...a][0]);
   });
 
   it("still stands at each of its places", async () => {
