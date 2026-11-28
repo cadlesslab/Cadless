@@ -2182,9 +2182,9 @@ def _counting_sweeps(monkeypatch):
 
 
 def test_a_search_builds_each_part_s_sweep_along_a_heading_once(monkeypatch):
-    # The block is ruled again once the lid and then the cup are out, along
-    # headings it was ruled along before; nothing moved, so the sweep it already
-    # has still answers.
+    # The block is ruled again once the cup is out, along headings it was
+    # ruled along before; nothing moved, so the sweep it already has still
+    # answers.
     import cadless.assembly_measure as module
 
     built = _counting_sweeps(monkeypatch)
@@ -2256,3 +2256,16 @@ def test_past_the_bound_a_sweep_is_used_and_not_kept_and_the_first_ones_stay(mon
     scene.swept(1, up, 20.0, budget)
     scene.swept(0, up, 20.0, budget)
     assert [entry[0] for entry in built] == [id(scene.parts[0])] + [id(scene.parts[1])] * 2
+
+
+def test_a_full_store_still_keeps_the_longer_of_a_sweep_it_holds(monkeypatch):
+    # The bound stops new headings being kept, not a kept one being lengthened.
+    import cadless.assembly_measure as module
+
+    monkeypatch.setattr(module, "_SWEEPS_KEPT_MOST", 1)
+    built = _counting_sweeps(monkeypatch)
+    scene, budget = _scene_and_budget()
+    up = Vector(0, 0, 1)
+    for length in (20.0, 30.0, 25.0):
+        scene.swept(0, up, length, budget)
+    assert [entry[4] for entry in built] == [20.0, 30.0]
