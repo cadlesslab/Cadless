@@ -63,6 +63,56 @@ def glb_scene_bounds(path: str | Path) -> tuple[Point, Point]:
     return _corners(_scene_points(path))
 
 
+def glb_parts(path: str | Path) -> list[dict]:
+    """Each node that draws a mesh, depth first from the scene: the parts, in part order.
+
+    ``name`` is the node's and ``above`` the names of the nodes over it, root
+    first. ``colours`` holds the base colour of each primitive's material,
+    rounded to four places, or ``None`` for a primitive drawn in none.
+    ``accessors`` holds, per primitive, the accessors its positions and its
+    indices are read through: two nodes that read the same ones draw one mesh's
+    data. ``points`` are the mesh's positions where a viewer draws them, Z up, in
+    mm.
+    """
+    document, binary = read_glb(Path(path))
+    materials = document.get("materials", [])
+    parts: list[dict] = []
+
+    def colour(primitive: dict) -> tuple | None:
+        if "material" not in primitive:
+            return None
+        material = materials[primitive["material"]]
+        factor = material.get("pbrMetallicRoughness", {}).get("baseColorFactor")
+        return None if factor is None else tuple(round(c, 4) for c in factor)
+
+    def visit(index: int, parent: Matrix, above: tuple) -> None:
+        node = document["nodes"][index]
+        world = _multiply(parent, _local_matrix(node))
+        if "mesh" in node:
+            primitives = document["meshes"][node["mesh"]]["primitives"]
+            parts.append(
+                {
+                    "name": node.get("name"),
+                    "above": above,
+                    "colours": [colour(p) for p in primitives],
+                    "accessors": [
+                        (p["attributes"]["POSITION"], p.get("indices")) for p in primitives
+                    ],
+                    "points": [
+                        _to_cad(_apply(world, position))
+                        for p in primitives
+                        for position in _positions(document, binary, p["attributes"]["POSITION"])
+                    ],
+                }
+            )
+        for child in node.get("children", []):
+            visit(child, world, (*above, node.get("name")))
+
+    for root in document["scenes"][document.get("scene", 0)]["nodes"]:
+        visit(root, _identity(), ())
+    return parts
+
+
 def _scene_points(path: str | Path) -> list[Point]:
     document, binary = read_glb(Path(path))
     scenes = document.get("scenes")

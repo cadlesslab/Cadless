@@ -171,7 +171,7 @@ def _definition_name(names: list[str]) -> str:
     return ""
 
 
-def _xcaf_document(shape, *, auto_naming: bool):
+def _xcaf_document(shape, *, auto_naming: bool, instanced: bool = False):
     """An XCAF document of ``shape``'s tree: a label per node, named and
     coloured as its shape is.
 
@@ -190,10 +190,23 @@ def _xcaf_document(shape, *, auto_naming: bool):
     the GLB, where it would put its names on nodes that have none, and on for the
     STEP, where every product carries a name and one with no label is given the
     shape tool's.
+
+    ``instanced`` is for a tree that places one shape several times. The shape
+    tool keeps such a shape once, with an instance per placement, so a name or a
+    colour written on what an instance refers to is written for every placement
+    at once, and the last one written is what they are all read as. With
+    ``instanced``, a leaf placing a shape another leaf places too is named and
+    coloured on its instance alone; the shape they share is named by
+    ``_definition_name`` where that gives a name, and coloured only where they
+    are all one colour. Which leaves share is asked of the document once it
+    holds them, not of the shapes: the shape tool's answer is the one that
+    decides where a name lands. Without ``instanced`` every label is written as
+    it always was, which is what keeps the file of a build's own result, placing
+    one shape twice or not, the one it has been.
     """
-    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.TDF import TDF_Label
+    from OCP.TDF import TDF_Label, TDF_Tool
     from OCP.TDocStd import TDocStd_Document
     from OCP.XCAFApp import XCAFApp_Application
     from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
@@ -213,6 +226,27 @@ def _xcaf_document(shape, *, auto_naming: bool):
                 return shape
         return label
 
+    def entry(label) -> str:
+        """What tells a label from every other in the document."""
+        text = TCollection_AsciiString()
+        TDF_Tool.Entry_s(label, text)
+        return text.ToCString()
+
+    def name(label, text: str) -> None:
+        TDataStd_Name.Set_s(label, TCollection_ExtendedString(text, True))
+
+    def paint(label, colour) -> None:
+        color_tool.SetColor(label, colour.wrapped, XCAFDoc_ColorType.XCAFDoc_ColorGen)
+
+    def write(node, label) -> None:
+        """``node``'s own name and colour, onto ``label``."""
+        if node.label:
+            name(label, node.label)
+        if node.color is not None:
+            paint(label, node.color)
+
+    added: list = []  # each node with its label, in tree order
+
     def add(node, parent) -> None:
         if node.wrapped is None:
             return
@@ -222,23 +256,45 @@ def _xcaf_document(shape, *, auto_naming: bool):
             label = shape_tool.AddComponent(referred(parent), node.wrapped)
         if label.IsNull():
             return
-        # On the instance and on the shape it refers to, as STEP keeps a
-        # product's name and colour on the latter.
-        for target in (label, referred(label)):
-            if node.label:
-                TDataStd_Name.Set_s(target, TCollection_ExtendedString(node.label, True))
-            if node.color is not None:
-                color_tool.SetColor(target, node.color.wrapped, XCAFDoc_ColorType.XCAFDoc_ColorGen)
+        added.append((node, label))
         for child in getattr(node, "children", ()) or ():
             add(child, label)
 
     add(shape, None)
+
+    # The leaves placing each shape, by the label of the shape they refer to.
+    placing: dict[str, list] = {}
+    if instanced:
+        for node, label in added:
+            if not (getattr(node, "children", ()) or ()):
+                placing.setdefault(entry(referred(label)), []).append((node, label))
+    several = [placements for placements in placing.values() if len(placements) > 1]
+    apart = {id(node) for placements in several for node, _ in placements}
+
+    for node, label in added:
+        write(node, label)
+        if id(node) not in apart:
+            # On the shape the instance refers to as well, as STEP keeps a
+            # product's name and colour there.
+            write(node, referred(label))
+
+    for placements in several:
+        leaves = [node for node, _ in placements]
+        definition = referred(placements[0][1])
+        for_all = _definition_name([leaf.label or "" for leaf in leaves])
+        if for_all:
+            name(definition, for_all)
+        colours = {None if leaf.color is None else tuple(leaf.color) for leaf in leaves}
+        if len(colours) == 1 and colours != {None}:
+            paint(definition, leaves[0].color)
+
     shape_tool.UpdateAssemblies()
     return doc
 
 
-def _write_glb(shape, path: str, deflection: float) -> None:
-    """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``.
+def _write_glb(shape, path: str, deflection: float, *, instanced: bool = False) -> None:
+    """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``, which
+    is handed ``instanced``.
 
     Turned from the build's Z up to glTF's Y up by a rotation on the right of
     the root's own location, as build123d's writer turns it, so every file is
@@ -265,7 +321,7 @@ def _write_glb(shape, path: str, deflection: float) -> None:
             if node.wrapped is not None:
                 node.mesh(deflection, _ANGULAR_DEFLECTION)
             stack.extend(getattr(node, "children", ()) or ())
-        doc = _xcaf_document(shape, auto_naming=False)
+        doc = _xcaf_document(shape, auto_naming=False, instanced=instanced)
         writer = RWGltf_CafWriter(TCollection_AsciiString(path), True)
         writer.SetParallel(True)
         written = writer.Perform(
@@ -278,10 +334,10 @@ def _write_glb(shape, path: str, deflection: float) -> None:
         raise RuntimeError(f"the glTF writer did not write {path}")
 
 
-def _write_step(shape, path: str) -> None:
-    """Write ``shape`` to ``path`` as STEP, from ``_xcaf_document``, with the
-    names and colours of its products. Raises unless the writer reports the file
-    written."""
+def _write_step(shape, path: str, *, instanced: bool = False) -> None:
+    """Write ``shape`` to ``path`` as STEP, from ``_xcaf_document``, which is
+    handed ``instanced``, with the names and colours of its products. Raises
+    unless the writer reports the file written."""
     from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
     from OCP.IFSelect import IFSelect_ReturnStatus
     from OCP.Interface import Interface_Static
@@ -291,7 +347,7 @@ def _write_step(shape, path: str) -> None:
     from OCP.XSControl import XSControl_WorkSession
 
     _quiet_occt()
-    doc = _xcaf_document(shape, auto_naming=True)
+    doc = _xcaf_document(shape, auto_naming=True, instanced=instanced)
     writer = STEPCAFControl_Writer(XSControl_WorkSession(), False)
     writer.SetColorMode(True)
     writer.SetLayerMode(True)

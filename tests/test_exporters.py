@@ -1023,3 +1023,132 @@ def test_a_solid_placed_several_times_is_named_by_the_whole_words_its_placements
     from cadless.exporters import _definition_name
 
     assert _definition_name(names) == named
+
+
+_RED = (1.0, 0.0, 0.0, 1.0)
+_BLUE = (0.0, 0.0, 1.0, 1.0)
+
+
+def _three_pegs(names=("peg 1", "peg 2", "peg 3"), colours=(_RED, _BLUE, None), row=None):
+    """One solid placed three times, as a build's code places it: by algebra, which
+    gives each placement a location of its own on the one shape. Under a group
+    named ``row``, where one is asked.
+
+    A solid, as a build's parts are read and as the whole files place them, and
+    not the part object it was made as: that wraps a compound holding the solid
+    at a location of its own, and the kernel's STEP writer drops the colour of a
+    placement of such a compound without a word.
+    """
+    from build123d import Color, Compound, Cylinder, Pos
+
+    peg = Cylinder(2, 10).solids()[0]
+    placed = []
+    for place, (name, colour) in enumerate(zip(names, colours, strict=True)):
+        one = Pos(20 * place, 0, 0) * peg
+        one.label = name
+        if colour is not None:
+            one.color = Color(*colour)
+        placed.append(one)
+    if row is not None:
+        placed = [Compound(children=placed, label=row)]
+    return Compound(children=placed, label="rack")
+
+
+def test_each_placement_of_one_solid_is_drawn_in_its_own_colour(tmp_path):
+    """The file holds the solid once, and a colour written on the solid is the colour
+    all three are drawn in: the last one written."""
+    from cadless.config import settings
+    from cadless.exporters import _write_glb
+    from tests.glb_bounds import glb_parts
+
+    path = str(tmp_path / "pegs.glb")
+    _write_glb(_three_pegs(), path, settings.gltf_deflection, instanced=True)
+
+    # A colour per face drawn, so each part's are read as the set they make.
+    assert [(part["name"], set(part["colours"])) for part in glb_parts(path)] == [
+        ("peg 1", {_RED}),
+        ("peg 2", {_BLUE}),
+        ("peg 3", {None}),
+    ]
+
+
+def test_each_placement_of_one_solid_reads_back_from_the_step_in_its_own_colour(tmp_path):
+    from cadless.exporters import _write_step
+    from tests.step_occurrences import step_occurrences
+
+    path = str(tmp_path / "pegs.step")
+    _write_step(_three_pegs(), path, instanced=True)
+
+    read = step_occurrences(path)
+    assert sorted((placed["name"], placed["colour"]) for placed in read) == [
+        ("peg 1", _RED),
+        ("peg 2", _BLUE),
+        ("peg 3", None),
+    ]
+    assert {placed["product_colour"] for placed in read} == {None}
+
+
+def test_a_solid_whose_placements_are_one_colour_is_that_colour_itself(tmp_path):
+    """A reader that takes a product's colour and no placement's still finds it."""
+    from cadless.exporters import _write_step
+    from tests.step_occurrences import step_occurrences
+
+    path = str(tmp_path / "pegs.step")
+    _write_step(_three_pegs(colours=(_RED, _RED, _RED)), path, instanced=True)
+
+    assert [placed["product_colour"] for placed in step_occurrences(path)] == [_RED] * 3
+
+
+def test_a_solid_placed_several_times_is_one_product_named_for_all_of_them(tmp_path):
+    from cadless.exporters import _write_step
+    from tests.step_occurrences import step_occurrences
+
+    path = str(tmp_path / "pegs.step")
+    _write_step(_three_pegs(), path, instanced=True)
+
+    read = step_occurrences(path)
+    assert sorted(placed["name"] for placed in read) == ["peg 1", "peg 2", "peg 3"]
+    assert {placed["product"] for placed in read} == {"peg"}
+    assert len({placed["definition"] for placed in read}) == 1
+
+
+def test_a_solid_whose_placements_share_no_word_is_named_for_none_of_them(tmp_path):
+    from cadless.exporters import _write_step
+    from tests.step_occurrences import step_occurrences
+
+    names = ("alpha", "zeta", "omega")
+    path = str(tmp_path / "pegs.step")
+    _write_step(_three_pegs(names=names), path, instanced=True)
+
+    read = step_occurrences(path)
+    assert sorted(placed["name"] for placed in read) == sorted(names)
+    assert {placed["product"] for placed in read}.isdisjoint(names)
+
+
+def test_a_group_over_placements_of_one_solid_is_named_as_it_always_was(tmp_path):
+    """Only a solid placed several times is named apart from its placements."""
+    from cadless.config import settings
+    from cadless.exporters import _write_glb, _write_step
+    from tests.glb_bounds import glb_parts
+    from tests.step_occurrences import step_occurrences
+
+    glb, step = str(tmp_path / "pegs.glb"), str(tmp_path / "pegs.step")
+    _write_glb(_three_pegs(row="row"), glb, settings.gltf_deflection, instanced=True)
+    _write_step(_three_pegs(row="row"), step, instanced=True)
+
+    assert [part["above"] for part in glb_parts(glb)] == [("rack", "row")] * 3
+    assert [placed["above"] for placed in step_occurrences(step)] == [("rack", "row")] * 3
+
+
+def test_placements_of_one_solid_are_written_as_build123d_wrote_them_unless_asked(tmp_path):
+    """A build of one part is exported as its own result, and a result may place one
+    shape several times: its file stays the one it has always been."""
+    from build123d import export_step as build123d_export_step
+
+    from cadless.exporters import export_step
+
+    ours = export_step(_three_pegs(), str(tmp_path / "ours"))
+    theirs = str(tmp_path / "theirs.step")
+    build123d_export_step(_three_pegs(), theirs)
+
+    assert _step_data(ours) == _step_data(theirs)
