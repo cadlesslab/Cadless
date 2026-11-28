@@ -66,10 +66,22 @@ for n in range(1, max_tries + 1):
   repairs.
 - A reply the provider stopped at its output-token limit fails validation as
   "cut off", with the limit named, rather than as the syntax error the cut
-  left; the repair is asked for a shorter script. A call on an assembly turn
+  left. A cut generation's repair is asked for a shorter script; a cut refine
+  or repair is asked for the whole script again, since a shorter edit drops
+  what the request did not ask to change; one cut at `edit_max_tokens`, with
+  no larger cap left to ask for, is asked to write it whole but more
+  compactly. A generation on an assembly turn
   asks for `assembly_max_tokens` (default 6000) in place of
   `bedrock_max_tokens` (default 2000), because the script the brief asks for
   does not fit the smaller cap.
+- Refine and repair hand back the whole script they were shown, so they size
+  their cap from it: its characters / 3 rounded up, x 1.25 rounded up, + 1,024
+  tokens, raised no further than `edit_max_tokens` (default 16000). A repair
+  after a cut reply asks for twice the cap that reply was cut at, under the
+  same ceiling. Where the result is no larger than the cap generation would
+  ask for (`bedrock_max_tokens` standing in for a provider's own default), the
+  request is generation's, unchanged, so a ceiling set below that changes
+  nothing.
 - `_repair()` returns `None` (ending the loop) when the budget is exhausted —
   unless the repair is *forced* (critique/assert), and those paths only fire
   while `n < max_tries`, so a forced repair always has an attempt left to

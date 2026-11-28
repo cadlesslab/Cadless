@@ -97,6 +97,7 @@ class SettingsUpdate(BaseModel):
     repair_max_attempts: int | None = None
     bedrock_max_tokens: int | None = None
     assembly_max_tokens: int | None = None
+    edit_max_tokens: int | None = None
     assembly_enabled: bool | None = None
 
 

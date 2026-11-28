@@ -8,6 +8,7 @@ used by the pipeline's repair loop.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
@@ -76,27 +77,49 @@ class CutOffScript(str):
 
     ``limit`` is the cap this call asked for, or ``None`` where it left the cap
     to the provider's default, which this module cannot see.
+
+    ``edit`` says the reply was an edit or a repair of a script it was shown
+    rather than a script written from nothing. The advice differs: a fresh
+    script can be made shorter, but an edit that drops what it was not asked to
+    change has lost the user's model, so a cut edit is asked for the whole
+    script again, under up to twice the cap this one stopped at. A cut at
+    ``edit_max_tokens`` has no larger cap left to ask for, and asking for the
+    same again would be cut at the same place, so it is asked to write the
+    whole script more compactly instead.
     """
 
     limit: int | None
+    edit: bool
 
-    def __new__(cls, code: str, *, limit: int | None) -> CutOffScript:
+    def __new__(cls, code: str, *, limit: int | None, edit: bool = False) -> CutOffScript:
         self = super().__new__(cls, code)
         self.limit = limit
+        self.edit = edit
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, int | None]]:
-        # ``str`` hands copy and pickle only the text; ``limit`` has to travel too.
+        # ``__new__`` requires ``limit``; ``edit`` has a default and comes back
+        # with the instance's ``__dict__``, as copy and pickle restore it.
         return (str(self),), {"limit": self.limit}
 
     @property
     def reason(self) -> str:
         """Why the script cannot be run, worded for the repair prompt."""
         where = f"the {self.limit}-token output limit" if self.limit else "its output-token limit"
-        return (
-            f"the reply was cut off at {where} before the script ended; write a "
-            "shorter script, with fewer helper functions and comments and no detail "
-            "the request does not need"
+        cut = f"the reply was cut off at {where} before the script ended; "
+        if self.edit and self.limit is not None and self.limit >= settings.edit_max_tokens:
+            return cut + (
+                "that is the most an edit may ask for, so write the whole script again more "
+                "compactly, with fewer helper functions and comments, keeping every part the "
+                "request did not ask to change"
+            )
+        if self.edit:
+            return cut + (
+                "write the whole script again, keeping every part the request did not ask to change"
+            )
+        return cut + (
+            "write a shorter script, with fewer helper functions and comments and no "
+            "detail the request does not need"
         )
 
 
@@ -612,7 +635,9 @@ class CodeGenerator:
             _with_reference_instruction(build_user_message(intent, grounding), images),
             assembly,
         )
-        text, cut_off, limit = self._complete(user, temperature, on_token, images, assembly)
+        text, cut_off, limit = self._complete(
+            user, temperature, on_token, images, max_tokens=_turn_cap(assembly)
+        )
         _emit_reading(text, images, on_reading)
         return _script(text, cut_off, limit)
 
@@ -622,7 +647,8 @@ class CodeGenerator:
         temperature: float | None,
         on_token: Callable[[str], None] | None,
         images: Sequence[ContentBlock] = (),
-        assembly: AssemblySpec | None = None,
+        *,
+        max_tokens: int | None,
     ) -> tuple[str, bool, int | None]:
         """One codegen turn over the message path.
 
@@ -635,8 +661,9 @@ class CodeGenerator:
         model's cue to start writing, so anything appended after it lands between
         the cue and the answer.
 
-        A call on an assembly turn asks for ``assembly_max_tokens``; any other
-        leaves the cap to the provider's default.
+        ``max_tokens`` is the cap to ask for, ``None`` to leave it to the
+        provider's default. It has no default here: each caller sizes it for
+        what its reply must hold -- see :func:`_turn_cap` and :func:`_edit_cap`.
         """
         if images and not self._provider.capabilities(self._model).supports_images:
             # The backstop the request boundary makes unnecessary — for the callers
@@ -653,7 +680,6 @@ class CodeGenerator:
 
         parts: list[str] = []
         cut_off = False
-        max_tokens = settings.assembly_max_tokens if assembly is not None else None
         content = [*images, ContentBlock.of_text(user)]
         for chunk in self._provider.stream_turn(
             model=self._model,
@@ -700,9 +726,11 @@ class CodeGenerator:
             ),
             assembly,
         )
-        text, cut_off, limit = self._complete(user, None, None, images, assembly)
+        text, cut_off, limit = self._complete(
+            user, None, None, images, max_tokens=_edit_cap(prior_code, assembly)
+        )
         _emit_reading(text, images, on_reading)
-        return _script(text, cut_off, limit)
+        return _script(text, cut_off, limit, edit=True)
 
     def repair(
         self,
@@ -748,11 +776,53 @@ class CodeGenerator:
             ),
             assembly,
         )
-        text, cut_off, limit = self._complete(user, None, None, images, assembly)
-        return _script(text, cut_off, limit)
+        text, cut_off, limit = self._complete(
+            user, None, None, images, max_tokens=_edit_cap(previous_code, assembly)
+        )
+        return _script(text, cut_off, limit, edit=True)
 
 
-def _script(text: str, cut_off: bool, limit: int | None) -> str:
+def _turn_cap(assembly: AssemblySpec | None) -> int | None:
+    """The cap a script written from nothing asks for.
+
+    An assembly turn asks for ``assembly_max_tokens``, because the brief's
+    joints do not fit the plain cap; any other call leaves the cap to the
+    provider's default, so a plugin provider keeps whatever default it has.
+    """
+    return settings.assembly_max_tokens if assembly is not None else None
+
+
+def _edit_cap(script: str, assembly: AssemblySpec | None) -> int | None:
+    """The cap a refine or a repair of ``script`` asks for.
+
+    The reply must hold the whole script again, so the cap follows the script:
+    about three characters a token, a quarter more for the change and the
+    words around it, and a fixed allowance for the reading and the fence. A
+    reply that was itself cut is a fragment of the script it meant to be, so
+    sizing from it would cut the next reply at the same place; twice the cap
+    it stopped at is asked for instead.
+
+    The raise stops at ``edit_max_tokens``, which is what stops a runaway
+    reply, and the request is never less than today's: where the result is no
+    larger than the cap the call asks for today, today's request is sent
+    unchanged, ``None`` included. A plain call's cap is ``None``, the provider's
+    default, which this module cannot see; ``bedrock_max_tokens``, the default
+    the bundled adapters fill in, stands in for it when deciding whether an
+    edit needs more. So a short edit sends exactly what it sends today whatever
+    the provider, and a longer one names a cap sized from its script, which a
+    provider whose own default is larger than that would not have needed.
+    """
+    today = _turn_cap(assembly)
+    floor = today or settings.bedrock_max_tokens
+    if isinstance(script, CutOffScript):
+        need = 2 * (script.limit or floor)
+    else:
+        need = math.ceil(math.ceil(len(script) / 3) * 1.25) + 1024
+    cap = min(need, settings.edit_max_tokens)
+    return cap if cap > floor else today
+
+
+def _script(text: str, cut_off: bool, limit: int | None, *, edit: bool = False) -> str:
     """The code in a reply, marked as cut when the provider stopped it early."""
     code = extract_code(text)
-    return CutOffScript(code, limit=limit) if cut_off else code
+    return CutOffScript(code, limit=limit, edit=edit) if cut_off else code
