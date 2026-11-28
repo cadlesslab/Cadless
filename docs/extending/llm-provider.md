@@ -83,7 +83,9 @@ can still inspect what was attempted. Normalise the vendor's stop reason onto
 generation reads `TURN_DELTA`'s `stop_reason` on every call: a reply your
 vendor cut at its output limit has to arrive as `max_tokens`, or the truncated
 script goes back into the repair loop as a syntax error. Those calls set
-`TurnParams.max_tokens` on an assembly turn, so honour it.
+`TurnParams.max_tokens` on an assembly turn, and refine and repair set it from
+the length of the script they edit (up to `edit_max_tokens`, 16000 by
+default), so honour it.
 
 Read `_translate_stream` in any of the three network-backed adapters for a
 worked example. (`fake` has no such function — it replays a script.)
