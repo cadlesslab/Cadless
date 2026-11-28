@@ -10,10 +10,19 @@ own. Those are what is read here.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 #: The length one unit of the document read into stands for, in metres: mm.
 _METRES_PER_UNIT = 0.001
+
+#: The entities a solid's geometry is written as: with no cavity, and with one.
+_SOLID = re.compile(r"=\s*(?:MANIFOLD_SOLID_BREP|BREP_WITH_VOIDS)\s*\(")
+
+
+def step_solid_definitions(path: str | Path) -> int:
+    """How many solids the file holds the geometry of, however often each is placed."""
+    return len(_SOLID.findall(Path(path).read_bytes().decode("utf-8")))
 
 
 def step_occurrences(path: str | Path) -> list[dict]:

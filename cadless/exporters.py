@@ -775,7 +775,7 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     return Prepared(tree, definitions, owner, where, meshed)
 
 
-def _assembly_compound(tree):
+def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):
     """The tree's parts as one Compound: each named and coloured, under its groups.
 
     Built from the parts rather than from the build's own ``result``, because
@@ -784,15 +784,39 @@ def _assembly_compound(tree):
     pieces. Each part is a deep copy, so putting it in a compound neither moves
     nor freezes the tree's own.
 
+    Handed what ``prepare`` made of the tree, a part whose solid several parts
+    place goes in as that solid at the part's own location, so the compound
+    holds the solid once however often it is placed. A part alone in placing
+    its solid goes in as it always did, and with ``meshed`` as the shape that
+    carries its mesh instead, under a wrapper of its own: the prepared part is
+    not what gets the name, the colour and the parent. ``meshed`` is for the
+    file that reads a mesh, and raises ``ValueError`` where the preparation
+    holds none. With no preparation the compound is the one it has always
+    been, a copy of every part.
+
     Groups are told apart by ``group_ids`` rather than by label: two sibling
     sub-assemblies may share one, and keyed by label they would merge into one
     node and pull the second one's parts ahead of what lies between them. A
     group's parts are consecutive in part order, so each group is one run.
     """
-    from build123d import Color, Compound
+    from build123d import Color, Compound, Solid
+
+    if meshed and (prepared is None or prepared.meshed is None):
+        raise ValueError("the preparation holds no mesh to write the whole from")
+    placing: dict[int, int] = {}
+    if prepared is not None:
+        for definition in prepared.owner:
+            placing[definition] = placing.get(definition, 0) + 1
 
     def named(part):
-        solid = copy.deepcopy(part.solid)
+        definition = None if prepared is None else prepared.owner[part.index]
+        if definition is not None and placing[definition] > 1:
+            where = prepared.where[part.index]
+            solid = Solid(prepared.definitions[definition].Located(where))
+        elif meshed:
+            solid = Solid(prepared.meshed[part.index].wrapped)
+        else:
+            solid = copy.deepcopy(part.solid)
         solid.label = part.name
         if part.color is not None:
             solid.color = Color(*part.color)
@@ -828,19 +852,34 @@ def _assembly_compound(tree):
     return Compound(children=gather(parts, 0), label=tree.name)
 
 
-def export_assembly(tree, out_dir: str, kinds: tuple[str, ...] | None = None) -> dict[str, str]:
+def export_assembly(
+    tree,
+    out_dir: str,
+    kinds: tuple[str, ...] | None = None,
+    *,
+    prepared: Prepared | None = None,
+) -> dict[str, str]:
     """Write the whole build as one file of each kind asked; return ``{kind: path}``.
 
     ``kinds`` is what ``read_kinds`` returns. ``None`` writes one GLB and one
     STEP. Otherwise a whole file is written only where the kind it is written
     with is among them, and only the files written are returned. Where neither
-    is asked, the whole is not put together at all: it is a copy of every part,
-    made for these files alone.
+    is asked, the whole is not put together at all: it is made for these files
+    alone.
 
     The GLB carries a node per part and per labelled group, named as the tree
     names them, and a material per colour; the STEP names its products the same
-    way. Written at the GLB deflection every part file is written at. Raises
+    way. A solid several parts place is in each file once: the GLB's nodes for
+    those parts read one mesh's data, and the STEP places one product, named by
+    ``_definition_name``, once per part. Each part still has a node or a
+    placement of its own, in part order, under its own name and colour. Raises
     when a file it was to write is not written.
+
+    ``prepared`` is what ``prepare`` made of this tree, where the caller has
+    it: the files are then written from the meshes the part files were, and
+    nothing is meshed again. A preparation of another tree raises
+    ``ValueError``. Handed none, or one with no mesh where the GLB is asked,
+    the files are written from one made here, meshed only if the GLB is asked.
     """
     wanted = {
         kind: name
@@ -849,11 +888,21 @@ def export_assembly(tree, out_dir: str, kinds: tuple[str, ...] | None = None) ->
     }
     if not wanted:
         return {}
-    compound = _assembly_compound(tree)
+    if prepared is not None and prepared.tree is not tree:
+        raise ValueError("the preparation was made from another tree")
+    reads_a_mesh = "assembly_glb" in wanted
+    if prepared is None or (reads_a_mesh and prepared.meshed is None):
+        prepared = prepare(tree, mesh=reads_a_mesh)
     os.makedirs(out_dir, exist_ok=True)
     paths = {kind: os.path.join(out_dir, name) for kind, name in wanted.items()}
     if "assembly_glb" in paths:
-        _write_glb(compound, paths["assembly_glb"], settings.gltf_deflection)
+        _write_glb(
+            _assembly_compound(tree, prepared, meshed=True),
+            paths["assembly_glb"],
+            settings.gltf_deflection,
+            instanced=True,
+            meshed=True,
+        )
     if "assembly_step" in paths:
-        _write_step(compound, paths["assembly_step"])
+        _write_step(_assembly_compound(tree, prepared), paths["assembly_step"], instanced=True)
     return paths

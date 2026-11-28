@@ -164,6 +164,23 @@ def volume_of(shape) -> float:
     return properties.Mass()
 
 
+def corners(shape) -> list[Point]:
+    """Where the vertices of an OCCT ``shape`` are: enough points to say where a
+    shape with no mesh sits."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    points: list[Point] = []
+    explorer = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_VERTEX)
+    while explorer.More():
+        point = BRep_Tool.Pnt_s(TopoDS.Vertex_s(explorer.Current()))
+        points.append((point.X(), point.Y(), point.Z()))
+        explorer.Next()
+    return points
+
+
 def furthest_from(solid, points: list[Point], sample: int = 40) -> float:
     """How far the furthest of ``points`` lies from the skin of the OCCT ``solid``.
 
