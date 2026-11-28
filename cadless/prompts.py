@@ -275,7 +275,10 @@ def _patch_instruction(keeps: str, what: str) -> str:
     """The closing instruction that asks for search-and-replace blocks.
 
     The whole script stays an accepted answer, because a change that rewrites
-    most of a script is shorter written out than quoted line by line.
+    most of a script is shorter written out than quoted line by line. A reply
+    cannot take a block back, so the instruction asks for the change to be
+    settled before any block is written; a model that reconsiders anyway is
+    still applied in order (see :mod:`cadless.script_patch`).
     """
     return (
         f"Return ONLY the lines your {what} touches, as one or more blocks in exactly "
@@ -285,11 +288,13 @@ def _patch_instruction(keeps: str, what: str) -> str:
         f"=======\n"
         f"<the lines that replace them>\n"
         f">>>>>>> REPLACE\n\n"
-        f"Each SEARCH part must match the script exactly once, so include enough "
-        f"surrounding lines to make it unique; blocks must not overlap, and each is "
-        f"applied to the script above as it stands. {keeps} If the {what} touches "
-        f"most of the script, return the FULL updated script in a ```python fence "
-        f"instead."
+        f"Blocks are applied in the order written, each to the script as the blocks "
+        f"before it left it, and each SEARCH part must match that script exactly "
+        f"once, so include enough surrounding lines to make it unique. Settle the "
+        f"whole {what} before "
+        f"you write the first block: every block in your reply is applied, so never "
+        f"write one you would revise later. {keeps} If the {what} touches most of "
+        f"the script, return the FULL updated script in a ```python fence instead."
     )
 
 

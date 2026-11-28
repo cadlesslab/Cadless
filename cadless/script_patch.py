@@ -8,12 +8,15 @@ A reply carries one or more blocks of the form::
     the lines that take their place
     >>>>>>> REPLACE
 
-Applying them is all or nothing. Each search text must occur exactly once in
-the script it was written against, no two may overlap, and every block is
-placed by where its search text sits in that original -- never in a script an
-earlier block already changed, where a search text could match lines another
-block wrote. Anything less exact would turn a model's slip into a quiet edit of
-the wrong lines, which is worse than asking again.
+Applying them is all or nothing. Blocks apply in the order written, each to
+the script as the blocks before it left it, and each search text must occur
+there exactly once. Anything less exact would turn a model's slip into a quiet
+edit of the wrong lines, which is worse than asking again.
+
+In order rather than each against the original, because a reply cannot take a
+block back: a model that reconsiders halfway writes a second block that edits
+the lines its first one wrote. Applied in order, that is the edit it settled
+on; applied to the original, its search text is nowhere to be found.
 """
 
 from __future__ import annotations
@@ -62,33 +65,22 @@ def apply_blocks(script: str, blocks: list[Block]) -> str:
     A script that does not end on a newline is matched as though it did, so a
     block quoting its last line, newline and all, still finds it.
     """
-    base = script if script.endswith("\n") else script + "\n"
-    spans: list[tuple[int, int, int, str]] = []
+    current = script if script.endswith("\n") else script + "\n"
     for n, block in enumerate(blocks, 1):
         if not block.search.strip():
             raise PatchError(f"block {n} has no search text; quote the lines it replaces")
-        found = _occurrences(base, block.search)
+        found = _occurrences(current, block.search)
         if not found:
             raise PatchError(
-                f"block {n}'s search text does not appear in the script; copy the "
-                "lines to replace exactly as they are, indentation included"
+                f"block {n}'s search text does not appear in the script as the blocks "
+                "before it left it; copy the lines to replace exactly as they are, "
+                "indentation included"
             )
         if len(found) > 1:
             raise PatchError(
                 f"block {n}'s search text appears {len(found)} times in the script; "
                 "include enough surrounding lines for it to appear once"
             )
-        spans.append((found[0], found[0] + len(block.search), n, block.replace))
-    spans.sort()
-    for (_, end, first, _), (start, _, second, _) in zip(spans, spans[1:], strict=False):
-        if start < end:
-            first, second = sorted((first, second))
-            raise PatchError(
-                f"blocks {first} and {second} change lines that overlap; merge them into one block"
-            )
-    out, pos = [], 0
-    for start, end, _, replace in spans:
-        out += [base[pos:start], replace]
-        pos = end
-    out.append(base[pos:])
-    return "".join(out)
+        at = found[0]
+        current = current[:at] + block.replace + current[at + len(block.search) :]
+    return current

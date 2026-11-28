@@ -30,10 +30,30 @@ def test_one_block_replaces_exactly_its_lines():
     assert apply_blocks(SCRIPT, blocks) == SCRIPT.replace("70)", "90)")
 
 
-def test_blocks_apply_to_the_original_by_position_whatever_their_order():
-    # The second block's search text is the first block's output's neighbour:
-    # applied in sequence to a changing script, a block could match text
-    # another block wrote. Applied to the original, it cannot.
+def test_a_later_block_can_change_the_lines_an_earlier_block_wrote():
+    # What a model that reconsiders halfway writes: the second block corrects
+    # the first. In order, the result is the edit it settled on.
+    blocks = parse_blocks(
+        _reply(
+            ("    return Box(4, 4, 70)\n", "    return Box(4, 4, 80)\n"),
+            ("    return Box(4, 4, 80)\n", "    return Box(4, 4, 90)\n"),
+        )
+    )
+    assert apply_blocks(SCRIPT, blocks) == SCRIPT.replace("70)", "90)")
+
+
+def test_a_block_quoting_lines_an_earlier_block_replaced_fails():
+    blocks = parse_blocks(
+        _reply(
+            ("    return Box(4, 4, 70)\n", "    return Box(4, 4, 80)\n"),
+            ("def leg():\n    return Box(4, 4, 70)\n", "def leg():\n    return Box(4, 4, 90)\n"),
+        )
+    )
+    with pytest.raises(PatchError, match="block 2.*does not appear"):
+        apply_blocks(SCRIPT, blocks)
+
+
+def test_independent_blocks_each_change_their_own_lines():
     blocks = parse_blocks(
         _reply(
             ("    return Box(120, 60, 4)\n", "    return Box(140, 60, 4)\n"),
@@ -85,14 +105,14 @@ def test_search_text_the_script_holds_more_than_once_fails(script, search):
         apply_blocks(script, blocks)
 
 
-def test_blocks_that_change_overlapping_lines_fail():
+def test_a_block_whose_search_an_earlier_block_made_ambiguous_fails():
+    # Block 1 writes a second copy of the line block 2 quotes; which one it
+    # meant is a guess, so it fails rather than editing either.
     blocks = [
-        Block("def leg():\n    return Box(4, 4, 70)\n", "def leg():\n    return Box(4, 4, 90)\n"),
-        Block(
-            "    return Box(4, 4, 70)\n\ndef top():\n", "    return Box(4, 4, 80)\n\ndef top():\n"
-        ),
+        Block("    return Box(120, 60, 4)\n", "    return Box(4, 4, 70)\n"),
+        Block("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"),
     ]
-    with pytest.raises(PatchError, match="blocks 1 and 2 .*overlap"):
+    with pytest.raises(PatchError, match="block 2.*appears 2 times"):
         apply_blocks(SCRIPT, blocks)
 
 
