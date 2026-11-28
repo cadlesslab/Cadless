@@ -5,7 +5,7 @@
  * a group's row hides, shows and picks out every part below it. The choices
  * live in the viewport's store, keyed by part ordinal, because the viewport is
  * what acts on them; this only reads and sets them. */
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import type { Version } from "../api";
 import { Button } from "../components";
@@ -101,6 +101,12 @@ export function PartList({ version }: { version: Version }) {
   const hidden = useViewport((s) => s.hiddenParts);
   const tree = useViewport((s) => s.partTree);
   const selected = useViewport((s) => s.selectedPart);
+  const list = useRef<HTMLElement>(null);
+  // A part picked in the viewport may sit far down a long list.
+  useEffect(() => {
+    if (selected === null) return;
+    list.current?.querySelector(".part-row.selected")?.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
   // While something else is in the viewport — a catalogue's mesh, or its note
   // that it has none — these parts are not drawn, and a toggle that changes
   // nothing anyone can see reads as a broken one.
@@ -120,7 +126,7 @@ export function PartList({ version }: { version: Version }) {
   const pick = (part: number | null) => viewportStore.highlightPart(previewing ? null : part);
 
   return (
-    <section className="part-list" aria-label="Parts">
+    <section className="part-list" aria-label="Parts" ref={list}>
       <div className="part-list-head">
         <span className="part-list-title">Parts · {rows.length}</span>
         {hidden.length > 0 && (
@@ -155,7 +161,7 @@ export function PartList({ version }: { version: Version }) {
               onMouseEnter={() => pick(row.part)}
               onMouseLeave={() => pick(null)}
             >
-              <label className="part-row">
+              <label className={row.part === selected ? "part-row selected" : "part-row"}>
                 <input
                   type="checkbox"
                   checked={!hidden.includes(row.part)}

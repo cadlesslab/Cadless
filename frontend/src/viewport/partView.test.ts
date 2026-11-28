@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   firstDrawnHit,
   firstDrawnHitOn,
+  partUnder,
+  pickedPart,
   followPartView,
   restorePart,
   showPart,
@@ -128,5 +130,54 @@ describe("showsModelAsItIs", () => {
     expect(showsModelAsItIs(view([1]))).toBe(false);
     expect(showsModelAsItIs(view([], [0]))).toBe(false);
     expect(showsModelAsItIs(view([], [], 0))).toBe(false);
+  });
+});
+
+describe("picking a part in the canvas", () => {
+  // Two parts, each in its own group under the model, the second's mesh nested
+  // a level down as a loaded file nests it.
+  function scene() {
+    const model = new THREE.Group();
+    const groups = new Map<number, THREE.Group>();
+    const meshes = [0, 1].map((part) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+      const group = new THREE.Group();
+      group.add(part === 1 ? new THREE.Group().add(mesh) : mesh);
+      model.add(group);
+      groups.set(part, group);
+      return mesh;
+    });
+    const hit = (object: THREE.Object3D) => ({ object, eventObject: model, distance: 1 });
+    return { model, groups, meshes, hit };
+  }
+  const CLICK = { delta: 0, tool: "none" };
+
+  it("finds the part a mesh nested in its group belongs to", () => {
+    const { groups, meshes } = scene();
+    expect(partUnder(meshes[1], groups)).toBe(1);
+    expect(partUnder(new THREE.Mesh(), groups)).toBeNull();
+  });
+
+  it("picks the part a click lands on", () => {
+    const { model, groups, meshes, hit } = scene();
+    expect(pickedPart([hit(meshes[1]), hit(meshes[0])], model, groups, CLICK)).toBe(1);
+  });
+
+  it("picks the part behind a hidden one", () => {
+    const { model, groups, meshes, hit } = scene();
+    groups.get(1)!.visible = false;
+    expect(pickedPart([hit(meshes[1]), hit(meshes[0])], model, groups, CLICK)).toBe(0);
+  });
+
+  it("lets go when the click lands on nothing drawn", () => {
+    const { model, groups, meshes, hit } = scene();
+    groups.forEach((group) => (group.visible = false));
+    expect(pickedPart([hit(meshes[0])], model, groups, CLICK)).toBeNull();
+  });
+
+  it("is no pick at the end of a drag, or while measuring", () => {
+    const { model, groups, meshes, hit } = scene();
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 12, tool: "none" })).toBeUndefined();
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 0, tool: "measure" })).toBeUndefined();
   });
 });

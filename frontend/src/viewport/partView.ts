@@ -112,6 +112,36 @@ export function firstDrawnHitOn<T extends { object: THREE.Object3D; eventObject:
   return firstDrawnHit(hits.filter((hit) => hit.eventObject === target));
 }
 
+/** The ordinal of the part whose group holds `object`, or null for none. */
+export function partUnder(object: THREE.Object3D, groups: ReadonlyMap<number, THREE.Object3D>): number | null {
+  const partOf = new Map<THREE.Object3D, number>();
+  groups.forEach((group, part) => partOf.set(group, part));
+  for (let o: THREE.Object3D | null = object; o; o = o.parent) {
+    const part = partOf.get(o);
+    if (part !== undefined) return part;
+  }
+  return null;
+}
+
+/** How far, in pixels, the pointer may travel between press and release for
+ * the release to still be a click. Past it the press was an orbit or a pan,
+ * and ending one is not choosing a part. */
+export const CLICK_SLOP_PX = 4;
+
+/** What a click in the canvas does to the selection: the part it lands on, null
+ * where it lands on nothing drawn, or undefined where it is no pick at all —
+ * the end of a drag, or a click a tool such as measuring has taken. */
+export function pickedPart<T extends { object: THREE.Object3D; eventObject: THREE.Object3D }>(
+  hits: readonly T[],
+  target: THREE.Object3D,
+  groups: ReadonlyMap<number, THREE.Object3D>,
+  pointer: { delta: number; tool: string },
+): number | null | undefined {
+  if (pointer.tool !== "none" || pointer.delta > CLICK_SLOP_PX) return undefined;
+  const hit = firstDrawnHitOn(hits, target);
+  return hit ? partUnder(hit.object, groups) : null;
+}
+
 /** Whether the viewport shows the model as it is: no part hidden, none picked
  * out or selected. A picture taken otherwise — a thumbnail kept for the version
  * — would be a picture of something else. */

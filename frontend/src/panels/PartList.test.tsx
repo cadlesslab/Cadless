@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { PartRef, Version } from "../api";
@@ -88,6 +88,13 @@ describe("PartList", () => {
     expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
+  it("marks the row of the part picked in the viewport", () => {
+    render(<PartList version={version()} />);
+    act(() => viewportStore.selectPart(1));
+    const rows = screen.getAllByRole("checkbox").map((c) => c.closest("label")!);
+    expect(rows.map((row) => row.classList.contains("selected"))).toEqual([false, true, false]);
+  });
+
   it("lists nothing for a model printed whole", () => {
     const whole = { ...version(), artifacts: [{ kind: "glb", bytes: 1, part: 0 }] } as Version;
     const { container } = render(<PartList version={whole} />);
@@ -159,6 +166,14 @@ describe("PartList drawn from a file that groups its parts", () => {
     expect(screen.getByRole("checkbox", { name: "wheel × 2" })).toBeChecked();
     fireEvent.click(screen.getByRole("checkbox", { name: "wheel × 2" }));
     expect(viewportStore.get().hiddenParts).toEqual([1, 2]);
+  });
+
+  it("marks the row of the part picked in the viewport, inside its group", () => {
+    viewportStore.setPartTree(TREE);
+    render(<PartList version={version()} />);
+    act(() => viewportStore.selectPart(2));
+    expect(screen.getByRole("checkbox", { name: "wheel_fl" }).closest("label")).toHaveClass("selected");
+    expect(screen.getByRole("checkbox", { name: "body" }).closest("label")).not.toHaveClass("selected");
   });
 
   it("keeps the flat list for a tree that does not list this version's parts", () => {
