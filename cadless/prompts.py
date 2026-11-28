@@ -35,7 +35,14 @@ from cadless.llm.types import (
 )
 from cadless.params import extract_params
 from cadless.printer_profile import AssemblySpec, fmt, requested_phrase
-from cadless.script_patch import BLOCK_START, PatchError, apply_blocks, parse_blocks
+from cadless.script_patch import (
+    BLOCK_END,
+    BLOCK_START,
+    DIVIDER,
+    PatchError,
+    apply_blocks,
+    parse_blocks,
+)
 from cadless.system_prompt import SYSTEM_PROMPT
 
 if TYPE_CHECKING:
@@ -87,15 +94,23 @@ class CutOffScript(str):
     ``edit_max_tokens`` has no larger cap left to ask for, and asking for the
     same again would be cut at the same place, so it is asked to write the
     whole script more compactly instead.
+
+    ``fixing`` is the fault a repair was asked to fix, where this reply was one.
+    The script it carries still has that fault, and the next repair is told only
+    why this reply failed, so the reason names it too.
     """
 
     limit: int | None
     edit: bool
+    fixing: str
 
-    def __new__(cls, code: str, *, limit: int | None, edit: bool = False) -> CutOffScript:
+    def __new__(
+        cls, code: str, *, limit: int | None, edit: bool = False, fixing: str = ""
+    ) -> CutOffScript:
         self = super().__new__(cls, code)
         self.limit = limit
         self.edit = edit
+        self.fixing = fixing
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, int | None]]:
@@ -108,20 +123,24 @@ class CutOffScript(str):
         """Why the script cannot be run, worded for the repair prompt."""
         where = f"the {self.limit}-token output limit" if self.limit else "its output-token limit"
         cut = f"the reply was cut off at {where} before the script ended; "
-        if self.edit and self.limit is not None and self.limit >= settings.edit_max_tokens:
+        if not self.edit:
             return cut + (
+                "write a shorter script, with fewer helper functions and comments and no "
+                "detail the request does not need"
+            )
+        if self.limit is not None and self.limit >= settings.edit_max_tokens:
+            again = cut + (
                 "that is the most an edit may ask for, so write the whole script again more "
                 "compactly, with fewer helper functions and comments, keeping every part the "
                 "request did not ask to change"
             )
-        if self.edit:
-            return cut + (
+        else:
+            again = cut + (
                 "write the whole script again, keeping every part the request did not ask to change"
             )
-        return cut + (
-            "write a shorter script, with fewer helper functions and comments and no "
-            "detail the request does not need"
-        )
+        if self.fixing:
+            again += f"; the script still has the fault the reply was fixing: {self.fixing}"
+        return again
 
 
 class PatchFailed(str):
@@ -160,7 +179,8 @@ REFERENCE_IMAGE_INSTRUCTION = (
     "alone, without the picture. Then write the code as usual."
 )
 
-# Ends at a blank line, at a fence, or at the end of the reply — all three matter.
+# Ends at a blank line, at a fence, at a search-and-replace block, or at the end
+# of the reply — all four matter; a block is no more fenced than the reading is.
 # The fence terminator is not defensive: every few-shot exemplar is rendered as
 # "Response:" then a fence on the next line with no blank line between them, so the
 # model is conditioned into exactly the shape that would otherwise make the reading
@@ -169,7 +189,8 @@ REFERENCE_IMAGE_INSTRUCTION = (
 # the stored reading, in every later turn's replay, in the synopsis, and in the
 # alt text of the picture.
 _READING = re.compile(
-    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\Z)", re.MULTILINE | re.DOTALL
+    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*<<<<<<<|\Z)",
+    re.MULTILINE | re.DOTALL,
 )
 
 
@@ -285,9 +306,9 @@ def _patch_instruction(keeps: str, what: str) -> str:
         f"this form:\n\n"
         f"{BLOCK_START}\n"
         f"<lines copied from the script above, exactly, indentation included>\n"
-        f"=======\n"
+        f"{DIVIDER}\n"
         f"<the lines that replace them>\n"
-        f">>>>>>> REPLACE\n\n"
+        f"{BLOCK_END}\n\n"
         f"Blocks are applied in the order written, each to the script as the blocks "
         f"before it left it, and each SEARCH part must match that script exactly "
         f"once, so include enough surrounding lines to make it unique. Settle the "
@@ -857,7 +878,7 @@ class CodeGenerator:
         text, cut_off, limit = self._complete(
             user, None, None, images, max_tokens=_edit_cap(previous_code, assembly)
         )
-        return _edited(text, cut_off, limit, previous_code, patches)
+        return _edited(text, cut_off, limit, previous_code, patches, fixing=error)
 
 
 def _turn_cap(assembly: AssemblySpec | None) -> int | None:
@@ -909,7 +930,9 @@ def _asks_for_patches(shown: str) -> bool:
     return settings.edit_patches_enabled and not isinstance(shown, CutOffScript)
 
 
-def _edited(text: str, cut_off: bool, limit: int | None, shown: str, patches: bool) -> str:
+def _edited(
+    text: str, cut_off: bool, limit: int | None, shown: str, patches: bool, *, fixing: str = ""
+) -> str:
     """The script an edit of ``shown`` produced.
 
     Blocks are applied here, so every caller still receives a whole script. A
@@ -917,19 +940,24 @@ def _edited(text: str, cut_off: bool, limit: int | None, shown: str, patches: bo
     blocks that do not apply, or a block left open, fail with their reason;
     both carry ``shown``. A reply that wrote the whole script out is taken as
     it always was.
+
+    ``fixing`` is the fault a repair was asked to fix. ``shown`` still has it,
+    and the next repair is told only why this reply failed, so the reason
+    carries it on; without it that repair would be handed a broken script and
+    no word of what is broken.
     """
     if patches:
         if cut_off and BLOCK_START in text:
-            return CutOffScript(shown, limit=limit, edit=True)
+            return CutOffScript(shown, limit=limit, edit=True, fixing=fixing)
         try:
             blocks = parse_blocks(text)
             if blocks:
                 return apply_blocks(shown, blocks).strip() + "\n"
         except PatchError as exc:
-            return PatchFailed(
-                shown,
-                reason=f"the reply's search-and-replace blocks could not be applied: {exc}",
-            )
+            reason = f"the reply's search-and-replace blocks could not be applied: {exc}"
+            if fixing:
+                reason += f"; the script still has the fault they were meant to fix: {fixing}"
+            return PatchFailed(shown, reason=reason)
     return _script(text, cut_off, limit, edit=True)
 
 

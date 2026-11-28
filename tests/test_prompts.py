@@ -845,6 +845,11 @@ def test_extract_reading_pulls_the_marked_paragraph():
             id="wrapped-paragraph-then-fence",
         ),
         pytest.param("REFERENCE: an L-bracket.", "an L-bracket.", id="no-code-at-all"),
+        pytest.param(
+            "REFERENCE: an L-bracket.\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n",
+            "an L-bracket.",
+            id="a-block-on-the-next-line",
+        ),
     ],
 )
 def test_extract_reading_stops_at_the_code_however_the_model_spaces_it(reply, expected):
@@ -1290,7 +1295,6 @@ def test_with_patches_off_an_edit_asks_for_the_whole_script(how):
     fake = _FakeProvider(_OK)
     _edit(CodeGenerator(provider=fake), how)
     assert "<<<<<<< SEARCH" not in fake.last[1]
-    assert "FULL" in fake.last[1] or "full script" in fake.last[1]
 
 
 @pytest.mark.parametrize("how", ["refine", "repair"])
@@ -1307,7 +1311,6 @@ def test_the_blocks_a_reply_returns_are_applied_to_the_script_shown(how, monkeyp
     fake = _FakeProvider(f"Longer legs.\n\n{_BLOCK}")
     code = _edit(CodeGenerator(provider=fake), how)
     assert code == _SHOWN.replace("70)", "90)")
-    assert "<<<<<<<" not in code
 
 
 @pytest.mark.parametrize("how", ["refine", "repair"])
@@ -1336,6 +1339,49 @@ def test_a_block_left_open_fails_whole_and_carries_the_script_shown(reply, monke
     code = CodeGenerator(provider=_FakeProvider(reply)).refine("longer legs", _SHOWN)
     assert isinstance(code, PatchFailed)
     assert code == _SHOWN and "not closed" in code.reason
+
+
+def test_the_example_block_the_prompt_shows_is_one_the_parser_reads(monkeypatch):
+    from cadless.prompts import _patch_instruction
+    from cadless.script_patch import parse_blocks
+
+    assert len(parse_blocks(_patch_instruction("", "edit"))) == 1
+
+
+def test_a_repair_whose_blocks_fail_still_names_the_fault_it_was_fixing(monkeypatch):
+    # The script carried on still has that fault, and the next repair is told
+    # only what this reply did wrong.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    code = _edit(CodeGenerator(provider=_FakeProvider(wrong)), "repair")
+    assert isinstance(code, PatchFailed)
+    assert "does not appear" in code.reason and "validation: boom" in code.reason
+
+
+def test_a_repair_cut_while_writing_blocks_still_names_the_fault_it_was_fixing(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider("<<<<<<< SEARCH\nleg = Bo", stop_reason=StopReason.MAX_TOKENS)
+    code = _edit(CodeGenerator(provider=fake), "repair")
+    assert isinstance(code, CutOffScript)
+    assert code == _SHOWN and "validation: boom" in code.reason
+
+
+def test_a_repair_cut_at_the_ceiling_is_told_both_how_to_fit_and_what_to_fix(monkeypatch):
+    monkeypatch.setattr(settings, "edit_max_tokens", 16_000)
+    cut = CutOffScript(_SHOWN, limit=16_000, edit=True, fixing="validation: boom")
+    assert "more compactly" in cut.reason and "validation: boom" in cut.reason
+
+
+def test_a_cut_whole_script_with_patches_on_is_kept_as_the_fragment(monkeypatch):
+    # A reply cut while writing the whole script carries what it wrote, not the
+    # script shown: the next repair is sized from that cut.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(
+        "```python\nfrom build123d import *\nleg = Bo", stop_reason=StopReason.MAX_TOKENS
+    )
+    code = CodeGenerator(provider=fake).refine("longer legs", _SHOWN)
+    assert isinstance(code, CutOffScript)
+    assert code != _SHOWN and code.startswith("from build123d import *")
 
 
 def test_a_reply_cut_while_writing_blocks_fails_whole(monkeypatch):

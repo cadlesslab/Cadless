@@ -4,7 +4,15 @@ import time
 
 import pytest
 
-from cadless.script_patch import Block, PatchError, apply_blocks, parse_blocks
+from cadless.script_patch import (
+    BLOCK_END,
+    BLOCK_START,
+    DIVIDER,
+    Block,
+    PatchError,
+    apply_blocks,
+    parse_blocks,
+)
 
 SCRIPT = (
     "from build123d import *\n"
@@ -98,7 +106,7 @@ def test_search_text_the_script_does_not_hold_fails_naming_the_block():
 
 @pytest.mark.parametrize(
     ("script", "search"),
-    [(SCRIPT, "    return Box("), ("x = 'aaa'\n", "aa")],
+    [(SCRIPT, "    return Box("), ("a = 1\na = 1\na = 1\n", "a = 1\na = 1\n")],
     ids=["twice", "overlapping-occurrences"],
 )
 def test_search_text_the_script_holds_more_than_once_fails(script, search):
@@ -138,11 +146,62 @@ def test_a_block_begun_inside_an_open_block_fails():
 
 def test_the_markers_of_blocks_never_closed_are_refused_without_a_long_search():
     # A pattern matched across the whole reply backtracks over every later
-    # marker of a block that never closes; a reply of nothing else kept one
-    # busy for seconds at a few kilobytes and for minutes at the sizes an edit
-    # may be given.
+    # marker of a block that never closes, so its time grows far faster than
+    # the reply does.
     reply = "<<<<<<< SEARCH\n=======\n" * 300
     started = time.monotonic()
     with pytest.raises(PatchError, match="not closed"):
         parse_blocks(reply)
     assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    "start",
+    ["<<<<<<< SEARCH  # the legs", "<<<<<<<SEARCH", "<<<<<<< search"],
+    ids=["annotated", "no-space", "lower-case"],
+)
+def test_a_line_that_begins_like_a_marker_and_is_not_one_fails(start):
+    # Passed over, the blocks around it would apply and hand back part of the
+    # edit as all of it -- or, with none left, the reply's patch text as code.
+    good = _reply(("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"))
+    reply = (
+        good
+        + f"{start}\n    return Box(120, 60, 4)\n=======\n    return Box(140, 60, 4)\n>>>>>>> REPLACE\n"
+    )
+    with pytest.raises(PatchError, match="is not a marker"):
+        parse_blocks(reply)
+
+
+def test_an_end_with_no_start_fails():
+    reply = _reply(("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"))
+    reply += "    return Box(120, 60, 4)\n=======\n    return Box(140, 60, 4)\n>>>>>>> REPLACE\n"
+    with pytest.raises(PatchError, match="block 2 reaches .* with no"):
+        parse_blocks(reply)
+
+
+def test_an_end_before_the_divider_fails():
+    with pytest.raises(PatchError, match="block 1 reaches .* before its"):
+        parse_blocks("<<<<<<< SEARCH\nx = 1\n>>>>>>> REPLACE\n")
+
+
+def test_markers_are_read_without_the_spaces_around_them():
+    reply = "  <<<<<<< SEARCH \n    return Box(4, 4, 70)\n ======= \n    return Box(4, 4, 90)\n>>>>>>> REPLACE\t\n"
+    assert apply_blocks(SCRIPT, parse_blocks(reply)) == SCRIPT.replace("70)", "90)")
+
+
+def test_a_reply_with_windows_line_ends_still_applies():
+    reply = _reply(("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n")).replace(
+        "\n", "\r\n"
+    )
+    assert apply_blocks(SCRIPT, parse_blocks(reply)) == SCRIPT.replace("70)", "90)")
+
+
+def test_search_text_must_start_a_line():
+    blocks = [Block("a = 1\n", "a = 2\n")]
+    with pytest.raises(PatchError, match="block 1.*does not appear"):
+        apply_blocks("data = 1\n", blocks)
+
+
+def test_the_markers_are_the_ones_the_prompt_names():
+    # A block written exactly as the three names say parses to one block.
+    assert parse_blocks(f"{BLOCK_START}\nx\n{DIVIDER}\ny\n{BLOCK_END}\n") == [Block("x\n", "y\n")]
