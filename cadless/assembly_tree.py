@@ -82,6 +82,10 @@ class PartNode:
     # Which group each label of ``path`` names, by the order the walk met them:
     # two sibling sub-assemblies may share a label and are still two groups.
     group_ids: tuple[int, ...] = ()
+    # The solid as ``result.solids()`` gave it: the build's own shape at its own
+    # Location, unscaled. The bake copies the shape, so only here can two parts
+    # still be seen to place one solid. ``None`` on a node built by hand.
+    placed: Any = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,7 @@ class BuildTree:
     name: str  # the root's label, or ""
     parts: list[PartNode]
     groups: list[tuple[str, tuple[str, ...]]]  # each labelled group and its path, pre-order
+    scale: float = 1.0  # what every part's ``solid`` was scaled by, about the world origin
 
     def as_payload(self) -> dict:
         """The tree without its geometry, as JSON-ready primitives."""
@@ -316,12 +321,14 @@ def build_tree(result, scale: float = 1.0) -> BuildTree:
                 color=leaf.color if leaf is not None else None,
                 solid=_bake(solid, scale),
                 group_ids=leaf.group_ids if leaf is not None else (),
+                placed=solid,
             )
         )
     return BuildTree(
         name=_label(result),
         parts=parts,
         groups=_groups(result) if lined_up else [],
+        scale=scale,
     )
 
 
