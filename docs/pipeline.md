@@ -92,8 +92,8 @@ for n in range(1, max_tries + 1):
   fails as cut off, and blocks that do not apply, or a block written otherwise
   than the markers say, fail validation with the reason; both carry the
   unchanged script, so patch text is never stored and part of an edit is never
-  taken for the whole of it. A repair's failure names the fault it was fixing
-  as well, since the script carried on still has it. A
+  taken for the whole of it. A repair whose blocks fail or are cut names the
+  fault it was fixing as well, since the script carried on still has it. A
   repair of a cut-off fragment still asks for the whole script.
 - `_repair()` returns `None` (ending the loop) when the budget is exhausted —
   unless the repair is *forced* (critique/assert), and those paths only fire

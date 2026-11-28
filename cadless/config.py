@@ -286,8 +286,8 @@ class Settings(BaseSettings):
     # ceiling set below that changes nothing, and a short script asks for
     # exactly what generation asks for.
     edit_max_tokens: int = 16000
-    # Refine and repair ask for search-and-replace blocks in place of the whole
-    # script. Off until repeated eval runs show an edit made this way keeps the
+    # Refine and repair ask for search-and-replace blocks, or the whole script
+    # where most of it changes. Off until repeated eval runs show an edit made this way keeps the
     # quality a whole-script edit has.
     edit_patches_enabled: bool = False
 

@@ -39,6 +39,7 @@ from cadless.script_patch import (
     BLOCK_END,
     BLOCK_START,
     DIVIDER,
+    START_HEAD,
     PatchError,
     apply_blocks,
     parse_blocks,
@@ -95,9 +96,10 @@ class CutOffScript(str):
     same again would be cut at the same place, so it is asked to write the
     whole script more compactly instead.
 
-    ``fixing`` is the fault a repair was asked to fix, where this reply was one.
-    The script it carries still has that fault, and the next repair is told only
-    why this reply failed, so the reason names it too.
+    ``fixing`` is the fault a repair was asked to fix, where this reply was a
+    repair cut while writing blocks. The script it carries is the one that
+    repair was shown, which still has that fault, and the next repair is told
+    only why this reply failed, so the reason names it too.
     """
 
     limit: int | None
@@ -114,8 +116,9 @@ class CutOffScript(str):
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, int | None]]:
-        # ``__new__`` requires ``limit``; ``edit`` has a default and comes back
-        # with the instance's ``__dict__``, as copy and pickle restore it.
+        # ``__new__`` requires ``limit``; ``edit`` and ``fixing`` have defaults
+        # and come back with the instance's ``__dict__``, as copy and pickle
+        # restore it.
         return (str(self),), {"limit": self.limit}
 
     @property
@@ -150,16 +153,23 @@ class PatchFailed(str):
     carries code -- the attempt record, the next repair's prompt, a transcript --
     holds a whole script and never the reply's patch text. The pipeline fails it
     on ``reason`` before it can run, so it never becomes the current version.
+
+    ``fixing`` is the fault a repair was asked to fix, where this reply was a
+    repair whose blocks failed; the script still has it.
     """
 
     reason: str
+    fixing: str
 
-    def __new__(cls, script: str, *, reason: str) -> PatchFailed:
+    def __new__(cls, script: str, *, reason: str, fixing: str = "") -> PatchFailed:
         self = super().__new__(cls, script)
         self.reason = reason
+        self.fixing = fixing
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, str]]:
+        # ``__new__`` requires ``reason``; ``fixing`` has a default and comes back
+        # with the instance's ``__dict__``, as copy and pickle restore it.
         return (str(self),), {"reason": self.reason}
 
 
@@ -180,7 +190,8 @@ REFERENCE_IMAGE_INSTRUCTION = (
 )
 
 # Ends at a blank line, at a fence, at a search-and-replace block, or at the end
-# of the reply — all four matter; a block is no more fenced than the reading is.
+# of the reply, and each of them matters. A block, like the reading, sits outside
+# any fence, so nothing else would end the reading before it.
 # The fence terminator is not defensive: every few-shot exemplar is rendered as
 # "Response:" then a fence on the next line with no blank line between them, so the
 # model is conditioned into exactly the shape that would otherwise make the reading
@@ -189,7 +200,7 @@ REFERENCE_IMAGE_INSTRUCTION = (
 # the stored reading, in every later turn's replay, in the synopsis, and in the
 # alt text of the picture.
 _READING = re.compile(
-    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*<<<<<<<|\Z)",
+    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*" + re.escape(START_HEAD) + r"|\Z)",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -255,8 +266,9 @@ def build_refinement_message(
     line that keeps its joints and their clearance; any other edit by
     ``RESULT_SHAPE``, which leaves the split to the model.
 
-    ``patches`` asks for the change as search-and-replace blocks instead of the
-    whole script; without it the message is the one this builder always sent.
+    ``patches`` asks for the change as search-and-replace blocks, or the whole
+    script where most of it changes; without it the message is the one this
+    builder always sent.
     """
     keeps = (
         f"still assign the model to `result`: {RESULT_SHAPE}"
@@ -944,8 +956,12 @@ def _edited(
     ``fixing`` is the fault a repair was asked to fix. ``shown`` still has it,
     and the next repair is told only why this reply failed, so the reason
     carries it on; without it that repair would be handed a broken script and
-    no word of what is broken.
+    no word of what is broken. Where ``shown`` is itself a failed reply's
+    script, the fault it carries is the one still in it, and that is the one
+    carried on, so a run of failed repairs names it once rather than each
+    reply's failure inside the next.
     """
+    fixing = getattr(shown, "fixing", "") or fixing
     if patches:
         if cut_off and BLOCK_START in text:
             return CutOffScript(shown, limit=limit, edit=True, fixing=fixing)
@@ -957,7 +973,7 @@ def _edited(
             reason = f"the reply's search-and-replace blocks could not be applied: {exc}"
             if fixing:
                 reason += f"; the script still has the fault they were meant to fix: {fixing}"
-            return PatchFailed(shown, reason=reason)
+            return PatchFailed(shown, reason=reason, fixing=fixing)
     return _script(text, cut_off, limit, edit=True)
 
 

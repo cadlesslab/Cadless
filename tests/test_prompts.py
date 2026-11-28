@@ -14,6 +14,7 @@ from cadless.prompts import (
     PatchFailed,
     _assembly_edit_rules,
     _assembly_rules,
+    _patch_instruction,
     build_refinement_message,
     build_repair_message,
     build_user_message,
@@ -21,6 +22,7 @@ from cadless.prompts import (
     extract_code_and_params,
     refine_diff_ratio,
 )
+from cadless.script_patch import parse_blocks
 
 
 def test_extract_fenced_python():
@@ -1327,7 +1329,7 @@ def test_blocks_that_do_not_apply_carry_the_script_shown_and_why(how, monkeypatc
 @pytest.mark.parametrize(
     "reply",
     [
-        _BLOCK + "<<<<<<< SEARCH\nresult = leg\n=======\nresult = leg\n>>> REPLACE\n",
+        _BLOCK + "<<<<<<< SEARCH\nresult = leg\n=======\nresult = leg\n",
         "<<<<<<< SEARCH\nleg\n",
     ],
     ids=["after-a-block-that-closed", "alone"],
@@ -1341,10 +1343,7 @@ def test_a_block_left_open_fails_whole_and_carries_the_script_shown(reply, monke
     assert code == _SHOWN and "not closed" in code.reason
 
 
-def test_the_example_block_the_prompt_shows_is_one_the_parser_reads(monkeypatch):
-    from cadless.prompts import _patch_instruction
-    from cadless.script_patch import parse_blocks
-
+def test_the_example_block_the_prompt_shows_is_one_the_parser_reads():
     assert len(parse_blocks(_patch_instruction("", "edit"))) == 1
 
 
@@ -1408,11 +1407,35 @@ def test_a_repair_of_a_cut_fragment_asks_for_the_whole_script(monkeypatch):
     assert "<<<<<<< SEARCH" not in fake.last[1]
 
 
-def test_a_failed_patch_survives_a_copy_with_its_reason():
+def test_a_failed_patch_survives_a_copy_with_its_reason_and_fault():
     import copy
     import pickle
 
-    failed = PatchFailed(_SHOWN, reason="block 1 does not appear")
+    failed = PatchFailed(_SHOWN, reason="block 1 does not appear", fixing="validation: boom")
     for twin in (copy.copy(failed), copy.deepcopy(failed), pickle.loads(pickle.dumps(failed))):
         assert isinstance(twin, PatchFailed)
         assert twin == _SHOWN and twin.reason == "block 1 does not appear"
+        assert twin.fixing == "validation: boom"
+
+
+def test_a_run_of_failed_repairs_names_the_first_fault_once(monkeypatch):
+    # Each repair is told the last reply's reason; carrying that whole reason
+    # on would nest every failure inside the next.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    gen = CodeGenerator(provider=_FakeProvider(wrong))
+    shown = gen.repair("a table", _SHOWN, "validation: boom")
+    for _ in range(2):
+        shown = gen.repair("a table", shown, shown.reason)
+    assert isinstance(shown, PatchFailed)
+    assert shown.reason.count("could not be applied") == 1
+    assert shown.reason.endswith("meant to fix: validation: boom")
+
+
+def test_a_reply_of_blocks_written_with_other_brackets_fails_rather_than_becoming_code(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    six = _BLOCK.replace("<<<<<<<", "<<<<<<").replace(">>>>>>>", ">>>>>>")
+    code = _edit(CodeGenerator(provider=_FakeProvider(six)), "refine")
+    assert isinstance(code, PatchFailed) and code == _SHOWN
