@@ -1111,6 +1111,100 @@ def test_an_assembly_turn_asks_for_its_own_token_cap(how, monkeypatch):
     assert fake.last_params.max_tokens is None
 
 
+# --- the cap an edit or a repair asks for ---------------------------------------
+
+_LONG = "x" * 30_000  # ceil(30,000 / 3) x 1.25 + 1,024 = 13,524
+_OK = "```python\nresult = Box(1,1,1)\n```"
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_an_edit_of_a_long_script_asks_for_a_cap_that_fits_it(how):
+    # The reply must hold the whole script again, so the cap follows the script
+    # shown rather than the one sized for writing a part from nothing.
+    fake = _FakeProvider(_OK)
+    gen = CodeGenerator(provider=fake)
+    if how == "refine":
+        gen.refine("taller", _LONG)
+    else:
+        gen.repair("a bookshelf", _LONG, "validation: boom")
+    assert fake.last_params.max_tokens == 13_524
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_an_edit_of_a_long_assembly_script_also_asks_for_the_fitted_cap(how, monkeypatch):
+    monkeypatch.setattr(settings, "assembly_max_tokens", 5000)
+    fake = _FakeProvider(_OK)
+    gen = CodeGenerator(provider=fake)
+    if how == "refine":
+        gen.refine("taller", _LONG, assembly=_SPEC)
+    else:
+        gen.repair("a bookshelf", _LONG, "validation: boom", assembly=_SPEC)
+    assert fake.last_params.max_tokens == 13_524
+
+
+@pytest.mark.parametrize(
+    ("assembly", "expected"), [(None, None), (_SPEC, 6000)], ids=["plain", "assembly"]
+)
+def test_the_edit_ceiling_never_lowers_today_s_cap(assembly, expected, monkeypatch):
+    # Set below what a call already asks for, the ceiling would shrink every
+    # edit; today's cap wins and the request is exactly today's.
+    monkeypatch.setattr(settings, "edit_max_tokens", 1000)
+    fake = _FakeProvider(_OK)
+    CodeGenerator(provider=fake).refine("taller", _LONG, assembly=assembly)
+    assert fake.last_params.max_tokens == expected
+
+
+def test_the_edit_cap_stops_at_its_ceiling(monkeypatch):
+    monkeypatch.setattr(settings, "edit_max_tokens", 9000)
+    fake = _FakeProvider(_OK)
+    CodeGenerator(provider=fake).refine("taller", _LONG)
+    assert fake.last_params.max_tokens == 9000
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(6000, 12_000), (9000, 16_000), (None, 4000)])
+def test_a_repair_after_a_cut_reply_doubles_the_cap_it_was_cut_at(limit, expected):
+    # The fragment the cut left would size the cap below the script it was
+    # meant to be; twice the cap it stopped at, up to the ceiling, does not.
+    # A cut at the provider's default is a cut at the plain cap.
+    fake = _FakeProvider(_OK)
+    cut = CutOffScript("from build123d import *\nresult = Box(", limit=limit)
+    CodeGenerator(provider=fake).repair("a bookshelf", cut, "validation: cut off")
+    assert fake.last_params.max_tokens == expected
+
+
+def test_generation_keeps_today_s_cap_however_long_the_request():
+    fake = _FakeProvider(_OK)
+    CodeGenerator(provider=fake).generate("a bookshelf " * 3000)
+    assert fake.last_params.max_tokens is None
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_a_cut_edit_asks_for_the_whole_script_again_not_a_shorter_one(how):
+    # A shorter script is the wrong advice for an edit: the parts it would
+    # drop are the ones the request did not ask to change.
+    fake = _FakeProvider(_CUT, stop_reason=StopReason.MAX_TOKENS)
+    code = _call(CodeGenerator(provider=fake), how)
+    assert code.edit is True
+    assert "shorter" not in code.reason
+    assert "whole script" in code.reason
+
+
+def test_a_cut_generation_still_asks_for_a_shorter_script():
+    fake = _FakeProvider(_CUT, stop_reason=StopReason.MAX_TOKENS)
+    code = CodeGenerator(provider=fake).generate("a bookshelf")
+    assert code.edit is False
+    assert "shorter" in code.reason
+
+
+def test_a_cut_edit_survives_a_copy_as_an_edit():
+    import copy
+    import pickle
+
+    cut = CutOffScript("result = Box(", limit=1234, edit=True)
+    for twin in (copy.copy(cut), copy.deepcopy(cut), pickle.loads(pickle.dumps(cut))):
+        assert twin.edit is True and twin.limit == 1234
+
+
 def test_the_brief_states_the_overall_size_the_request_gave():
     spec = AssemblySpec(
         volume=BuildVolume(width=210.0, depth=200.0, height=195.0),
