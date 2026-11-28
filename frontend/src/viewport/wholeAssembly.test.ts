@@ -196,3 +196,38 @@ describe("assemblyParts", () => {
     expect(disposed).toEqual(made);
   });
 });
+
+/** Every geometry a part's meshes draw. */
+function geometries(object: THREE.Object3D): Set<THREE.BufferGeometry> {
+  const found = new Set<THREE.BufferGeometry>();
+  object.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh) found.add((o as THREE.Mesh).geometry);
+  });
+  return found;
+}
+
+describe("a solid placed more than once", () => {
+  // One solid at two places, as the writer places it: two nodes, two meshes,
+  // the same accessors. The loader hands both the same geometry, and so should
+  // the weld, rather than a welded copy each.
+  const bolt = box([0, 0, 0], 1, 3);
+  const PLACED: GlbNode[] = [
+    { name: "plate", primitives: box([0, 0, 0], 4) },
+    { name: "bolt_a", translation: [3, 0, 0], color: RED, primitives: bolt },
+    { name: "bolt_b", translation: [-3, 0, 0], primitives: bolt },
+  ];
+
+  it("is welded once and drawn from one geometry at every place", async () => {
+    const owned = assemblyParts(await parseGlb(encodeGlb(PLACED)), 3)!;
+    const [plate, a, b] = owned.objects.map(geometries);
+    expect(a.size).toBe(1);
+    expect([...b][0]).toBe([...a][0]);
+    expect([...plate].some((g) => a.has(g))).toBe(false);
+  });
+
+  it("still stands at each of its places", async () => {
+    const owned = assemblyParts(await parseGlb(encodeGlb(PLACED)), 3)!;
+    expect(worldBox(owned.objects[1]).getCenter(new THREE.Vector3()).x).toBeCloseTo(3, 6);
+    expect(worldBox(owned.objects[2]).getCenter(new THREE.Vector3()).x).toBeCloseTo(-3, 6);
+  });
+});
