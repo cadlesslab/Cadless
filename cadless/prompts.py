@@ -35,6 +35,7 @@ from cadless.llm.types import (
 )
 from cadless.params import extract_params
 from cadless.printer_profile import AssemblySpec, fmt, requested_phrase
+from cadless.script_patch import BLOCK_START, PatchError, apply_blocks, parse_blocks
 from cadless.system_prompt import SYSTEM_PROMPT
 
 if TYPE_CHECKING:
@@ -123,6 +124,26 @@ class CutOffScript(str):
         )
 
 
+class PatchFailed(str):
+    """An edit whose search-and-replace blocks did not apply to the script shown.
+
+    It *is* the script the blocks were written against, unchanged, so whatever
+    carries code -- the attempt record, the next repair's prompt, a transcript --
+    holds a whole script and never the reply's patch text. The pipeline fails it
+    on ``reason`` before it can run, so it never becomes the current version.
+    """
+
+    reason: str
+
+    def __new__(cls, script: str, *, reason: str) -> PatchFailed:
+        self = super().__new__(cls, script)
+        self.reason = reason
+        return self
+
+    def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, str]]:
+        return (str(self),), {"reason": self.reason}
+
+
 #: Asked for only on a turn that carries a picture, so a text-only codegen prompt
 #: is byte-for-byte what it always was.
 #:
@@ -191,7 +212,11 @@ def build_user_message(intent: str, grounding: str | None = None) -> str:
 
 
 def build_refinement_message(
-    intent: str, prior_code: str, assembly: AssemblySpec | None = None
+    intent: str,
+    prior_code: str,
+    assembly: AssemblySpec | None = None,
+    *,
+    patches: bool = False,
 ) -> str:
     """Message that asks the model to edit an existing script to satisfy a change.
 
@@ -208,6 +233,9 @@ def build_refinement_message(
     does in :func:`build_repair_message`. An edit to an assembly is closed by a
     line that keeps its joints and their clearance; any other edit by
     ``RESULT_SHAPE``, which leaves the split to the model.
+
+    ``patches`` asks for the change as search-and-replace blocks instead of the
+    whole script; without it the message is the one this builder always sent.
     """
     keeps = (
         f"still assign the model to `result`: {RESULT_SHAPE}"
@@ -231,9 +259,37 @@ def build_refinement_message(
         f"Preserve the existing complexity.\n"
         f"- For a pure dimensional change, prefer editing the value in the existing "
         f"`params` block and keep that block in sync with the geometry.\n\n"
-        f"Return the FULL updated script (code only) — the original with just your "
-        f"targeted edit applied — and {keeps}. The "
-        f"output should differ from the input by a small diff."
+        + (
+            _patch_instruction(f"The edited script must {keeps}.", "change")
+            if patches
+            else (
+                f"Return the FULL updated script (code only) — the original with just "
+                f"your targeted edit applied — and {keeps}. The "
+                f"output should differ from the input by a small diff."
+            )
+        )
+    )
+
+
+def _patch_instruction(keeps: str, what: str) -> str:
+    """The closing instruction that asks for search-and-replace blocks.
+
+    The whole script stays an accepted answer, because a change that rewrites
+    most of a script is shorter written out than quoted line by line.
+    """
+    return (
+        f"Return ONLY the lines your {what} touches, as one or more blocks in exactly "
+        f"this form:\n\n"
+        f"{BLOCK_START}\n"
+        f"<lines copied from the script above, exactly, indentation included>\n"
+        f"=======\n"
+        f"<the lines that replace them>\n"
+        f">>>>>>> REPLACE\n\n"
+        f"Each SEARCH part must match the script exactly once, so include enough "
+        f"surrounding lines to make it unique; blocks must not overlap, and each is "
+        f"applied to the script above as it stands. {keeps} If the {what} touches "
+        f"most of the script, return the FULL updated script in a ```python fence "
+        f"instead."
     )
 
 
@@ -259,6 +315,8 @@ def build_repair_message(
     error: str,
     context: RepairContext | None = None,
     assembly: AssemblySpec | None = None,
+    *,
+    patches: bool = False,
 ) -> str:
     """Message that asks the model to fix code that failed to validate/execute.
 
@@ -278,6 +336,9 @@ def build_repair_message(
     is framed. Applying them here as well would give the one builder that takes a
     spec two jobs the others do not have, and a caller that then framed it like
     its siblings -- the obvious change to make -- would send the rules twice.
+
+    ``patches`` asks for the fix as search-and-replace blocks, as it does in
+    :func:`build_refinement_message`.
     """
     failure = _format_failure(error, context)
     keeps = (
@@ -293,8 +354,14 @@ def build_repair_message(
         f"Request: {intent}\n\n"
         f"```python\n{previous_code.strip()}\n```\n\n"
         f"It failed with this error:\n{failure}\n\n"
-        f"Return a corrected full script (code only) that fixes the error and still "
-        f"{keeps}."
+        + (
+            _patch_instruction(f"The fixed script must still {keeps}.", "fix")
+            if patches
+            else (
+                f"Return a corrected full script (code only) that fixes the error and "
+                f"still {keeps}."
+            )
+        )
     )
     return message
 
@@ -720,9 +787,11 @@ class CodeGenerator:
         split, so it is framed by the constraints alone -- see
         :func:`_assembly_edit_rules`.
         """
+        patches = _asks_for_patches(prior_code)
         user = _with_assembly_edit_instruction(
             _with_reference_instruction(
-                build_refinement_message(intent, prior_code, assembly), images
+                build_refinement_message(intent, prior_code, assembly, patches=patches),
+                images,
             ),
             assembly,
         )
@@ -730,7 +799,7 @@ class CodeGenerator:
             user, None, None, images, max_tokens=_edit_cap(prior_code, assembly)
         )
         _emit_reading(text, images, on_reading)
-        return _script(text, cut_off, limit, edit=True)
+        return _edited(text, cut_off, limit, prior_code, patches)
 
     def repair(
         self,
@@ -769,17 +838,21 @@ class CodeGenerator:
         sent -- a caller that does know is expected to say so rather than lean
         on it.
         """
+        patches = _asks_for_patches(previous_code)
         frame = _with_assembly_instruction if may_resplit else _with_assembly_edit_instruction
         user = frame(
             _with_reference_instruction(
-                build_repair_message(intent, previous_code, error, context, assembly), images
+                build_repair_message(
+                    intent, previous_code, error, context, assembly, patches=patches
+                ),
+                images,
             ),
             assembly,
         )
         text, cut_off, limit = self._complete(
             user, None, None, images, max_tokens=_edit_cap(previous_code, assembly)
         )
-        return _script(text, cut_off, limit, edit=True)
+        return _edited(text, cut_off, limit, previous_code, patches)
 
 
 def _turn_cap(assembly: AssemblySpec | None) -> int | None:
@@ -820,6 +893,38 @@ def _edit_cap(script: str, assembly: AssemblySpec | None) -> int | None:
         need = math.ceil(math.ceil(len(script) / 3) * 1.25) + 1024
     cap = min(need, settings.edit_max_tokens)
     return cap if cap > floor else today
+
+
+def _asks_for_patches(shown: str) -> bool:
+    """Whether an edit of ``shown`` asks for search-and-replace blocks.
+
+    Never against a cut-off reply: a fragment is not a script to quote lines
+    from, and a reply cut while writing blocks is retried as a whole script.
+    """
+    return settings.edit_patches_enabled and not isinstance(shown, CutOffScript)
+
+
+def _edited(text: str, cut_off: bool, limit: int | None, shown: str, patches: bool) -> str:
+    """The script an edit of ``shown`` produced.
+
+    Blocks are applied here, so every caller still receives a whole script. A
+    reply cut while writing blocks fails whole rather than half-applied, and
+    blocks that do not apply fail with their reason; both carry ``shown``. A
+    reply that wrote the whole script out is taken as it always was.
+    """
+    if patches:
+        if cut_off and BLOCK_START in text:
+            return CutOffScript(shown, limit=limit, edit=True)
+        blocks = parse_blocks(text)
+        if blocks:
+            try:
+                return apply_blocks(shown, blocks).strip() + "\n"
+            except PatchError as exc:
+                return PatchFailed(
+                    shown,
+                    reason=f"the reply's search-and-replace blocks could not be applied: {exc}",
+                )
+    return _script(text, cut_off, limit, edit=True)
 
 
 def _script(text: str, cut_off: bool, limit: int | None, *, edit: bool = False) -> str:

@@ -11,6 +11,7 @@ from cadless.prompts import (
     REFERENCE_IMAGE_INSTRUCTION,
     CodeGenerator,
     CutOffScript,
+    PatchFailed,
     _assembly_edit_rules,
     _assembly_rules,
     build_refinement_message,
@@ -1270,3 +1271,85 @@ def test_a_brief_without_a_size_names_none():
     assert "Keep every dimension the request gives. Never shrink" in _assembly_rules(spec)
     assert "mm overall" not in _assembly_rules(spec)
     assert "overall size as" not in _assembly_edit_rules(spec)
+
+
+# --- an edit returned as search-and-replace blocks --------------------------------
+
+_SHOWN = "from build123d import *\nleg = Box(4, 4, 70)\nresult = leg\n"
+_BLOCK = "<<<<<<< SEARCH\nleg = Box(4, 4, 70)\n=======\nleg = Box(4, 4, 90)\n>>>>>>> REPLACE\n"
+
+
+def _edit(gen, how, shown=_SHOWN):
+    if how == "refine":
+        return gen.refine("longer legs", shown)
+    return gen.repair("a table", shown, "validation: boom")
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_with_patches_off_an_edit_asks_for_the_whole_script(how):
+    fake = _FakeProvider(_OK)
+    _edit(CodeGenerator(provider=fake), how)
+    assert "<<<<<<< SEARCH" not in fake.last[1]
+    assert "FULL" in fake.last[1] or "full script" in fake.last[1]
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_with_patches_on_an_edit_asks_for_blocks(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_OK)
+    _edit(CodeGenerator(provider=fake), how)
+    assert "<<<<<<< SEARCH" in fake.last[1]
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_the_blocks_a_reply_returns_are_applied_to_the_script_shown(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(f"Longer legs.\n\n{_BLOCK}")
+    code = _edit(CodeGenerator(provider=fake), how)
+    assert code == _SHOWN.replace("70)", "90)")
+    assert "<<<<<<<" not in code
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_blocks_that_do_not_apply_carry_the_script_shown_and_why(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    fake = _FakeProvider(wrong)
+    code = _edit(CodeGenerator(provider=fake), how)
+    assert isinstance(code, PatchFailed)
+    assert code == _SHOWN
+    assert "could not be applied" in code.reason and "does not appear" in code.reason
+
+
+def test_a_reply_cut_while_writing_blocks_fails_whole(monkeypatch):
+    # Half the blocks would be an edit nobody asked for; the cut carries the
+    # script shown, so the next repair sees a whole script to rewrite.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_BLOCK + "<<<<<<< SEARCH\nresult = le", stop_reason=StopReason.MAX_TOKENS)
+    code = CodeGenerator(provider=fake).refine("longer legs", _SHOWN)
+    assert isinstance(code, CutOffScript)
+    assert code == _SHOWN and code.edit is True
+
+
+def test_a_whole_script_is_still_taken_with_patches_on(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider("```python\nresult = Box(9, 9, 9)\n```")
+    assert CodeGenerator(provider=fake).refine("redo it", _SHOWN) == "result = Box(9, 9, 9)\n"
+
+
+def test_a_repair_of_a_cut_fragment_asks_for_the_whole_script(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_OK)
+    cut = CutOffScript("from build123d import *\nresult = Box(", limit=2000)
+    CodeGenerator(provider=fake).repair("a table", cut, "validation: cut off")
+    assert "<<<<<<< SEARCH" not in fake.last[1]
+
+
+def test_a_failed_patch_survives_a_copy_with_its_reason():
+    import copy
+    import pickle
+
+    failed = PatchFailed(_SHOWN, reason="block 1 does not appear")
+    for twin in (copy.copy(failed), copy.deepcopy(failed), pickle.loads(pickle.dumps(failed))):
+        assert isinstance(twin, PatchFailed)
+        assert twin == _SHOWN and twin.reason == "block 1 does not appear"
