@@ -1072,16 +1072,16 @@ def test_a_reply_cut_at_the_token_limit_comes_back_saying_so(how):
     assert "cut off" in code.reason
 
 
-def test_a_cut_script_survives_a_copy_with_its_limit():
+def test_a_cut_script_survives_a_copy_with_its_limit_and_whether_it_was_an_edit():
     # An attempt record is copied by the eval harness; ``str`` alone would
     # hand a copy only the text.
     import copy
     import pickle
 
-    cut = CutOffScript("result = Box(", limit=1234)
+    cut = CutOffScript("result = Box(", limit=1234, edit=True)
     for twin in (copy.copy(cut), copy.deepcopy(cut), pickle.loads(pickle.dumps(cut))):
         assert isinstance(twin, CutOffScript)
-        assert twin == cut and twin.limit == 1234
+        assert twin == cut and twin.limit == 1234 and twin.edit is True
 
 
 @pytest.mark.parametrize("how", ["generate", "refine", "repair"])
@@ -1113,12 +1113,21 @@ def test_an_assembly_turn_asks_for_its_own_token_cap(how, monkeypatch):
 
 # --- the cap an edit or a repair asks for ---------------------------------------
 
-_LONG = "x" * 30_000  # ceil(30,000 / 3) x 1.25 + 1,024 = 13,524
+_LONG = "x" * 30_001  # ceil(ceil(30,001 / 3) x 1.25) + 1,024 = 13,526
 _OK = "```python\nresult = Box(1,1,1)\n```"
 
 
+@pytest.fixture
+def caps(monkeypatch):
+    """The caps the expectations below are worked out from, set here rather
+    than leaned on, so a changed default fails no behaviour test."""
+    monkeypatch.setattr(settings, "bedrock_max_tokens", 2000)
+    monkeypatch.setattr(settings, "assembly_max_tokens", 6000)
+    monkeypatch.setattr(settings, "edit_max_tokens", 16_000)
+
+
 @pytest.mark.parametrize("how", ["refine", "repair"])
-def test_an_edit_of_a_long_script_asks_for_a_cap_that_fits_it(how):
+def test_an_edit_of_a_long_script_asks_for_a_cap_that_fits_it(how, caps):
     # The reply must hold the whole script again, so the cap follows the script
     # shown rather than the one sized for writing a part from nothing.
     fake = _FakeProvider(_OK)
@@ -1127,25 +1136,24 @@ def test_an_edit_of_a_long_script_asks_for_a_cap_that_fits_it(how):
         gen.refine("taller", _LONG)
     else:
         gen.repair("a bookshelf", _LONG, "validation: boom")
-    assert fake.last_params.max_tokens == 13_524
+    assert fake.last_params.max_tokens == 13_526
 
 
 @pytest.mark.parametrize("how", ["refine", "repair"])
-def test_an_edit_of_a_long_assembly_script_also_asks_for_the_fitted_cap(how, monkeypatch):
-    monkeypatch.setattr(settings, "assembly_max_tokens", 5000)
+def test_an_edit_of_a_long_assembly_script_also_asks_for_the_fitted_cap(how, caps):
     fake = _FakeProvider(_OK)
     gen = CodeGenerator(provider=fake)
     if how == "refine":
         gen.refine("taller", _LONG, assembly=_SPEC)
     else:
         gen.repair("a bookshelf", _LONG, "validation: boom", assembly=_SPEC)
-    assert fake.last_params.max_tokens == 13_524
+    assert fake.last_params.max_tokens == 13_526
 
 
 @pytest.mark.parametrize(
     ("assembly", "expected"), [(None, None), (_SPEC, 6000)], ids=["plain", "assembly"]
 )
-def test_the_edit_ceiling_never_lowers_today_s_cap(assembly, expected, monkeypatch):
+def test_the_edit_ceiling_never_lowers_today_s_cap(assembly, expected, caps, monkeypatch):
     # Set below what a call already asks for, the ceiling would shrink every
     # edit; today's cap wins and the request is exactly today's.
     monkeypatch.setattr(settings, "edit_max_tokens", 1000)
@@ -1154,15 +1162,24 @@ def test_the_edit_ceiling_never_lowers_today_s_cap(assembly, expected, monkeypat
     assert fake.last_params.max_tokens == expected
 
 
-def test_the_edit_cap_stops_at_its_ceiling(monkeypatch):
+def test_the_edit_cap_stops_at_its_ceiling(caps, monkeypatch):
     monkeypatch.setattr(settings, "edit_max_tokens", 9000)
     fake = _FakeProvider(_OK)
     CodeGenerator(provider=fake).refine("taller", _LONG)
     assert fake.last_params.max_tokens == 9000
 
 
+def test_a_ceiling_at_the_plain_cap_leaves_the_provider_its_default(caps, monkeypatch):
+    # Raised to no more than the plain cap is not raised at all: the request
+    # stays today's, with no cap named.
+    monkeypatch.setattr(settings, "edit_max_tokens", 2000)
+    fake = _FakeProvider(_OK)
+    CodeGenerator(provider=fake).refine("taller", _LONG)
+    assert fake.last_params.max_tokens is None
+
+
 @pytest.mark.parametrize(("limit", "expected"), [(6000, 12_000), (9000, 16_000), (None, 4000)])
-def test_a_repair_after_a_cut_reply_doubles_the_cap_it_was_cut_at(limit, expected):
+def test_a_repair_after_a_cut_reply_doubles_the_cap_it_was_cut_at(limit, expected, caps):
     # The fragment the cut left would size the cap below the script it was
     # meant to be; twice the cap it stopped at, up to the ceiling, does not.
     # A cut at the provider's default is a cut at the plain cap.
@@ -1172,7 +1189,7 @@ def test_a_repair_after_a_cut_reply_doubles_the_cap_it_was_cut_at(limit, expecte
     assert fake.last_params.max_tokens == expected
 
 
-def test_generation_keeps_today_s_cap_however_long_the_request():
+def test_generation_keeps_today_s_cap_however_long_the_request(caps):
     fake = _FakeProvider(_OK)
     CodeGenerator(provider=fake).generate("a bookshelf " * 3000)
     assert fake.last_params.max_tokens is None
@@ -1184,25 +1201,22 @@ def test_a_cut_edit_asks_for_the_whole_script_again_not_a_shorter_one(how):
     # drop are the ones the request did not ask to change.
     fake = _FakeProvider(_CUT, stop_reason=StopReason.MAX_TOKENS)
     code = _call(CodeGenerator(provider=fake), how)
-    assert code.edit is True
     assert "shorter" not in code.reason
     assert "whole script" in code.reason
+
+
+def test_an_edit_cut_at_the_ceiling_is_asked_to_write_it_more_compactly(caps):
+    # No larger cap is left to ask for, and the same request would be cut at
+    # the same place.
+    cut = CutOffScript("result = Box(", limit=16_000, edit=True)
+    assert "more compactly" in cut.reason and "whole script" in cut.reason
+    assert "more compactly" not in CutOffScript("result = Box(", limit=12_000, edit=True).reason
 
 
 def test_a_cut_generation_still_asks_for_a_shorter_script():
     fake = _FakeProvider(_CUT, stop_reason=StopReason.MAX_TOKENS)
     code = CodeGenerator(provider=fake).generate("a bookshelf")
-    assert code.edit is False
     assert "shorter" in code.reason
-
-
-def test_a_cut_edit_survives_a_copy_as_an_edit():
-    import copy
-    import pickle
-
-    cut = CutOffScript("result = Box(", limit=1234, edit=True)
-    for twin in (copy.copy(cut), copy.deepcopy(cut), pickle.loads(pickle.dumps(cut))):
-        assert twin.edit is True and twin.limit == 1234
 
 
 def test_the_brief_states_the_overall_size_the_request_gave():

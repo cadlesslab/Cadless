@@ -182,7 +182,16 @@ _TIER_B_FIELDS: dict[str, str] = {
 _TUNING_FIELDS.update(_TIER_B_FIELDS)
 _SETTINGS_ATTR.update({field: field for field in _TIER_B_FIELDS})
 _BOOL_FIELDS |= {"vlm_critique_enabled", "forge_enabled", "assembly_enabled"}
-_INT_FIELDS |= {"vlm_critique_view_count", "assembly_max_tokens", "edit_max_tokens"}
+_INT_FIELDS |= {
+    "vlm_critique_view_count",
+    "assembly_max_tokens",
+    "edit_max_tokens",
+    "bedrock_max_tokens",
+    "repair_max_attempts",
+    "forge_candidate_count",
+    "forge_min_n",
+    "forge_max_n",
+}
 # What each gated knob was set to when this process started — the environment's
 # value where one was pinned, the shipped default otherwise. Read once, here,
 # for the same reason the gate itself is: a saved value must not be able to move

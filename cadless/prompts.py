@@ -82,7 +82,10 @@ class CutOffScript(str):
     rather than a script written from nothing. The advice differs: a fresh
     script can be made shorter, but an edit that drops what it was not asked to
     change has lost the user's model, so a cut edit is asked for the whole
-    script again -- under the larger cap the next repair sizes from this one.
+    script again, under up to twice the cap this one stopped at. A cut at
+    ``edit_max_tokens`` has no larger cap left to ask for, and asking for the
+    same again would be cut at the same place, so it is asked to write the
+    whole script more compactly instead.
     """
 
     limit: int | None
@@ -95,7 +98,8 @@ class CutOffScript(str):
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, int | None]]:
-        # ``str`` hands copy and pickle only the text; ``limit`` has to travel too.
+        # ``__new__`` requires ``limit``; ``edit`` has a default and comes back
+        # with the instance's ``__dict__``, as copy and pickle restore it.
         return (str(self),), {"limit": self.limit}
 
     @property
@@ -103,6 +107,12 @@ class CutOffScript(str):
         """Why the script cannot be run, worded for the repair prompt."""
         where = f"the {self.limit}-token output limit" if self.limit else "its output-token limit"
         cut = f"the reply was cut off at {where} before the script ended; "
+        if self.edit and self.limit is not None and self.limit >= settings.edit_max_tokens:
+            return cut + (
+                "that is the most an edit may ask for, so write the whole script again more "
+                "compactly, with fewer helper functions and comments, keeping every part the "
+                "request did not ask to change"
+            )
         if self.edit:
             return cut + (
                 "write the whole script again, keeping every part the request did not ask to change"
@@ -792,10 +802,15 @@ def _edit_cap(script: str, assembly: AssemblySpec | None) -> int | None:
     sizing from it would cut the next reply at the same place; twice the cap
     it stopped at is asked for instead.
 
-    Never more than ``edit_max_tokens``, which is what stops a runaway reply.
-    Where the result is no larger than the cap the call asks for today, today's
-    request is sent unchanged -- ``None`` included, so a short edit through a
-    plugin provider still gets that provider's own default.
+    The raise stops at ``edit_max_tokens``, which is what stops a runaway
+    reply, and the request is never less than today's: where the result is no
+    larger than the cap the call asks for today, today's request is sent
+    unchanged, ``None`` included. A plain call's cap is ``None``, the provider's
+    default, which this module cannot see; ``bedrock_max_tokens``, the default
+    the bundled adapters fill in, stands in for it when deciding whether an
+    edit needs more. So a short edit sends exactly what it sends today whatever
+    the provider, and a longer one names a cap sized from its script, which a
+    provider whose own default is larger than that would not have needed.
     """
     today = _turn_cap(assembly)
     floor = today or settings.bedrock_max_tokens

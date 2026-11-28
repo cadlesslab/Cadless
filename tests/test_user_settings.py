@@ -591,8 +591,8 @@ def test_the_assembly_token_cap_is_a_gated_budget_like_the_plain_one():
 
 def test_the_edit_token_cap_is_a_gated_budget_like_the_others(monkeypatch):
     # The ceiling refine and repair size their cap under: lowerable without the
-    # gate, a raise past the launch baseline refused, and a cap of nothing or
-    # past what any bundled model writes refused even with the gate open.
+    # gate, a raise past the launch baseline refused, and a value outside the
+    # accepted range refused even with the gate open.
     user_settings.save({"edit_max_tokens": 8000})
     assert settings.edit_max_tokens == 8000
     with pytest.raises(ValueError, match="CADLESS_SETTINGS_ADVANCED"):
@@ -602,6 +602,28 @@ def test_the_edit_token_cap_is_a_gated_budget_like_the_others(monkeypatch):
         with pytest.raises(ValueError, match="outside the accepted range"):
             user_settings.save({"edit_max_tokens": wrong})
     assert settings.edit_max_tokens == 8000
+
+
+_WHOLE_NUMBER_KNOBS = sorted(
+    field
+    for field in user_settings._TUNING_FIELDS
+    if type(getattr(settings, user_settings._SETTINGS_ATTR.get(field, field))) is int
+)
+
+
+@pytest.mark.parametrize("field", _WHOLE_NUMBER_KNOBS)
+def test_a_whole_number_knob_refuses_a_fraction(field, monkeypatch):
+    # Stored, a fraction would reach code that counts with it and raise there,
+    # mid-turn, rather than here.
+    monkeypatch.setattr(user_settings, "_ADVANCED_ENABLED", True)
+    with pytest.raises(ValueError, match="must be a whole number"):
+        user_settings.save({field: 2.5})
+
+
+def test_the_whole_number_knobs_include_every_count_and_cap():
+    assert {"edit_max_tokens", "bedrock_max_tokens", "repair_max_attempts", "forge_max_n"} <= set(
+        _WHOLE_NUMBER_KNOBS
+    )
 
 
 @pytest.mark.parametrize(
