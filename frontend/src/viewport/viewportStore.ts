@@ -8,6 +8,7 @@ import { useSyncExternalStore } from "react";
 
 import { nextJoint } from "./assemblyMotion";
 import type { ViewName } from "./math";
+import type { PartTreeNode } from "./partTree";
 
 export type Projection = "perspective" | "orthographic";
 export type DisplayMode = "shaded" | "wireframe" | "xray";
@@ -58,6 +59,7 @@ export interface ViewportState {
   hiddenParts: number[]; // not drawn
   highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
   selectedPart: number | null; // picked in the viewport or the list, until another is
+  partTree: PartTreeNode[] | null; // the parts as the drawn file groups them; null for a flat list
 }
 
 /** No parts: one list, so an unchanged "none" never reads as a change. */
@@ -82,6 +84,7 @@ const initial: ViewportState = {
   hiddenParts: [],
   highlightedParts: NONE,
   selectedPart: null,
+  partTree: null,
 };
 
 type Listener = () => void;
@@ -211,6 +214,9 @@ export class ViewportStore {
   }
   selectPart(part: number | null) {
     if (this.state.selectedPart !== part) this.set({ selectedPart: part });
+  }
+  setPartTree(partTree: PartTreeNode[] | null) {
+    if (this.state.partTree !== partTree) this.set({ partTree });
   }
   /** Forget what was hidden, picked out and selected. Each names parts by
    * ordinal, and the same ordinal on another model is another part. */

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { PartRef, Version } from "../api";
@@ -24,6 +24,7 @@ function version(): Version {
 afterEach(() => {
   viewportStore.resetParts();
   viewportStore.clearPreview();
+  viewportStore.setPartTree(null);
 });
 
 describe("PartList", () => {
@@ -91,5 +92,79 @@ describe("PartList", () => {
     const whole = { ...version(), artifacts: [{ kind: "glb", bytes: 1, part: 0 }] } as Version;
     const { container } = render(<PartList version={whole} />);
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe("PartList drawn from a file that groups its parts", () => {
+  // chassis, and a body group holding shell and wheel_fl.
+  const TREE = [
+    { name: "chassis", parts: [0], children: [] },
+    {
+      name: "body",
+      parts: [1, 2],
+      children: [
+        { name: "shell", parts: [1], children: [] },
+        { name: "wheel_fl", parts: [2], children: [] },
+      ],
+    },
+  ];
+
+  it("lists the parts inside their group", () => {
+    viewportStore.setPartTree(TREE);
+    render(<PartList version={version()} />);
+    const body = screen.getByRole("checkbox", { name: "body" }).closest("li")!;
+    expect(within(body).getAllByRole("checkbox").map((c) => c.closest("label")!.textContent)).toEqual([
+      "body",
+      "shell",
+      "wheel_fl",
+    ]);
+  });
+
+  it("hides every part of a group when its row is unticked, and shows them again", () => {
+    viewportStore.setPartTree(TREE);
+    render(<PartList version={version()} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "body" }));
+    expect(viewportStore.get().hiddenParts).toEqual([1, 2]);
+    fireEvent.click(screen.getByRole("checkbox", { name: "body" }));
+    expect(viewportStore.get().hiddenParts).toEqual([]);
+  });
+
+  it("shows a group with some of its parts hidden as neither ticked nor unticked", () => {
+    viewportStore.setPartTree(TREE);
+    render(<PartList version={version()} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "shell" }));
+    const body = screen.getByRole("checkbox", { name: "body" }) as HTMLInputElement;
+    expect(body.indeterminate).toBe(true);
+    // As a browser ticks an indeterminate box: everything below it shown.
+    fireEvent.click(body);
+    expect(viewportStore.get().hiddenParts).toEqual([]);
+  });
+
+  it("picks out every part of a group pointed at", () => {
+    viewportStore.setPartTree(TREE);
+    render(<PartList version={version()} />);
+    const row = screen.getByRole("checkbox", { name: "body" }).closest("label")!;
+    fireEvent.mouseEnter(row);
+    expect(viewportStore.get().highlightedParts).toEqual([1, 2]);
+    fireEvent.mouseLeave(row);
+    expect(viewportStore.get().highlightedParts).toEqual([]);
+  });
+
+  it("lists parts drawn from one solid as one row of them all", () => {
+    viewportStore.setPartTree([
+      { name: "chassis", parts: [0], children: [] },
+      { name: "wheel", parts: [1, 2], children: [] },
+    ]);
+    render(<PartList version={version()} />);
+    expect(screen.getByRole("checkbox", { name: "wheel × 2" })).toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: "wheel × 2" }));
+    expect(viewportStore.get().hiddenParts).toEqual([1, 2]);
+  });
+
+  it("keeps the flat list for a tree that does not list this version's parts", () => {
+    viewportStore.setPartTree([{ name: "other", parts: [0, 9], children: [{ name: "x", parts: [0, 9], children: [] }] }]);
+    render(<PartList version={version()} />);
+    expect(screen.queryByRole("checkbox", { name: "other" })).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
   });
 });
