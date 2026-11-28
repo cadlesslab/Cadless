@@ -6,8 +6,10 @@ import { useGLTF } from "@react-three/drei";
 import { type ReactNode, useCallback, useEffect, useMemo } from "react";
 import type * as THREE from "three";
 
+import { partTree } from "./partTree";
+import { viewportStore } from "./viewportStore";
 import { weldModel } from "./weld";
-import { assemblyParts } from "./wholeAssembly";
+import { assemblyParts, partNodes } from "./wholeAssembly";
 
 function Model({ url }: { url: string }) {
   const gltf = useGLTF(url);
@@ -72,6 +74,17 @@ function WholeAssembly({
   // Apart, so the materials go with the parts they belong to and not with a
   // change in who is told about a file that would not do.
   useEffect(() => () => owned?.dispose(), [owned]);
+  // The part list shows the file's groups while the file is what is drawn, and
+  // goes back to a flat list when it is not.
+  const ordinals = JSON.stringify(parts);
+  const tree = useMemo(() => {
+    const nodes = owned ? partTree(gltf.scene, partNodes(gltf), JSON.parse(ordinals) as number[]) : null;
+    return nodes ? { url, nodes } : null;
+  }, [owned, gltf, ordinals, url]);
+  useEffect(() => {
+    viewportStore.setPartTree(tree);
+    return () => viewportStore.setPartTree(null);
+  }, [tree]);
   useEffect(() => {
     if (!owned) onUnusable?.();
   }, [owned, onUnusable]);

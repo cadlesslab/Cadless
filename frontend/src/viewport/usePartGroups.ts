@@ -29,8 +29,7 @@ export function usePartGroups(
   const onPartGroup = useCallback((part: number, group: THREE.Group | null) => {
     if (group) {
       partGroups.current.set(part, group);
-      const { hiddenParts, highlightedPart } = viewportStore.get();
-      showPart(group, part, hiddenParts, highlightedPart, highlight.current);
+      showPart(group, part, viewportStore.get(), highlight.current);
     } else {
       const gone = partGroups.current.get(part);
       // Put back as loaded: a part drawn from its own file is lit on the loaded

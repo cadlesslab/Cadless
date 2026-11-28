@@ -175,10 +175,10 @@ describe("ViewportStore", () => {
 
   it("hides a part and shows it again, by ordinal", () => {
     const s = new ViewportStore();
-    s.togglePart(2);
-    s.togglePart(0);
+    s.setPartsHidden([2], true);
+    s.setPartsHidden([0], true);
     expect(s.get().hiddenParts).toEqual([2, 0]);
-    s.togglePart(2);
+    s.setPartsHidden([2], false);
     expect(s.get().hiddenParts).toEqual([0]);
     s.showAllParts();
     expect(s.get().hiddenParts).toEqual([]);
@@ -186,10 +186,31 @@ describe("ViewportStore", () => {
 
   it("forgets what was hidden and picked out when told the parts are others", () => {
     const s = new ViewportStore();
-    s.togglePart(1);
+    s.setPartsHidden([1], true);
     s.highlightPart(1);
+    s.selectPart(1);
     s.resetParts();
-    expect(s.get()).toMatchObject({ hiddenParts: [], highlightedPart: null });
+    expect(s.get()).toMatchObject({ hiddenParts: [], highlightedParts: [], selectedPart: null });
+  });
+
+  it("hides every part of a group at once, and shows them again", () => {
+    const s = new ViewportStore();
+    s.setPartsHidden([0], true);
+    s.setPartsHidden([1, 2], true);
+    expect(s.get().hiddenParts).toEqual([0, 1, 2]);
+    s.setPartsHidden([0, 1], false);
+    expect(s.get().hiddenParts).toEqual([2]);
+  });
+
+  it("tells nobody when the group picked out has not changed", () => {
+    const s = new ViewportStore();
+    s.highlightParts([1, 2]);
+    let calls = 0;
+    s.subscribe(() => calls++);
+    s.highlightParts([1, 2]);
+    s.highlightPart(null);
+    s.highlightPart(null);
+    expect(calls).toBe(1);
   });
 
   it("tells nobody when the part picked out has not changed", () => {

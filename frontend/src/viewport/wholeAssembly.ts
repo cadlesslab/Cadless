@@ -13,7 +13,7 @@
  * parsed file. */
 import * as THREE from "three";
 
-import { weldModel } from "./weld";
+import { type WeldCache, weldModel } from "./weld";
 
 /** What is read of a loaded file. Spelled out rather than taken from a loader's
  * own type: the viewport's loader and the tests' come from different builds of
@@ -41,8 +41,10 @@ export function partNodes(gltf: Loaded): THREE.Object3D[] {
  *
  * Welded one part at a time rather than as a whole file: welding merges sibling
  * meshes that share a material, and two parts of one colour side by side in the
- * file are exactly that. Null when a part holds another, which part order has
- * no way to describe. */
+ * file are exactly that. Through one cache, though, so a solid the file keeps
+ * as one set of accessors at several places is welded once and every place
+ * draws the same geometry. Null when a part holds another, which part order
+ * has no way to describe. */
 function lift(gltf: Loaded, nodes: THREE.Object3D[]): THREE.Object3D[] | null {
   const isPart = new Set(nodes);
   for (const node of nodes) {
@@ -54,13 +56,14 @@ function lift(gltf: Loaded, nodes: THREE.Object3D[]): THREE.Object3D[] | null {
   }
   gltf.scene.updateMatrixWorld(true);
   const toScene = gltf.scene.matrixWorld.clone().invert();
+  const welded: WeldCache = new Map();
   return nodes.map((node) => {
     const part = node.clone(true);
     // The matrix as it is rather than taken apart into a position, a rotation
     // and a scale, which a chain of transforms cannot always be.
     part.matrix.multiplyMatrices(toScene, node.matrixWorld);
     part.matrixAutoUpdate = false;
-    weldModel(part);
+    weldModel(part, undefined, welded);
     return part;
   });
 }

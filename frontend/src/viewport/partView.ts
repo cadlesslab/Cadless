@@ -1,4 +1,5 @@
-/** Each part drawn as the part list says: shown or hidden, picked out or not.
+/** Each part drawn as the store says: shown or hidden, and lit while it is
+ * picked out from the part list or selected in the viewport.
  *
  * Applied to the group each part is drawn in, so it works the same whether the
  * parts came from one whole-assembly file or a file each. Picking a part out
@@ -38,16 +39,19 @@ function light(root: THREE.Object3D, color: THREE.Color | null): void {
   });
 }
 
-/** Show or hide part `part`, and light it when it is the one picked out. */
-export function showPart(
-  group: THREE.Object3D,
-  part: number,
-  hidden: readonly number[],
-  highlighted: number | null,
-  color: THREE.Color,
-): void {
-  group.visible = !hidden.includes(part);
-  light(group, part === highlighted ? color : null);
+/** What the parts are drawn as: which are hidden, which are picked out, and
+ * which one is selected. */
+export interface PartViewState {
+  hiddenParts: readonly number[];
+  highlightedParts: readonly number[];
+  selectedPart: number | null;
+}
+
+/** Show or hide part `part`, and light it while it is picked out or selected. */
+export function showPart(group: THREE.Object3D, part: number, view: PartViewState, color: THREE.Color): void {
+  group.visible = !view.hiddenParts.includes(part);
+  const lit = view.selectedPart === part || view.highlightedParts.includes(part);
+  light(group, lit ? color : null);
 }
 
 /** Put a part back as it was loaded: shown, and not picked out. */
@@ -59,21 +63,26 @@ export function restorePart(group: THREE.Object3D): void {
 /** Keep every part in `groups` as the store says, from now until the returned
  * function is called.
  *
- * Applied only when what is hidden or picked out changes: the store also
+ * Applied only when what is hidden, picked out or selected changes: the store also
  * changes on every frame an assembly plays, and walking every mesh of the
  * model on each of those would be work that changes nothing. */
 export function followPartView(
   groups: Map<number, THREE.Object3D>,
   color: () => THREE.Color,
 ): () => void {
-  let hidden: readonly number[] | null = null;
-  let highlighted: number | null = null;
+  let shown: PartViewState | null = null;
   const apply = () => {
     const state = viewportStore.get();
-    if (state.hiddenParts === hidden && state.highlightedPart === highlighted) return;
-    hidden = state.hiddenParts;
-    highlighted = state.highlightedPart;
-    groups.forEach((group, part) => showPart(group, part, state.hiddenParts, state.highlightedPart, color()));
+    if (
+      shown &&
+      state.hiddenParts === shown.hiddenParts &&
+      state.highlightedParts === shown.highlightedParts &&
+      state.selectedPart === shown.selectedPart
+    ) {
+      return;
+    }
+    shown = { hiddenParts: state.hiddenParts, highlightedParts: state.highlightedParts, selectedPart: state.selectedPart };
+    groups.forEach((group, part) => showPart(group, part, state, color()));
   };
   apply();
   return viewportStore.subscribe(apply);
@@ -105,12 +114,41 @@ export function firstDrawnHitOn<T extends { object: THREE.Object3D; eventObject:
   return firstDrawnHit(hits.filter((hit) => hit.eventObject === target));
 }
 
+/** The ordinal of the part whose group holds `object`, or null for none. */
+export function partUnder(object: THREE.Object3D, groups: ReadonlyMap<number, THREE.Object3D>): number | null {
+  const partOf = new Map<THREE.Object3D, number>();
+  groups.forEach((group, part) => partOf.set(group, part));
+  for (let o: THREE.Object3D | null = object; o; o = o.parent) {
+    const part = partOf.get(o);
+    if (part !== undefined) return part;
+  }
+  return null;
+}
+
+/** How far, in pixels, a release may lie from its press for it to still be a
+ * click. Past it the press was an orbit or a pan, and ending one is not
+ * choosing a part. Two, matching react-three-fiber, which calls the canvas's
+ * miss handler only for a release within two pixels of its press, so a click
+ * picks and lets go alike; nothing ties the two, so change both or neither. */
+export const CLICK_SLOP_PX = 2;
+
+/** What a click in the canvas does to the selection: the part it lands on, null
+ * where it lands on nothing drawn, or undefined where it is no pick at all —
+ * the end of a drag, or a click a tool such as measuring has taken. */
+export function pickedPart<T extends { object: THREE.Object3D; eventObject: THREE.Object3D }>(
+  hits: readonly T[],
+  target: THREE.Object3D,
+  groups: ReadonlyMap<number, THREE.Object3D>,
+  pointer: { delta: number; tool: string },
+): number | null | undefined {
+  if (pointer.tool !== "none" || pointer.delta > CLICK_SLOP_PX) return undefined;
+  const hit = firstDrawnHitOn(hits, target);
+  return hit ? partUnder(hit.object, groups) : null;
+}
+
 /** Whether the viewport shows the model as it is: no part hidden, none picked
- * out. A picture taken otherwise — a thumbnail kept for the version — would be a
- * picture of something else. */
-export function showsModelAsItIs(state: {
-  hiddenParts: readonly number[];
-  highlightedPart: number | null;
-}): boolean {
-  return state.hiddenParts.length === 0 && state.highlightedPart === null;
+ * out or selected. A picture taken otherwise — a thumbnail kept for the version
+ * — would be a picture of something else. */
+export function showsModelAsItIs(state: PartViewState): boolean {
+  return state.hiddenParts.length === 0 && state.highlightedParts.length === 0 && state.selectedPart === null;
 }

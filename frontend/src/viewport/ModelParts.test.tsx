@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeGlb, parseGlb } from "../test/glb";
 import { ModelParts } from "./ModelParts";
+import { viewportStore } from "./viewportStore";
 
 const PENDING = () => {
   throw new Promise(() => {});
@@ -98,6 +99,28 @@ describe("ModelParts drawing a whole-assembly file", () => {
     const { onUnusable, onPartGroup } = await drawn([0, 1, 2], [null, null, null]);
     expect(onUnusable).toHaveBeenCalledTimes(1);
     expect(onPartGroup).not.toHaveBeenCalled();
+  });
+
+  it("hands the part list the file's groups while it is drawn, and takes them back", async () => {
+    const gltf = await parseGlb(
+      encodeGlb([
+        { name: "a", primitives: [new THREE.BoxGeometry()] },
+        { name: "g", children: [{ name: "b", primitives: [new THREE.BoxGeometry()] }] },
+      ]),
+    );
+    vi.mocked(useGLTF).mockImplementation((() => gltf) as never);
+    const { unmount } = render(
+      <Suspense fallback={null}>
+        <ModelParts urls={["/x"]} parts={[3, 5]} fromAssemblyFile names={["a", "b"]} />
+      </Suspense>,
+    );
+    expect(viewportStore.get().partTree?.url).toBe("/x");
+    expect(viewportStore.get().partTree?.nodes.map((node) => [node.name, node.parts])).toEqual([
+      ["a", [3]],
+      ["g", [5]],
+    ]);
+    unmount();
+    expect(viewportStore.get().partTree).toBeNull();
   });
 
   it("says so when the file's parts are named otherwise than the version's", async () => {

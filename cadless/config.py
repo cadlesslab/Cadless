@@ -274,12 +274,18 @@ class Settings(BaseSettings):
     # the checks an assembly turn is held to; every build of several parts is
     # measured whatever it says.
     assembly_enabled: bool = False
-    # The codegen output cap for a call on an assembly turn, in place of
-    # bedrock_max_tokens. The brief asks for interlocking joints and clearances
+    # The codegen output cap for generation on an assembly turn, and the least a
+    # refine or repair on one asks for, in place of bedrock_max_tokens. The brief asks for interlocking joints and clearances
     # on every seam, and the script that answers it does not fit the plain cap.
     # Raised here rather than for every call, because a plain part's script fits
     # the smaller cap and a cap is what stops a runaway reply.
     assembly_max_tokens: int = 6000
+    # How far a refine or repair call may raise its cap. Such a call hands back
+    # the whole script it was shown, so it sizes its cap from that script and
+    # stops raising here. It never asks for less than generation would, so a
+    # ceiling set below that changes nothing, and a short script asks for
+    # exactly what generation asks for.
+    edit_max_tokens: int = 16000
 
     def forge_scaled_n(self) -> int:
         """Budget-scaled candidate count for an active forge turn (pure helper).
@@ -322,7 +328,8 @@ class Settings(BaseSettings):
     settle_interrupted_on_start: bool = True
     # Per-CALL output cap for the orchestrator. Distinct from the codegen
     # bedrock_max_tokens (2000, fine for short build123d scripts; an assembly
-    # turn takes assembly_max_tokens instead): an orchestrator
+    # turn takes assembly_max_tokens, and an edit of a long script up to
+    # edit_max_tokens): an orchestrator
     # turn streams extended thinking PLUS text PLUS a tool call, and 2000 truncates
     # that — a cut-off tool call arrives with empty input and stop_reason=max_tokens,
     # so the action silently never runs. Give the agent ample headroom.

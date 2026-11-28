@@ -650,8 +650,9 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
     of the slide clashed with it, however briefly, which no stepped walk can
     promise.
 
-    The sweep runs from where the part starts out to the farthest point any
-    bounding sphere could still be met, so it covers every travel window at once.
+    The sweep runs from where the part starts out at least to the farthest point
+    any bounding sphere could still be met, so it covers every travel window at
+    once.
 
     Only the relative motion matters: the part meeting another while it moves
     along the heading is the other meeting the part while it moves back along it.
@@ -695,14 +696,14 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
             scene.blocking.add((index, other))
             return _BLOCKED
         if own is _UNBUILT:
-            own = _sweep(parts[index], direction, length, budget)
+            own = scene.swept(index, direction, length, budget)
         met = None
         if own is not None:
             met = _sweep_meets(own, parts[other], scene.reach(other), budget)
         if met is None:
             # No exact sweep of the moving part, or a boolean of it the kernel
             # refused: try the other part swept back.
-            theirs = _sweep(parts[other], -direction, length, budget)
+            theirs = scene.swept(other, -direction, length, budget)
             if theirs is not None:
                 met = _sweep_meets(theirs, parts[index], scene.reach(index), budget)
         if met:
@@ -739,9 +740,11 @@ class _Scene:
     pairwise phase has already asked or read off the pair's boxes; each part's
     cylinder axes, and whether one of a pair sits inside a bore of the other
     along a line, which a heading and its reverse share and every round asks
-    again; and the pairs the current round left undecided, which are what that
-    round reports if it frees nothing, with the pairs it saw clash, which are
-    what a declared order that stops there reports.
+    again; each part's sweep along a heading, which every round that rules the
+    part along it again would otherwise build again, though no part has moved;
+    and the pairs the current round left undecided, which are what that round
+    reports if it frees nothing, with the pairs it saw clash, which are what a
+    declared order that stops there reports.
     """
 
     def __init__(self, parts) -> None:
@@ -750,6 +753,7 @@ class _Scene:
         self._axes: dict[int, list] = {}
         self._boxes: dict[int, object] = {}
         self._reach: dict[int, object] = {}
+        self._sweeps: dict[tuple, tuple[float, object]] = {}
         #: The volume each pair ``(i, j)``, ``i < j``, shares where it stands --
         #: ``None`` where the kernel could not say. Filled by the pairwise phase,
         #: which asked already or saw the pair's boxes apart, so no heading asks
@@ -816,6 +820,31 @@ class _Scene:
         if distance is None or distance <= MATING_TOLERANCE_MOST_MM:
             return None
         return distance
+
+    def swept(self, index, direction, length, budget):
+        """The part's sweep along ``direction`` over at least ``length``, built once a heading.
+
+        A sweep built longer answers a shorter travel as well: the travel runs
+        out to the farthest point the bounding sphere of a part the sweep is
+        tested against is still met, so what a longer sweep adds lies where none
+        of those parts can be met, and no verdict read from it differs -- unless
+        the kernel refuses one of the booleans a longer prism's box lets through
+        where a shorter one's would have skipped it, which sends that pair to be
+        ruled another way, as any refusal does. A longer travel builds the sweep
+        again, and keeps that one. ``None``, where the part has no exact sweep,
+        is kept the same way, since asking again would only spend another probe
+        to hear it. Past ``_SWEEPS_KEPT_MOST`` a new sweep is built and used, and
+        not kept.
+        """
+        values = (direction.X, direction.Y, direction.Z)
+        key = (index, *(round(float(v), _HEADING_KEY_DECIMALS) for v in values))
+        kept = self._sweeps.get(key)
+        if kept is not None and kept[0] >= length:
+            return kept[1]
+        pieces = _sweep(self.parts[index], direction, length, budget)
+        if kept is not None or len(self._sweeps) < _SWEEPS_KEPT_MOST:
+            self._sweeps[key] = (length, pieces)
+        return pieces
 
     def axes(self, index):
         """The part's cylinder axes, read from its faces once."""
@@ -1392,9 +1421,19 @@ def _prism_overlap(prism, other) -> float | None:
         return None
 
 
-#: Digits a heading is rounded to before it keys a line: rounding noise in a
-#: direction meant to be exact must not split one line into two.
+#: Digits a heading is rounded to before it keys a line or a kept sweep:
+#: rounding noise in a direction meant to be exact must not split one into two.
 _HEADING_KEY_DECIMALS = 12
+
+#: The most sweeps one measurement keeps for its later rounds.
+#:
+#: A kept sweep holds the kernel's prisms for every face of its part until the
+#: measurement ends, where each ruling used to free its own as it returned, so
+#: an unbounded store would grow with every part and heading the search tries.
+#: The first ones built are kept rather than the latest, so a search whose
+#: rounds ask for more sweeps than this keeps reusing those instead of dropping
+#: each one just before the next round asks for it again.
+_SWEEPS_KEPT_MOST = 64
 
 #: Digits, in millimetres, an axis's position is rounded to before it keys a
 #: line, so the cylinders of one bore -- split at a seam or by a cut -- share one.

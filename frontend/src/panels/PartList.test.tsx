@@ -1,7 +1,8 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { PartRef, Version } from "../api";
+import { type PartRef, type Version, wholeAssemblyUrl } from "../api";
+import type { PartTreeNode } from "../viewport/partTree";
 import { viewportStore } from "../viewport/viewportStore";
 import { PartList } from "./PartList";
 
@@ -21,9 +22,17 @@ function version(): Version {
   } as Version;
 }
 
+/** `nodes` published as read from this version's whole-assembly file. */
+function publish(nodes: PartTreeNode[]) {
+  viewportStore.setPartTree({ url: wholeAssemblyUrl(5, "assembly_glb"), nodes });
+}
+
 afterEach(() => {
+  // Unmounted first, so resetting the store re-renders nothing.
+  cleanup();
   viewportStore.resetParts();
   viewportStore.clearPreview();
+  viewportStore.setPartTree(null);
 });
 
 describe("PartList", () => {
@@ -47,18 +56,18 @@ describe("PartList", () => {
 
   it("picks out the part pointed at, and lets go of it", () => {
     render(<PartList version={version()} />);
-    const row = screen.getByRole("checkbox", { name: "wheel_fl" }).closest("li")!;
+    const row = screen.getByRole("checkbox", { name: "wheel_fl" }).closest("label")!;
     fireEvent.mouseEnter(row);
-    expect(viewportStore.get().highlightedPart).toBe(2);
+    expect(viewportStore.get().highlightedParts).toEqual([2]);
     fireEvent.mouseLeave(row);
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
   it("lets go of the part picked out when it goes away", () => {
     const { unmount } = render(<PartList version={version()} />);
-    fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("li")!);
+    fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("label")!);
     unmount();
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
   it("offers nothing to change while something else is on screen", () => {
@@ -83,13 +92,127 @@ describe("PartList", () => {
   it("picks out nothing while something else is on screen", () => {
     viewportStore.showPreview({ url: "/depot/a", title: "Bracket" });
     render(<PartList version={version()} />);
-    fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("li")!);
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("label")!);
+    expect(viewportStore.get().highlightedParts).toEqual([]);
+  });
+
+  it("marks the row of the part picked in the viewport", () => {
+    render(<PartList version={version()} />);
+    act(() => viewportStore.selectPart(1));
+    const rows = screen.getAllByRole("checkbox").map((c) => c.closest("label")!);
+    expect(rows.map((row) => row.classList.contains("selected"))).toEqual([false, true, false]);
+  });
+
+  it("scrolls the row of the part picked in the viewport into view", () => {
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    try {
+      render(<PartList version={version()} />);
+      act(() => viewportStore.selectPart(2));
+      expect(scrolled.mock.contexts).toEqual([screen.getByRole("checkbox", { name: "wheel_fl" }).closest("label")]);
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 
   it("lists nothing for a model printed whole", () => {
     const whole = { ...version(), artifacts: [{ kind: "glb", bytes: 1, part: 0 }] } as Version;
     const { container } = render(<PartList version={whole} />);
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe("PartList drawn from a file that groups its parts", () => {
+  // chassis, and a body group holding shell and wheel_fl.
+  const TREE: PartTreeNode[] = [
+    { name: "chassis", parts: [0], children: [] },
+    {
+      name: "body",
+      parts: [1, 2],
+      children: [
+        { name: "shell", parts: [1], children: [] },
+        { name: "wheel_fl", parts: [2], children: [] },
+      ],
+    },
+  ];
+
+  it("lists the parts inside their group", () => {
+    publish(TREE);
+    render(<PartList version={version()} />);
+    const body = screen.getByRole("checkbox", { name: "body" }).closest("li")!;
+    expect(within(body).getAllByRole("checkbox").map((c) => c.closest("label")!.textContent)).toEqual([
+      "body",
+      "shell",
+      "wheel_fl",
+    ]);
+  });
+
+  it("hides every part of a group when its row is unticked, and shows them again", () => {
+    publish(TREE);
+    render(<PartList version={version()} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "body" }));
+    expect(viewportStore.get().hiddenParts).toEqual([1, 2]);
+    fireEvent.click(screen.getByRole("checkbox", { name: "body" }));
+    expect(viewportStore.get().hiddenParts).toEqual([]);
+  });
+
+  it("shows a group with some of its parts hidden as neither ticked nor unticked", () => {
+    publish(TREE);
+    render(<PartList version={version()} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "shell" }));
+    expect((screen.getByRole("checkbox", { name: "body" }) as HTMLInputElement).indeterminate).toBe(true);
+  });
+
+  it("shows every part of a group when its half-ticked row is ticked", () => {
+    // As a browser ticks an indeterminate box: everything below it shown.
+    publish(TREE);
+    render(<PartList version={version()} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "shell" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "body" }));
+    expect(viewportStore.get().hiddenParts).toEqual([]);
+  });
+
+  it("picks out every part of a group pointed at", () => {
+    publish(TREE);
+    render(<PartList version={version()} />);
+    const row = screen.getByRole("checkbox", { name: "body" }).closest("label")!;
+    fireEvent.mouseEnter(row);
+    expect(viewportStore.get().highlightedParts).toEqual([1, 2]);
+    fireEvent.mouseLeave(row);
+    expect(viewportStore.get().highlightedParts).toEqual([]);
+  });
+
+  it("lists parts drawn from one solid as one row of them all", () => {
+    publish([
+      { name: "chassis", parts: [0], children: [] },
+      { name: "wheel", parts: [1, 2], children: [] },
+    ]);
+    render(<PartList version={version()} />);
+    expect(screen.getByRole("checkbox", { name: "wheel × 2" })).toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: "wheel × 2" }));
+    expect(viewportStore.get().hiddenParts).toEqual([1, 2]);
+  });
+
+  it("marks the row of the part picked in the viewport, inside its group", () => {
+    publish(TREE);
+    render(<PartList version={version()} />);
+    act(() => viewportStore.selectPart(2));
+    expect(screen.getByRole("checkbox", { name: "wheel_fl" }).closest("label")).toHaveClass("selected");
+    expect(screen.getByRole("checkbox", { name: "body" }).closest("label")).not.toHaveClass("selected");
+  });
+
+  it("keeps the flat list for a tree that does not list this version's parts", () => {
+    publish([{ name: "other", parts: [0, 9], children: [{ name: "x", parts: [0, 9], children: [] }] }]);
+    render(<PartList version={version()} />);
+    expect(screen.queryByRole("checkbox", { name: "other" })).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+  });
+
+  it("keeps the flat list while the file mounted is another version's", () => {
+    // Numbered like this version's parts, and still not its tree.
+    viewportStore.setPartTree({ url: wholeAssemblyUrl(4, "assembly_glb"), nodes: TREE });
+    render(<PartList version={version()} />);
+    expect(screen.queryByRole("checkbox", { name: "body" })).toBeNull();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(3);
   });
 });
