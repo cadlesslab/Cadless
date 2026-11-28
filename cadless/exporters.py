@@ -13,6 +13,12 @@ dependency). Every member of ``EXPORTERS`` shares the signature
 ``(result, out_dir, name="model") -> path`` so the registry can drive them
 uniformly; ``export_assembly``, the whole build as one file of a kind, is outside
 it. ``read_kinds`` reads which of the registry's kinds a caller asks a run for.
+
+A build of several parts is prepared before its files are written
+(``prepare``): its parts are sorted by the solid each places and each distinct
+solid is meshed once. The kinds of ``MESHED_KINDS`` write such a part from the
+mesh it carries and start no mesher, and the whole-assembly files hold a solid
+several parts place once.
 """
 
 from __future__ import annotations

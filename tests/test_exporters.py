@@ -360,7 +360,7 @@ def test_the_assembly_step_names_its_products_by_the_labels(tmp_path):
 
 
 def test_the_assembly_files_hold_the_parts_where_they_sit_at_the_export_scale(tmp_path):
-    """Written from the tree's parts, so the whole file is scaled the way each part is."""
+    """The whole files hold the parts where the tree has them, scaled as each part is."""
     from build123d import import_step
 
     from cadless.assembly_tree import build_tree
