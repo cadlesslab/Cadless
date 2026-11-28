@@ -127,8 +127,9 @@ export function partUnder(object: THREE.Object3D, groups: ReadonlyMap<number, TH
 
 /** How far, in pixels, a release may lie from its press for it to still be a
  * click. Past it the press was an orbit or a pan, and ending one is not
- * choosing a part. The canvas lets go of the selection only for a click on
- * nothing within this distance, so a click picks and lets go alike. */
+ * choosing a part. Two, matching react-three-fiber, which calls the canvas's
+ * miss handler only for a release within two pixels of its press, so a click
+ * picks and lets go alike; nothing ties the two, so change both or neither. */
 export const CLICK_SLOP_PX = 2;
 
 /** What a click in the canvas does to the selection: the part it lands on, null

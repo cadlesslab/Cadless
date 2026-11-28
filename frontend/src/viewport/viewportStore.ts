@@ -59,7 +59,7 @@ export interface ViewportState {
   hiddenParts: number[]; // not drawn
   highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
   selectedPart: number | null; // picked in the viewport, until another is or a click lands on nothing
-  partTree: PublishedPartTree | null; // the parts as the drawn file groups them; null for a flat list
+  partTree: PublishedPartTree | null; // the parts as the mounted whole-assembly file groups them; null for a flat list
 }
 
 /** No parts: one list, so an unchanged "none" never reads as a change. */

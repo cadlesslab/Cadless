@@ -41,9 +41,10 @@ export function partNodes(gltf: Loaded): THREE.Object3D[] {
  *
  * Welded one part at a time rather than as a whole file: welding merges sibling
  * meshes that share a material, and two parts of one colour side by side in the
- * file are exactly that. Through one cache, though, so a solid the file places
- * more than once is welded once and every place draws the same geometry. Null
- * when a part holds another, which part order has no way to describe. */
+ * file are exactly that. Through one cache, though, so a solid the file keeps
+ * as one set of accessors at several places is welded once and every place
+ * draws the same geometry. Null when a part holds another, which part order
+ * has no way to describe. */
 function lift(gltf: Loaded, nodes: THREE.Object3D[]): THREE.Object3D[] | null {
   const isPart = new Set(nodes);
   for (const node of nodes) {

@@ -208,7 +208,7 @@ describe("PartList drawn from a file that groups its parts", () => {
     expect(screen.getAllByRole("checkbox")).toHaveLength(3);
   });
 
-  it("keeps the flat list while the file drawn is another version's", () => {
+  it("keeps the flat list while the file mounted is another version's", () => {
     // Numbered like this version's parts, and still not its tree.
     viewportStore.setPartTree({ url: wholeAssemblyUrl(4, "assembly_glb"), nodes: TREE });
     render(<PartList version={version()} />);
