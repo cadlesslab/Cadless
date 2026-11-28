@@ -21,7 +21,9 @@ import copy
 import os
 import re
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
 from cadless.config import settings
@@ -489,6 +491,10 @@ EXPORTERS = {
     "obj": export_obj,
 }
 
+#: The kinds written from the mesh a part carries. A run hands each of them a
+#: part of ``Prepared.meshed``, and every other kind the tree's own part.
+MESHED_KINDS = ("glb", "stl", "obj")
+
 #: How much of a name a refusal repeats.
 _ECHOED = 40
 
@@ -559,6 +565,136 @@ def read_kinds(data) -> tuple[str, ...] | None:
     if not asked:
         raise ValueError("the list names no kind")
     return tuple(kind for kind in EXPORTERS if kind in asked)
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """A tree's parts sorted by the solid each places, for the files written of them.
+
+    What ``prepare`` returns. Every shape here is a copy made for the files:
+    nothing of the build's own and nothing of the tree's is meshed, has a mesh
+    taken off it, or is put into a compound.
+    """
+
+    tree: Any  # the tree it was made from
+    definitions: list  # per distinct solid: an OCCT solid at no location, in export units
+    owner: list[int]  # per part: the definition it places
+    where: list  # per part: where it places it, an OCCT location in export units
+    meshed: list | None  # per part: a build123d Solid where the part is, carrying its mesh
+
+
+def _rigid(location) -> bool:
+    """Whether ``location`` only moves and turns what it places.
+
+    A location can scale as well, and a mirror is a scale of minus one. The
+    scale of one that does neither is one to within the kernel's own precision
+    for a location and not to the last bit: a turn a build worked out in
+    numbers is not exactly a turn.
+    """
+    from OCP.TopLoc import TopLoc_Location
+
+    scale = location.Transformation().ScaleFactor()
+    return abs(scale - 1.0) <= TopLoc_Location.ScalePrec_s()
+
+
+def _placement(location, scale: float):
+    """Where a rigid ``location`` places a shape once every length is ``scale`` times
+    longer, as a transformation: the same turn, the translation ``scale`` times."""
+    from OCP.gp import gp_Trsf, gp_Vec
+
+    trsf = location.Transformation()
+    placement = gp_Trsf()
+    placement.SetTransformation(
+        trsf.GetRotation(), gp_Vec(trsf.TranslationPart().Multiplied(scale))
+    )
+    return placement
+
+
+def prepare(tree, *, mesh: bool) -> Prepared:
+    """Sort ``tree``'s parts by the solid each places, and mesh each solid once.
+
+    Two parts place one solid where the build placed one shape twice: the same
+    shape, the same way round, each by a location that only moves and turns it.
+    A shape copied, built again or placed by a mirror or a scale is another
+    solid, and so is every part of a tree that kept no placement.
+
+    A solid is made here once, as a copy at no location in the units the files
+    are written in, and meshed once where ``mesh`` asks. Scaled before it is
+    meshed: the mesher's smallest triangle is a length in the shape's own units,
+    so a solid authored in metres would be cut a thousand times coarser than
+    the same solid in millimetres. Each part then gets the solid placed where
+    the part is, its mesh carried over, as a shape of its own: writing one
+    part's file leaves every other part's mesh as it was.
+
+    Nothing of the build's is meshed, and nothing of the tree's: the tree's
+    parts are what the measurement and the STEP files read, and a mesh left on
+    one would be read by whichever writer came next. Raises ``RuntimeError``
+    naming the part where the mesher leaves a face of its solid without a mesh,
+    since a file written from it would be a file of something else.
+    """
+    from build123d import Solid
+    from OCP import BRepMesh
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Pnt, gp_Trsf
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    grow = gp_Trsf()
+    if tree.scale != 1.0:
+        grow.SetScale(gp_Pnt(0, 0, 0), tree.scale)
+    # Shapes at no location, so that two are one entry where they are one shape
+    # however each is placed. The map takes no account of which way round a
+    # shape is, so that is kept beside its place in the map.
+    shapes = TopTools_IndexedMapOfShape()
+    known: dict[tuple, int] = {}
+    definitions: list = []
+    owner: list[int] = []
+    where: list = []
+    for part in tree.parts:
+        placed = None if part.placed is None else part.placed.wrapped
+        if placed is None or not _rigid(placed.Location()):
+            # The tree's bake holds the mirror or the scale in its geometry.
+            owner.append(len(definitions))
+            definitions.append(
+                BRepBuilderAPI_Transform(part.solid.wrapped, gp_Trsf(), True).Shape()
+            )
+            where.append(TopLoc_Location())
+            continue
+        own = placed.Located(TopLoc_Location())
+        key = (shapes.Add(own), own.Orientation())
+        if key not in known:
+            known[key] = len(definitions)
+            definitions.append(BRepBuilderAPI_Transform(own, grow, True).Shape())
+        owner.append(known[key])
+        where.append(TopLoc_Location(_placement(placed.Location(), tree.scale)))
+    if not mesh:
+        return Prepared(tree, definitions, owner, where, None)
+
+    for place, definition in enumerate(definitions):
+        # By the module's name at the time of the call, the one name every mesh
+        # made here goes through.
+        BRepMesh.BRepMesh_IncrementalMesh(
+            definition, settings.gltf_deflection, True, _ANGULAR_DEFLECTION, True
+        )
+        faces = TopExp_Explorer(definition, TopAbs_ShapeEnum.TopAbs_FACE)
+        while faces.More():
+            face = TopoDS.Face_s(faces.Current())
+            if BRep_Tool.Triangulation_s(face, TopLoc_Location()) is None:
+                name = tree.parts[owner.index(place)].name
+                raise RuntimeError(f"{name}: the mesher left a face of it without a mesh")
+            faces.Next()
+    meshed = []
+    for part in tree.parts:
+        placement = where[part.index].Transformation()
+        definition = definitions[owner[part.index]]
+        solid = Solid(BRepBuilderAPI_Transform(definition, placement, True, True).Shape())
+        solid.mesh_is_prepared = True
+        meshed.append(solid)
+    return Prepared(tree, definitions, owner, where, meshed)
 
 
 def _assembly_compound(tree):

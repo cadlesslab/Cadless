@@ -1152,3 +1152,377 @@ def test_placements_of_one_solid_are_written_as_build123d_wrote_them_unless_aske
     build123d_export_step(_three_pegs(), theirs)
 
     assert _step_data(ours) == _step_data(theirs)
+
+
+def _peg():
+    """A shank, a round head and a hole through both: planes, cylinders and a sphere."""
+    from build123d import Cylinder, Pos, Sphere
+
+    return Cylinder(5, 20) + Pos(0, 0, 12) * Sphere(8) - Cylinder(2, 60)
+
+
+def _rack(pegs=12):
+    """A board, and one peg placed ``pegs`` times by algebra: made once, so every
+    placement is the one shape at a location of its own. The first is red, the
+    second blue."""
+    from build123d import Box, Color, Compound, Pos
+
+    board = Box(108, 84, 6)
+    board.label = "board"
+    peg = _peg()
+    placed = []
+    for number in range(pegs):
+        one = Pos(24 * (number % 4) - 36, 24 * (number // 4) - 24, 7) * peg
+        one.label = f"peg {number + 1}"
+        placed.append(one)
+    for one, colour in zip(placed, (_RED, _BLUE), strict=False):
+        one.color = Color(*colour)
+    return Compound(children=[board, *placed], label="rack")
+
+
+def _family():
+    """Three parts of one family: a disc, the disc with a hole and the disc with a
+    post. The second is cut from the first and the third added to it, so the
+    three share the faces the two operations left alone."""
+    from build123d import Compound, Cylinder, Pos
+
+    disc = Cylinder(30, 10)
+    disc.label = "disc"
+    holed = Pos(0, 80, 0) * (disc - Pos(-12, 0, 0) * Cylinder(5, 10))
+    holed.label = "disc with a hole"
+    posted = Pos(0, 240, 0) * (disc + Pos(0, 0, 100) * Cylinder(6, 200))
+    posted.label = "disc with a post"
+    return Compound(children=[disc, holed, posted], label="family")
+
+
+def _key():
+    """A solid no turn and no mirror maps onto itself: an angle with a hole off its
+    middle. Placed wrongly, its points are off the solid by its own size."""
+    from build123d import Box, Cylinder, Pos
+
+    return Box(20, 8, 4) + Pos(-8, 0, 7) * Box(4, 8, 10) - Pos(5, 1, 0) * Cylinder(1.5, 10)
+
+
+def _handed():
+    """One solid with no symmetry placed the ways a build places one: at the
+    identity, turned, twice at one place, and in a group that is itself placed
+    twice, once turned. Red, blue and no colour at all are each given to several."""
+    from build123d import Color, Compound, Pos, Rot
+
+    key = _key()
+
+    def placed(location, label, colour=None):
+        one = location * key
+        one.label = label
+        if colour is not None:
+            one.color = Color(*colour)
+        return one
+
+    pair = Compound(
+        children=[
+            placed(Pos(0, 0, 0) * Rot(0, 0, 90), "key left"),
+            placed(Pos(30, 0, 0) * Rot(0, 90, 0), "key right", _BLUE),
+        ],
+        label="pair",
+    )
+    return Compound(
+        children=[
+            placed(Pos(0, 0, 0), "key home"),
+            placed(Pos(40, 0, 0) * Rot(20, 35, 50), "key turned", _RED),
+            placed(Pos(0, 40, 10), "key twin a", _BLUE),
+            placed(Pos(0, 40, 10), "key twin b", _RED),
+            Pos(0, 80, 0) * pair,
+            Pos(0, 130, 0) * Rot(0, 0, 30) * pair,
+        ],
+        label="keys",
+    )
+
+
+def _odd():
+    """One solid placed five times, by locations of which only the first and the
+    last just move and turn it: at the identity, mirrored, doubled, turned inside
+    out, and turned a quarter by nine numbers that are each a few parts in ten to
+    the fifteenth off, as numbers a build worked out are."""
+    from build123d import Compound, Pos, Solid
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+    from OCP.TopLoc import TopLoc_Location
+
+    key = _key().solids()[0]
+
+    def placed(wrapped, label):
+        one = Solid(wrapped)
+        one.label = label
+        return one
+
+    mirror = gp_Trsf()
+    mirror.SetMirror(gp_Ax2(gp_Pnt(0, 40, 0), gp_Dir(0, 1, 0)))
+    double = gp_Trsf()
+    double.SetScale(gp_Pnt(60, 0, 0), 2.0)
+    off = 1.0 + 3e-15
+    numbers = gp_Trsf()
+    numbers.SetValues(0.0, -off, 0.0, -60.0, off, 0.0, 0.0, 0.0, 0.0, 0.0, off, 0.0)
+    away = Pos(0, -40, 0).wrapped
+    return Compound(
+        children=[
+            placed(key.wrapped, "key home"),
+            # ``False``: a location that is no placement is taken as it is.
+            placed(key.wrapped.Moved(TopLoc_Location(mirror), False), "key mirrored"),
+            placed(key.wrapped.Moved(TopLoc_Location(double), False), "key doubled"),
+            placed(key.wrapped.Reversed().Moved(away), "key inside out"),
+            placed(key.wrapped.Moved(TopLoc_Location(numbers)), "key by numbers"),
+        ],
+        label="odd",
+    )
+
+
+def test_parts_placing_one_solid_are_told_by_the_shape_they_share():
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    prepared = prepare(build_tree(_rack()), mesh=False)
+
+    assert len(prepared.definitions) == 2
+    assert prepared.owner == [0] + [1] * 12
+
+
+def test_a_group_placed_twice_places_its_solids_twice():
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    prepared = prepare(build_tree(_handed()), mesh=False)
+
+    assert prepared.owner == [0] * 8
+
+
+def test_a_solid_copied_or_made_again_is_another_solid():
+    """Only a shape placed again is one solid: a copy shares nothing with what it
+    was copied from, however alike the two are."""
+    import copy
+
+    from build123d import Compound, Location, Pos
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    key = _key()
+    result = Compound(
+        children=[
+            Pos(0, 0, 0) * key,
+            Pos(40, 0, 0) * key,
+            key.located(Location((80, 0, 0))),
+            Pos(120, 0, 0) * copy.deepcopy(key),
+            Pos(160, 0, 0) * _key(),
+        ]
+    )
+
+    assert prepare(build_tree(result), mesh=False).owner == [0, 0, 1, 2, 3]
+
+
+def test_a_placement_that_does_more_than_move_and_turn_is_a_solid_of_its_own():
+    """A mirror or a scale in a location makes another solid of the shape, and so
+    does the shape turned inside out. A turn worked out in numbers is still a
+    turn, though its scale is not one to the last bit."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    tree = build_tree(_odd())
+
+    assert [part.name for part in tree.parts] == [
+        "key home",
+        "key mirrored",
+        "key doubled",
+        "key inside out",
+        "key by numbers",
+    ]
+    assert prepare(tree, mesh=False).owner == [0, 1, 2, 3, 0]
+
+
+def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
+    """A part the tree kept no placement for is written as its bake, a solid of its own."""
+    from build123d import Box, Pos
+
+    from cadless.assembly_tree import BuildTree, PartNode
+    from cadless.exporters import prepare
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    box = Pos(5, 0, 0) * Box(2, 4, 6).solids()[0]
+    parts = [
+        PartNode(index=index, name=f"part{index}", path=(), color=None, solid=box)
+        for index in range(2)
+    ]
+
+    prepared = prepare(BuildTree(name="", parts=parts, groups=[]), mesh=True)
+
+    assert prepared.owner == [0, 1]
+    for meshed in prepared.meshed:
+        assert furthest_from(box.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6
+
+
+@pytest.fixture
+def meshings(monkeypatch):
+    """Every call of the kernel's mesher through the name the preparation calls it by."""
+    from OCP import BRepMesh
+
+    mesher = BRepMesh.BRepMesh_IncrementalMesh
+    calls: list = []
+
+    def counted(*args):
+        calls.append(args)
+        return mesher(*args)
+
+    monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", counted)
+    return calls
+
+
+def test_each_distinct_solid_is_meshed_once(meshings):
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import face_meshes
+
+    prepared = prepare(build_tree(_rack()), mesh=True)
+
+    assert len(meshings) == 2
+    assert len(prepared.meshed) == 13
+    assert all(None not in face_meshes(meshed.wrapped) for meshed in prepared.meshed)
+
+
+def test_nothing_is_meshed_where_no_mesh_is_asked(meshings):
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import face_meshes
+
+    prepared = prepare(build_tree(_rack()), mesh=False)
+
+    assert meshings == []
+    assert prepared.meshed is None
+    assert all(set(face_meshes(solid)) == {None} for solid in prepared.definitions)
+
+
+def _as_found(result) -> dict:
+    """What nothing may change on a build's own shapes: the mesh each face carries, by
+    the object it is, and every shape's flags, parent, label, colour and place."""
+    from tests.mesh_figures import face_meshes
+
+    def flags(wrapped) -> tuple:
+        return (
+            wrapped.Free(),
+            wrapped.Locked(),
+            wrapped.Modified(),
+            wrapped.Checked(),
+            wrapped.Orientable(),
+            wrapped.Closed(),
+        )
+
+    nodes: list = []
+    flagged: list = []
+
+    def walk(node) -> None:
+        colour = None if node.color is None else tuple(node.color)
+        nodes.append((node, node.parent, node.label, colour, node.wrapped.Location()))
+        flagged.append(flags(node.wrapped))
+        for child in getattr(node, "children", ()) or ():
+            walk(child)
+
+    walk(result)
+    flagged.extend(flags(solid.wrapped) for solid in result.solids())
+    return {"nodes": nodes, "flags": flagged, "meshes": face_meshes(result.wrapped)}
+
+
+def _assert_as_found(before: dict, after: dict) -> None:
+    """Two readings of ``_as_found`` are of shapes nothing was done to."""
+    assert after["flags"] == before["flags"]
+    assert len(after["meshes"]) == len(before["meshes"])
+    changed = [
+        place
+        for place, (was, now) in enumerate(zip(before["meshes"], after["meshes"], strict=True))
+        if was is not now
+    ]
+    assert changed == [], "faces whose mesh was put on, taken off or cut again"
+    assert len(after["nodes"]) == len(before["nodes"])
+    for was, now in zip(before["nodes"], after["nodes"], strict=True):
+        assert now[0] is was[0] and now[1] is was[1]
+        assert now[2:4] == was[2:4]
+        assert now[4].IsEqual(was[4])
+
+
+@pytest.mark.parametrize("meshed_by_the_build", [False, True], ids=["bare", "meshed by the build"])
+def test_a_preparation_leaves_the_build_s_own_shapes_as_it_found_them(meshed_by_the_build):
+    """Nothing of the build's is meshed, has its mesh taken off or is adopted: the
+    measurement reads the same shapes, and so may the build's own code."""
+    from cadless.assembly_tree import build_tree
+    from cadless.config import settings
+    from cadless.exporters import prepare
+
+    result = _rack(pegs=3)
+    if meshed_by_the_build:
+        result.children[1].mesh(settings.gltf_deflection * 4)
+    tree = build_tree(result)
+    before = _as_found(result)
+
+    prepare(tree, mesh=True)
+
+    _assert_as_found(before, _as_found(result))
+    assert all(part.solid.parent is None and part.solid.wrapped.Free() for part in tree.parts)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+@pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
+def test_every_part_s_mesh_lies_on_the_part_as_the_tree_baked_it(build, scale):
+    """Where the tree's bake is, which every other reader of the build is handed."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    tree = build_tree(build(), scale=scale)
+
+    prepared = prepare(tree, mesh=True)
+
+    for part, meshed in zip(tree.parts, prepared.meshed, strict=True):
+        points, _ = shape_mesh(meshed.wrapped)
+        assert furthest_from(part.solid.wrapped, points) <= 0.001 * scale, part.name
+
+
+def test_a_prepared_part_has_its_placement_in_its_geometry_as_the_tree_s_has():
+    """No reader of a part's file has a location to compose, whichever shape it is
+    written from."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    prepared = prepare(build_tree(_handed()), mesh=True)
+
+    assert all(meshed.wrapped.Location().IsIdentity() for meshed in prepared.meshed)
+
+
+def test_a_build_in_metres_is_meshed_as_finely_as_the_same_build_in_millimetres():
+    """The mesher's smallest size is a length in the shape's own units, so a solid a
+    thousandth the size is meshed far coarser unless it is scaled first."""
+    from build123d import Compound, Pos
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import shape_mesh
+
+    def triangles(result, scale):
+        prepared = prepare(build_tree(result, scale=scale), mesh=True)
+        return [len(shape_mesh(meshed.wrapped)[1]) for meshed in prepared.meshed]
+
+    peg = _peg()
+    small = peg.scale(0.001)
+    in_mm = triangles(Compound(children=[Pos(0, 0, 0) * peg, Pos(30, 0, 0) * peg]), 1.0)
+    in_m = triangles(Compound(children=[Pos(0, 0, 0) * small, Pos(0.03, 0, 0) * small]), 1000.0)
+
+    assert in_m == pytest.approx(in_mm, rel=0.02)
+    assert min(in_mm) > 1000  # fine enough that a coarse mesh is far off
+
+
+def test_a_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(monkeypatch):
+    """A file with a face missing is not a file of the part."""
+    from OCP import BRepMesh
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+
+    monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", lambda *args: None)
+
+    with pytest.raises(RuntimeError, match="board"):
+        prepare(build_tree(_rack(pegs=2)), mesh=True)
