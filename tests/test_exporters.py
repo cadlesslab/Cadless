@@ -524,7 +524,8 @@ def _shape_of(document: dict) -> list:
 
 def test_the_assembly_glb_has_the_shape_build123d_gave_it(tmp_path):
     """Written by the engine, and read the same way: the same nodes, names, placements,
-    meshes and colours build123d's own writer gives an ASCII-named build."""
+    meshes and colours build123d's own writer gives an ASCII-named build that
+    places no solid twice."""
     from build123d import export_gltf
 
     from cadless.assembly_tree import build_tree
@@ -604,7 +605,7 @@ def _step_data(path: str) -> list[str]:
 
 def test_the_assembly_step_has_the_data_build123d_gave_it(tmp_path):
     """The same products, names, colours, units, tolerances and curves build123d's own
-    writer gives an ASCII-named build."""
+    writer gives an ASCII-named build that places no solid twice."""
     from build123d import export_step as build123d_export_step
 
     from cadless.assembly_tree import build_tree
@@ -1019,7 +1020,7 @@ _CAFE = "cafe" + chr(0x301)
 def test_a_solid_placed_several_times_is_named_by_the_whole_words_its_placements_share(
     names, named
 ):
-    """Never by one placement's own name, unless every placement has it."""
+    """Never by more of a name than every placement's name holds."""
     from cadless.exporters import _definition_name
 
     assert _definition_name(names) == named
@@ -1241,10 +1242,12 @@ def _handed():
 
 
 def _odd():
-    """One solid placed five times, by locations of which only the first and the
-    last just move and turn it: at the identity, mirrored, doubled, turned inside
+    """One solid placed five times: at the identity, mirrored, doubled, turned inside
     out, and turned a quarter by nine numbers that are each a few parts in ten to
-    the fifteenth off, as numbers a build worked out are."""
+    the fifteenth off, as numbers a build worked out are. Only the first and the
+    last place it as one solid: the mirror and the doubling are locations that do
+    more than move and turn, and the one inside out is the shape the other way
+    round, though the location it is placed by only moves it."""
     from build123d import Compound, Pos, Solid
     from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
     from OCP.TopLoc import TopLoc_Location
@@ -1358,6 +1361,32 @@ def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
     assert prepared.owner == [0, 1]
     for meshed in prepared.meshed:
         assert furthest_from(box.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6
+
+
+def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(tmp_path):
+    """Not by the number each part carries, which a tree made by hand need not keep
+    in step with its list: a preparation and the whole files follow the list."""
+    from build123d import Box, Pos
+
+    from cadless.assembly_tree import BuildTree, PartNode
+    from cadless.exporters import export_assembly, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    box = Box(2, 4, 6).solids()[0]
+    parts = [
+        PartNode(index=number, name=name, path=(), color=None, solid=Pos(along, 0, 0) * box)
+        for number, name, along in ((7, "near", 5), (3, "far", 50))
+    ]
+    tree = BuildTree(name="", parts=parts, groups=[])
+
+    prepared = prepare(tree, mesh=True)
+    drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
+
+    assert [node["name"] for node in drawn] == ["near", "far"]
+    for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
+        assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
+        assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001, part.name
 
 
 @pytest.fixture
@@ -1535,13 +1564,9 @@ def test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh(scale, tmp_
     """Nor takes the mesh off it: every kind of a part is written from the one mesh,
     in whatever order the kinds are written. At a thousand times the size too,
     where a writer left to judge the mesh finds every one too coarse."""
-    from build123d import exporters3d
-    from build123d.topology import shape_core
-    from OCP import BRepMesh
-
     from cadless.assembly_tree import build_tree
     from cadless.exporters import EXPORTERS, MESHED_KINDS, prepare
-    from tests.mesh_figures import face_meshes
+    from tests.mesh_figures import face_meshes, mesher_holders
 
     prepared = prepare(build_tree(_rack(pegs=3), scale=scale), mesh=True)
     before = [face_meshes(part.wrapped) for part in prepared.meshed]
@@ -1549,7 +1574,7 @@ def test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh(scale, tmp_
     def started(*args):
         raise AssertionError("a writer started the mesher")
 
-    for module in (shape_core, exporters3d, BRepMesh):
+    for module in mesher_holders():
         monkeypatch.setattr(module, "BRepMesh_IncrementalMesh", started)
 
     for kind in MESHED_KINDS:
@@ -1684,24 +1709,68 @@ def test_a_copy_of_a_prepared_part_is_written_as_any_shape_handed_bare_is(tmp_pa
     assert signed_volume(mesh) == pytest.approx(volume_of(copied.wrapped), rel=0.01)
 
 
+@pytest.mark.parametrize("kind", ["glb", "stl", "obj"])
+def test_a_shape_meshed_by_anyone_else_is_meshed_for_its_file_as_it_always_was(kind, tmp_path):
+    """Only a mesh ``prepare`` made is written as it is found. A mesh a shape came
+    with was cut for something else, at a fineness nobody chose for the file."""
+    from cadless.exporters import EXPORTERS
+    from tests.mesh_figures import face_meshes
+
+    peg = _peg()
+    peg.mesh(4.0, 1.0)
+    came_with = face_meshes(peg.wrapped)
+    assert None not in came_with
+
+    EXPORTERS[kind](peg, str(tmp_path))
+
+    left = face_meshes(peg.wrapped)
+    assert any(now is not was for was, now in zip(came_with, left, strict=True))
+
+
+def _two_keys():
+    """One solid placed twice, with a hole whose rim a finer mesh cuts in more pieces."""
+    from build123d import Compound, Pos
+
+    key = _key()
+    return Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * key])
+
+
 def test_a_fineness_asked_of_a_prepared_part_is_cut_for_it(tmp_path):
     """A part carries the mesh every file of a run is written at. Asked for a finer
     one, a writer cuts it, as it does for any shape."""
-    from build123d import Compound, Pos
-
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_stl, prepare
     from tests.mesh_figures import stl_mesh
 
-    key = _key()
-    pair = Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * key])
-    part = prepare(build_tree(pair), mesh=True).meshed[0]
+    part = prepare(build_tree(_two_keys()), mesh=True).meshed[0]
 
     as_carried = len(stl_mesh(export_stl(part, str(tmp_path / "carried")))[1])
     # Fine enough that the hole's rim is cut by its length and no longer by its turn.
     finer = len(stl_mesh(export_stl(part, str(tmp_path / "finer"), tolerance=0.0001))[1])
 
     assert finer > as_carried
+
+
+@pytest.mark.parametrize(
+    ("kind", "asked"),
+    [("glb", "deflection"), ("stl", "tolerance"), ("obj", "tolerance")],
+)
+def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, asked, tmp_path):
+    """That mesh is what every file written after this one is written from, the
+    whole glb among them: a writer asked for a fineness of its own cuts it on a
+    copy, and neither cuts the part's mesh again nor takes it off."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import EXPORTERS, prepare
+    from tests.mesh_figures import face_meshes
+
+    part = prepare(build_tree(_two_keys()), mesh=True).meshed[0]
+    carried = face_meshes(part.wrapped)
+
+    EXPORTERS[kind](part, str(tmp_path), **{asked: 0.0001})
+
+    left = face_meshes(part.wrapped)
+    assert len(left) == len(carried)
+    assert all(now is was for was, now in zip(carried, left, strict=True))
 
 
 def test_the_whole_glb_holds_each_distinct_solid_s_data_once(tmp_path):
@@ -1851,7 +1920,8 @@ def test_writing_the_whole_files_leaves_the_tree_and_the_build_as_they_were(tmp_
 
 def test_writing_the_whole_files_leaves_a_preparation_handed_in_as_it_was(tmp_path, meshings):
     """A run writes its part files and its whole files from one preparation, in
-    either order: the whole files cut nothing more and change no part of it."""
+    either order: the whole files cut nothing more and leave each part of it
+    unparented, unnamed, uncoloured and carrying the mesh it had."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_assembly, prepare
     from tests.mesh_figures import face_meshes
@@ -1910,3 +1980,28 @@ def test_a_preparation_with_no_mesh_is_not_what_the_whole_glb_is_written_from(tm
     assert all(part["points"] for part in glb_parts(whole))
     with pytest.raises(ValueError, match="no mesh"):
         _assembly_compound(tree, bare, meshed=True)
+
+
+@pytest.mark.parametrize(
+    ("lost", "named"),
+    [
+        (lambda prepared: prepared.meshed[0].wrapped, "board"),
+        (lambda prepared: prepared.definitions[1], "peg 1"),
+    ],
+    ids=["a part alone in its solid", "a solid several parts place"],
+)
+def test_a_whole_glb_is_not_written_with_a_part_left_out(lost, named, tmp_path):
+    """A part whose mesh is gone from the preparation would be a node that draws
+    nothing, in a file returned as the whole: the export fails naming the part."""
+    from OCP.BRepTools import BRepTools
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_assembly, prepare
+
+    tree = build_tree(_rack(pegs=3))
+    prepared = prepare(tree, mesh=True)
+    BRepTools.Clean_s(lost(prepared))
+
+    with pytest.raises(RuntimeError, match=f"{named}: "):
+        export_assembly(tree, str(tmp_path), prepared=prepared)
+    assert not (tmp_path / "assembly.glb").exists()

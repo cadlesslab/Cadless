@@ -405,7 +405,7 @@ def main(argv: list[str]) -> int:
             for kind in registry:
                 if kind not in writers:
                     _clear_previous(export_dir, kind)
-            # A build of several parts is sorted by the solid each part places,
+            # A build of several parts is grouped by the solid each part places,
             # and each solid meshed once, before any file is written. Every kind
             # that reads a mesh is then written from that one whatever else the
             # run writes, and a solid that cannot be meshed fails the build with

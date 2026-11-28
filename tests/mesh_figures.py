@@ -41,6 +41,33 @@ def _faces(shape) -> list:
     return found
 
 
+def mesher_holders() -> list:
+    """Every loaded module that holds the kernel's mesher under a name of its own.
+
+    A caller starts the mesher by the name its own module imported, so a test
+    that counts the mesher's starts, or forbids them, stands in for each of
+    those names. They are found rather than listed: a list goes out of date with
+    the library whose modules import the name, and a start through a name nobody
+    listed is a start nobody counts. Asked before any name is stood in for, and
+    of the modules' own names alone, so nothing is imported or computed by
+    looking. Each module once, however many names it is loaded under: stood in
+    for twice, one start would be counted twice.
+    """
+    import sys
+    import types
+
+    import build123d  # noqa: F401 - its modules import the mesher's name as they load
+    from OCP import BRepMesh
+
+    mesher = BRepMesh.BRepMesh_IncrementalMesh
+    holders: dict[int, types.ModuleType] = {}
+    for module in list(sys.modules.values()):
+        if isinstance(module, types.ModuleType):
+            if vars(module).get("BRepMesh_IncrementalMesh") is mesher:
+                holders[id(module)] = module
+    return list(holders.values())
+
+
 def face_meshes(shape) -> list:
     """The mesh each face of an OCCT ``shape`` carries, in face order: the kernel's
     own object, or ``None`` for a face that carries none.
@@ -186,7 +213,7 @@ def furthest_from(solid, points: list[Point], sample: int = 40) -> float:
 
     Of ``sample`` points taken evenly through the list: a mesh that is somewhere
     else, turned another way or mirrored is off by its whole size at most of
-    them, and asking the kernel for every point of a fine mesh takes minutes.
+    them, and asking the kernel for every point of a fine mesh is slow.
     """
     from OCP.BRep import BRep_Builder
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex

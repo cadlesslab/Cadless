@@ -71,8 +71,8 @@ def glb_parts(path: str | Path) -> list[dict]:
     rounded to four places, or ``None`` for a primitive drawn in none.
     ``accessors`` holds, per primitive, the accessors its positions and its
     indices are read through: two nodes that read the same ones draw one mesh's
-    data. ``points`` are the mesh's positions where a viewer draws them, Z up, in
-    mm.
+    data. ``points`` are the mesh's positions with every transform above them
+    composed, mapped back to the frame the model was built in: Z up, in mm.
     """
     document, binary = read_glb(Path(path))
     materials = document.get("materials", [])

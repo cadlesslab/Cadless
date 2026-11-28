@@ -1642,16 +1642,18 @@ def _run_into(folder: Path, tmp_path, capsys, code: str, kinds: str | None, meas
 
 @pytest.fixture
 def meshers(monkeypatch):
-    """Every start of the kernel's mesher, under each of the three names it is started
-    by: the kernel module's own, and the two build123d holds."""
-    from build123d import exporters3d
-    from build123d.topology import shape_core
+    """Every start of the kernel's mesher, as whose name for it was called: ``the
+    kernel's`` for the kernel module the engine calls it through, and otherwise the
+    name of the module that holds it."""
     from OCP import BRepMesh
+
+    from tests.mesh_figures import mesher_holders
 
     started: list[str] = []
 
-    def counting(module, by: str) -> None:
+    def counting(module) -> None:
         mesher = module.BRepMesh_IncrementalMesh
+        by = "the kernel's" if module is BRepMesh else module.__name__
 
         def counted(*args):
             started.append(by)
@@ -1659,9 +1661,8 @@ def meshers(monkeypatch):
 
         monkeypatch.setattr(module, "BRepMesh_IncrementalMesh", counted)
 
-    counting(BRepMesh, "the kernel's name")
-    counting(shape_core, "Shape.mesh")
-    counting(exporters3d, "export_stl")
+    for module in mesher_holders():
+        counting(module)
     return started
 
 
@@ -1680,7 +1681,7 @@ def test_a_run_cuts_one_mesh_for_each_distinct_solid_whatever_it_writes(
 
     assert payload["ok"] is True, payload.get("error")
     assert payload["assembly"] is not None
-    assert meshers == ["the kernel's name"] * cut
+    assert meshers == ["the kernel's"] * cut
 
 
 #: One solid at the identity and turned: a writer left to judge a mesh it is handed
@@ -1732,12 +1733,41 @@ def test_a_kind_added_to_the_registry_is_handed_parts_with_no_mesh_on_them(
     assert handed == [{None}] * 3
 
 
+def test_a_part_s_step_is_written_from_the_part_as_the_tree_baked_it(tmp_path, capsys, monkeypatch):
+    """In a run that cuts meshes too: the parts that were measured are the ones a step
+    is written from, and never the copies made to carry a mesh."""
+    from cadless import assembly_tree, exporters
+
+    read, write = assembly_tree.build_tree, exporters.EXPORTERS["step"]
+    trees: list = []
+    handed: list = []
+
+    def kept(*args, **kwargs):
+        trees.append(read(*args, **kwargs))
+        return trees[-1]
+
+    def recorded(shape, out_dir, name="model"):
+        handed.append(shape)
+        return write(shape, out_dir, name)
+
+    monkeypatch.setattr(assembly_tree, "build_tree", kept)
+    monkeypatch.setattr(exporters, "EXPORTERS", {**exporters.EXPORTERS, "step": recorded})
+
+    payload = _run_into(tmp_path / "out", tmp_path, capsys, _KEYS, None, measure=False)
+
+    assert payload["ok"] is True, payload.get("error")
+    (tree,) = trees
+    assert len(handed) == len(tree.parts) == 2
+    assert all(shape is part.solid for shape, part in zip(handed, tree.parts, strict=True))
+
+
 @pytest.mark.parametrize("kinds", [None, '["glb"]'], ids=["every kind", "glb"])
 def test_a_face_the_mesher_leaves_bare_fails_the_run_naming_the_part(
     tmp_path, capsys, monkeypatch, kinds
 ):
-    """Whatever the run writes: a glb is not written with the face missing where the
-    obj beside it would have failed the build."""
+    """Whatever the run writes, and before it writes any of it: a glb is not written
+    with the face missing where the obj beside it would have failed the build, and
+    no file of a kind written earlier is left behind as this build's."""
     from OCP import BRepMesh
 
     monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", lambda *args: None)
@@ -1747,4 +1777,4 @@ def test_a_face_the_mesher_leaves_bare_fails_the_run_naming_the_part(
     assert payload["ok"] is False
     assert payload["error"].startswith("post-process: ")
     assert "board: the mesher left a face of it without a mesh" in payload["error"]
-    assert not list((tmp_path / "out").glob("*.glb"))
+    assert list((tmp_path / "out").iterdir()) == []

@@ -15,10 +15,11 @@ uniformly; ``export_assembly``, the whole build as one file of a kind, is outsid
 it. ``read_kinds`` reads which of the registry's kinds a caller asks a run for.
 
 A build of several parts is prepared before its files are written
-(``prepare``): its parts are sorted by the solid each places and each distinct
+(``prepare``): its parts are grouped by the solid each places and each distinct
 solid is meshed once. The kinds of ``MESHED_KINDS`` write such a part from the
-mesh it carries and start no mesher, and the whole-assembly files hold a solid
-several parts place once.
+mesh it carries and start no mesher, so its STL is written by the kernel's
+writer alone and its OBJ is read off that mesh rather than tessellated. The
+whole-assembly files hold a solid several parts place once.
 """
 
 from __future__ import annotations
@@ -123,14 +124,15 @@ def _quiet_occt() -> None:
         printer.SetTraceLevel(Message_Gravity.Message_Fail)
 
 
-def _kind(char: str) -> str:
-    """``L`` for a letter, ``N`` for a digit, and ``""`` for anything else."""
+def _char_class(char: str) -> str:
+    """``L`` for a letter, ``N`` for a number character, and ``""`` for anything else."""
     major = unicodedata.category(char)[0]
     return major if major in ("L", "N") else ""
 
 
 def _words(name: str) -> list[str]:
-    """``name`` cut into its words: each run of letters, of digits, or of anything else.
+    """``name`` cut into its words: each run of letters, of number characters, or of
+    anything else.
 
     Read by Unicode category rather than by ``\\w``, which takes a vowel sign, or
     an accent written as a mark of its own, for a separator and so ends a word in
@@ -139,7 +141,7 @@ def _words(name: str) -> list[str]:
     words: list[str] = []
     for char in name:
         mark = unicodedata.category(char)[0] == "M"
-        if words and (mark or _kind(char) == _kind(words[-1][0])):
+        if words and (mark or _char_class(char) == _char_class(words[-1][0])):
             words[-1] += char
         else:
             words.append(char)
@@ -150,8 +152,8 @@ def _definition_name(names: list[str]) -> str:
     """The name of a solid placed under ``names``, or ``""`` where they share none.
 
     The name every placement has; else the whole words they all begin with;
-    else the whole words they all end with. Never one placement's own name
-    unless every placement has it: the solid is each of them. Whole words, so
+    else the whole words they all end with. Never more of a name than every
+    placement's name holds: the solid is each of them. Whole words, so
     that ``bracket`` and ``brace`` share nothing; without the separator the
     shared words end or begin on; and only a name that holds a letter, because
     a number alone is what the placements are told apart by, not what they are.
@@ -168,13 +170,13 @@ def _definition_name(names: list[str]) -> str:
     while ended < fewest and all(words[-1 - ended] == first[-1 - ended] for words in split):
         ended += 1
     for shared in (first[:begun], first[len(first) - ended :]):
-        # Words alternate in kind, so at most one separator sits at each end.
-        if shared and not _kind(shared[0][0]):
+        # Words alternate in class, so at most one separator sits at each end.
+        if shared and not _char_class(shared[0][0]):
             shared = shared[1:]
-        if shared and not _kind(shared[-1][0]):
+        if shared and not _char_class(shared[-1][0]):
             shared = shared[:-1]
         text = "".join(shared)
-        if any(_kind(char) == "L" for char in text):
+        if any(_char_class(char) == "L" for char in text):
             return text
     return ""
 
@@ -300,22 +302,55 @@ def _xcaf_document(shape, *, auto_naming: bool, instanced: bool = False):
     return doc
 
 
+def _has_a_bare_face(shape) -> bool:
+    """Whether a face of the OCCT ``shape`` carries no mesh."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    faces = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_FACE)
+    while faces.More():
+        face = TopoDS.Face_s(faces.Current())
+        if BRep_Tool.Triangulation_s(face, TopLoc_Location()) is None:
+            return True
+        faces.Next()
+    return False
+
+
 def _carries_its_mesh(result) -> bool:
     """Whether ``result`` is a part ``prepare`` meshed, with that mesh still on it.
 
     Both are asked. A copy of such a part keeps what ``prepare`` noted on it and
     not its mesh, and is then a shape like any other: written as it is, its
-    file would hold nothing.
+    file would hold nothing. And a mesh nobody here made was cut for something
+    else, at a fineness nobody chose for these files.
     """
     if getattr(result, "mesh_is_prepared", False) is not True:
         return False
-    from OCP.BRep import BRep_Tool
-    from OCP.TopLoc import TopLoc_Location
+    return not _has_a_bare_face(result.wrapped)
 
-    return all(
-        BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location()) is not None
-        for face in result.faces()
-    )
+
+def _to_cut_anew(result):
+    """``result`` for a writer asked for a fineness of its own: itself, or a copy
+    with no mesh where it carries the one ``prepare`` gave it.
+
+    Such a writer meshes what it is handed, in place, and the GLB's takes the
+    mesh off again afterwards. The mesh a prepared part carries is what the
+    files written after this one are written from, the whole GLB among them,
+    so there it is a copy that is cut and the part is left as it was.
+    """
+    return copy.deepcopy(result) if _carries_its_mesh(result) else result
+
+
+def _leaves(shape):
+    """The shapes of ``shape``'s tree that hold no other, in tree order."""
+    below = getattr(shape, "children", ()) or ()
+    if not below:
+        yield shape
+    for child in below:
+        yield from _leaves(child)
 
 
 def _mesh_of(result) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
@@ -365,6 +400,10 @@ def _write_glb(
     ``meshed`` says every shape of the tree carries the mesh it is to be written
     from. Then none is meshed here, whatever ``deflection`` is, and none has its
     mesh taken off: the mesh is there for the files written after this one too.
+    It is not taken at its word: the writer draws nothing for a face with no
+    mesh and says nothing of it, so a shape that carries none on a face raises
+    ``RuntimeError`` naming it before anything is written, rather than be left
+    out of a file that is returned as written.
     """
     from build123d import Location
     from OCP.BRepTools import BRepTools
@@ -373,6 +412,11 @@ def _write_glb(
     from OCP.TCollection import TCollection_AsciiString
     from OCP.TColStd import TColStd_IndexedDataMapOfStringString
 
+    if meshed:
+        for leaf in _leaves(shape):
+            if leaf.wrapped is not None and _has_a_bare_face(leaf.wrapped):
+                named = leaf.label or "a shape"
+                raise RuntimeError(f"{named}: a face of it carries no mesh to write {path} from")
     _quiet_occt()
     placed = shape.location
     shape.location = placed * Location((0, 0, 0), (1, 0, 0), -90)
@@ -480,17 +524,20 @@ def export_glb(
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
     ``settings.gltf_deflection``. A part ``prepare`` meshed is written from the
     mesh it carries, unless a deflection is asked: that mesh was cut at the
-    default.
+    default, and the one asked for is cut on a copy (``_to_cut_anew``).
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.glb")
     shape = _location_as_a_child(result)
+    # Only as it was handed: put under a compound, it is a copy without the mesh.
+    as_it_is = deflection is None and shape is result and _carries_its_mesh(result)
+    if shape is result and not as_it_is:
+        shape = _to_cut_anew(result)
     _write_glb(
         shape,
         path,
         deflection if deflection is not None else settings.gltf_deflection,
-        # Only as it was handed: put under a compound, it is a copy without the mesh.
-        meshed=deflection is None and shape is result and _carries_its_mesh(result),
+        meshed=as_it_is,
     )
     return path
 
@@ -509,7 +556,8 @@ def export_stl(
     part ``prepare`` meshed is written from the mesh it carries, unless a
     tolerance is asked, by the kernel's writer alone: build123d's starts the
     mesher on whatever it is handed, and the mesher cuts again what it judges
-    too coarse for the place the part is in.
+    too coarse for the place the part is in. A tolerance asked of such a part is
+    cut on a copy (``_to_cut_anew``).
     """
     from build123d import export_stl as _export_stl
 
@@ -524,7 +572,7 @@ def export_stl(
             raise RuntimeError(f"the STL writer did not write {path}")
         return path
     _export_stl(
-        result,
+        _to_cut_anew(result),
         path,
         tolerance=tolerance if tolerance is not None else settings.gltf_deflection,
     )
@@ -544,13 +592,13 @@ def export_obj(
     minimal ``v``/``f`` form (OBJ face indices are 1-based). `tolerance` is the
     tessellation linear deflection; defaults to ``settings.gltf_deflection``. A
     part ``prepare`` meshed is written from the mesh it carries, unless a
-    tolerance is asked.
+    tolerance is asked, which is cut on a copy (``_to_cut_anew``).
     """
     if tolerance is None and _carries_its_mesh(result):
         points, triangles = _mesh_of(result)
     else:
         tol = tolerance if tolerance is not None else settings.gltf_deflection
-        vertices, triangles = result.tessellate(tol)
+        vertices, triangles = _to_cut_anew(result).tessellate(tol)
         points = [(v.X, v.Y, v.Z) for v in vertices]
 
     os.makedirs(out_dir, exist_ok=True)
@@ -575,8 +623,9 @@ EXPORTERS = {
     "obj": export_obj,
 }
 
-#: The kinds written from the mesh a part carries. A run hands each of them a
-#: part of ``Prepared.meshed``, and every other kind the tree's own part.
+#: The kinds written from the mesh a part carries. A run of a build of several
+#: parts hands each of them a part of ``Prepared.meshed``, and every other kind
+#: the tree's own part.
 MESHED_KINDS = ("glb", "stl", "obj")
 
 #: How much of a name a refusal repeats.
@@ -653,11 +702,12 @@ def read_kinds(data) -> tuple[str, ...] | None:
 
 @dataclass(frozen=True)
 class Prepared:
-    """A tree's parts sorted by the solid each places, for the files written of them.
+    """A tree's parts grouped by the solid each places, for the files written of them.
 
     What ``prepare`` returns. Every shape here is a copy made for the files:
     nothing of the build's own and nothing of the tree's is meshed, has a mesh
-    taken off it, or is put into a compound.
+    taken off it, or is put into a compound. The lists that are per part follow
+    the tree's own list of parts, place for place.
     """
 
     tree: Any  # the tree it was made from
@@ -695,20 +745,23 @@ def _placement(location, scale: float):
 
 
 def prepare(tree, *, mesh: bool) -> Prepared:
-    """Sort ``tree``'s parts by the solid each places, and mesh each solid once.
+    """Group ``tree``'s parts by the solid each places, and mesh each solid once.
 
     Two parts place one solid where the build placed one shape twice: the same
     shape, the same way round, each by a location that only moves and turns it.
     A shape copied, built again or placed by a mirror or a scale is another
-    solid, and so is every part of a tree that kept no placement.
+    solid, and so is every part of a tree that kept no placement. The parts
+    stay in the tree's order, and are read by their place in its list rather
+    than by the number each carries, which a tree made by hand need not keep in
+    step with it.
 
     A solid is made here once, as a copy at no location in the units the files
     are written in, and meshed once where ``mesh`` asks. Scaled before it is
-    meshed: the mesher's smallest triangle is a length in the shape's own units,
-    so a solid authored in metres would be cut a thousand times coarser than
-    the same solid in millimetres. Each part then gets the solid placed where
-    the part is, its mesh carried over, as a shape of its own: writing one
-    part's file leaves every other part's mesh as it was.
+    meshed: the fineness a mesh is cut at is a length in the shape's own units,
+    so a solid authored in metres would be cut far coarser than the same solid
+    in millimetres. Each part then gets the solid placed where the part is, its
+    mesh carried over, as a shape of its own: writing one part's file leaves
+    every other part's mesh as it was.
 
     Nothing of the build's is meshed, and nothing of the tree's: the tree's
     parts are what the measurement and the STEP files read, and a mesh left on
@@ -718,13 +771,9 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     """
     from build123d import Solid
     from OCP import BRepMesh
-    from OCP.BRep import BRep_Tool
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
     from OCP.gp import gp_Pnt, gp_Trsf
-    from OCP.TopAbs import TopAbs_ShapeEnum
-    from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
 
     grow = gp_Trsf()
@@ -764,18 +813,13 @@ def prepare(tree, *, mesh: bool) -> Prepared:
         BRepMesh.BRepMesh_IncrementalMesh(
             definition, settings.gltf_deflection, True, _ANGULAR_DEFLECTION, True
         )
-        faces = TopExp_Explorer(definition, TopAbs_ShapeEnum.TopAbs_FACE)
-        while faces.More():
-            face = TopoDS.Face_s(faces.Current())
-            if BRep_Tool.Triangulation_s(face, TopLoc_Location()) is None:
-                name = tree.parts[owner.index(place)].name
-                raise RuntimeError(f"{name}: the mesher left a face of it without a mesh")
-            faces.Next()
+        if _has_a_bare_face(definition):
+            name = tree.parts[owner.index(place)].name
+            raise RuntimeError(f"{name}: the mesher left a face of it without a mesh")
     meshed = []
-    for part in tree.parts:
-        placement = where[part.index].Transformation()
-        definition = definitions[owner[part.index]]
-        solid = Solid(BRepBuilderAPI_Transform(definition, placement, True, True).Shape())
+    for owned, at in zip(owner, where, strict=True):
+        moved = BRepBuilderAPI_Transform(definitions[owned], at.Transformation(), True, True)
+        solid = Solid(moved.Shape())
         solid.mesh_is_prepared = True
         meshed.append(solid)
     return Prepared(tree, definitions, owner, where, meshed)
@@ -787,23 +831,24 @@ def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool =
     Built from the parts rather than from the build's own ``result``, because
     the parts are already what the part files hold -- placed, scaled and in
     part order -- and a file of the whole should agree with the files of its
-    pieces. Each part is a deep copy, so putting it in a compound neither moves
-    nor freezes the tree's own.
+    pieces. Handed no preparation, each part is a deep copy, as it always was,
+    so putting it in a compound neither moves nor freezes the tree's own.
 
     Handed what ``prepare`` made of the tree, a part whose solid several parts
     place goes in as that solid at the part's own location, so the compound
     holds the solid once however often it is placed. A part alone in placing
-    its solid goes in as it always did, and with ``meshed`` as the shape that
-    carries its mesh instead, under a wrapper of its own: the prepared part is
-    not what gets the name, the colour and the parent. ``meshed`` is for the
-    file that reads a mesh, and raises ``ValueError`` where the preparation
-    holds none. With no preparation the compound is the one it has always
-    been, a copy of every part.
+    its solid goes in as a deep copy still, and with ``meshed`` as the shape
+    that carries its mesh instead, under a wrapper of its own: the prepared
+    part is not what gets the name, the colour and the parent. ``meshed`` is
+    for the file that reads a mesh, and raises ``ValueError`` where the
+    preparation holds none.
 
     Groups are told apart by ``group_ids`` rather than by label: two sibling
     sub-assemblies may share one, and keyed by label they would merge into one
     node and pull the second one's parts ahead of what lies between them. A
-    group's parts are consecutive in part order, so each group is one run.
+    group's parts are consecutive in part order, so each group is one run. A
+    part is looked up in the preparation by its place in the tree's list, as
+    ``prepare`` filed it.
     """
     from build123d import Color, Compound, Solid
 
@@ -814,13 +859,13 @@ def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool =
         for definition in prepared.owner:
             placing[definition] = placing.get(definition, 0) + 1
 
-    def named(part):
-        definition = None if prepared is None else prepared.owner[part.index]
+    def named(part, place: int):
+        definition = None if prepared is None else prepared.owner[place]
         if definition is not None and placing[definition] > 1:
-            where = prepared.where[part.index]
+            where = prepared.where[place]
             solid = Solid(prepared.definitions[definition].Located(where))
         elif meshed:
-            solid = Solid(prepared.meshed[part.index].wrapped)
+            solid = Solid(prepared.meshed[place].wrapped)
         else:
             solid = copy.deepcopy(part.solid)
         solid.label = part.name
@@ -828,13 +873,15 @@ def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool =
             solid.color = Color(*part.color)
         return solid
 
-    def gather(members: list, depth: int) -> list:
+    def gather(members: list, depth: int, first: int) -> list:
+        """``members`` under their groups from ``depth`` down; ``first`` is the
+        place of the first of them in the tree's list."""
         children: list = []
         start = 0
         while start < len(members):
             part = members[start]
             if len(part.group_ids) == depth:
-                children.append(named(part))
+                children.append(named(part, first + start))
                 start += 1
                 continue
             group = part.group_ids[depth]
@@ -845,7 +892,7 @@ def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool =
                 and members[end].group_ids[depth] == group
             ):
                 end += 1
-            inner = gather(members[start:end], depth + 1)
+            inner = gather(members[start:end], depth + 1, first + start)
             children.append(Compound(children=inner, label=part.path[depth]))
             start = end
         return children
@@ -854,8 +901,8 @@ def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool =
     # The root is a group of its own when the build labelled its result: the
     # first group the walk meets, holding every part.
     if tree.name and parts and all(part.group_ids[:1] == (0,) for part in parts):
-        return Compound(children=gather(parts, 1), label=tree.name)
-    return Compound(children=gather(parts, 0), label=tree.name)
+        return Compound(children=gather(parts, 1, 0), label=tree.name)
+    return Compound(children=gather(parts, 0, 0), label=tree.name)
 
 
 def export_assembly(
@@ -876,16 +923,20 @@ def export_assembly(
     The GLB carries a node per part and per labelled group, named as the tree
     names them, and a material per colour; the STEP names its products the same
     way. A solid several parts place is in each file once: the GLB's nodes for
-    those parts read one mesh's data, and the STEP places one product, named by
-    ``_definition_name``, once per part. Each part still has a node or a
-    placement of its own, in part order, under its own name and colour. Raises
-    when a file it was to write is not written.
+    those parts read one mesh's data, and the STEP places one product once per
+    part, named by ``_definition_name``, or as any product with no label where
+    that gives no name. Each part still has a node or a placement of its own,
+    in part order, under its own name and colour. Raises when a file it was to
+    write is not written.
 
     ``prepared`` is what ``prepare`` made of this tree, where the caller has
     it: the files are then written from the meshes the part files were, and
     nothing is meshed again. A preparation of another tree raises
     ``ValueError``. Handed none, or one with no mesh where the GLB is asked,
     the files are written from one made here, meshed only if the GLB is asked.
+    A preparation that has lost a mesh since it was made raises
+    ``RuntimeError`` naming the part, where the GLB is asked: a part it could
+    not draw is not left out of a file returned as the whole.
     """
     wanted = {
         kind: name
