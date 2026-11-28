@@ -650,8 +650,9 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
     of the slide clashed with it, however briefly, which no stepped walk can
     promise.
 
-    The sweep runs from where the part starts out to the farthest point any
-    bounding sphere could still be met, so it covers every travel window at once.
+    The sweep runs from where the part starts out at least to the farthest point
+    any bounding sphere could still be met, so it covers every travel window at
+    once.
 
     Only the relative motion matters: the part meeting another while it moves
     along the heading is the other meeting the part while it moves back along it.
@@ -824,11 +825,16 @@ class _Scene:
         """The part's sweep along ``direction`` over at least ``length``, built once a heading.
 
         A sweep built longer answers a shorter travel as well: the travel runs
-        out to the farthest point another part's bounding sphere is still met,
-        so what a longer sweep adds lies where no part stands, and no verdict
-        read from it differs. A longer travel builds the sweep again, and keeps
-        that one. ``None``, where the part has no exact sweep, is kept the same
-        way, since asking again would only spend another probe to hear it.
+        out to the farthest point the bounding sphere of a part the sweep is
+        tested against is still met, so what a longer sweep adds lies where none
+        of those parts can be met, and no verdict read from it differs -- unless
+        the kernel refuses one of the booleans a longer prism's box lets through
+        where a shorter one's would have skipped it, which sends that pair to be
+        ruled another way, as any refusal does. A longer travel builds the sweep
+        again, and keeps that one. ``None``, where the part has no exact sweep,
+        is kept the same way, since asking again would only spend another probe
+        to hear it. Past ``_SWEEPS_KEPT_MOST`` a new sweep is built and used, and
+        not kept.
         """
         values = (direction.X, direction.Y, direction.Z)
         key = (index, *(round(float(v), _HEADING_KEY_DECIMALS) for v in values))
@@ -836,7 +842,8 @@ class _Scene:
         if kept is not None and kept[0] >= length:
             return kept[1]
         pieces = _sweep(self.parts[index], direction, length, budget)
-        self._sweeps[key] = (length, pieces)
+        if kept is not None or len(self._sweeps) < _SWEEPS_KEPT_MOST:
+            self._sweeps[key] = (length, pieces)
         return pieces
 
     def axes(self, index):
@@ -1414,9 +1421,19 @@ def _prism_overlap(prism, other) -> float | None:
         return None
 
 
-#: Digits a heading is rounded to before it keys a line: rounding noise in a
-#: direction meant to be exact must not split one line into two.
+#: Digits a heading is rounded to before it keys a line or a kept sweep:
+#: rounding noise in a direction meant to be exact must not split one into two.
 _HEADING_KEY_DECIMALS = 12
+
+#: The most sweeps one measurement keeps for its later rounds.
+#:
+#: A kept sweep holds the kernel's prisms for every face of its part until the
+#: measurement ends, where each ruling used to free its own as it returned, so
+#: an unbounded store would grow with every part and heading the search tries.
+#: The first ones built are kept rather than the latest, so a search whose
+#: rounds ask for more sweeps than this keeps reusing those instead of dropping
+#: each one just before the next round asks for it again.
+_SWEEPS_KEPT_MOST = 64
 
 #: Digits, in millimetres, an axis's position is rounded to before it keys a
 #: line, so the cylinders of one bore -- split at a seam or by a cut -- share one.

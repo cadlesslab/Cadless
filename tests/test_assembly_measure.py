@@ -2182,41 +2182,77 @@ def _counting_sweeps(monkeypatch):
 
 
 def test_a_search_builds_each_part_s_sweep_along_a_heading_once(monkeypatch):
-    # The block is ruled again once the cup is out, along headings it was ruled
-    # along before; nothing moved, so the sweep it already has still answers.
+    # The block is ruled again once the lid and then the cup are out, along
+    # headings it was ruled along before; nothing moved, so the sweep it already
+    # has still answers.
     import cadless.assembly_measure as module
 
     built = _counting_sweeps(monkeypatch)
+    asked: list[tuple] = []
+    real = module._Scene.swept
+
+    def asking(scene, index, direction, length, budget):
+        asked.append((index, direction.X, direction.Y, direction.Z))
+        return real(scene, index, direction, length, budget)
+
+    monkeypatch.setattr(module._Scene, "swept", asking)
     order, trapped, unchecked, _ = module._disassembly_order(
         _block_in_a_cup_under_a_lid(), module._Budget(10**6, 600.0)
     )
     assert (order, trapped, unchecked) == ([2, 0, 1], [], [])
+    assert len(asked) > len(set(asked))
     headings = [entry[:4] for entry in built]
     assert len(headings) == len(set(headings))
 
 
-def test_a_kept_sweep_answers_a_shorter_travel_and_a_longer_one_is_built(monkeypatch):
-    # The travel is out to the farthest part still in the way, so a sweep built
-    # longer differs only where no part stands, and answers the same.
+def _scene_and_budget():
     import cadless.assembly_measure as module
 
+    return module._Scene(_block_in_a_cup_under_a_lid()), module._Budget(10**6, 600.0)
+
+
+def test_a_kept_sweep_answers_a_shorter_travel(monkeypatch):
+    # The travel is out to the farthest part still in the way, so a sweep built
+    # longer differs only where no part it is tested against can be met.
     built = _counting_sweeps(monkeypatch)
-    scene = module._Scene(_block_in_a_cup_under_a_lid())
-    budget = module._Budget(10**6, 600.0)
-    up = Vector(0, 0, 1)
-    first = scene.swept(0, up, 20.0, budget)
-    assert scene.swept(0, up, 12.0, budget) is first
-    assert len(built) == 1
-    scene.swept(0, up, 30.0, budget)
+    scene, budget = _scene_and_budget()
+    first = scene.swept(0, Vector(0, 0, 1), 20.0, budget)
+    assert scene.swept(0, Vector(0, 0, 1), 12.0, budget) is first
+    assert [entry[4] for entry in built] == [20.0]
+
+
+def test_a_longer_travel_builds_the_sweep_again_and_keeps_that_one(monkeypatch):
+    built = _counting_sweeps(monkeypatch)
+    scene, budget = _scene_and_budget()
+    for length in (20.0, 30.0, 25.0):
+        scene.swept(0, Vector(0, 0, 1), length, budget)
+    assert [entry[4] for entry in built] == [20.0, 30.0]
+
+
+def test_a_heading_and_its_reverse_keep_a_sweep_each(monkeypatch):
+    built = _counting_sweeps(monkeypatch)
+    scene, budget = _scene_and_budget()
+    scene.swept(0, Vector(0, 0, 1), 20.0, budget)
     scene.swept(0, Vector(0, 0, -1), 12.0, budget)
-    assert [entry[4] for entry in built] == [20.0, 30.0, 12.0]
+    assert [entry[4] for entry in built] == [20.0, 12.0]
 
 
 def test_a_kept_sweep_costs_no_probe(monkeypatch):
-    import cadless.assembly_measure as module
-
-    scene = module._Scene(_block_in_a_cup_under_a_lid())
-    budget = module._Budget(10**6, 600.0)
+    scene, budget = _scene_and_budget()
     scene.swept(0, Vector(0, 0, 1), 20.0, budget)
     monkeypatch.setattr(budget, "spend", lambda: pytest.fail("a kept sweep spent a probe"))
     scene.swept(0, Vector(0, 0, 1), 20.0, budget)
+
+
+def test_past_the_bound_a_sweep_is_used_and_not_kept_and_the_first_ones_stay(monkeypatch):
+    import cadless.assembly_measure as module
+
+    monkeypatch.setattr(module, "_SWEEPS_KEPT_MOST", 1)
+    built = _counting_sweeps(monkeypatch)
+    scene, budget = _scene_and_budget()
+    up = Vector(0, 0, 1)
+    scene.swept(0, up, 20.0, budget)
+    assert scene.swept(1, up, 20.0, budget) is not None
+    scene.swept(1, up, 20.0, budget)
+    scene.swept(0, up, 20.0, budget)
+    assert [entry[0] for entry in built] == [id(scene.parts[0])] + [id(scene.parts[1])] * 2
