@@ -38,16 +38,18 @@ function light(root: THREE.Object3D, color: THREE.Color | null): void {
   });
 }
 
-/** Show or hide part `part`, and light it when it is the one picked out. */
-export function showPart(
-  group: THREE.Object3D,
-  part: number,
-  hidden: readonly number[],
-  highlighted: number | null,
-  color: THREE.Color,
-): void {
-  group.visible = !hidden.includes(part);
-  light(group, part === highlighted ? color : null);
+/** What the parts are drawn as: which are hidden, and which are picked out. */
+export interface PartViewState {
+  hiddenParts: readonly number[];
+  highlightedParts: readonly number[];
+  selectedPart: number | null;
+}
+
+/** Show or hide part `part`, and light it while it is picked out or selected. */
+export function showPart(group: THREE.Object3D, part: number, view: PartViewState, color: THREE.Color): void {
+  group.visible = !view.hiddenParts.includes(part);
+  const lit = view.selectedPart === part || view.highlightedParts.includes(part);
+  light(group, lit ? color : null);
 }
 
 /** Put a part back as it was loaded: shown, and not picked out. */
@@ -66,14 +68,19 @@ export function followPartView(
   groups: Map<number, THREE.Object3D>,
   color: () => THREE.Color,
 ): () => void {
-  let hidden: readonly number[] | null = null;
-  let highlighted: number | null = null;
+  let shown: PartViewState | null = null;
   const apply = () => {
     const state = viewportStore.get();
-    if (state.hiddenParts === hidden && state.highlightedPart === highlighted) return;
-    hidden = state.hiddenParts;
-    highlighted = state.highlightedPart;
-    groups.forEach((group, part) => showPart(group, part, state.hiddenParts, state.highlightedPart, color()));
+    if (
+      shown &&
+      state.hiddenParts === shown.hiddenParts &&
+      state.highlightedParts === shown.highlightedParts &&
+      state.selectedPart === shown.selectedPart
+    ) {
+      return;
+    }
+    shown = { hiddenParts: state.hiddenParts, highlightedParts: state.highlightedParts, selectedPart: state.selectedPart };
+    groups.forEach((group, part) => showPart(group, part, state, color()));
   };
   apply();
   return viewportStore.subscribe(apply);
@@ -106,11 +113,8 @@ export function firstDrawnHitOn<T extends { object: THREE.Object3D; eventObject:
 }
 
 /** Whether the viewport shows the model as it is: no part hidden, none picked
- * out. A picture taken otherwise — a thumbnail kept for the version — would be a
- * picture of something else. */
-export function showsModelAsItIs(state: {
-  hiddenParts: readonly number[];
-  highlightedPart: number | null;
-}): boolean {
-  return state.hiddenParts.length === 0 && state.highlightedPart === null;
+ * out or selected. A picture taken otherwise — a thumbnail kept for the version
+ * — would be a picture of something else. */
+export function showsModelAsItIs(state: PartViewState): boolean {
+  return state.hiddenParts.length === 0 && state.highlightedParts.length === 0 && state.selectedPart === null;
 }

@@ -49,16 +49,16 @@ describe("PartList", () => {
     render(<PartList version={version()} />);
     const row = screen.getByRole("checkbox", { name: "wheel_fl" }).closest("li")!;
     fireEvent.mouseEnter(row);
-    expect(viewportStore.get().highlightedPart).toBe(2);
+    expect(viewportStore.get().highlightedParts).toEqual([2]);
     fireEvent.mouseLeave(row);
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
   it("lets go of the part picked out when it goes away", () => {
     const { unmount } = render(<PartList version={version()} />);
     fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("li")!);
     unmount();
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
   it("offers nothing to change while something else is on screen", () => {
@@ -84,7 +84,7 @@ describe("PartList", () => {
     viewportStore.showPreview({ url: "/depot/a", title: "Bracket" });
     render(<PartList version={version()} />);
     fireEvent.mouseEnter(screen.getByRole("checkbox", { name: "shell" }).closest("li")!);
-    expect(viewportStore.get().highlightedPart).toBeNull();
+    expect(viewportStore.get().highlightedParts).toEqual([]);
   });
 
   it("lists nothing for a model printed whole", () => {

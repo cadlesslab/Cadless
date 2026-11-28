@@ -56,8 +56,12 @@ export interface ViewportState {
   assemblyPlay: AssemblyPlay | null; // which way the parts move on their own; null when still
   // parts, by the ordinal their files are numbered by
   hiddenParts: number[]; // not drawn
-  highlightedPart: number | null; // picked out in the part list
+  highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
+  selectedPart: number | null; // picked in the viewport or the list, until another is
 }
+
+/** No parts: one list, so an unchanged "none" never reads as a change. */
+const NONE: readonly number[] = [];
 
 const initial: ViewportState = {
   projection: "perspective",
@@ -76,7 +80,8 @@ const initial: ViewportState = {
   assemblyPosition: 0,
   assemblyPlay: null,
   hiddenParts: [],
-  highlightedPart: null,
+  highlightedParts: NONE,
+  selectedPart: null,
 };
 
 type Listener = () => void;
@@ -186,19 +191,33 @@ export class ViewportStore {
       hiddenParts: hidden.includes(part) ? hidden.filter((p) => p !== part) : [...hidden, part],
     });
   }
+  /** Hide every part of `parts`, or show every one: a group's row acts on all below it. */
+  setPartsHidden(parts: readonly number[], hidden: boolean) {
+    const rest = this.state.hiddenParts.filter((p) => !parts.includes(p));
+    this.set({ hiddenParts: hidden ? [...rest, ...parts] : rest });
+  }
   showAllParts() {
     if (this.state.hiddenParts.length) this.set({ hiddenParts: [] });
   }
+  highlightPart(part: number | null) {
+    this.highlightParts(part === null ? NONE : [part]);
+  }
   // Only on a change: the part list sets this on every pointer movement in and
   // out of a row, and each set wakes every subscriber.
-  highlightPart(part: number | null) {
-    if (this.state.highlightedPart !== part) this.set({ highlightedPart: part });
+  highlightParts(parts: readonly number[]) {
+    const now = this.state.highlightedParts;
+    if (now.length === parts.length && now.every((p, i) => p === parts[i])) return;
+    this.set({ highlightedParts: parts.length ? [...parts] : NONE });
   }
-  /** Forget what was hidden and picked out. Both name parts by ordinal, and the
-   * same ordinal on another model is another part. */
+  selectPart(part: number | null) {
+    if (this.state.selectedPart !== part) this.set({ selectedPart: part });
+  }
+  /** Forget what was hidden, picked out and selected. Each names parts by
+   * ordinal, and the same ordinal on another model is another part. */
   resetParts() {
-    if (this.state.hiddenParts.length || this.state.highlightedPart !== null) {
-      this.set({ hiddenParts: [], highlightedPart: null });
+    const { hiddenParts, highlightedParts, selectedPart } = this.state;
+    if (hiddenParts.length || highlightedParts.length || selectedPart !== null) {
+      this.set({ hiddenParts: [], highlightedParts: NONE, selectedPart: null });
     }
   }
 

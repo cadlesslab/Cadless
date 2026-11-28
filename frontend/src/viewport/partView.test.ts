@@ -21,29 +21,34 @@ function part(color = 0x808080): { group: THREE.Group; material: THREE.MeshStand
 
 afterEach(() => viewportStore.resetParts());
 
+/** What the list says: hidden `hidden`, picked out `lit`, selected `selected`. */
+function view(hidden: number[], lit: number[] = [], selected: number | null = null) {
+  return { hiddenParts: hidden, highlightedParts: lit, selectedPart: selected };
+}
+
 describe("showPart", () => {
   it("hides a part the list hid and shows the rest", () => {
     const a = part();
     const b = part();
-    showPart(a.group, 0, [0], null, BLUE);
-    showPart(b.group, 1, [0], null, BLUE);
+    showPart(a.group, 0, view([0]), BLUE);
+    showPart(b.group, 1, view([0]), BLUE);
     expect(a.group.visible).toBe(false);
     expect(b.group.visible).toBe(true);
   });
 
   it("lights the part picked out, and puts it back exactly as it was", () => {
     const a = part();
-    showPart(a.group, 0, [], 0, BLUE);
+    showPart(a.group, 0, view([], [0]), BLUE);
     expect(a.material.emissive.getHex()).toBe(0x0000ff);
 
-    showPart(a.group, 0, [], null, BLUE);
+    showPart(a.group, 0, view([]), BLUE);
     expect(a.material.emissive.getHex()).toBe(0x111111);
     expect(a.material.emissiveIntensity).toBe(1);
   });
 
   it("puts a part back as it was loaded when it goes away", () => {
     const a = part();
-    showPart(a.group, 0, [0], 0, BLUE);
+    showPart(a.group, 0, view([0], [0]), BLUE);
     restorePart(a.group);
     expect(a.group.visible).toBe(true);
     expect(a.material.emissive.getHex()).toBe(0x111111);
@@ -52,7 +57,19 @@ describe("showPart", () => {
   it("leaves a material that cannot glow as it is", () => {
     const material = new THREE.MeshBasicMaterial();
     const group = new THREE.Group().add(new THREE.Mesh(new THREE.BoxGeometry(), material));
-    expect(() => showPart(group, 0, [], 0, BLUE)).not.toThrow();
+    expect(() => showPart(group, 0, view([], [0]), BLUE)).not.toThrow();
+  });
+
+  it("lights every part of a group picked out, and only those", () => {
+    const [a, b, c] = [part(), part(), part()];
+    [a, b, c].forEach((p, i) => showPart(p.group, i, view([], [0, 2]), BLUE));
+    expect([a, b, c].map((p) => p.material.emissive.getHex())).toEqual([0x0000ff, 0x111111, 0x0000ff]);
+  });
+
+  it("lights the selected part while nothing is picked out", () => {
+    const a = part();
+    showPart(a.group, 4, view([], [], 4), BLUE);
+    expect(a.material.emissive.getHex()).toBe(0x0000ff);
   });
 });
 
@@ -107,8 +124,9 @@ describe("firstDrawnHitOn", () => {
 
 describe("showsModelAsItIs", () => {
   it("is true only with no part hidden and none picked out", () => {
-    expect(showsModelAsItIs({ hiddenParts: [], highlightedPart: null })).toBe(true);
-    expect(showsModelAsItIs({ hiddenParts: [1], highlightedPart: null })).toBe(false);
-    expect(showsModelAsItIs({ hiddenParts: [], highlightedPart: 0 })).toBe(false);
+    expect(showsModelAsItIs(view([]))).toBe(true);
+    expect(showsModelAsItIs(view([1]))).toBe(false);
+    expect(showsModelAsItIs(view([], [0]))).toBe(false);
+    expect(showsModelAsItIs(view([], [], 0))).toBe(false);
   });
 });
