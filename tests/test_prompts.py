@@ -1321,6 +1321,23 @@ def test_blocks_that_do_not_apply_carry_the_script_shown_and_why(how, monkeypatc
     assert "could not be applied" in code.reason and "does not appear" in code.reason
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _BLOCK + "<<<<<<< SEARCH\nresult = leg\n=======\nresult = leg\n>>> REPLACE\n",
+        "<<<<<<< SEARCH\nleg\n",
+    ],
+    ids=["after-a-block-that-closed", "alone"],
+)
+def test_a_block_left_open_fails_whole_and_carries_the_script_shown(reply, monkeypatch):
+    # Applying the blocks that closed would return part of the edit as all of
+    # it, and a reply of nothing else would hand back its patch text as code.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    code = CodeGenerator(provider=_FakeProvider(reply)).refine("longer legs", _SHOWN)
+    assert isinstance(code, PatchFailed)
+    assert code == _SHOWN and "not closed" in code.reason
+
+
 def test_a_reply_cut_while_writing_blocks_fails_whole(monkeypatch):
     # Half the blocks would be an edit nobody asked for; the cut carries the
     # script shown, so the next repair sees a whole script to rewrite.

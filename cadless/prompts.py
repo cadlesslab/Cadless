@@ -914,21 +914,22 @@ def _edited(text: str, cut_off: bool, limit: int | None, shown: str, patches: bo
 
     Blocks are applied here, so every caller still receives a whole script. A
     reply cut while writing blocks fails whole rather than half-applied, and
-    blocks that do not apply fail with their reason; both carry ``shown``. A
-    reply that wrote the whole script out is taken as it always was.
+    blocks that do not apply, or a block left open, fail with their reason;
+    both carry ``shown``. A reply that wrote the whole script out is taken as
+    it always was.
     """
     if patches:
         if cut_off and BLOCK_START in text:
             return CutOffScript(shown, limit=limit, edit=True)
-        blocks = parse_blocks(text)
-        if blocks:
-            try:
+        try:
+            blocks = parse_blocks(text)
+            if blocks:
                 return apply_blocks(shown, blocks).strip() + "\n"
-            except PatchError as exc:
-                return PatchFailed(
-                    shown,
-                    reason=f"the reply's search-and-replace blocks could not be applied: {exc}",
-                )
+        except PatchError as exc:
+            return PatchFailed(
+                shown,
+                reason=f"the reply's search-and-replace blocks could not be applied: {exc}",
+            )
     return _script(text, cut_off, limit, edit=True)
 
 

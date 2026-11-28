@@ -88,8 +88,9 @@ for n in range(1, max_tries + 1):
   generator applies the blocks in the order written, each to the script as the
   blocks before it left it, and each search text must match there exactly once;
   every caller still receives a whole script. A reply cut while writing blocks
-  fails as cut off, and blocks that do not apply fail validation with the
-  reason; both carry the unchanged script, so patch text is never stored. A
+  fails as cut off, and blocks that do not apply, or a block left open, fail
+  validation with the reason; both carry the unchanged script, so patch text
+  is never stored and part of an edit is never taken for the whole of it. A
   repair of a cut-off fragment still asks for the whole script.
 - `_repair()` returns `None` (ending the loop) when the budget is exhausted —
   unless the repair is *forced* (critique/assert), and those paths only fire

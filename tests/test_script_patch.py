@@ -1,5 +1,7 @@
 """Search-and-replace blocks: parsed from a reply, applied exactly or not at all."""
 
+import time
+
 import pytest
 
 from cadless.script_patch import Block, PatchError, apply_blocks, parse_blocks
@@ -101,7 +103,7 @@ def test_search_text_the_script_does_not_hold_fails_naming_the_block():
 )
 def test_search_text_the_script_holds_more_than_once_fails(script, search):
     blocks = [Block(search, "z")]
-    with pytest.raises(PatchError, match="block 1.*appears 2 times"):
+    with pytest.raises(PatchError, match="block 1.*appears more than once"):
         apply_blocks(script, blocks)
 
 
@@ -112,7 +114,7 @@ def test_a_block_whose_search_an_earlier_block_made_ambiguous_fails():
         Block("    return Box(120, 60, 4)\n", "    return Box(4, 4, 70)\n"),
         Block("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"),
     ]
-    with pytest.raises(PatchError, match="block 2.*appears 2 times"):
+    with pytest.raises(PatchError, match="block 2.*appears more than once"):
         apply_blocks(SCRIPT, blocks)
 
 
@@ -120,3 +122,27 @@ def test_a_block_with_no_search_text_fails():
     blocks = parse_blocks("<<<<<<< SEARCH\n=======\nprint('x')\n>>>>>>> REPLACE\n")
     with pytest.raises(PatchError, match="block 1 has no search text"):
         apply_blocks(SCRIPT, blocks)
+
+
+def test_a_block_never_closed_fails_rather_than_applying_the_others():
+    reply = _reply(("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"))
+    with pytest.raises(PatchError, match="block 2 is not closed"):
+        parse_blocks(reply + "<<<<<<< SEARCH\n    return Box(120, 60, 4)\n=======\n")
+
+
+def test_a_block_begun_inside_an_open_block_fails():
+    reply = "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n" + _reply(("y = 1\n", "y = 2\n"))
+    with pytest.raises(PatchError, match="block 1 is not closed.*before the next block"):
+        parse_blocks(reply)
+
+
+def test_the_markers_of_blocks_never_closed_are_refused_without_a_long_search():
+    # A pattern matched across the whole reply backtracks over every later
+    # marker of a block that never closes; a reply of nothing else kept one
+    # busy for seconds at a few kilobytes and for minutes at the sizes an edit
+    # may be given.
+    reply = "<<<<<<< SEARCH\n=======\n" * 300
+    started = time.monotonic()
+    with pytest.raises(PatchError, match="not closed"):
+        parse_blocks(reply)
+    assert time.monotonic() - started < 1.0
