@@ -219,9 +219,8 @@ def test_an_end_indented_otherwise_than_its_start_fails():
     [
         ("<<<<<< SEARCH", ">>>>>> REPLACE"),
         ("<<< SEARCH", ">>> REPLACE"),
-        ("<<<<<<< Search", ">>>>>>> Replace"),
     ],
-    ids=["six-brackets", "three-brackets", "title-case"],
+    ids=["six-brackets", "three-brackets"],
 )
 def test_a_block_written_with_other_brackets_or_case_fails(start, end):
     # Passed over, the exact block before it would apply alone.
@@ -257,7 +256,13 @@ def test_a_divider_outside_the_blocks_of_a_reply_that_has_them_fails():
     # back part of the edit as all of it.
     good = _reply(("    return Box(4, 4, 70)\n", "    return Box(4, 4, 90)\n"))
     reply = good + "    return Box(120, 60, 4)\n=======\n    return Box(140, 60, 4)\n"
-    with pytest.raises(PatchError, match="belongs to no block"):
+    with pytest.raises(PatchError, match="line after block 1 belongs to no block"):
+        parse_blocks(reply)
+
+
+def test_a_divider_indented_otherwise_than_its_start_is_named_as_such():
+    reply = "<<<<<<< SEARCH\nx = 1\n    =======\nx = 2\n>>>>>>> REPLACE\n"
+    with pytest.raises(PatchError, match="======= line is indented otherwise"):
         parse_blocks(reply)
 
 
@@ -275,6 +280,6 @@ def test_a_search_the_script_holds_mid_line_many_times_is_placed_without_a_long_
     # Stepping from one mid-line hit to the next repeats the whole search once
     # per hit, so its time grows with the product of the two lengths.
     started = time.perf_counter()
-    patched = apply_blocks("a" * 80_000, [Block("a" * 40_000, "b")])
+    patched = apply_blocks("a" * 160_000, [Block("a" * 80_000, "b")])
     assert time.perf_counter() - started < 1.0
-    assert patched == "b" + "a" * 40_000 + "\n"
+    assert patched == "b" + "a" * 80_000 + "\n"

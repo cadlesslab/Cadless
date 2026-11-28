@@ -24,21 +24,27 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-#: What a block's start line begins with, public so that whatever reads a reply
-#: for something else can stop where a block begins.
-START_HEAD = "<<<<<<<"
-BLOCK_START = f"{START_HEAD} SEARCH"
+BLOCK_START = "<<<<<<< SEARCH"
 DIVIDER = "======="
 BLOCK_END = ">>>>>>> REPLACE"
 
+#: The run of brackets a line written as a marker begins with, exactly or not:
+#: a pattern, public so that whatever reads a reply for something else can stop
+#: where a block begins.
+MARKER_RUN = r"(?:<{3,}|>{3,})"
+
 #: What every start and end marker begins with. A line that begins so and is
 #: not exactly a marker is one the model meant as a marker and wrote otherwise.
-_MARKER_HEADS = (START_HEAD, ">>>>>>>")
+_MARKER_HEADS = ("<<<<<<<", ">>>>>>>")
 
-#: A marker written with another count of brackets or another case. The word
-#: must stand alone or be followed by a space, so a doctest line such as
-#: ``>>> search(part)`` is the script's and not a marker.
-_MARKER_SHAPE = re.compile(r"(?:<{3,}|>{3,})[ \t]*(?:search|replace)(?:[ \t].*)?", re.IGNORECASE)
+#: A marker written with another run of three or more brackets, or in another
+#: case. The word must stand alone or be followed by a space, so a doctest line
+#: such as ``>>> search(part)`` is the script's and not a marker.
+_MARKER_SHAPE = re.compile(MARKER_RUN + r"[ \t]*(?:search|replace)(?:[ \t].*)?", re.IGNORECASE)
+
+#: A line written like part of a block in any looser way: a marker word with
+#: only punctuation around it, or a run of brackets or equals signs alone.
+_BLOCKISH = re.compile(r"\W*(?:search|replace)\W*|[<>=]{3,}", re.IGNORECASE)
 
 #: How much of a line that is not a marker an error quotes back. The line is the
 #: model's to write, and the error is carried into the next prompt and stored.
@@ -58,12 +64,22 @@ class PatchError(ValueError):
 
 
 def _meant_as_marker(marker: str) -> bool:
-    """Whether a stripped line is a start or end marker, written exactly or not."""
+    """Whether a stripped line is meant as a start or end marker: exact, begun
+    with seven brackets, or of ``_MARKER_SHAPE``."""
     return marker.startswith(_MARKER_HEADS) or _MARKER_SHAPE.fullmatch(marker) is not None
 
 
 def _indent(line: str) -> str:
     return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def looks_like_blocks(text: str) -> bool:
+    """Whether any line of ``text`` is written like part of a block, however loosely.
+
+    For a reply :func:`parse_blocks` found no block in: one with such a line
+    that is not a script either is blocks the parser cannot read.
+    """
+    return any(_BLOCKISH.fullmatch(line.strip()) for line in text.splitlines())
 
 
 def parse_blocks(text: str) -> list[Block]:
@@ -83,8 +99,9 @@ def parse_blocks(text: str) -> list[Block]:
 
     Whatever the model meant as a block and did not write as one is a
     :class:`PatchError`, never a line passed over: a block left open, another
-    begun inside it, an end with no start, a marker written with other brackets
-    or in another case, or, in a reply that has blocks, a divider outside them.
+    begun inside it, an end with no start, a marker written with another run of
+    three or more brackets or in another case, or, in a reply that has blocks, a
+    divider outside them.
     Passing one over would apply the blocks around it and hand back part of the
     edit as the whole of it, or, with no block left, take the reply's patch text
     for a script. A divider in a reply with no block is left alone: a whole
@@ -94,7 +111,8 @@ def parse_blocks(text: str) -> list[Block]:
     search: list[str] | None = None
     replace: list[str] | None = None
     indent = ""
-    stray_divider = 0
+    stray_after: int | None = None
+    misindented = False
     lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
     for line in lines:
         marker = line.strip()
@@ -110,18 +128,24 @@ def parse_blocks(text: str) -> list[Block]:
                     f"block {n} is not closed with {BLOCK_END} before the next block begins; "
                     "end every block with that line"
                 )
-            search, indent = [], _indent(line)
+            search, indent, misindented = [], _indent(line), False
         elif marker == BLOCK_END and replace is None:
+            if misindented:
+                raise PatchError(
+                    f"block {n}'s {DIVIDER} line is indented otherwise than its {BLOCK_START}; "
+                    "indent a block's three markers alike"
+                )
             where = "before its" if search is not None else "with no"
             raise PatchError(f"block {n} reaches {BLOCK_END} {where} {DIVIDER} line")
         elif search is None:
-            if marker == DIVIDER and not stray_divider:
-                stray_divider = n
+            if marker == DIVIDER and stray_after is None:
+                stray_after = len(blocks)
             continue
         elif replace is None:
             if marker == DIVIDER and _indent(line) == indent:
                 replace = []
             else:
+                misindented = misindented or marker == DIVIDER
                 search.append(line)
         elif marker == BLOCK_END:
             if _indent(line) != indent:
@@ -142,10 +166,10 @@ def parse_blocks(text: str) -> list[Block]:
         raise PatchError(
             f"block {len(blocks) + 1} is not closed with {BLOCK_END}; end every block with that line"
         )
-    if blocks and stray_divider:
+    if blocks and stray_after is not None:
+        where = f"after block {stray_after}" if stray_after else "before block 1"
         raise PatchError(
-            f"a {DIVIDER} line before block {stray_divider} belongs to no block; "
-            f"begin every block with {BLOCK_START}"
+            f"a {DIVIDER} line {where} belongs to no block; begin every block with {BLOCK_START}"
         )
     return blocks
 

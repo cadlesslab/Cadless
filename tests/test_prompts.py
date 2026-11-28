@@ -852,6 +852,11 @@ def test_extract_reading_pulls_the_marked_paragraph():
             "an L-bracket.",
             id="a-block-on-the-next-line",
         ),
+        pytest.param(
+            "REFERENCE: an L-bracket.\n<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>> REPLACE\n",
+            "an L-bracket.",
+            id="a-block-written-with-other-brackets",
+        ),
     ],
 )
 def test_extract_reading_stops_at_the_code_however_the_model_spaces_it(reply, expected):
@@ -1430,6 +1435,43 @@ def test_a_run_of_failed_repairs_names_the_first_fault_once(monkeypatch):
     assert isinstance(shown, PatchFailed)
     assert shown.reason.count("could not be applied") == 1
     assert shown.reason.endswith("meant to fix: validation: boom")
+
+
+def test_a_repair_after_a_failed_refine_claims_no_fault_the_script_lacks(monkeypatch):
+    # The refine left the user's script as it was: there is nothing in it to
+    # fix, and its failure is not this reply's.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    gen = CodeGenerator(provider=_FakeProvider(wrong))
+    refined = gen.refine("longer legs", _SHOWN)
+    repaired = gen.repair("a table", refined, refined.reason)
+    assert isinstance(repaired, PatchFailed)
+    assert repaired.reason.count("could not be applied") == 1
+    assert "still has the fault" not in repaired.reason
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<< SEARCH\nleg = Box(4, 4, 70)\n=======\nleg = Box(4, 4, 90)\n>> REPLACE\n",
+        "### SEARCH\nleg = Box(4, 4, 70)\n-------\nleg = Box(4, 4, 90)\n### REPLACE\n",
+        "SEARCH:\nleg = Box(4, 4, 70)\nREPLACE:\nleg = Box(4, 4, 90)\n",
+    ],
+    ids=["two-brackets", "headings", "words"],
+)
+def test_a_reply_of_blocks_the_parser_cannot_read_fails_rather_than_becoming_code(
+    reply, monkeypatch
+):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    code = _edit(CodeGenerator(provider=_FakeProvider(reply)), "refine")
+    assert isinstance(code, PatchFailed) and code == _SHOWN
+
+
+def test_a_whole_script_with_a_divider_line_that_parses_is_taken_as_it_is(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    script = '"""Table\n=======\n"""\nfrom build123d import *\nresult = Box(4, 4, 90)\n'
+    code = _edit(CodeGenerator(provider=_FakeProvider(f"```python\n{script}```")), "refine")
+    assert code == script
 
 
 def test_a_reply_of_blocks_written_with_other_brackets_fails_rather_than_becoming_code(

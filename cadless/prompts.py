@@ -8,6 +8,7 @@ used by the pipeline's repair loop.
 
 from __future__ import annotations
 
+import ast
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -39,9 +40,10 @@ from cadless.script_patch import (
     BLOCK_END,
     BLOCK_START,
     DIVIDER,
-    START_HEAD,
+    MARKER_RUN,
     PatchError,
     apply_blocks,
+    looks_like_blocks,
     parse_blocks,
 )
 from cadless.system_prompt import SYSTEM_PROMPT
@@ -200,7 +202,7 @@ REFERENCE_IMAGE_INSTRUCTION = (
 # the stored reading, in every later turn's replay, in the synopsis, and in the
 # alt text of the picture.
 _READING = re.compile(
-    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*" + re.escape(START_HEAD) + r"|\Z)",
+    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*" + MARKER_RUN + r"|\Z)",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -951,30 +953,55 @@ def _edited(
     reply cut while writing blocks fails whole rather than half-applied, and
     blocks that do not apply, or a block left open, fail with their reason;
     both carry ``shown``. A reply that wrote the whole script out is taken as
-    it always was.
+    it always was, unless a line of it is shaped like a marker, or it does not
+    parse and holds a line written like part of a block: that is blocks the
+    parser cannot read, and taken for a script their patch text would become
+    the code.
 
     ``fixing`` is the fault a repair was asked to fix. ``shown`` still has it,
     and the next repair is told only why this reply failed, so the reason
     carries it on; without it that repair would be handed a broken script and
     no word of what is broken. Where ``shown`` is itself a failed reply's
-    script, the fault it carries is the one still in it, and that is the one
-    carried on, so a run of failed repairs names it once rather than each
-    reply's failure inside the next.
+    script, what it carries is used instead: the fault still in it, or none
+    after a failed refine, whose script is the user's own as it was. So a run of
+    failed repairs names the fault once, rather than each reply's failure inside
+    the next, and never one the script does not have.
     """
-    fixing = getattr(shown, "fixing", "") or fixing
-    if patches:
-        if cut_off and BLOCK_START in text:
-            return CutOffScript(shown, limit=limit, edit=True, fixing=fixing)
-        try:
-            blocks = parse_blocks(text)
-            if blocks:
-                return apply_blocks(shown, blocks).strip() + "\n"
-        except PatchError as exc:
-            reason = f"the reply's search-and-replace blocks could not be applied: {exc}"
-            if fixing:
-                reason += f"; the script still has the fault they were meant to fix: {fixing}"
-            return PatchFailed(shown, reason=reason, fixing=fixing)
-    return _script(text, cut_off, limit, edit=True)
+    fixing = getattr(shown, "fixing", fixing)
+    if not patches:
+        return _script(text, cut_off, limit, edit=True)
+    if cut_off and BLOCK_START in text:
+        return CutOffScript(shown, limit=limit, edit=True, fixing=fixing)
+    try:
+        blocks = parse_blocks(text)
+        if blocks:
+            return apply_blocks(shown, blocks).strip() + "\n"
+    except PatchError as exc:
+        return _patch_failed(shown, str(exc), fixing)
+    code = _script(text, cut_off, limit, edit=True)
+    if not cut_off and looks_like_blocks(code) and not _parses(code):
+        return _patch_failed(
+            shown,
+            f"no block is written as {BLOCK_START}, {DIVIDER} and {BLOCK_END} say; write them "
+            "exactly, or the whole script in one fenced block",
+            fixing,
+        )
+    return code
+
+
+def _patch_failed(shown: str, why: str, fixing: str) -> PatchFailed:
+    reason = f"the reply's search-and-replace blocks could not be applied: {why}"
+    if fixing:
+        reason += f"; the script still has the fault they were meant to fix: {fixing}"
+    return PatchFailed(shown, reason=reason, fixing=fixing)
+
+
+def _parses(code: str) -> bool:
+    try:
+        ast.parse(code)
+    except (SyntaxError, ValueError):
+        return False
+    return True
 
 
 def _script(text: str, cut_off: bool, limit: int | None, *, edit: bool = False) -> str:
