@@ -957,3 +957,69 @@ def test_the_whole_is_not_put_together_where_neither_of_its_kinds_is_asked(tmp_p
 
     assert exporters.export_assembly(tree, str(tmp_path), kinds=("stl",)) == {}
     assert list(tmp_path.iterdir()) == []
+
+
+# --- a solid a build places several times -----------------------------------
+
+#: Names outside ASCII, spelled by code point so that no editor can respell them:
+#: a Hangul syllable, a word whose letters are joined by signs, and an accent
+#: written as a mark of its own after its letter.
+_NAIL = chr(0xBABB)
+_SCREW = "".join(map(chr, (0x938, 0x94D, 0x915, 0x94D, 0x930, 0x942)))
+_CAFE = "cafe" + chr(0x301)
+
+
+@pytest.mark.parametrize(
+    ("names", "named"),
+    [
+        (["peg 1", "peg 2", "peg 12"], "peg"),
+        (["bolt", "bolt"], "bolt"),
+        (["7", "7"], "7"),
+        (["part1", "part12"], "part"),
+        (["M3 1", "M3 12"], "M3"),
+        (["M3x10 a", "M3x10 b"], "M3x10"),
+        (["wheel_fl", "wheel_fr"], "wheel"),
+        (["bolt_left", "bolt_long"], "bolt"),
+        (["peg", "peg 2"], "peg"),
+        (["left bracket", "right bracket"], "bracket"),
+        (["bracket", "left bracket"], "bracket"),
+        (["front left wheel", "front right wheel"], "front"),
+        (["2 left wheel", "2 right wheel"], "wheel"),
+        (["bracket", "brace"], ""),
+        (["alpha", "zeta"], ""),
+        (["1", "2"], ""),
+        (["a 1", "b 1"], ""),
+        ([f"{_NAIL} 1", f"{_NAIL} 2"], _NAIL),
+        ([f"{_SCREW} 1", f"{_SCREW} 2"], _SCREW),
+        ([f"{_CAFE} 1", f"{_CAFE} 2"], _CAFE),
+    ],
+    ids=[
+        "a number after a space",
+        "one name",
+        "one name that is a number",
+        "a number run on",
+        "a number among the shared words",
+        "a letter after",
+        "letters after an underscore",
+        "words that begin alike after the shared one",
+        "one name the start of another",
+        "the last word shared",
+        "one name the end of another",
+        "words shared at both ends",
+        "a number shared at the start and a word at the end",
+        "one word begun alike",
+        "nothing shared",
+        "numbers alone",
+        "only a number shared",
+        "a syllable",
+        "letters joined by signs",
+        "an accent written as its own mark",
+    ],
+)
+def test_a_solid_placed_several_times_is_named_by_the_whole_words_its_placements_share(
+    names, named
+):
+    """Never by one placement's own name, unless every placement has it."""
+    from cadless.exporters import _definition_name
+
+    assert _definition_name(names) == named

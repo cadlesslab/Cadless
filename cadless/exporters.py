@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
@@ -112,6 +113,62 @@ def _quiet_occt() -> None:
 
     for printer in Message.DefaultMessenger_s().Printers():
         printer.SetTraceLevel(Message_Gravity.Message_Fail)
+
+
+def _kind(char: str) -> str:
+    """``L`` for a letter, ``N`` for a digit, and ``""`` for anything else."""
+    major = unicodedata.category(char)[0]
+    return major if major in ("L", "N") else ""
+
+
+def _words(name: str) -> list[str]:
+    """``name`` cut into its words: each run of letters, of digits, or of anything else.
+
+    Read by Unicode category rather than by ``\\w``, which takes a vowel sign, or
+    an accent written as a mark of its own, for a separator and so ends a word in
+    the middle of a letter. A mark stays in the run it follows.
+    """
+    words: list[str] = []
+    for char in name:
+        mark = unicodedata.category(char)[0] == "M"
+        if words and (mark or _kind(char) == _kind(words[-1][0])):
+            words[-1] += char
+        else:
+            words.append(char)
+    return words
+
+
+def _definition_name(names: list[str]) -> str:
+    """The name of a solid placed under ``names``, or ``""`` where they share none.
+
+    The name every placement has; else the whole words they all begin with;
+    else the whole words they all end with. Never one placement's own name
+    unless every placement has it: the solid is each of them. Whole words, so
+    that ``bracket`` and ``brace`` share nothing; without the separator the
+    shared words end or begin on; and only a name that holds a letter, because
+    a number alone is what the placements are told apart by, not what they are.
+    """
+    if len(set(names)) == 1:
+        return names[0]
+    split = [_words(name) for name in names]
+    first = split[0]
+    fewest = min(len(words) for words in split)
+    begun = 0
+    while begun < fewest and all(words[begun] == first[begun] for words in split):
+        begun += 1
+    ended = 0
+    while ended < fewest and all(words[-1 - ended] == first[-1 - ended] for words in split):
+        ended += 1
+    for shared in (first[:begun], first[len(first) - ended :]):
+        # Words alternate in kind, so at most one separator sits at each end.
+        if shared and not _kind(shared[0][0]):
+            shared = shared[1:]
+        if shared and not _kind(shared[-1][0]):
+            shared = shared[:-1]
+        text = "".join(shared)
+        if any(_kind(char) == "L" for char in text):
+            return text
+    return ""
 
 
 def _xcaf_document(shape, *, auto_naming: bool):
