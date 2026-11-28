@@ -268,22 +268,22 @@ candidate judging, the identity seam and the image decisions are recorded under
    `solids()` returns them, which is the order every part file is numbered by,
    and each is named from the label of the leaf it came from, or `part<i>`.
    A build of several parts writes each part with its placement baked into its
-   geometry. Its parts are sorted by the solid each places — one shape placed
-   again by a location that only moves and turns it is one solid — and each
-   distinct solid is meshed once, as a copy in the units the files are written
-   in: a part's GLB, STL and OBJ are all written from that mesh, and its STEP
-   from the part as the tree baked it. Each part's GLB draws the part where it
-   sits in the assembled
-   model: the glTF writer applies its Z-up-to-Y-up turn inside a shape's own
-   placement rather than around it, so the placement is written unturned; a
-   one-part build, exported as the shape the code made, keeps any placement of
-   its own and is handed over inside a holder that has none, which takes the
-   turn and leaves the placement beneath it. A build of several parts also gets
-   the whole of itself as one GLB and one STEP, each where its kind is written,
-   from the same parts and naming each part and labelled group. A solid several
-   parts place is in each of them once: those parts' nodes in the GLB read one
-   mesh's data, each under its own placement, name and colour, and the STEP
-   places one product once per part. The API persists metadata — the part
+   geometry. Its parts are grouped by the solid each places — one shape placed
+   again, the same way round, by a location that only moves and turns it is one
+   solid — and each distinct solid is meshed once, as a copy in the units the
+   files are written in: a part's GLB, STL and OBJ are all written from that
+   mesh, and its STEP from the part as the tree baked it. Each part's GLB draws
+   the part where it sits in the assembled model: the glTF writer applies its
+   Z-up-to-Y-up turn inside a shape's own placement rather than around it, so
+   the placement is written unturned; a one-part build, exported as the shape
+   the code made, keeps any placement of its own and is handed over inside a
+   holder that has none, which takes the turn and leaves the placement beneath
+   it. A build of several parts also gets the whole of itself as one GLB and one
+   STEP, each where its kind is written, from the same parts and naming each
+   part and labelled group. A solid several parts place is in each of them once:
+   those parts' nodes in the GLB read one mesh's data, each under its own
+   placement, name and colour, and the STEP places one product once per part.
+   The API persists metadata — the part
    names with the version, checked and bounded where they are stored, and
    returned only where they number the files the version holds — and serves the
    artifacts, copying a build's files only from the route's own staging

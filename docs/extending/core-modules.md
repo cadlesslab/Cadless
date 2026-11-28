@@ -250,19 +250,25 @@ four silently drop a fifth; a test holds the last to `EXPORTERS`:
 
 **A kind written from a mesh has one more place it may be named**:
 `MESHED_KINDS`, beside the registry. For a build of several parts the child
-sorts the parts by the solid each places and meshes each distinct solid once
+groups the parts by the solid each places and meshes each distinct solid once
 (`exporters.prepare`). A kind listed in `MESHED_KINDS` is handed each part as a
 shape that already carries that mesh; every other kind is handed the part as the
-tree baked it, with no mesh on it. A listed kind reads the mesh it is handed —
-`_mesh_of` gives its points and triangles — and calls neither `Shape.tessellate`
-nor `Shape.mesh`: both start the mesher again wherever they judge a mesh too
-coarse, which they do by a length, so every mesh of a large part is, and a mesh
-cut again for one file is no longer the one the part's other files were written
-from. A kind left out of the list still works, handed a bare part it meshes for
-itself, once per part rather than once per distinct solid. A one-part build is
-exported as the shape the code made, which carries no such mesh, so an exporter
-of a listed kind keeps both ways of writing and asks `_carries_its_mesh` which
-one a shape takes.
+tree baked it, with no mesh the run put on it. A listed kind reads the mesh it
+is handed — `_mesh_of` gives its points and triangles — and calls neither
+`Shape.tessellate` nor `Shape.mesh`: both start the mesher again wherever they
+judge a mesh too coarse, which they do by a length, so every mesh of a large
+part is, and a mesh cut again for one file is no longer the one the part's
+other files were written from. It also leaves that mesh on the part, for the
+kinds written after it and for the whole GLB, which refuses a part whose mesh
+is gone; where it is asked for a fineness of its own it cuts that on a copy
+(`_to_cut_anew`). `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
+holds every listed kind to both. A kind left out of the list still works,
+handed a bare part it meshes for itself, once per part rather than once per
+distinct solid; it should take that mesh off again, as the GLB writer does for
+a shape handed bare, because the tree's parts are what the kinds after it are
+handed. A one-part build is exported as the shape the code made, which carries
+no such mesh, so an exporter of a listed kind keeps both ways of writing and
+asks `_carries_its_mesh` which one a shape takes.
 
 The first three rows hold for any new *field*, not only a new export kind. `assembly` is the worked example: it is declared on `ExecResult`, read out in **both** `run_code` and `_run_remote`, and mirrored on `GenerationResult`. `parts` (the build's parts as its tree names them) takes the same three places; being a list of plain dicts already, it is passed through as received rather than rebuilt. Two further constraints come with a field the remote path carries — `worker/service.py` returns `asdict(result)` straight to FastAPI, so the value must be a dataclass of JSON primitives or the response 500s; and it is rebuilt key by key rather than with `Type(**payload)`, because an api and a worker on different engine builds disagree about the field set and unpacking turns that into a `TypeError` that fails the whole call.
 
@@ -381,7 +387,8 @@ than failing.
 - [ ] Exactly one sentinel line, and it starts its own line
 - [ ] build123d imported inside functions only, in the child or the exporters
 - [ ] New export format: the `EXPORTERS` entry **plus** `ExecResult`,
-      both `run_code` payload copies, and `GenerationResult`
+      both `run_code` payload copies, and `GenerationResult`, and
+      `MESHED_KINDS` where it is written from a mesh
 - [ ] Tests marked at module level; geometry tests marked `build123d`
 - [ ] Monkeypatch applied at the import site
 - [ ] `make test` and `make lint` green; commits signed off (`git commit -s`)
