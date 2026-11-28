@@ -2151,3 +2151,72 @@ def test_an_order_declared_for_a_lone_part_is_confirmed_as_it_stands(no_search):
     assert m.declared == {"binds": True, "outcome": "confirmed"}
     assert m.order == [0]
     assert m.releases == []
+
+
+# --- sweeps kept across the rounds of a search ---------------------------------
+
+
+def _block_in_a_cup_under_a_lid():
+    """A block in an open cup with a lid over it: the block is ruled in two rounds."""
+    inner, wall = 6.0, 3.0
+    cavity = inner + 2 * CLEARANCE
+    outer = cavity + 2 * wall
+    cup = Box(outer, outer, cavity + wall) - Pos(0, 0, wall / 2) * Box(cavity, cavity, cavity)
+    block = Pos(0, 0, wall / 2) * Box(inner, inner, inner)
+    lid = Pos(0, 0, (cavity + wall) / 2 + CLEARANCE + 1.5) * Box(outer, outer, 3)
+    return [block, cup, lid]
+
+
+def _counting_sweeps(monkeypatch):
+    import cadless.assembly_measure as module
+
+    built: list[tuple] = []
+    real = module._sweep_pieces
+
+    def counting(part, direction, length):
+        built.append((id(part), direction.X, direction.Y, direction.Z, length))
+        return real(part, direction, length)
+
+    monkeypatch.setattr(module, "_sweep_pieces", counting)
+    return built
+
+
+def test_a_search_builds_each_part_s_sweep_along_a_heading_once(monkeypatch):
+    # The block is ruled again once the cup is out, along headings it was ruled
+    # along before; nothing moved, so the sweep it already has still answers.
+    import cadless.assembly_measure as module
+
+    built = _counting_sweeps(monkeypatch)
+    order, trapped, unchecked, _ = module._disassembly_order(
+        _block_in_a_cup_under_a_lid(), module._Budget(10**6, 600.0)
+    )
+    assert (order, trapped, unchecked) == ([2, 0, 1], [], [])
+    headings = [entry[:4] for entry in built]
+    assert len(headings) == len(set(headings))
+
+
+def test_a_kept_sweep_answers_a_shorter_travel_and_a_longer_one_is_built(monkeypatch):
+    # The travel is out to the farthest part still in the way, so a sweep built
+    # longer differs only where no part stands, and answers the same.
+    import cadless.assembly_measure as module
+
+    built = _counting_sweeps(monkeypatch)
+    scene = module._Scene(_block_in_a_cup_under_a_lid())
+    budget = module._Budget(10**6, 600.0)
+    up = Vector(0, 0, 1)
+    first = scene.swept(0, up, 20.0, budget)
+    assert scene.swept(0, up, 12.0, budget) is first
+    assert len(built) == 1
+    scene.swept(0, up, 30.0, budget)
+    scene.swept(0, Vector(0, 0, -1), 12.0, budget)
+    assert [entry[4] for entry in built] == [20.0, 30.0, 12.0]
+
+
+def test_a_kept_sweep_costs_no_probe(monkeypatch):
+    import cadless.assembly_measure as module
+
+    scene = module._Scene(_block_in_a_cup_under_a_lid())
+    budget = module._Budget(10**6, 600.0)
+    scene.swept(0, Vector(0, 0, 1), 20.0, budget)
+    monkeypatch.setattr(budget, "spend", lambda: pytest.fail("a kept sweep spent a probe"))
+    scene.swept(0, Vector(0, 0, 1), 20.0, budget)
