@@ -68,7 +68,7 @@ function folded(nodes: Building[]): Building[] {
 
 /** A tree as the part list is handed it: with the file it was read from, so a
  * list showing another version's parts never shows it while that file is still
- * what is drawn. */
+ * the one mounted. */
 export interface PublishedPartTree {
   url: string;
   nodes: PartTreeNode[];

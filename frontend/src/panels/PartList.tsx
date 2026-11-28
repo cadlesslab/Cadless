@@ -15,8 +15,8 @@ import { type PartRow, partRows } from "./partRows";
 
 /** The rows of `tree` where it was read from this version's whole-assembly file
  * and lists exactly the parts `rows` does, else null: the file of the version
- * before stays drawn while this one's loads, and its tree is not this version's
- * however its parts are numbered. */
+ * before can still be mounted while this one's loads, and its tree is not this
+ * version's however its parts are numbered. */
 function treeFor(tree: PublishedPartTree | null, version: Version, rows: PartRow[]): PartTreeNode[] | null {
   if (!tree || tree.url !== wholeAssemblyUrl(version.id, "assembly_glb")) return null;
   const listed = tree.nodes.flatMap((node) => node.parts).sort((a, b) => a - b);

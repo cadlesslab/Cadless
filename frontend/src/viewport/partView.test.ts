@@ -85,13 +85,13 @@ describe("followPartView", () => {
     ]);
     const stop = followPartView(groups, () => BLUE);
 
-    viewportStore.togglePart(1);
+    viewportStore.setPartsHidden([1], true);
     expect(b.group.visible).toBe(false);
     viewportStore.highlightPart(0);
     expect(a.material.emissive.getHex()).toBe(0x0000ff);
 
     stop();
-    viewportStore.togglePart(1);
+    viewportStore.setPartsHidden([1], false);
     expect(b.group.visible).toBe(false);
   });
 

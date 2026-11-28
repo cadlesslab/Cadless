@@ -188,12 +188,6 @@ export class ViewportStore {
     this.set({ assemblyPlay: null });
   }
 
-  togglePart(part: number) {
-    const hidden = this.state.hiddenParts;
-    this.set({
-      hiddenParts: hidden.includes(part) ? hidden.filter((p) => p !== part) : [...hidden, part],
-    });
-  }
   /** Hide every part of `parts`, or show every one: a group's row acts on all below it. */
   setPartsHidden(parts: readonly number[], hidden: boolean) {
     const rest = this.state.hiddenParts.filter((p) => !parts.includes(p));
