@@ -15,7 +15,7 @@ afterEach(() => viewportStore.resetParts());
 describe("usePartGroups", () => {
   it("starts a part that mounts after it was hidden hidden", () => {
     const { result } = renderHook(() => usePartGroups(7, "#0000ff"));
-    act(() => viewportStore.togglePart(1));
+    act(() => viewportStore.setPartsHidden([1], true));
     const late = part();
     act(() => result.current.onPartGroup(1, late.group));
     expect(late.group.visible).toBe(false);
@@ -26,7 +26,7 @@ describe("usePartGroups", () => {
     const { result } = renderHook(() => usePartGroups(7, "#0000ff"));
     const a = part();
     act(() => result.current.onPartGroup(0, a.group));
-    act(() => viewportStore.togglePart(0));
+    act(() => viewportStore.setPartsHidden([0], true));
     expect(a.group.visible).toBe(false);
     act(() => viewportStore.highlightPart(0));
     expect(a.material.emissive.getHex()).toBe(0x0000ff);
@@ -46,7 +46,7 @@ describe("usePartGroups", () => {
     const { rerender } = renderHook(({ id }) => usePartGroups(id, "#0000ff"), {
       initialProps: { id: 7 },
     });
-    act(() => viewportStore.togglePart(2));
+    act(() => viewportStore.setPartsHidden([2], true));
     rerender({ id: 8 });
     expect(viewportStore.get().hiddenParts).toEqual([]);
   });

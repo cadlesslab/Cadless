@@ -5,7 +5,9 @@
  * primitives carries a mesh of one primitive per geometry -- one per B-Rep face,
  * as the exporter writes them -- and a node with children is a group. Nodes of
  * one colour share one material, as the exporter writes them, and a node with no
- * colour has no material at all. */
+ * colour has no material at all. A geometry given to more than one node is
+ * written once and its accessors shared, as a file that keeps a solid placed
+ * more than once as one solid holds it. */
 import type * as THREE from "three";
 import { type GLTF, GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
@@ -71,6 +73,25 @@ export function encodeGlb(roots: GlbNode[]): ArrayBuffer {
     return index;
   };
 
+  const written = new Map<THREE.BufferGeometry, { position: number; normal: number; indices: number }>();
+  const accessorsOf = (g: THREE.BufferGeometry) => {
+    let found = written.get(g);
+    if (!found) {
+      const position = pushVec3(new Float32Array(g.getAttribute("position").array));
+      const normal = pushVec3(new Float32Array(g.getAttribute("normal").array));
+      const idx = new Uint16Array(g.index!.array);
+      accessors.push({
+        bufferView: pushView(new Uint8Array(idx.buffer, idx.byteOffset, idx.byteLength)),
+        componentType: 5123, // UNSIGNED_SHORT
+        count: idx.length,
+        type: "SCALAR",
+      });
+      found = { position, normal, indices: accessors.length - 1 };
+      written.set(g, found);
+    }
+    return found;
+  };
+
   const addNode = (node: GlbNode): number => {
     const entry: Record<string, unknown> = { name: node.name };
     if (node.translation) entry.translation = node.translation;
@@ -79,18 +100,10 @@ export function encodeGlb(roots: GlbNode[]): ArrayBuffer {
     if (node.primitives) {
       const mat = node.color ? material(node.color) : undefined;
       const primitives = node.primitives.map((g) => {
-        const position = pushVec3(new Float32Array(g.getAttribute("position").array));
-        const normal = pushVec3(new Float32Array(g.getAttribute("normal").array));
-        const idx = new Uint16Array(g.index!.array);
-        accessors.push({
-          bufferView: pushView(new Uint8Array(idx.buffer, idx.byteOffset, idx.byteLength)),
-          componentType: 5123, // UNSIGNED_SHORT
-          count: idx.length,
-          type: "SCALAR",
-        });
+        const { position, normal, indices } = accessorsOf(g);
         return {
           attributes: { POSITION: position, NORMAL: normal },
-          indices: accessors.length - 1,
+          indices,
           ...(mat === undefined ? {} : { material: mat }),
         };
       });

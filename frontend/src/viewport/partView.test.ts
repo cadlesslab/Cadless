@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   firstDrawnHit,
   firstDrawnHitOn,
+  partUnder,
+  pickedPart,
   followPartView,
   restorePart,
   showPart,
@@ -21,29 +23,34 @@ function part(color = 0x808080): { group: THREE.Group; material: THREE.MeshStand
 
 afterEach(() => viewportStore.resetParts());
 
+/** What the store says: hidden `hidden`, picked out `lit`, selected `selected`. */
+function view(hidden: number[], lit: number[] = [], selected: number | null = null) {
+  return { hiddenParts: hidden, highlightedParts: lit, selectedPart: selected };
+}
+
 describe("showPart", () => {
   it("hides a part the list hid and shows the rest", () => {
     const a = part();
     const b = part();
-    showPart(a.group, 0, [0], null, BLUE);
-    showPart(b.group, 1, [0], null, BLUE);
+    showPart(a.group, 0, view([0]), BLUE);
+    showPart(b.group, 1, view([0]), BLUE);
     expect(a.group.visible).toBe(false);
     expect(b.group.visible).toBe(true);
   });
 
   it("lights the part picked out, and puts it back exactly as it was", () => {
     const a = part();
-    showPart(a.group, 0, [], 0, BLUE);
+    showPart(a.group, 0, view([], [0]), BLUE);
     expect(a.material.emissive.getHex()).toBe(0x0000ff);
 
-    showPart(a.group, 0, [], null, BLUE);
+    showPart(a.group, 0, view([]), BLUE);
     expect(a.material.emissive.getHex()).toBe(0x111111);
     expect(a.material.emissiveIntensity).toBe(1);
   });
 
   it("puts a part back as it was loaded when it goes away", () => {
     const a = part();
-    showPart(a.group, 0, [0], 0, BLUE);
+    showPart(a.group, 0, view([0], [0]), BLUE);
     restorePart(a.group);
     expect(a.group.visible).toBe(true);
     expect(a.material.emissive.getHex()).toBe(0x111111);
@@ -52,7 +59,19 @@ describe("showPart", () => {
   it("leaves a material that cannot glow as it is", () => {
     const material = new THREE.MeshBasicMaterial();
     const group = new THREE.Group().add(new THREE.Mesh(new THREE.BoxGeometry(), material));
-    expect(() => showPart(group, 0, [], 0, BLUE)).not.toThrow();
+    expect(() => showPart(group, 0, view([], [0]), BLUE)).not.toThrow();
+  });
+
+  it("lights every part of a group picked out, and only those", () => {
+    const [a, b, c] = [part(), part(), part()];
+    [a, b, c].forEach((p, i) => showPart(p.group, i, view([], [0, 2]), BLUE));
+    expect([a, b, c].map((p) => p.material.emissive.getHex())).toEqual([0x0000ff, 0x111111, 0x0000ff]);
+  });
+
+  it("lights the selected part while nothing is picked out", () => {
+    const a = part();
+    showPart(a.group, 4, view([], [], 4), BLUE);
+    expect(a.material.emissive.getHex()).toBe(0x0000ff);
   });
 });
 
@@ -66,14 +85,22 @@ describe("followPartView", () => {
     ]);
     const stop = followPartView(groups, () => BLUE);
 
-    viewportStore.togglePart(1);
+    viewportStore.setPartsHidden([1], true);
     expect(b.group.visible).toBe(false);
     viewportStore.highlightPart(0);
     expect(a.material.emissive.getHex()).toBe(0x0000ff);
 
     stop();
-    viewportStore.togglePart(1);
+    viewportStore.setPartsHidden([1], false);
     expect(b.group.visible).toBe(false);
+  });
+
+  it("lights a part as soon as it is selected", () => {
+    const a = part();
+    const stop = followPartView(new Map([[0, a.group]]), () => BLUE);
+    viewportStore.selectPart(0);
+    expect(a.material.emissive.getHex()).toBe(0x0000ff);
+    stop();
   });
 });
 
@@ -107,8 +134,59 @@ describe("firstDrawnHitOn", () => {
 
 describe("showsModelAsItIs", () => {
   it("is true only with no part hidden and none picked out", () => {
-    expect(showsModelAsItIs({ hiddenParts: [], highlightedPart: null })).toBe(true);
-    expect(showsModelAsItIs({ hiddenParts: [1], highlightedPart: null })).toBe(false);
-    expect(showsModelAsItIs({ hiddenParts: [], highlightedPart: 0 })).toBe(false);
+    expect(showsModelAsItIs(view([]))).toBe(true);
+    expect(showsModelAsItIs(view([1]))).toBe(false);
+    expect(showsModelAsItIs(view([], [0]))).toBe(false);
+    expect(showsModelAsItIs(view([], [], 0))).toBe(false);
+  });
+});
+
+describe("picking a part in the canvas", () => {
+  // Two parts, each in its own group under the model, the second's mesh nested
+  // a level down as a loaded file nests it.
+  function scene() {
+    const model = new THREE.Group();
+    const groups = new Map<number, THREE.Group>();
+    const meshes = [0, 1].map((part) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+      const group = new THREE.Group();
+      group.add(part === 1 ? new THREE.Group().add(mesh) : mesh);
+      model.add(group);
+      groups.set(part, group);
+      return mesh;
+    });
+    const hit = (object: THREE.Object3D) => ({ object, eventObject: model, distance: 1 });
+    return { model, groups, meshes, hit };
+  }
+  const CLICK = { delta: 0, tool: "none" };
+
+  it("finds the part a mesh nested in its group belongs to", () => {
+    const { groups, meshes } = scene();
+    expect(partUnder(meshes[1], groups)).toBe(1);
+    expect(partUnder(new THREE.Mesh(), groups)).toBeNull();
+  });
+
+  it("picks the part a click lands on", () => {
+    const { model, groups, meshes, hit } = scene();
+    expect(pickedPart([hit(meshes[1]), hit(meshes[0])], model, groups, CLICK)).toBe(1);
+  });
+
+  it("picks the part behind a hidden one", () => {
+    const { model, groups, meshes, hit } = scene();
+    groups.get(1)!.visible = false;
+    expect(pickedPart([hit(meshes[1]), hit(meshes[0])], model, groups, CLICK)).toBe(0);
+  });
+
+  it("lets go when the click lands on nothing drawn", () => {
+    const { model, groups, meshes, hit } = scene();
+    groups.forEach((group) => (group.visible = false));
+    expect(pickedPart([hit(meshes[0])], model, groups, CLICK)).toBeNull();
+  });
+
+  it("is no pick at the end of a drag, or while measuring", () => {
+    const { model, groups, meshes, hit } = scene();
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 2, tool: "none" })).toBe(0);
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 3, tool: "none" })).toBeUndefined();
+    expect(pickedPart([hit(meshes[0])], model, groups, { delta: 0, tool: "measure" })).toBeUndefined();
   });
 });

@@ -29,7 +29,7 @@ import {
 } from "./effects";
 import { Measure, SectionPlane, TriangleCounter } from "./inspectionScene";
 import { ModelParts } from "./ModelParts";
-import { firstDrawnHitOn, showsModelAsItIs } from "./partView";
+import { firstDrawnHitOn, pickedPart, showsModelAsItIs } from "./partView";
 import { PreviewBanner } from "./PreviewBanner";
 import { Readout } from "./Readout";
 import { useAssemblyMotion } from "./useAssemblyMotion";
@@ -133,6 +133,12 @@ export function Viewport() {
         dpr={[1, 2]}
         shadows
         gl={{ preserveDrawingBuffer: true, logarithmicDepthBuffer: true }}
+        // A click on nothing lets go of the part picked. react-three-fiber
+        // calls this for a release close to its press, and for a right or a
+        // double click as well, which choose nothing.
+        onPointerMissed={(e: MouseEvent) => {
+          if (e.type === "click" && viewportStore.get().tool === "none") viewportStore.selectPart(null);
+        }}
       >
         <color attach="background" args={[bg]} />
         <ambientLight intensity={0.4} />
@@ -175,6 +181,15 @@ export function Viewport() {
                     e.stopPropagation();
                     const hit = firstDrawnHitOn(e.intersections, e.eventObject);
                     if (hit) viewportStore.addMeasurePoint([hit.point.x, hit.point.y, hit.point.z]);
+                  }}
+                  onClick={(e: ThreeEvent<MouseEvent>) => {
+                    const picked = pickedPart(e.intersections, e.eventObject, partGroups.current, {
+                      delta: e.delta,
+                      tool: viewportStore.get().tool,
+                    });
+                    if (picked === undefined) return;
+                    e.stopPropagation();
+                    viewportStore.selectPart(picked);
                   }}
                 >
                   <ModelParts
