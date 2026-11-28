@@ -280,6 +280,11 @@ class Settings(BaseSettings):
     # Raised here rather than for every call, because a plain part's script fits
     # the smaller cap and a cap is what stops a runaway reply.
     assembly_max_tokens: int = 6000
+    # The ceiling for a refine or repair call, which must hand back the whole
+    # script it was shown: those calls size their cap from that script and stop
+    # here. A short script asks for what generation asks for, so this only ever
+    # raises the cap for an edit that would not otherwise fit.
+    edit_max_tokens: int = 16000
 
     def forge_scaled_n(self) -> int:
         """Budget-scaled candidate count for an active forge turn (pure helper).

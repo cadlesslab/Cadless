@@ -42,6 +42,7 @@ _MANAGED_ATTRS = (
     "repair_max_attempts",
     "bedrock_max_tokens",
     "assembly_max_tokens",
+    "edit_max_tokens",
     "assembly_enabled",
 )
 _MANAGED_ENV = (
@@ -586,6 +587,21 @@ def test_the_assembly_token_cap_is_a_gated_budget_like_the_plain_one():
     with pytest.raises(ValueError, match="outside the accepted range"):
         user_settings.save({"assembly_max_tokens": 0})
     assert settings.assembly_max_tokens == 3000
+
+
+def test_the_edit_token_cap_is_a_gated_budget_like_the_others(monkeypatch):
+    # The ceiling refine and repair size their cap under: lowerable without the
+    # gate, a raise past the launch baseline refused, and a cap of nothing or
+    # past what any bundled model writes refused even with the gate open.
+    user_settings.save({"edit_max_tokens": 8000})
+    assert settings.edit_max_tokens == 8000
+    with pytest.raises(ValueError, match="CADLESS_SETTINGS_ADVANCED"):
+        user_settings.save({"edit_max_tokens": 20_000})
+    monkeypatch.setattr(user_settings, "_ADVANCED_ENABLED", True)
+    for wrong in (0, 64_001):
+        with pytest.raises(ValueError, match="outside the accepted range"):
+            user_settings.save({"edit_max_tokens": wrong})
+    assert settings.edit_max_tokens == 8000
 
 
 @pytest.mark.parametrize(
