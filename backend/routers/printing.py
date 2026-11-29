@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -34,9 +35,10 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
 from backend.deps import get_store
-from cadless import print_fit, printer_profile, printing, slicing, user_settings
+from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
+from cadless.store import ScriptVersion
 
 #: The header a caller must send to reach anything here.
 #:
@@ -115,37 +117,31 @@ def _saved_address() -> str:
     return str(user_settings.load().get("printer_address") or "")
 
 
-async def _mesh_path(store: ScopedStore, version_id: int) -> str:
-    """The version's STL path, or a 404. Also the ownership gate for this router.
+async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
+    """The version's STL paths in part order, or a 404. Also the ownership gate.
 
-    A model held in several pieces is refused rather than served. Every route
-    here takes one mesh, so serving the first piece would send a fragment of
-    something somebody asked to be printed whole — and it would do it silently,
-    reporting a successful job while hours of filament went into the wrong
-    shape. Declining is what makes that a sentence somebody reads instead.
+    Every part or none. A model held in several parts prints as one plate of
+    them, and a plate missing one would be a fragment of something somebody
+    asked to be printed whole -- reported as a successful job while hours of
+    filament went into the wrong set of shapes. Declining is what makes that a
+    sentence somebody reads instead.
     """
-    pieces = [a for a in await store.list_artifacts(version_id) if a.kind == "stl"]
-    if len(pieces) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"This model is in {len(pieces)} pieces. Printing an assembly is not "
-                "supported yet, so nothing was sent to the printer."
-            ),
-        )
-    artifact = await store.get_artifact(version_id, "stl")
-    if not artifact or not os.path.exists(artifact.path):
+    pieces = sorted(
+        (a for a in await store.list_artifacts(version_id) if a.kind == "stl"),
+        key=lambda a: a.part,
+    )
+    if not pieces or not all(os.path.exists(a.path) for a in pieces):
         raise HTTPException(
             status_code=404,
             detail="This version has no STL to print. Re-run it to export one.",
         )
-    return artifact.path
+    return [a.path for a in pieces]
 
 
-def _gcode_for(mesh_path: str, saved: dict | None = None) -> str:
-    """The sliced job for this mesh, or a 409 saying what is wrong with it.
+def _gcode_for(pieces: list[str], saved: dict | None = None) -> str:
+    """The sliced job for these parts, or a 409 saying what is wrong with it.
 
-    Newer than the mesh, not merely present. A failed re-slice discards its
+    Newer than every part, not merely present. A failed re-slice discards its
     part-file and leaves the last good job under this name, and a rerun rewrites
     the mesh in place without touching it -- so "a file is there" is not "a file
     for the shape that is there now", and the gap between them is a print of the
@@ -159,7 +155,7 @@ def _gcode_for(mesh_path: str, saved: dict | None = None) -> str:
     a sequence the product actively invites. Without this check that sends the
     job cut for the old bed, whose moves run off the new one.
     """
-    path = os.path.join(os.path.dirname(mesh_path), GCODE_NAME)
+    path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
     if not os.path.exists(path):
         raise HTTPException(status_code=409, detail="This version has not been sliced yet.")
     was = slicing.sliced_under(path)
@@ -171,7 +167,7 @@ def _gcode_for(mesh_path: str, saved: dict | None = None) -> str:
             status_code=409,
             detail="This job was sliced for a different printer. Slice it again.",
         )
-    if os.path.getmtime(path) < os.path.getmtime(mesh_path):
+    if os.path.getmtime(path) < max(os.path.getmtime(piece) for piece in pieces):
         raise HTTPException(
             status_code=409,
             detail="This model has changed since it was sliced. Slice it again.",
@@ -324,11 +320,16 @@ async def slice_version(
     Serialised on the app's slice gate -- the slicer is a heavy parser reading
     untrusted geometry inside this container, so one at a time.
     """
-    mesh = await _mesh_path(store, version_id)
+    pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
 
     volume = printer_profile.build_volume(saved)
     version = await store.get_version(version_id)
+    out_path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
+    profile = printer_profile.profile_from_settings(saved)
+    if len(pieces) > 1:
+        return await _slice_plate(request, pieces, version, volume, profile, out_path, scale_to_fit)
+
     fit_to = None
     rotate = 0.0
 
@@ -348,11 +349,12 @@ async def slice_version(
                 #
                 # Beside it, how far past the bed this is, counted in parts. That
                 # is still two ways out and a measurement, not three ways out:
-                # printing an assembly is refused by the path that would slice
-                # one, so offering it as a remedy would route a reader at that
-                # refusal. It goes in `detail` because that is the part of this
-                # reply a panel is certain to show, and this reply has a reader
-                # outside this tree. Scaling and turning keep their own shapes.
+                # this version is one piece, and building it again in parts is
+                # no promise that one of each part would share a plate, so it is
+                # not offered as a remedy. It goes in `detail` because that is
+                # the part of this reply a panel is certain to show, and this
+                # reply has a reader outside this tree. Scaling and turning keep
+                # their own shapes.
                 split = print_fit.split_offer(version.bbox, volume)
                 return {
                     "ok": False,
@@ -381,12 +383,10 @@ async def slice_version(
         elif print_fit.needs_quarter_turn(version.bbox, volume):
             rotate = print_fit.QUARTER_TURN
 
-    out_path = os.path.join(os.path.dirname(mesh), GCODE_NAME)
-    profile = printer_profile.profile_from_settings(saved)
     async with request.app.state.slice_gate:
         outcome = await asyncio.to_thread(
             slicing.slice_mesh,
-            mesh,
+            pieces[0],
             out_path,
             profile=profile,
             fit_to=fit_to,
@@ -403,6 +403,83 @@ async def slice_version(
         # Only of a job that exists. A failed slice produced nothing, scaled or
         # otherwise, and saying it was scaled describes a print that is not there.
         "scaled": outcome.ok and fit_to is not None,
+    }
+
+
+def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
+    """What each part is called in a refusal and in the slicer's object list.
+
+    The build's own names where it recorded one per part, numbers otherwise, so
+    a sentence about a part that does not fit always says which one.
+    """
+    parts = version.parts if version is not None else None
+    if parts and len(parts) == count:
+        return [part["name"] for part in parts]
+    return [f"part {n}" for n in range(1, count + 1)]
+
+
+def _plate_then_slice(
+    pieces: list[str],
+    names: list[str],
+    volume: printer_profile.BuildVolume,
+    profile: dict[str, str],
+    out_path: str,
+) -> str | slicing.SliceOutcome:
+    """Build the plate and slice it, or return why the parts cannot share one.
+
+    The plate is only the slicer's input, so it lives for this call alone and
+    nothing beside the version's files has to know about it.
+    """
+    with tempfile.TemporaryDirectory(prefix="cadless-plate-") as scratch:
+        plate = os.path.join(scratch, "plate.3mf")
+        refusal = print_plate.make_plate(pieces, names, volume, plate)
+        if refusal is not None:
+            return refusal
+        return slicing.slice_mesh(plate, out_path, profile=profile, arrange=False)
+
+
+async def _slice_plate(
+    request: Request,
+    pieces: list[str],
+    version: ScriptVersion | None,
+    volume: printer_profile.BuildVolume,
+    profile: dict[str, str],
+    out_path: str,
+    scale_to_fit: bool,
+) -> dict:
+    """Slice a version built in parts as one plate holding one of each.
+
+    The fit is asked of each part against the bed rather than of the assembled
+    box, which a model built in parts overruns on purpose. Nothing is scaled or
+    turned as a whole: parts are made to fit each other, so shrinking one plate
+    of them would print a set that no longer goes together, and no scale is ever
+    offered for one.
+    """
+    if scale_to_fit:
+        raise HTTPException(
+            status_code=409,
+            detail="A model in parts prints at its real size, so it is never scaled to fit.",
+        )
+    names = _part_names(version, len(pieces))
+    async with request.app.state.slice_gate:
+        result = await asyncio.to_thread(
+            _plate_then_slice, pieces, names, volume, profile, out_path
+        )
+    if isinstance(result, str):
+        return {
+            "ok": False,
+            "detail": result,
+            "slicer_missing": False,
+            "stats": {},
+            "scale_offer": None,
+        }
+    return {
+        "ok": result.ok,
+        "detail": result.detail,
+        "slicer_missing": result.missing,
+        "stats": result.stats,
+        "warning": result.warning,
+        "scaled": False,
     }
 
 
@@ -431,8 +508,8 @@ async def send_version(version_id: int, store: ScopedStore = Depends(get_store))
             detail="This build does not send to printers. Download the job instead.",
         )
 
-    mesh = await _mesh_path(store, version_id)
-    gcode_path = _gcode_for(mesh, await asyncio.to_thread(user_settings.load))
+    pieces = await _print_pieces(store, version_id)
+    gcode_path = _gcode_for(pieces, await asyncio.to_thread(user_settings.load))
 
     outcome = await asyncio.to_thread(
         printing.send_gcode, address, gcode_path, name=f"cadless-{version_id}"
@@ -461,10 +538,10 @@ async def download_gcode(version_id: int, store: ScopedStore = Depends(get_store
     Served rather than regenerated: this is the same file `/slice` produced and
     `/send` would have sent.
     """
-    mesh = await _mesh_path(store, version_id)
+    pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
     return FileResponse(
-        _gcode_for(mesh, saved),
+        _gcode_for(pieces, saved),
         media_type="text/x.gcode",
         filename=f"model_{version_id}.gcode",
     )

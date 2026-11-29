@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +29,7 @@ from cadless.config import settings
 from cadless.identity import Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.store import Store
+from tests.stl_boxes import box_stl
 
 ACT = {printing_routes.ACTION_HEADER: "1"}
 WHO = "X-Test-Principal"
@@ -1035,43 +1038,160 @@ class TestOwnership:
         assert response.status_code == 404
 
 
-@pytest.fixture
-def version_in_two_pieces(store):
-    """A version whose STL is two files, as a model split to fit the bed would be."""
+def _version_in_pieces(store, sizes, names=None):
+    """A version built in parts, each part's STL a box of the size given.
+
+    Its assembled box is past the default bed on purpose: a model built in
+    parts is assembled at full size, and that box says nothing about whether
+    its parts share one plate.
+    """
 
     async def go():
         project = await store.create_project("P")
-        version = await store.add_version(project.id, "a shelf", "result=1", ok=True)
+        parts = None
+        if names is not None:
+            parts = [{"index": i, "name": n, "path": [n]} for i, n in enumerate(names)]
+        version = await store.add_version(
+            project.id, "a shelf", "result=1", ok=True, bbox=(1100.0, 600.0, 450.0), parts=parts
+        )
         directory = Path(store.version_artifact_dir(version.id))
-        for n in range(2):
-            piece = directory / f"model_p{n}.stl"
-            piece.write_bytes(b"\x00" * 84)
-            await store.add_artifact(version.id, "stl", str(piece))
+        for n, size in enumerate(sizes):
+            piece = box_stl(directory / f"model_p{n}.stl", (n * 400.0, 0.0, 0.0), size)
+            await store.add_artifact(version.id, "stl", piece)
         return version.id
 
     return asyncio.run(go())
 
 
-def test_a_model_in_pieces_is_refused_rather_than_part_sliced(
-    client, version_in_two_pieces, monkeypatch
-):
-    """Slicing one piece of a model asked for whole is worse than declining.
+@pytest.fixture
+def version_in_two_pieces(store):
+    return _version_in_pieces(store, [(80, 60, 30), (50, 40, 10)], names=["base", "lid"])
 
-    The printer would run for hours and report success, and the plastic is spent
-    before anyone can see it came out the wrong shape.
-    """
 
-    def _must_not_run(*args, **kwargs):
-        raise AssertionError("the slicer was reached for a model in pieces")
+def _pieces(store, version_id) -> list[Path]:
+    artifacts = asyncio.run(store.list_artifacts(version_id))
+    return [Path(a.path) for a in sorted(artifacts, key=lambda a: a.part) if a.kind == "stl"]
 
-    monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
-    response = client.post(f"/printing/versions/{version_in_two_pieces}/slice")
-    assert response.status_code == 409
-    assert "2" in response.json()["detail"]
+
+def _plate_objects(plate: str) -> list[str]:
+    with zipfile.ZipFile(plate) as archive:
+        root = ElementTree.fromstring(archive.read("3D/3dmodel.model"))
+    return [o.get("name") for o in root.iter() if o.tag.endswith("}object")]
+
+
+def _must_not_run(*args, **kwargs):
+    raise AssertionError("the slicer was reached")
+
+
+class TestAModelInParts:
+    """A version built in parts prints as one plate holding one of each part."""
+
+    def test_it_slices_once_as_a_plate_kept_where_it_was_laid_out(
+        self, client, store, version_in_two_pieces, monkeypatch
+    ):
+        seen = []
+
+        def run(mesh_path, out_path, **kwargs):
+            seen.append((Path(mesh_path).suffix, _plate_objects(mesh_path), kwargs))
+            Path(out_path).write_bytes(b"; plate\nG28\n")
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+        response = client.post(f"/printing/versions/{version_in_two_pieces}/slice")
+
+        assert response.status_code == 200 and response.json()["ok"] is True
+        assert response.json()["scaled"] is False
+        [(suffix, objects, kwargs)] = seen
+        assert (suffix, objects) == (".3mf", ["base", "lid"])
+        assert kwargs["arrange"] is False
+        assert kwargs.get("fit_to") is None and not kwargs.get("rotate_degrees")
+        gcode = _pieces(store, version_in_two_pieces)[0].parent / printing_routes.GCODE_NAME
+        assert gcode.read_bytes() == b"; plate\nG28\n"
+
+    def test_its_job_downloads(self, client, version_in_two_pieces, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; plate\nG28\n"))
+        client.post(f"/printing/versions/{version_in_two_pieces}/slice")
+
+        response = client.get(f"/printing/versions/{version_in_two_pieces}/gcode")
+        assert response.status_code == 200
+        assert response.content == b"; plate\nG28\n"
+
+    def test_parts_without_names_are_numbered(self, client, store, monkeypatch):
+        version_id = _version_in_pieces(store, [(80, 60, 30), (50, 40, 10)])
+        seen = []
+
+        def run(mesh_path, out_path, **_kwargs):
+            seen.append(_plate_objects(mesh_path))
+            Path(out_path).write_bytes(b"G28\n")
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+        client.post(f"/printing/versions/{version_id}/slice")
+        assert seen == [["part 1", "part 2"]]
+
+    def test_parts_that_cannot_share_a_plate_never_reach_the_slicer(
+        self, client, store, monkeypatch
+    ):
+        version_id = _version_in_pieces(
+            store, [(80, 60, 30), (300, 250, 10)], names=["base", "top"]
+        )
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is False and body["slicer_missing"] is False
+        assert "top" in body["detail"] and "300" in body["detail"]
+
+    def test_a_plate_is_not_scaled(self, client, version_in_two_pieces, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+        response = client.post(
+            f"/printing/versions/{version_in_two_pieces}/slice", params={"scale_to_fit": "true"}
+        )
+        assert response.status_code == 409
+
+    def test_a_part_missing_from_disk_is_not_printed_without_it(
+        self, client, store, version_in_two_pieces, monkeypatch
+    ):
+        _pieces(store, version_in_two_pieces)[1].unlink()
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+        response = client.post(f"/printing/versions/{version_in_two_pieces}/slice")
+        assert response.status_code == 404
+
+    def _sliced_then_one_part_changed(self, client, store, version_id, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{version_id}/slice")
+        first, second = _pieces(store, version_id)
+        gcode = first.parent / printing_routes.GCODE_NAME
+        # The job is newer than the first part and older than the second.
+        os.utime(first, (1000, 1000))
+        os.utime(gcode, (2000, 2000))
+        os.utime(second, (3000, 3000))
+
+    def test_a_job_older_than_any_part_is_refused(
+        self, client, store, version_in_two_pieces, monkeypatch
+    ):
+        self._sliced_then_one_part_changed(client, store, version_in_two_pieces, monkeypatch)
+        response = client.get(f"/printing/versions/{version_in_two_pieces}/gcode")
+        assert response.status_code == 409
+        assert "changed since it was sliced" in response.json()["detail"]
+
+    def test_send_refuses_it_too(self, client, store, version_in_two_pieces, monkeypatch):
+        self._sliced_then_one_part_changed(client, store, version_in_two_pieces, monkeypatch)
+        _configure()
+        sent = []
+        monkeypatch.setattr(
+            printing,
+            "send_gcode",
+            lambda *a, **k: sent.append(1) or printing.PrintOutcome(True, "sent"),
+        )
+        assert client.post(f"/printing/versions/{version_in_two_pieces}/send").status_code == 409
+        assert sent == []
 
 
 def test_a_model_in_one_piece_still_slices(client, version_with_stl, monkeypatch):
-    """The refusal above is about several pieces, not about having any at all."""
+    """A model in one piece takes the path it always has."""
     monkeypatch.setattr(
         slicing,
         "slice_mesh",
