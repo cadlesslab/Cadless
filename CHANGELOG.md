@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.8.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.7.0...backend-v1.8.0) (2026-11-29)
+
+
+### Features
+
+* let refine and repair answer with search-and-replace blocks ([#115](https://github.com/cadlesslab/Cadless/issues/115)) ([44d0e63](https://github.com/cadlesslab/Cadless/commit/44d0e635bda2c244a25eca6b158524d49b1c6208))
+* size the refine and repair output cap from the script being edited ([#114](https://github.com/cadlesslab/Cadless/issues/114)) ([bf0306e](https://github.com/cadlesslab/Cadless/commit/bf0306ee7e485f54cfbec394cf7080fc3133d3c1))
+
+
+### Fixes
+
+* pass the chat turn's stop flag to the pipeline it builds ([#111](https://github.com/cadlesslab/Cadless/issues/111)) ([9a2d359](https://github.com/cadlesslab/Cadless/commit/9a2d3593277cd07486928942f9a93d35a0e7d8d4))
+
+
+### Performance
+
+* keep each part's sweep across the rounds of the assembly order search ([#112](https://github.com/cadlesslab/Cadless/issues/112)) ([0673eed](https://github.com/cadlesslab/Cadless/commit/0673eed50d3d6778ee8675608bbd423a14d1884e))
+
 ## [1.7.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.6.0...backend-v1.7.0) (2026-11-28)
 
 
