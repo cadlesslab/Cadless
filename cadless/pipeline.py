@@ -58,7 +58,7 @@ from cadless.exporters import exported_parts
 from cadless.llm.types import ContentBlock
 from cadless.params import extract_params
 from cadless.printer_profile import AssemblySpec, assembly_spec
-from cadless.prompts import CodeGenerator, CutOffScript
+from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
 from cadless.validation import ValidationResult, validate_code
 from cadless.worker import ExecResult, run_code
 
@@ -484,8 +484,10 @@ class Pipeline:
             _emit_stage(on_progress, "validate", "begin", n)
             # A script the provider cut off is judged on that, not on the
             # syntax error the cut left: a repair asked to fix the syntax
-            # writes the same script again, and is cut again.
-            if isinstance(code, CutOffScript):
+            # writes the same script again, and is cut again. An edit whose
+            # blocks did not apply carries the unchanged script it was meant
+            # to change, which would otherwise pass as though edited.
+            if isinstance(code, CutOffScript | PatchFailed):
                 verdict = ValidationResult(ok=False, reasons=[code.reason])
             else:
                 verdict = validate_code(code)

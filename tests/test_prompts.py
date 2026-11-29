@@ -11,8 +11,10 @@ from cadless.prompts import (
     REFERENCE_IMAGE_INSTRUCTION,
     CodeGenerator,
     CutOffScript,
+    PatchFailed,
     _assembly_edit_rules,
     _assembly_rules,
+    _patch_instruction,
     build_refinement_message,
     build_repair_message,
     build_user_message,
@@ -20,6 +22,7 @@ from cadless.prompts import (
     extract_code_and_params,
     refine_diff_ratio,
 )
+from cadless.script_patch import parse_blocks
 
 
 def test_extract_fenced_python():
@@ -844,6 +847,16 @@ def test_extract_reading_pulls_the_marked_paragraph():
             id="wrapped-paragraph-then-fence",
         ),
         pytest.param("REFERENCE: an L-bracket.", "an L-bracket.", id="no-code-at-all"),
+        pytest.param(
+            "REFERENCE: an L-bracket.\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n",
+            "an L-bracket.",
+            id="a-block-on-the-next-line",
+        ),
+        pytest.param(
+            "REFERENCE: an L-bracket.\n<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>> REPLACE\n",
+            "an L-bracket.",
+            id="a-block-written-with-other-brackets",
+        ),
     ],
 )
 def test_extract_reading_stops_at_the_code_however_the_model_spaces_it(reply, expected):
@@ -1270,3 +1283,201 @@ def test_a_brief_without_a_size_names_none():
     assert "Keep every dimension the request gives. Never shrink" in _assembly_rules(spec)
     assert "mm overall" not in _assembly_rules(spec)
     assert "overall size as" not in _assembly_edit_rules(spec)
+
+
+# --- an edit returned as search-and-replace blocks --------------------------------
+
+_SHOWN = "from build123d import *\nleg = Box(4, 4, 70)\nresult = leg\n"
+_BLOCK = "<<<<<<< SEARCH\nleg = Box(4, 4, 70)\n=======\nleg = Box(4, 4, 90)\n>>>>>>> REPLACE\n"
+
+
+def _edit(gen, how, shown=_SHOWN):
+    if how == "refine":
+        return gen.refine("longer legs", shown)
+    return gen.repair("a table", shown, "validation: boom")
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_with_patches_off_an_edit_asks_for_the_whole_script(how):
+    fake = _FakeProvider(_OK)
+    _edit(CodeGenerator(provider=fake), how)
+    assert "<<<<<<< SEARCH" not in fake.last[1]
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_with_patches_on_an_edit_asks_for_blocks(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_OK)
+    _edit(CodeGenerator(provider=fake), how)
+    assert "<<<<<<< SEARCH" in fake.last[1]
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_the_blocks_a_reply_returns_are_applied_to_the_script_shown(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(f"Longer legs.\n\n{_BLOCK}")
+    code = _edit(CodeGenerator(provider=fake), how)
+    assert code == _SHOWN.replace("70)", "90)")
+
+
+@pytest.mark.parametrize("how", ["refine", "repair"])
+def test_blocks_that_do_not_apply_carry_the_script_shown_and_why(how, monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    fake = _FakeProvider(wrong)
+    code = _edit(CodeGenerator(provider=fake), how)
+    assert isinstance(code, PatchFailed)
+    assert code == _SHOWN
+    assert "could not be applied" in code.reason and "does not appear" in code.reason
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _BLOCK + "<<<<<<< SEARCH\nresult = leg\n=======\nresult = leg\n",
+        "<<<<<<< SEARCH\nleg\n",
+    ],
+    ids=["after-a-block-that-closed", "alone"],
+)
+def test_a_block_left_open_fails_whole_and_carries_the_script_shown(reply, monkeypatch):
+    # Applying the blocks that closed would return part of the edit as all of
+    # it, and a reply of nothing else would hand back its patch text as code.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    code = CodeGenerator(provider=_FakeProvider(reply)).refine("longer legs", _SHOWN)
+    assert isinstance(code, PatchFailed)
+    assert code == _SHOWN and "not closed" in code.reason
+
+
+def test_the_example_block_the_prompt_shows_is_one_the_parser_reads():
+    assert len(parse_blocks(_patch_instruction("", "edit"))) == 1
+
+
+def test_a_repair_whose_blocks_fail_still_names_the_fault_it_was_fixing(monkeypatch):
+    # The script carried on still has that fault, and the next repair is told
+    # only what this reply did wrong.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    code = _edit(CodeGenerator(provider=_FakeProvider(wrong)), "repair")
+    assert isinstance(code, PatchFailed)
+    assert "does not appear" in code.reason and "validation: boom" in code.reason
+
+
+def test_a_repair_cut_while_writing_blocks_still_names_the_fault_it_was_fixing(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider("<<<<<<< SEARCH\nleg = Bo", stop_reason=StopReason.MAX_TOKENS)
+    code = _edit(CodeGenerator(provider=fake), "repair")
+    assert isinstance(code, CutOffScript)
+    assert code == _SHOWN and "validation: boom" in code.reason
+
+
+def test_a_repair_cut_at_the_ceiling_is_told_both_how_to_fit_and_what_to_fix(monkeypatch):
+    monkeypatch.setattr(settings, "edit_max_tokens", 16_000)
+    cut = CutOffScript(_SHOWN, limit=16_000, edit=True, fixing="validation: boom")
+    assert "more compactly" in cut.reason and "validation: boom" in cut.reason
+
+
+def test_a_cut_whole_script_with_patches_on_is_kept_as_the_fragment(monkeypatch):
+    # A reply cut while writing the whole script carries what it wrote, not the
+    # script shown: the next repair is sized from that cut.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(
+        "```python\nfrom build123d import *\nleg = Bo", stop_reason=StopReason.MAX_TOKENS
+    )
+    code = CodeGenerator(provider=fake).refine("longer legs", _SHOWN)
+    assert isinstance(code, CutOffScript)
+    assert code != _SHOWN and code.startswith("from build123d import *")
+
+
+def test_a_reply_cut_while_writing_blocks_fails_whole(monkeypatch):
+    # Half the blocks would be an edit nobody asked for; the cut carries the
+    # script shown, so the next repair sees a whole script to rewrite.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_BLOCK + "<<<<<<< SEARCH\nresult = le", stop_reason=StopReason.MAX_TOKENS)
+    code = CodeGenerator(provider=fake).refine("longer legs", _SHOWN)
+    assert isinstance(code, CutOffScript)
+    assert code == _SHOWN and code.edit is True
+
+
+def test_a_whole_script_is_still_taken_with_patches_on(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider("```python\nresult = Box(9, 9, 9)\n```")
+    assert CodeGenerator(provider=fake).refine("redo it", _SHOWN) == "result = Box(9, 9, 9)\n"
+
+
+def test_a_repair_of_a_cut_fragment_asks_for_the_whole_script(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    fake = _FakeProvider(_OK)
+    cut = CutOffScript("from build123d import *\nresult = Box(", limit=2000)
+    CodeGenerator(provider=fake).repair("a table", cut, "validation: cut off")
+    assert "<<<<<<< SEARCH" not in fake.last[1]
+
+
+def test_a_failed_patch_survives_a_copy_with_its_reason_and_fault():
+    import copy
+    import pickle
+
+    failed = PatchFailed(_SHOWN, reason="block 1 does not appear", fixing="validation: boom")
+    for twin in (copy.copy(failed), copy.deepcopy(failed), pickle.loads(pickle.dumps(failed))):
+        assert isinstance(twin, PatchFailed)
+        assert twin == _SHOWN and twin.reason == "block 1 does not appear"
+        assert twin.fixing == "validation: boom"
+
+
+def test_a_run_of_failed_repairs_names_the_first_fault_once(monkeypatch):
+    # Each repair is told the last reply's reason; carrying that whole reason
+    # on would nest every failure inside the next.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    gen = CodeGenerator(provider=_FakeProvider(wrong))
+    shown = gen.repair("a table", _SHOWN, "validation: boom")
+    for _ in range(2):
+        shown = gen.repair("a table", shown, shown.reason)
+    assert isinstance(shown, PatchFailed)
+    assert shown.reason.count("could not be applied") == 1
+    assert shown.reason.endswith("meant to fix: validation: boom")
+
+
+def test_a_repair_after_a_failed_refine_claims_no_fault_the_script_lacks(monkeypatch):
+    # The refine left the user's script as it was: there is nothing in it to
+    # fix, and its failure is not this reply's.
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    wrong = _BLOCK.replace("Box(4, 4, 70)\n=", "Box(4, 4, 71)\n=")
+    gen = CodeGenerator(provider=_FakeProvider(wrong))
+    refined = gen.refine("longer legs", _SHOWN)
+    repaired = gen.repair("a table", refined, refined.reason)
+    assert isinstance(repaired, PatchFailed)
+    assert repaired.reason.count("could not be applied") == 1
+    assert "still has the fault" not in repaired.reason
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "<< SEARCH\nleg = Box(4, 4, 70)\n=======\nleg = Box(4, 4, 90)\n>> REPLACE\n",
+        "### SEARCH\nleg = Box(4, 4, 70)\n-------\nleg = Box(4, 4, 90)\n### REPLACE\n",
+        "SEARCH:\nleg = Box(4, 4, 70)\nREPLACE:\nleg = Box(4, 4, 90)\n",
+    ],
+    ids=["two-brackets", "headings", "words"],
+)
+def test_a_reply_of_blocks_the_parser_cannot_read_fails_rather_than_becoming_code(
+    reply, monkeypatch
+):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    code = _edit(CodeGenerator(provider=_FakeProvider(reply)), "refine")
+    assert isinstance(code, PatchFailed) and code == _SHOWN
+
+
+def test_a_whole_script_with_a_divider_line_that_parses_is_taken_as_it_is(monkeypatch):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    script = '"""Table\n=======\n"""\nfrom build123d import *\nresult = Box(4, 4, 90)\n'
+    code = _edit(CodeGenerator(provider=_FakeProvider(f"```python\n{script}```")), "refine")
+    assert code == script
+
+
+def test_a_reply_of_blocks_written_with_other_brackets_fails_rather_than_becoming_code(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "edit_patches_enabled", True)
+    six = _BLOCK.replace("<<<<<<<", "<<<<<<").replace(">>>>>>>", ">>>>>>")
+    code = _edit(CodeGenerator(provider=_FakeProvider(six)), "refine")
+    assert isinstance(code, PatchFailed) and code == _SHOWN

@@ -82,6 +82,20 @@ for n in range(1, max_tries + 1):
   ask for (`bedrock_max_tokens` standing in for a provider's own default), the
   request is generation's, unchanged, so a ceiling set below that changes
   nothing.
+- With `edit_patches_enabled` (off by default), refine and repair ask for
+  only the lines they change, as `<<<<<<< SEARCH` / `=======` /
+  `>>>>>>> REPLACE` blocks, or the whole script where most of it changes. The
+  generator applies the blocks in the order written, each to the script as the
+  blocks before it left it, and each search text must match there exactly
+  once, starting a line;
+  every caller still receives a whole script. A reply cut while writing blocks
+  fails as cut off, and blocks that do not apply, a block written otherwise
+  than the markers say, or a reply that is neither blocks the parser reads nor
+  a script that parses but holds lines written like a block's, fail validation
+  with the reason; all carry the unchanged script, so patch text is not taken
+  for code and part of an edit is never taken for the whole of it. A repair whose blocks fail or are cut names the
+  fault it was fixing as well, since the script carried on still has it. A
+  repair of a cut-off fragment still asks for the whole script.
 - `_repair()` returns `None` (ending the loop) when the budget is exhausted —
   unless the repair is *forced* (critique/assert), and those paths only fire
   while `n < max_tries`, so a forced repair always has an attempt left to

@@ -341,6 +341,25 @@ def test_a_cut_off_script_fails_validation_as_cut_off_and_the_repair_is_told():
     assert gen.last_repair_error == first.error
 
 
+def test_an_edit_whose_blocks_did_not_apply_fails_and_is_never_returned():
+    # The failed patch is the unchanged prior script; passed as though edited,
+    # it would build, succeed and be stored as the edit the user asked for.
+    from cadless.prompts import PatchFailed
+
+    prior = "from build123d import *\nresult = Box(5, 5, 5)\n"
+    failed = PatchFailed(prior, reason="the reply's blocks could not be applied: block 1")
+    gen = FakeGen([failed, BANNED])
+    result = Pipeline(generator=gen, config=Settings(repair_max_attempts=2)).run(
+        "make it 20mm", prior_code=prior
+    )
+
+    first = result.attempts[0]
+    assert first.stage == "validate"
+    assert "could not be applied" in first.error
+    assert first.code == prior
+    assert gen.last_repair_error == first.error
+
+
 def test_run_without_grounding_is_unchanged():
     """default grounding=None keeps the legacy no-retrieval prompt."""
     gen = FakeGen([BANNED])

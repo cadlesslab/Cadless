@@ -8,6 +8,7 @@ used by the pipeline's repair loop.
 
 from __future__ import annotations
 
+import ast
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -35,6 +36,16 @@ from cadless.llm.types import (
 )
 from cadless.params import extract_params
 from cadless.printer_profile import AssemblySpec, fmt, requested_phrase
+from cadless.script_patch import (
+    BLOCK_END,
+    BLOCK_START,
+    DIVIDER,
+    MARKER_RUN,
+    PatchError,
+    apply_blocks,
+    looks_like_blocks,
+    parse_blocks,
+)
 from cadless.system_prompt import SYSTEM_PROMPT
 
 if TYPE_CHECKING:
@@ -86,20 +97,30 @@ class CutOffScript(str):
     ``edit_max_tokens`` has no larger cap left to ask for, and asking for the
     same again would be cut at the same place, so it is asked to write the
     whole script more compactly instead.
+
+    ``fixing`` is the fault a repair was asked to fix, where this reply was a
+    repair cut while writing blocks. The script it carries is the one that
+    repair was shown, which still has that fault, and the next repair is told
+    only why this reply failed, so the reason names it too.
     """
 
     limit: int | None
     edit: bool
+    fixing: str
 
-    def __new__(cls, code: str, *, limit: int | None, edit: bool = False) -> CutOffScript:
+    def __new__(
+        cls, code: str, *, limit: int | None, edit: bool = False, fixing: str = ""
+    ) -> CutOffScript:
         self = super().__new__(cls, code)
         self.limit = limit
         self.edit = edit
+        self.fixing = fixing
         return self
 
     def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, int | None]]:
-        # ``__new__`` requires ``limit``; ``edit`` has a default and comes back
-        # with the instance's ``__dict__``, as copy and pickle restore it.
+        # ``__new__`` requires ``limit``; ``edit`` and ``fixing`` have defaults
+        # and come back with the instance's ``__dict__``, as copy and pickle
+        # restore it.
         return (str(self),), {"limit": self.limit}
 
     @property
@@ -107,20 +128,51 @@ class CutOffScript(str):
         """Why the script cannot be run, worded for the repair prompt."""
         where = f"the {self.limit}-token output limit" if self.limit else "its output-token limit"
         cut = f"the reply was cut off at {where} before the script ended; "
-        if self.edit and self.limit is not None and self.limit >= settings.edit_max_tokens:
+        if not self.edit:
             return cut + (
+                "write a shorter script, with fewer helper functions and comments and no "
+                "detail the request does not need"
+            )
+        if self.limit is not None and self.limit >= settings.edit_max_tokens:
+            again = cut + (
                 "that is the most an edit may ask for, so write the whole script again more "
                 "compactly, with fewer helper functions and comments, keeping every part the "
                 "request did not ask to change"
             )
-        if self.edit:
-            return cut + (
+        else:
+            again = cut + (
                 "write the whole script again, keeping every part the request did not ask to change"
             )
-        return cut + (
-            "write a shorter script, with fewer helper functions and comments and no "
-            "detail the request does not need"
-        )
+        if self.fixing:
+            again += f"; the script still has the fault the reply was fixing: {self.fixing}"
+        return again
+
+
+class PatchFailed(str):
+    """An edit whose search-and-replace blocks did not apply to the script shown.
+
+    It *is* the script the blocks were written against, unchanged, so whatever
+    carries code -- the attempt record, the next repair's prompt, a transcript --
+    holds a whole script and never the reply's patch text. The pipeline fails it
+    on ``reason`` before it can run, so it never becomes the current version.
+
+    ``fixing`` is the fault a repair was asked to fix, where this reply was a
+    repair whose blocks failed; the script still has it.
+    """
+
+    reason: str
+    fixing: str
+
+    def __new__(cls, script: str, *, reason: str, fixing: str = "") -> PatchFailed:
+        self = super().__new__(cls, script)
+        self.reason = reason
+        self.fixing = fixing
+        return self
+
+    def __getnewargs_ex__(self) -> tuple[tuple[str], dict[str, str]]:
+        # ``__new__`` requires ``reason``; ``fixing`` has a default and comes back
+        # with the instance's ``__dict__``, as copy and pickle restore it.
+        return (str(self),), {"reason": self.reason}
 
 
 #: Asked for only on a turn that carries a picture, so a text-only codegen prompt
@@ -139,7 +191,9 @@ REFERENCE_IMAGE_INSTRUCTION = (
     "alone, without the picture. Then write the code as usual."
 )
 
-# Ends at a blank line, at a fence, or at the end of the reply — all three matter.
+# Ends at a blank line, at a fence, at a search-and-replace block, or at the end
+# of the reply, and each of them matters. A block, like the reading, sits outside
+# any fence, so nothing else would end the reading before it.
 # The fence terminator is not defensive: every few-shot exemplar is rendered as
 # "Response:" then a fence on the next line with no blank line between them, so the
 # model is conditioned into exactly the shape that would otherwise make the reading
@@ -148,7 +202,8 @@ REFERENCE_IMAGE_INSTRUCTION = (
 # the stored reading, in every later turn's replay, in the synopsis, and in the
 # alt text of the picture.
 _READING = re.compile(
-    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\Z)", re.MULTILINE | re.DOTALL
+    r"^REFERENCE:[ \t]*(.*?)(?:\n[ \t]*\n|\n[ \t]*```|\n[ \t]*" + MARKER_RUN + r"|\Z)",
+    re.MULTILINE | re.DOTALL,
 )
 
 
@@ -191,7 +246,11 @@ def build_user_message(intent: str, grounding: str | None = None) -> str:
 
 
 def build_refinement_message(
-    intent: str, prior_code: str, assembly: AssemblySpec | None = None
+    intent: str,
+    prior_code: str,
+    assembly: AssemblySpec | None = None,
+    *,
+    patches: bool = False,
 ) -> str:
     """Message that asks the model to edit an existing script to satisfy a change.
 
@@ -208,6 +267,10 @@ def build_refinement_message(
     does in :func:`build_repair_message`. An edit to an assembly is closed by a
     line that keeps its joints and their clearance; any other edit by
     ``RESULT_SHAPE``, which leaves the split to the model.
+
+    ``patches`` asks for the change as search-and-replace blocks, or the whole
+    script where most of it changes; without it the message is the one this
+    builder always sent.
     """
     keeps = (
         f"still assign the model to `result`: {RESULT_SHAPE}"
@@ -231,9 +294,42 @@ def build_refinement_message(
         f"Preserve the existing complexity.\n"
         f"- For a pure dimensional change, prefer editing the value in the existing "
         f"`params` block and keep that block in sync with the geometry.\n\n"
-        f"Return the FULL updated script (code only) — the original with just your "
-        f"targeted edit applied — and {keeps}. The "
-        f"output should differ from the input by a small diff."
+        + (
+            _patch_instruction(f"The edited script must {keeps}.", "change")
+            if patches
+            else (
+                f"Return the FULL updated script (code only) — the original with just "
+                f"your targeted edit applied — and {keeps}. The "
+                f"output should differ from the input by a small diff."
+            )
+        )
+    )
+
+
+def _patch_instruction(keeps: str, what: str) -> str:
+    """The closing instruction that asks for search-and-replace blocks.
+
+    The whole script stays an accepted answer, because a change that rewrites
+    most of a script is shorter written out than quoted line by line. A reply
+    cannot take a block back, so the instruction asks for the change to be
+    settled before any block is written; a model that reconsiders anyway is
+    still applied in order (see :mod:`cadless.script_patch`).
+    """
+    return (
+        f"Return ONLY the lines your {what} touches, as one or more blocks in exactly "
+        f"this form:\n\n"
+        f"{BLOCK_START}\n"
+        f"<lines copied from the script above, exactly, indentation included>\n"
+        f"{DIVIDER}\n"
+        f"<the lines that replace them>\n"
+        f"{BLOCK_END}\n\n"
+        f"Blocks are applied in the order written, each to the script as the blocks "
+        f"before it left it, and each SEARCH part must match that script exactly "
+        f"once, so include enough surrounding lines to make it unique. Settle the "
+        f"whole {what} before "
+        f"you write the first block: every block in your reply is applied, so never "
+        f"write one you would revise later. {keeps} If the {what} touches most of "
+        f"the script, return the FULL updated script in a ```python fence instead."
     )
 
 
@@ -259,6 +355,8 @@ def build_repair_message(
     error: str,
     context: RepairContext | None = None,
     assembly: AssemblySpec | None = None,
+    *,
+    patches: bool = False,
 ) -> str:
     """Message that asks the model to fix code that failed to validate/execute.
 
@@ -278,6 +376,9 @@ def build_repair_message(
     is framed. Applying them here as well would give the one builder that takes a
     spec two jobs the others do not have, and a caller that then framed it like
     its siblings -- the obvious change to make -- would send the rules twice.
+
+    ``patches`` asks for the fix as search-and-replace blocks, as it does in
+    :func:`build_refinement_message`.
     """
     failure = _format_failure(error, context)
     keeps = (
@@ -293,8 +394,14 @@ def build_repair_message(
         f"Request: {intent}\n\n"
         f"```python\n{previous_code.strip()}\n```\n\n"
         f"It failed with this error:\n{failure}\n\n"
-        f"Return a corrected full script (code only) that fixes the error and still "
-        f"{keeps}."
+        + (
+            _patch_instruction(f"The fixed script must still {keeps}.", "fix")
+            if patches
+            else (
+                f"Return a corrected full script (code only) that fixes the error and "
+                f"still {keeps}."
+            )
+        )
     )
     return message
 
@@ -720,9 +827,11 @@ class CodeGenerator:
         split, so it is framed by the constraints alone -- see
         :func:`_assembly_edit_rules`.
         """
+        patches = _asks_for_patches(prior_code)
         user = _with_assembly_edit_instruction(
             _with_reference_instruction(
-                build_refinement_message(intent, prior_code, assembly), images
+                build_refinement_message(intent, prior_code, assembly, patches=patches),
+                images,
             ),
             assembly,
         )
@@ -730,7 +839,7 @@ class CodeGenerator:
             user, None, None, images, max_tokens=_edit_cap(prior_code, assembly)
         )
         _emit_reading(text, images, on_reading)
-        return _script(text, cut_off, limit, edit=True)
+        return _edited(text, cut_off, limit, prior_code, patches)
 
     def repair(
         self,
@@ -769,17 +878,21 @@ class CodeGenerator:
         sent -- a caller that does know is expected to say so rather than lean
         on it.
         """
+        patches = _asks_for_patches(previous_code)
         frame = _with_assembly_instruction if may_resplit else _with_assembly_edit_instruction
         user = frame(
             _with_reference_instruction(
-                build_repair_message(intent, previous_code, error, context, assembly), images
+                build_repair_message(
+                    intent, previous_code, error, context, assembly, patches=patches
+                ),
+                images,
             ),
             assembly,
         )
         text, cut_off, limit = self._complete(
             user, None, None, images, max_tokens=_edit_cap(previous_code, assembly)
         )
-        return _script(text, cut_off, limit, edit=True)
+        return _edited(text, cut_off, limit, previous_code, patches, fixing=error)
 
 
 def _turn_cap(assembly: AssemblySpec | None) -> int | None:
@@ -820,6 +933,75 @@ def _edit_cap(script: str, assembly: AssemblySpec | None) -> int | None:
         need = math.ceil(math.ceil(len(script) / 3) * 1.25) + 1024
     cap = min(need, settings.edit_max_tokens)
     return cap if cap > floor else today
+
+
+def _asks_for_patches(shown: str) -> bool:
+    """Whether an edit of ``shown`` asks for search-and-replace blocks.
+
+    Never against a cut-off reply: a fragment is not a script to quote lines
+    from, and a reply cut while writing blocks is retried as a whole script.
+    """
+    return settings.edit_patches_enabled and not isinstance(shown, CutOffScript)
+
+
+def _edited(
+    text: str, cut_off: bool, limit: int | None, shown: str, patches: bool, *, fixing: str = ""
+) -> str:
+    """The script an edit of ``shown`` produced.
+
+    Blocks are applied here, so every caller still receives a whole script. A
+    reply cut while writing blocks fails whole rather than half-applied, and
+    blocks that do not apply, or a block left open, fail with their reason;
+    both carry ``shown``. A reply that wrote the whole script out is taken as
+    it always was, unless a line of it is shaped like a marker, or it does not
+    parse and holds a line written like part of a block: that is blocks the
+    parser cannot read, and taken for a script their patch text would become
+    the code.
+
+    ``fixing`` is the fault a repair was asked to fix. ``shown`` still has it,
+    and the next repair is told only why this reply failed, so the reason
+    carries it on; without it that repair would be handed a broken script and
+    no word of what is broken. Where ``shown`` is itself a failed reply's
+    script, what it carries is used instead: the fault still in it, or none
+    after a failed refine, whose script is the user's own as it was. So a run of
+    failed repairs names the fault once, rather than each reply's failure inside
+    the next, and never one the script does not have.
+    """
+    fixing = getattr(shown, "fixing", fixing)
+    if not patches:
+        return _script(text, cut_off, limit, edit=True)
+    if cut_off and BLOCK_START in text:
+        return CutOffScript(shown, limit=limit, edit=True, fixing=fixing)
+    try:
+        blocks = parse_blocks(text)
+        if blocks:
+            return apply_blocks(shown, blocks).strip() + "\n"
+    except PatchError as exc:
+        return _patch_failed(shown, str(exc), fixing)
+    code = _script(text, cut_off, limit, edit=True)
+    if not cut_off and looks_like_blocks(code) and not _parses(code):
+        return _patch_failed(
+            shown,
+            f"no block is written as {BLOCK_START}, {DIVIDER} and {BLOCK_END} say; write them "
+            "exactly, or the whole script in one fenced block",
+            fixing,
+        )
+    return code
+
+
+def _patch_failed(shown: str, why: str, fixing: str) -> PatchFailed:
+    reason = f"the reply's search-and-replace blocks could not be applied: {why}"
+    if fixing:
+        reason += f"; the script still has the fault they were meant to fix: {fixing}"
+    return PatchFailed(shown, reason=reason, fixing=fixing)
+
+
+def _parses(code: str) -> bool:
+    try:
+        ast.parse(code)
+    except (SyntaxError, ValueError):
+        return False
+    return True
 
 
 def _script(text: str, cut_off: bool, limit: int | None, *, edit: bool = False) -> str:
