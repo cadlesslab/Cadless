@@ -10,29 +10,16 @@ from __future__ import annotations
 
 import struct
 import zipfile
-from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
 
 from cadless import print_plate
 from cadless.printer_profile import BuildVolume
+from tests.stl_boxes import box_stl as _box
 
 NS = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
 BED = BuildVolume(width=210.0, depth=200.0, height=195.0)
-
-
-def _box(path: Path, origin, size) -> str:
-    """A closed box as a binary STL, its lowest corner at ``origin``."""
-    (x0, y0, z0), (w, d, h) = origin, size
-    corner = [(x0 + i * w, y0 + j * d, z0 + k * h) for k in (0, 1) for j in (0, 1) for i in (0, 1)]
-    faces = [(0, 2, 1), (1, 2, 3), (4, 5, 6), (5, 7, 6), (0, 1, 4), (1, 5, 4)]
-    faces += [(2, 6, 3), (3, 6, 7), (0, 4, 2), (2, 4, 6), (1, 3, 5), (3, 7, 5)]
-    body = b"".join(
-        struct.pack("<12fH", 0, 0, 0, *corner[a], *corner[b], *corner[c], 0) for a, b, c in faces
-    )
-    path.write_bytes(b"\0" * 80 + struct.pack("<I", len(faces)) + body)
-    return str(path)
 
 
 def _objects(plate: str) -> dict[str, list[tuple[float, float, float]]]:
@@ -156,7 +143,12 @@ def test_parts_that_need_more_than_one_plate_are_refused(tmp_path):
         pytest.param(b"\0" * 84, id="no-triangles"),
         pytest.param(b"solid part\nendsolid part\n", id="ascii"),
         pytest.param(
-            b"\0" * 80 + struct.pack("<I", 1) + struct.pack("<12fH", *[float("nan")] * 12, 0),
+            # A finite triangle first, so the bounds come out finite and only the
+            # point itself is wrong.
+            b"\0" * 80
+            + struct.pack("<I", 2)
+            + struct.pack("<12fH", 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
+            + struct.pack("<12fH", 0, 0, 0, 0, 0, 0, 10, 0, 0, *[float("nan")] * 3, 0),
             id="not-a-number",
         ),
     ],
