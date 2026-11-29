@@ -16,10 +16,11 @@ it. ``read_kinds`` reads which of the registry's kinds a caller asks a run for.
 
 A build of several parts is prepared before its files are written
 (``prepare``): its parts are grouped by the solid each places and each distinct
-solid is meshed once. The kinds of ``MESHED_KINDS`` write such a part from the
-mesh it carries and start no mesher, so its STL is written by the kernel's
-writer alone and its OBJ is read off that mesh rather than tessellated. The
-whole-assembly files hold a solid several parts place once.
+solid is meshed once. The kinds of ``MESHED_KINDS`` write such a part, handed
+as it was prepared, from the mesh it carries and start no mesher, so its STL is
+written by the kernel's writer alone and its OBJ is read off that mesh rather
+than tessellated. The whole-assembly files hold a solid several parts place
+once.
 """
 
 from __future__ import annotations
@@ -320,28 +321,17 @@ def _has_a_bare_face(shape) -> bool:
 
 
 def _carries_its_mesh(result) -> bool:
-    """Whether ``result`` is a part ``prepare`` meshed, with that mesh still on it.
+    """Whether ``result`` is marked as a part ``prepare`` meshed and has a mesh on
+    every face.
 
     Both are asked. A copy of such a part keeps what ``prepare`` noted on it and
     not its mesh, and is then a shape like any other: written as it is, its
-    file would hold nothing. And a mesh nobody here made was cut for something
-    else, at a fineness nobody chose for these files.
+    file would hold nothing. And a mesh on a shape nobody here marked was cut
+    for something else, at a fineness nobody chose for these files.
     """
     if getattr(result, "mesh_is_prepared", False) is not True:
         return False
     return not _has_a_bare_face(result.wrapped)
-
-
-def _to_cut_anew(result):
-    """``result`` for a writer asked for a fineness of its own: itself, or a copy
-    with no mesh where it carries the one ``prepare`` gave it.
-
-    Such a writer meshes what it is handed, in place, and the GLB's takes the
-    mesh off again afterwards. The mesh a prepared part carries is what the
-    files written after this one are written from, the whole GLB among them,
-    so there it is a copy that is cut and the part is left as it was.
-    """
-    return copy.deepcopy(result) if _carries_its_mesh(result) else result
 
 
 def _leaves(shape):
@@ -351,6 +341,21 @@ def _leaves(shape):
         yield shape
     for child in below:
         yield from _leaves(child)
+
+
+def _to_cut_anew(result):
+    """``result`` for a writer that meshes what it is handed: itself, or a copy with
+    no mesh where it is, or holds, a part that carries its mesh.
+
+    Such a writer meshes in place, and the GLB's takes the mesh off again
+    afterwards. The mesh a prepared part carries is what the files written
+    after this one are written from, the whole GLB among them, so there it is a
+    copy that is cut and the part is left as it was: asked for a fineness of
+    its own, or handed inside a shape of a caller's.
+    """
+    if any(_carries_its_mesh(leaf) for leaf in _leaves(result)):
+        return copy.deepcopy(result)
+    return result
 
 
 def _mesh_of(result) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
@@ -522,9 +527,12 @@ def export_glb(
     """Tessellate `result` to a binary glTF (.glb) and return the path.
 
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection``. A part ``prepare`` meshed is written from the
-    mesh it carries, unless a deflection is asked: that mesh was cut at the
-    default, and the one asked for is cut on a copy (``_to_cut_anew``).
+    ``settings.gltf_deflection``. A part ``prepare`` meshed, handed as
+    ``prepare`` made it, is written from the mesh it carries. Asked for a
+    deflection it is meshed for that on a copy (``_to_cut_anew``): the mesh it
+    carries was cut at the default. Given a location of its own it is written
+    as any located shape is, from the copy ``_location_as_a_child`` makes,
+    which carries no mesh.
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.glb")

@@ -1241,6 +1241,41 @@ def _handed():
     )
 
 
+def _nested():
+    """One solid placed inside a group inside a group, the outer group placed twice,
+    with loose parts before and between: where a part stands in the tree's list is
+    then neither its place in its own group nor its place in the group above."""
+    from build123d import Compound, Pos, Rot
+
+    key = _key()
+
+    def placed(location, label):
+        one = location * key
+        one.label = label
+        return one
+
+    inner = Compound(
+        children=[
+            placed(Pos(0, 0, 0), "inner a"),
+            placed(Pos(30, 0, 0) * Rot(0, 0, 90), "inner b"),
+        ],
+        label="inner",
+    )
+    outer = Compound(
+        children=[placed(Pos(0, 40, 0), "outer a"), Pos(0, 80, 0) * inner],
+        label="outer",
+    )
+    return Compound(
+        children=[
+            placed(Pos(-60, 0, 0), "loose a"),
+            Pos(0, 0, 0) * outer,
+            placed(Pos(-60, 200, 0) * Rot(0, 90, 0), "loose b"),
+            Pos(200, 0, 50) * Rot(0, 0, 45) * outer,
+        ],
+        label="nest",
+    )
+
+
 def _odd():
     """One solid placed five times: at the identity, mirrored, doubled, turned inside
     out, and turned a quarter by nine numbers that are each a few parts in ten to
@@ -1363,9 +1398,13 @@ def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
         assert furthest_from(box.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6
 
 
-def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(tmp_path):
+@pytest.mark.parametrize("shared", [False, True], ids=["a solid each", "one solid placed twice"])
+def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(shared, tmp_path):
     """Not by the number each part carries, which a tree made by hand need not keep
-    in step with its list: a preparation and the whole files follow the list."""
+    in step with its list: a preparation and the whole files follow the list, for
+    parts that are each a solid of their own and for parts that place one solid.
+    The two numbers are each other's places, so a part read by its number comes
+    out where the other one is."""
     from build123d import Box, Pos
 
     from cadless.assembly_tree import BuildTree, PartNode
@@ -1375,14 +1414,22 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(tmp_path):
 
     box = Box(2, 4, 6).solids()[0]
     parts = [
-        PartNode(index=number, name=name, path=(), color=None, solid=Pos(along, 0, 0) * box)
-        for number, name, along in ((7, "near", 5), (3, "far", 50))
+        PartNode(
+            index=number,
+            name=name,
+            path=(),
+            color=None,
+            solid=Pos(along, 0, 0) * Box(2, 4, 6).solids()[0],
+            placed=Pos(along, 0, 0) * box if shared else None,
+        )
+        for number, name, along in ((1, "near", 5), (0, "far", 50))
     ]
     tree = BuildTree(name="", parts=parts, groups=[])
 
     prepared = prepare(tree, mesh=True)
     drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
 
+    assert prepared.owner == ([0, 0] if shared else [0, 1])
     assert [node["name"] for node in drawn] == ["near", "far"]
     for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
         assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
@@ -1392,16 +1439,17 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(tmp_path):
 @pytest.fixture
 def meshings(monkeypatch):
     """Every call of the kernel's mesher through the name the preparation calls it by."""
-    from OCP import BRepMesh
+    from tests.mesh_figures import kernel_mesher_module
 
-    mesher = BRepMesh.BRepMesh_IncrementalMesh
+    kernel = kernel_mesher_module()
+    mesher = kernel.BRepMesh_IncrementalMesh
     calls: list = []
 
     def counted(*args):
         calls.append(args)
         return mesher(*args)
 
-    monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", counted)
+    monkeypatch.setattr(kernel, "BRepMesh_IncrementalMesh", counted)
     return calls
 
 
@@ -1548,12 +1596,11 @@ def test_a_build_in_metres_is_meshed_as_finely_as_the_same_build_in_millimetres(
 
 def test_a_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(monkeypatch):
     """A file with a face missing is not a file of the part."""
-    from OCP import BRepMesh
-
     from cadless.assembly_tree import build_tree
     from cadless.exporters import prepare
+    from tests.mesh_figures import kernel_mesher_module
 
-    monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", lambda *args: None)
+    monkeypatch.setattr(kernel_mesher_module(), "BRepMesh_IncrementalMesh", lambda *args: None)
 
     with pytest.raises(RuntimeError, match="board"):
         prepare(build_tree(_rack(pegs=2)), mesh=True)
@@ -1735,26 +1782,37 @@ def _two_keys():
     return Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * key])
 
 
-def test_a_fineness_asked_of_a_prepared_part_is_cut_for_it(tmp_path):
+#: Each mesh kind with the name its exporter takes a fineness under.
+_ASKED_AS = [("glb", "deflection"), ("stl", "tolerance"), ("obj", "tolerance")]
+
+
+def _mesh_size(kind: str, path: str) -> int:
+    """How much mesh a file of ``kind`` holds: its triangles, or for a glb its points."""
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import obj_mesh, stl_mesh
+
+    if kind == "glb":
+        return sum(len(part["points"]) for part in glb_parts(path))
+    return len((stl_mesh if kind == "stl" else obj_mesh)(path)[1])
+
+
+@pytest.mark.parametrize(("kind", "asked"), _ASKED_AS)
+def test_a_fineness_asked_of_a_prepared_part_is_cut_for_it(kind, asked, tmp_path):
     """A part carries the mesh every file of a run is written at. Asked for a finer
     one, a writer cuts it, as it does for any shape."""
     from cadless.assembly_tree import build_tree
-    from cadless.exporters import export_stl, prepare
-    from tests.mesh_figures import stl_mesh
+    from cadless.exporters import EXPORTERS, prepare
 
     part = prepare(build_tree(_two_keys()), mesh=True).meshed[0]
 
-    as_carried = len(stl_mesh(export_stl(part, str(tmp_path / "carried")))[1])
+    as_carried = _mesh_size(kind, EXPORTERS[kind](part, str(tmp_path / "carried")))
     # Fine enough that the hole's rim is cut by its length and no longer by its turn.
-    finer = len(stl_mesh(export_stl(part, str(tmp_path / "finer"), tolerance=0.0001))[1])
+    finer = _mesh_size(kind, EXPORTERS[kind](part, str(tmp_path / "finer"), **{asked: 0.0001}))
 
     assert finer > as_carried
 
 
-@pytest.mark.parametrize(
-    ("kind", "asked"),
-    [("glb", "deflection"), ("stl", "tolerance"), ("obj", "tolerance")],
-)
+@pytest.mark.parametrize(("kind", "asked"), _ASKED_AS)
 def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, asked, tmp_path):
     """That mesh is what every file written after this one is written from, the
     whole glb among them: a writer asked for a fineness of its own cuts it on a
@@ -1771,6 +1829,34 @@ def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, as
     left = face_meshes(part.wrapped)
     assert len(left) == len(carried)
     assert all(now is was for was, now in zip(carried, left, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("kind", "asked"),
+    [*_ASKED_AS, ("glb", None)],
+    ids=["glb finer", "stl finer", "obj finer", "glb as it comes"],
+)
+def test_prepared_parts_inside_a_shape_of_a_caller_s_keep_the_mesh_they_carry(
+    kind, asked, tmp_path
+):
+    """The shape is nobody's prepared part, so its file is meshed for it like any
+    other's, and the glb writer takes that mesh off again: on a copy, because the
+    faces it would mesh and clean are the parts' own."""
+    from build123d import Compound
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import EXPORTERS, prepare
+    from tests.mesh_figures import face_meshes
+
+    parts = prepare(build_tree(_two_keys()), mesh=True).meshed
+    carried = [face_meshes(part.wrapped) for part in parts]
+
+    fineness = {} if asked is None else {asked: 0.0001}
+    path = EXPORTERS[kind](Compound(children=list(parts)), str(tmp_path), **fineness)
+
+    assert os.path.getsize(path) > 0
+    for part, was in zip(parts, carried, strict=True):
+        assert all(now is mesh for mesh, now in zip(was, face_meshes(part.wrapped), strict=True))
 
 
 def test_the_whole_glb_holds_each_distinct_solid_s_data_once(tmp_path):
@@ -1831,7 +1917,7 @@ def test_twelve_placements_of_one_solid_weigh_little_more_than_one(tmp_path):
 
 
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
-@pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
+@pytest.mark.parametrize("build", [_handed, _odd, _nested], ids=["handed", "odd", "nested"])
 def test_the_whole_glb_draws_each_part_where_it_is_under_its_name_and_colour(
     build, scale, tmp_path
 ):
@@ -1854,7 +1940,7 @@ def test_the_whole_glb_draws_each_part_where_it_is_under_its_name_and_colour(
 
 
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
-@pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
+@pytest.mark.parametrize("build", [_handed, _odd, _nested], ids=["handed", "odd", "nested"])
 def test_the_whole_step_places_each_part_where_it_is_under_its_name_and_colour(
     build, scale, tmp_path
 ):

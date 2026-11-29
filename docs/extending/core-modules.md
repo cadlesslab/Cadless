@@ -260,9 +260,12 @@ judge a mesh too coarse, which they do by a length, so every mesh of a large
 part is, and a mesh cut again for one file is no longer the one the part's
 other files were written from. It also leaves that mesh on the part, for the
 kinds written after it and for the whole GLB, which refuses a part whose mesh
-is gone; where it is asked for a fineness of its own it cuts that on a copy
-(`_to_cut_anew`). `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
-holds every listed kind to both. A kind left out of the list still works,
+is gone. `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
+holds every listed kind to those two: no mesher started, and the mesh left as
+it was. Where a kind takes a fineness of its own it cuts that on a copy
+(`_to_cut_anew`), which the two tests of a fineness asked of a prepared part
+hold for the kinds they name, so a new kind that takes one is added to them. A
+kind left out of the list still works,
 handed a bare part it meshes for itself, once per part rather than once per
 distinct solid; it should take that mesh off again, as the GLB writer does for
 a shape handed bare, because the tree's parts are what the kinds after it are

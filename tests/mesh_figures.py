@@ -41,6 +41,27 @@ def _faces(shape) -> list:
     return found
 
 
+def kernel_mesher_module():
+    """The module the engine starts the kernel's mesher through: ``OCP.BRepMesh`` as
+    it is once build123d is loaded.
+
+    The binding holds the kernel's module as two objects: one of its own, and a
+    package of the same name that copies the first one's names when it is
+    loaded. build123d's imports load that package, and ``from OCP import
+    BRepMesh`` is the package from then on, which is when the engine asks. A
+    stand-in set before that lands on the first object, is copied into the
+    package and into build123d's modules as they load, and is still in all of
+    them once it has been taken off the first: every later mesh in the process
+    then goes through it. So a test that stands in for the mesher asks for its
+    module here, after build123d is in, or for every holder from
+    ``mesher_holders``.
+    """
+    import build123d  # noqa: F401 - loads the package the engine's import then finds
+    from OCP import BRepMesh
+
+    return BRepMesh
+
+
 def mesher_holders() -> list:
     """Every loaded module that holds the kernel's mesher under a name of its own.
 
@@ -49,17 +70,14 @@ def mesher_holders() -> list:
     those names. They are found rather than listed: a list goes out of date with
     the library whose modules import the name, and a start through a name nobody
     listed is a start nobody counts. Asked before any name is stood in for, and
-    of the modules' own names alone, so nothing is imported or computed by
-    looking. Each module once, however many names it is loaded under: stood in
-    for twice, one start would be counted twice.
+    of the modules' own names alone, so nothing is computed by looking. Each
+    module once, however many names it is loaded under: stood in for twice, one
+    start would be counted twice.
     """
     import sys
     import types
 
-    import build123d  # noqa: F401 - its modules import the mesher's name as they load
-    from OCP import BRepMesh
-
-    mesher = BRepMesh.BRepMesh_IncrementalMesh
+    mesher = kernel_mesher_module().BRepMesh_IncrementalMesh
     holders: dict[int, types.ModuleType] = {}
     for module in list(sys.modules.values()):
         if isinstance(module, types.ModuleType):

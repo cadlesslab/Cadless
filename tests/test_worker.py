@@ -1645,15 +1645,14 @@ def meshers(monkeypatch):
     """Every start of the kernel's mesher, as whose name for it was called: ``the
     kernel's`` for the kernel module the engine calls it through, and otherwise the
     name of the module that holds it."""
-    from OCP import BRepMesh
+    from tests.mesh_figures import kernel_mesher_module, mesher_holders
 
-    from tests.mesh_figures import mesher_holders
-
+    kernel = kernel_mesher_module()
     started: list[str] = []
 
     def counting(module) -> None:
         mesher = module.BRepMesh_IncrementalMesh
-        by = "the kernel's" if module is BRepMesh else module.__name__
+        by = "the kernel's" if module is kernel else module.__name__
 
         def counted(*args):
             started.append(by)
@@ -1768,9 +1767,9 @@ def test_a_face_the_mesher_leaves_bare_fails_the_run_naming_the_part(
     """Whatever the run writes, and before it writes any of it: a glb is not written
     with the face missing where the obj beside it would have failed the build, and
     no file of a kind written earlier is left behind as this build's."""
-    from OCP import BRepMesh
+    from tests.mesh_figures import kernel_mesher_module
 
-    monkeypatch.setattr(BRepMesh, "BRepMesh_IncrementalMesh", lambda *args: None)
+    monkeypatch.setattr(kernel_mesher_module(), "BRepMesh_IncrementalMesh", lambda *args: None)
 
     payload = _run_into(tmp_path / "out", tmp_path, capsys, _rack_of(2), kinds, measure=False)
 
