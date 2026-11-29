@@ -1,9 +1,8 @@
 """Laying a multi-part version's parts out on one plate, and writing the plate.
 
-The parts arrive as the exporter writes them: one binary STL each, with the
-part's assembled position baked in, so a part can sit anywhere, including well
-past the bed. Every case reads the 3MF back and checks it as the slicer will
-receive it.
+Each part arrives as one binary STL that can sit anywhere, including well past
+the bed. A plate that gets written is read back and checked as the slicer will
+receive it; a refusal is checked for the sentence and for leaving nothing behind.
 """
 
 from __future__ import annotations
@@ -43,6 +42,23 @@ def _objects(plate: str) -> dict[str, list[tuple[float, float, float]]]:
     return objects
 
 
+def _signed_volume(plate: str, name: str) -> float:
+    with zipfile.ZipFile(plate) as z:
+        root = ElementTree.fromstring(z.read("3D/3dmodel.model"))
+    [obj] = [o for o in root.iterfind("m:resources/m:object", NS) if o.get("name") == name]
+    points = [
+        tuple(float(v.get(k)) for k in "xyz")
+        for v in obj.iterfind("m:mesh/m:vertices/m:vertex", NS)
+    ]
+    total = 0.0
+    for t in obj.iterfind("m:mesh/m:triangles/m:triangle", NS):
+        (ax, ay, az), (bx, by, bz), (cx, cy, cz) = (
+            points[int(t.get(k))] for k in ("v1", "v2", "v3")
+        )
+        total += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+    return total / 6
+
+
 def _extent(points):
     xs, ys, zs = zip(*points, strict=True)
     return min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)
@@ -62,7 +78,15 @@ def test_two_parts_become_two_named_objects_lying_on_the_bed(tmp_path):
         assert z0 == pytest.approx(0.0)
         assert 0 <= x0 and x1 <= BED.width and 0 <= y0 and y1 <= BED.depth
         assert (x1 - x0, y1 - y0, z1 - z0) == pytest.approx(size)
-        assert len(objects[name]) == 8  # shared corners are written once
+
+
+def test_a_corner_shared_by_several_triangles_is_written_once(tmp_path):
+    box = _box(tmp_path / "p.stl", (3, 4, 5), (10, 20, 30))
+    out = str(tmp_path / "plate.3mf")
+
+    assert print_plate.make_plate([box], ["box"], BED, out) is None
+
+    assert len(_objects(out)["box"]) == 8
 
 
 def test_parts_keep_a_gap_and_the_block_is_centred(tmp_path):
@@ -76,7 +100,7 @@ def test_parts_keep_a_gap_and_the_block_is_centred(tmp_path):
         for b in boxes[i + 1 :]:
             apart_x = max(b[0] - a[3], a[0] - b[3])
             apart_y = max(b[1] - a[4], a[1] - b[4])
-            assert max(apart_x, apart_y) >= print_plate.GAP_MM - 1e-6
+            assert max(apart_x, apart_y) >= 5.0 - 1e-6
     left, front = min(b[0] for b in boxes), min(b[1] for b in boxes)
     right, back = max(b[3] for b in boxes), max(b[4] for b in boxes)
     assert (left + right) / 2 == pytest.approx(BED.width / 2)
@@ -93,6 +117,28 @@ def test_a_part_that_fits_only_turned_is_turned_a_quarter(tmp_path):
     x0, y0, z0, x1, y1, z1 = _extent(_objects(out)["rail"])
     assert (x1 - x0, y1 - y0, z1 - z0) == pytest.approx((40, 200, 10))
     assert 0 <= x0 and x1 <= narrow.width and 0 <= y0 and y1 <= narrow.depth
+
+
+def test_a_turned_part_is_turned_and_not_mirrored(tmp_path):
+    """A mirror image measures the same as a turned one and prints inside out.
+
+    The signed volume tells them apart: a mirror flips its sign.
+    """
+    narrow = BuildVolume(width=100.0, depth=220.0, height=100.0)
+    rail = _box(tmp_path / "rail.stl", (0, 0, 0), (200, 40, 10))
+    out = str(tmp_path / "plate.3mf")
+
+    assert print_plate.make_plate([rail], ["rail"], narrow, out) is None
+
+    assert _signed_volume(out, "rail") == pytest.approx(200 * 40 * 10)
+
+
+def test_a_part_made_to_the_bed_s_exact_size_fits(tmp_path):
+    """Single-precision meshes put a part made to the bed's size a hair over it."""
+    panel = _box(tmp_path / "panel.stl", (33.3, 0, 0), (210, 150, 10))
+    out = str(tmp_path / "plate.3mf")
+
+    assert print_plate.make_plate([panel], ["panel"], BED, out) is None
 
 
 def test_a_part_that_fits_as_it_stands_is_not_turned(tmp_path):
@@ -137,23 +183,28 @@ def test_parts_that_need_more_than_one_plate_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "content",
+    ("content", "said"),
     [
-        pytest.param(b"\0" * 80 + struct.pack("<I", 2) + b"\0" * 50, id="shorter-than-its-count"),
-        pytest.param(b"\0" * 84, id="no-triangles"),
-        pytest.param(b"solid part\nendsolid part\n", id="ascii"),
         pytest.param(
-            # A finite triangle first, so the bounds come out finite and only the
-            # point itself is wrong.
+            b"\0" * 80 + struct.pack("<I", 2) + b"\0" * 50,
+            "is not a binary STL",
+            id="shorter-than-its-count",
+        ),
+        pytest.param(b"\0" * 84, "holds no triangles", id="no-triangles"),
+        pytest.param(b"solid part\nendsolid part\n", "is not a binary STL", id="ascii"),
+        pytest.param(
+            # A finite triangle beside one with a point that is not a number: the
+            # sentence has to say that, not report a size made of it.
             b"\0" * 80
             + struct.pack("<I", 2)
             + struct.pack("<12fH", 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
             + struct.pack("<12fH", 0, 0, 0, 0, 0, 0, 10, 0, 0, *[float("nan")] * 3, 0),
+            "is not a number",
             id="not-a-number",
         ),
     ],
 )
-def test_an_unreadable_part_is_refused_by_name(tmp_path, content):
+def test_an_unreadable_part_is_refused_by_name(tmp_path, content, said):
     good = _box(tmp_path / "good.stl", (0, 0, 0), (10, 10, 10))
     bad = tmp_path / "bad.stl"
     bad.write_bytes(content)
@@ -161,18 +212,39 @@ def test_an_unreadable_part_is_refused_by_name(tmp_path, content):
 
     why = print_plate.make_plate([good, str(bad)], ["good", "wing"], BED, str(out))
 
-    assert why is not None and "wing" in why
+    assert why is not None and why.startswith("The mesh of wing") and said in why
     assert not out.exists()
 
 
 def test_parts_past_the_triangle_limit_are_refused_before_reading(tmp_path, monkeypatch):
     monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 20)
-    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (10, 10, 10)) for i in range(2)]
+    # Unreadable and first: reached only if the meshes are read before the count.
+    unreadable = tmp_path / "bad.stl"
+    unreadable.write_bytes(b"solid part\nendsolid part\n")
+    paths = [str(unreadable)]
+    paths += [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (10, 10, 10)) for i in range(2)]
     out = tmp_path / "plate.3mf"
 
-    why = print_plate.make_plate(paths, ["a", "b"], BED, str(out))
+    why = print_plate.make_plate(paths, ["wing", "a", "b"], BED, str(out))
 
-    assert why is not None and "24" in why and "20" in why
+    assert why is not None and "24" in why and "20" in why and "wing" not in why
+    assert not out.exists()
+
+
+def test_one_mesh_past_the_limit_is_refused_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 10)
+    box = _box(tmp_path / "p.stl", (0, 0, 0), (10, 10, 10))
+
+    with pytest.raises(print_plate.PlateError, match="lid.*larger than one plate takes.*10"):
+        print_plate.read_stl(box, "lid")
+
+
+def test_a_part_gone_from_disk_is_a_sentence_not_an_error(tmp_path):
+    out = tmp_path / "plate.3mf"
+
+    why = print_plate.make_plate([str(tmp_path / "gone.stl")], ["lid"], BED, str(out))
+
+    assert why is not None and "Slice it again" in why
     assert not out.exists()
 
 
@@ -184,3 +256,12 @@ def test_a_name_with_markup_characters_stays_one_readable_name(tmp_path):
     assert print_plate.make_plate([part], [name], BED, out) is None
 
     assert list(_objects(out)) == [name]
+
+
+def test_a_name_xml_cannot_carry_goes_by_its_number(tmp_path):
+    parts = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (10, 10, 10)) for i in range(2)]
+    out = str(tmp_path / "plate.3mf")
+
+    assert print_plate.make_plate(parts, ["base", "lid\ufffe"], BED, out) is None
+
+    assert list(_objects(out)) == ["base", "part 2"]

@@ -211,6 +211,20 @@ class TestSlicing:
 
         assert "--dont-arrange" in seen[0]
 
+    def test_a_mesh_is_arranged_unless_told_otherwise(self, installed, monkeypatch, mesh, out):
+        seen: list[list[str]] = []
+
+        def run(argv, **_kwargs):
+            seen.append(argv)
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        slicing.slice_mesh(mesh, out)
+
+        assert "--dont-arrange" not in seen[0]
+
     def test_a_timeout_is_reported_rather_than_raised(self, installed, monkeypatch, mesh, out):
         def boom(*_a, **_k):
             raise subprocess.TimeoutExpired("prusa-slicer", 1)

@@ -1,8 +1,8 @@
-"""A closed box written as a binary STL, the way the exporter writes a part.
+"""A closed box written as a binary STL.
 
 The plate is built from the parts' STL files, so a test of it needs files a
-reader would accept: the right length for their triangle count, and a shape
-whose size is known.
+strict reader accepts: the right length for their triangle count, triangles
+wound outward, and a shape whose size is known.
 """
 
 from __future__ import annotations
@@ -11,7 +11,9 @@ import struct
 from pathlib import Path
 
 
-def box_stl(path: Path, origin, size) -> str:
+def box_stl(
+    path: Path, origin: tuple[float, float, float], size: tuple[float, float, float]
+) -> str:
     """Write a box with its lowest corner at ``origin`` and return the path."""
     (x0, y0, z0), (w, d, h) = origin, size
     corner = [(x0 + i * w, y0 + j * d, z0 + k * h) for k in (0, 1) for j in (0, 1) for i in (0, 1)]

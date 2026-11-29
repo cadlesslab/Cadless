@@ -1129,6 +1129,21 @@ class TestAModelInParts:
         client.post(f"/printing/versions/{version_id}/slice")
         assert seen == [["part 1", "part 2"]]
 
+    def test_a_part_the_build_did_not_label_is_named_as_the_parts_list_names_it(
+        self, client, store, monkeypatch
+    ):
+        """An unlabelled part is recorded counting from zero and shown counting from
+        one, so passing the recorded name through would send the reader to the
+        part before the one that does not fit."""
+        version_id = _version_in_pieces(
+            store, [(80, 60, 30), (50, 40, 250)], names=["part0", "part1"]
+        )
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        detail = client.post(f"/printing/versions/{version_id}/slice").json()["detail"]
+
+        assert detail.startswith("part 2 is 250 mm tall")
+
     def test_parts_that_cannot_share_a_plate_never_reach_the_slicer(
         self, client, store, monkeypatch
     ):
@@ -1150,6 +1165,7 @@ class TestAModelInParts:
             f"/printing/versions/{version_in_two_pieces}/slice", params={"scale_to_fit": "true"}
         )
         assert response.status_code == 409
+        assert "real size" in response.json()["detail"]
 
     def test_a_part_missing_from_disk_is_not_printed_without_it(
         self, client, store, version_in_two_pieces, monkeypatch
@@ -1186,7 +1202,9 @@ class TestAModelInParts:
             "send_gcode",
             lambda *a, **k: sent.append(1) or printing.PrintOutcome(True, "sent"),
         )
-        assert client.post(f"/printing/versions/{version_in_two_pieces}/send").status_code == 409
+        response = client.post(f"/printing/versions/{version_in_two_pieces}/send")
+        assert response.status_code == 409
+        assert "changed since it was sliced" in response.json()["detail"]
         assert sent == []
 
 
@@ -1197,4 +1215,5 @@ def test_a_model_in_one_piece_still_slices(client, version_with_stl, monkeypatch
         "slice_mesh",
         lambda *a, **k: slicing.SliceOutcome(ok=True, stats={"time": "1h"}),
     )
-    assert client.post(f"/printing/versions/{version_with_stl}/slice").status_code == 200
+    response = client.post(f"/printing/versions/{version_with_stl}/slice")
+    assert response.status_code == 200 and response.json()["ok"] is True

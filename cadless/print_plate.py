@@ -1,30 +1,38 @@
 """One plate holding one of each part of a version built in several parts.
 
-A printer takes one job, and the exporter writes each part in the position it
-holds in the assembly, so a part can sit anywhere, including well past the bed.
-Here each part is moved onto the bed and the parts are laid out side by side.
+A printer takes one job, and a part's mesh can sit anywhere, including well past
+the bed. Here each part is moved onto the bed and the parts are laid out side by
+side.
 
 The layout is decided here rather than left to the slicer's own arranging, so
 that parts which cannot share one plate are refused in a sentence before the
 slicer runs, and the plate the slicer receives is the one that was checked.
 
-The 3MF is written from the parts' STL meshes with the standard library rather
-than through build123d's ``Mesher``. ``Mesher`` meshes build123d shapes, which
-would mean reading every part's STEP with OpenCascade in this process, while the
-meshes the slicer needs already exist. The reader takes binary STL only, which is
-what the exporter writes, and refuses anything else rather than guessing at it.
+The 3MF is written from the parts' STL meshes rather than through build123d's
+``Mesher``, which meshes build123d shapes: that would mean reading every part's
+STEP with OpenCascade in this process, while the meshes the slicer needs already
+exist. The reader is strict rather than forgiving, because what it accepts goes
+on to a printer: binary STL only, its length agreeing with its header, every
+point a number. Anything else is refused rather than guessed at.
+
+This runs in the API process, which serves everything else too, so a plate is
+bounded before any of it is read: the triangles are counted from the file sizes
+first, no read goes past what the cap allows, the meshes are held as packed
+arrays, and the 3MF is streamed into its archive rather than built as one string.
 """
 
 from __future__ import annotations
 
-import itertools
-import math
 import os
+import re
 import struct
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import IO
 from xml.sax.saxutils import quoteattr
+
+import numpy as np
 
 from cadless.printer_profile import BuildVolume
 
@@ -32,15 +40,25 @@ from cadless.printer_profile import BuildVolume
 #: slicer's skirt never join two of them.
 GAP_MM = 5.0
 
-#: The most triangles one plate may hold. The meshes are read in this process,
-#: so a plate is bounded before any of it is read.
-MOST_TRIANGLES = 1_000_000
+#: The most triangles one plate may hold, which is what bounds the memory and
+#: time a plate costs this process.
+MOST_TRIANGLES = 500_000
 
 _HEADER = 80
 _COUNT = struct.Struct("<I")
-_RECORD = struct.Struct("<12fH")
-#: Slack for a part whose size equals the bed's, measured in float32 meshes.
-_SLACK = 1e-6
+_FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
+
+#: How far past the bed a part may measure and still count as fitting. The
+#: meshes are single precision, whose rounding at bed scale is around 1e-5 mm,
+#: so a part modelled to the bed's exact size can measure a hair over it.
+_SLACK_MM = 0.01
+
+#: Rows formatted at a time on their way into the archive.
+_ROWS = 20_000
+
+#: Characters XML 1.0 cannot carry. A name holding one would leave the plate
+#: unreadable, so that part goes by its number instead.
+_NOT_XML = re.compile("[^\t\n\r\x20-퟿-�\U00010000-\U0010ffff]")
 
 _MODEL_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 _CONTENT_TYPES = (
@@ -60,30 +78,29 @@ _RELS = (
     "</Relationships>"
 )
 
-Point = tuple[float, float, float]
+Size = tuple[float, float, float]
 
 
 class PlateError(ValueError):
     """Why the parts cannot become one plate, worded for the person printing."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class PartMesh:
-    """A part's mesh with each shared corner held once, and its bounds."""
+    """A part's mesh with each shared corner held once.
+
+    ``points`` is an ``(n, 3)`` array of millimetres and ``triangles`` an
+    ``(m, 3)`` array of indices into it.
+    """
 
     name: str
-    points: tuple[Point, ...]
-    triangles: tuple[tuple[int, int, int], ...]
-    low: Point
-    high: Point
+    points: np.ndarray
+    triangles: np.ndarray
 
     @property
-    def size(self) -> Point:
-        return (
-            self.high[0] - self.low[0],
-            self.high[1] - self.low[1],
-            self.high[2] - self.low[2],
-        )
+    def size(self) -> Size:
+        width, depth, height = (self.points.max(axis=0) - self.points.min(axis=0)).tolist()
+        return (width, depth, height)
 
 
 @dataclass(frozen=True)
@@ -103,48 +120,40 @@ def _mm(value: float) -> str:
     return f"{round(value, 1):g}"
 
 
+def _most_bytes() -> int:
+    return _HEADER + _COUNT.size + MOST_TRIANGLES * _FACET.itemsize
+
+
 def read_stl(path: str, name: str) -> PartMesh:
     """Read one binary STL, refusing what is not one in a sentence naming ``name``.
 
-    A file whose length disagrees with the triangle count in its header is not
-    read as anything, so neither an ASCII STL nor a truncated binary one gets
-    through.
+    Never reads past what :data:`MOST_TRIANGLES` allows. A file whose length
+    disagrees with the triangle count in its header is not read as anything, so
+    neither an ASCII STL nor a truncated binary one gets through.
     """
     with open(path, "rb") as handle:
-        data = handle.read()
+        data = handle.read(_most_bytes() + 1)
+    if len(data) > _most_bytes():
+        raise PlateError(
+            f"The mesh of {name} is larger than one plate takes, which is "
+            f"{MOST_TRIANGLES:,} triangles."
+        )
     if len(data) < _HEADER + _COUNT.size:
         raise PlateError(f"The mesh of {name} is not a binary STL, so it cannot go on a plate.")
     (count,) = _COUNT.unpack_from(data, _HEADER)
-    if len(data) != _HEADER + _COUNT.size + count * _RECORD.size:
+    if len(data) != _HEADER + _COUNT.size + count * _FACET.itemsize:
         raise PlateError(f"The mesh of {name} is not a binary STL, so it cannot go on a plate.")
     if count == 0:
         raise PlateError(f"The mesh of {name} holds no triangles, so it cannot go on a plate.")
-    if count > MOST_TRIANGLES:
-        raise PlateError(
-            f"The mesh of {name} holds {count:,} triangles; one plate takes at most "
-            f"{MOST_TRIANGLES:,}."
-        )
-    index: dict[Point, int] = {}
-    points: list[Point] = []
-    triangles: list[tuple[int, int, int]] = []
-    for record in _RECORD.iter_unpack(memoryview(data)[_HEADER + _COUNT.size :]):
-        corners = []
-        for start in (3, 6, 9):
-            point = record[start : start + 3]
-            at = index.get(point)
-            if at is None:
-                at = index[point] = len(points)
-                points.append(point)
-            corners.append(at)
-        triangles.append((corners[0], corners[1], corners[2]))
-    if not all(map(math.isfinite, itertools.chain.from_iterable(points))):
+    facets = np.frombuffer(data, dtype=_FACET, count=count, offset=_HEADER + _COUNT.size)
+    corners = facets["corners"].reshape(-1, 3)
+    if not np.isfinite(corners).all():
         raise PlateError(f"The mesh of {name} holds a point that is not a number.")
-    low = (min(p[0] for p in points), min(p[1] for p in points), min(p[2] for p in points))
-    high = (max(p[0] for p in points), max(p[1] for p in points), max(p[2] for p in points))
-    return PartMesh(name, tuple(points), tuple(triangles), low, high)
+    points, index = np.unique(corners, axis=0, return_inverse=True)
+    return PartMesh(name, points.astype(np.float64), index.reshape(-1, 3))
 
 
-def lay_out(sizes: Sequence[Point], names: Sequence[str], volume: BuildVolume) -> list[Slot]:
+def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) -> list[Slot]:
     """Each part's slot on the bed, in part order, or a :class:`PlateError`.
 
     A part keeps the orientation it was modelled in and is turned a quarter only
@@ -157,13 +166,13 @@ def lay_out(sizes: Sequence[Point], names: Sequence[str], volume: BuildVolume) -
     width, depth, height = volume.width, volume.depth, volume.height
     footprints: list[tuple[float, float, bool]] = []
     for (w, d, h), name in zip(sizes, names, strict=True):
-        if h > height + _SLACK:
+        if h > height + _SLACK_MM:
             raise PlateError(
                 f"{name} is {_mm(h)} mm tall, and the printer builds {_mm(height)} mm high."
             )
-        if w <= width + _SLACK and d <= depth + _SLACK:
+        if w <= width + _SLACK_MM and d <= depth + _SLACK_MM:
             footprints.append((w, d, False))
-        elif d <= width + _SLACK and w <= depth + _SLACK:
+        elif d <= width + _SLACK_MM and w <= depth + _SLACK_MM:
             footprints.append((d, w, True))
         else:
             raise PlateError(
@@ -175,13 +184,13 @@ def lay_out(sizes: Sequence[Point], names: Sequence[str], volume: BuildVolume) -
     x = y = row = block_width = 0.0
     for i in sorted(range(len(footprints)), key=lambda i: -footprints[i][1]):
         w, d, _ = footprints[i]
-        if x > 0 and x + w > width + _SLACK:
+        if x > 0 and x + w > width + _SLACK_MM:
             y, x, row = y + row + GAP_MM, 0.0, 0.0
         placed[i] = (x, y)
         block_width = max(block_width, x + w)
         x, row = x + w + GAP_MM, max(row, d)
     block_depth = y + row
-    if block_depth > depth + _SLACK:
+    if block_depth > depth + _SLACK_MM:
         raise PlateError(
             f"The {len(footprints)} parts need more than one plate: laid out they take "
             f"{_mm(block_width)} x {_mm(block_depth)} mm, and the bed is {_mm(width)} x "
@@ -194,13 +203,19 @@ def lay_out(sizes: Sequence[Point], names: Sequence[str], volume: BuildVolume) -
     ]
 
 
-def _placed(part: PartMesh, slot: Slot) -> list[Point]:
+def _placed(part: PartMesh, slot: Slot) -> np.ndarray:
     """The part's points moved into its slot and set down on the bed."""
-    x0, y0, z0 = part.low
-    y1 = part.high[1]
+    local = part.points - part.points.min(axis=0)
     if slot.turned:
-        return [(slot.x + y1 - y, slot.y + x - x0, z - z0) for x, y, z in part.points]
-    return [(slot.x + x - x0, slot.y + y - y0, z - z0) for x, y, z in part.points]
+        deepest = float(local[:, 1].max())
+        return np.column_stack((slot.x + deepest - local[:, 1], slot.y + local[:, 0], local[:, 2]))
+    return local + (slot.x, slot.y, 0.0)
+
+
+def _write_rows(stream: IO[bytes], row: str, values: np.ndarray) -> None:
+    for start in range(0, len(values), _ROWS):
+        block = values[start : start + _ROWS]
+        stream.write((row * len(block) % tuple(block.ravel().tolist())).encode())
 
 
 def write_3mf(parts: Sequence[PartMesh], slots: Sequence[Slot], path: str) -> None:
@@ -209,26 +224,30 @@ def write_3mf(parts: Sequence[PartMesh], slots: Sequence[Slot], path: str) -> No
     The placement is baked into the vertices and every build item is left
     untransformed, so the file says where each part is in one place only.
     """
-    body = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<model unit="millimeter" xml:lang="en-US" xmlns="{_MODEL_NS}"><resources>',
-    ]
-    for number, (part, slot) in enumerate(zip(parts, slots, strict=True), start=1):
-        vertices = "".join(
-            f'<vertex x="{x:.6f}" y="{y:.6f}" z="{z:.6f}"/>' for x, y, z in _placed(part, slot)
-        )
-        triangles = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in part.triangles)
-        body.append(
-            f'<object id="{number}" name={quoteattr(part.name)} type="model"><mesh>'
-            f"<vertices>{vertices}</vertices><triangles>{triangles}</triangles></mesh></object>"
-        )
-    body.append("</resources><build>")
-    body.extend(f'<item objectid="{number}"/>' for number in range(1, len(parts) + 1))
-    body.append("</build></model>")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
         archive.writestr("_rels/.rels", _RELS)
-        archive.writestr("3D/3dmodel.model", "".join(body))
+        with archive.open("3D/3dmodel.model", "w") as stream:
+            stream.write(
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    f'<model unit="millimeter" xml:lang="en-US" xmlns="{_MODEL_NS}"><resources>'
+                ).encode()
+            )
+            for number, (part, slot) in enumerate(zip(parts, slots, strict=True), start=1):
+                stream.write(
+                    f'<object id="{number}" name={quoteattr(part.name)} type="model">'
+                    "<mesh><vertices>".encode()
+                )
+                _write_rows(stream, '<vertex x="%.6f" y="%.6f" z="%.6f"/>', _placed(part, slot))
+                stream.write(b"</vertices><triangles>")
+                _write_rows(stream, '<triangle v1="%d" v2="%d" v3="%d"/>', part.triangles)
+                stream.write(b"</triangles></mesh></object>")
+            stream.write(b"</resources><build>")
+            stream.write(
+                "".join(f'<item objectid="{n}"/>' for n in range(1, len(parts) + 1)).encode()
+            )
+            stream.write(b"</build></model>")
 
 
 def make_plate(
@@ -239,9 +258,13 @@ def make_plate(
     Nothing is written when the answer is a refusal, so a refusal never leaves a
     plate behind for anything to pick up.
     """
+    names = [
+        f"part {number}" if _NOT_XML.search(name) else name
+        for number, name in enumerate(names, start=1)
+    ]
     try:
         total = sum(
-            max(0, (os.path.getsize(path) - _HEADER - _COUNT.size) // _RECORD.size)
+            max(0, (os.path.getsize(path) - _HEADER - _COUNT.size) // _FACET.itemsize)
             for path in paths
         )
         if total > MOST_TRIANGLES:
@@ -253,5 +276,9 @@ def make_plate(
         slots = lay_out([part.size for part in parts], names, volume)
     except PlateError as refusal:
         return str(refusal)
+    except OSError:
+        # A part replaced or removed between the route's check and this read:
+        # said as a sentence to slice again, not a server error.
+        return "A part's mesh could not be read from disk, so no plate was made. Slice it again."
     write_3mf(parts, slots, out_path)
     return None

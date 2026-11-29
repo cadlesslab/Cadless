@@ -4,8 +4,9 @@ A printer does not read STL. Between the mesh this project exports and the job
 the device runs sits a slicer, and this module is the whole of that step: find
 the binary, run it over a file, and report what came back. What machine it is
 being run for lives in :mod:`cadless.printer_profile`, and whether the model
-fits that machine in :mod:`cadless.print_fit` -- both are answered before
-anything here starts, and neither needs a subprocess.
+fits that machine in :mod:`cadless.print_fit`, or for a model in parts in
+:mod:`cadless.print_plate` -- all answered before anything here starts, and none
+needs a subprocess.
 
 The slicer is a separate process rather than a library, which is what keeps its
 licence its own. It is expected to be on ``PATH`` -- the API image installs it,

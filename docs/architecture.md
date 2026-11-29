@@ -79,8 +79,9 @@ port, bound to loopback.
    mesh, lays the parts out and writes a 3MF. That reader is this repository's
    own standard-library code, bounded by a triangle cap summed from the file
    sizes before anything is read, and it refuses a file whose length disagrees
-   with its header, so what it parses is a fixed-size record array. The plate
-   lives in a temporary directory for the one slice and runs under the same gate.
+   with its header, so what it parses is a fixed-size record array. It has no
+   rlimit or timeout of its own, so the cap is what bounds it. The plate lives in
+   a temporary directory and is built and sliced under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the

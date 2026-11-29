@@ -13,11 +13,11 @@ back as a file. Which is on offer is `cadless.printing.actions`, and every route
 below that could act on it is gated by the same rule rather than by the UI
 having drawn the right button.
 
-The sliced file is written beside the mesh it came from, in the version's own
+The sliced file is written beside the meshes it came from, in the version's own
 artifact directory, and is not registered as an artifact: it is an intermediate
 for one device, not a format the project exports. Ownership still holds, because
-the directory is reached through the mesh's row on the scoped view -- a version
-that is not the caller's never yields a path here.
+the directory is reached through the meshes' rows on the scoped view -- a
+version that is not the caller's never yields a path here.
 
 Both the slicer and the socket are blocking, so each runs off the event loop.
 """
@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.deps import get_store
 from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
+from cadless.assembly_check import part_labels
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
 from cadless.store import ScriptVersion
@@ -311,7 +312,7 @@ async def slice_version(
     scale_to_fit: bool = False,
     store: ScopedStore = Depends(get_store),
 ) -> dict:
-    """Slice the version's mesh and report what the print would cost.
+    """Slice the version's mesh, or one plate of its parts, and say what it costs.
 
     A missing slicer is reported as its own outcome rather than an error status:
     the UI turns it into installation guidance, and a 500 would read as a bug in
@@ -409,13 +410,12 @@ async def slice_version(
 def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
     """What each part is called in a refusal and in the slicer's object list.
 
-    The build's own names where it recorded one per part, numbers otherwise, so
-    a sentence about a part that does not fit always says which one.
+    The labels the rest of the product gives the parts, so a sentence about one
+    that does not fit names a part the reader can find in the parts list.
     """
     parts = version.parts if version is not None else None
-    if parts and len(parts) == count:
-        return [part["name"] for part in parts]
-    return [f"part {n}" for n in range(1, count + 1)]
+    names = [part["name"] for part in parts] if parts and len(parts) == count else None
+    return part_labels(count, names)
 
 
 def _plate_then_slice(
@@ -450,7 +450,7 @@ async def _slice_plate(
     """Slice a version built in parts as one plate holding one of each.
 
     The fit is asked of each part against the bed rather than of the assembled
-    box, which a model built in parts overruns on purpose. Nothing is scaled or
+    box, which a model built in parts can overrun. Nothing is scaled or
     turned as a whole: parts are made to fit each other, so shrinking one plate
     of them would print a set that no longer goes together, and no scale is ever
     offered for one.
