@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.5.1...frontend-v1.6.0) (2026-11-29)
+
+
+### Features
+
+* **viewer:** share welded geometry, list parts as a tree, and pick a part in the viewport ([#113](https://github.com/cadlesslab/Cadless/issues/113)) ([344dc29](https://github.com/cadlesslab/Cadless/commit/344dc29dd28015e1c4bf2e1b31e25bdb4487bf9e))
+
 ## [1.5.1](https://github.com/cadlesslab/Cadless/compare/frontend-v1.5.0...frontend-v1.5.1) (2026-11-28)
 
 
