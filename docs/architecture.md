@@ -412,6 +412,9 @@ catalog content read-only.
   that the API serves. The catalog mount is separate and read-only at runtime.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   An empty value intentionally selects the subprocess path used by tests.
+- `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
+  worker at once (unset: no cap). A build that gets no result back is never
+  repaired and ends the turn; `docs/pipeline.md` has the sequence.
 - A build on a turn that asked for an assembly runs on its own clock,
   `assembly_exec_timeout_secs`, and the CPU limit follows it; every other build
   keeps `exec_timeout_secs`. The pipeline measures every build, so it is the
