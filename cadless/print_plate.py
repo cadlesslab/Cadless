@@ -52,10 +52,12 @@ _COUNT = struct.Struct("<I")
 _FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
 
 #: How far past the bed a part may measure and still count as fitting: enough
-#: for single-precision rounding at bed scale, so a part modelled to the bed's
-#: exact size is not refused, and no more. The slicer leaves a part that is a
-#: fraction of a millimetre too tall off the plate without a word and prints
-#: the rest, so anything past rounding is refused here instead.
+#: for single-precision rounding near the origin, and deliberately no more. The
+#: slicer leaves a part a fraction of a millimetre too tall off the plate
+#: without a word and prints the rest, and it is handed exactly the size
+#: measured here, so a part that measures over is over as printed. One modelled
+#: to the bed's exact size far from the origin can measure over by rounding
+#: alone, and is refused rather than risk that.
 _SLACK_MM = 5e-5
 
 #: Rows formatted at a time on their way into the archive.
@@ -125,6 +127,18 @@ def _mm(value: float) -> str:
     return f"{round(value, 1):g}"
 
 
+def _mm_against(value: float, limit: float) -> str:
+    """``value`` in millimetres, to as many places as it takes to read as more
+    than ``limit`` where it is, so a refusal never reads as two equal numbers."""
+    if value <= limit:
+        return _mm(value)
+    for places in range(1, 7):
+        shown = f"{value:.{places}f}".rstrip("0").rstrip(".")
+        if float(shown) > limit:
+            return shown
+    return f"{value:.6f}"
+
+
 def _most_bytes() -> int:
     return _HEADER + _COUNT.size + MOST_TRIANGLES * _FACET.itemsize
 
@@ -173,7 +187,8 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     for (w, d, h), name in zip(sizes, names, strict=True):
         if h > height + _SLACK_MM:
             raise PlateError(
-                f"{name} is {_mm(h)} mm tall, and the printer builds {_mm(height)} mm high."
+                f"{name} is {_mm_against(h, height)} mm tall, and the printer builds "
+                f"{_mm(height)} mm high."
             )
         if w <= width + _SLACK_MM and d <= depth + _SLACK_MM:
             footprints.append((w, d, False))
@@ -181,7 +196,8 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
             footprints.append((d, w, True))
         else:
             raise PlateError(
-                f"{name} is {_mm(w)} x {_mm(d)} mm, larger than the {_mm(width)} x "
+                f"{name} is {_mm_against(w, min(width, depth))} x "
+                f"{_mm_against(d, min(width, depth))} mm, larger than the {_mm(width)} x "
                 f"{_mm(depth)} mm bed either way round."
             )
 
@@ -198,7 +214,7 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     if block_depth > depth + _SLACK_MM:
         raise PlateError(
             f"The {len(footprints)} parts need more than one plate: laid out they take "
-            f"{_mm(block_width)} x {_mm(block_depth)} mm, and the bed is {_mm(width)} x "
+            f"{_mm(block_width)} x {_mm_against(block_depth, depth)} mm, and the bed is {_mm(width)} x "
             f"{_mm(depth)} mm."
         )
     left, front = (width - block_width) / 2, (depth - block_depth) / 2

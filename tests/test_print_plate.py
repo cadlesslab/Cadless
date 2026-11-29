@@ -170,7 +170,8 @@ def test_a_part_a_fraction_of_a_millimetre_too_tall_is_refused(tmp_path):
 
     why = print_plate.make_plate([foot, post], ["foot", "post"], BED, str(out))
 
-    assert why is not None and why.startswith("post is 195 mm tall")
+    assert why is not None and why.startswith("post is ")
+    assert float(why.removeprefix("post is ").split(" mm")[0]) > 195
     assert not out.exists()
 
 
