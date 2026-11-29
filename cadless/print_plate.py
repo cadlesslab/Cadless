@@ -23,6 +23,7 @@ arrays, and the 3MF is streamed into its archive rather than built as one string
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import struct
@@ -36,6 +37,8 @@ import numpy as np
 
 from cadless.printer_profile import BuildVolume
 
+logger = logging.getLogger(__name__)
+
 #: The space kept between neighbouring parts, so the nozzle's travel and the
 #: slicer's skirt never join two of them.
 GAP_MM = 5.0
@@ -48,17 +51,19 @@ _HEADER = 80
 _COUNT = struct.Struct("<I")
 _FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
 
-#: How far past the bed a part may measure and still count as fitting. The
-#: meshes are single precision, whose rounding at bed scale is around 1e-5 mm,
-#: so a part modelled to the bed's exact size can measure a hair over it.
-_SLACK_MM = 0.01
+#: How far past the bed a part may measure and still count as fitting: enough
+#: for single-precision rounding at bed scale, so a part modelled to the bed's
+#: exact size is not refused, and no more. The slicer leaves a part that is a
+#: fraction of a millimetre too tall off the plate without a word and prints
+#: the rest, so anything past rounding is refused here instead.
+_SLACK_MM = 5e-5
 
 #: Rows formatted at a time on their way into the archive.
 _ROWS = 20_000
 
 #: Characters XML 1.0 cannot carry. A name holding one would leave the plate
 #: unreadable, so that part goes by its number instead.
-_NOT_XML = re.compile("[^\t\n\r\x20-퟿-�\U00010000-\U0010ffff]")
+_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 _MODEL_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 _CONTENT_TYPES = (
@@ -272,13 +277,25 @@ def make_plate(
                 f"The parts' meshes hold {total:,} triangles together; one plate takes at "
                 f"most {MOST_TRIANGLES:,}."
             )
-        parts = [read_stl(path, name) for path, name in zip(paths, names, strict=True)]
+        parts: list[PartMesh] = []
+        for path, name in zip(paths, names, strict=True):
+            parts.append(read_stl(path, name))
+            # Counted again as read: a file replaced after its size was taken
+            # is still held to the same cap.
+            total = sum(len(part.triangles) for part in parts)
+            if total > MOST_TRIANGLES:
+                raise PlateError(
+                    f"The parts' meshes hold more than {MOST_TRIANGLES:,} triangles together, "
+                    "which is the most one plate takes."
+                )
         slots = lay_out([part.size for part in parts], names, volume)
     except PlateError as refusal:
         return str(refusal)
-    except OSError:
-        # A part replaced or removed between the route's check and this read:
-        # said as a sentence to slice again, not a server error.
+    except OSError as error:
+        # A part replaced or removed after the caller listed it: said as a
+        # sentence to slice again, not a server error, and logged for whoever
+        # runs this, since the sentence leaves the reason out.
+        logger.warning("a plate could not read a part's mesh: %s", error)
         return "A part's mesh could not be read from disk, so no plate was made. Slice it again."
     write_3mf(parts, slots, out_path)
     return None

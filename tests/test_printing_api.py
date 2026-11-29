@@ -1129,12 +1129,11 @@ class TestAModelInParts:
         client.post(f"/printing/versions/{version_id}/slice")
         assert seen == [["part 1", "part 2"]]
 
-    def test_a_part_the_build_did_not_label_is_named_as_the_parts_list_names_it(
+    def test_a_part_the_build_did_not_label_is_named_by_its_number_from_one(
         self, client, store, monkeypatch
     ):
-        """An unlabelled part is recorded counting from zero and shown counting from
-        one, so passing the recorded name through would send the reader to the
-        part before the one that does not fit."""
+        """An unlabelled part is recorded counting from zero, so passing the recorded
+        name through would name the part before the one that does not fit."""
         version_id = _version_in_pieces(
             store, [(80, 60, 30), (50, 40, 250)], names=["part0", "part1"]
         )

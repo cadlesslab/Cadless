@@ -77,7 +77,8 @@ port, bound to loopback.
    A version built in parts reaches the slicer as one plate, and the plate is
    built in the `api` process first: `cadless/print_plate.py` reads each part's
    mesh, lays the parts out and writes a 3MF. That reader is this repository's
-   own standard-library code, bounded by a triangle cap summed from the file
+   own code, viewing the bytes as a numpy record array, bounded by a triangle
+   cap summed from the file
    sizes before anything is read, and it refuses a file whose length disagrees
    with its header, so what it parses is a fixed-size record array. It has no
    rlimit or timeout of its own, so the cap is what bounds it. The plate lives in

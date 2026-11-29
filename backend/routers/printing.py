@@ -410,8 +410,9 @@ async def slice_version(
 def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
     """What each part is called in a refusal and in the slicer's object list.
 
-    The labels the rest of the product gives the parts, so a sentence about one
-    that does not fit names a part the reader can find in the parts list.
+    One place decides what a part is called wherever a person reads it, so a
+    refusal names a part the way every other mention of it does rather than by
+    the recorded name, which numbers a part its build did not label from zero.
     """
     parts = version.parts if version is not None else None
     names = [part["name"] for part in parts] if parts and len(parts) == count else None

@@ -134,7 +134,7 @@ def test_a_turned_part_is_turned_and_not_mirrored(tmp_path):
 
 
 def test_a_part_made_to_the_bed_s_exact_size_fits(tmp_path):
-    """Single-precision meshes put a part made to the bed's size a hair over it."""
+    """Single-precision meshes can put a part made to the bed's size a hair over it."""
     panel = _box(tmp_path / "panel.stl", (33.3, 0, 0), (210, 150, 10))
     out = str(tmp_path / "plate.3mf")
 
@@ -159,6 +159,18 @@ def test_a_part_taller_than_the_printer_is_refused_by_name(tmp_path):
     why = print_plate.make_plate([foot, post], ["foot", "post"], BED, str(out))
 
     assert why is not None and "post" in why and "250" in why and "195" in why
+    assert not out.exists()
+
+
+def test_a_part_a_fraction_of_a_millimetre_too_tall_is_refused(tmp_path):
+    """The slicer would leave it off the plate and print the rest without a word."""
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 195.005))
+    foot = _box(tmp_path / "foot.stl", (0, 0, 0), (20, 20, 5))
+    out = tmp_path / "plate.3mf"
+
+    why = print_plate.make_plate([foot, post], ["foot", "post"], BED, str(out))
+
+    assert why is not None and why.startswith("post is 195 mm tall")
     assert not out.exists()
 
 
@@ -228,6 +240,19 @@ def test_parts_past_the_triangle_limit_are_refused_before_reading(tmp_path, monk
     why = print_plate.make_plate(paths, ["wing", "a", "b"], BED, str(out))
 
     assert why is not None and "24" in why and "20" in why and "wing" not in why
+    assert not out.exists()
+
+
+def test_parts_past_the_limit_as_read_are_refused(tmp_path, monkeypatch):
+    """A file replaced after its size was taken is held to the cap as read."""
+    monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 20)
+    monkeypatch.setattr(print_plate.os.path, "getsize", lambda _path: 0)
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (10, 10, 10)) for i in range(2)]
+    out = tmp_path / "plate.3mf"
+
+    why = print_plate.make_plate(paths, ["a", "b"], BED, str(out))
+
+    assert why is not None and "more than 20 triangles" in why
     assert not out.exists()
 
 
