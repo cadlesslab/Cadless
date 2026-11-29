@@ -88,6 +88,15 @@ class TestTheCommand:
         argv = slicing.build_command("/s", "in.stl", "out.gcode", {})
         assert _output_path(argv) == "out.gcode"
 
+    def test_a_laid_out_plate_is_kept_where_it_was_put(self):
+        argv = slicing.build_command("/s", "plate.3mf", "out.gcode", {}, arrange=False)
+        assert "--dont-arrange" in argv
+        assert argv[-1] == "plate.3mf"
+
+    def test_the_slicer_arranges_unless_told_not_to(self):
+        argv = slicing.build_command("/s", "in.stl", "out.gcode", {})
+        assert "--dont-arrange" not in argv
+
     def test_the_profile_covers_what_a_print_needs(self):
         """A missing one of these makes the slicer fall back to its own default,
         which would make output depend on the installed build."""
@@ -187,6 +196,20 @@ class TestSlicing:
 
         argv = seen[0]
         assert "0x0,300x0,300x200,0x200" in argv
+
+    def test_keeping_the_layout_reaches_the_command(self, installed, monkeypatch, mesh, out):
+        seen: list[list[str]] = []
+
+        def run(argv, **_kwargs):
+            seen.append(argv)
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        slicing.slice_mesh(mesh, out, arrange=False)
+
+        assert "--dont-arrange" in seen[0]
 
     def test_a_timeout_is_reported_rather_than_raised(self, installed, monkeypatch, mesh, out):
         def boom(*_a, **_k):
