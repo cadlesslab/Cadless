@@ -259,8 +259,8 @@ is handed — `_mesh_of` gives its points and triangles — and calls neither
 judge a mesh too coarse, which they do by a length, so every mesh of a large
 part is, and a mesh cut again for one file is no longer the one the part's
 other files were written from. It also leaves that mesh on the part, for the
-kinds written after it and for the whole GLB, which refuses a part whose mesh
-is gone. `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
+kinds written after it: the whole GLB refuses a preparation any of whose parts
+has lost its mesh. `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
 holds every listed kind to those two: no mesher started, and the mesh left as
 it was. Where a kind takes a fineness of its own it cuts that on a copy
 (`_to_cut_anew`), which the two tests of a fineness asked of a prepared part

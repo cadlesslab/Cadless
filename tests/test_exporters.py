@@ -1414,9 +1414,9 @@ def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
         ([(1, "near", "box", 5, True), (0, "far", "box", 50, True)], [0, 0]),
         (
             [
-                (1, "alone", "rod", 5, True),
+                (2, "alone", "rod", 5, True),
                 (0, "twin a", "box", 50, True),
-                (2, "twin b", "box", 90, True),
+                (1, "twin b", "box", 90, True),
             ],
             [0, 1, 1],
         ),
@@ -1427,8 +1427,8 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owne
     """Not by the number each part carries, which a tree made by hand need not keep
     in step with its list: a preparation and the whole files follow the list, for
     parts that are each a solid of their own, for parts that place one solid, and
-    for both in one tree. The numbers are other parts' places, so a part read by
-    its number comes out as another part, or where another part is."""
+    for both in one tree. No part's number is its own place, so a part read by its
+    number comes out as another part, or where another part is."""
     import copy
 
     from build123d import Box, Cylinder, Pos
@@ -1448,6 +1448,7 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owne
             # The bake is a shape of its own; what was placed is the one shape.
             solid=copy.deepcopy(Pos(along, 0, 0) * shapes[shape]),
             placed=Pos(along, 0, 0) * shapes[shape] if kept else None,
+            scale=1.0 if kept else None,
         )
         for number, name, shape, along, kept in rows
     ]
@@ -1461,6 +1462,38 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owne
     for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
         assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
         assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001, part.name
+
+
+def test_a_part_made_by_hand_that_says_where_it_was_placed_and_not_at_what_scale(tmp_path):
+    """is prepared from its bake, which is the size it is, rather than from what was
+    placed grown by a scale nobody gave: a placement read at another scale than
+    the files are written at would be a part of another size."""
+    from cadless.assembly_tree import BuildTree, PartNode, build_tree
+    from cadless.exporters import export_assembly, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    read = build_tree(_two_keys(), scale=25.4)
+    parts = [
+        PartNode(
+            index=part.index,
+            name=part.name,
+            path=part.path,
+            color=part.color,
+            solid=part.solid,
+            placed=part.placed,
+        )
+        for part in read.parts
+    ]
+    tree = BuildTree(name=read.name, parts=parts, groups=read.groups)
+
+    prepared = prepare(tree, mesh=True)
+    drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
+
+    assert prepared.owner == [0, 1]
+    for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
+        assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
+        assert furthest_from(part.solid.wrapped, node["points"]) <= 0.0254, part.name
 
 
 def test_parts_carried_into_another_tree_are_written_at_the_scale_each_was_read_at(tmp_path):
@@ -1619,7 +1652,8 @@ def test_a_preparation_leaves_the_build_s_own_shapes_as_it_found_them(meshed_by_
 
 @pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
 def test_a_preparation_leaves_the_tree_s_own_parts_bare(build):
-    """They are what the measurement and every STEP read, and what a kind that
+    """They are what the measurement and every part's STEP read, the whole STEP for a
+    part alone in its solid too, and what a kind that
     reads no mesh is handed. A part placed by a mirror or a scale is prepared from
     the tree's own bake of it, and from a copy of that all the same."""
     from cadless.assembly_tree import build_tree
@@ -2010,8 +2044,10 @@ def test_prepared_parts_held_as_children_of_a_caller_s_shape_keep_the_mesh_they_
 def test_a_prepared_part_given_a_location_is_drawn_there_and_keeps_its_mesh(tmp_path):
     """It is written as any located shape is, from a copy under a holder that takes
     the turn to Y up: the copy carries no mesh and is cut one, and the part's own
-    is still on it for the files written after."""
-    from build123d import Pos
+    is still on it for the files written after. Moved off the axis that turn is
+    about, and turned, so that a location written with the turn on the wrong
+    side of it is drawn somewhere else."""
+    from build123d import Pos, Rot
 
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_glb, prepare
@@ -2021,11 +2057,11 @@ def test_a_prepared_part_given_a_location_is_drawn_there_and_keeps_its_mesh(tmp_
     tree = build_tree(_two_keys())
     part = prepare(tree, mesh=True).meshed[0]
     carried = face_meshes(part.wrapped)
-    part.location = Pos(100, 0, 0)
+    part.location = Pos(10, 100, 50) * Rot(0, 0, 30)
 
     (drawn,) = glb_parts(export_glb(part, str(tmp_path)))
 
-    there = tree.parts[0].solid.moved(Pos(100, 0, 0))
+    there = tree.parts[0].solid.moved(Pos(10, 100, 50) * Rot(0, 0, 30))
     assert furthest_from(there.wrapped, drawn["points"]) <= 0.01
     assert all(now is was for was, now in zip(carried, face_meshes(part.wrapped), strict=True))
 
@@ -2261,13 +2297,21 @@ def test_a_preparation_with_no_mesh_is_not_what_the_whole_glb_is_written_from(tm
     [
         (lambda prepared: prepared.meshed[0].wrapped, "board"),
         (lambda prepared: prepared.definitions[1], "peg 1"),
+        (lambda prepared: prepared.meshed[2].wrapped, "peg 2"),
     ],
-    ids=["a part alone in its solid", "a solid several parts place"],
+    ids=[
+        "a part alone in its solid",
+        "a solid several parts place",
+        "a part whose solid other parts place too",
+    ],
 )
 def test_a_whole_glb_is_not_written_with_a_face_left_out(lost, named, tmp_path):
-    """A face whose mesh is gone from the preparation would be drawn as nothing, in
-    a file returned as the whole: the export fails naming the part. One face is
-    enough, the others still meshed."""
+    """A face whose mesh is gone from the preparation would be drawn as nothing in a
+    file returned as the whole. Gone from a part whose solid other parts place
+    too, it is not what the whole is drawn from, but it is what that part's own
+    files of a mesh kind are, which are cut anew where it is missing and then
+    agree with the whole no longer. Either way the export fails naming the part.
+    One face is enough, the others still meshed."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_assembly, prepare
     from tests.mesh_figures import strip_a_face

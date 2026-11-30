@@ -349,14 +349,18 @@ def _to_cut_anew(result):
     anywhere in its tree.
 
     Such a writer meshes in place, and the GLB's takes the mesh off again
-    afterwards. The mesh a prepared part carries is what the files written
-    after this one are written from, the whole GLB among them, so there it is a
-    copy that is cut and the part is left as it was: asked for a fineness of
+    afterwards. The mesh a prepared part carries is what its files of the kinds
+    in ``MESHED_KINDS`` written after this one are written from, so there it is
+    a copy that is cut and the part is left as it was: asked for a fineness of
     its own, or handed as a child of a shape of a caller's. That is as far as
-    it is looked for. A part's faces put into another shape's own geometry, a
-    compound made of shapes rather than of children or one moved afterwards,
-    are that shape's to a writer, meshed and cleaned with it: the whole GLB
-    then refuses a part left without its mesh rather than leave it out.
+    it is looked for. A part whose faces are another shape's own geometry, as
+    they are in a compound made of shapes rather than of children, or in one
+    moved afterwards, is that shape's to a writer. The GLB writer meshes and
+    cleans it, unless the shape has a location of its own, which the writer
+    writes from a copy; the STL and OBJ writers cut its mesh again where they
+    judge it too coarse or are asked for a finer one, and its later files are
+    written from the mesh cut again. The whole GLB refuses a preparation any of
+    whose parts has lost its mesh.
     """
     if any(_carries_its_mesh(leaf) for leaf in _leaves(result)):
         return copy.deepcopy(result)
@@ -722,7 +726,9 @@ class Prepared:
     taken off it, or is put into a compound. The lists that are per part follow
     the tree's own list of parts, place for place. The shapes are for this
     module's writers, each part handed as it is here: the mesh on it is the one
-    every file of the run is written from.
+    the part's files of the kinds in ``MESHED_KINDS`` are written from, and a
+    copy of its solid's, which the whole GLB draws the part from where other
+    parts place that solid too. No STEP is written from a mesh.
     """
 
     tree: Any  # the tree it was made from
@@ -765,20 +771,21 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     Two parts place one solid where the build placed one shape twice: the same
     shape, the same way round, each by a location that only moves and turns it,
     and each read at the same scale. A shape copied, built again or placed by a
-    mirror or a scale is another solid, and so is every part of a tree that
-    kept no placement. The parts stay in the tree's order, and are read by
-    their place in its list rather than by the number each carries, which a
-    tree made by hand need not keep in step with it.
+    mirror or a scale is another solid, and so is every part that kept no
+    placement or no scale to read it at: it is prepared from its bake, which is
+    the size it is. The parts stay in the tree's order, and are read by their
+    place in its list rather than by the number each carries, which a tree made
+    by hand need not keep in step with it.
 
     A solid is made here once, as a copy at no location in the units the files
     are written in, and meshed once where ``mesh`` asks. The scale is the
-    part's own, the one its bake was grown by, so a part is prepared as it was
-    baked whichever tree it stands in. Scaled before it is meshed: the fineness
-    a mesh is cut at is a length in the shape's own units, so a solid authored
-    in metres would be cut far coarser than the same solid in millimetres.
-    Each part then gets the solid placed where the part is, its mesh carried
-    over, as a shape of its own: writing one part's file leaves every other
-    part's mesh as it was.
+    part's own, the one its bake was grown by, so a part that keeps both is
+    prepared as it was baked whichever tree it stands in. Scaled before it is
+    meshed: the fineness a mesh is cut at is a length in the shape's own units,
+    so a solid authored in metres would be cut far coarser than the same solid
+    in millimetres. Each part then gets the solid placed where the part is, its
+    mesh carried over, as a shape of its own: writing one part's file leaves
+    every other part's mesh as it was.
 
     Nothing of the build's is meshed, and nothing of the tree's: the tree's
     parts are what the measurement and the STEP files read, and a mesh left on
@@ -803,7 +810,7 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     owner: list[int] = []
     where: list = []
     for part in tree.parts:
-        placed = None if part.placed is None else part.placed.wrapped
+        placed = None if part.placed is None or part.scale is None else part.placed.wrapped
         if placed is None or not _rigid(placed.Location()):
             # The tree's bake holds the mirror or the scale in its geometry.
             owner.append(len(definitions))
@@ -953,8 +960,10 @@ def export_assembly(
     ``ValueError``. Handed none, or one with no mesh where the GLB is asked,
     the files are written from one made here, meshed only if the GLB is asked.
     A preparation that has lost a mesh since it was made raises
-    ``RuntimeError`` naming the part, where the GLB is asked: a part it could
-    not draw is not left out of a file returned as the whole.
+    ``RuntimeError`` naming the part, where the GLB is asked, before anything
+    is written: a part it could not draw is not left out of a file returned as
+    the whole, and a part drawn from its solid's mesh while its own files are
+    cut anew from no mesh is not a part the two files agree on.
     """
     wanted = {
         kind: name
@@ -971,6 +980,14 @@ def export_assembly(
     os.makedirs(out_dir, exist_ok=True)
     paths = {kind: os.path.join(out_dir, name) for kind, name in wanted.items()}
     if "assembly_glb" in paths:
+        # Every part's own mesh, and not only those the file is drawn from: the
+        # leaves are checked as the file is written, each solid's mesh among them.
+        for part, carried in zip(tree.parts, prepared.meshed, strict=True):
+            if _has_a_bare_face(carried.wrapped):
+                whole = paths["assembly_glb"]
+                raise RuntimeError(
+                    f"{part.name}: a face of it carries no mesh to write {whole} from"
+                )
         _write_glb(
             _assembly_compound(tree, prepared, meshed=True),
             paths["assembly_glb"],

@@ -89,7 +89,9 @@ class PartNode:
     # What ``placed`` was scaled by, about the world origin, to give ``solid``.
     # Kept on the part beside ``placed`` because the two together are what
     # ``solid`` was made from: a part carried into another tree brings both.
-    scale: float = 1.0
+    # ``None`` where nobody said, as on a node built by hand: no scale is taken
+    # for granted, since one taken wrongly makes a part of another size.
+    scale: float | None = None
 
 
 @dataclass(frozen=True)

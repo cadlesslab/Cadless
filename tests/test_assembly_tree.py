@@ -177,10 +177,9 @@ def test_the_tree_keeps_each_part_as_the_build_placed_it():
 def test_a_part_put_together_by_hand_needs_neither():
     part = PartNode(index=0, name="part0", path=(), color=None, solid=Box(1, 1, 1))
 
-    tree = BuildTree(name="", parts=[part], groups=[])
+    BuildTree(name="", parts=[part], groups=[])
 
-    assert (part.placed, part.scale) == (None, 1.0)
-    assert tree.parts == [part]
+    assert (part.placed, part.scale) == (None, None)
 
 
 def test_the_payload_is_plain_data_with_no_geometry():
