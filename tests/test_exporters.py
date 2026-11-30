@@ -1464,10 +1464,10 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owne
         assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001, part.name
 
 
-def test_a_part_made_by_hand_that_says_where_it_was_placed_and_not_at_what_scale(tmp_path):
-    """is prepared from its bake, which is the size it is, rather than from what was
-    placed grown by a scale nobody gave: a placement read at another scale than
-    the files are written at would be a part of another size."""
+def test_a_part_made_by_hand_with_a_placement_and_no_scale_is_prepared_from_its_bake(tmp_path):
+    """The bake is the size it is. What was placed, grown by a scale nobody gave,
+    would be a part of another size where it was read at another scale than the
+    files are written at."""
     from cadless.assembly_tree import BuildTree, PartNode, build_tree
     from cadless.exporters import export_assembly, prepare
     from tests.glb_bounds import glb_parts
@@ -1494,6 +1494,70 @@ def test_a_part_made_by_hand_that_says_where_it_was_placed_and_not_at_what_scale
     for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
         assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
         assert furthest_from(part.solid.wrapped, node["points"]) <= 0.0254, part.name
+
+
+def _a_box_instead(read, scale):
+    from build123d import Box, Pos
+
+    return Pos(0, 0, 30 * scale) * Box(5 * scale, 6 * scale, 7 * scale).solids()[0]
+
+
+def _the_other_key_s_bake(read, scale):
+    import copy
+
+    return copy.deepcopy(read.parts[1].solid)
+
+
+def _the_key_turned_about_its_first_corner(read, scale):
+    """The part's own solid turned a quarter about an axis through its first vertex,
+    square to the line from there to its last: the first vertex stays where it
+    was and the last does not, whatever order the kernel holds them in."""
+    from build123d import Axis, Vector
+
+    from cadless.exporters import _vertex_marks
+
+    solid = read.parts[0].solid
+    first, last = (Vector(p.X(), p.Y(), p.Z()) for p in _vertex_marks(solid.wrapped)[1])
+    along = last - first
+    square = along.cross(Vector(0, 0, 1))
+    if square.length < 1e-6 * along.length:
+        square = along.cross(Vector(1, 0, 0))
+    return solid.rotate(Axis(first, square), 90)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+@pytest.mark.parametrize(
+    "swap",
+    [_a_box_instead, _the_other_key_s_bake, _the_key_turned_about_its_first_corner],
+    ids=["another shape", "the shape elsewhere", "the shape turned about its first corner"],
+)
+def test_a_part_whose_solid_was_swapped_for_another_is_prepared_from_that_one(
+    swap, scale, tmp_path
+):
+    """A part's placement and scale are what its solid was made from, so a solid put
+    in their place without them is not what they describe: the part is prepared
+    from the solid it holds, and its files are of that solid. Another shape, the
+    same shape where another part is, and the part's own shape turned about its
+    first corner."""
+    import dataclasses
+
+    from cadless.assembly_tree import BuildTree, build_tree
+    from cadless.exporters import export_assembly, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    read = build_tree(_two_keys(), scale=scale)
+    parts = [dataclasses.replace(read.parts[0], solid=swap(read, scale)), read.parts[1]]
+    tree = BuildTree(name=read.name, parts=parts, groups=read.groups)
+
+    prepared = prepare(tree, mesh=True)
+    drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
+
+    assert prepared.owner == [0, 1]
+    for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
+        off = 1e-6 * scale
+        assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < off, part.name
+        assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001 * scale, part.name
 
 
 def test_parts_carried_into_another_tree_are_written_at_the_scale_each_was_read_at(tmp_path):
@@ -1653,9 +1717,9 @@ def test_a_preparation_leaves_the_build_s_own_shapes_as_it_found_them(meshed_by_
 @pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
 def test_a_preparation_leaves_the_tree_s_own_parts_bare(build):
     """They are what the measurement and every part's STEP read, the whole STEP for a
-    part alone in its solid too, and what a kind that
-    reads no mesh is handed. A part placed by a mirror or a scale is prepared from
-    the tree's own bake of it, and from a copy of that all the same."""
+    part alone in its solid too, and what a kind that reads no mesh is handed. A
+    part placed by a mirror or a scale is prepared from the tree's own bake of it,
+    and from a copy of that all the same."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import prepare
     from tests.mesh_figures import face_meshes
@@ -2322,4 +2386,4 @@ def test_a_whole_glb_is_not_written_with_a_face_left_out(lost, named, tmp_path):
 
     with pytest.raises(RuntimeError, match=f"{named}: "):
         export_assembly(tree, str(tmp_path), prepared=prepared)
-    assert not (tmp_path / "assembly.glb").exists()
+    assert list(tmp_path.iterdir()) == []

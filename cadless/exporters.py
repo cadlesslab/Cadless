@@ -765,6 +765,49 @@ def _placement(location, scale: float):
     return placement
 
 
+#: How far apart two points may lie and be one point of one shape reached by two
+#: routes, as a part of the size of their coordinates: well above what rounding
+#: leaves between turning and growing in one order or the other, and far below any
+#: change of the shape.
+_SAME_POINT = 1e-9
+
+
+def _vertex_marks(shape) -> tuple[int, list]:
+    """How many vertices ``shape`` has, and its first and last, in the order it holds
+    them: an order a copy of the shape keeps."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    found = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_ShapeEnum.TopAbs_VERTEX, found)
+    count = found.Extent()
+    ends = (1, count) if count else ()
+    return count, [BRep_Tool.Pnt_s(TopoDS.Vertex_s(found.FindKey(i))) for i in ends]
+
+
+def _marks_agree(marks: tuple[int, list], at, bake: tuple[int, list]) -> bool:
+    """Whether a solid with ``marks``, placed by ``at``, is the part's bake: as many
+    vertices, and the first and the last of them where the bake's are.
+
+    A part's placement and scale are what its bake was made from, and a solid
+    several parts place is written from them. A part that holds another solid
+    than they make, as one whose solid was swapped and its placement kept, is
+    written from the solid it holds.
+    """
+    count, points = marks
+    if count != bake[0]:
+        return False
+    placement = at.Transformation()
+    for point, theirs in zip(points, bake[1], strict=True):
+        size = 1.0 + abs(theirs.X()) + abs(theirs.Y()) + abs(theirs.Z())
+        if point.Transformed(placement).Distance(theirs) > _SAME_POINT * size:
+            return False
+    return True
+
+
 def prepare(tree, *, mesh: bool) -> Prepared:
     """Group ``tree``'s parts by the solid each places, and mesh each solid once.
 
@@ -772,10 +815,11 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     shape, the same way round, each by a location that only moves and turns it,
     and each read at the same scale. A shape copied, built again or placed by a
     mirror or a scale is another solid, and so is every part that kept no
-    placement or no scale to read it at: it is prepared from its bake, which is
-    the size it is. The parts stay in the tree's order, and are read by their
-    place in its list rather than by the number each carries, which a tree made
-    by hand need not keep in step with it.
+    placement or no scale to read it at, or holds a solid they do not make: it
+    is prepared from its bake, which is the solid it holds. The parts stay in
+    the tree's order, and are read by their place in its list rather than by
+    the number each carries, which a tree made by hand need not keep in step
+    with it.
 
     A solid is made here once, as a copy at no location in the units the files
     are written in, and meshed once where ``mesh`` asks. The scale is the
@@ -806,29 +850,40 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     # in the map.
     shapes = TopTools_IndexedMapOfShape()
     known: dict[tuple, int] = {}
+    grown: dict[tuple, tuple] = {}  # by key: the solid grown, and its vertex marks
     definitions: list = []
     owner: list[int] = []
     where: list = []
     for part in tree.parts:
         placed = None if part.placed is None or part.scale is None else part.placed.wrapped
-        if placed is None or not _rigid(placed.Location()):
-            # The tree's bake holds the mirror or the scale in its geometry.
+        at = None
+        if placed is not None and _rigid(placed.Location()):
+            own = placed.Located(TopLoc_Location())
+            key = (shapes.Add(own), own.Orientation(), part.scale)
+            if key not in grown:
+                grow = gp_Trsf()
+                if part.scale != 1.0:
+                    grow.SetScale(gp_Pnt(0, 0, 0), part.scale)
+                solid = BRepBuilderAPI_Transform(own, grow, True).Shape()
+                grown[key] = (solid, _vertex_marks(solid))
+            at = TopLoc_Location(_placement(placed.Location(), part.scale))
+            if not _marks_agree(grown[key][1], at, _vertex_marks(part.solid.wrapped)):
+                at = None
+        if at is None:
+            # No placement, no scale to read it at, a mirror or a scale in the
+            # placement, or a solid that is not what they make: the tree's bake
+            # is the part, every one of those in its geometry.
             owner.append(len(definitions))
             definitions.append(
                 BRepBuilderAPI_Transform(part.solid.wrapped, gp_Trsf(), True).Shape()
             )
             where.append(TopLoc_Location())
             continue
-        own = placed.Located(TopLoc_Location())
-        key = (shapes.Add(own), own.Orientation(), part.scale)
         if key not in known:
             known[key] = len(definitions)
-            grow = gp_Trsf()
-            if part.scale != 1.0:
-                grow.SetScale(gp_Pnt(0, 0, 0), part.scale)
-            definitions.append(BRepBuilderAPI_Transform(own, grow, True).Shape())
+            definitions.append(grown[key][0])
         owner.append(known[key])
-        where.append(TopLoc_Location(_placement(placed.Location(), part.scale)))
+        where.append(at)
     if not mesh:
         return Prepared(tree, definitions, owner, where, None)
 
@@ -960,10 +1015,10 @@ def export_assembly(
     ``ValueError``. Handed none, or one with no mesh where the GLB is asked,
     the files are written from one made here, meshed only if the GLB is asked.
     A preparation that has lost a mesh since it was made raises
-    ``RuntimeError`` naming the part, where the GLB is asked, before anything
-    is written: a part it could not draw is not left out of a file returned as
-    the whole, and a part drawn from its solid's mesh while its own files are
-    cut anew from no mesh is not a part the two files agree on.
+    ``RuntimeError`` naming the part, where the GLB is asked, before either
+    file is written: a part it could not draw is not left out of a file
+    returned as the whole, and a part drawn from its solid's mesh while its own
+    files are cut anew from no mesh is not a part the two files agree on.
     """
     wanted = {
         kind: name
@@ -977,7 +1032,6 @@ def export_assembly(
     reads_a_mesh = "assembly_glb" in wanted
     if prepared is None or (reads_a_mesh and prepared.meshed is None):
         prepared = prepare(tree, mesh=reads_a_mesh)
-    os.makedirs(out_dir, exist_ok=True)
     paths = {kind: os.path.join(out_dir, name) for kind, name in wanted.items()}
     if "assembly_glb" in paths:
         # Every part's own mesh, and not only those the file is drawn from: the
@@ -988,6 +1042,8 @@ def export_assembly(
                 raise RuntimeError(
                     f"{part.name}: a face of it carries no mesh to write {whole} from"
                 )
+    os.makedirs(out_dir, exist_ok=True)
+    if "assembly_glb" in paths:
         _write_glb(
             _assembly_compound(tree, prepared, meshed=True),
             paths["assembly_glb"],

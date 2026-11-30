@@ -4,7 +4,7 @@ import pytest
 from build123d import Box, Color, Compound, Cylinder, Pos, Rot, Shell
 
 from cadless import assembly_tree
-from cadless.assembly_tree import BuildTree, PartNode, build_tree
+from cadless.assembly_tree import PartNode, build_tree
 
 pytestmark = pytest.mark.build123d
 
@@ -176,8 +176,6 @@ def test_the_tree_keeps_each_part_as_the_build_placed_it():
 
 def test_a_part_put_together_by_hand_needs_neither():
     part = PartNode(index=0, name="part0", path=(), color=None, solid=Box(1, 1, 1))
-
-    BuildTree(name="", parts=[part], groups=[])
 
     assert (part.placed, part.scale) == (None, None)
 
