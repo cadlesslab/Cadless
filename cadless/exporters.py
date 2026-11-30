@@ -13,6 +13,14 @@ dependency). Every member of ``EXPORTERS`` shares the signature
 ``(result, out_dir, name="model") -> path`` so the registry can drive them
 uniformly; ``export_assembly``, the whole build as one file of a kind, is outside
 it. ``read_kinds`` reads which of the registry's kinds a caller asks a run for.
+
+A build of several parts is prepared before its files are written
+(``prepare``): its parts are grouped by the solid each places and each distinct
+solid is meshed once. The kinds of ``MESHED_KINDS`` write such a part, handed
+as it was prepared, from the mesh it carries and start no mesher, so its STL is
+written by the kernel's writer alone and its OBJ is read off that mesh rather
+than tessellated. The whole-assembly files hold a solid several parts place
+once.
 """
 
 from __future__ import annotations
@@ -20,7 +28,10 @@ from __future__ import annotations
 import copy
 import os
 import re
+import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
 from cadless.config import settings
@@ -114,7 +125,64 @@ def _quiet_occt() -> None:
         printer.SetTraceLevel(Message_Gravity.Message_Fail)
 
 
-def _xcaf_document(shape, *, auto_naming: bool):
+def _char_class(char: str) -> str:
+    """``L`` for a letter, ``N`` for a number character, and ``""`` for anything else."""
+    major = unicodedata.category(char)[0]
+    return major if major in ("L", "N") else ""
+
+
+def _words(name: str) -> list[str]:
+    """``name`` cut into its words: each run of letters, of number characters, or of
+    anything else.
+
+    Read by Unicode category rather than by ``\\w``, which takes a vowel sign, or
+    an accent written as a mark of its own, for a separator and so ends a word in
+    the middle of a letter. A mark stays in the run it follows.
+    """
+    words: list[str] = []
+    for char in name:
+        mark = unicodedata.category(char)[0] == "M"
+        if words and (mark or _char_class(char) == _char_class(words[-1][0])):
+            words[-1] += char
+        else:
+            words.append(char)
+    return words
+
+
+def _definition_name(names: list[str]) -> str:
+    """The name of a solid placed under ``names``, or ``""`` where they share none.
+
+    The name every placement has; else the whole words they all begin with;
+    else the whole words they all end with. Never more of a name than every
+    placement's name holds: the solid is each of them. Whole words, so
+    that ``bracket`` and ``brace`` share nothing; without the separator the
+    shared words end or begin on; and only a name that holds a letter, because
+    a number alone is what the placements are told apart by, not what they are.
+    """
+    if len(set(names)) == 1:
+        return names[0]
+    split = [_words(name) for name in names]
+    first = split[0]
+    fewest = min(len(words) for words in split)
+    begun = 0
+    while begun < fewest and all(words[begun] == first[begun] for words in split):
+        begun += 1
+    ended = 0
+    while ended < fewest and all(words[-1 - ended] == first[-1 - ended] for words in split):
+        ended += 1
+    for shared in (first[:begun], first[len(first) - ended :]):
+        # Words alternate in class, so at most one separator sits at each end.
+        if shared and not _char_class(shared[0][0]):
+            shared = shared[1:]
+        if shared and not _char_class(shared[-1][0]):
+            shared = shared[:-1]
+        text = "".join(shared)
+        if any(_char_class(char) == "L" for char in text):
+            return text
+    return ""
+
+
+def _xcaf_document(shape, *, auto_naming: bool, instanced: bool = False):
     """An XCAF document of ``shape``'s tree: a label per node, named and
     coloured as its shape is.
 
@@ -133,10 +201,23 @@ def _xcaf_document(shape, *, auto_naming: bool):
     the GLB, where it would put its names on nodes that have none, and on for the
     STEP, where every product carries a name and one with no label is given the
     shape tool's.
+
+    ``instanced`` is for a tree that places one shape several times. The shape
+    tool keeps such a shape once, with an instance per placement, so a name or a
+    colour written on what an instance refers to is written for every placement
+    at once, and the last one written is what they are all read as. With
+    ``instanced``, a leaf placing a shape another leaf places too is named and
+    coloured on its instance alone; the shape they share is named by
+    ``_definition_name`` where that gives a name, and coloured only where they
+    are all one colour. Which leaves share is asked of the document once it
+    holds them, not of the shapes: the shape tool's answer is the one that
+    decides where a name lands. Without ``instanced`` every label is written as
+    it always was, which is what keeps the file of a build's own result, placing
+    one shape twice or not, the one it has been.
     """
-    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.TDF import TDF_Label
+    from OCP.TDF import TDF_Label, TDF_Tool
     from OCP.TDocStd import TDocStd_Document
     from OCP.XCAFApp import XCAFApp_Application
     from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
@@ -156,6 +237,27 @@ def _xcaf_document(shape, *, auto_naming: bool):
                 return shape
         return label
 
+    def entry(label) -> str:
+        """What tells a label from every other in the document."""
+        text = TCollection_AsciiString()
+        TDF_Tool.Entry_s(label, text)
+        return text.ToCString()
+
+    def name(label, text: str) -> None:
+        TDataStd_Name.Set_s(label, TCollection_ExtendedString(text, True))
+
+    def paint(label, colour) -> None:
+        color_tool.SetColor(label, colour.wrapped, XCAFDoc_ColorType.XCAFDoc_ColorGen)
+
+    def write(node, label) -> None:
+        """``node``'s own name and colour, onto ``label``."""
+        if node.label:
+            name(label, node.label)
+        if node.color is not None:
+            paint(label, node.color)
+
+    added: list = []  # each node with its label, in tree order
+
     def add(node, parent) -> None:
         if node.wrapped is None:
             return
@@ -165,23 +267,141 @@ def _xcaf_document(shape, *, auto_naming: bool):
             label = shape_tool.AddComponent(referred(parent), node.wrapped)
         if label.IsNull():
             return
-        # On the instance and on the shape it refers to, as STEP keeps a
-        # product's name and colour on the latter.
-        for target in (label, referred(label)):
-            if node.label:
-                TDataStd_Name.Set_s(target, TCollection_ExtendedString(node.label, True))
-            if node.color is not None:
-                color_tool.SetColor(target, node.color.wrapped, XCAFDoc_ColorType.XCAFDoc_ColorGen)
+        added.append((node, label))
         for child in getattr(node, "children", ()) or ():
             add(child, label)
 
     add(shape, None)
+
+    # The leaves placing each shape, by the label of the shape they refer to.
+    placing: dict[str, list] = {}
+    if instanced:
+        for node, label in added:
+            if not (getattr(node, "children", ()) or ()):
+                placing.setdefault(entry(referred(label)), []).append((node, label))
+    several = [placements for placements in placing.values() if len(placements) > 1]
+    apart = {id(node) for placements in several for node, _ in placements}
+
+    for node, label in added:
+        write(node, label)
+        if id(node) not in apart:
+            # On the shape the instance refers to as well, as STEP keeps a
+            # product's name and colour there.
+            write(node, referred(label))
+
+    for placements in several:
+        leaves = [node for node, _ in placements]
+        definition = referred(placements[0][1])
+        for_all = _definition_name([leaf.label or "" for leaf in leaves])
+        if for_all:
+            name(definition, for_all)
+        colours = {None if leaf.color is None else tuple(leaf.color) for leaf in leaves}
+        if len(colours) == 1 and colours != {None}:
+            paint(definition, leaves[0].color)
+
     shape_tool.UpdateAssemblies()
     return doc
 
 
-def _write_glb(shape, path: str, deflection: float) -> None:
-    """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``.
+def _has_a_bare_face(shape) -> bool:
+    """Whether a face of the OCCT ``shape`` carries no mesh."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    faces = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_FACE)
+    while faces.More():
+        face = TopoDS.Face_s(faces.Current())
+        if BRep_Tool.Triangulation_s(face, TopLoc_Location()) is None:
+            return True
+        faces.Next()
+    return False
+
+
+def _carries_its_mesh(result) -> bool:
+    """Whether ``result`` is marked as a part ``prepare`` meshed and has a mesh on
+    every face.
+
+    Both are asked. A copy of such a part keeps what ``prepare`` noted on it and
+    not its mesh, and is then a shape like any other: there is no mesh to write
+    it from. And a mesh on a shape nobody here marked was cut for something
+    else, at a fineness nobody chose for these files.
+    """
+    if getattr(result, "mesh_is_prepared", False) is not True:
+        return False
+    return not _has_a_bare_face(result.wrapped)
+
+
+def _leaves(shape):
+    """The shapes of ``shape``'s tree that hold no other, in tree order."""
+    below = getattr(shape, "children", ()) or ()
+    if not below:
+        yield shape
+    for child in below:
+        yield from _leaves(child)
+
+
+def _to_cut_anew(result):
+    """``result`` for a writer that meshes what it is handed: itself, or a copy with
+    no mesh where it is a part that carries its mesh, or holds one as a child
+    anywhere in its tree.
+
+    Such a writer meshes in place, and the GLB's takes the mesh off again
+    afterwards. The mesh a prepared part carries is what its files of the kinds
+    in ``MESHED_KINDS`` written after this one are written from, so there it is
+    a copy that is cut and the part is left as it was: asked for a fineness of
+    its own, or handed as a child of a shape of a caller's. That is as far as
+    it is looked for. A part whose faces are another shape's own geometry, as
+    they are in a compound made of shapes rather than of children, or in one
+    moved afterwards, is that shape's to a writer. The GLB writer meshes and
+    cleans it, unless the shape has a location of its own, which the writer
+    writes from a copy; the STL and OBJ writers cut its mesh again where they
+    judge it too coarse or are asked for a finer one, and its later files are
+    written from the mesh cut again. The whole GLB refuses a preparation any of
+    whose parts has lost its mesh.
+    """
+    if any(_carries_its_mesh(leaf) for leaf in _leaves(result)):
+        return copy.deepcopy(result)
+    return result
+
+
+def _mesh_of(result) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """The mesh ``result`` carries, as points and triangles.
+
+    As ``Shape.tessellate`` gives them, face by face in its order with a
+    reversed face's triangles turned over, but read and never cut:
+    ``tessellate`` cuts the mesh again where it judges the one it finds too
+    coarse, and it judges by a length, so every mesh of a large part is.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_Orientation
+    from OCP.TopLoc import TopLoc_Location
+
+    points: list[tuple[float, float, float]] = []
+    triangles: list[tuple[int, int, int]] = []
+    for face in result.faces():
+        location = TopLoc_Location()
+        mesh = BRep_Tool.Triangulation_s(face.wrapped, location)
+        placed = location.Transformation()
+        first = len(points)
+        for index in range(1, mesh.NbNodes() + 1):
+            node = mesh.Node(index).Transformed(placed)
+            points.append((node.X(), node.Y(), node.Z()))
+        turned = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+        for index in range(1, mesh.NbTriangles() + 1):
+            triangle = mesh.Triangle(index)
+            a, b, c = (triangle.Value(corner) + first - 1 for corner in (1, 2, 3))
+            triangles.append((a, c, b) if turned else (a, b, c))
+    return points, triangles
+
+
+def _write_glb(
+    shape, path: str, deflection: float, *, instanced: bool = False, meshed: bool = False
+) -> None:
+    """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``, which
+    is handed ``instanced``.
 
     Turned from the build's Z up to glTF's Y up by a rotation on the right of
     the root's own location, as build123d's writer turns it, so every file is
@@ -190,6 +410,14 @@ def _write_glb(shape, path: str, deflection: float) -> None:
     same shape later would otherwise be cut from this mesh rather than its own.
     Raises when the writer reports it wrote nothing: a path returned for a file
     that is not there would be served as one that is.
+
+    ``meshed`` says every shape of the tree carries the mesh it is to be written
+    from. Then none is meshed here, whatever ``deflection`` is, and none has its
+    mesh taken off: the mesh is there for the files written after this one too.
+    It is not taken at its word: the writer draws nothing for a face with no
+    mesh and says nothing of it, so a shape that carries none on a face raises
+    ``RuntimeError`` naming it before anything is written, rather than be left
+    out of a file that is returned as written.
     """
     from build123d import Location
     from OCP.BRepTools import BRepTools
@@ -198,33 +426,39 @@ def _write_glb(shape, path: str, deflection: float) -> None:
     from OCP.TCollection import TCollection_AsciiString
     from OCP.TColStd import TColStd_IndexedDataMapOfStringString
 
+    if meshed:
+        for leaf in _leaves(shape):
+            if leaf.wrapped is not None and _has_a_bare_face(leaf.wrapped):
+                named = leaf.label or "a shape"
+                raise RuntimeError(f"{named}: a face of it carries no mesh to write {path} from")
     _quiet_occt()
     placed = shape.location
     shape.location = placed * Location((0, 0, 0), (1, 0, 0), -90)
     try:
-        stack = [shape]
+        stack = [] if meshed else [shape]
         while stack:
             node = stack.pop()
             if node.wrapped is not None:
                 node.mesh(deflection, _ANGULAR_DEFLECTION)
             stack.extend(getattr(node, "children", ()) or ())
-        doc = _xcaf_document(shape, auto_naming=False)
+        doc = _xcaf_document(shape, auto_naming=False, instanced=instanced)
         writer = RWGltf_CafWriter(TCollection_AsciiString(path), True)
         writer.SetParallel(True)
         written = writer.Perform(
             doc, TColStd_IndexedDataMapOfStringString(), Message_ProgressRange()
         )
     finally:
-        BRepTools.Clean_s(shape.wrapped)
+        if not meshed:
+            BRepTools.Clean_s(shape.wrapped)
         shape.location = placed
     if not written:
         raise RuntimeError(f"the glTF writer did not write {path}")
 
 
-def _write_step(shape, path: str) -> None:
-    """Write ``shape`` to ``path`` as STEP, from ``_xcaf_document``, with the
-    names and colours of its products. Raises unless the writer reports the file
-    written."""
+def _write_step(shape, path: str, *, instanced: bool = False) -> None:
+    """Write ``shape`` to ``path`` as STEP, from ``_xcaf_document``, which is
+    handed ``instanced``, with the names and colours of its products. Raises
+    unless the writer reports the file written."""
     from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
     from OCP.IFSelect import IFSelect_ReturnStatus
     from OCP.Interface import Interface_Static
@@ -234,7 +468,7 @@ def _write_step(shape, path: str) -> None:
     from OCP.XSControl import XSControl_WorkSession
 
     _quiet_occt()
-    doc = _xcaf_document(shape, auto_naming=True)
+    doc = _xcaf_document(shape, auto_naming=True, instanced=instanced)
     writer = STEPCAFControl_Writer(XSControl_WorkSession(), False)
     writer.SetColorMode(True)
     writer.SetLayerMode(True)
@@ -302,14 +536,25 @@ def export_glb(
     """Tessellate `result` to a binary glTF (.glb) and return the path.
 
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection``.
+    ``settings.gltf_deflection``. A part ``prepare`` meshed, handed as
+    ``prepare`` made it, is written from the mesh it carries. Asked for a
+    deflection it is meshed for that on a copy (``_to_cut_anew``): the mesh it
+    carries was cut at the default. Given a location of its own it is written
+    as any located shape is, from the copy ``_location_as_a_child`` makes,
+    which carries no mesh.
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.glb")
+    shape = _location_as_a_child(result)
+    # Only as it was handed: put under a compound, it is a copy without the mesh.
+    as_it_is = deflection is None and shape is result and _carries_its_mesh(result)
+    if shape is result and not as_it_is:
+        shape = _to_cut_anew(result)
     _write_glb(
-        _location_as_a_child(result),
+        shape,
         path,
         deflection if deflection is not None else settings.gltf_deflection,
+        meshed=as_it_is,
     )
     return path
 
@@ -324,14 +569,27 @@ def export_stl(
     """Write `result` to a binary STL (.stl) and return the path.
 
     `tolerance` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection`` so STL and GLB share one mesh-fineness knob.
+    ``settings.gltf_deflection`` so STL and GLB share one mesh-fineness knob. A
+    part ``prepare`` meshed is written from the mesh it carries, unless a
+    tolerance is asked, by the kernel's writer alone: build123d's starts the
+    mesher on whatever it is handed, and the mesher cuts again what it judges
+    too coarse for the place the part is in. A tolerance asked of such a part is
+    cut on a copy (``_to_cut_anew``).
     """
     from build123d import export_stl as _export_stl
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.stl")
+    if tolerance is None and _carries_its_mesh(result):
+        from OCP.StlAPI import StlAPI_Writer
+
+        writer = StlAPI_Writer()
+        writer.ASCIIMode = False
+        if not writer.Write(result.wrapped, path):
+            raise RuntimeError(f"the STL writer did not write {path}")
+        return path
     _export_stl(
-        result,
+        _to_cut_anew(result),
         path,
         tolerance=tolerance if tolerance is not None else settings.gltf_deflection,
     )
@@ -349,17 +607,23 @@ def export_obj(
 
     build123d has no OBJ writer, so we tessellate to triangles and emit the
     minimal ``v``/``f`` form (OBJ face indices are 1-based). `tolerance` is the
-    tessellation linear deflection; defaults to ``settings.gltf_deflection``.
+    tessellation linear deflection; defaults to ``settings.gltf_deflection``. A
+    part ``prepare`` meshed is written from the mesh it carries, unless a
+    tolerance is asked, which is cut on a copy (``_to_cut_anew``).
     """
-    tol = tolerance if tolerance is not None else settings.gltf_deflection
-    vertices, triangles = result.tessellate(tol)
+    if tolerance is None and _carries_its_mesh(result):
+        points, triangles = _mesh_of(result)
+    else:
+        tol = tolerance if tolerance is not None else settings.gltf_deflection
+        vertices, triangles = _to_cut_anew(result).tessellate(tol)
+        points = [(v.X, v.Y, v.Z) for v in vertices]
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.obj")
     with open(path, "w") as fh:
         fh.write(f"# Cadless export: {name}\n")
-        for v in vertices:
-            fh.write(f"v {v.X:.6g} {v.Y:.6g} {v.Z:.6g}\n")
+        for x, y, z in points:
+            fh.write(f"v {x:.6g} {y:.6g} {z:.6g}\n")
         for tri in triangles:
             a, b, c = tri  # 0-based -> OBJ is 1-based
             fh.write(f"f {a + 1} {b + 1} {c + 1}\n")
@@ -375,6 +639,11 @@ EXPORTERS = {
     "stl": export_stl,
     "obj": export_obj,
 }
+
+#: The kinds written from the mesh a part carries. A run of a build of several
+#: parts hands each of them a part of ``Prepared.meshed``, and every other kind
+#: the tree's own part.
+MESHED_KINDS = ("glb", "stl", "obj")
 
 #: How much of a name a refusal repeats.
 _ECHOED = 40
@@ -448,36 +717,256 @@ def read_kinds(data) -> tuple[str, ...] | None:
     return tuple(kind for kind in EXPORTERS if kind in asked)
 
 
-def _assembly_compound(tree):
+@dataclass(frozen=True)
+class Prepared:
+    """A tree's parts grouped by the solid each places, for the files written of them.
+
+    What ``prepare`` returns. Every shape here is a copy made for the files:
+    nothing of the build's own and nothing of the tree's is meshed, has a mesh
+    taken off it, or is put into a compound. The lists that are per part follow
+    the tree's own list of parts, place for place. The shapes are for this
+    module's writers, each part handed as it is here: the mesh on it is the one
+    the part's files of the kinds in ``MESHED_KINDS`` are written from, and a
+    copy of its solid's, which the whole GLB draws the part from where other
+    parts place that solid too. No STEP is written from a mesh.
+    """
+
+    tree: Any  # the tree it was made from
+    definitions: list  # per distinct solid: an OCCT solid at no location, in export units
+    owner: list[int]  # per part: the definition it places
+    where: list  # per part: where it places it, an OCCT location in export units
+    meshed: list | None  # per part: a build123d Solid where the part is, carrying its mesh
+
+
+def _rigid(location) -> bool:
+    """Whether ``location`` only moves and turns what it places.
+
+    A location can scale as well, and a mirror is a scale of minus one. The
+    scale of one that does neither is one to within the kernel's own precision
+    for a location and not to the last bit: a turn a build worked out in
+    numbers is not exactly a turn.
+    """
+    from OCP.TopLoc import TopLoc_Location
+
+    scale = location.Transformation().ScaleFactor()
+    return abs(scale - 1.0) <= TopLoc_Location.ScalePrec_s()
+
+
+def _placement(location, scale: float):
+    """Where a rigid ``location`` places a shape once every length is ``scale`` times
+    longer, as a transformation: the same turn, the translation ``scale`` times."""
+    from OCP.gp import gp_Trsf, gp_Vec
+
+    trsf = location.Transformation()
+    placement = gp_Trsf()
+    placement.SetTransformation(
+        trsf.GetRotation(), gp_Vec(trsf.TranslationPart().Multiplied(scale))
+    )
+    return placement
+
+
+#: How far apart two points may lie and be one point of one shape reached by two
+#: routes, as a part of one plus the sizes of the coordinates of the point they
+#: should be: well above what rounding leaves between turning and growing in one
+#: order or the other, and far below any change of the shape.
+_SAME_POINT = 1e-9
+
+
+def _vertex_marks(shape) -> tuple[int, list]:
+    """How many vertices ``shape`` has, and its first and last, in the order it holds
+    them: an order a copy of the shape keeps."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    found = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_ShapeEnum.TopAbs_VERTEX, found)
+    count = found.Extent()
+    ends = (1, count) if count else ()
+    return count, [BRep_Tool.Pnt_s(TopoDS.Vertex_s(found.FindKey(i))) for i in ends]
+
+
+def _marks_agree(marks: tuple[int, list], at, bake: tuple[int, list]) -> bool:
+    """Whether a solid with ``marks``, placed by ``at``, agrees with the part's bake:
+    as many vertices, and the first and the last of them where the bake's are.
+
+    A part's placement and scale are what its bake was made from, and a solid
+    several parts place is written from them. A part whose solid disagrees, as
+    one whose solid was swapped and its placement kept, is written from the
+    solid it holds. A solid that agrees in all three is taken for the one they
+    make: a swap that keeps the count and both vertices is not seen. Three marks
+    rather than every vertex, so that the comparison here is the same few steps
+    for a part of any size, where comparing every vertex would be a loop as long
+    as the part.
+    """
+    count, points = marks
+    if count != bake[0]:
+        return False
+    placement = at.Transformation()
+    for point, theirs in zip(points, bake[1], strict=True):
+        size = 1.0 + abs(theirs.X()) + abs(theirs.Y()) + abs(theirs.Z())
+        if point.Transformed(placement).Distance(theirs) > _SAME_POINT * size:
+            return False
+    return True
+
+
+def prepare(tree, *, mesh: bool) -> Prepared:
+    """Group ``tree``'s parts by the solid each places, and mesh each solid once.
+
+    Two parts place one solid where the build placed one shape twice: the same
+    shape, the same way round, each by a location that only moves and turns it,
+    and each read at the same scale. A shape copied, built again or placed by a
+    mirror or a scale is another solid, and so is every part that kept no
+    placement or no scale to read it at, or holds a solid that by its count of
+    vertices or its first or last vertex is not the one they make: it is
+    prepared from its bake, which is the solid it holds. The parts stay in
+    the tree's order, and are read by their place in its list rather than by
+    the number each carries, which a tree made by hand need not keep in step
+    with it.
+
+    A solid is made here once, as a copy at no location in the units the files
+    are written in, and meshed once where ``mesh`` asks. The scale is the
+    part's own, the one its bake was grown by, so a part that keeps both is
+    prepared as it was baked whichever tree it stands in. Scaled before it is
+    meshed: the fineness a mesh is cut at is a length in the shape's own units,
+    so a solid authored in metres would be cut far coarser than the same solid
+    in millimetres. Each part then gets the solid placed where the part is, its
+    mesh carried over, as a shape of its own: writing one part's file leaves
+    every other part's mesh as it was.
+
+    Nothing of the build's is meshed, and nothing of the tree's: the tree's
+    parts are what the measurement and the STEP files read, and a mesh left on
+    one would be read by whichever writer came next. Raises ``RuntimeError``
+    naming the part where the mesher leaves a face of its solid without a mesh,
+    since a file written from it would be a file of something else.
+    """
+    from build123d import Solid
+    from OCP import BRepMesh
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Pnt, gp_Trsf
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    # Shapes at no location, so that two are one entry where they are one shape
+    # however each is placed. The map takes no account of which way round a
+    # shape is, nor of what it is grown by, so both are kept beside its place
+    # in the map.
+    shapes = TopTools_IndexedMapOfShape()
+    known: dict[tuple, int] = {}
+    grown: dict[tuple, tuple] = {}  # by key: the solid grown, and its vertex marks
+    definitions: list = []
+    owner: list[int] = []
+    where: list = []
+    for part in tree.parts:
+        placed = None if part.placed is None or part.scale is None else part.placed.wrapped
+        at = None
+        if placed is not None and _rigid(placed.Location()):
+            own = placed.Located(TopLoc_Location())
+            key = (shapes.Add(own), own.Orientation(), part.scale)
+            if key not in grown:
+                grow = gp_Trsf()
+                if part.scale != 1.0:
+                    grow.SetScale(gp_Pnt(0, 0, 0), part.scale)
+                solid = BRepBuilderAPI_Transform(own, grow, True).Shape()
+                grown[key] = (solid, _vertex_marks(solid))
+            at = TopLoc_Location(_placement(placed.Location(), part.scale))
+            if not _marks_agree(grown[key][1], at, _vertex_marks(part.solid.wrapped)):
+                at = None
+        if at is None:
+            # No placement, no scale to read it at, a mirror or a scale in the
+            # placement, or a solid that is not what they make: the tree's bake
+            # is the part, every one of those in its geometry.
+            owner.append(len(definitions))
+            definitions.append(
+                BRepBuilderAPI_Transform(part.solid.wrapped, gp_Trsf(), True).Shape()
+            )
+            where.append(TopLoc_Location())
+            continue
+        if key not in known:
+            known[key] = len(definitions)
+            definitions.append(grown[key][0])
+        owner.append(known[key])
+        where.append(at)
+    if not mesh:
+        return Prepared(tree, definitions, owner, where, None)
+
+    for place, definition in enumerate(definitions):
+        # By the module's name at the time of the call, the one name every mesh
+        # made here goes through.
+        BRepMesh.BRepMesh_IncrementalMesh(
+            definition, settings.gltf_deflection, True, _ANGULAR_DEFLECTION, True
+        )
+        if _has_a_bare_face(definition):
+            name = tree.parts[owner.index(place)].name
+            raise RuntimeError(f"{name}: the mesher left a face of it without a mesh")
+    meshed = []
+    for owned, at in zip(owner, where, strict=True):
+        moved = BRepBuilderAPI_Transform(definitions[owned], at.Transformation(), True, True)
+        solid = Solid(moved.Shape())
+        solid.mesh_is_prepared = True
+        meshed.append(solid)
+    return Prepared(tree, definitions, owner, where, meshed)
+
+
+def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):
     """The tree's parts as one Compound: each named and coloured, under its groups.
 
     Built from the parts rather than from the build's own ``result``, because
     the parts are already what the part files hold -- placed, scaled and in
     part order -- and a file of the whole should agree with the files of its
-    pieces. Each part is a deep copy, so putting it in a compound neither moves
-    nor freezes the tree's own.
+    pieces. Handed no preparation, each part is a deep copy, as it always was,
+    so putting it in a compound neither moves nor freezes the tree's own.
+
+    Handed what ``prepare`` made of the tree, a part whose solid several parts
+    place goes in as that solid at the part's own location, so the compound
+    holds the solid once however often it is placed. A part alone in placing
+    its solid goes in as a deep copy still, and with ``meshed`` as the shape
+    that carries its mesh instead, under a wrapper of its own: the prepared
+    part is not what gets the name, the colour and the parent. ``meshed`` is
+    for the file that reads a mesh, and raises ``ValueError`` where the
+    preparation holds none.
 
     Groups are told apart by ``group_ids`` rather than by label: two sibling
     sub-assemblies may share one, and keyed by label they would merge into one
     node and pull the second one's parts ahead of what lies between them. A
-    group's parts are consecutive in part order, so each group is one run.
+    group's parts are consecutive in part order, so each group is one run. A
+    part is looked up in the preparation by its place in the tree's list, as
+    ``prepare`` filed it.
     """
-    from build123d import Color, Compound
+    from build123d import Color, Compound, Solid
 
-    def named(part):
-        solid = copy.deepcopy(part.solid)
+    if meshed and (prepared is None or prepared.meshed is None):
+        raise ValueError("the preparation holds no mesh to write the whole from")
+    placing: dict[int, int] = {}
+    if prepared is not None:
+        for definition in prepared.owner:
+            placing[definition] = placing.get(definition, 0) + 1
+
+    def named(part, place: int):
+        definition = None if prepared is None else prepared.owner[place]
+        if definition is not None and placing[definition] > 1:
+            where = prepared.where[place]
+            solid = Solid(prepared.definitions[definition].Located(where))
+        elif meshed:
+            solid = Solid(prepared.meshed[place].wrapped)
+        else:
+            solid = copy.deepcopy(part.solid)
         solid.label = part.name
         if part.color is not None:
             solid.color = Color(*part.color)
         return solid
 
-    def gather(members: list, depth: int) -> list:
+    def gather(members: list, depth: int, first: int) -> list:
+        """``members`` under their groups from ``depth`` down; ``first`` is the
+        place of the first of them in the tree's list."""
         children: list = []
         start = 0
         while start < len(members):
             part = members[start]
             if len(part.group_ids) == depth:
-                children.append(named(part))
+                children.append(named(part, first + start))
                 start += 1
                 continue
             group = part.group_ids[depth]
@@ -488,7 +977,7 @@ def _assembly_compound(tree):
                 and members[end].group_ids[depth] == group
             ):
                 end += 1
-            inner = gather(members[start:end], depth + 1)
+            inner = gather(members[start:end], depth + 1, first + start)
             children.append(Compound(children=inner, label=part.path[depth]))
             start = end
         return children
@@ -497,23 +986,44 @@ def _assembly_compound(tree):
     # The root is a group of its own when the build labelled its result: the
     # first group the walk meets, holding every part.
     if tree.name and parts and all(part.group_ids[:1] == (0,) for part in parts):
-        return Compound(children=gather(parts, 1), label=tree.name)
-    return Compound(children=gather(parts, 0), label=tree.name)
+        return Compound(children=gather(parts, 1, 0), label=tree.name)
+    return Compound(children=gather(parts, 0, 0), label=tree.name)
 
 
-def export_assembly(tree, out_dir: str, kinds: tuple[str, ...] | None = None) -> dict[str, str]:
+def export_assembly(
+    tree,
+    out_dir: str,
+    kinds: tuple[str, ...] | None = None,
+    *,
+    prepared: Prepared | None = None,
+) -> dict[str, str]:
     """Write the whole build as one file of each kind asked; return ``{kind: path}``.
 
     ``kinds`` is what ``read_kinds`` returns. ``None`` writes one GLB and one
     STEP. Otherwise a whole file is written only where the kind it is written
     with is among them, and only the files written are returned. Where neither
-    is asked, the whole is not put together at all: it is a copy of every part,
-    made for these files alone.
+    is asked, the whole is not put together at all: it is made for these files
+    alone.
 
     The GLB carries a node per part and per labelled group, named as the tree
     names them, and a material per colour; the STEP names its products the same
-    way. Written at the GLB deflection every part file is written at. Raises
-    when a file it was to write is not written.
+    way. A solid several parts place is in each file once: the GLB's nodes for
+    those parts read one mesh's data, and the STEP places one product once per
+    part, named by ``_definition_name``, or as any product with no label where
+    that gives no name. Each part still has a node or a placement of its own,
+    in part order, under its own name and colour. Raises when a file it was to
+    write is not written.
+
+    ``prepared`` is what ``prepare`` made of this tree, where the caller has
+    it: the files are then written from the meshes the part files were, and
+    nothing is meshed again. A preparation of another tree raises
+    ``ValueError``. Handed none, or one with no mesh where the GLB is asked,
+    the files are written from one made here, meshed only if the GLB is asked.
+    A preparation that has lost a mesh since it was made raises
+    ``RuntimeError`` naming the part, where the GLB is asked, before either
+    file is written: a part it could not draw is not left out of a file
+    returned as the whole, and a part drawn from its solid's mesh while its own
+    files are cut anew from no mesh is not a part the two files agree on.
     """
     wanted = {
         kind: name
@@ -522,11 +1032,29 @@ def export_assembly(tree, out_dir: str, kinds: tuple[str, ...] | None = None) ->
     }
     if not wanted:
         return {}
-    compound = _assembly_compound(tree)
+    if prepared is not None and prepared.tree is not tree:
+        raise ValueError("the preparation was made from another tree")
+    reads_a_mesh = "assembly_glb" in wanted
+    if prepared is None or (reads_a_mesh and prepared.meshed is None):
+        prepared = prepare(tree, mesh=reads_a_mesh)
     os.makedirs(out_dir, exist_ok=True)
     paths = {kind: os.path.join(out_dir, name) for kind, name in wanted.items()}
     if "assembly_glb" in paths:
-        _write_glb(compound, paths["assembly_glb"], settings.gltf_deflection)
+        # Every part's own mesh, and not only those the file is drawn from: the
+        # leaves are checked as the file is written, each solid's mesh among them.
+        for part, carried in zip(tree.parts, prepared.meshed, strict=True):
+            if _has_a_bare_face(carried.wrapped):
+                whole = paths["assembly_glb"]
+                raise RuntimeError(
+                    f"{part.name}: a face of it carries no mesh to write {whole} from"
+                )
+        _write_glb(
+            _assembly_compound(tree, prepared, meshed=True),
+            paths["assembly_glb"],
+            settings.gltf_deflection,
+            instanced=True,
+            meshed=True,
+        )
     if "assembly_step" in paths:
-        _write_step(compound, paths["assembly_step"])
+        _write_step(_assembly_compound(tree, prepared), paths["assembly_step"], instanced=True)
     return paths
