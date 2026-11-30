@@ -97,8 +97,13 @@ Every change that writes, imports into or serves the store keeps all four.
        and drawings. Every measured fact the item carries comes from the
        rebuild: volume, box, poses, order and verdict.
      - No solid, mesh, motion file or drawing from the package is stored or
-       served unless signed as below. The package's recipes and params are what
-       the rebuild runs, and its text is kept as text.
+       served unless signed as below, except as an unverified preview until the
+       engine has rebuilt the package's parts or a trusted signer's signature is
+       accepted. A preview is kept outside the store, served apart from the
+       store's routes after a format check and under a size cap, and never read
+       by a key, a verdict, a measured fact, a rebuild or a print. The package's
+       recipes and params are what the rebuild runs, and its text is kept as
+       text.
      - An import's rebuilds share one limit on concurrent builds with every
        other build, under a cap on parts, a total time budget for the import and
        a limit on how many slots imports hold at once, so imports cannot starve
@@ -125,9 +130,18 @@ Every change that writes, imports into or serves the store keeps all four.
      - a package past the part cap or the time budget is refused;
      - a signed file whose bytes differ from the signed digest is refused, and a
        signature from a signer the configuration does not name counts for
-       nothing.
+       nothing;
+     - a preview is served only from its own route;
+     - a preview past its cap or of a bad format is refused;
+     - a key, a verdict, a measured fact, a rebuild or a print never reads a
+       preview.
    - *Rejected:* rebuilding only what enters the new store. Items imported the
      way they are today would keep their author's word for volume and box.
+   - *Not covered:* what a preview does to the viewer that opens it. A preview
+     is the package's own bytes, so a file made to trip a viewer still reaches
+     whoever opens one. The format check and the size cap narrow that, and this
+     rule keeps such a file out of the store, its keys and verdicts, and every
+     print.
 3. **A supplied certificate is a hint, never a verdict.**
    - *Threat:* a package or a caller says "these parts are clear" or "this order
      works", and the store records it as measured.
@@ -171,8 +185,9 @@ Every change that writes, imports into or serves the store keeps all four.
      - A bound that can fall short may only send a pair on to the exact check.
        That covers a mesh, a hull, a declared envelope, and any bound that rests
        on the kernel's search over a surface.
-     - A part with no enclosing bound gets no shortcut, and its pairs are
-       measured.
+     - A part with no enclosing bound gets no shortcut: its pairs are measured,
+       or the check stops and reports the part unchecked; it is never called
+       free.
      - Before the store relies on them, the heading spheres and the sweep
        prefilter are moved onto enclosing bounds, each from a failing test, and
        so is the reach of the bore test along its axis. So is any other step
@@ -181,7 +196,9 @@ Every change that writes, imports into or serves the store keeps all four.
    - *Shown by:* a test that stubs the kernel's box to stop short of a free-form
      face, and finds that a part touching that face is not called free on any
      heading, sweep or bore, however far the walk looks. The test stubs the box
-     because a real kernel stops short on some machines and not others.
+     because a real kernel stops short on some machines and not others. A second
+     test gives a part no enclosing bound and finds its pairs measured, or the
+     check stopped with the part reported unchecked, never free.
 
 ## Consequences
 
@@ -190,8 +207,10 @@ Every change that writes, imports into or serves the store keeps all four.
   part, and a package whose recipe no longer builds, or that is past the
   import's caps, is refused rather than stored. This reaches the import that
   exists today.
-- A package's solids, meshes, motion files and drawings are no longer kept, not
-  even as a preview, unless a trusted signer signed them.
+- A package's solids, meshes, motion files and drawings are no longer stored
+  unless a trusted signer signed them; until the engine rebuilds them or a
+  trusted signer signs them, they are at most an unverified preview kept outside
+  the store.
 - Each item entering the store costs one more process, to measure its verdict
   away from every item script: either a measuring container beside the worker,
   or the worker's build slots held for the measurement while it runs.
@@ -200,9 +219,8 @@ Every change that writes, imports into or serves the store keeps all four.
   per run: a change to the container layer of ADR-0003.
 - The worker loses everything on the data volume but staging. Anything that
   needs the rest reads it through the API.
-- Parts with a face turned from a free-form profile or an offset face lose the
-  shortcuts until an enclosing bound covers them, and their pairs are measured
-  exactly instead.
+- A part that no enclosing bound covers loses the shortcuts: its pairs are
+  measured exactly, or the check stops and reports it unchecked.
 - Work produced outside the engine stays out of the store until the engine
   rebuilds it or a trusted signer signs it.
 - The four rules are a security boundary in the sense of ADR-0003: loosening one
