@@ -15,6 +15,9 @@ vi.mock("./weld", async (original) => {
 });
 
 const RED: [number, number, number, number] = [1, 0, 0, 1];
+const BLUE: [number, number, number, number] = [0, 0, 1, 1];
+/** A quarter turn about the model's Z. */
+const QUARTER_TURN: [number, number, number, number] = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
 
 /** A box of `size` centred at `at`, as one face primitive or several. */
 function box(at: [number, number, number], size = 2, faces = 2): THREE.BufferGeometry[] {
@@ -246,5 +249,49 @@ describe("a solid placed more than once", () => {
     const owned = assemblyParts(await parseGlb(encodeGlb(PLACED)), 3)!;
     expect(worldBox(owned.objects[1]).getCenter(new THREE.Vector3()).x).toBeCloseTo(3, 6);
     expect(worldBox(owned.objects[2]).getCenter(new THREE.Vector3()).x).toBeCloseTo(-3, 6);
+  });
+
+  // As the engine writes a solid a build places several times: the solid's
+  // accessors once, and a node for each placement that moves it, turns it or
+  // does both, and colours it or leaves it uncoloured. The peg sits off its own
+  // origin, so a turn moves it as well as turning it.
+  const peg = box([0, 0.5, 0], 1, 1);
+  const RACK: GlbNode[] = [
+    { name: "board", primitives: box([0, 0, -2], 6) },
+    { name: "peg 1", translation: [-2, 0, 0], color: RED, primitives: peg },
+    { name: "peg 2", translation: [0, 2, 0], rotation: QUARTER_TURN, color: BLUE, primitives: peg },
+    { name: "peg 3", translation: [2, 0, 0], primitives: peg },
+  ];
+
+  it("stands where a node that turns it and moves it puts it", async () => {
+    const gltf = await parseGlb(encodeGlb(RACK));
+    const drawn = partNodes(gltf).map(worldBox);
+
+    const owned = assemblyParts(gltf, 4, ["board", "peg 1", "peg 2", "peg 3"])!;
+
+    owned.objects.forEach((o, i) => expectSameBox(worldBox(new THREE.Group().add(o)), drawn[i]));
+    // Turned, the peg's centre goes from the model's +y to its -x; moved after
+    // that, 2 along the model's +y, which is the scene's -z. Moved first and
+    // turned after, it would stand at x -2.5 with nothing along z.
+    const centre = worldBox(owned.objects[2]).getCenter(new THREE.Vector3());
+    expect(centre.x).toBeCloseTo(-0.5, 6);
+    expect(centre.z).toBeCloseTo(-2, 6);
+  });
+
+  it("is drawn in each placement's own colour from the one geometry they share", async () => {
+    // Sharing what the placements share and no more: a part lifted once and
+    // copied to every place it is drawn at would carry the first one's colour.
+    const owned = assemblyParts(await parseGlb(encodeGlb(RACK)), 4)!;
+    const pegs = owned.objects.slice(1);
+
+    expect(new Set(pegs.flatMap((o) => [...geometries(o)])).size).toBe(1);
+    const colours = pegs.map((o) => {
+      const found: number[] = [];
+      o.traverse((m) => {
+        if ((m as THREE.Mesh).isMesh) found.push(((m as THREE.Mesh).material as THREE.MeshStandardMaterial).color.getHex());
+      });
+      return found;
+    });
+    expect(colours).toEqual([[0xff0000], [0x0000ff], [0xffffff]]);
   });
 });
