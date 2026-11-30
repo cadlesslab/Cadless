@@ -100,6 +100,29 @@ def face_meshes(shape) -> list:
     return [BRep_Tool.Triangulation_s(face, TopLoc_Location()) for face in _faces(shape)]
 
 
+def strip_a_face(shape) -> None:
+    """Take the mesh off the first face of an OCCT ``shape`` and leave the others'.
+
+    What a mesher that gives up on one face leaves behind, and what a check that
+    asks whether a shape has any mesh at all cannot tell from a whole one.
+    """
+    from OCP.BRep import BRep_Builder
+
+    BRep_Builder().UpdateFace(_faces(shape)[0], None)
+
+
+def cut_points(shape) -> list[Point]:
+    """Points on the skin of an OCCT ``shape`` that carries no mesh: those of a mesh
+    cut on it here.
+
+    For a shape read back from a file, whose own vertices can lie on its mirror
+    image too: a hole's rim has no vertex but the one its seam starts at, while a
+    mesh has points all the way round it.
+    """
+    kernel_mesher_module().BRepMesh_IncrementalMesh(shape, 0.1, True, 0.1, True)
+    return shape_mesh(shape)[0]
+
+
 def shape_mesh(shape) -> Mesh:
     """The mesh an OCCT ``shape`` carries, its faces' meshes put together where the
     shape is. Raises ``ValueError`` where a face carries none."""
@@ -209,29 +232,13 @@ def volume_of(shape) -> float:
     return properties.Mass()
 
 
-def corners(shape) -> list[Point]:
-    """Where the vertices of an OCCT ``shape`` are: enough points to say where a
-    shape with no mesh sits."""
-    from OCP.BRep import BRep_Tool
-    from OCP.TopAbs import TopAbs_ShapeEnum
-    from OCP.TopExp import TopExp_Explorer
-    from OCP.TopoDS import TopoDS
-
-    points: list[Point] = []
-    explorer = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_VERTEX)
-    while explorer.More():
-        point = BRep_Tool.Pnt_s(TopoDS.Vertex_s(explorer.Current()))
-        points.append((point.X(), point.Y(), point.Z()))
-        explorer.Next()
-    return points
-
-
 def furthest_from(solid, points: list[Point], sample: int = 40) -> float:
     """How far the furthest of ``points`` lies from the skin of the OCCT ``solid``.
 
     Of ``sample`` points taken evenly through the list: a mesh that is somewhere
     else, turned another way or mirrored is off by its whole size at most of
-    them, and asking the kernel for every point of a fine mesh is slow.
+    them, and asking the kernel for every point of a fine mesh is slow. Raises
+    ``ValueError`` for no points at all, which would otherwise be no distance.
     """
     from OCP.BRep import BRep_Builder
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
@@ -239,6 +246,8 @@ def furthest_from(solid, points: list[Point], sample: int = 40) -> float:
     from OCP.gp import gp_Pnt
     from OCP.TopoDS import TopoDS_Compound
 
+    if not points:
+        raise ValueError("no points to hold against the solid")
     builder = BRep_Builder()
     skin = TopoDS_Compound()
     builder.MakeCompound(skin)

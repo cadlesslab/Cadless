@@ -1633,11 +1633,14 @@ def _rack_of(pegs: int) -> str:
     )
 
 
-def _run_into(folder: Path, tmp_path, capsys, code: str, kinds: str | None, measure: bool) -> dict:
-    """The child's result for ``code`` written into ``folder``, asked for ``kinds``."""
+def _run_into(
+    folder: Path, tmp_path, capsys, code: str, kinds: str | None, measure: bool, scale: str = "1"
+) -> dict:
+    """The child's result for ``code`` written into ``folder`` at ``scale``, asked for
+    ``kinds``."""
     folder.mkdir()
     asked = () if kinds is None else ("", kinds)
-    return _child(tmp_path, capsys, code, str(folder), "1", "1" if measure else "", "30", *asked)
+    return _child(tmp_path, capsys, code, str(folder), scale, "1" if measure else "", "30", *asked)
 
 
 @pytest.fixture
@@ -1665,32 +1668,36 @@ def meshers(monkeypatch):
     return started
 
 
+@pytest.mark.parametrize("scale", ["1", "1000"])
 @pytest.mark.parametrize(
     ("kinds", "cut"),
     [(None, 2), ('["glb"]', 2), ('["stl"]', 2), ('["obj"]', 2), ('["step"]', 0)],
     ids=["every kind", "glb", "stl", "obj", "step"],
 )
 def test_a_run_cuts_one_mesh_for_each_distinct_solid_whatever_it_writes(
-    tmp_path, capsys, meshers, kinds, cut
+    tmp_path, capsys, meshers, kinds, cut, scale
 ):
     """Thirteen parts of two solids, measured first: the measurement cuts no mesh and
     is handed none, every file that reads a mesh is written from the two, and a
-    run that writes no such file cuts nothing."""
-    payload = _run_into(tmp_path / "out", tmp_path, capsys, _rack_of(12), kinds, measure=True)
+    run that writes no such file cuts nothing. At a thousand times the size too,
+    where a writer left to judge a mesh it is handed cuts it again."""
+    out = tmp_path / "out"
+    payload = _run_into(out, tmp_path, capsys, _rack_of(12), kinds, measure=True, scale=scale)
 
     assert payload["ok"] is True, payload.get("error")
     assert payload["assembly"] is not None
     assert meshers == ["the kernel's"] * cut
 
 
-#: One solid at the identity and turned: a writer left to judge a mesh it is handed
-#: cuts the turned one again, and the file written after it is then another file.
+#: One solid at the identity and turned about three axes: a writer left to judge a
+#: mesh it is handed cuts the turned one again, and the file written after it is
+#: then another file.
 _KEYS = (
     "from build123d import *\n"
     "key = Box(20, 8, 4) + Pos(-8, 0, 7) * Box(4, 8, 10) - Pos(5, 1, 0) * Cylinder(1.5, 10)\n"
     "home = Pos(0, 0, 0) * key\n"
     "home.label = 'key home'\n"
-    "turned = Pos(40, 0, 0) * Rot(0, 0, 30) * key\n"
+    "turned = Pos(40, 0, 0) * Rot(20, 35, 50) * key\n"
     "turned.label = 'key turned'\n"
     "result = Compound(children=[home, turned], label='keys')\n"
 )

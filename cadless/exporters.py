@@ -325,9 +325,9 @@ def _carries_its_mesh(result) -> bool:
     every face.
 
     Both are asked. A copy of such a part keeps what ``prepare`` noted on it and
-    not its mesh, and is then a shape like any other: written as it is, its
-    file would hold nothing. And a mesh on a shape nobody here marked was cut
-    for something else, at a fineness nobody chose for these files.
+    not its mesh, and is then a shape like any other: there is no mesh to write
+    it from. And a mesh on a shape nobody here marked was cut for something
+    else, at a fineness nobody chose for these files.
     """
     if getattr(result, "mesh_is_prepared", False) is not True:
         return False
@@ -345,13 +345,18 @@ def _leaves(shape):
 
 def _to_cut_anew(result):
     """``result`` for a writer that meshes what it is handed: itself, or a copy with
-    no mesh where it is, or holds, a part that carries its mesh.
+    no mesh where it is a part that carries its mesh, or holds one as a child
+    anywhere in its tree.
 
     Such a writer meshes in place, and the GLB's takes the mesh off again
     afterwards. The mesh a prepared part carries is what the files written
     after this one are written from, the whole GLB among them, so there it is a
     copy that is cut and the part is left as it was: asked for a fineness of
-    its own, or handed inside a shape of a caller's.
+    its own, or handed as a child of a shape of a caller's. That is as far as
+    it is looked for. A part's faces put into another shape's own geometry, a
+    compound made of shapes rather than of children or one moved afterwards,
+    are that shape's to a writer, meshed and cleaned with it: the whole GLB
+    then refuses a part left without its mesh rather than leave it out.
     """
     if any(_carries_its_mesh(leaf) for leaf in _leaves(result)):
         return copy.deepcopy(result)
@@ -715,7 +720,9 @@ class Prepared:
     What ``prepare`` returns. Every shape here is a copy made for the files:
     nothing of the build's own and nothing of the tree's is meshed, has a mesh
     taken off it, or is put into a compound. The lists that are per part follow
-    the tree's own list of parts, place for place.
+    the tree's own list of parts, place for place. The shapes are for this
+    module's writers, each part handed as it is here: the mesh on it is the one
+    every file of the run is written from.
     """
 
     tree: Any  # the tree it was made from
@@ -756,20 +763,22 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     """Group ``tree``'s parts by the solid each places, and mesh each solid once.
 
     Two parts place one solid where the build placed one shape twice: the same
-    shape, the same way round, each by a location that only moves and turns it.
-    A shape copied, built again or placed by a mirror or a scale is another
-    solid, and so is every part of a tree that kept no placement. The parts
-    stay in the tree's order, and are read by their place in its list rather
-    than by the number each carries, which a tree made by hand need not keep in
-    step with it.
+    shape, the same way round, each by a location that only moves and turns it,
+    and each read at the same scale. A shape copied, built again or placed by a
+    mirror or a scale is another solid, and so is every part of a tree that
+    kept no placement. The parts stay in the tree's order, and are read by
+    their place in its list rather than by the number each carries, which a
+    tree made by hand need not keep in step with it.
 
     A solid is made here once, as a copy at no location in the units the files
-    are written in, and meshed once where ``mesh`` asks. Scaled before it is
-    meshed: the fineness a mesh is cut at is a length in the shape's own units,
-    so a solid authored in metres would be cut far coarser than the same solid
-    in millimetres. Each part then gets the solid placed where the part is, its
-    mesh carried over, as a shape of its own: writing one part's file leaves
-    every other part's mesh as it was.
+    are written in, and meshed once where ``mesh`` asks. The scale is the
+    part's own, the one its bake was grown by, so a part is prepared as it was
+    baked whichever tree it stands in. Scaled before it is meshed: the fineness
+    a mesh is cut at is a length in the shape's own units, so a solid authored
+    in metres would be cut far coarser than the same solid in millimetres.
+    Each part then gets the solid placed where the part is, its mesh carried
+    over, as a shape of its own: writing one part's file leaves every other
+    part's mesh as it was.
 
     Nothing of the build's is meshed, and nothing of the tree's: the tree's
     parts are what the measurement and the STEP files read, and a mesh left on
@@ -784,12 +793,10 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopTools import TopTools_IndexedMapOfShape
 
-    grow = gp_Trsf()
-    if tree.scale != 1.0:
-        grow.SetScale(gp_Pnt(0, 0, 0), tree.scale)
     # Shapes at no location, so that two are one entry where they are one shape
     # however each is placed. The map takes no account of which way round a
-    # shape is, so that is kept beside its place in the map.
+    # shape is, nor of what it is grown by, so both are kept beside its place
+    # in the map.
     shapes = TopTools_IndexedMapOfShape()
     known: dict[tuple, int] = {}
     definitions: list = []
@@ -806,12 +813,15 @@ def prepare(tree, *, mesh: bool) -> Prepared:
             where.append(TopLoc_Location())
             continue
         own = placed.Located(TopLoc_Location())
-        key = (shapes.Add(own), own.Orientation())
+        key = (shapes.Add(own), own.Orientation(), part.scale)
         if key not in known:
             known[key] = len(definitions)
+            grow = gp_Trsf()
+            if part.scale != 1.0:
+                grow.SetScale(gp_Pnt(0, 0, 0), part.scale)
             definitions.append(BRepBuilderAPI_Transform(own, grow, True).Shape())
         owner.append(known[key])
-        where.append(TopLoc_Location(_placement(placed.Location(), tree.scale)))
+        where.append(TopLoc_Location(_placement(placed.Location(), part.scale)))
     if not mesh:
         return Prepared(tree, definitions, owner, where, None)
 

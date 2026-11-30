@@ -1055,38 +1055,46 @@ def _three_pegs(names=("peg 1", "peg 2", "peg 3"), colours=(_RED, _BLUE, None), 
     return Compound(children=placed, label="rack")
 
 
-def test_each_placement_of_one_solid_is_drawn_in_its_own_colour(tmp_path):
+#: How three placements of one solid are coloured: each its own way, and two alike
+#: beside one left with none. In neither is there a colour that is all three's, and
+#: one painted part among several alike is the ordinary build.
+_COLOURINGS = pytest.mark.parametrize(
+    "colours",
+    [(_RED, _BLUE, None), (_RED, _RED, None)],
+    ids=["each its own", "two alike and one with none"],
+)
+
+
+@_COLOURINGS
+def test_each_placement_of_one_solid_is_drawn_in_its_own_colour(colours, tmp_path):
     """The file holds the solid once, and a colour written on the solid is the colour
-    all three are drawn in: the last one written."""
+    all three are drawn in: the last one written, or the one two of them share."""
     from cadless.config import settings
     from cadless.exporters import _write_glb
     from tests.glb_bounds import glb_parts
 
     path = str(tmp_path / "pegs.glb")
-    _write_glb(_three_pegs(), path, settings.gltf_deflection, instanced=True)
+    _write_glb(_three_pegs(colours=colours), path, settings.gltf_deflection, instanced=True)
 
     # A colour per face drawn, so each part's are read as the set they make.
     assert [(part["name"], set(part["colours"])) for part in glb_parts(path)] == [
-        ("peg 1", {_RED}),
-        ("peg 2", {_BLUE}),
-        ("peg 3", {None}),
+        ("peg 1", {colours[0]}),
+        ("peg 2", {colours[1]}),
+        ("peg 3", {colours[2]}),
     ]
 
 
-def test_each_placement_of_one_solid_reads_back_from_the_step_in_its_own_colour(tmp_path):
+@_COLOURINGS
+def test_each_placement_of_one_solid_reads_back_from_the_step_in_its_own_colour(colours, tmp_path):
     from cadless.exporters import _write_step
     from tests.step_occurrences import step_occurrences
 
     path = str(tmp_path / "pegs.step")
-    _write_step(_three_pegs(), path, instanced=True)
+    _write_step(_three_pegs(colours=colours), path, instanced=True)
 
-    read = step_occurrences(path)
-    assert sorted((placed["name"], placed["colour"]) for placed in read) == [
-        ("peg 1", _RED),
-        ("peg 2", _BLUE),
-        ("peg 3", None),
-    ]
-    assert {placed["product_colour"] for placed in read} == {None}
+    read = {placed["name"]: placed for placed in step_occurrences(path)}
+    assert [read[name]["colour"] for name in ("peg 1", "peg 2", "peg 3")] == list(colours)
+    assert {placed["product_colour"] for placed in read.values()} == {None}
 
 
 def test_a_solid_whose_placements_are_one_colour_is_that_colour_itself(tmp_path):
@@ -1243,8 +1251,9 @@ def _handed():
 
 def _nested():
     """One solid placed inside a group inside a group, the outer group placed twice,
-    with loose parts before and between: where a part stands in the tree's list is
-    then neither its place in its own group nor its place in the group above."""
+    with loose parts before and between: for the parts of the inner group, where
+    a part stands in the tree's list is then neither its place in its own group
+    nor its place in the group above."""
     from build123d import Compound, Pos, Rot
 
     key = _key()
@@ -1398,42 +1407,106 @@ def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
         assert furthest_from(box.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6
 
 
-@pytest.mark.parametrize("shared", [False, True], ids=["a solid each", "one solid placed twice"])
-def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(shared, tmp_path):
+@pytest.mark.parametrize(
+    ("rows", "owner"),
+    [
+        ([(1, "near", "box", 5, False), (0, "far", "box", 50, False)], [0, 1]),
+        ([(1, "near", "box", 5, True), (0, "far", "box", 50, True)], [0, 0]),
+        (
+            [
+                (1, "alone", "rod", 5, True),
+                (0, "twin a", "box", 50, True),
+                (2, "twin b", "box", 90, True),
+            ],
+            [0, 1, 1],
+        ),
+    ],
+    ids=["a solid each", "one solid placed twice", "a solid alone before one placed twice"],
+)
+def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owner, tmp_path):
     """Not by the number each part carries, which a tree made by hand need not keep
     in step with its list: a preparation and the whole files follow the list, for
-    parts that are each a solid of their own and for parts that place one solid.
-    The two numbers are each other's places, so a part read by its number comes
-    out where the other one is."""
-    from build123d import Box, Pos
+    parts that are each a solid of their own, for parts that place one solid, and
+    for both in one tree. The numbers are other parts' places, so a part read by
+    its number comes out as another part, or where another part is."""
+    import copy
+
+    from build123d import Box, Cylinder, Pos
 
     from cadless.assembly_tree import BuildTree, PartNode
     from cadless.exporters import export_assembly, prepare
     from tests.glb_bounds import glb_parts
     from tests.mesh_figures import furthest_from, shape_mesh
 
-    box = Box(2, 4, 6).solids()[0]
+    shapes = {"box": Box(2, 4, 6).solids()[0], "rod": Cylinder(3, 5).solids()[0]}
     parts = [
         PartNode(
             index=number,
             name=name,
             path=(),
             color=None,
-            solid=Pos(along, 0, 0) * Box(2, 4, 6).solids()[0],
-            placed=Pos(along, 0, 0) * box if shared else None,
+            # The bake is a shape of its own; what was placed is the one shape.
+            solid=copy.deepcopy(Pos(along, 0, 0) * shapes[shape]),
+            placed=Pos(along, 0, 0) * shapes[shape] if kept else None,
         )
-        for number, name, along in ((1, "near", 5), (0, "far", 50))
+        for number, name, shape, along, kept in rows
     ]
     tree = BuildTree(name="", parts=parts, groups=[])
 
     prepared = prepare(tree, mesh=True)
     drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
 
-    assert prepared.owner == ([0, 0] if shared else [0, 1])
-    assert [node["name"] for node in drawn] == ["near", "far"]
+    assert prepared.owner == owner
+    assert [node["name"] for node in drawn] == [part.name for part in parts]
     for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
         assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
         assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001, part.name
+
+
+def test_parts_carried_into_another_tree_are_written_at_the_scale_each_was_read_at(tmp_path):
+    """A part keeps what it was read from and what that was grown by, so a tree put
+    together again from the parts of two trees, one read in metres and one in
+    millimetres, is prepared and written as each part was baked: nothing of the
+    tree they came from has to come with them."""
+    from build123d import Compound, Pos
+
+    from cadless.assembly_tree import BuildTree, build_tree
+    from cadless.exporters import export_assembly, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    key = _key()
+    small = key.scale(0.001)
+    in_m = build_tree(Compound(children=[Pos(0, 0, 0) * small, Pos(0.04, 0, 0) * small]), 1000.0)
+    in_mm = build_tree(Compound(children=[Pos(0, 60, 0) * key, Pos(40, 60, 0) * key]))
+    parts = [*in_m.parts, *in_mm.parts]
+    tree = BuildTree(name="", parts=parts, groups=[])
+
+    prepared = prepare(tree, mesh=True)
+    drawn = glb_parts(export_assembly(tree, str(tmp_path), kinds=("glb",))["assembly_glb"])
+
+    assert prepared.owner == [0, 0, 1, 1]
+    for part, meshed, node in zip(parts, prepared.meshed, drawn, strict=True):
+        assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6
+        assert furthest_from(part.solid.wrapped, node["points"]) <= 0.001
+
+
+def test_one_shape_read_at_two_scales_is_two_solids():
+    """What the files hold is the shape grown, so the same shape grown by another
+    factor is another solid to mesh and to write."""
+    from build123d import Compound, Pos
+
+    from cadless.assembly_tree import BuildTree, build_tree
+    from cadless.exporters import prepare
+
+    key = _key()
+    result = Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * key])
+    as_it_is, doubled = build_tree(result), build_tree(result, 2.0)
+    parts = [*as_it_is.parts, *doubled.parts]
+
+    prepared = prepare(BuildTree(name="", parts=parts, groups=[]), mesh=False)
+
+    assert prepared.owner == [0, 0, 1, 1]
 
 
 @pytest.fixture
@@ -1544,6 +1617,23 @@ def test_a_preparation_leaves_the_build_s_own_shapes_as_it_found_them(meshed_by_
     assert all(part.solid.parent is None and part.solid.wrapped.Free() for part in tree.parts)
 
 
+@pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
+def test_a_preparation_leaves_the_tree_s_own_parts_bare(build):
+    """They are what the measurement and every STEP read, and what a kind that
+    reads no mesh is handed. A part placed by a mirror or a scale is prepared from
+    the tree's own bake of it, and from a copy of that all the same."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import face_meshes
+
+    tree = build_tree(build())
+
+    prepare(tree, mesh=True)
+
+    for part in tree.parts:
+        assert set(face_meshes(part.solid.wrapped)) == {None}, part.name
+
+
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
 @pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
 def test_every_part_s_mesh_lies_on_the_part_as_the_tree_baked_it(build, scale):
@@ -1594,7 +1684,7 @@ def test_a_build_in_metres_is_meshed_as_finely_as_the_same_build_in_millimetres(
     assert min(in_mm) > 1000  # fine enough that a coarse mesh is far off
 
 
-def test_a_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(monkeypatch):
+def test_a_solid_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(monkeypatch):
     """A file with a face missing is not a file of the part."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import prepare
@@ -1602,8 +1692,44 @@ def test_a_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(mon
 
     monkeypatch.setattr(kernel_mesher_module(), "BRepMesh_IncrementalMesh", lambda *args: None)
 
-    with pytest.raises(RuntimeError, match="board"):
+    with pytest.raises(RuntimeError, match="^board: "):
         prepare(build_tree(_rack(pegs=2)), mesh=True)
+
+
+def test_one_face_the_mesher_leaves_bare_fails_the_preparation_naming_the_part(monkeypatch):
+    """One face among meshed ones is the case there is: a mesher gives up on a face,
+    not on a solid. The part named is the first that places the solid, which is
+    not the part that stands at the solid's own number once a solid before it is
+    placed twice."""
+    from build123d import Box, Compound, Pos, Sphere
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import kernel_mesher_module, strip_a_face
+
+    ball = Sphere(4).solids()[0]
+    named = {"board": Box(40, 40, 2), "ball 1": Pos(0, 0, 9) * ball, "ball 2": Pos(15, 0, 9) * ball}
+    named["peg"] = Pos(-15, 0, 9) * _peg()
+    for name, shape in named.items():
+        shape.label = name
+    tree = build_tree(Compound(children=list(named.values())))
+    assert [part.name for part in tree.parts] == ["board", "ball 1", "ball 2", "peg"]
+
+    kernel = kernel_mesher_module()
+    mesher = kernel.BRepMesh_IncrementalMesh
+    cut: list = []
+
+    def gives_up_on_a_face_of_the_third(shape, *args):
+        made = mesher(shape, *args)
+        cut.append(shape)
+        if len(cut) == 3:
+            strip_a_face(shape)
+        return made
+
+    monkeypatch.setattr(kernel, "BRepMesh_IncrementalMesh", gives_up_on_a_face_of_the_third)
+
+    with pytest.raises(RuntimeError, match="^peg: "):
+        prepare(tree, mesh=True)
 
 
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
@@ -1651,16 +1777,19 @@ def test_each_mesh_kind_draws_a_prepared_part_where_the_tree_s_part_is(scale, tm
         stl = stl_mesh(export_stl(meshed, str(tmp_path), name))
         obj = obj_mesh(export_obj(meshed, str(tmp_path), name))
         assert (len(stl[1]), len(obj[1])) == (carried, carried), part.name
-        # A GLB holds metres in single precision, so its points are held to the
-        # part a little less closely than the others'.
+        # A wide bar for the GLB, which holds metres in single precision. The
+        # OBJ holds six digits of a coordinate, half a thousandth of a unit for
+        # one in the hundreds, so its bar stands only while the fixture stays
+        # under a thousand units from the origin.
         for points, off in ((drawn["points"], 0.01), (stl[0], 0.001), (obj[0], 0.001)):
             assert furthest_from(part.solid.wrapped, points) <= off * scale, part.name
 
 
 def test_parts_that_share_faces_are_each_written_closed_at_the_export_scale(tmp_path):
-    """Scaled, and cut from and added to one another: where a mesh made for one part
-    is judged or cut again for another, or at another scale, it opens along the
-    faces they share."""
+    """Scaled, and cut from and added to one another: each part's stl is closed, the
+    right way out and of the part's own volume. Meshed as the build's own shapes
+    in turn, with the mesh carried through the scale and judged again by the
+    writer, they opened along the faces they share."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_stl, prepare
     from tests.mesh_figures import open_edges, signed_volume, stl_mesh, volume_of
@@ -1698,14 +1827,27 @@ def test_a_part_placed_by_a_mirror_or_a_scale_is_written_as_the_solid_it_is(scal
             assert signed_volume(mesh) == pytest.approx(volume, rel=0.01), part.name
 
 
-def test_an_unmoved_part_is_written_as_it_was_from_the_tree_s_own_part(tmp_path):
+def _ball_beside_a_box():
+    """A ball where it was made, large enough that a length could decide how it is
+    cut, and a small box beside it so that the build has several parts."""
+    from build123d import Box, Compound, Pos, Sphere
+
+    return Compound(children=[Sphere(300), Pos(900, 0, 0) * Box(1, 1, 1)])
+
+
+@pytest.mark.parametrize(
+    "build", [lambda: _rack(pegs=2), _ball_beside_a_box], ids=["a board", "a large ball"]
+)
+def test_an_unmoved_part_is_written_as_it_was_from_the_tree_s_own_part(build, tmp_path):
     """The same triangles in the same order, to the byte: a part where its script made
-    it keeps the stl and the obj it has always had."""
+    it keeps the stl and the obj it has always had. A flat part is cut the same
+    however the mesher is asked; a curved one only while the preparation asks it
+    what the writers it stands in for asked."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import EXPORTERS, prepare
 
-    as_before = build_tree(_rack(pegs=2)).parts[0].solid
-    prepared = prepare(build_tree(_rack(pegs=2)), mesh=True)
+    as_before = build_tree(build()).parts[0].solid
+    prepared = prepare(build_tree(build()), mesh=True)
 
     for kind in ("stl", "obj"):
         before = Path(EXPORTERS[kind](as_before, str(tmp_path / "before"))).read_bytes()
@@ -1831,32 +1973,61 @@ def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, as
     assert all(now is was for was, now in zip(carried, left, strict=True))
 
 
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
 @pytest.mark.parametrize(
     ("kind", "asked"),
-    [*_ASKED_AS, ("glb", None)],
-    ids=["glb finer", "stl finer", "obj finer", "glb as it comes"],
+    [*_ASKED_AS, ("glb", None), ("stl", None), ("obj", None)],
+    ids=["glb finer", "stl finer", "obj finer", "glb", "stl", "obj"],
 )
-def test_prepared_parts_inside_a_shape_of_a_caller_s_keep_the_mesh_they_carry(
-    kind, asked, tmp_path
+def test_prepared_parts_held_as_children_of_a_caller_s_shape_keep_the_mesh_they_carry(
+    kind, asked, scale, tmp_path
 ):
     """The shape is nobody's prepared part, so its file is meshed for it like any
     other's, and the glb writer takes that mesh off again: on a copy, because the
-    faces it would mesh and clean are the parts' own."""
-    from build123d import Compound
+    faces it would mesh and clean are the parts' own. With no fineness asked
+    too, where a mesher left to judge a turned part's mesh cuts it again, and
+    beside a shape of the caller's own that carries no mesh."""
+    from build123d import Box, Compound, Pos, Rot
 
     from cadless.assembly_tree import build_tree
     from cadless.exporters import EXPORTERS, prepare
     from tests.mesh_figures import face_meshes
 
-    parts = prepare(build_tree(_two_keys()), mesh=True).meshed
+    key = _key()
+    pair = Compound(children=[Pos(0, 0, 0) * key, Pos(40, 0, 0) * Rot(20, 35, 50) * key])
+    parts = prepare(build_tree(pair, scale=scale), mesh=True).meshed
     carried = [face_meshes(part.wrapped) for part in parts]
+    theirs = Compound(children=[*parts, Pos(0, 0, 60 * scale) * Box(3, 3, 3)])
 
     fineness = {} if asked is None else {asked: 0.0001}
-    path = EXPORTERS[kind](Compound(children=list(parts)), str(tmp_path), **fineness)
+    path = EXPORTERS[kind](theirs, str(tmp_path), **fineness)
 
     assert os.path.getsize(path) > 0
     for part, was in zip(parts, carried, strict=True):
         assert all(now is mesh for mesh, now in zip(was, face_meshes(part.wrapped), strict=True))
+
+
+def test_a_prepared_part_given_a_location_is_drawn_there_and_keeps_its_mesh(tmp_path):
+    """It is written as any located shape is, from a copy under a holder that takes
+    the turn to Y up: the copy carries no mesh and is cut one, and the part's own
+    is still on it for the files written after."""
+    from build123d import Pos
+
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import export_glb, prepare
+    from tests.glb_bounds import glb_parts
+    from tests.mesh_figures import face_meshes, furthest_from
+
+    tree = build_tree(_two_keys())
+    part = prepare(tree, mesh=True).meshed[0]
+    carried = face_meshes(part.wrapped)
+    part.location = Pos(100, 0, 0)
+
+    (drawn,) = glb_parts(export_glb(part, str(tmp_path)))
+
+    there = tree.parts[0].solid.moved(Pos(100, 0, 0))
+    assert furthest_from(there.wrapped, drawn["points"]) <= 0.01
+    assert all(now is was for was, now in zip(carried, face_meshes(part.wrapped), strict=True))
 
 
 def test_the_whole_glb_holds_each_distinct_solid_s_data_once(tmp_path):
@@ -1946,10 +2117,12 @@ def test_the_whole_step_places_each_part_where_it_is_under_its_name_and_colour(
 ):
     """Read back by the kernel, every part is a placement at the part's own place,
     with the part's name and colour. Two parts can share a name, and two can share
-    a place, so a part is found by both."""
+    a place, so a part is found by both. A placement's place is told by points
+    all over its skin, cut for the purpose: its corners alone lie on the part's
+    mirror image as well."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_assembly
-    from tests.mesh_figures import corners, furthest_from
+    from tests.mesh_figures import cut_points, furthest_from
     from tests.step_occurrences import step_occurrences
 
     tree = build_tree(build(), scale=scale)
@@ -1957,12 +2130,14 @@ def test_the_whole_step_places_each_part_where_it_is_under_its_name_and_colour(
 
     unclaimed = step_occurrences(whole)
     assert len(unclaimed) == len(tree.parts)
+    for one in unclaimed:
+        one["points"] = cut_points(one["shape"])
     for part in tree.parts:
         found = [
             one
             for one in unclaimed
             if one["name"] == part.name
-            and furthest_from(part.solid.wrapped, corners(one["shape"])) <= 0.001 * scale
+            and furthest_from(part.solid.wrapped, one["points"]) <= 0.001 * scale
         ]
         assert found, f"{part.name} is not where part {part.index} is"
         unclaimed.remove(found[0])
@@ -2004,25 +2179,38 @@ def test_writing_the_whole_files_leaves_the_tree_and_the_build_as_they_were(tmp_
         assert set(face_meshes(solid.wrapped)) == {None}, part.name
 
 
-def test_writing_the_whole_files_leaves_a_preparation_handed_in_as_it_was(tmp_path, meshings):
+@pytest.mark.parametrize("scale", [1.0, 1000.0])
+@pytest.mark.parametrize("build", [_handed, _odd], ids=["handed", "odd"])
+def test_writing_the_whole_files_leaves_a_preparation_handed_in_as_it_was(
+    build, scale, tmp_path, monkeypatch
+):
     """A run writes its part files and its whole files from one preparation, in
-    either order: the whole files cut nothing more and leave each part of it
-    unparented, unnamed, uncoloured and carrying the mesh it had."""
+    either order: the whole files start no mesher, by any name, and leave each part
+    of it unparented, unnamed, uncoloured and carrying the mesh it had, and each
+    solid's mesh as it was. At a thousand times the size too, where a writer left
+    to judge a mesh it is handed finds every one too coarse and cuts it again."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_assembly, prepare
-    from tests.mesh_figures import face_meshes
+    from tests.mesh_figures import face_meshes, mesher_holders
 
-    tree = build_tree(_rack(pegs=3))
+    tree = build_tree(build(), scale=scale)
     prepared = prepare(tree, mesh=True)
-    before = [face_meshes(part.wrapped) for part in prepared.meshed]
-    cut = len(meshings)
+    carried = [face_meshes(part.wrapped) for part in prepared.meshed]
+    cut = [face_meshes(solid) for solid in prepared.definitions]
+
+    def started(*args):
+        raise AssertionError("the whole files started the mesher")
+
+    for module in mesher_holders():
+        monkeypatch.setattr(module, "BRepMesh_IncrementalMesh", started)
 
     export_assembly(tree, str(tmp_path), prepared=prepared)
 
-    assert len(meshings) == cut
-    for part, was in zip(prepared.meshed, before, strict=True):
+    for part, was in zip(prepared.meshed, carried, strict=True):
         assert part.parent is None and (part.label, part.color) == ("", None)
         assert all(a is b for a, b in zip(was, face_meshes(part.wrapped), strict=True))
+    for solid, was in zip(prepared.definitions, cut, strict=True):
+        assert all(a is b for a, b in zip(was, face_meshes(solid), strict=True))
 
 
 @pytest.mark.parametrize(
@@ -2076,17 +2264,17 @@ def test_a_preparation_with_no_mesh_is_not_what_the_whole_glb_is_written_from(tm
     ],
     ids=["a part alone in its solid", "a solid several parts place"],
 )
-def test_a_whole_glb_is_not_written_with_a_part_left_out(lost, named, tmp_path):
-    """A part whose mesh is gone from the preparation would be a node that draws
-    nothing, in a file returned as the whole: the export fails naming the part."""
-    from OCP.BRepTools import BRepTools
-
+def test_a_whole_glb_is_not_written_with_a_face_left_out(lost, named, tmp_path):
+    """A face whose mesh is gone from the preparation would be drawn as nothing, in
+    a file returned as the whole: the export fails naming the part. One face is
+    enough, the others still meshed."""
     from cadless.assembly_tree import build_tree
     from cadless.exporters import export_assembly, prepare
+    from tests.mesh_figures import strip_a_face
 
     tree = build_tree(_rack(pegs=3))
     prepared = prepare(tree, mesh=True)
-    BRepTools.Clean_s(lost(prepared))
+    strip_a_face(lost(prepared))
 
     with pytest.raises(RuntimeError, match=f"{named}: "):
         export_assembly(tree, str(tmp_path), prepared=prepared)

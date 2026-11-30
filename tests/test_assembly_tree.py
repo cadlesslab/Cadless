@@ -159,27 +159,28 @@ def test_scale_converts_every_coordinate_of_a_part_including_its_position():
 
 def test_the_tree_keeps_each_part_as_the_build_placed_it():
     """The bake copies a part's shape and moves its placement into the copy, so what
-    the build placed, and what it was scaled by, cannot be read back off the parts."""
+    the build placed, and what it was scaled by, cannot be read back off the baked
+    solid: the part keeps both beside it."""
     peg = Cylinder(1, 4)
     result = Compound(children=[Pos(10 * i, 0, 3) * Rot(0, 0, 20 * i) * peg for i in range(3)])
     solids = result.solids()
 
     tree = build_tree(result, scale=2.0)
 
-    assert tree.scale == 2.0
     for part, solid in zip(tree.parts, solids, strict=True):
         # The same shape at the same location, the same way round.
         assert part.placed.wrapped.IsEqual(solid.wrapped)
+        assert part.scale == 2.0
         assert part.solid.location.wrapped.IsIdentity()
 
 
-def test_a_tree_put_together_by_hand_needs_neither():
+def test_a_part_put_together_by_hand_needs_neither():
     part = PartNode(index=0, name="part0", path=(), color=None, solid=Box(1, 1, 1))
 
     tree = BuildTree(name="", parts=[part], groups=[])
 
-    assert part.placed is None
-    assert tree.scale == 1.0
+    assert (part.placed, part.scale) == (None, 1.0)
+    assert tree.parts == [part]
 
 
 def test_the_payload_is_plain_data_with_no_geometry():

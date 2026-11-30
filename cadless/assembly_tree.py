@@ -86,6 +86,10 @@ class PartNode:
     # Location, unscaled. The bake copies the shape, so only here can two parts
     # still be seen to place one solid. ``None`` on a node built by hand.
     placed: Any = None
+    # What ``placed`` was scaled by, about the world origin, to give ``solid``.
+    # Kept on the part beside ``placed`` because the two together are what
+    # ``solid`` was made from: a part carried into another tree brings both.
+    scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -93,7 +97,6 @@ class BuildTree:
     name: str  # the root's label, or ""
     parts: list[PartNode]
     groups: list[tuple[str, tuple[str, ...]]]  # each labelled group and its path, pre-order
-    scale: float = 1.0  # what every part's ``solid`` was scaled by, about the world origin
 
     def as_payload(self) -> dict:
         """The tree without its geometry, as JSON-ready primitives."""
@@ -322,13 +325,13 @@ def build_tree(result, scale: float = 1.0) -> BuildTree:
                 solid=_bake(solid, scale),
                 group_ids=leaf.group_ids if leaf is not None else (),
                 placed=solid,
+                scale=scale,
             )
         )
     return BuildTree(
         name=_label(result),
         parts=parts,
         groups=_groups(result) if lined_up else [],
-        scale=scale,
     )
 
 
