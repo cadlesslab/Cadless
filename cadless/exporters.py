@@ -766,9 +766,9 @@ def _placement(location, scale: float):
 
 
 #: How far apart two points may lie and be one point of one shape reached by two
-#: routes, as a part of the size of their coordinates: well above what rounding
-#: leaves between turning and growing in one order or the other, and far below any
-#: change of the shape.
+#: routes, as a part of one plus the sizes of the coordinates of the point they
+#: should be: well above what rounding leaves between turning and growing in one
+#: order or the other, and far below any change of the shape.
 _SAME_POINT = 1e-9
 
 
@@ -789,13 +789,17 @@ def _vertex_marks(shape) -> tuple[int, list]:
 
 
 def _marks_agree(marks: tuple[int, list], at, bake: tuple[int, list]) -> bool:
-    """Whether a solid with ``marks``, placed by ``at``, is the part's bake: as many
-    vertices, and the first and the last of them where the bake's are.
+    """Whether a solid with ``marks``, placed by ``at``, agrees with the part's bake:
+    as many vertices, and the first and the last of them where the bake's are.
 
     A part's placement and scale are what its bake was made from, and a solid
-    several parts place is written from them. A part that holds another solid
-    than they make, as one whose solid was swapped and its placement kept, is
-    written from the solid it holds.
+    several parts place is written from them. A part whose solid disagrees, as
+    one whose solid was swapped and its placement kept, is written from the
+    solid it holds. A solid that agrees in all three is taken for the one they
+    make: a swap that keeps the count and both vertices is not seen. Three marks
+    rather than every vertex, so that the comparison here is the same few steps
+    for a part of any size, where comparing every vertex would be a loop as long
+    as the part.
     """
     count, points = marks
     if count != bake[0]:
@@ -815,8 +819,9 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     shape, the same way round, each by a location that only moves and turns it,
     and each read at the same scale. A shape copied, built again or placed by a
     mirror or a scale is another solid, and so is every part that kept no
-    placement or no scale to read it at, or holds a solid they do not make: it
-    is prepared from its bake, which is the solid it holds. The parts stay in
+    placement or no scale to read it at, or holds a solid that by its count of
+    vertices or its first or last vertex is not the one they make: it is
+    prepared from its bake, which is the solid it holds. The parts stay in
     the tree's order, and are read by their place in its list rather than by
     the number each carries, which a tree made by hand need not keep in step
     with it.
@@ -1032,6 +1037,7 @@ def export_assembly(
     reads_a_mesh = "assembly_glb" in wanted
     if prepared is None or (reads_a_mesh and prepared.meshed is None):
         prepared = prepare(tree, mesh=reads_a_mesh)
+    os.makedirs(out_dir, exist_ok=True)
     paths = {kind: os.path.join(out_dir, name) for kind, name in wanted.items()}
     if "assembly_glb" in paths:
         # Every part's own mesh, and not only those the file is drawn from: the
@@ -1042,8 +1048,6 @@ def export_assembly(
                 raise RuntimeError(
                     f"{part.name}: a face of it carries no mesh to write {whole} from"
                 )
-    os.makedirs(out_dir, exist_ok=True)
-    if "assembly_glb" in paths:
         _write_glb(
             _assembly_compound(tree, prepared, meshed=True),
             paths["assembly_glb"],

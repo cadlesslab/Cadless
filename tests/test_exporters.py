@@ -1386,6 +1386,23 @@ def test_a_placement_that_does_more_than_move_and_turn_is_a_solid_of_its_own():
     assert prepare(tree, mesh=False).owner == [0, 1, 2, 3, 0]
 
 
+def _vertex_ends(shape):
+    """How many vertices ``shape`` holds, and its first and its last, read here and
+    not through the exporter, so that the shapes these tests build do not lean on
+    the reading they test."""
+    from build123d import Vector
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_ShapeEnum
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    found = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_ShapeEnum.TopAbs_VERTEX, found)
+    points = [BRep_Tool.Pnt_s(TopoDS.Vertex_s(found.FindKey(i))) for i in (1, found.Extent())]
+    return found.Extent(), *(Vector(p.X(), p.Y(), p.Z()) for p in points)
+
+
 def _ring():
     """One ring placed three times: at the identity, mirrored and doubled. A ring is
     one face whose two seams meet at its one vertex, and this ring has that vertex
@@ -1396,13 +1413,11 @@ def _ring():
     from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
     from OCP.TopLoc import TopLoc_Location
 
-    from cadless.exporters import _vertex_marks
-
     made = BRepPrimAPI_MakeTorus(10.0, 3.0).Shape()
-    count, (vertex, _) = _vertex_marks(made)
+    count, vertex, _ = _vertex_ends(made)
     assert count == 1, "the ring this test is about has one vertex"
     to_origin = gp_Trsf()
-    to_origin.SetTranslation(gp_Vec(-vertex.X(), -vertex.Y(), -vertex.Z()))
+    to_origin.SetTranslation(gp_Vec(-vertex.X, -vertex.Y, -vertex.Z))
     ring = BRepBuilderAPI_Transform(made, to_origin, True).Shape()
 
     def placed(wrapped, label):
@@ -1523,7 +1538,9 @@ def test_a_tree_put_together_by_hand_is_read_by_where_its_parts_stand(rows, owne
 def test_a_part_made_by_hand_with_a_placement_and_no_scale_is_prepared_from_its_bake(tmp_path):
     """The bake is the size it is. What was placed, grown by a scale nobody gave,
     would be a part of another size where it was read at another scale than the
-    files are written at."""
+    files are written at. The rule for a part with no scale and the check of
+    each part's solid against its placement both keep it from being written so:
+    this test holds what the two give together."""
     from cadless.assembly_tree import BuildTree, PartNode, build_tree
     from cadless.exporters import export_assembly, prepare
     from tests.glb_bounds import glb_parts
@@ -1564,37 +1581,64 @@ def _the_other_key_s_bake(read, scale):
     return copy.deepcopy(read.parts[1].solid)
 
 
-def _the_key_turned_about_its_first_corner(read, scale):
-    """The part's own solid turned a quarter about an axis through its first vertex,
-    square to the line from there to its last: the first vertex stays where it
-    was and the last does not, whatever order the kernel holds them in."""
+def _the_key_turned_about_a_corner(read, *, first: bool):
+    """The part's own solid turned a quarter about an axis through its first or its
+    last vertex, square to the line to the other: that vertex stays where it was
+    and the other does not, whatever order the kernel holds them in."""
     from build123d import Axis, Vector
 
-    from cadless.exporters import _vertex_marks
-
     solid = read.parts[0].solid
-    first, last = (Vector(p.X(), p.Y(), p.Z()) for p in _vertex_marks(solid.wrapped)[1])
-    along = last - first
+    _, start, end = _vertex_ends(solid.wrapped)
+    pivot, other = (start, end) if first else (end, start)
+    along = other - pivot
     square = along.cross(Vector(0, 0, 1))
     if square.length < 1e-6 * along.length:
         square = along.cross(Vector(1, 0, 0))
-    return solid.rotate(Axis(first, square), 90)
+    return solid.rotate(Axis(pivot, square), 90)
+
+
+def _the_key_turned_about_its_first_corner(read, scale):
+    return _the_key_turned_about_a_corner(read, first=True)
+
+
+def _the_key_turned_about_its_last_corner(read, scale):
+    return _the_key_turned_about_a_corner(read, first=False)
+
+
+def _the_key_with_another_hole(read, scale):
+    """The part's own solid with a second hole drilled through it: more vertices."""
+    from build123d import Cylinder, Pos
+
+    holed = read.parts[0].solid - Pos(-5 * scale, 0, 0) * Cylinder(0.8 * scale, 10 * scale)
+    return holed.solids()[0]
 
 
 @pytest.mark.parametrize("scale", [1.0, 1000.0])
 @pytest.mark.parametrize(
     "swap",
-    [_a_box_instead, _the_other_key_s_bake, _the_key_turned_about_its_first_corner],
-    ids=["another shape", "the shape elsewhere", "the shape turned about its first corner"],
+    [
+        _a_box_instead,
+        _the_other_key_s_bake,
+        _the_key_turned_about_its_first_corner,
+        _the_key_turned_about_its_last_corner,
+        _the_key_with_another_hole,
+    ],
+    ids=[
+        "another shape",
+        "the shape elsewhere",
+        "the shape turned about its first corner",
+        "the shape turned about its last corner",
+        "the shape with another hole",
+    ],
 )
 def test_a_part_whose_solid_was_swapped_for_another_is_prepared_from_that_one(
     swap, scale, tmp_path
 ):
     """A part's placement and scale are what its solid was made from, so a solid put
-    in their place without them is not what they describe: the part is prepared
-    from the solid it holds, and its files are of that solid. Another shape, the
-    same shape where another part is, and the part's own shape turned about its
-    first corner."""
+    in its place without them is not what they describe: the part is prepared
+    from the solid it holds, and its files are of that solid. Between them the
+    swaps change each of what is read of a solid: its count of vertices, its
+    first vertex and its last."""
     import dataclasses
 
     from cadless.assembly_tree import BuildTree, build_tree
