@@ -169,6 +169,7 @@ Every variable is optional. See `.env.example` for the full list.
 | `CADLESS_DATA_DIR` | `/data` | Database and saved settings |
 | `CADLESS_EXEC_TIMEOUT_SECS` | `30` | Per-execution wall-clock limit |
 | `CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS` | `90` | The same limit for a build on a turn that asked for an assembly, whose order search needs the time |
+| `CADLESS_WORKER_MAX_BUILDS` | `0` | How many builds each API process hands the execution worker at once (`0`: no cap). The rest wait for a slot, at most their own wall-clock limit |
 | `CADLESS_ASSEMBLY_ENABLED` | `false` | Lets a turn ask for a part split into interlocking pieces that fit the printer's bed (the chat's **Assembly** toggle) |
 | `CADLESS_PROXY_PORT` | `8800` | Published port |
 

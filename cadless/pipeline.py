@@ -203,7 +203,7 @@ STAGE_PHASES = (
 class Attempt:
     n: int
     code: str
-    stage: str  # "validate" | "execute" | "critique" | "assembly" | "assert"
+    stage: str  # "validate" | "execute" | "unavailable" | "critique" | "assembly" | "assert"
     error: str | None  # None == this attempt succeeded
 
 
@@ -292,6 +292,12 @@ class GenerationResult:
         attempt ran.
         """
         return self.attempts[-1].stage if self.attempts else None
+
+
+#: The stage of an attempt that got no result back from the build service, for a
+#: reason that is not the script's. Not a stage a repair can get past, so whoever
+#: reads it stops.
+UNAVAILABLE_STAGE = "unavailable"
 
 
 class Pipeline:
@@ -716,6 +722,16 @@ class Pipeline:
                     assembly_glb_path=res.assembly_glb_path,
                     assembly_step_path=res.assembly_step_path,
                 )
+            if res.unavailable:
+                # No result came back, for a reason that is not the script's:
+                # rewriting it cannot help, and a repaired one would only go to
+                # the same build service again.
+                last_error = "no result came back from the build service: " + (
+                    res.error or "unknown"
+                )
+                _emit_stage(on_progress, "build", "error", n, last_error)
+                self._record(attempts, on_progress, Attempt(n, code, UNAVAILABLE_STAGE, last_error))
+                break
             last_error = "execution: " + (res.error or "unknown")
             _emit_stage(on_progress, "build", "error", n, last_error)
             self._record(attempts, on_progress, Attempt(n, code, "execute", last_error))

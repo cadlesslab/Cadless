@@ -431,6 +431,27 @@ def test_execution_failure_threads_repair_context(monkeypatch):
     assert gen.last_repair_context is ctx
 
 
+def test_a_build_the_worker_could_not_take_is_never_repaired(monkeypatch):
+    """A busy or unreachable worker is not the script's fault, so a repair would
+    spend a model call rewriting code that never ran, and then queue again."""
+    from cadless.worker import ExecResult
+
+    busy = ExecResult(
+        ok=False,
+        unavailable=True,
+        error="every build slot stayed busy for 30s, so this build never started",
+    )
+    gen = _pipeline_with_exec(monkeypatch, busy, [GOOD, GOOD, GOOD])
+
+    result = Pipeline(generator=gen, config=Settings(repair_max_attempts=3)).run("x")
+
+    assert not result.ok
+    assert gen.repairs == 0
+    assert result.attempt_count == 1
+    assert result.last_stage == "unavailable"
+    assert result.error.startswith("no result came back from the build service")
+
+
 def _exec_ok(**kw):
     """Build a successful ExecResult with sane geometry defaults for assertions."""
     from cadless.worker import ExecResult
