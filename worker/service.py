@@ -3,7 +3,8 @@
 Runs in the worker container (no network egress, cgroup-limited). Receives
 build123d code from the api, executes it locally, writes the run's files into the
 staging directory the api made for the run, and returns a geometry summary. It
-never calls Bedrock.
+never calls Bedrock. ``/measure`` does the same for solids the api sends, with no
+code to run, behind the same guards.
 
 What a build can reach is kept to that directory: the worker mounts staging and
 nothing else of storage, refuses a directory outside it, runs one build at a time
@@ -31,7 +32,7 @@ from pydantic import BaseModel
 
 import cadless
 from cadless.config import Settings
-from cadless.worker import run_code
+from cadless.worker import measure_locally, run_code
 from worker import reaper
 
 app = FastAPI(title="Cadless Worker", version=cadless.__version__)
@@ -59,6 +60,63 @@ class RunRequest(BaseModel):
     # before run_code saw it, with all of what was sent repeated back.
     check: Any = None
     kinds: Any = None
+
+
+#: What a measurement request may carry beside the solids' bytes: their base64
+#: is a third larger, and the names, the request and the kinds come with it.
+_MEASURE_OVERHEAD = 1024 * 1024
+
+
+class _Bounded:
+    """Refuse a measurement request past the cap, reading no more of it than the cap.
+
+    The body is parsed whole before the route sees it, so a cap there would come
+    after the memory was spent. A length it declares past the cap is refused
+    before anything is read. What is read is counted as well, since a server
+    may read a chunked body whatever length is declared beside it; the body
+    is handed on only once all of it is in and inside the cap.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/measure":
+            await self.app(scope, receive, send)
+            return
+        cap = Settings().worker_measure_max_bytes * 4 // 3 + _MEASURE_OVERHEAD
+        refused = JSONResponse(
+            {"detail": f"a measurement request is at most {cap} bytes"}, status_code=413
+        )
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > cap:
+            await refused(scope, receive, send)
+            return
+        chunks, size, more = [], 0, True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client went away: there is no one to answer
+            size += len(message.get("body", b""))
+            if size > cap:
+                await refused(scope, receive, send)
+                return
+            chunks.append(message.get("body", b""))
+            more = message.get("more_body", False)
+        body, handed = b"".join(chunks), False
+        del chunks  # held once while the route runs, not twice
+
+        async def replay():
+            nonlocal handed
+            if handed:
+                return await receive()
+            handed = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(_Bounded)
 
 
 @app.get("/health")
@@ -191,8 +249,15 @@ def _end_if_taken(held: tuple[str, tuple[int, int, int] | None] | None) -> None:
     _end_this_process()
 
 
-@app.post("/run")
-def run(req: RunRequest, request: Request) -> dict:
+def _guarded(export_dir: str | None, timeout: float | None, request: Request, job) -> dict:
+    """Run ``job`` as every job here is run, and answer with its result.
+
+    One job at a time, after this worker has taken charge of whatever the job
+    starts; ``export_dir`` held to a run's own directory in staging and the
+    clock to this worker's longest; everything the job started stopped before
+    it answers. ``job`` is handed the export directory and the settings it runs
+    under, and returns an :class:`~cadless.worker.ExecResult`.
+    """
     if _stopped is not None:
         raise HTTPException(status_code=503, detail=_stopped)
     # Not waited for: a build waiting here would spend its clock queued behind
@@ -217,28 +282,14 @@ def run(req: RunRequest, request: Request) -> dict:
         # Force local execution here (worker_url empty) regardless of ambient env,
         # so the worker never tries to delegate to itself.
         cfg = Settings(worker_url="")
-        export_dir = _confined(req.export_dir, cfg)
-        cfg = cfg.model_copy(update={"exec_timeout_secs": _clock(req.timeout, cfg)})
-        # Each handed on only where it was sent, so a run that asks nothing is
-        # started as it always was. Sent and empty is still sent.
-        asked = {
-            name: getattr(req, name)
-            for name in ("check", "kinds")
-            if getattr(req, name) is not None
-        }
+        confined = _confined(export_dir, cfg)
+        cfg = cfg.model_copy(update={"exec_timeout_secs": _clock(timeout, cfg)})
         held = _socket_held(request.scope)
         before = reaper.running()
         ended = False
         try:
             try:
-                result = run_code(
-                    req.code,
-                    export_dir=export_dir,
-                    export_scale=req.export_scale,
-                    check_assembly=req.check_assembly,
-                    config=cfg,
-                    **asked,
-                )
+                result = job(confined, cfg)
             finally:
                 try:
                     reaper.stop_all_since(before)
@@ -256,3 +307,69 @@ def run(req: RunRequest, request: Request) -> dict:
         return asdict(result)
     finally:
         _ONE_BUILD.release()
+
+
+def _sent(req: BaseModel) -> dict:
+    """The check request and kinds ``req`` carries, each only where it was sent.
+
+    So a job that asks nothing is started as it always was. Sent and empty is
+    still sent.
+    """
+    return {
+        name: getattr(req, name) for name in ("check", "kinds") if getattr(req, name) is not None
+    }
+
+
+@app.post("/run")
+def run(req: RunRequest, request: Request) -> dict:
+    return _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg: run_code(
+            req.code,
+            export_dir=export_dir,
+            export_scale=req.export_scale,
+            check_assembly=req.check_assembly,
+            config=cfg,
+            **_sent(req),
+        ),
+    )
+
+
+class MeasuredPart(BaseModel):
+    name: str
+    brep: str  # the solid's bytes in base64, as cadless.solid_bytes writes them
+
+
+class MeasureRequest(BaseModel):
+    """Solids to measure again, with no code: there is nothing here to run."""
+
+    parts: list[MeasuredPart]
+    export_dir: str | None = None
+    scale: float = 1.0
+    timeout: float | None = None
+    check: Any = None
+    kinds: Any = None
+
+
+@app.post("/measure")
+def measure(req: MeasureRequest, request: Request) -> dict:
+    """Measure the solids sent again and write their files (ADR-0011 rule 3).
+
+    Behind every guard a build is: so it is measured where no build is running,
+    after everything the last one started has been stopped.
+    """
+    return _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg: measure_locally(
+            [part.model_dump() for part in req.parts],
+            export_dir=export_dir,
+            scale=req.scale,
+            check=req.check,
+            kinds=req.kinds,
+            config=cfg,
+        ),
+    )

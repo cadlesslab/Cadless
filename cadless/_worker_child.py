@@ -1,4 +1,4 @@
-"""Child process that executes one generated build123d script.
+"""Child process that executes one generated build123d script, or measures solids it is sent.
 
 Invoked as a subprocess by :mod:`cadless.worker`. Reads a code file, runs it
 through the gate and the restricted namespace of :mod:`cadless.script_runtime`,
@@ -13,8 +13,13 @@ not write; plus, for a build of several parts, the whole as one GLB and one
 STEP where those kinds are written, clearing an earlier build's pair by exact
 name.
 
+Given ``--measure`` first, it runs no script: it decodes the solids a parts file
+holds and puts them through the same summary, measurement and export.
+
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
+     python -m cadless._worker_child --measure <parts_file> [<export_dir>] [<scale>]
+     [<wall_secs>] [<check_file>] [<kinds>]
 """
 
 from __future__ import annotations
@@ -28,6 +33,9 @@ import traceback
 from typing import TextIO
 
 SENTINEL = "__VTRESULT__"
+
+#: The first argument that runs the child as a measurement of solids it is sent.
+MEASURE = "--measure"
 
 # Where the result line goes: stdout, unless the program's entry point below has
 # kept stdout for it alone.
@@ -272,84 +280,36 @@ def _is_manifold(result) -> bool | None:
         return None
 
 
-def main(argv: list[str]) -> int:
-    code_file = argv[1]
-    export_dir = argv[2] if len(argv) > 2 and argv[2] else None
-    # Authoring-units -> mm factor applied to *exports only* (issue #18/#20);
-    # the geometry summary always stays in the script's authoring units.
-    export_scale = float(argv[3]) if len(argv) > 3 and argv[3] else 1.0
-    # Off unless the caller will read the measurement: measuring the relations
-    # between parts costs the same wall clock the build is running on.
-    check_assembly = bool(len(argv) > 4 and argv[4])
-    # The parent's wall clock, so the assembly measurement can take a share of
-    # it rather than a fixed number of seconds. A clock that runs out up here
-    # returns no summary at all, so the measurement has to stop before it, and
-    # a constant only does that at one particular timeout.
-    wall_secs = float(argv[5]) if len(argv) > 5 and argv[5] else 0.0
-    if not math.isfinite(export_scale) or export_scale <= 0:
-        # Before the script runs: a negative scale exported a mirrored model as a
-        # success, NaN held the kernel inside the export or passed where nothing
-        # was exported, and zero or infinity failed in the kernel as if the model
-        # were at fault.
-        error = f"export scale {argv[3]!r} is not a positive finite number"
-        _emit({"ok": False, "error": error})
-        return 1
-    # What the caller asks of the assembly measurement, read before the script
-    # runs: a request nobody could act on is the caller's fault and is said as
-    # that, rather than found after a build was paid for, and a script has run
-    # nothing by the time what is asked of its build is settled.
-    request = None
-    if len(argv) > 6 and argv[6]:
-        from cadless.assembly_check import read_check_request  # noqa: PLC0415 - lazy, as below
+def _finish(
+    result,
+    *,
+    code: str,
+    export_dir: str | None,
+    export_scale: float,
+    measure_scale: float,
+    check_assembly: bool,
+    request,
+    kinds,
+    wall_secs: float,
+) -> int:
+    """Measure, export and report ``result``: what every run does once it has a shape.
 
-        try:
-            with open(argv[6], encoding="utf-8") as fh:  # trusted path from parent
-                request = read_check_request(json.load(fh))
-        except (OSError, ValueError, RecursionError) as refused:
-            _emit({"ok": False, "error": f"the assembly check's request cannot be used: {refused}"})
-            return 1
-    # The kinds the caller asks the export for, read before the script runs for
-    # the reason the request above is. Text in the argument rather than a file:
-    # it names a few of the registry's kinds however many parts a build has.
-    kinds = None
-    if len(argv) > 7 and argv[7]:
-        from cadless.exporters import read_kinds  # noqa: PLC0415 - lazy, as below
-
-        try:
-            kinds = read_kinds(json.loads(argv[7]))
-        except (ValueError, RecursionError) as refused:
-            _emit({"ok": False, "error": f"the run's export kinds cannot be used: {refused}"})
-            return 1
-    code = open(code_file).read()  # noqa: S108,SIM115 - trusted path from parent
-
-    # Lazy, as the exporters are: the parent imports this module for SENTINEL.
-    from cadless.script_runtime import ScriptRefused, run_script  # noqa: PLC0415
-
-    # BaseException, here and below: whatever ends a build early is reported,
-    # rather than ending the process before it can say so.
-    try:
-        ns = run_script(code, _GENERATED_FILE)
-    except ScriptRefused as refused:
-        _emit(_refusal_payload(refused.reasons))
-        return 1
-    except BaseException as exc:  # noqa: BLE001
-        _emit(_error_payload(exc, code))
-        return 1
-
-    if "result" not in ns:
-        _emit({"ok": False, "error": "missing `result`"})
-        return 1
-
-    result = ns["result"]
-    from build123d.topology import Shape  # noqa: PLC0415 - lazy, as above
-
-    if not isinstance(result, Shape):
-        # Everything below reads the result by duck typing, so an object the
-        # script put together itself would report whatever it chose to.
-        _emit(_not_a_shape_payload(result))
-        return 1
+    One function for a build and for a measurement made again, so a verdict made
+    again is made exactly as the build's was. ``export_scale`` scales the parts
+    before they are measured against each other and written; ``measure_scale``
+    is what they were scaled by from the units the measurement reports overlaps
+    in, which differ where the solids arrive already scaled. The volume and box
+    are reported in the build's own units whichever way the shape arrived, so
+    a verdict made again reads as the build's did.
+    """
     try:
         summary = _summarise(result)
+        # What ``result`` already carries of the scale: nothing for a build, all
+        # of it for solids that arrive in millimetres.
+        arrived = measure_scale / export_scale
+        if arrived != 1.0:
+            summary["volume"] /= arrived**3
+            summary["bbox"] = [side / arrived for side in summary["bbox"]]
         problem = _degenerate(summary)
         if problem is not None:
             _emit({"ok": False, "error": f"degenerate solid ({problem})"})
@@ -391,7 +351,7 @@ def main(argv: list[str]) -> int:
             names = [part.name for part in tree.parts] if tree is not None else None
             summary["assembly"] = asdict(
                 measure_assembly(
-                    parts, time_budget=budget, names=names, scale=export_scale, **asked
+                    parts, time_budget=budget, names=names, scale=measure_scale, **asked
                 )
             )
         if export_dir:
@@ -455,6 +415,166 @@ def main(argv: list[str]) -> int:
 
     _emit({"ok": True, **summary})
     return 0
+
+
+def _asked(check_file: str, kinds_text: str):
+    """The check request and export kinds a caller asked for, as ``(request, kinds)``.
+
+    Each ``None`` where nothing was asked. ``None`` in place of the pair where
+    either cannot be used, once that has been reported: a request nobody could
+    act on is the caller's fault and is said as that, before anything is paid for.
+    """
+    request = None
+    if check_file:
+        from cadless.assembly_check import read_check_request  # noqa: PLC0415 - lazy, as below
+
+        try:
+            with open(check_file, encoding="utf-8") as fh:  # trusted path from parent
+                request = read_check_request(json.load(fh))
+        except (OSError, ValueError, RecursionError) as refused:
+            _emit({"ok": False, "error": f"the assembly check's request cannot be used: {refused}"})
+            return None
+    # Text in the argument rather than a file: it names a few of the registry's
+    # kinds however many parts a run has.
+    kinds = None
+    if kinds_text:
+        from cadless.exporters import read_kinds  # noqa: PLC0415 - lazy, as below
+
+        try:
+            kinds = read_kinds(json.loads(kinds_text))
+        except (ValueError, RecursionError) as refused:
+            _emit({"ok": False, "error": f"the run's export kinds cannot be used: {refused}"})
+            return None
+    return request, kinds
+
+
+def measure(argv: list[str]) -> int:
+    """Measure and export the solids a caller sends: ``--measure parts export_dir scale wall check kinds``.
+
+    The verdict that enters the store is measured again here, from the solids
+    the caller sends rather than the process that built them (ADR-0011 rule 3).
+    Nothing in this mode runs code: each part is decoded, named as sent, and put
+    through the measurement and export a build's result goes through. The
+    solids arrive in millimetres; ``scale`` is the build's, so what is reported
+    in its units is reported in them again.
+    """
+    parts_file = argv[2]
+    export_dir = argv[3] if len(argv) > 3 and argv[3] else None
+    scale = float(argv[4]) if len(argv) > 4 and argv[4] else 1.0
+    wall_secs = float(argv[5]) if len(argv) > 5 and argv[5] else 0.0
+    if not math.isfinite(scale) or scale <= 0:
+        _emit({"ok": False, "error": f"scale {argv[4]!r} is not a positive finite number"})
+        return 1
+    asked = _asked(argv[6] if len(argv) > 6 else "", argv[7] if len(argv) > 7 else "")
+    if asked is None:
+        return 1
+    request, kinds = asked
+    try:
+        import base64  # noqa: PLC0415 - lazy, as below
+
+        from cadless.solid_bytes import decode  # noqa: PLC0415 - lazy: the kernel
+
+        with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
+            sent = json.load(fh)["parts"]
+        solids = []
+        for part in sent:
+            if not isinstance(part["name"], str):
+                raise ValueError(f"part {len(solids)} has no name")
+            solid = decode(base64.b64decode(part["brep"], validate=True))
+            solid.label = part["name"]
+            solids.append(solid)
+        if not solids:
+            raise ValueError("no parts were sent")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as refused:
+        _emit({"ok": False, "error": f"the parts sent cannot be measured: {refused}"})
+        return 1
+    from build123d import Compound  # noqa: PLC0415 - lazy, as above
+
+    result = solids[0] if len(solids) == 1 else Compound(children=solids)
+    return _finish(
+        result,
+        code="",
+        export_dir=export_dir,
+        export_scale=1.0,
+        measure_scale=scale,
+        check_assembly=True,
+        request=request,
+        kinds=kinds,
+        wall_secs=wall_secs,
+    )
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) > 1 and argv[1] == MEASURE:
+        return measure(argv)
+    code_file = argv[1]
+    export_dir = argv[2] if len(argv) > 2 and argv[2] else None
+    # Authoring-units -> mm factor applied to *exports only* (issue #18/#20);
+    # the geometry summary always stays in the script's authoring units.
+    export_scale = float(argv[3]) if len(argv) > 3 and argv[3] else 1.0
+    # Off unless the caller will read the measurement: measuring the relations
+    # between parts costs the same wall clock the build is running on.
+    check_assembly = bool(len(argv) > 4 and argv[4])
+    # The parent's wall clock, so the assembly measurement can take a share of
+    # it rather than a fixed number of seconds. A clock that runs out up here
+    # returns no summary at all, so the measurement has to stop before it, and
+    # a constant only does that at one particular timeout.
+    wall_secs = float(argv[5]) if len(argv) > 5 and argv[5] else 0.0
+    if not math.isfinite(export_scale) or export_scale <= 0:
+        # Before the script runs: a negative scale exported a mirrored model as a
+        # success, NaN held the kernel inside the export or passed where nothing
+        # was exported, and zero or infinity failed in the kernel as if the model
+        # were at fault.
+        error = f"export scale {argv[3]!r} is not a positive finite number"
+        _emit({"ok": False, "error": error})
+        return 1
+    # What the caller asks of the assembly measurement, read before the script
+    # runs: a request nobody could act on is the caller's fault and is said as
+    # that, rather than found after a build was paid for, and a script has run
+    # nothing by the time what is asked of its build is settled.
+    asked = _asked(argv[6] if len(argv) > 6 else "", argv[7] if len(argv) > 7 else "")
+    if asked is None:
+        return 1
+    request, kinds = asked
+    code = open(code_file).read()  # noqa: S108,SIM115 - trusted path from parent
+
+    # Lazy, as the exporters are: the parent imports this module for SENTINEL.
+    from cadless.script_runtime import ScriptRefused, run_script  # noqa: PLC0415
+
+    # BaseException, here and below: whatever ends a build early is reported,
+    # rather than ending the process before it can say so.
+    try:
+        ns = run_script(code, _GENERATED_FILE)
+    except ScriptRefused as refused:
+        _emit(_refusal_payload(refused.reasons))
+        return 1
+    except BaseException as exc:  # noqa: BLE001
+        _emit(_error_payload(exc, code))
+        return 1
+
+    if "result" not in ns:
+        _emit({"ok": False, "error": "missing `result`"})
+        return 1
+
+    result = ns["result"]
+    from build123d.topology import Shape  # noqa: PLC0415 - lazy, as above
+
+    if not isinstance(result, Shape):
+        # Everything below reads the result by duck typing, so an object the
+        # script put together itself would report whatever it chose to.
+        _emit(_not_a_shape_payload(result))
+        return 1
+    return _finish(
+        result,
+        code=code,
+        export_dir=export_dir,
+        export_scale=export_scale,
+        measure_scale=export_scale,
+        check_assembly=check_assembly,
+        request=request,
+        kinds=kinds,
+        wall_secs=wall_secs,
+    )
 
 
 if __name__ == "__main__":

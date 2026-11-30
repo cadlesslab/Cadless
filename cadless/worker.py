@@ -7,6 +7,7 @@ boundary at the process level; the container adds network/FS isolation.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import math
@@ -22,7 +23,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from cadless._worker_child import SENTINEL
+from cadless._worker_child import MEASURE, SENTINEL
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
@@ -270,6 +271,198 @@ def run_code(
     """
     cfg = config or settings
     wall = cfg.assembly_exec_timeout_secs if assembly_turn else cfg.exec_timeout_secs
+    asked = _read_asked(check, kinds)
+    if isinstance(asked, ExecResult):
+        return asked
+    check, kinds = asked
+    if check is not None:
+        check_assembly = True
+    if cfg.worker_url:
+        body = {"code": code, "export_scale": export_scale, "check_assembly": check_assembly}
+        return _held_to_its_order(
+            _delegate("/run", _asked_of(body, check, kinds), export_dir, cfg, wall), check
+        )
+    try:
+        code.encode("utf-8")
+    except UnicodeEncodeError as error:
+        # A lone surrogate has no UTF-8 form, so the script could not be written out.
+        return ExecResult(ok=False, error=f"the script is not UTF-8 text: {error}")
+    with tempfile.TemporaryDirectory() as tmp:
+        code_file = os.path.join(tmp, "model.py")
+        with open(code_file, "w", encoding="utf-8") as fh:
+            fh.write(code)
+
+        return _held_to_its_order(
+            _run_child(
+                [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
+                wall=wall,
+                check=check,
+                kinds=kinds,
+                tmp=tmp,
+            ),
+            check,
+        )
+
+
+def measure_solids(
+    parts,
+    *,
+    export_dir: str | None = None,
+    scale: float = 1.0,
+    check: CheckRequest | dict | None = None,
+    kinds: list[str] | tuple[str, ...] | None = None,
+    config: Settings | None = None,
+) -> ExecResult:
+    """Measure ``parts`` again on the worker, where no item script runs (ADR-0011 rule 3).
+
+    ``parts`` is each part as ``(name, solid bytes)``, in index order, the bytes
+    as :func:`cadless.solid_bytes.encode` writes them, in millimetres. The
+    worker measures them as a build's parts are measured and writes their files
+    from the same solids; the files are taken into ``export_dir`` as a build's
+    are. ``scale`` is the build's, so what the measurement reports in its units
+    is reported in them again. ``check`` and ``kinds`` are read as
+    :func:`run_code` reads them, and a check request is held to its order the
+    same way.
+
+    Only ever on a worker: with no worker address it answers unavailable rather
+    than measure beside the API, which the rule forbids.
+    """
+    cfg = config or settings
+    if not cfg.worker_url:
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error="measuring a stored solid needs a worker: it never runs beside the API",
+        )
+    asked = _read_asked(check, kinds)
+    if isinstance(asked, ExecResult):
+        return asked
+    check, kinds = asked
+    parts = list(parts)
+    size = sum(len(data) for _, data in parts)
+    if size > cfg.worker_measure_max_bytes:
+        return ExecResult(
+            ok=False,
+            error=f"the solids are {size} bytes, past the cap of {cfg.worker_measure_max_bytes}",
+        )
+    sent = [{"name": name, "brep": base64.b64encode(data).decode("ascii")} for name, data in parts]
+    body = {"parts": sent, "scale": scale}
+    wall = cfg.assembly_exec_timeout_secs
+    return _held_to_its_order(
+        _delegate("/measure", _asked_of(body, check, kinds), export_dir, cfg, wall), check
+    )
+
+
+def measure_locally(
+    parts: list[dict],
+    *,
+    export_dir: str | None,
+    scale: float,
+    check,
+    kinds,
+    config: Settings,
+) -> ExecResult:
+    """Measure the parts a measurement request sent, in a child of this process.
+
+    ``parts`` as :func:`measure_solids` sends them, each ``{"name", "brep"}``
+    with the bytes in base64, handed to the child unopened. The child runs no
+    code; it decodes, measures and exports.
+
+    Raises ``RuntimeError`` where ``config`` names a worker, as the API's
+    settings do: the API never measures (ADR-0011 rule 3), it asks
+    :func:`measure_solids`. A worker runs every job under settings that name
+    none, whatever its own environment names.
+    """
+    if config.worker_url:
+        raise RuntimeError("the API measures through measure_solids, never in its own process")
+    asked = _read_asked(check, kinds)
+    if isinstance(asked, ExecResult):
+        return asked
+    check, kinds = asked
+    wall = config.exec_timeout_secs
+    with tempfile.TemporaryDirectory() as tmp:
+        parts_file = os.path.join(tmp, "parts.json")
+        with open(parts_file, "w", encoding="utf-8") as fh:
+            json.dump({"parts": parts}, fh)
+        return _held_to_its_order(
+            _run_child(
+                [MEASURE, parts_file, export_dir or "", str(scale)],
+                wall=wall,
+                check=check,
+                kinds=kinds,
+                tmp=tmp,
+            ),
+            check,
+        )
+
+
+def _run_child(
+    args: list[str], *, wall: float, check: CheckRequest | None, kinds, tmp: str
+) -> ExecResult:
+    """Run the child with ``args`` on the clock ``wall``, under the limits every run has.
+
+    The check request and the kinds asked for follow ``args`` wherever the
+    child's mode reads them, and the request's file is written into ``tmp``.
+    """
+    cpu = max(1, int(wall) + 1)  # CPU limit slightly above wall-clock
+    cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
+    if check is not None:
+        # A file rather than an argument: a request grows with the number of
+        # parts, and how long one argument may be is the system's to set.
+        # Named only where there is one, so the child is run as it always
+        # was where nothing is asked.
+        check_file = os.path.join(tmp, "check.json")
+        with open(check_file, "w", encoding="utf-8") as fh:
+            json.dump(asdict(check), fh)
+        cmd.append(check_file)
+    if kinds is not None:
+        # After the request file's place, left empty where there is none. In
+        # the argument itself: what was read is a few of the registry's
+        # names, never as long as what a caller may have handed over.
+        if check is None:
+            cmd.append("")
+        cmd.append(json.dumps(list(kinds)))
+    preexec = _limit_resources(cpu) if os.name == "posix" else None
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            # The kernel's own C code writes to these pipes too, past Python's
+            # encoding, so a byte that is not UTF-8 is replaced rather than raised.
+            errors="replace",
+            timeout=wall,
+            preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
+            env=_child_environment(),
+        )
+    except subprocess.TimeoutExpired:
+        return ExecResult(
+            ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
+        )
+
+    payload = _parse_payload(proc.stdout)
+    if payload is None:
+        stderr = (proc.stderr or "").strip()[-500:]
+        killed = proc.returncode and proc.returncode < 0
+        msg = "killed (resource limit)" if killed else (stderr or "no result emitted")
+        return ExecResult(ok=False, error=msg, timed_out=killed)
+    if payload.get("ok") is True and proc.returncode != 0:
+        # The child exits 0 after reporting a success. One that did not end
+        # cleanly after its line is no success, whatever the line says.
+        return ExecResult(
+            ok=False,
+            error=f"the build's process ended with code {proc.returncode} after reporting success",
+            timed_out=proc.returncode < 0,
+        )
+    return _read_result(payload, _repair_context_from_payload(payload))
+
+
+def _read_asked(check, kinds):
+    """The check request and export kinds as read, or the refusal of one that cannot be used.
+
+    Read before anything is started, the same way on every path, so a request
+    no worker could use fails the run rather than the run failing on it.
+    """
     if check is not None:
         if isinstance(check, CheckRequest):
             # Its fields as they are, for the reader to refuse or take: copied
@@ -281,92 +474,12 @@ def run_code(
             return ExecResult(
                 ok=False, error=f"the assembly check's request cannot be used: {refused}"
             )
-        check_assembly = True
     if kinds is not None:
         try:
             kinds = read_kinds(kinds)
         except ValueError as refused:
             return ExecResult(ok=False, error=f"the run's export kinds cannot be used: {refused}")
-    if cfg.worker_url:
-        return _held_to_its_order(
-            _delegate(
-                code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
-            ),
-            check,
-        )
-    cpu = max(1, int(wall) + 1)  # CPU limit slightly above wall-clock
-
-    try:
-        code.encode("utf-8")
-    except UnicodeEncodeError as error:
-        # A lone surrogate has no UTF-8 form, so the script could not be written out.
-        return ExecResult(ok=False, error=f"the script is not UTF-8 text: {error}")
-    with tempfile.TemporaryDirectory() as tmp:
-        code_file = os.path.join(tmp, "model.py")
-        with open(code_file, "w", encoding="utf-8") as fh:
-            fh.write(code)
-
-        cmd = [
-            sys.executable,
-            "-m",
-            "cadless._worker_child",
-            code_file,
-            export_dir or "",
-            str(export_scale),
-            "1" if check_assembly else "",
-            str(wall),
-        ]
-        if check is not None:
-            # A file rather than an argument: a request grows with the number of
-            # parts, and how long one argument may be is the system's to set.
-            # Named only where there is one, so the child is run as it always
-            # was where nothing is asked.
-            check_file = os.path.join(tmp, "check.json")
-            with open(check_file, "w", encoding="utf-8") as fh:
-                json.dump(asdict(check), fh)
-            cmd.append(check_file)
-        if kinds is not None:
-            # After the request file's place, left empty where there is none. In
-            # the argument itself: what was read is a few of the registry's
-            # names, never as long as what a caller may have handed over.
-            if check is None:
-                cmd.append("")
-            cmd.append(json.dumps(list(kinds)))
-        preexec = _limit_resources(cpu) if os.name == "posix" else None
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                encoding="utf-8",
-                # The kernel's own C code writes to these pipes too, past Python's
-                # encoding, so a byte that is not UTF-8 is replaced rather than raised.
-                errors="replace",
-                timeout=wall,
-                preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
-                env=_child_environment(),
-            )
-        except subprocess.TimeoutExpired:
-            return ExecResult(
-                ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
-            )
-
-        payload = _parse_payload(proc.stdout)
-        if payload is None:
-            stderr = (proc.stderr or "").strip()[-500:]
-            killed = proc.returncode and proc.returncode < 0
-            msg = "killed (resource limit)" if killed else (stderr or "no result emitted")
-            return ExecResult(ok=False, error=msg, timed_out=killed)
-        if payload.get("ok") is True and proc.returncode != 0:
-            # The child exits 0 after reporting a success. One that did not end
-            # cleanly after its line is no success, whatever the line says.
-            return ExecResult(
-                ok=False,
-                error=f"the build's process ended with code {proc.returncode} after reporting success",
-                timed_out=proc.returncode < 0,
-            )
-        return _held_to_its_order(
-            _read_result(payload, _repair_context_from_payload(payload)), check
-        )
+    return check, kinds
 
 
 def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecResult:
@@ -422,17 +535,22 @@ def _slots(size: int) -> threading.BoundedSemaphore:
         return gate
 
 
+def _asked_of(body: dict, check: CheckRequest | None, kinds: tuple[str, ...] | None) -> dict:
+    """``body`` with the check request and export kinds added, each only where one was asked.
+
+    So a worker is sent what it always was where nothing is.
+    """
+    if check is not None:
+        body = {**body, "check": asdict(check)}
+    if kinds is not None:
+        body = {**body, "kinds": list(kinds)}
+    return body
+
+
 def _delegate(
-    code: str,
-    export_dir: str | None,
-    export_scale: float,
-    check_assembly: bool,
-    cfg: Settings,
-    wall: float,
-    check: CheckRequest | None = None,
-    kinds: tuple[str, ...] | None = None,
+    route: str, body: dict, export_dir: str | None, cfg: Settings, wall: float
 ) -> ExecResult:
-    """Hand the build to the worker once one of its slots is free, and the worker with it.
+    """Hand the job at ``route`` to the worker once one of its slots is free, and the worker with it.
 
     The wait is taken here, before the request is made, so time spent waiting
     never counts against how long the request may take. It lasts at most the
@@ -449,17 +567,7 @@ def _delegate(
     # longer (``_settle``).
     size = 1 if cfg.worker_url.startswith(_SOCKET) else cfg.worker_max_builds
     if size <= 0:
-        return _run_remote(
-            code,
-            export_dir,
-            export_scale,
-            check_assembly,
-            cfg,
-            wall,
-            check=check,
-            kinds=kinds,
-            waits_until=waits_until,
-        )
+        return _run_remote(route, body, export_dir, cfg, wall, waits_until=waits_until)
     gate = _slots(size)
     if not gate.acquire(timeout=wall):
         return ExecResult(
@@ -468,17 +576,7 @@ def _delegate(
             error=f"every build slot stayed busy for {wall:g}s, so this build never started",
         )
     try:
-        return _run_remote(
-            code,
-            export_dir,
-            export_scale,
-            check_assembly,
-            cfg,
-            wall,
-            check=check,
-            kinds=kinds,
-            waits_until=waits_until,
-        )
+        return _run_remote(route, body, export_dir, cfg, wall, waits_until=waits_until)
     finally:
         gate.release()
 
@@ -492,30 +590,25 @@ class _Busy(Exception):
 
 
 def _run_remote(
-    code: str,
+    route: str,
+    body: dict,
     export_dir: str | None,
-    export_scale: float,
-    check_assembly: bool,
     cfg: Settings,
     wall: float,
-    check: CheckRequest | None = None,
-    kinds: tuple[str, ...] | None = None,
     *,
     waits_until: float,
 ) -> ExecResult:
-    """Delegate execution to the isolated worker service over HTTP.
+    """Send ``body`` to the worker's ``route`` and take back what it wrote.
 
     The worker never sees ``export_dir``. Where files are asked for, the build is
     given a fresh directory of its own in staging, the one part of storage api
     and worker share; once the worker answers, its files are taken out of it once
     into ``export_dir`` and the paths it reported are moved onto that copy. A
     path it reported that was not taken is dropped, so nothing after this reads
-    staging, or anything a reply names. ``wall`` is the clock the build runs on
-    there, sent so the worker keeps the api's choice. ``check`` and ``kinds`` are
-    each sent only where one was asked, so a worker is sent what it always was
-    where nothing is. A worker busy with another build is asked again until
-    ``waits_until``; it refused before touching the directory, so the same one
-    is sent each time.
+    staging, or anything a reply names. ``wall`` is the clock the job runs on
+    there, sent so the worker keeps the api's choice. A worker busy with another
+    job is asked again until ``waits_until``; it refused before touching the
+    directory, so the same one is sent each time.
     """
     run_dir = None
     if export_dir:
@@ -528,9 +621,7 @@ def _run_remote(
     try:
         while True:
             try:
-                result, answered = _ask_the_worker(
-                    code, run_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
-                )
+                result, answered = _ask_the_worker(route, body, run_dir, cfg, wall)
                 break
             except _Busy:
                 left = waits_until - time.monotonic()
@@ -711,33 +802,20 @@ def _read_bounded(resp, deadline: float, most: int) -> bytes:
 
 
 def _ask_the_worker(
-    code: str,
-    run_dir: Path | None,
-    export_scale: float,
-    check_assembly: bool,
-    cfg: Settings,
-    wall: float,
-    check: CheckRequest | None = None,
-    kinds: tuple[str, ...] | None = None,
+    route: str, body: dict, run_dir: Path | None, cfg: Settings, wall: float
 ) -> tuple[ExecResult, bool]:
     """The worker's result for the build, and whether the worker answered with one."""
     body = {
-        "code": code,
+        **body,
         "export_dir": str(run_dir) if run_dir is not None else None,
-        "export_scale": export_scale,
-        "check_assembly": check_assembly,
         "timeout": wall,
     }
-    if check is not None:
-        body["check"] = asdict(check)
-    if kinds is not None:
-        body["kinds"] = list(kinds)
     payload = json.dumps(body).encode()
     deadline = time.monotonic() + wall + _REPLY_GRACE_SECS
     # Over a socket the host is a placeholder the request needs, never looked up.
     base = "http://worker" if cfg.worker_url.startswith(_SOCKET) else cfg.worker_url.rstrip("/")
     req = urllib.request.Request(
-        base + "/run",
+        base + route,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
