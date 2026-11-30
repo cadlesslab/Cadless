@@ -248,6 +248,31 @@ four silently drop a fifth; a test holds the last to `EXPORTERS`:
 | `GenerationResult` in `cadless/pipeline.py` | repeats the same four fields |
 | `PART_KINDS` in `cadless/artifact_kinds.py` | the formats a catalog step's parts are counted by, kept apart so that reading a manifest imports no exporter — add yours, or `tests/test_artifact_kind_mirror.py` fails |
 
+**A kind written from a mesh has one more place it may be named**:
+`MESHED_KINDS`, beside the registry. For a build of several parts the child
+groups the parts by the solid each places and meshes each distinct solid once
+(`exporters.prepare`). A kind listed in `MESHED_KINDS` is handed each part as a
+shape that already carries that mesh; every other kind is handed the part as the
+tree baked it, with no mesh the run put on it. A listed kind reads the mesh it
+is handed — `_mesh_of` gives its points and triangles — and calls neither
+`Shape.tessellate` nor `Shape.mesh`: both start the mesher again wherever they
+judge a mesh too coarse, which they do by a length, so every mesh of a large
+part is, and a mesh cut again for one file is no longer the one the part's
+other files were written from. It also leaves that mesh on the part, for the
+kinds written after it: the whole GLB refuses a preparation any of whose parts
+has lost its mesh. `test_no_writer_starts_the_mesher_on_a_part_that_carries_its_mesh`
+holds every listed kind to those two: no mesher started, and the mesh left as
+it was. Where a kind takes a fineness of its own it cuts that on a copy
+(`_to_cut_anew`), which the two tests of a fineness asked of a prepared part
+hold for the kinds they name, so a new kind that takes one is added to them. A
+kind left out of the list still works,
+handed a bare part it meshes for itself, once per part rather than once per
+distinct solid; it should take that mesh off again, as the GLB writer does for
+a shape handed bare, because the tree's parts are what the kinds after it are
+handed. A one-part build is exported as the shape the code made, which carries
+no such mesh, so an exporter of a listed kind keeps both ways of writing and
+asks `_carries_its_mesh` which one a shape takes.
+
 The first three rows hold for any new *field*, not only a new export kind. `assembly` is the worked example: it is declared on `ExecResult`, read out in **both** `run_code` and `_run_remote`, and mirrored on `GenerationResult`. `parts` (the build's parts as its tree names them) takes the same three places; being a list of plain dicts already, it is passed through as received rather than rebuilt. Two further constraints come with a field the remote path carries — `worker/service.py` returns `asdict(result)` straight to FastAPI, so the value must be a dataclass of JSON primitives or the response 500s; and it is rebuilt key by key rather than with `Type(**payload)`, because an api and a worker on different engine builds disagree about the field set and unpacking turns that into a `TypeError` that fails the whole call.
 
 Every route that persists a build reads its artifacts off the export directory
@@ -302,11 +327,15 @@ what the version was serving.
 
 Per-part formats always go through the registry; the individual `export_*`
 functions are called directly only by tests. `export_assembly`, which writes the
-whole-build files, is the one exporter production calls by name.
+whole-build files, is the one exporter production calls by name. The child hands
+it the preparation the part files were written from (`prepared=`), so the whole
+files cut no mesh of their own and hold a solid several parts place once; called
+with a tree alone, it makes a preparation for itself.
 
 If build123d has no writer for your format, follow `export_obj` — it is written
-by hand from `Shape.tessellate` rather than pulling in a dependency. Watch the
-indexing if you do: OBJ face indices are 1-based.
+by hand, from the mesh a part carries or from `Shape.tessellate` for any other
+shape, rather than pulling in a dependency. Watch the indexing if you do: OBJ
+face indices are 1-based.
 
 ## Test conventions
 
@@ -361,7 +390,8 @@ than failing.
 - [ ] Exactly one sentinel line, and it starts its own line
 - [ ] build123d imported inside functions only, in the child or the exporters
 - [ ] New export format: the `EXPORTERS` entry **plus** `ExecResult`,
-      both `run_code` payload copies, and `GenerationResult`
+      both `run_code` payload copies, and `GenerationResult`, and
+      `MESHED_KINDS` where it is written from a mesh
 - [ ] Tests marked at module level; geometry tests marked `build123d`
 - [ ] Monkeypatch applied at the import site
 - [ ] `make test` and `make lint` green; commits signed off (`git commit -s`)

@@ -4,7 +4,7 @@ import pytest
 from build123d import Box, Color, Compound, Cylinder, Pos, Rot, Shell
 
 from cadless import assembly_tree
-from cadless.assembly_tree import build_tree
+from cadless.assembly_tree import PartNode, build_tree
 
 pytestmark = pytest.mark.build123d
 
@@ -155,6 +155,29 @@ def test_scale_converts_every_coordinate_of_a_part_including_its_position():
     for small, big in zip(unscaled.parts, scaled.parts, strict=True):
         assert _box(big.solid) == pytest.approx([2 * v for v in _box(small.solid)], abs=1e-6)
         assert big.solid.location.wrapped.IsIdentity()
+
+
+def test_the_tree_keeps_each_part_as_the_build_placed_it():
+    """The bake copies a part's shape and moves its placement into the copy, so what
+    the build placed, and what it was scaled by, cannot be read back off the baked
+    solid: the part keeps both beside it."""
+    peg = Cylinder(1, 4)
+    result = Compound(children=[Pos(10 * i, 0, 3) * Rot(0, 0, 20 * i) * peg for i in range(3)])
+    solids = result.solids()
+
+    tree = build_tree(result, scale=2.0)
+
+    for part, solid in zip(tree.parts, solids, strict=True):
+        # The same shape at the same location, the same way round.
+        assert part.placed.wrapped.IsEqual(solid.wrapped)
+        assert part.scale == 2.0
+        assert part.solid.location.wrapped.IsIdentity()
+
+
+def test_a_part_put_together_by_hand_needs_neither():
+    part = PartNode(index=0, name="part0", path=(), color=None, solid=Box(1, 1, 1))
+
+    assert (part.placed, part.scale) == (None, None)
 
 
 def test_the_payload_is_plain_data_with_no_geometry():
