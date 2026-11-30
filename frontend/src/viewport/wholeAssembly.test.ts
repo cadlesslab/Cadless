@@ -248,3 +248,55 @@ describe("a solid placed more than once", () => {
     expect(worldBox(owned.objects[2]).getCenter(new THREE.Vector3()).x).toBeCloseTo(-3, 6);
   });
 });
+
+const BLUE: [number, number, number, number] = [0, 0, 1, 1];
+/** A quarter turn about the model's Z. */
+const QUARTER_TURN: [number, number, number, number] = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
+
+/** The first mesh `object` draws, itself or below it. */
+function meshOf(object: THREE.Object3D): THREE.Mesh {
+  let found: THREE.Mesh | undefined;
+  object.traverse((o) => {
+    if (!found && (o as THREE.Mesh).isMesh) found = o as THREE.Mesh;
+  });
+  return found!;
+}
+
+describe("a solid placed again at a turn and in colours of its own", () => {
+  // As the engine writes a solid a build places several times: the solid's
+  // accessors once, and a node for each placement that moves it or turns it,
+  // and colours it or leaves it uncoloured. The peg sits off its own origin,
+  // so a turn moves it as well as turning it.
+  const peg = box([0, 0.5, 0], 1, 1);
+  const RACK: GlbNode[] = [
+    { name: "board", primitives: box([0, 0, -2], 6) },
+    { name: "peg 1", translation: [-2, 0, 0], color: RED, primitives: peg },
+    { name: "peg 2", rotation: QUARTER_TURN, color: BLUE, primitives: peg },
+    { name: "peg 3", translation: [2, 0, 0], primitives: peg },
+  ];
+
+  it("stands where each placement's node puts it, the turn included", async () => {
+    const gltf = await parseGlb(encodeGlb(RACK));
+    const drawn = partNodes(gltf).map(worldBox);
+
+    const owned = assemblyParts(gltf, 4, ["board", "peg 1", "peg 2", "peg 3"])!;
+
+    owned.objects.forEach((o, i) => expectSameBox(worldBox(new THREE.Group().add(o)), drawn[i]));
+    // The turn carries the peg's centre from the model's +y to its -x, which is
+    // the scene's -x with nothing left along z.
+    const centre = worldBox(owned.objects[2]).getCenter(new THREE.Vector3());
+    expect(centre.x).toBeCloseTo(-0.5, 6);
+    expect(centre.z).toBeCloseTo(0, 6);
+  });
+
+  it("draws each placement in its own colour from the one geometry they share", async () => {
+    // Sharing what the placements share and no more: a part lifted once and
+    // copied to every place it is drawn at would carry the first one's colour.
+    const owned = assemblyParts(await parseGlb(encodeGlb(RACK)), 4)!;
+    const pegs = owned.objects.slice(1).map(meshOf);
+
+    expect(new Set(pegs.map((mesh) => mesh.geometry)).size).toBe(1);
+    const colours = pegs.map((mesh) => (mesh.material as THREE.MeshStandardMaterial).color.getHex());
+    expect(colours).toEqual([0xff0000, 0x0000ff, 0xffffff]);
+  });
+});
