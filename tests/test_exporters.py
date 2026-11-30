@@ -1386,6 +1386,62 @@ def test_a_placement_that_does_more_than_move_and_turn_is_a_solid_of_its_own():
     assert prepare(tree, mesh=False).owner == [0, 1, 2, 3, 0]
 
 
+def _ring():
+    """One ring placed three times: at the identity, mirrored and doubled. A ring is
+    one face whose two seams meet at its one vertex, and this ring has that vertex
+    at its own origin."""
+    from build123d import Compound, Solid
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeTorus
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.TopLoc import TopLoc_Location
+
+    from cadless.exporters import _vertex_marks
+
+    made = BRepPrimAPI_MakeTorus(10.0, 3.0).Shape()
+    count, (vertex, _) = _vertex_marks(made)
+    assert count == 1, "the ring this test is about has one vertex"
+    to_origin = gp_Trsf()
+    to_origin.SetTranslation(gp_Vec(-vertex.X(), -vertex.Y(), -vertex.Z()))
+    ring = BRepBuilderAPI_Transform(made, to_origin, True).Shape()
+
+    def placed(wrapped, label):
+        one = Solid(wrapped)
+        one.label = label
+        return one
+
+    mirror = gp_Trsf()
+    mirror.SetMirror(gp_Ax2(gp_Pnt(40, 0, 0), gp_Dir(1, 0, 0)))
+    double = gp_Trsf()
+    double.SetScale(gp_Pnt(0, -100, 0), 2.0)
+    return Compound(
+        children=[
+            placed(ring, "ring home"),
+            placed(ring.Moved(TopLoc_Location(mirror), False), "ring mirrored"),
+            placed(ring.Moved(TopLoc_Location(double), False), "ring doubled"),
+        ],
+        label="rings",
+    )
+
+
+def test_a_mirror_or_a_scale_is_told_by_its_location_where_no_vertex_can_tell_it():
+    """Every location puts the origin at its translation, mirror or scale or neither,
+    so each placement puts the ring's one vertex where moving it alone would.
+    Prepared as moved and turned copies of the ring at home, the mirrored and the
+    doubled ring would have that vertex in place and still be other rings in
+    other places: what a location does is read from the location."""
+    from cadless.assembly_tree import build_tree
+    from cadless.exporters import prepare
+    from tests.mesh_figures import furthest_from, shape_mesh
+
+    tree = build_tree(_ring())
+    prepared = prepare(tree, mesh=True)
+
+    assert prepared.owner == [0, 1, 2]
+    for part, meshed in zip(tree.parts, prepared.meshed, strict=True):
+        assert furthest_from(part.solid.wrapped, shape_mesh(meshed.wrapped)[0]) < 1e-6, part.name
+
+
 def test_a_tree_put_together_by_hand_is_prepared_part_by_part():
     """A part the tree kept no placement for is written as its bake, a solid of its own."""
     from build123d import Box, Pos
