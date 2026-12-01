@@ -117,6 +117,17 @@ def test_all_fail_returns_least_bad_marked_no_winner():
     assert result.rung is Rung.FILTER
 
 
+def test_a_candidate_that_got_no_result_back_is_never_the_least_bad():
+    # It stopped after one attempt through no fault of its own; counted by
+    # attempts alone it would beat every candidate that ran.
+    ran = _bad(attempts=[Attempt(i, "x", "execute", "e") for i in range(1, 4)])
+    busy = _bad(attempts=[Attempt(1, "x", "unavailable", "e")])
+    for order in ([busy, ran], [ran, busy]):
+        result = select_winner(order, intent="a bracket")
+        assert result.winner is ran
+        assert result.ranking == [ran, busy]
+
+
 def test_empty_candidate_list_is_no_winner():
     result = select_winner([], intent="a bracket")
     assert result.no_winner is True

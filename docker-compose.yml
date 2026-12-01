@@ -64,6 +64,8 @@ services:
       # A default rather than a pass-through: an empty value would fail the
       # api's number parsing and stop it starting.
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}
+      CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
+      CADLESS_WORKER_MAX_BUILDS: ${CADLESS_WORKER_MAX_BUILDS:-0}
       # Passed through only when set: with no value here, a key left unset
       # stays unset in the container rather than arriving as an empty string.
       ANTHROPIC_API_KEY:
