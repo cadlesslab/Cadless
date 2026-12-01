@@ -30,6 +30,9 @@ Hard caps (a misbehaving model can never loop unboundedly):
     runs under a wall-clock budget of its own.
 A cap that stops the turn — the iteration cap or a budget — ends it with a line
 naming the cap, in the transcript and, when the turn is streamed, in the stream.
+A build that gets no result back from the build service ends the turn the same
+way, and any tool left in the same batch is not run: another go would only wait
+on the same service.
 
 Tools (lean, high-impact) — wrappers over the EXISTING pipeline / reparametrize
 primitive, reused unchanged:
@@ -66,7 +69,7 @@ from cadless.llm.types import (
     TurnParams,
 )
 from cadless.params import apply_param_overrides, extract_params
-from cadless.pipeline import GenerationResult, Pipeline
+from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline
 from cadless.printer_profile import AssemblySpec, fmt, requested_lengths
 from cadless.system_prompt import SYSTEM_PROMPT
 
@@ -630,6 +633,9 @@ def _default_reparametrize(
         "parts": res.parts,
         "assembly": rb.assembly,
         "guide": rb.guide,
+        # Only a build that got no result back carries a stage: an edit has no
+        # repair loop, so there is no other stage for it to report.
+        "last_stage": UNAVAILABLE_STAGE if res.unavailable else None,
     }
 
 
@@ -755,6 +761,7 @@ def _reparam_summary(out: dict) -> dict:
         },
         "thumbnail": out.get("glb_path"),
         "parts": out.get("parts"),
+        "last_stage": out.get("last_stage"),
     }
 
 
@@ -1042,6 +1049,27 @@ def _stopped_note(kept_a_build: bool) -> str:
 # off the end of whatever the model last streamed.
 def _cap_note(what: str) -> str:
     return f"\n\n[agent] {what} reached; stopping this turn."
+
+
+# The line a turn ends on when a build got no result back from the build service.
+# The turn stops there rather than handing the model another go, which would only
+# wait on the same service again. It says nothing of what the turn kept: an
+# earlier tool may have kept a build before this one came back empty.
+_UNAVAILABLE_NOTE = (
+    "\n\n[agent] No result came back from the build service for that build; it is "
+    "busy or out of reach. Stopping this turn. Send the request again later, and if "
+    "this keeps happening the build service may be down."
+)
+
+
+def _not_run(tu: ContentBlock) -> tuple[ContentBlock, dict]:
+    """The result of a tool left unrun once a build this turn got no result back."""
+    block = ContentBlock.of_tool_result(
+        tool_use_id=tu.id or "",
+        content="Not run: an earlier build this turn got no result back from the build service.",
+        is_error=True,
+    )
+    return block, {"ok": False, "error": "not run"}
 
 
 # What the user reads when the provider cut the model's reply at its output
@@ -1344,6 +1372,11 @@ class Agent:
             # build-then-guide, and the provider never sees it.
             produced.extend(guide_blocks)
 
+            if stage_failures.get(UNAVAILABLE_STAGE):
+                result.stop_reason = "tool_use"
+                produced.append(ContentBlock.of_text(_UNAVAILABLE_NOTE))
+                break
+
             # Budget caps: stop *after* feeding results so the transcript is valid.
             spent = self._budget_reached(result, start, time_budget)
             if spent is not None:
@@ -1587,6 +1620,12 @@ class Agent:
                 yield end_stopped()
                 break
 
+            if stage_failures.get(UNAVAILABLE_STAGE):
+                result.stop_reason = "tool_use"
+                produced.append(ContentBlock.of_text(_UNAVAILABLE_NOTE))
+                yield StreamEventOut("text_delta", {"text": _UNAVAILABLE_NOTE})
+                break
+
             spent = self._budget_reached(result, start, time_budget)
             if spent is not None:
                 result.stopped_on_cap = True
@@ -1616,6 +1655,8 @@ class Agent:
         layer can map it to a ``tool_result`` UI event and the router can persist
         a version from it.
         """
+        if stage_failures.get(UNAVAILABLE_STAGE):
+            return _not_run(tu)
         signature = f"{tu.name}:{json.dumps(tu.input or {}, sort_keys=True)}"
         if signature in seen_calls:
             block = ContentBlock.of_tool_result(
@@ -1650,6 +1691,9 @@ class Agent:
         results: list[ContentBlock] = []
         guides: list[ContentBlock] = []
         for tu in tool_uses:
+            if stage_failures.get(UNAVAILABLE_STAGE):
+                results.append(_not_run(tu)[0])
+                continue
             signature = f"{tu.name}:{json.dumps(tu.input or {}, sort_keys=True)}"
             if signature in seen_calls:
                 results.append(
@@ -1687,6 +1731,11 @@ class Agent:
         the debounce (which keys on identical ``(name, input)``), this fires even
         when the inputs differ but the model keeps hitting the same wall.
 
+        A build that got no result back from the build service is counted under
+        its own stage and never escalated: asking the user to clarify is the wrong
+        answer to a busy service. Both turn loops read that count to end the turn
+        instead, which is why a parameter edit reports the stage too.
+
         Returns ``block`` unchanged unless escalation triggers.
         """
         if payload.get("ok", True):
@@ -1696,7 +1745,9 @@ class Agent:
             return block
         count = stage_failures.get(stage, 0) + 1
         stage_failures[stage] = count
-        if count < self._same_stage_escalation:
+        # A build the service could not take says nothing about the request, so
+        # asking the user to clarify it would be the wrong answer to a busy worker.
+        if stage == UNAVAILABLE_STAGE or count < self._same_stage_escalation:
             return block
         note = (
             f"The repair loop has now failed {count} times at the "

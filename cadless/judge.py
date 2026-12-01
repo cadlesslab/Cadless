@@ -47,7 +47,7 @@ from cadless.assertions import (
     evaluate_assertions,
 )
 from cadless.config import Settings, settings
-from cadless.pipeline import GenerationResult, critique_subject
+from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, critique_subject
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ def select_winner(
         # Nobody validated+executed. Surface the least-bad (got furthest = fewest
         # repair attempts) but flag it: this is not a passing selection.
         least_bad = _least_bad(candidates)
-        ranking = sorted(candidates, key=_repair_attempts)
+        ranking = sorted(candidates, key=_failed_order)
         return JudgeResult(winner=least_bad, rung=Rung.FILTER, ranking=ranking, no_winner=True)
     # A build handed over with its parts found not to go together executed, but
     # one whose parts do is the better answer to the same request.
@@ -204,11 +204,22 @@ def _repair_attempts(c: GenerationResult) -> int:
     return c.attempt_count
 
 
+def _failed_order(c: GenerationResult) -> tuple[bool, int]:
+    """How failed candidates rank: those that ran first, then fewest repair attempts.
+
+    One that got no result back from the build service stopped where the service
+    returned nothing, often on its first attempt and through no fault of its own,
+    so it comes after every candidate that ran: counted by attempts alone it could
+    beat them all.
+    """
+    return (c.last_stage == UNAVAILABLE_STAGE, _repair_attempts(c))
+
+
 def _least_bad(candidates: list[GenerationResult]) -> GenerationResult | None:
-    """The failed candidate that got furthest (fewest repair attempts); None if empty."""
+    """The failed candidate that got furthest, by :func:`_failed_order`; None if empty."""
     if not candidates:
         return None
-    return min(candidates, key=_repair_attempts)
+    return min(candidates, key=_failed_order)
 
 
 def _assertion_failures(
