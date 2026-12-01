@@ -7,8 +7,9 @@ and its compose stack hold rule 1. A build run in the API's own process, with no
 worker configured, holds none of it; neither does a worker given the data
 directory while `CADLESS_WORKER_STAGING_DIR` is unset, which the API warns of at
 startup; and a stack that reaches the worker over a network the API's port is on
-leaves a build that port. No code holds the other
-three rules yet. They bind every change that writes, imports into or serves the store,
+leaves a build that port. Rule 3's measurement exists, but no code stores a
+verdict yet, so rule 3 is held only once the store calls it. No code holds
+rules 2 and 4 yet. They bind every change that writes, imports into or serves the store,
 and rules 2 and 4 also bind code that exists today: the package import and the
 clearance shortcuts.
 
@@ -177,12 +178,16 @@ Every change that writes, imports into or serves the store keeps all four.
        holds no other build until the measurement returns. A script running
        beside it could otherwise reach its staging directory and forge its
        answer. It never runs in the API, so the kernel stays inside the
-       execution layer as ADR-0003 requires.
+       execution layer as ADR-0003 requires. The worker measures under the same
+       one-job guard as a build and runs no code to do it; with no worker
+       configured, nothing is measured again.
      - The API sends it the solid's bytes from the API's own copy, in the
-       request, so the measuring side never mounts that copy. The child returns
-       the verdict and the meshes and motion file it wrote from that same solid
-       through a fresh staging directory, which the API takes by rule 1's single
-       copy. The verdict and what is served then describe one solid.
+       request, so the measuring side never mounts that copy. The solid travels
+       as OCCT's binary BREP. The child returns the verdict and the meshes it
+       wrote from that same solid through a fresh staging directory, which the
+       API takes by rule 1's single copy, and the API writes the motion file
+       from that verdict, as it does for every build. The verdict and what is
+       served then describe one solid.
      - Ordinary builds keep measuring in the process that ran them.
    - *Shown by:* tests that
      - a package whose certificate says its parts are clear while its solids
@@ -194,7 +199,10 @@ Every change that writes, imports into or serves the store keeps all four.
      store's trust would then rest on the first sandbox layer alone.
    - *Not covered:* whether the stored solid is the recipe's. For a build whose
      script got past the first layer it is what that script wrote, and the
-     verdict is true of it; matching the recipe rests on the sandbox.
+     verdict is true of it; matching the recipe rests on the sandbox. Nor is the
+     reading of the solid: OCCT's reader runs on bytes that a build past the
+     first layer may have written. It runs in the sandboxed child under a
+     build's limits, so a fault in the reader costs that measurement.
 4. **No mesh, hull or declared envelope decides that two parts are free.**
    - *Threat:* a bound says two parts miss when their solids touch, and a kit
      passes its check but prints fused or cannot be put together.
