@@ -144,6 +144,23 @@ def test_colours_and_groups_come_from_the_tree():
     ]
 
 
+def test_a_part_is_placed_and_scaled_in_one_transform(monkeypatch):
+    # A placed copy scaled into a second copy is a copy nothing reads: at a
+    # scale other than 1 it is one per part.
+    from build123d import Shape
+
+    def refused(*_args, **_kwargs):
+        raise AssertionError("a baked part was scaled as a second copy")
+
+    monkeypatch.setattr(Shape, "scale", refused)
+    placed = Pos(5, 1, 2) * Rot(0, 0, 37) * (Box(3, 2, 1) - Cylinder(0.4, 5))
+
+    tree = build_tree(Compound(children=[placed, Pos(-4, 2, 0) * Box(1, 1, 1)]), scale=25.4)
+
+    box, expected = tree.parts[0].solid.bounding_box(), placed.bounding_box()
+    assert [*box.min, *box.max] == pytest.approx([c * 25.4 for c in (*expected.min, *expected.max)])
+
+
 def test_scale_converts_every_coordinate_of_a_part_including_its_position():
     """The export scale turns authoring units into millimetres, so a part placed
     100 units out ends up 100 scaled units out, not 100 millimetres out."""
