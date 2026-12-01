@@ -13,7 +13,7 @@ export function CameraRig() {
   const projection = useViewport((s) => s.projection);
   const first = useRef(true);
 
-  // Reframe on projection *change* (not initial mount — Bounds handles first fit).
+  // Reframe on projection *change* only: the model is fitted when it mounts (FitToModel).
   useEffect(() => {
     if (first.current) {
       first.current = false;

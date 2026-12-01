@@ -5,6 +5,7 @@ import { useThree } from "@react-three/fiber";
 import { type RefObject, useEffect } from "react";
 import * as THREE from "three";
 
+import { modelBox } from "./drawnBox";
 import {
   countTriangles,
   distanceLabel,
@@ -13,12 +14,6 @@ import {
   sectionPlane,
 } from "./inspection";
 import { useViewport, viewportStore, type Point3 } from "./viewportStore";
-
-function boxOf(group: THREE.Object3D | null): THREE.Box3 | null {
-  if (!group || group.children.length === 0) return null;
-  const box = new THREE.Box3().setFromObject(group);
-  return box.isEmpty() ? null : box;
-}
 
 /** Count triangles of the loaded model into the store; clear on unmount. */
 export function TriangleCounter({ modelRef }: { modelRef: RefObject<THREE.Group> }) {
@@ -53,7 +48,7 @@ export function SectionPlane({ modelRef }: { modelRef: RefObject<THREE.Group> })
       apply([]);
       return;
     }
-    const box = boxOf(modelRef.current);
+    const box = modelBox(modelRef.current);
     if (!box) return;
     const { normal, constant } = sectionPlane(axis, offset, box);
     apply([new THREE.Plane(new THREE.Vector3(...normal), constant)]);
@@ -73,7 +68,7 @@ export function Measure({ modelRef }: { modelRef: RefObject<THREE.Group> }) {
   const pts = useViewport((s) => s.measurePoints);
   if (tool !== "measure" || pts.length === 0) return null;
 
-  const radius = markerRadius(boxOf(modelRef.current));
+  const radius = markerRadius(modelBox(modelRef.current));
   const segments: [Point3, Point3][] = [];
   for (let i = 0; i + 1 < pts.length; i++) segments.push([pts[i], pts[i + 1]]);
 

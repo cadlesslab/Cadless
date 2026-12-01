@@ -106,6 +106,7 @@ vi.mock("@react-three/fiber", () => ({
 }));
 vi.mock("@react-three/drei", () => ({ useBounds: () => bounds }));
 
+import { expectDrawn, turnedPegs } from "../test/turnedPegs";
 import { AssemblyPlayer } from "./AssemblyPlayer";
 import { parseMotion } from "./assemblyMotion";
 import { viewportStore } from "./viewportStore";
@@ -245,12 +246,55 @@ describe("AssemblyPlayer framing", () => {
     expect(controls.target.distanceTo(target)).toBeLessThan(1e-6);
   });
 
+  it("comes back to what the parts draw where they share one geometry placed at a turn", () => {
+    const { model: pegs, drawn } = turnedPegs();
+    // Each placed peg in a part group of its own, as the viewer moves parts.
+    const model = new THREE.Group();
+    const groups = new Map(
+      [...pegs.children].map((peg, i) => {
+        const part = new THREE.Group().add(peg);
+        model.add(part);
+        return [i, part] as [number, THREE.Group];
+      }),
+    );
+    const motion = parseMotion(
+      {
+        order: [0, 1, 2],
+        releases: [[], [0, 0, 1], [0, 0, 1]],
+        stretch: [1, 1, 1],
+        explode_fraction: 0.35,
+        travel: [0, 1.5, 1.5],
+      },
+      [0, 1, 2],
+    )!;
+    const given: THREE.Box3[] = [];
+    const refresh = bounds.refresh;
+    bounds.refresh = (object?: THREE.Box3) => {
+      if (object) given.push(object.clone());
+      return refresh(object);
+    };
+    render(
+      <AssemblyPlayer
+        motion={motion}
+        modelRef={{ current: model }}
+        partGroups={{ current: groups }}
+        onApartBox={() => {}}
+      />,
+    );
+
+    playTo(1);
+    playTo(0);
+
+    // The last box it frames by is the model home.
+    expectDrawn(given.at(-1)!, drawn);
+  });
+
   it("zooms an orthographic camera back to the model once the parts are home", () => {
     camera = new THREE.OrthographicCamera(-3, 3, 2, -2, 0.1, 1000);
     camera.position.set(3.5, 3, 3);
     camera.lookAt(controls.target);
     bounds = standInBounds();
-    // The fit drei's <Bounds> makes of the model as it loads.
+    // The fit the viewer makes of the model as it loads.
     bounds.refresh(new THREE.Box3(new THREE.Vector3(-0.5, -0.5, -0.5), new THREE.Vector3(1.5, 0.5, 0.5))).fit();
     const zoom = camera.zoom;
     mount();
