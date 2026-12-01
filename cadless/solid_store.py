@@ -1,0 +1,579 @@
+"""The solid store: each built solid kept once, under the key the engine computes for it.
+
+A leaf's key (:mod:`cadless.item_key`) names the solid its recipe builds with
+its params under one toolchain, so the same leaf on several pages, in several
+versions or in several items is one entry. An entry is a directory,
+``<root>/<k[:2]>/<k>/``, holding the solid as OCCT binary BREP, the files
+exported from it and its record; the database's rows index it.
+
+- **The key is computed here, never taken.** The store keys the recipe and its
+  typed params with this engine's toolchain itself, so no caller chooses the key
+  a solid is filed under (ADR-0011 rule 2); the bytes filed are still the
+  caller's. A recipe the key library refuses is not stored.
+- **The first write wins.** An entry is written whole and flushed under
+  ``.incoming/``, then renamed into place, so a reader never sees half of one and
+  of two writers of one key exactly one is kept. A later write is never stored
+  over it, and where its solid differs that is logged: a recall is a retirement.
+- **Only the API writes it** (ADR-0011 rule 1). Files are taken as a build's are
+  taken out of staging: from a directory opened without following a link, each
+  a plain file with one link under a fixed name and the size cap. The store
+  refuses a root that overlaps the worker's staging, asked again before every
+  write.
+- **Files and rows change together.** :func:`store_solid` and
+  :func:`retire_solid` hold the key's lock across a key's files and its rows, so
+  neither meets the other half done.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import fcntl
+import functools
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from cadless import staging
+from cadless.config import Settings, settings
+from cadless.item_key import DEFINITIONS_VERSION, helpers_called, leaf_key, toolchain_identity
+from cadless.staging import StagingRefused
+from cadless.store import Blob, NodeInUse, Store
+
+logger = logging.getLogger(__name__)
+
+#: The solid itself, which every entry holds.
+SOLID = "solid.brep"
+#: The files an entry holds beside its record, each with the kind its blob row names.
+_KINDS = {SOLID: "brep", "model.step": "step", "model.glb": "glb"}
+_META = "meta.json"
+_INCOMING = ".incoming"
+_RETIRED = ".retired"
+_KEY = re.compile(r"[0-9a-f]{64}")
+#: How long a waiter sleeps between tries at a key's lock. Polled rather than
+#: blocked on in a thread, so a cancelled waiter cannot take the lock afterwards
+#: and hold it with nobody left to let it go.
+_LOCK_POLL_SECONDS = 0.02
+
+
+class SolidRefused(ValueError):
+    """What the store was asked was refused, and nothing was stored or removed for it."""
+
+
+@dataclass(frozen=True)
+class StoredFile:
+    name: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Stored:
+    """The entry under ``key`` after a put.
+
+    ``created`` is whether this put wrote it; ``files`` are the entry's files as
+    stored, which are the first writer's whichever put returns them.
+    """
+
+    key: str
+    created: bool
+    files: tuple[StoredFile, ...]
+
+
+class SolidStore:
+    """The solid store's files, under ``root``.
+
+    Raises :class:`SolidRefused` where ``root`` and ``staging_root`` overlap once
+    their links are resolved: whatever a build runs can write staging, and a
+    store inside it, or holding it, would be the build's to write.
+
+    Only :func:`store_solid` and :func:`retire_solid` are kept apart from each
+    other, by the key's lock; :meth:`put` and :meth:`retire` called directly
+    take none.
+    """
+
+    def __init__(self, root: Path, *, staging_root: Path, cap: int):
+        self._asked, self._staging = Path(root), Path(staging_root)
+        self.root = self._outside_staging()
+        self.cap = cap
+
+    @classmethod
+    def for_settings(cls, config: Settings | None = None) -> SolidStore:
+        cfg = config or settings
+        return cls(
+            cfg.data_dir / "solids",
+            staging_root=cfg.worker_staging_root,
+            cap=cfg.worker_file_max_bytes,
+        )
+
+    def _outside_staging(self) -> Path:
+        root, staged = self._asked.resolve(), self._staging.resolve()
+        if root.is_relative_to(staged) or staged.is_relative_to(root):
+            raise SolidRefused(
+                f"the solid store at {root} overlaps the worker's staging at {staged}, "
+                "which what a build runs can write"
+            )
+        return root
+
+    def _writable(self) -> None:
+        """Refuse unless the root still resolves where it did, outside staging.
+
+        Asked before every write, not only once: a link put in place since would
+        otherwise carry the store's writes into staging.
+        """
+        if self._outside_staging() != self.root:
+            raise SolidRefused(f"the solid store's root no longer resolves to {self.root}")
+
+    def _dir(self, key: str) -> Path:
+        if not isinstance(key, str) or not _KEY.fullmatch(key):
+            raise SolidRefused(f"{key!r} is not a key")
+        return self.root / key[:2] / key
+
+    def key_of(
+        self, recipe: str, params: Mapping[str, object], types: Mapping[str, str]
+    ) -> tuple[str, str]:
+        """The key ``recipe`` built with ``params`` is stored under, and the toolchain it names.
+
+        Raises ``ItemKeyError`` where the recipe cannot be keyed.
+        """
+        # TECH-DEBT: the key names this process's toolchain, not the worker's the
+        # solid was built on / key with a toolchain the worker reports and the API verifies
+        toolchain = toolchain_identity(helpers_called(recipe))
+        return leaf_key(recipe, params, types, toolchain), toolchain
+
+    def entry(self, key: str) -> Path | None:
+        """The directory of the entry under ``key``, or ``None`` where there is none."""
+        found = self._dir(key)
+        return found if found.is_dir() and not found.is_symlink() else None
+
+    def put(
+        self,
+        source: Path,
+        *,
+        recipe: str,
+        params: Mapping[str, object],
+        types: Mapping[str, str],
+    ) -> Stored:
+        """Store the solid in ``source`` under the key of ``recipe`` built with ``params``.
+
+        ``source`` holds ``solid.brep`` and may hold ``model.step`` and
+        ``model.glb``; anything else in it is left.
+
+        Raises ``ItemKeyError`` where the recipe cannot be keyed;
+        :class:`SolidRefused` where ``source`` holds no solid, where it or a file
+        in it is anything but what a build writes, where the entry already
+        stored under the key cannot be read, or where the store's root no longer
+        resolves where it did; and ``OSError`` where a file cannot
+        be read or the store cannot be written. Nothing is stored then.
+        """
+        return self._put(source, *self.key_of(recipe, params, types))
+
+    def _put(self, source: Path, key: str, toolchain: str) -> Stored:
+        self._writable()
+        final = self._dir(key)
+        incoming, claim = self._claim_incoming()
+        try:
+            return self._put_claimed(source, key, toolchain, final, incoming)
+        finally:
+            os.close(claim)
+
+    def _claim_incoming(self) -> tuple[Path, int]:
+        """A new directory under ``.incoming/`` to write an entry in, and the lock claiming it.
+
+        Held for as long as the put that made it runs, so a sweep never takes a
+        directory still being written, however long a copy is quiet; a process
+        that dies lets its lock go with it. A directory a sweep took before it was
+        claimed is given up for a new one.
+        """
+        while True:
+            incoming = self.root / _INCOMING / uuid.uuid4().hex
+            incoming.mkdir(parents=True)
+            try:
+                claim = os.open(incoming, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(claim).st_nlink:
+                    # Asked again once it is made: a link put in place since the
+                    # last asking would have made it in staging, and the build's
+                    # files would follow it there.
+                    try:
+                        self._writable()
+                    except SolidRefused:
+                        _remove_empty(incoming)
+                        raise
+                    return incoming, claim
+            except BlockingIOError:
+                pass  # a sweep holds it, and is removing it
+            except BaseException:
+                os.close(claim)
+                raise
+            os.close(claim)
+
+    def _put_claimed(
+        self, source: Path, key: str, toolchain: str, final: Path, incoming: Path
+    ) -> Stored:
+        try:
+            files = self._take(source, incoming)
+            _write_meta(incoming, key, toolchain, files)
+            self._prefix(key)
+            try:
+                os.rename(incoming, final)
+            except OSError as taken:
+                if taken.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
+            else:
+                _sync(final.parent)
+                return Stored(key, True, files)
+        except BaseException:
+            _discard(incoming)
+            raise
+        _discard(incoming)
+        kept = _read_meta(final, key)
+        if _digest(kept, SOLID) != _digest(files, SOLID):
+            logger.warning(
+                "a second build of %s gave a different solid; the one stored first is kept", key
+            )
+        return Stored(key, False, kept)
+
+    def _prefix(self, key: str) -> Path:
+        """The directory the entry under ``key`` sits in, made and flushed where it was not there."""
+        prefix = self._dir(key).parent
+        self._writable()
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            prefix.mkdir()
+        except FileExistsError:
+            return prefix
+        _sync(self.root)
+        return prefix
+
+    def _take(self, source: Path, incoming: Path) -> tuple[StoredFile, ...]:
+        try:
+            held = staging.hold(source)
+            try:
+                names = sorted(set(os.listdir(held)) & _KINDS.keys())
+                if SOLID not in names:
+                    raise SolidRefused(f"there is no {SOLID} to store")
+                staging.check_held(held, names, self.cap)
+                return tuple(
+                    StoredFile(name, *staging.copy_file(held, name, incoming, self.cap))
+                    for name in names
+                )
+            finally:
+                os.close(held)
+        except StagingRefused as refused:
+            raise SolidRefused(str(refused)) from None
+
+    def retire(self, key: str) -> bool:
+        """Remove whatever stands under ``key``, and return whether anything did.
+
+        Renamed out of place before it is removed, so it is gone at once for every
+        reader even where removing it is cut short. Not only an entry: anything
+        else standing at its place would keep every put of the key failing.
+        """
+        gone = self._take_away(key)
+        if gone is not None:
+            _discard(gone)
+        return gone is not None
+
+    def _take_away(self, key: str) -> Path | None:
+        found = self._dir(key)
+        self._writable()
+        if not os.path.lexists(found):
+            return None
+        gone = self.root / _RETIRED / uuid.uuid4().hex
+        gone.parent.mkdir(exist_ok=True)
+        try:
+            # Its age counts from now, set before it is set aside: renamed with
+            # the entry's own, a sweep would read it as long abandoned the moment
+            # it landed.
+            os.utime(found, follow_symlinks=False)
+            os.rename(found, gone)
+        except FileNotFoundError:
+            return None  # another retirement took it first
+        _sync(found.parent)
+        return gone
+
+    def sweep(self, *, grace: float) -> list[Path]:
+        """Remove what a put or a retirement cut short left behind, and return it.
+
+        Only what no put still claims, and what was last changed ``grace`` seconds
+        ago or earlier: the grace covers the moment between a put making its
+        directory and claiming it.
+        """
+        self._writable()
+        cutoff = time.time() - grace
+        removed = []
+        for holder in (self.root / _INCOMING, self.root / _RETIRED):
+            if not holder.is_dir():
+                continue
+            for left in sorted(holder.iterdir()):
+                if _swept(left, cutoff):
+                    removed.append(left)
+        return removed
+
+
+def _swept(left: Path, cutoff: float) -> bool:
+    """Remove ``left`` where it is old enough and nothing claims it, and return whether it was."""
+    try:
+        if left.lstat().st_mtime > cutoff:
+            return False
+        claim = os.open(left, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False  # finished, or removed by another, since it was listed
+    except OSError as error:
+        if error.errno not in (errno.ENOTDIR, errno.ELOOP):
+            raise
+        _discard(left)  # not a directory, so nothing claims it
+        return True
+    try:
+        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False  # a put still writing it
+    else:
+        _discard(left)
+        return True
+    finally:
+        os.close(claim)
+
+
+def blobs(key: str, files: tuple[StoredFile, ...]) -> list[Blob]:
+    """The blob rows of the entry under ``key`` holding ``files``."""
+    return [Blob(_KINDS[f.name], f"{key[:2]}/{key}/{f.name}", f.bytes, f.sha256) for f in files]
+
+
+@contextlib.asynccontextmanager
+async def _locked(solids: SolidStore, key: str) -> AsyncIterator[int]:
+    """Hold ``key``'s lock, which every process using the store shares.
+
+    The lock is the entry's prefix directory, so keys that share a prefix wait
+    for one another, briefly, rather than leaving a lock file behind per key. A
+    holder therefore never takes a second key's lock: where the two keys share a
+    prefix it would wait on itself.
+    """
+    prefix = await asyncio.to_thread(solids._prefix, key)
+    held = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while True:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(_LOCK_POLL_SECONDS)
+        yield held
+    finally:
+        os.close(held)
+
+
+class _Hold:
+    """A duplicate of a key's lock for one thread to write under, let go exactly once.
+
+    An ``flock`` lasts while any descriptor sharing it is open, so the lock lasts
+    as long as the thread, even where the task awaiting the thread is cancelled
+    outright, as a loop shutting down cancels every task. Where that cancellation
+    comes before the thread starts, :meth:`give_up` lets the duplicate go, and
+    the thread, starting late, does nothing.
+    """
+
+    def __init__(self, lock: int):
+        self._held: int | None = os.dup(lock)
+        self._started = False
+        self._mutex = threading.Lock()
+
+    def run[T](self, call: Callable[..., T], *args: object) -> T:
+        with self._mutex:
+            if self._held is None:
+                raise SolidRefused("given up before it began")
+            self._started = True
+        try:
+            return call(*args)
+        finally:
+            self._close()
+
+    def give_up(self) -> None:
+        """Let the duplicate go where no thread started under it; else it is the thread's."""
+        # Decided and taken under one holding of the mutex: let go between the
+        # two, a thread could start and be left writing with no lock.
+        with self._mutex:
+            if self._started:
+                return
+            held, self._held = self._held, None
+        if held is not None:
+            os.close(held)
+
+    def _close(self) -> None:
+        with self._mutex:
+            held, self._held = self._held, None
+        if held is not None:
+            os.close(held)
+
+
+async def _to_its_end[T](work: Coroutine[object, object, T]) -> T:
+    """Await ``work`` to its end even where the caller is cancelled, then pass that on.
+
+    A key's lock is held around work that runs in a thread, and a thread is not
+    stopped by cancelling its awaiter: let go at the cancellation, the lock would
+    leave the thread writing a key another holder now believes is its own.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            # A second cancellation while waiting changes nothing: the work still
+            # has to end before the lock is let go.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled() and task.exception() is not None:
+            # Passed on is the cancellation, so the work's own failure is said here
+            # or nowhere.
+            logger.warning(
+                "the solid store's work failed after its caller had gone",
+                exc_info=task.exception(),
+            )
+        raise
+
+
+async def store_solid(
+    store: Store,
+    solids: SolidStore,
+    source: Path,
+    *,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> Stored:
+    """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
+
+    Files first: an entry whose rows a crash left unwritten is recorded by the
+    next put of the same leaf, which finds its files already stored.
+    """
+    key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+
+    async def files_and_rows(lock: int) -> Stored:
+        hold = _Hold(lock)
+        try:
+            stored = await asyncio.to_thread(hold.run, solids._put, source, key, toolchain)
+        finally:
+            hold.give_up()
+        await store.record_solid_node(
+            key,
+            doc={"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+            recipe=recipe,
+            params={"values": dict(params), "types": dict(types)},
+            blobs=blobs(key, stored.files),
+        )
+        return stored
+
+    async with _locked(solids, key) as lock:
+        return await _to_its_end(files_and_rows(lock))
+
+
+async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
+    """Recall the solid under ``key``: its files and its rows. Returns whether there was one.
+
+    The files are taken away inside the transaction that removes the rows, before
+    it commits: a retirement cut short leaves rows naming files that are gone
+    rather than files a later put would record again. Raises
+    :class:`SolidRefused`, with nothing removed, where the solid is a member of a
+    stored item, which is keyed by it and must be retired first.
+    """
+    taken: list[Path | None] = [None]
+
+    def take_away() -> None:
+        taken[0] = solids._take_away(key)
+
+    async def rows_and_files(lock: int) -> bool:
+        hold = _Hold(lock)
+        try:
+            return await store.forget_node(key, then=functools.partial(hold.run, take_away))
+        finally:
+            hold.give_up()
+
+    async with _locked(solids, key) as lock:
+        try:
+            forgotten = await _to_its_end(rows_and_files(lock))
+        except NodeInUse as held:
+            raise SolidRefused(f"{held}, which is keyed by it: retire that first") from None
+    if taken[0] is not None:
+        await asyncio.to_thread(_discard, taken[0])
+    return forgotten or taken[0] is not None
+
+
+def _digest(files: tuple[StoredFile, ...], name: str) -> str | None:
+    return next((f.sha256 for f in files if f.name == name), None)
+
+
+def _write_meta(entry: Path, key: str, toolchain: str, files: tuple[StoredFile, ...]) -> None:
+    """Write the entry's record, and flush it and its files before it is renamed into place.
+
+    Flushed because the rename is what makes the entry the one kept for good: an
+    entry renamed with its bytes still unwritten would be kept, short, in place
+    of every later build of the same leaf.
+    """
+    meta = {
+        "definitions": DEFINITIONS_VERSION,
+        "key": key,
+        "toolchain": toolchain,
+        "files": {f.name: {"bytes": f.bytes, "sha256": f.sha256} for f in files},
+    }
+    (entry / _META).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    for name in (*(f.name for f in files), _META):
+        with (entry / name).open("rb") as fh:
+            os.fsync(fh.fileno())
+    _sync(entry)
+
+
+def _read_meta(entry: Path, key: str) -> tuple[StoredFile, ...]:
+    try:
+        meta = json.loads((entry / _META).read_text(encoding="utf-8"))
+        return tuple(
+            StoredFile(name, int(found["bytes"]), str(found["sha256"]))
+            for name, found in sorted(meta["files"].items())
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as damaged:
+        raise SolidRefused(f"the entry stored under {key} cannot be read: {damaged}") from None
+
+
+def _sync(directory: Path) -> None:
+    held = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(held)
+    finally:
+        os.close(held)
+
+
+def _remove_empty(directory: Path) -> None:
+    """Remove ``directory`` only while it is empty: it may stand where a build writes."""
+    try:
+        os.rmdir(directory)
+    except OSError as error:
+        logger.warning("could not remove %s from the solid store: %s", directory, error)
+
+
+def _discard(path: Path) -> None:
+    """Remove what the store set aside, logging what could not be removed."""
+
+    def left(_function, failed, error):
+        # Gone already is removed: a sweep and a retirement may remove one together.
+        if not isinstance(error, FileNotFoundError):
+            logger.warning("could not remove %s from the solid store: %s", failed, error)
+
+    if path.is_symlink() or not path.is_dir():
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            left(None, path, error)
+    else:
+        shutil.rmtree(path, onexc=left)

@@ -1,0 +1,953 @@
+"""The solid store: each built solid kept once, under the key the engine computes."""
+
+import asyncio
+import contextlib
+import errno
+import fcntl
+import hashlib
+import logging
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import aiosqlite
+import pytest
+
+from cadless import solid_store
+from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
+from cadless.solid_store import SolidRefused, SolidStore, retire_solid, store_solid
+from cadless.store import Store
+
+BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
+PARAMS = {"w": 10.0, "n": 2}
+TYPES = {"w": "float", "n": "int"}
+TOOLCHAIN = toolchain_identity(helpers_called(BOX))
+KEY = leaf_key(BOX, PARAMS, TYPES, TOOLCHAIN)
+_CAP = 1024
+
+
+@pytest.fixture
+def solids(tmp_path):
+    data = tmp_path / "data"
+    return SolidStore(data / "solids", staging_root=data / "worker-staging", cap=_CAP)
+
+
+@pytest.fixture
+def store(tmp_path):
+    made = Store(db_path=tmp_path / "data" / "db.sqlite", artifacts_dir=tmp_path / "data" / "a")
+    asyncio.run(made.init())
+    return made
+
+
+def _source(path, files):
+    path.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (path / name).write_bytes(data)
+    return path
+
+
+def _put(solids, source, **changes):
+    asked = {"recipe": BOX, "params": PARAMS, "types": TYPES} | changes
+    return solids.put(source, **asked)
+
+
+def _held(solids, key=KEY):
+    entry = solids.entry(key)
+    return None if entry is None else {p.name: p.read_bytes() for p in entry.iterdir()}
+
+
+def _left_incoming(solids):
+    incoming = solids.root / ".incoming"
+    return sorted(p.name for p in incoming.iterdir()) if incoming.exists() else []
+
+
+def test_a_solid_is_stored_under_the_key_the_engine_computes(solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"brep", "model.step": b"step"})
+
+    stored = _put(solids, source)
+
+    assert stored.key == KEY
+    assert stored.created
+    held = _held(solids)
+    assert (held["solid.brep"], held["model.step"]) == (b"brep", b"step")
+    assert {f.name: f.bytes for f in stored.files} == {"solid.brep": 4, "model.step": 4}
+
+
+def test_another_param_value_is_another_entry(solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"brep"})
+
+    other = _put(solids, source, params={"w": 11.0, "n": 2})
+
+    assert other.key != KEY
+    assert solids.entry(KEY) is None and solids.entry(other.key) is not None
+
+
+def test_a_second_put_of_the_same_leaf_keeps_the_first(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first", "model.glb": b"glb"}))
+
+    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert not again.created
+    assert _held(solids)["solid.brep"] == b"first"
+    assert {f.name for f in again.files} == {"solid.brep", "model.glb"}
+    assert _left_incoming(solids) == []
+
+
+def test_a_second_build_giving_another_solid_is_logged(solids, tmp_path, caplog):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert "gave a different solid" in caplog.text
+
+
+def test_the_same_solid_stored_again_is_not_logged(solids, tmp_path, caplog):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"same"}))
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"same"}))
+
+    assert caplog.text == ""
+
+
+def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_path):
+    writers = 8
+    sources = [
+        _source(tmp_path / f"s{i}", {"solid.brep": b"brep%d" % i, "model.step": b"step%d" % i})
+        for i in range(writers)
+    ]
+    start = threading.Barrier(writers)
+    results = [None] * writers
+
+    def write(i):
+        start.wait()
+        results[i] = _put(solids, sources[i])
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(writers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(result.created for result in results) == 1
+    held = _held(solids)
+    winner = held["solid.brep"].removeprefix(b"brep")
+    assert held["model.step"] == b"step" + winner
+    assert {result.files for result in results} == {results[0].files}
+    assert _left_incoming(solids) == []
+
+
+def test_nothing_is_stored_without_a_solid(solids, tmp_path):
+    with pytest.raises(SolidRefused, match="no solid.brep"):
+        _put(solids, _source(tmp_path / "src", {"model.step": b"step"}))
+
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
+
+
+def test_names_the_store_does_not_hold_are_left(solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"b", "notes.txt": b"n", "model.stl": b"s"})
+
+    _put(solids, source)
+
+    assert set(_held(solids)) == {"solid.brep", "meta.json"}
+
+
+def test_a_link_under_a_fixed_name_is_refused_not_followed(solids, tmp_path):
+    secret = tmp_path / "settings.json"
+    secret.write_bytes(b"api keys")
+    source = _source(tmp_path / "src", {})
+    (source / "solid.brep").symlink_to(secret)
+
+    with pytest.raises(SolidRefused, match="not a plain file"):
+        _put(solids, source)
+
+    assert solids.entry(KEY) is None
+
+
+def test_a_file_with_a_second_link_is_refused(solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"b"})
+    os.link(source / "solid.brep", tmp_path / "elsewhere")
+
+    with pytest.raises(SolidRefused, match="another link"):
+        _put(solids, source)
+
+    assert solids.entry(KEY) is None
+
+
+def test_a_file_past_the_cap_is_refused(solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"b", "model.glb": b"x" * (_CAP + 1)})
+
+    with pytest.raises(SolidRefused, match="past the cap"):
+        _put(solids, source)
+
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
+
+
+def test_a_source_directory_that_is_a_link_is_refused(solids, tmp_path):
+    real = _source(tmp_path / "real", {"solid.brep": b"b"})
+    (tmp_path / "src").symlink_to(real)
+
+    with pytest.raises(SolidRefused, match="could not be opened"):
+        _put(solids, tmp_path / "src")
+
+    assert solids.entry(KEY) is None
+
+
+def test_a_recipe_the_key_library_refuses_is_not_stored(solids, tmp_path):
+    with pytest.raises(ItemKeyError):
+        _put(
+            solids,
+            _source(tmp_path / "src", {"solid.brep": b"b"}),
+            params={"w": 10.0},
+            types={"w": "float"},
+        )
+
+    assert not solids.root.exists() or list(solids.root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "root, staged",
+    [
+        ("data/staging/solids", "data/staging"),
+        ("data", "data/staging"),
+        ("data/solids", "data/solids"),
+    ],
+    ids=["inside staging", "holding staging", "the same directory"],
+)
+def test_a_store_overlapping_staging_is_refused(tmp_path, root, staged):
+    with pytest.raises(SolidRefused, match="overlaps"):
+        SolidStore(tmp_path / root, staging_root=tmp_path / staged, cap=_CAP)
+
+
+def test_a_store_reaching_staging_through_a_link_is_refused(tmp_path):
+    (tmp_path / "staging").mkdir()
+    (tmp_path / "solids").symlink_to(tmp_path / "staging")
+
+    with pytest.raises(SolidRefused, match="overlaps"):
+        SolidStore(tmp_path / "solids", staging_root=tmp_path / "staging", cap=_CAP)
+
+
+@pytest.mark.parametrize("key", ["../" + "a" * 61, "A" * 64, "ab", "a" * 65, 7])
+def test_what_is_not_a_key_names_no_entry(solids, key):
+    with pytest.raises(SolidRefused, match="is not a key"):
+        solids.entry(key)
+
+
+def test_a_retired_key_is_gone_and_can_be_stored_again(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"recalled"}))
+
+    assert solids.retire(KEY)
+
+    assert solids.entry(KEY) is None
+    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"rebuilt"}))
+    assert again.created and _held(solids)["solid.brep"] == b"rebuilt"
+
+
+def test_retiring_a_key_not_stored_says_so(solids):
+    assert not solids.retire(KEY)
+
+
+def test_a_retired_key_is_gone_even_where_removing_it_is_cut_short(solids, tmp_path, monkeypatch):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"recalled"}))
+    monkeypatch.setattr(solid_store, "_discard", lambda path: None)
+
+    solids.retire(KEY)
+
+    assert solids.entry(KEY) is None
+    (set_aside,) = (solids.root / ".retired").iterdir()
+    assert (set_aside / "solid.brep").read_bytes() == b"recalled"
+
+
+def test_an_entry_that_is_a_link_is_not_read_as_one(solids, tmp_path):
+    elsewhere = _source(tmp_path / "elsewhere", {"solid.brep": b"planted"})
+    (solids.root / KEY[:2]).mkdir(parents=True)
+    (solids.root / KEY[:2] / KEY).symlink_to(elsewhere)
+
+    assert solids.entry(KEY) is None
+
+
+def test_an_entry_whose_record_cannot_be_read_is_refused_not_trusted(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+    (solids.entry(KEY) / "meta.json").write_text("{", encoding="utf-8")
+
+    with pytest.raises(SolidRefused, match="cannot be read"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+
+# ---- with the database --------------------------------------------------
+
+
+def _store_solid(store, solids, source):
+    return asyncio.run(store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES))
+
+
+def test_a_stored_solid_is_recorded_with_its_files(store, solids, tmp_path):
+    stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
+
+    node = asyncio.run(store.get_node(stored.key))
+
+    assert (node.kind, node.recipe, node.doc["toolchain"]) == ("solid", BOX, TOOLCHAIN)
+    assert node.params == {"values": PARAMS, "types": TYPES}
+    (blob,) = node.blobs
+    assert (blob.kind, blob.bytes) == ("brep", 4)
+    assert (solids.root / blob.path).read_bytes() == b"brep"
+    assert blob.sha256 == hashlib.sha256(b"brep").hexdigest() == stored.files[0].sha256
+
+
+def test_files_whose_rows_were_never_written_are_recorded_by_the_next_put(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+    assert asyncio.run(store.get_node(KEY)) is None
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    assert (solids.root / blob.path).read_bytes() == b"first"
+
+
+def test_rows_left_by_a_retirement_cut_short_follow_the_files_stored_again(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"a", "model.glb": b"g"}))
+    solids.retire(KEY)  # files gone, rows left
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"bb"}))
+
+    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    assert (blob.kind, blob.bytes) == ("brep", 2)
+
+
+def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    asyncio.run(store.hold_node(KEY, "catalog:bracket"))
+
+    assert asyncio.run(retire_solid(store, solids, KEY))
+
+    assert solids.entry(KEY) is None
+    assert list((solids.root / ".retired").iterdir()) == []
+    assert asyncio.run(store.get_node(KEY)) is None
+    assert asyncio.run(store.node_holders(KEY)) == []
+
+
+def test_a_retirement_that_cannot_remove_the_files_keeps_the_rows(
+    store, solids, tmp_path, monkeypatch
+):
+    # Files before the rows commit: rows left naming gone files serve nothing,
+    # where files left without rows would be recorded again by the next put.
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    def refused(key):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(solids, "_take_away", refused)
+
+    with pytest.raises(OSError):
+        asyncio.run(retire_solid(store, solids, KEY))
+
+    assert asyncio.run(store.get_node(KEY)) is not None
+
+
+def test_the_rows_of_a_solid_are_removed_only_once_its_files_are_taken_away(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    seen = []
+    take_away = solids._take_away
+
+    def watched(key):
+        seen.append(sqlite3.connect(store.db_path).execute("SELECT count(*) FROM nodes").fetchone())
+        return take_away(key)
+
+    monkeypatch.setattr(solids, "_take_away", watched)
+
+    asyncio.run(retire_solid(store, solids, KEY))
+
+    assert seen == [(1,)]
+    assert asyncio.run(store.get_node(KEY)) is None
+
+
+def test_the_key_names_this_engine_s_toolchain_not_one_a_caller_states(
+    solids, tmp_path, monkeypatch
+):
+    other = ";".join(["build123d=build123d==0.0.1", *TOOLCHAIN.split(";")[1:]])
+    monkeypatch.setattr(solid_store, "toolchain_identity", lambda helpers: other)
+
+    stored = _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert stored.key == leaf_key(BOX, PARAMS, TYPES, other) != KEY
+
+
+@pytest.mark.parametrize("write", ["put", "store", "retire", "retire files", "sweep"])
+def test_a_root_that_has_come_to_reach_staging_is_refused_at_every_write(store, tmp_path, write):
+    data = tmp_path / "data"
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+    (data / "staging").mkdir(parents=True)
+    (data / "solids").symlink_to(data / "staging")
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    writes = {
+        "put": lambda: _put(solids, source),
+        "store": lambda: _store_solid(store, solids, source),
+        "retire": lambda: asyncio.run(retire_solid(store, solids, KEY)),
+        "retire files": lambda: solids.retire(KEY),
+        "sweep": lambda: solids.sweep(grace=0),
+    }
+
+    with pytest.raises(SolidRefused, match="overlaps"):
+        writes[write]()
+
+    assert list((data / "staging").iterdir()) == []
+
+
+def test_a_root_that_comes_to_reach_staging_as_a_put_begins_copies_nothing_there(
+    tmp_path, monkeypatch
+):
+    data = tmp_path / "data"
+    (data / "staging").mkdir(parents=True)
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+    solids.root.mkdir(parents=True)
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    mkdir, copy, copied_into = Path.mkdir, solid_store.staging.copy_file, []
+
+    def swapped_as_it_is_made(path, *args, **kwargs):
+        if path.parent.name == ".incoming" and not (data / "solids").is_symlink():
+            (data / "solids").rename(data / "aside")
+            (data / "solids").symlink_to(data / "staging")
+        return mkdir(path, *args, **kwargs)
+
+    def recorded(held, name, dest, cap):
+        copied_into.append(Path(dest).resolve())
+        return copy(held, name, dest, cap)
+
+    monkeypatch.setattr(Path, "mkdir", swapped_as_it_is_made)
+    monkeypatch.setattr(solid_store.staging, "copy_file", recorded)
+
+    with pytest.raises(SolidRefused, match="overlaps"):
+        _put(solids, source)
+
+    staging_root = (data / "staging").resolve()
+    assert not any(staging_root in dest.parents for dest in copied_into)
+    assert list((data / "staging" / ".incoming").iterdir()) == []
+
+
+async def _take_the_lock(solids):
+    async with solid_store._locked(solids, KEY):
+        pass
+
+
+def _lock_is_free(solids):
+    held = os.open(solids._dir(KEY).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(held)
+    return True
+
+
+def _slowed(solids, monkeypatch, name):
+    started, ended = threading.Event(), threading.Event()
+    call = getattr(solids, name)
+
+    def slow(*args):
+        started.set()
+        ended.wait(5)
+        return call(*args)
+
+    monkeypatch.setattr(solids, name, slow)
+    return started, ended
+
+
+@pytest.mark.parametrize("slow", ["files", "rows"])
+@pytest.mark.parametrize("cancels", [1, 2])
+def test_a_cancelled_store_keeps_the_key_s_lock_until_its_files_and_rows_are_written(
+    store, solids, tmp_path, monkeypatch, cancels, slow
+):
+    if slow == "files":
+        writing, written = _slowed(solids, monkeypatch, "_put")
+    else:
+        writing, written = threading.Event(), threading.Event()
+        record = store.record_solid_node
+
+        async def slow_record(*args, **kwargs):
+            writing.set()
+            await asyncio.to_thread(written.wait, 5)
+            return await record(*args, **kwargs)
+
+        monkeypatch.setattr(store, "record_solid_node", slow_record)
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    async def go():
+        storing = asyncio.create_task(
+            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+        )
+        await asyncio.to_thread(writing.wait, 5)
+        for _ in range(cancels):
+            storing.cancel()
+            await asyncio.sleep(0.05)
+        other = asyncio.create_task(_take_the_lock(solids))
+        await asyncio.sleep(0.2)
+        held_while_writing = not other.done()
+        written.set()
+        with pytest.raises(asyncio.CancelledError):
+            await storing
+        await other
+        return held_while_writing
+
+    assert asyncio.run(go())
+    assert asyncio.run(store.get_node(KEY)) is not None
+
+
+def test_a_cancelled_retirement_keeps_the_key_s_lock_until_its_files_are_taken_away(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    taking, taken = _slowed(solids, monkeypatch, "_take_away")
+
+    async def go():
+        retiring = asyncio.create_task(retire_solid(store, solids, KEY))
+        await asyncio.to_thread(taking.wait, 5)
+        retiring.cancel()
+        await asyncio.sleep(0.1)
+        other = asyncio.create_task(_take_the_lock(solids))
+        await asyncio.sleep(0.2)
+        held_while_taking = not other.done()
+        taken.set()
+        with pytest.raises(asyncio.CancelledError):
+            await retiring
+        await other
+        return held_while_taking
+
+    assert asyncio.run(go())
+    assert solids.entry(KEY) is None
+    assert asyncio.run(store.get_node(KEY)) is None
+
+
+@pytest.mark.parametrize("write", ["store", "retire"])
+def test_the_key_s_lock_outlasts_a_task_cancelled_outright_while_its_thread_writes(
+    store, solids, tmp_path, monkeypatch, write
+):
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    if write == "retire":
+        _store_solid(store, solids, source)
+    writing, written = _slowed(solids, monkeypatch, "_take_away" if write == "retire" else "_put")
+
+    def work():
+        if write == "retire":
+            return retire_solid(store, solids, KEY)
+        return store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+
+    async def go():
+        writer = asyncio.create_task(work())
+        await asyncio.to_thread(writing.wait, 5)
+        for task in asyncio.all_tasks():  # as a loop shutting down does
+            if task is not asyncio.current_task():
+                task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        free_while_writing = _lock_is_free(solids)
+        written.set()
+        return free_while_writing
+
+    assert not asyncio.run(go())
+    assert _lock_is_free(solids)
+
+
+def test_a_hold_given_up_before_its_thread_starts_lets_the_lock_go_and_runs_nothing(solids):
+    lock = os.open(solids._prefix(KEY), os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    hold = solid_store._Hold(lock)
+    os.close(lock)
+    assert not _lock_is_free(solids)
+    called = []
+
+    hold.give_up()
+
+    assert _lock_is_free(solids)
+    with pytest.raises(SolidRefused, match="given up"):
+        hold.run(called.append, "ran")
+    assert called == []
+
+
+def test_a_hold_keeps_the_lock_for_as_long_as_its_thread_runs(solids):
+    lock = os.open(solids._prefix(KEY), os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    hold = solid_store._Hold(lock)
+    os.close(lock)
+
+    assert hold.run(_lock_is_free, solids) is False
+    hold.give_up()  # the thread's to let go, and it has
+    assert _lock_is_free(solids)
+
+
+def test_a_thread_starting_as_its_hold_is_given_up_never_writes_without_the_lock(solids):
+    lock = os.open(solids._prefix(KEY), os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    hold = solid_store._Hold(lock)
+    os.close(lock)
+    running, release, free_while_running = threading.Event(), threading.Event(), []
+
+    def work():
+        running.set()
+        release.wait(5)
+        free_while_running.append(_lock_is_free(solids))
+
+    def start():
+        with contextlib.suppress(SolidRefused):
+            hold.run(work)
+
+    thread = threading.Thread(target=start)
+
+    class Interleaved:
+        """The hold's mutex, starting the thread the first time ``give_up`` lets go of it."""
+
+        def __init__(self):
+            self.inner, self.first = threading.Lock(), True
+
+        def __enter__(self):
+            self.inner.acquire()
+
+        def __exit__(self, *exc):
+            self.inner.release()
+            if self.first and threading.current_thread() is threading.main_thread():
+                self.first = False
+                thread.start()
+                running.wait(0.5)
+
+    hold._mutex = Interleaved()
+
+    hold.give_up()
+    release.set()
+    thread.join(5)
+
+    assert True not in free_while_running
+    assert _lock_is_free(solids)
+
+
+def test_a_store_that_fails_after_its_caller_has_gone_says_so(
+    store, solids, tmp_path, monkeypatch, caplog
+):
+    writing, written = threading.Event(), threading.Event()
+
+    def failing(*args):
+        writing.set()
+        written.wait(5)
+        raise OSError(errno.EIO, "the disk failed")
+
+    monkeypatch.setattr(solids, "_put", failing)
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    async def go():
+        storing = asyncio.create_task(
+            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+        )
+        await asyncio.to_thread(writing.wait, 5)
+        storing.cancel()
+        await asyncio.sleep(0.05)
+        written.set()
+        with pytest.raises(asyncio.CancelledError):
+            await storing
+
+    with caplog.at_level(logging.WARNING, logger=solid_store.__name__):
+        asyncio.run(go())
+
+    said = [r for r in caplog.records if "after its caller had gone" in r.getMessage()]
+    assert said and "the disk failed" in str(said[0].exc_info[1])
+
+
+def test_a_directory_swept_before_it_is_claimed_is_given_up_for_a_new_one(
+    solids, tmp_path, monkeypatch
+):
+    flock, swept = fcntl.flock, []
+
+    def swept_first(held, operation):
+        if not swept:
+            (made,) = (solids.root / ".incoming").iterdir()
+            made.rmdir()
+            swept.append(made)
+        return flock(held, operation)
+
+    monkeypatch.setattr(solid_store.fcntl, "flock", swept_first)
+
+    stored = _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert swept and stored.created
+    assert _left_incoming(solids) == []
+
+
+def test_a_claim_that_cannot_be_locked_leaves_no_descriptor_open(solids, tmp_path, monkeypatch):
+    def no_locks(held, operation):
+        raise OSError(errno.ENOLCK, "no locks here")
+
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    monkeypatch.setattr(solid_store.fcntl, "flock", no_locks)
+    open_before = len(os.listdir("/proc/self/fd"))
+
+    with pytest.raises(OSError, match="no locks here"):
+        _put(solids, source)
+
+    assert len(os.listdir("/proc/self/fd")) == open_before
+
+
+def test_an_entry_being_retired_is_not_swept_from_under_it(solids, tmp_path, monkeypatch):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    hour_ago = time.time() - 3600
+    os.utime(solids.entry(KEY), (hour_ago, hour_ago))
+    rename, swept = os.rename, []
+
+    def rename_then_sweep(source, destination):
+        rename(source, destination)
+        if Path(destination).parent.name == ".retired":
+            swept.extend(solids.sweep(grace=600))
+
+    monkeypatch.setattr(os, "rename", rename_then_sweep)
+
+    gone = solids._take_away(KEY)
+
+    assert swept == []
+    assert gone is not None and gone.is_dir()
+
+
+def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, monkeypatch):
+    events = []
+    fsync, rename = os.fsync, os.rename
+
+    def synced(fd):
+        events.append(("sync", os.readlink(f"/proc/self/fd/{fd}")))
+        fsync(fd)
+
+    def renamed(source, target):
+        events.append(("rename", str(source)))
+        rename(source, target)
+
+    monkeypatch.setattr(solid_store.os, "fsync", synced)
+    monkeypatch.setattr(solid_store.os, "rename", renamed)
+
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"b", "model.step": b"s"}))
+
+    (into_place,) = [i for i, (what, path) in enumerate(events) if what == "rename"]
+    incoming = events[into_place][1]
+    flushed = {path for what, path in events[:into_place] if what == "sync"}
+    assert {incoming, *(f"{incoming}/{n}" for n in ("solid.brep", "model.step", "meta.json"))} <= (
+        flushed
+    )
+    # The entry's new prefix directory is itself an entry of the root.
+    assert str(solids.root) in flushed
+
+
+def test_the_first_row_and_its_holders_outlast_a_second_store(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    asyncio.run(store.hold_node(KEY, "version:1"))
+    first = asyncio.run(store.get_node(KEY)).created_at
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"b"}))
+
+    assert asyncio.run(store.get_node(KEY)).created_at == first
+    assert asyncio.run(store.node_holders(KEY)) == ["version:1"]
+
+
+def test_something_else_at_an_entry_s_place_fails_the_put_until_it_is_retired(solids, tmp_path):
+    (solids.root / KEY[:2]).mkdir(parents=True)
+    (solids.root / KEY[:2] / KEY).write_bytes(b"not an entry")
+
+    with pytest.raises(NotADirectoryError):
+        _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+
+    assert solids.retire(KEY)
+    assert list((solids.root / ".retired").iterdir()) == []
+    assert _put(solids, _source(tmp_path / "b", {"solid.brep": b"b"})).created
+
+
+def test_a_retirement_another_got_to_first_says_there_was_none(solids, tmp_path, monkeypatch):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    rename = os.rename
+
+    def beaten(source, target):
+        solid_store._discard(solids.entry(KEY))  # the other retirement
+        rename(source, target)
+
+    monkeypatch.setattr(solid_store.os, "rename", beaten)
+
+    assert not solids.retire(KEY)
+
+
+def test_what_a_cut_short_put_or_retirement_left_is_swept_once_old(solids, tmp_path):
+    for holder, name in ((".incoming", "old"), (".incoming", "new"), (".retired", "old")):
+        _source(solids.root / holder / name, {"solid.brep": b"b"})
+    hour_ago = time.time() - 3600
+    for holder in (".incoming", ".retired"):
+        os.utime(solids.root / holder / "old", (hour_ago, hour_ago))
+
+    swept = solids.sweep(grace=600)
+
+    assert sorted(p.relative_to(solids.root).as_posix() for p in swept) == [
+        ".incoming/old",
+        ".retired/old",
+    ]
+    assert [p.name for p in (solids.root / ".incoming").iterdir()] == ["new"]
+
+
+def test_a_put_still_writing_is_not_swept_however_old_its_directory_looks(solids):
+    incoming, claim = solids._claim_incoming()
+    try:
+        hour_ago = time.time() - 3600
+        os.utime(incoming, (hour_ago, hour_ago))
+
+        assert solids.sweep(grace=600) == []
+    finally:
+        os.close(claim)
+
+    assert solids.sweep(grace=600) == [incoming]
+
+
+def test_what_goes_between_listing_and_looking_is_passed_over(solids, monkeypatch):
+    (solids.root / ".incoming").mkdir(parents=True)
+    iterdir = Path.iterdir
+
+    def listed_with_one_gone(directory):
+        found = list(iterdir(directory))
+        return found + [directory / "gone"] if directory.name == ".incoming" else found
+
+    monkeypatch.setattr(Path, "iterdir", listed_with_one_gone)
+
+    assert solids.sweep(grace=0) == []
+
+
+def test_a_stray_file_set_aside_is_swept(solids):
+    (solids.root / ".retired").mkdir(parents=True)
+    (solids.root / ".retired" / "stray").write_bytes(b"not an entry")
+
+    assert [p.name for p in solids.sweep(grace=0)] == ["stray"]
+    assert list((solids.root / ".retired").iterdir()) == []
+
+
+def test_an_entry_set_aside_counts_its_age_from_its_retirement(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    hour_ago = time.time() - 3600
+    os.utime(solids.entry(KEY), (hour_ago, hour_ago))
+
+    gone = solids._take_away(KEY)
+
+    assert gone.lstat().st_mtime > hour_ago + 3000
+    assert solids.sweep(grace=600) == []
+
+
+def test_a_key_s_lock_is_waited_for(solids):
+    order = []
+
+    async def second():
+        async with solid_store._locked(solids, KEY):
+            order.append("second")
+
+    async def go():
+        async with solid_store._locked(solids, KEY):
+            waiting = asyncio.create_task(second())
+            await asyncio.sleep(0.1)
+            order.append("first done")
+        await waiting
+
+    asyncio.run(go())
+
+    assert order == ["first done", "second"]
+
+
+@pytest.mark.parametrize("call", ["store", "retire"])
+def test_storing_and_retiring_wait_for_the_key_s_lock(store, solids, tmp_path, call):
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    if call == "retire":
+        _store_solid(store, solids, source)
+
+    async def go():
+        async with solid_store._locked(solids, KEY):
+            if call == "store":
+                task = asyncio.create_task(
+                    store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+                )
+            else:
+                task = asyncio.create_task(retire_solid(store, solids, KEY))
+            await asyncio.sleep(0.2)
+            during = await store.get_node(KEY)
+        await task
+        return during, await store.get_node(KEY)
+
+    during, after = asyncio.run(go())
+
+    assert (during is None) == (call == "store")
+    assert (after is None) == (call == "retire")
+
+
+async def _member_of(store, parent, child):
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO nodes (key, kind, doc_json, created_at) VALUES (?, 'members', '{}', 't')",
+            (parent,),
+        )
+        await db.execute(
+            "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
+            " VALUES (?, 'leg', ?, '[]')",
+            (parent, child),
+        )
+        await db.commit()
+
+
+def test_a_solid_an_item_is_keyed_by_is_not_retired(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    asyncio.run(_member_of(store, "c" * 64, KEY))
+
+    with pytest.raises(SolidRefused, match="retire that first"):
+        asyncio.run(retire_solid(store, solids, KEY))
+
+    assert solids.entry(KEY) is not None
+    assert asyncio.run(store.get_node(KEY)) is not None
+
+
+def test_a_node_is_held_and_let_go_by_its_owners(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    asyncio.run(store.hold_node(KEY, "version:2"))
+    asyncio.run(store.hold_node(KEY, "catalog:bracket"))
+    asyncio.run(store.hold_node(KEY, "version:2"))
+    assert asyncio.run(store.node_holders(KEY)) == ["catalog:bracket", "version:2"]
+
+    asyncio.run(store.release_node(KEY, "version:2"))
+    assert asyncio.run(store.node_holders(KEY)) == ["catalog:bracket"]
+
+
+def test_a_key_with_no_node_cannot_be_held(store):
+    with pytest.raises(LookupError):
+        asyncio.run(store.hold_node(KEY, "version:2"))
+
+
+def test_a_node_is_not_held_by_no_one(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    with pytest.raises(ValueError, match="owner is empty"):
+        asyncio.run(store.hold_node(KEY, ""))
+
+
+def test_a_database_made_before_the_solid_store_gains_it_in_place(tmp_path):
+    db = tmp_path / "db.sqlite"
+    legacy = sqlite3.connect(db)
+    legacy.executescript(
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, current_version_id INTEGER);"
+        "CREATE TABLE script_versions (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " project_id INTEGER NOT NULL, prompt TEXT NOT NULL, code TEXT, ok INTEGER NOT NULL,"
+        " error TEXT, volume REAL, bbox_json TEXT, created_at TEXT NOT NULL);"
+        "INSERT INTO projects(name,created_at,updated_at) VALUES ('old','t','t');"
+        "INSERT INTO script_versions(project_id,prompt,ok,created_at) VALUES (1,'legacy',1,'t');"
+    )
+    legacy.commit()
+    legacy.close()
+
+    asyncio.run(Store(db_path=db, artifacts_dir=tmp_path / "a").init())
+
+    migrated = sqlite3.connect(db)
+    tables = {r[0] for r in migrated.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    columns = {r[1] for r in migrated.execute("PRAGMA table_info(script_versions)")}
+    (root_key,) = migrated.execute("SELECT root_key FROM script_versions").fetchone()
+    migrated.close()
+    assert {"nodes", "node_members", "blobs", "node_owners"} <= tables
+    assert "root_key" in columns and root_key is None

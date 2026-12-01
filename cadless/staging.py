@@ -12,10 +12,12 @@ what was read after it was read.
 from __future__ import annotations
 
 import errno
+import hashlib
 import logging
 import os
 import stat
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
@@ -86,7 +88,55 @@ def _check(found: os.stat_result, name: str, cap: int) -> None:
         raise StagingRefused(f"{name} is {found.st_size} bytes, past the cap of {cap}")
 
 
-def _copy(held: int, name: str, dest: Path, cap: int) -> int:
+def hold(directory: Path) -> int:
+    """Open ``directory`` without following a link, and return its descriptor.
+
+    Every file is then opened relative to the descriptor, so the directory cannot
+    be swapped for a link between one file and the next. The caller closes it.
+
+    Raises :class:`StagingRefused` where the directory is gone or is a link.
+    """
+    try:
+        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise StagingRefused("the build's directory is gone") from None
+    except OSError as refused:
+        # A directory replaced by a link is not followed: opened without
+        # following, it answers ENOTDIR or ELOOP depending on what it points at.
+        raise StagingRefused(
+            f"the build's directory could not be opened as one: {refused.strerror}"
+        ) from None
+
+
+def check_held(held: int, names: Iterable[str], cap: int) -> int:
+    """Refuse unless every one of ``names`` is a plain file with one link, within ``cap``.
+
+    ``names`` are read in the held directory. Returns their size in all. Raises
+    :class:`StagingRefused` naming the first that is not, that has gone since it
+    was listed, or that cannot be read.
+    """
+    total = 0
+    for name in names:
+        try:
+            found = os.stat(name, dir_fd=held, follow_symlinks=False)
+        except FileNotFoundError:
+            raise StagingRefused(f"{name} was removed while it was taken") from None
+        except PermissionError:
+            raise StagingRefused(f"{name} could not be read") from None
+        _check(found, name, cap)
+        total += found.st_size
+    return total
+
+
+def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
+    """Copy ``name`` out of the held directory into ``dest``, checking it again once open.
+
+    Returns the size and the sha256 of the bytes written, which are what was read.
+
+    Raises :class:`StagingRefused` where it has become a link or gone, is not a
+    plain file with one link within ``cap`` once open, or grows past ``cap`` while
+    it is read; nothing of it is left in ``dest`` then.
+    """
     try:
         source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
     except OSError as refused:
@@ -107,15 +157,17 @@ def _copy(held: int, name: str, dest: Path, cap: int) -> int:
         try:
             with open(written, "wb") as writer:
                 copied = 0
+                digest = hashlib.sha256()
                 while chunk := reader.read(_CHUNK):
                     copied += len(chunk)
                     if copied > cap:
                         raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
                     writer.write(chunk)
+                    digest.update(chunk)
         except BaseException:
             target.unlink(missing_ok=True)
             raise
-    return copied
+    return copied, digest.hexdigest()
 
 
 def take_run(
@@ -139,16 +191,7 @@ def take_run(
     two looks -- which takes something still writing staging -- is refused, and
     the files copied before it are removed again.
     """
-    try:
-        held = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        raise StagingRefused("the build's directory is gone") from None
-    except OSError as refused:
-        # A directory replaced by a link is not followed: opened without
-        # following, it answers ENOTDIR or ELOOP depending on what it points at.
-        raise StagingRefused(
-            f"the build's directory could not be opened as one: {refused.strerror}"
-        ) from None
+    held = hold(run_dir)
     try:
         names = []
         # Counted as listed, so a directory of a million entries is refused
@@ -160,14 +203,7 @@ def take_run(
                     if len(names) > max_files:
                         raise StagingRefused(f"the build left files past the cap of {max_files}")
         names.sort()
-        total = 0
-        for name in names:
-            try:
-                found = os.stat(name, dir_fd=held, follow_symlinks=False)
-            except PermissionError:
-                raise StagingRefused(f"{name} could not be read") from None
-            _check(found, name, cap)
-            total += found.st_size
+        total = check_held(held, names, cap)
         if total > max_bytes:
             raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
         dest.mkdir(parents=True, exist_ok=True)
@@ -177,7 +213,8 @@ def take_run(
         copied, kept = 0, []
         try:
             for name in names:
-                copied += _copy(held, name, dest, cap)
+                size, _ = copy_file(held, name, dest, cap)
+                copied += size
                 kept.append(name)
                 if copied > max_bytes:
                     raise StagingRefused(

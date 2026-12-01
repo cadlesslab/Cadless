@@ -27,6 +27,14 @@ printed, copied or branched, and with no size reported as measured. A copy made
 of one by an earlier release keeps its package's files, as any project keeps its
 own, until each of its versions is run again.
 
+The solid store exists (`cadless/solid_store.py`), keyed by leaf key. It files
+a solid only under the key it computes from the recipe and params it is given
+and this engine's toolchain, which is the worker's only where both are built
+from one tree. It never stores over a key it holds, takes files as rule 1 takes
+them out of staging, and refuses a root that overlaps staging. Whether the solid
+is the recipe's is the caller's word. Nothing writes it yet, so no rule is held
+through it; the stages that compose builds into it bring it under rules 2 and 3.
+
 Rule 3's measurement exists, but nothing stores a verdict through it yet, the
 import included: the motion an import keeps is measured by the process that ran
 the step's script, which rule 3 does not accept for the store. Rule 3 is held

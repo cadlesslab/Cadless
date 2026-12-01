@@ -1,7 +1,9 @@
 """Taking a delegated build's files out of staging (ADR-0011 rule 1)."""
 
+import contextlib
 import os
 import sys
+import types
 
 import pytest
 
@@ -95,6 +97,23 @@ def test_a_file_swapped_for_a_link_after_it_was_checked_is_refused(run, tmp_path
     with pytest.raises(StagingRefused, match="model.stl was replaced by a link"):
         _take(run_dir, dest)
     assert not (dest / "model.stl").exists()
+
+
+def test_a_file_gone_between_listing_and_checking_is_refused(run, monkeypatch):
+    run_dir, dest = run
+    _write(run_dir / "model.stl")
+    scandir = os.scandir
+
+    @contextlib.contextmanager
+    def listed_with_one_gone(directory):
+        with scandir(directory) as entries:
+            yield [*entries, types.SimpleNamespace(name="model.step")]
+
+    monkeypatch.setattr(staging.os, "scandir", listed_with_one_gone)
+
+    with pytest.raises(StagingRefused, match="model.step was removed while it was taken"):
+        _take(run_dir, dest)
+    assert not dest.exists()
 
 
 def test_a_run_directory_replaced_by_a_link_is_refused(run, tmp_path):
@@ -283,13 +302,13 @@ def test_remove_run_logs_what_it_could_not_remove(run, monkeypatch, caplog):
 
 
 def _before_each_copy(monkeypatch, then):
-    copy = staging._copy
+    copy = staging.copy_file
 
     def wrapped(held, name, dest, cap):
         then(name)
         return copy(held, name, dest, cap)
 
-    monkeypatch.setattr(staging, "_copy", wrapped)
+    monkeypatch.setattr(staging, "copy_file", wrapped)
 
 
 def test_a_file_removed_after_it_was_checked_is_refused(run, monkeypatch):

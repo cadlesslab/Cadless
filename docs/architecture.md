@@ -179,14 +179,14 @@ API's own `data` volume.
    carried them; later turns are given the written reading stored beside the
    block. Recorded in ADR-0009 and enforced by the seam, chat and prompt tests.
 
-The provider seam, sandbox layers, local-first posture, embeddings behavior,
-candidate judging, the identity seam and the image decisions are recorded under
-`docs/adr/` and guarded by tests. The item store's trust rules (ADR-0011) bind
-every change that writes, imports into or serves the store, and the clearance
-shortcuts that exist today. The package import holds rule 2 but for its limit on
-starving other builds and the toolchain its keys name: it keeps only what a
-rebuild of every step on the worker wrote and measured, and an earlier import is
-served only as an unverified preview, from `/versions/{id}/preview`.
+Decisions on the provider seam, sandbox layers, local-first posture, embeddings,
+candidate judging, identity and images are in `docs/adr/`, guarded by tests. The
+item store's trust rules (ADR-0011) bind every change that writes, imports into
+or serves the store, and today's clearance shortcuts. The import keeps only what
+a rebuild on the worker wrote and measured, but sets no limit on starving other
+builds and keys with the API's toolchain; an earlier import is served only as an
+unverified preview (`/versions/{id}/preview`). The solid store keeps each solid
+once by the key it computes (`cadless/solid_store.py`); nothing writes it yet.
 
 ## Data & Execution Flow
 
