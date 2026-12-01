@@ -210,8 +210,15 @@ def _read_tree(result, scale: float):
     return build_tree(result, scale)
 
 
-def _parts_to_export(shape, tree) -> list:
-    """The pieces to write as separate files: the tree's parts, or the shape itself.
+def _parts_to_export(result, tree, scale: float) -> list:
+    """The pieces to write as separate files: the tree's parts, or the result scaled.
+
+    The whole is scaled only here, where it is the piece written: for a build
+    of several parts a scaled copy of it would be read by nothing, and at a
+    scale other than 1 it is a copy of every part. About the world origin: left
+    to itself, ``scale`` anchors at the shape's own Location, which would leave
+    a placed result's position in authoring units while its parts -- baked
+    first, then scaled -- move to millimetres.
 
     A one-part build exports the shape it was handed rather than the part read
     back out of it. They are the same geometry, and passing the original through
@@ -224,7 +231,7 @@ def _parts_to_export(shape, tree) -> list:
     one in the same order.
     """
     if tree is None or len(tree.parts) < 2:
-        return [shape]
+        return [result if scale == 1.0 else result.scale(scale, about=(0, 0, 0))]
     return [part.solid for part in tree.parts]
 
 
@@ -347,19 +354,15 @@ def main(argv: list[str]) -> int:
         if problem is not None:
             _emit({"ok": False, "error": f"degenerate solid ({problem})"})
             return 1
-        # Scaled once, above both readers. The export writes millimetres and the
+        # Scaled before either reader. The export writes millimetres and the
         # assembly checks are against a build volume in millimetres, so measuring
         # the unscaled result would compare authoring units to millimetres and
-        # never refuse a model authored in metres. About the world origin: left to
-        # itself, ``scale`` anchors at the shape's own Location, which would leave
-        # a placed result's position in authoring units while its parts -- baked
-        # first, then scaled -- move to millimetres.
-        shape = result if export_scale == 1.0 else result.scale(export_scale, about=(0, 0, 0))
-        # Each part is scaled after its placement is baked in, the way the whole
-        # shape above is: about the world origin.
+        # never refuse a model authored in metres. Each part is scaled about the
+        # world origin after its placement is baked in, as is a whole exported
+        # as it stands.
         tree = _read_tree(result, export_scale)
         summary["parts"] = tree.as_payload()["parts"] if tree is not None else None
-        parts = _parts_to_export(shape, tree)
+        parts = _parts_to_export(result, tree, export_scale)
         # A request asks for the measurement, whatever the flag says. A build of
         # one part has no relation to measure and is left alone, unless an order
         # was declared for it: whether that order is this build's is then for
