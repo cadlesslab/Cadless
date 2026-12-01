@@ -200,6 +200,7 @@ def test_post_wrong_typed_knob_is_refused(client):
         "worker_url",  # where generated code is executed
         "exec_timeout_secs",  # the sandbox's resource limit
         "assembly_exec_timeout_secs",  # the same limit, on a turn that asked for an assembly
+        "worker_max_builds",  # how much of the shared worker one deployment's builds take
         "embed_dimensions",  # changing it silently invalidates every KB vector
     ],
 )
@@ -207,7 +208,11 @@ def test_operator_only_field_is_refused_not_ignored(client, field):
     """Tier C is unreachable, and says so rather than accepting and discarding."""
     r = client.post("/settings", json={field: "anything"})
     assert r.status_code == 422
-    assert field in r.text
+    # Refused as a field the request does not take, not as a value of the wrong
+    # type: a numeric knob the request did take would also answer 422 here.
+    assert {"type": "extra_forbidden", "field": field} in [
+        {"type": e["type"], "field": e["loc"][-1]} for e in r.json()["detail"]
+    ]
 
 
 def test_every_tuning_knob_is_reachable_through_the_request_model():

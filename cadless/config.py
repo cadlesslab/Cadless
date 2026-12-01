@@ -197,6 +197,13 @@ class Settings(BaseSettings):
     # api delegates code execution to the isolated worker service over the internal
     # network instead of spawning a local subprocess. Empty = run locally.
     worker_url: str = ""
+    # How many builds may be with that worker at once; 0 for no cap. Builds the
+    # worker is handed at once share its fixed CPU and memory, so past a few each
+    # slows the rest; a build past the cap waits here for a slot, at most for its
+    # own clock, and one that gets none never starts. Held per process.
+    # Operator-only, like the worker's address: it is in none of the settings
+    # endpoint's field maps.
+    worker_max_builds: int = 0
 
     # What kind of printing this deployment offers. Operator-only: it is in none
     # of the settings endpoint's field maps, so a request cannot reach it.

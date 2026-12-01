@@ -298,12 +298,11 @@ class TestWhatSplittingWouldTake:
     def test_the_sentence_is_asserted_whole(self):
         """Substring checks let half of it be deleted and stay green, and this is
         a sentence a refused reader is shown -- what it says is the point. It is
-        a measure rather than an offer, because printing an assembly is refused
-        by the path that would slice one, and pointing a reader at that would be
-        routing them at a refusal."""
+        a measure rather than an offer, because this version is one piece and
+        nothing here can promise its parts would share a plate."""
         offer = print_fit.split_offer([300.0, 250.0, 200.0], self.default())
         assert print_fit.split_sentence(offer) == (
-            "It would take an assembly of at least 8 parts to fit. Printing an "
-            "assembly is not supported yet, so that is a measure of how far past "
-            "the build volume this is rather than a way to print it."
+            "It would take an assembly of at least 8 parts to fit. This model was "
+            "built in one piece, so that is a measure of how far past the build "
+            "volume this is rather than a way to print this version."
         )

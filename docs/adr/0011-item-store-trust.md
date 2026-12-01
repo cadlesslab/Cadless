@@ -1,0 +1,227 @@
+# ADR-0011: The item store keeps only what the engine measured
+
+## Status
+
+Accepted. Extends [ADR-0003](./0003-three-layer-sandbox.md). No code holds these
+rules yet. They bind every change that writes, imports into or serves the store,
+and rules 2 and 4 also bind code that exists today: the package import and the
+clearance shortcuts.
+
+## Context
+
+The engine is to keep a shared store of catalog items: kits of up to hundreds of
+parts, each part a recipe, its params and the solids and meshes baked from it,
+keyed by the item key
+([docs/extending/item-keys.md](../extending/item-keys.md)). Items reach it from
+the engine's own builds and from packages made elsewhere, and what it holds is
+served to every project that uses the item. A wrong part in it is wrong
+everywhere at once, so the store needs rules of its own on top of the sandbox in
+ADR-0003.
+
+What the engine does today, before any such store exists:
+
+- **The worker can write everything on the data volume.** In the compose stack
+  the worker's root filesystem is read-only, but the data volume is mounted
+  read-write, and it holds everything the engine keeps: the database, the saved
+  artifacts, the imported catalog, the catalog ledger and the saved settings.
+  Only the first sandbox layer stands between a script and all of it. The worker
+  service passes any export directory it is sent straight through. A build's
+  clock kills the process it started and nothing that process started in turn,
+  and the API copies a build's files out with a copy that follows links.
+- **An imported package is stored as it came.** Its artifact files are written
+  byte for byte and each version is filed as built, with the volume and box its
+  manifest states. Nothing rebuilds a part from its recipe, and a package's
+  signature entries are accepted and never read.
+- **Some supplied facts are taken on trust.** A declared assembly order is ruled
+  again against the solids, but an imported motion file is the author's word:
+  its format is checked and its motion is never measured. The measurements the
+  assembly verdict rests on are taken in the same process that ran the script.
+- **"Free" is decided on the exact solids, with shortcuts.** Clearance is the
+  exact boolean of the solids, and the shortcuts that end a check early use
+  bounds the engine computes, never a mesh or anything declared. Some of those
+  bounds enclose the solid by construction, or the part gets none. Others rest
+  on the kernel's own search over a surface: the box behind the heading spheres,
+  the sweep prefilter and the reach of the bore test holds every control point,
+  but leaves a surface turned from a free-form profile and an offset surface to
+  that search, and the heading sphere falls back to the kernel's plain box when
+  that box cannot be taken. Whether the search stops short of a face depends on
+  the machine the kernel runs on.
+
+## Decision
+
+Four rules. Each names the threat it answers, what must hold it (a requirement
+on the code, not a description of today), and the test that shows it holds.
+Every change that writes, imports into or serves the store keeps all four.
+
+1. **Executing code cannot write the store.**
+   - *Threat:* a script that gets past the first sandbox layer rewrites stored
+     items, other projects' stored versions or the settings, or plants a file
+     that the API then reads on its behalf.
+   - *Must be held by:*
+     - Each build is given a staging directory of its own. The worker mounts
+       staging and nothing else of the data volume.
+     - The worker service refuses an export directory that is not inside staging
+       once its links are resolved.
+     - When a build returns, on finishing or on its clock, every process it
+       started is killed with it, by a means a detached process cannot leave (a
+       per-run control group or process namespace, not a process group), so
+       nothing writes into staging afterwards.
+     - Only the API writes the store. It copies out of staging once, into a
+       directory the worker never mounts, and everything after the copy reads
+       that copy. It opens the run's directory without following a link and each
+       file relative to that directory, so neither can be swapped for a link,
+       and takes only regular files, under fixed names, with a single link to
+       them and under a size cap.
+   - *Shown by:* tests that
+     - the worker service refuses an export directory outside staging, including
+       one reached through a link;
+     - the compose stack mounts no store path in the worker;
+     - a link planted under a fixed name, or a run directory replaced by a link,
+       is refused rather than followed;
+     - a detached, double-forked process a build left running is gone when the
+       build returns.
+   - *Not covered:* the bytes a build writes into its own files. A script past
+     the first layer chooses them, and the sandbox is what decides content. This
+     rule keeps such a script from reaching anything else, and rebuilding the
+     item (rule 2) does not authenticate them either. Nor are runs in flight
+     kept apart from one another: such a script can write into another run's
+     staging directory, or call the worker service, while that run is going.
+     Keeping one run from another inside the worker is the sandbox's job too.
+2. **A leaf file enters the store only rebuilt by the engine, or signed.**
+   - *Threat:* a package carries a solid or mesh that is not what its recipe
+     builds: different geometry, a shape made to look clear of its neighbour, or
+     a file made to trip a viewer or slicer.
+   - *Must be held by:*
+     - The importer rebuilds every part from its recipe through the sandbox and
+       stores only what the rebuild produced: solids, meshes, the motion file
+       and drawings. Every measured fact the item carries comes from the
+       rebuild: volume, box, poses, order and verdict.
+     - No solid, mesh, motion file or drawing from the package is stored or
+       served unless signed as below, except as an unverified preview until the
+       engine has rebuilt the package's parts or a trusted signer's signature is
+       accepted. A preview is kept outside the store, served apart from the
+       store's routes after a format check and under a size cap, and never read
+       by a key, a verdict, a measured fact, a rebuild or a print. The package's
+       recipes and params are what the rebuild runs, and its text is kept as
+       text.
+     - An import's rebuilds share one limit on concurrent builds with every
+       other build, under a cap on parts, a total time budget for the import and
+       a limit on how many slots imports hold at once, so imports cannot starve
+       the builds people are waiting on.
+     - The engine computes every key itself: a part's leaf key from its recipe,
+       its params and the toolchain the rebuild ran on, and a kit's item key
+       from the item document as rebuilt, members and poses included. A key the
+       package states is never taken, and an import never overwrites an item
+       stored under the same key. An operator can retire a stored item, which is
+       how a bad one is recalled.
+     - This holds for the package import that exists today as well as for the
+       store, so the gap above closes rather than staying beside the store.
+     - Later, a signature may stand in for the rebuild. It must sign the digest
+       of every file together with its key and the toolchain, and each file is
+       hashed against the signed digest before it is accepted. The signers the
+       engine trusts come from the deployment's configuration, never from a
+       package. Withdrawing one is a change to that configuration, and the items
+       accepted on its signature are rebuilt or retired.
+   - *Shown by:* tests that
+     - an import whose files differ from its recipe's rebuild stores the
+       rebuild;
+     - a package whose recipe no longer builds is refused;
+     - a package's stated key, where it differs, gives way to the computed one;
+     - a package past the part cap or the time budget is refused;
+     - a signed file whose bytes differ from the signed digest is refused, and a
+       signature from a signer the configuration does not name counts for
+       nothing;
+     - a preview is served only from its own route;
+     - a preview past its cap or of a bad format is refused;
+     - a key, a verdict, a measured fact, a rebuild or a print never reads a
+       preview.
+   - *Rejected:* rebuilding only what enters the new store. Items imported the
+     way they are today would keep their author's word for volume and box.
+   - *Not covered:* what a preview does to the viewer that opens it. A preview
+     is the package's own bytes, so a file made to trip a viewer still reaches
+     whoever opens one. The format check and the size cap narrow that, and this
+     rule keeps such a file out of the store, its keys and verdicts, and every
+     print.
+3. **A supplied certificate is a hint, never a verdict.**
+   - *Threat:* a package or a caller says "these parts are clear" or "this order
+     works", and the store records it as measured.
+   - *Must be held by:*
+     - A supplied order, heading, clearance, box or depth decides only what the
+       engine checks, and in what order. Whether it holds is always measured,
+       and an order that binds ends the search without being taken on trust.
+     - The verdict that enters the store is measured again, never taken from the
+       process that ran the script, since a script that got past the first
+       sandbox layer could otherwise write its own verdict.
+     - That measurement runs in a fresh sandboxed child, after everything the
+       build started has been killed (rule 1), and where no item script runs
+       while it measures: a measuring container of its own, or a worker that
+       holds no other build until the measurement returns. A script running
+       beside it could otherwise reach its staging directory and forge its
+       answer. It never runs in the API, so the kernel stays inside the
+       execution layer as ADR-0003 requires.
+     - The API sends it the solid's bytes from the API's own copy, in the
+       request, so the measuring side never mounts that copy. The child returns
+       the verdict and the meshes and motion file it wrote from that same solid
+       through a fresh staging directory, which the API takes by rule 1's single
+       copy. The verdict and what is served then describe one solid.
+     - Ordinary builds keep measuring in the process that ran them.
+   - *Shown by:* tests that
+     - a package whose certificate says its parts are clear while its solids
+       overlap is stored with the overlap;
+     - a stored verdict comes from a process that ran no item script, measured
+       where no item script was running;
+     - the stored meshes come from the solid the verdict was measured on.
+   - *Rejected:* keeping the verdict of the process that ran the script. The
+     store's trust would then rest on the first sandbox layer alone.
+   - *Not covered:* whether the stored solid is the recipe's. For a build whose
+     script got past the first layer it is what that script wrote, and the
+     verdict is true of it; matching the recipe rests on the sandbox.
+4. **No mesh, hull or declared envelope decides that two parts are free.**
+   - *Threat:* a bound says two parts miss when their solids touch, and a kit
+     passes its check but prints fused or cannot be put together.
+   - *Must be held by:*
+     - "Free" is decided by the exact check on the solids, or by a shortcut
+       whose bound encloses the solid by construction.
+     - A bound that can fall short may only send a pair on to the exact check.
+       That covers a mesh, a hull, a declared envelope, and any bound that rests
+       on the kernel's search over a surface.
+     - A part with no enclosing bound gets no shortcut: its pairs are measured,
+       or the check stops and reports the part unchecked; it is never called
+       free.
+     - Before the store relies on them, the heading spheres and the sweep
+       prefilter are moved onto enclosing bounds, each from a failing test, and
+       so is the reach of the bore test along its axis. So is any other step
+       that sizes the search from the kernel's box, such as how far the walk
+       looks past a contact, unless a test shows it cannot decide "free".
+   - *Shown by:* a test that stubs the kernel's box to stop short of a free-form
+     face, and finds that a part touching that face is not called free on any
+     heading, sweep or bore, however far the walk looks. The test stubs the box
+     because a real kernel stops short on some machines and not others. A second
+     test gives a part no enclosing bound and finds its pairs measured, or the
+     check stopped with the part reported unchecked, never free.
+
+## Consequences
+
+- Importing runs each received recipe in the sandbox on arrival, where today
+  only the static gate reads it. It gets slower, by one sandboxed build per
+  part, and a package whose recipe no longer builds, or that is past the
+  import's caps, is refused rather than stored. This reaches the import that
+  exists today.
+- A package's solids, meshes, motion files and drawings are no longer stored
+  unless a trusted signer signed them; until the engine rebuilds them or a
+  trusted signer signs them, they are at most an unverified preview kept outside
+  the store.
+- Each item entering the store costs one more process, to measure its verdict
+  away from every item script: either a measuring container beside the worker,
+  or the worker's build slots held for the measurement while it runs.
+- Killing everything a build started, and keeping the measurement away from item
+  scripts, may need privileges the worker does not have today, or a container
+  per run: a change to the container layer of ADR-0003.
+- The worker loses everything on the data volume but staging. Anything that
+  needs the rest reads it through the API.
+- A part that no enclosing bound covers loses the shortcuts: its pairs are
+  measured exactly, or the check stops and reports it unchecked.
+- Work produced outside the engine stays out of the store until the engine
+  rebuilds it or a trusted signer signs it.
+- The four rules are a security boundary in the sense of ADR-0003: loosening one
+  is a security decision, not a convenience patch.

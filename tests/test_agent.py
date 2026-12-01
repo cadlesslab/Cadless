@@ -1242,6 +1242,101 @@ def test_an_escalated_result_is_still_the_builds_summary():
     assert "ask_clarification" in summary["agent_note"]
 
 
+def _busy_then_retry():
+    return ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "one"}),
+            _tool_turn(tool_use_id="tu-2", name="generate_model", tool_input={"spec": "two"}),
+            _text_turn("never reached"),
+        ]
+    )
+
+
+def test_a_build_the_worker_could_not_take_ends_the_turn():
+    """Retrying would only queue for the same busy worker, so the loop stops and
+    says why rather than handing the model another go."""
+    pipeline = FailingPipeline(stage="unavailable", attempts=1)
+    agent = Agent(provider=_busy_then_retry(), model="fake-model")
+
+    result = agent.run_turn(user_text="make it", context=_context(pipeline=pipeline))
+
+    assert len(pipeline.calls) == 1
+    assert result.blocks[-1].kind == "text"
+    assert "No result came back from the build service" in (result.blocks[-1].text or "")
+
+
+def test_a_streamed_turn_ends_on_a_build_the_worker_could_not_take():
+    pipeline = FailingPipeline(stage="unavailable", attempts=1)
+    agent = Agent(provider=_busy_then_retry(), model="fake-model")
+
+    events = list(agent.stream_turn(user_text="make it", context=_context(pipeline=pipeline)))
+
+    assert len(pipeline.calls) == 1
+    said = "".join(e.data.get("text", "") for e in events if e.kind == "text_delta")
+    assert "No result came back from the build service" in said
+    result = next(e for e in events if e.kind == "turn_end").data["result"]
+    assert "No result came back from the build service" in (result.blocks[-1].text or "")
+
+
+def _two_builds_in_one_turn():
+    from cadless.llm.types import ContentBlock
+
+    chunks = [StreamChunk(StreamEvent.TURN_START)]
+    for tool_use_id, spec in (("tu-1", "one"), ("tu-2", "two")):
+        tool_input = {"spec": spec}
+        block = ContentBlock.of_tool_use(id=tool_use_id, name="generate_model", input=tool_input)
+        chunks.append(
+            StreamChunk(
+                StreamEvent.TOOL_USE_STOP,
+                {"id": tool_use_id, "name": "generate_model", "input": tool_input, "block": block},
+            )
+        )
+    return [
+        *chunks,
+        StreamChunk(StreamEvent.TURN_DELTA, {"stop_reason": "tool_use"}),
+        StreamChunk(StreamEvent.USAGE, {"input_tokens": 10, "output_tokens": 5}),
+        StreamChunk(StreamEvent.TURN_STOP),
+    ]
+
+
+def test_a_build_left_in_the_batch_is_not_run_after_one_came_back_empty():
+    # Each would wait on the same service for its whole clock before ending the
+    # turn anyway.
+    pipeline = FailingPipeline(stage="unavailable", attempts=1)
+    agent = Agent(provider=ScriptedProvider([_two_builds_in_one_turn()]), model="fake-model")
+
+    result = agent.run_turn(user_text="make two", context=_context(pipeline=pipeline))
+
+    assert len(pipeline.calls) == 1
+    second = [b for b in result.blocks if b.kind == "tool_result"][1]
+    assert (second.content or "").startswith("Not run")
+
+
+def test_a_streamed_build_left_in_the_batch_is_not_run_after_one_came_back_empty():
+    pipeline = FailingPipeline(stage="unavailable", attempts=1)
+    agent = Agent(provider=ScriptedProvider([_two_builds_in_one_turn()]), model="fake-model")
+
+    events = list(agent.stream_turn(user_text="make two", context=_context(pipeline=pipeline)))
+
+    assert len(pipeline.calls) == 1
+    results = [e.data for e in events if e.kind == "tool_result"]
+    assert [r["error"] for r in results][1] == "not run"
+
+
+def test_a_build_the_worker_could_not_take_is_never_escalated():
+    from cadless.llm.types import ContentBlock
+
+    agent = Agent(provider=ScriptedProvider([]), model="fake-model")
+    block = ContentBlock.of_tool_result(tool_use_id="tu-1", content='{"ok": false}')
+    stage_failures = {"unavailable": 5}
+
+    out = agent._escalate_on_repeated_stage(
+        block, {"ok": False, "last_stage": "unavailable"}, stage_failures
+    )
+
+    assert "ask_clarification" not in (out.content or "")
+
+
 def test_distinct_failing_stages_do_not_escalate():
     """Failures at DIFFERENT stages are not a convergence cycle — no escalation."""
     provider = ScriptedProvider(
@@ -1470,6 +1565,42 @@ def test_a_parameter_edit_carries_the_rebuild_s_part_names(monkeypatch):
     out = agent_mod._default_reparametrize("params = {'size': 10}\nresult = 1\n", {"size": 20})
 
     assert agent_mod._reparam_summary(out)["parts"] == parts
+
+
+def test_a_parameter_edit_the_worker_could_not_take_says_so(monkeypatch):
+    from cadless import agent as agent_mod
+    from cadless.worker import ExecResult
+
+    busy = ExecResult(ok=False, unavailable=True, error="every build slot stayed busy for 30s")
+    monkeypatch.setattr("cadless.pipeline.run_code", lambda code, **_kwargs: busy)
+
+    out = agent_mod._default_reparametrize("params = {'size': 10}\nresult = 1\n", {"size": 20})
+
+    assert agent_mod._reparam_summary(out)["last_stage"] == "unavailable"
+
+
+def test_a_turn_ends_on_a_parameter_edit_the_worker_could_not_take():
+    calls: list[dict] = []
+
+    def busy_reparametrize(code: str, params: dict) -> dict:
+        calls.append(params)
+        return {"ok": False, "error": "every build slot stayed busy", "last_stage": "unavailable"}
+
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="set_parameters", tool_input={"params": {"a": 1}}),
+            _tool_turn(tool_use_id="tu-2", name="set_parameters", tool_input={"params": {"a": 2}}),
+            _text_turn("never reached"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+
+    result = agent.run_turn(
+        user_text="make it 20", context=_context(reparametrize=busy_reparametrize)
+    )
+
+    assert calls == [{"a": 1}]
+    assert "No result came back from the build service" in (result.blocks[-1].text or "")
 
 
 def _spec():

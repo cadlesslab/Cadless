@@ -4,8 +4,9 @@ A printer does not read STL. Between the mesh this project exports and the job
 the device runs sits a slicer, and this module is the whole of that step: find
 the binary, run it over a file, and report what came back. What machine it is
 being run for lives in :mod:`cadless.printer_profile`, and whether the model
-fits that machine in :mod:`cadless.print_fit` -- both are answered before
-anything here starts, and neither needs a subprocess.
+fits that machine in :mod:`cadless.print_fit`, or for a model in parts in
+:mod:`cadless.print_plate` -- all answered before anything here starts, and none
+needs a subprocess.
 
 The slicer is a separate process rather than a library, which is what keeps its
 licence its own. It is expected to be on ``PATH`` -- the API image installs it,
@@ -114,6 +115,7 @@ def build_command(
     *,
     fit_to: BuildVolume | None = None,
     rotate_degrees: float = 0.0,
+    arrange: bool = True,
 ) -> list[str]:
     """The argument vector, as a list so nothing goes through a shell.
 
@@ -141,6 +143,9 @@ def build_command(
     bed: ``--rotate 90 --scale-to-fit 200,190,195`` puts extruding moves across
     106.42 x 189.55 mm, which is that box turned and scaled by 11.875%, not by
     the 12.5% an unrotated fit would give.
+
+    ``arrange=False`` keeps every object where the input file put it, for a
+    plate whose layout was decided and checked before the slicer was asked.
     """
     argv = [binary, "--export-gcode", "--output", out_path]
     for key, value in profile.items():
@@ -152,6 +157,8 @@ def build_command(
             "--scale-to-fit",
             f"{fmt(fit_to.width)},{fmt(fit_to.depth)},{fmt(fit_to.height)}",
         ]
+    if not arrange:
+        argv.append("--dont-arrange")
     argv.append(mesh_path)
     return argv
 
@@ -318,6 +325,7 @@ def slice_mesh(
     profile: dict[str, str] | None = None,
     fit_to: BuildVolume | None = None,
     rotate_degrees: float = 0.0,
+    arrange: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> SliceOutcome:
     """Slice ``mesh_path`` into ``out_path``.
@@ -347,6 +355,7 @@ def slice_mesh(
         profile or DEFAULT_PROFILE,
         fit_to=fit_to,
         rotate_degrees=rotate_degrees,
+        arrange=arrange,
     )
     try:
         done = subprocess.run(  # noqa: S603 - argv built here; never a shell string
