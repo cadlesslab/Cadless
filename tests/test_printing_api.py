@@ -14,6 +14,7 @@ scoped store, which is what stops one person printing another's model.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import zipfile
 from pathlib import Path
@@ -25,6 +26,8 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.routers import printing as printing_routes
 from cadless import print_fit, printer_profile, printing, slicing, user_settings
+from cadless.catalog.ledger import Ledger
+from cadless.catalog.loader import load_house
 from cadless.config import settings
 from cadless.identity import Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
@@ -1205,6 +1208,143 @@ class TestAModelInParts:
         assert response.status_code == 409
         assert "changed since it was sliced" in response.json()["detail"]
         assert sent == []
+
+
+def _cut_before(store, version_id) -> None:
+    """A job on disk, newer than every part: one a slice before this check left."""
+    pieces = _pieces(store, version_id)
+    gcode = pieces[0].parent / printing_routes.GCODE_NAME
+    gcode.write_bytes(b"G28\n")
+    for piece in pieces:
+        os.utime(piece, (1000, 1000))
+    os.utime(gcode, (2000, 2000))
+
+
+def _catalog_step(store, root: Path, stl: int, glb: int, names: list[str] | None) -> int:
+    """Load a catalog item of one step holding ``stl`` STL and ``glb`` glb files,
+    through the loader, and return its version's id."""
+    house = root / "parts-item"
+    (house / "steps").mkdir(parents=True)
+    (house / "artifacts").mkdir()
+    (house / "steps" / "01.py").write_text("result = 1\n")
+    artifacts = {}
+    for kind, count in (("stl", stl), ("glb", glb)):
+        for n in range(count):
+            rel = f"artifacts/{kind}{n}.{kind}"
+            if kind == "stl":
+                box_stl(house / rel, (n * 100.0, 0.0, 0.0), (40, 30, 20))
+            else:
+                (house / rel).write_bytes(b"glb")
+            artifacts[kind if n == 0 else f"{kind}:{n}"] = rel
+    step = {"index": 1, "instruction": "parts", "code": "steps/01.py", "artifacts": artifacts}
+    if names is not None:
+        step["parts"] = names
+    (house / "manifest.json").write_text(
+        json.dumps({"id": "parts-item", "name": "Parts", "steps": [step]})
+    )
+
+    async def go():
+        await store.init()
+        project_id = await load_house(store, Ledger(root / "ledger.json"), house)
+        (version,) = await store.list_versions(project_id)
+        return version.id
+
+    return asyncio.run(go())
+
+
+class TestEveryPartOrNone:
+    """A version whose parts are not one STL file each is not printed at all.
+
+    Its record and its files can disagree. A clone that lost an STL file kept
+    every part's name and only the files it found, and a package can carry
+    fewer STL files than its other files hold parts.
+    """
+
+    def _three_parts_two_files(self, store):
+        # What such a clone left: three parts named, the lost part's file not copied.
+        return _version_in_pieces(
+            store, [(80, 60, 30), (50, 40, 10)], names=["base", "lid", "hinge"]
+        )
+
+    def test_a_clone_that_lost_a_part_file_is_not_sliced(self, client, store, monkeypatch):
+        version_id = self._three_parts_two_files(store)
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 409
+        assert "only 2 of them" in response.json()["detail"]
+
+    def test_a_job_cut_from_it_earlier_is_not_downloaded(self, client, store):
+        version_id = self._three_parts_two_files(store)
+        _cut_before(store, version_id)
+
+        response = client.get(f"/printing/versions/{version_id}/gcode")
+
+        assert response.status_code == 409
+        assert "only 2 of them" in response.json()["detail"]
+
+    def test_a_job_cut_from_it_earlier_is_not_sent(self, client, store, monkeypatch):
+        version_id = self._three_parts_two_files(store)
+        _cut_before(store, version_id)
+        _configure()
+        sent = []
+        monkeypatch.setattr(
+            printing,
+            "send_gcode",
+            lambda *a, **k: sent.append(1) or printing.PrintOutcome(True, "sent"),
+        )
+
+        response = client.post(f"/printing/versions/{version_id}/send")
+
+        assert response.status_code == 409
+        assert "only 2 of them" in response.json()["detail"]
+        assert sent == []
+
+    def test_one_file_for_a_model_recorded_in_parts_is_not_printed_as_the_model(
+        self, client, store, monkeypatch
+    ):
+        version_id = _version_in_pieces(store, [(80, 60, 30)], names=["base", "lid"])
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 409
+        assert "only 1 of them has" in response.json()["detail"]
+
+    def test_more_files_than_the_record_names_is_refused_too(self, client, store, monkeypatch):
+        """Which files are the parts cannot be told, so none of them is printed."""
+        version_id = _version_in_pieces(
+            store, [(80, 60, 30), (50, 40, 10), (30, 30, 10)], names=["base", "lid"]
+        )
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 409
+        assert "cannot be told" in response.json()["detail"]
+
+    def test_a_package_step_with_fewer_stl_files_than_parts_is_not_sliced(
+        self, client, store, tmp_path, monkeypatch
+    ):
+        """Unnamed, as every bundled step is: only its other files count its parts."""
+        version_id = _catalog_step(store, tmp_path / "cat", stl=2, glb=3, names=None)
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 409
+        assert "only 2 of them" in response.json()["detail"]
+
+    def test_a_package_step_with_a_file_of_each_kind_per_part_still_slices(
+        self, client, store, tmp_path, monkeypatch
+    ):
+        version_id = _catalog_step(store, tmp_path / "cat", stl=3, glb=3, names=None)
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 200 and response.json()["ok"] is True
 
 
 def test_a_model_in_one_piece_still_slices(client, version_with_stl, monkeypatch):

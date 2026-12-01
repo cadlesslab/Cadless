@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.deps import get_store
 from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
+from cadless.artifact_kinds import parts_held
 from cadless.assembly_check import part_labels
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -119,7 +120,8 @@ def _saved_address() -> str:
 
 
 async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
-    """The version's STL paths in part order, or a 404. Also the ownership gate.
+    """The version's STL paths in part order, or a 404, or a 409 when they are not
+    one per part. Also the ownership gate.
 
     Every part or none. A model held in several parts prints as one plate of
     them, and a plate missing one would be a fragment of something somebody
@@ -127,16 +129,49 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
     filament went into the wrong set of shapes. Declining is what makes that a
     sentence somebody reads instead.
     """
-    pieces = sorted(
-        (a for a in await store.list_artifacts(version_id) if a.kind == "stl"),
-        key=lambda a: a.part,
-    )
+    artifacts = await store.list_artifacts(version_id)
+    pieces = sorted((a for a in artifacts if a.kind == "stl"), key=lambda a: a.part)
     if not pieces or not all(os.path.exists(a.path) for a in pieces):
         raise HTTPException(
             status_code=404,
             detail="This version has no STL to print. Re-run it to export one.",
         )
+    why = _not_one_file_per_part(await store.get_version(version_id), artifacts, len(pieces))
+    if why is not None:
+        raise HTTPException(status_code=409, detail=why)
     return [a.path for a in pieces]
+
+
+def _not_one_file_per_part(
+    version: ScriptVersion | None, artifacts: list, files: int
+) -> str | None:
+    """Why the version's ``files`` STL files are not one per part, or ``None``.
+
+    Checking that each listed file exists cannot see a part that has no file
+    listed at all, so the parts are counted from everything that records them.
+    The record and the files can disagree -- a clone that lost an STL file kept
+    every part's name, and a package can carry fewer STL files than its other
+    files hold parts -- and either way, what the files would print is not the
+    model.
+    """
+    names = version.parts if version is not None else None
+    named = len(names) if names else None
+    held = parts_held(names, [a.kind for a in artifacts])
+    if files < held:
+        return (
+            f"This model is in {held} parts, but only {files} of them "
+            f"{'has' if files == 1 else 'have'} an STL file, "
+            "so none of it is printed: a plate without the others would print an "
+            "incomplete set."
+        )
+    if named is not None and named < files:
+        # Fewer names than files: which files are the parts cannot be told. More
+        # names than files is the case above, since the names count towards held.
+        return (
+            f"This model's record names {named} parts, but it has {files} STL files, "
+            "so which of them are its parts cannot be told and none is printed."
+        )
+    return None
 
 
 def _gcode_for(pieces: list[str], saved: dict | None = None) -> str:

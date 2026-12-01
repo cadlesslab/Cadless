@@ -12,3 +12,18 @@ PART_KINDS = ("step", "glb", "stl", "obj")
 #: file for the whole build, not one per part, so the per-part naming does not
 #: describe it.
 ASSEMBLY_FILES = {"assembly_glb": "assembly.glb", "assembly_step": "assembly.step"}
+
+
+def parts_held(names: list | None, kinds: list[str]) -> int:
+    """How many parts a version holds, given its build's part names and the kind
+    of each file it has.
+
+    Counted from everything that records a part -- the names, and the files of
+    each part kind, which a build writes one per part -- because a part with no
+    file of some kind cannot be seen from that kind's files alone.
+    """
+    counts: dict[str, int] = {}
+    for kind in kinds:
+        if kind in PART_KINDS:
+            counts[kind] = counts.get(kind, 0) + 1
+    return max([len(names or ()), *counts.values()])
