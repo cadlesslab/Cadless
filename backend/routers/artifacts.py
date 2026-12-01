@@ -9,6 +9,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 
 from backend.deps import get_store
+from cadless.artifact_kinds import PART_KINDS
 from cadless.exporters import ASSEMBLY_FILES
 from cadless.scoped_store import ScopedStore
 
@@ -59,6 +60,24 @@ async def _resolve(store: ScopedStore, version_id: int, kind: str) -> str:
 
 
 async def _download(version_id: int, kind: str, store: ScopedStore) -> FileResponse:
+    """The version's one file of ``kind``.
+
+    A part kind held in several pieces is refused rather than served: any one
+    piece, handed back as the model, would be a fragment with nothing to say it
+    is one. The refusal names where each piece is instead.
+    """
+    if kind in PART_KINDS:
+        parts = sorted(a.part for a in await store.list_artifacts(version_id) if a.kind == kind)
+        if len(parts) > 1:
+            listed = f"{', '.join(str(part) for part in parts[:-1])} and {parts[-1]}"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This model is in {len(parts)} pieces, so no one {kind} file holds it. "
+                    f"Download each piece by its number: /versions/{version_id}/artifacts/"
+                    f"{kind}/{listed}."
+                ),
+            )
     path = await _resolve(store, version_id, kind)
     return _serve(path, kind, f"model_{version_id}.{kind}")
 

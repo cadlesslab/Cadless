@@ -110,6 +110,23 @@ def test_downloading_another_persons_geometry_is_a_404(hosted):
     assert theirs.status_code == 404
 
 
+def test_another_persons_model_in_several_pieces_is_a_404_not_a_count_of_them(hosted, tmp_path):
+    """The refusal that counts a model's pieces is its owner's to read.
+
+    Answered to anyone, it would say the version exists and how many pieces it
+    has, where every other read of it says not found.
+    """
+    client, (_a, a_version, _b, _s) = hosted
+    second = tmp_path / "a-1.step"
+    second.write_text("more a-geometry")
+    run(client.app.state.store.add_artifact(a_version, "step", str(second), owner="user-a"))
+    mine = client.get(f"/versions/{a_version}/artifacts/step", headers=_as(client, "user-a"))
+    assert mine.status_code == 409
+
+    theirs = client.get(f"/versions/{a_version}/artifacts/step", headers=_as(client, "user-b"))
+    assert theirs.status_code == 404
+
+
 def test_downloading_a_named_piece_of_another_persons_geometry_is_a_404(hosted):
     """The same bytes, reached by the route that names a piece.
 

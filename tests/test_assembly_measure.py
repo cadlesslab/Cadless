@@ -26,6 +26,7 @@ from build123d import (
     Plane,
     Pos,
     Rectangle,
+    RegularPolygon,
     Rot,
     Solid,
     Sphere,
@@ -437,7 +438,7 @@ def _spline_plate():
 
 
 def _vase():
-    """A solid turned about an axis from a spline: a surface no closed form bounds."""
+    """A solid turned about an axis from a spline, a face no control points of its own bound."""
     profile = Plane.XZ * (
         Spline((5, 0), (9, 6), (4, 12))
         + Line((4, 12), (0, 12))
@@ -445,6 +446,63 @@ def _vase():
         + Line((0, 0), (5, 0))
     )
     return revolve(make_face(profile))
+
+
+def _offset_sketch_plate():
+    """A plate drawn round a spline and offset a millimetre: its curved sides run along offset curves."""
+    from build123d import BuildLine, BuildSketch, offset
+
+    with BuildSketch() as sketch:
+        with BuildLine():
+            Spline((0, 0), (5, 4), (10, 0))
+            Line((10, 0), (0, 0))
+        make_face()
+        offset(amount=1)
+    return extrude(sketch.sketch, 5)
+
+
+def _chamfered_nut():
+    """A hexagon cut by a cone: each flat meets the cone along an arc of a hyperbola."""
+    hexagon = extrude(RegularPolygon(10, 6), 8)
+    return hexagon & Pos(0, 0, -2) * Cone(14, 6, 12, align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+
+def _conic_plate(conic, first, last):
+    """A plate whose curved side is the arc of ``conic`` between two parameters."""
+    from build123d import Edge, Wire
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+
+    side = Edge(BRepBuilderAPI_MakeEdge(conic, first, last).Edge())
+    start, end = side.position_at(0), side.position_at(1)
+    return extrude(Face(Wire([side, Edge.make_line(end, start)])), 3)
+
+
+def _parabolic_plate():
+    """A plate whose curved side is an arc of a parabola."""
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Parab, gp_Pnt
+
+    frame = gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1), gp_Dir(0, 1, 0))
+    return _conic_plate(gp_Parab(frame, 2.0), -6.0, 6.0)
+
+
+def _hyperbolic_plate():
+    """A plate whose curved side is an arc of a hyperbola."""
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Hypr, gp_Pnt
+
+    frame = gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0))
+    return _conic_plate(gp_Hypr(frame, 4.0, 2.0), -1.2, 1.2)
+
+
+def _offset_patch():
+    """A face offset thirty millimetres up from a Bezier patch, kept as an offset surface."""
+    from build123d import Face
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.Geom import Geom_OffsetSurface
+
+    patch = _raised_patch()
+    offset = Geom_OffsetSurface(BRep_Tool.Surface_s(patch.wrapped), -30.0)
+    return Face(BRepBuilderAPI_MakeFace(offset, 1e-7).Face())
 
 
 def _loft():
@@ -499,7 +557,33 @@ _HELD = {
     "a loft": lambda: Pos(-30, 12, 5) * Rot(15, 0, 40) * _loft(),
     "a raised Bezier patch": lambda: Pos(8, -4, 3) * Rot(0, 30, 0) * _raised_patch(),
     "a free-form ball": lambda: _as_nurbs(Sphere(6)),
+    # Tilted off every axis and moved well off the origin, so a bound that read
+    # the axis of turning wrongly, or not where the part is placed, leaves some
+    # of the bulge outside it.
+    "a turned free-form face": lambda: Pos(60, -40, 7) * Rot(30, 50, 10) * _vase(),
+    # The patch's middle stands three millimetres up under a control point at
+    # twelve, and offset thirty up it stands at thirty-three: past the offset
+    # face's edges, which reach thirty, and past the patch's control points
+    # grown by any less than seven tenths of the offset.
+    "a face offset from a Bezier patch": lambda: _offset_patch(),
+    "a face offset from a Bezier patch, moved and tilted": lambda: (
+        Pos(-25, 15, 40) * Rot(35, -20, 50) * _offset_patch()
+    ),
+    "a plate with offset sides": lambda: Pos(5, 9, -3) * Rot(25, 40, 15) * _offset_sketch_plate(),
+    "a chamfered nut": lambda: Pos(30, -20, 9) * Rot(25, 40, 15) * _chamfered_nut(),
+    "a plate with a parabolic side": lambda: Pos(-7, 3, 2) * Rot(25, 40, 15) * _parabolic_plate(),
+    "a plate with a hyperbolic side": lambda: Pos(4, -6, 1) * Rot(25, 40, 15) * _hyperbolic_plate(),
 }
+
+
+def _sticks_out(box, part):
+    """How far the most outlying point of ``part``'s mesh lies past ``box``; at most zero when held."""
+    low = box.Get()
+    return max(
+        max(low[axis] - value, value - low[axis + 3])
+        for point in part.tessellate(0.05)[0]
+        for axis, value in enumerate((point.X, point.Y, point.Z))
+    )
 
 
 @pytest.mark.parametrize("name", sorted(_HELD))
@@ -507,10 +591,7 @@ def test_the_box_that_settles_a_pair_holds_every_point_of_the_part(name):
     import cadless.assembly_measure as module
 
     part = _HELD[name]()
-    low = module._enclosing_box(part.wrapped).Get()
-    for point in part.tessellate(0.05)[0]:
-        for axis, value in enumerate((point.X, point.Y, point.Z)):
-            assert low[axis] <= value <= low[axis + 3]
+    assert _sticks_out(module._enclosing_box(part.wrapped), part) <= 0.0
 
 
 def test_far_pairs_of_curved_and_free_form_parts_need_no_probe():
@@ -525,10 +606,13 @@ def test_far_pairs_of_curved_and_free_form_parts_need_no_probe():
     assert len(m.gaps) == 6
 
 
-def test_a_part_with_a_surface_no_closed_form_bounds_is_measured_by_the_kernel(pair_probes):
-    m = measure_assembly([_vase(), Pos(60, 0, 0) * Box(10, 10, 10)], probe_budget=2)
-    assert pair_probes == {"shared": 1, "distance": 1}
-    assert _pairs_line(m) == []
+def test_a_free_form_edge_is_bounded_by_its_control_points():
+    # By its control points, not by the mesh or a search over the curve: the
+    # plate's free-form edge reaches up towards a control point at fifteen, and
+    # the box reaches that point whatever the kernel's searches find.
+    import cadless.assembly_measure as module
+
+    assert module._enclosing_box(_bezier_plate().wrapped).Get()[4] >= 15.0
 
 
 def test_a_face_with_no_edge_leaves_the_shape_without_a_box():
@@ -543,16 +627,16 @@ def test_a_face_with_no_edge_leaves_the_shape_without_a_box():
     assert module._enclosing_box(both) is None
 
 
-def test_an_edge_of_a_kind_with_no_bound_here_leaves_the_shape_without_a_box():
-    # An arc of a parabola is neither straight, nor a circle or an ellipse, nor
-    # drawn from control points, and it bulges past the cube beside it.
+def test_an_edge_that_runs_on_without_end_leaves_the_shape_without_a_box():
+    # A straight edge with no ends runs on for ever, so nothing drawn from the
+    # cube beside it bounds the two together.
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-    from OCP.gp import gp_Ax2, gp_Parab
+    from OCP.gp import gp_Lin
 
     import cadless.assembly_measure as module
 
-    arc = BRepBuilderAPI_MakeEdge(gp_Parab(gp_Ax2(), 5.0), -30.0, 30.0).Edge()
-    assert module._enclosing_box(_together(Box(10, 10, 10).wrapped, arc)) is None
+    line = BRepBuilderAPI_MakeEdge(gp_Lin()).Edge()
+    assert module._enclosing_box(_together(Box(10, 10, 10).wrapped, line)) is None
 
 
 def test_a_shape_with_nothing_in_it_has_no_box():
@@ -605,15 +689,6 @@ def test_a_shape_loose_about_one_edge_gets_a_box_that_much_wider():
     cube = Box(10, 10, 10)
     ShapeFix_ShapeTolerance().SetTolerance(cube.edges()[0].wrapped, 0.5)
     assert module._enclosing_box(cube.wrapped).Get()[0] <= -5.5
-
-
-def test_the_box_the_sweeps_read_holds_a_free_form_edge_s_control_points():
-    # By its control points, as a free-form face is. The kernel bounds an edge by
-    # a search of the same kind, and nothing shows it cannot stop short as a
-    # face's did.
-    import cadless.assembly_measure as module
-
-    assert module._box_of(_bezier_plate().wrapped).Get()[4] >= 15.0
 
 
 def test_a_part_with_nothing_in_it_is_reported_rather_than_raised():
@@ -1482,6 +1557,64 @@ def test_a_pin_inside_a_bore_is_settled_by_the_bore_alone():
     assert m.order is not None
 
 
+def test_the_bore_test_spans_each_part_by_the_box_that_holds_it_for_certain(monkeypatch):
+    # The rod that proves a pin inside its bore runs the length the boxes span
+    # along the axis, so a box short of an end leaves that end unchecked.
+    import cadless.assembly_measure as module
+
+    spanned = []
+    real = module._one_inside_the_other
+
+    def recorded(parts, boxes, first, second, line, budget):
+        spanned.append(dict(boxes))
+        return real(parts, boxes, first, second, line, budget)
+
+    monkeypatch.setattr(module, "_one_inside_the_other", recorded)
+    parts = [_as_nurbs(Cylinder(5, 40)), _block_with_curved_skin()]
+    scene = module._Scene(parts)
+    scene.nested(0, 1, Vector(0, 0, 1), module._Budget(10**6, 600.0))
+    assert spanned
+    assert all(boxes[index] is scene.box(index) for boxes in spanned for index in boxes)
+
+
+def test_a_thin_slanted_prism_keeps_its_sweep():
+    # The tilted cylinder's end disc swept aslant makes a thin leaning prism,
+    # which the kernel's test for a solid turned inside out reads as one. The
+    # prism is built the right way out, so its box asks nothing of that test, and
+    # the sweep is kept rather than left to the walk.
+    import cadless.assembly_measure as module
+
+    slanted = Rot(10, 20, 0) * Cylinder(5, 12)
+    assert module._sweep_pieces(slanted, Vector(1, 2, 0).normalized(), 20.0) is not None
+
+
+def test_a_sweep_s_pieces_are_each_boxed_round_the_prism_whatever_the_kernel_s_search_gives(
+    monkeypatch,
+):
+    # A piece is skipped when its box misses the other part's, so its box has to
+    # hold it. Here the kernel's search for a box stops a millimetre short of
+    # every shape it is asked about.
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    import cadless.assembly_measure as module
+
+    real = BRepBndLib.AddOptimal_s
+
+    def short(shape, box, *flags):
+        found = Bnd_Box()
+        real(shape, found, *flags)
+        if not found.IsVoid():
+            corners = list(found.Get())
+            corners[0] = min(corners[0] + 1.0, corners[3])
+            box.Update(*corners)
+
+    monkeypatch.setattr(BRepBndLib, "AddOptimal_s", staticmethod(short))
+    slanted = Rot(10, 20, 0) * Cylinder(5, 12)
+    pieces = module._sweep_pieces(slanted, Vector(1, 2, 0).normalized(), 20.0)
+    assert max(_sticks_out(box, Solid(prism)) for prism, box in pieces) <= 0.0
+
+
 def test_a_pin_with_a_head_wider_than_its_bore_is_not_settled_by_the_bore():
     # The head reaches past the bore's radius, so the pin is not inside the bore
     # and the bore must not answer for it: pushed further in, the head meets the
@@ -1557,17 +1690,22 @@ def test_a_bore_whose_floor_the_distance_misses_does_not_settle_its_pin(monkeypa
     assert _rule([block, pin], 1, (0, 0, -1)) == BLOCKED
 
 
-def test_a_part_whose_box_cannot_be_taken_is_not_read_as_clear(monkeypatch):
-    # The channel rising meets the bar. With no box for the bar, the channel's own
-    # sweep cannot be checked against it, and that must not read as nothing met.
+def test_a_part_no_box_holds_for_certain_stops_the_order_search(monkeypatch):
+    # The channel rising meets the bar. With no box that holds the bar, no sphere
+    # about it can say a heading misses it, and the box the bar gives of itself
+    # is not one to prune by.
     import cadless.assembly_measure as module
 
     channel, bar = _channel_and_bar()
-    real = module._box_of
+    real = module._enclosing_box
     monkeypatch.setattr(
-        module, "_box_of", lambda shape: None if shape is bar.wrapped else real(shape)
+        module, "_enclosing_box", lambda shape: None if shape is bar.wrapped else real(shape)
     )
-    assert _rule([channel, bar], 0, (0, 0, 1)) == BLOCKED
+    order, _, unchecked, _ = module._disassembly_order(
+        [channel, bar], module._Budget(10**6, 600.0), labels=["channel", "bar"]
+    )
+    assert order is None
+    assert unchecked == ["assembly order: nothing bounds bar for certain, so no heading was ruled"]
 
 
 def test_a_part_s_box_is_taken_once_however_many_headings_ask_for_it(monkeypatch):
@@ -1578,14 +1716,14 @@ def test_a_part_s_box_is_taken_once_however_many_headings_ask_for_it(monkeypatch
 
     pair = _caged()
     taken = {id(part.wrapped): 0 for part in pair}
-    real = module._box_of
+    real = module._enclosing_box
 
     def counted(shape):
         if id(shape) in taken:
             taken[id(shape)] += 1
         return real(shape)
 
-    monkeypatch.setattr(module, "_box_of", counted)
+    monkeypatch.setattr(module, "_enclosing_box", counted)
     measure_assembly(pair)
     assert set(taken.values()) == {1}
 
@@ -1602,17 +1740,40 @@ def test_a_box_short_of_a_free_form_solid_does_not_free_a_part_that_clashes(stop
     assert _rule([ball, block], 1, (0, 0, 1)) == BLOCKED
 
 
+def test_a_box_short_of_a_turned_free_form_face_does_not_free_a_part_that_clashes(
+    stopping_short_of,
+):
+    # The vase's bulge is turned from a spline, a face with no control points of
+    # its own to hold a box out to it, and its profile edge lies on the +X side:
+    # nothing stops a box that falls short on the -X side. The block slides
+    # through the bulge there, nine millimetres out where the box gives four.
+    import cadless.assembly_measure as module
+
+    vase = stopping_short_of(_vase(), -4.0)
+    block = Pos(-8.5, -30, 6) * Box(0.5, 0.5, 0.5)
+    assert module._shared_volume(vase, Pos(0, 30, 0) * block) > 0.1
+    assert _rule([vase, block], 1, (0, 1, 0)) == BLOCKED
+
+
 def test_a_sphere_about_a_box_short_of_a_free_form_solid_does_not_free_a_part_that_clashes(
     stopping_short_of,
 ):
     # A ball stretched sixteen times along X, reaching -240. The box it gives of
     # itself stops short of that tip, so a sphere about that box leaves the tip
     # outside, and a cube rising through the tip is never in that sphere's way.
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
     import cadless.assembly_measure as module
+
+    def kernel_box(part):
+        box = Bnd_Box()
+        BRepBndLib.AddOptimal_s(part.wrapped, box, False, False)
+        return box
 
     long = stopping_short_of(scale(Sphere(15), (16, 1, 1)), -237.5)
     cube = Pos(-239.8, 0, -20) * Box(1, 1, 1)
-    own = [*module._sphere(cube, None), *module._sphere(long, None)]
+    own = [*module._sphere(cube, kernel_box(cube)), *module._sphere(long, kernel_box(long))]
     assert module._travel_window(*own, (0.0, 0.0, 1.0)) is None
     assert module._shared_volume(long, Pos(0, 0, 20) * cube) > 0.1
     assert _rule([long, cube], 1, (0, 0, 1)) == BLOCKED
@@ -1764,6 +1925,20 @@ def test_a_part_that_cannot_be_swept_is_ruled_within_a_small_budget():
     m = measure_assembly(_curved_bar_in_a_channel(), probe_budget=60)
     assert m.unchecked == []
     assert m.order is not None
+
+
+def test_a_declared_order_with_a_part_no_box_holds_is_not_established(monkeypatch):
+    # The declared order is ruled with the same spheres the search prunes by, so a
+    # part no box holds stops it the same way, never ruled free by default.
+    import cadless.assembly_measure as module
+
+    channel, bar = _channel_and_bar()
+    real = module._enclosing_box
+    monkeypatch.setattr(
+        module, "_enclosing_box", lambda shape: None if shape is bar.wrapped else real(shape)
+    )
+    m = measure_assembly([channel, bar], order=[0, 1])
+    assert m.declared == {"binds": True, "outcome": "unreached"}
 
 
 def test_what_the_measurement_could_not_establish_names_the_parts():

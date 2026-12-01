@@ -158,17 +158,20 @@ def test_each_part_is_downloadable_by_its_number(client, store):
     assert len(seen) == 3
 
 
-def test_the_unnumbered_route_serves_the_first_part(client, store):
-    """The route that existed before parts did keeps its answer and its filename.
+def test_the_unnumbered_route_refuses_a_model_in_several_pieces(client, store):
+    """Never the first piece under the whole model's name.
 
-    Every caller of it predates the idea of a part, so it has to stay usable
-    without knowing about them.
+    Served, it would be a fragment downloaded as the model, with nothing to say
+    it is one. Refused, the answer says how many pieces there are and where each
+    one is.
     """
     vid = _seed_with_stl_parts(store, 3)
     r = client.get(f"/versions/{vid}/artifacts/stl")
-    assert r.status_code == 200
-    assert r.content == bytes([0]) * 84
-    assert f"model_{vid}.stl" in r.headers["content-disposition"]
+    assert r.status_code == 409
+    assert r.json()["detail"] == (
+        "This model is in 3 pieces, so no one stl file holds it. Download each "
+        f"piece by its number: /versions/{vid}/artifacts/stl/0, 1 and 2."
+    )
 
 
 def test_a_kind_with_no_media_type_is_refused_rather_than_served(client, store):
