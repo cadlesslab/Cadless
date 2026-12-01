@@ -73,6 +73,15 @@ port, bound to loopback.
    time through `app.state.slice_gate`. Moving it behind the worker, with the
    G-code returned rather than the socket opened there, is the stronger shape and
    is not what this does.
+
+   A version built in parts reaches the slicer as one plate, and the plate is
+   built in the `api` process first: `cadless/print_plate.py` reads each part's
+   mesh, lays the parts out and writes a 3MF. That reader is this repository's
+   own code, bounded by a triangle cap summed from the file sizes before anything
+   is read, and it refuses a file whose length disagrees with its header, so
+   what it parses is a fixed-size record array, viewed through numpy. It has no
+   rlimit or timeout of its own, so the cap is what bounds it. The plate lives in
+   a temporary directory and is built and sliced under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the
