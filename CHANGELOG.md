@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.9.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.8.0...backend-v1.9.0) (2026-12-01)
+
+
+### Features
+
+* cap how many builds a delegated worker is handed at once ([#119](https://github.com/cadlesslab/Cadless/issues/119)) ([caa2d63](https://github.com/cadlesslab/Cadless/commit/caa2d6313e6dfe5972e69c49984b3b33edf354a4))
+* print a multi-part version as one plate of its parts ([#118](https://github.com/cadlesslab/Cadless/issues/118)) ([d125eda](https://github.com/cadlesslab/Cadless/commit/d125eda92ae6829d345e2a713b048435727ae2ba))
+
+
+### Performance
+
+* mesh each distinct solid once and write a solid placed several times once ([#122](https://github.com/cadlesslab/Cadless/issues/122)) ([879de08](https://github.com/cadlesslab/Cadless/commit/879de08c0b94a1cce95bcb8c43d484173e2e81ae))
+
 ## [1.8.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.7.0...backend-v1.8.0) (2026-11-29)
 
 

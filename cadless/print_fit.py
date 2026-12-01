@@ -275,15 +275,15 @@ def split_sentence(offer: SplitOffer) -> str:
 
     It is written as a measure rather than an offer, which is what separates it
     from the scale offer beside it. Scaling is something the reader can accept
-    here and now; an assembly is not, because printing one is not supported and a
-    multi-part version is refused by the path that would slice it. Telling them
-    to go and ask for one would be routing them at a refusal.
+    here and now; splitting is not. Cutting a model into parts is a new build,
+    and a count worked out from one box promises nothing about how the parts of
+    that build would print.
 
     So it names no control and promises no outcome: it says how far past the bed
     this model is, in the unit the reader is about to think in anyway.
     """
     return (
         f"It would take an assembly of at least {offer.pieces} parts to fit. "
-        "Printing an assembly is not supported yet, so that is a measure of how "
-        "far past the build volume this is rather than a way to print it."
+        "This model was built in one piece, so that is a measure of how far past "
+        "the build volume this is rather than a way to print this version."
     )
