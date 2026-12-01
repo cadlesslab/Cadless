@@ -18,6 +18,7 @@ import {
   partOffsets,
   type Motion,
 } from "./assemblyMotion";
+import { drawnBox } from "./drawnBox";
 import { viewportStore } from "./viewportStore";
 
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
@@ -92,7 +93,7 @@ export function AssemblyPlayer({
     // Everything is measured assembled, so every part goes home first.
     rest(groups);
     if (!model) return;
-    const assembled = new THREE.Box3().setFromObject(model);
+    const assembled = drawnBox(model);
     if (assembled.isEmpty()) return;
 
     // Where nothing can say, motion is not reduced: the player still runs.

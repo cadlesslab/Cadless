@@ -20,6 +20,8 @@
  * one part a joint. */
 import * as THREE from "three";
 
+import { drawnBox } from "./drawnBox";
+
 export type Vec3 = [number, number, number];
 
 /** One part's share of a joint: the unit scene direction it moves along, and
@@ -413,7 +415,7 @@ export function apartBox(
 ): THREE.Box3 {
   const box = new THREE.Box3();
   groups.forEach((group, part) => {
-    const at = new THREE.Box3().setFromObject(group);
+    const at = drawnBox(group);
     const offset = offsets[part];
     if (offset) at.translate(new THREE.Vector3(...offset));
     box.union(at);

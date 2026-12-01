@@ -5,6 +5,7 @@ import { type RefObject, useEffect } from "react";
 import * as THREE from "three";
 
 import { applyAppearance } from "./appearance";
+import { drawnBox } from "./drawnBox";
 import { useViewport } from "./viewportStore";
 
 /** Image-based lighting from in-scene lightformers — no network/HDRI fetch. */
@@ -77,7 +78,7 @@ export function ModelBox({
   useEffect(() => {
     const g = modelRef.current;
     if (!g || g.children.length === 0) return;
-    onBox(new THREE.Box3().setFromObject(g));
+    onBox(drawnBox(g));
   }, [modelRef, onBox]);
   return null;
 }
@@ -85,10 +86,9 @@ export function ModelBox({
 /** Shadow-plane placement derived purely from the model's bounding box.
  *
  * No absolute size floor: model GLBs range from thousandths of a scene unit (a
- * small part, in metres) to tens of units (a house), and an oversized plane
- * pollutes the Bounds observe refit that runs on every canvas resize — the
- * camera then frames the plane, not the model, and the near plane lands beyond
- * the whole model (#16).
+ * small part, in metres) to tens of units (a house), and a floored plane
+ * dwarfs a small model: it was once framed in the model's place, with the near
+ * plane landing beyond the whole model (#16).
  *
  * `extent` is anywhere else the model will be drawn — an assembly fully taken
  * apart — and the plane spreads under it too, so a part that slid out sideways
