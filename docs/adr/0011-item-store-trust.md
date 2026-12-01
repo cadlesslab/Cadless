@@ -2,8 +2,13 @@
 
 ## Status
 
-Accepted. Extends [ADR-0003](./0003-three-layer-sandbox.md). No code holds these
-rules yet. They bind every change that writes, imports into or serves the store,
+Accepted. Extends [ADR-0003](./0003-three-layer-sandbox.md). The engine's worker
+holds rule 1, but its compose stack does not yet: a build there can still reach
+the API's own port over the network the two share. A build run in the API's own
+process, with no worker configured, holds none of rule 1, and neither does a
+worker given the data directory while `CADLESS_WORKER_STAGING_DIR` is unset,
+which the API warns of at startup. No code holds the other
+three rules yet. They bind every change that writes, imports into or serves the store,
 and rules 2 and 4 also bind code that exists today: the package import and the
 clearance shortcuts.
 
@@ -18,7 +23,7 @@ served to every project that uses the item. A wrong part in it is wrong
 everywhere at once, so the store needs rules of its own on top of the sandbox in
 ADR-0003.
 
-What the engine does today, before any such store exists:
+What the engine did when this was decided, before any such store existed:
 
 - **The worker can write everything on the data volume.** In the compose stack
   the worker's root filesystem is read-only, but the data volume is mounted
@@ -63,9 +68,16 @@ Every change that writes, imports into or serves the store keeps all four.
      - The worker service refuses an export directory that is not inside staging
        once its links are resolved.
      - When a build returns, on finishing or on its clock, every process it
-       started is killed with it, by a means a detached process cannot leave (a
-       per-run control group or process namespace, not a process group), so
-       nothing writes into staging afterwards.
+       started is killed with it, by a means a detached process cannot leave, so
+       nothing writes into staging afterwards. A process group is not such a
+       means. The worker is a child subreaper: whatever a build leaves orphaned
+       is reparented to the worker and stays among its descendants however it
+       detaches. It runs one build at a time, so every descendant it did not have
+       before a build is that build's, and it kills them before it answers. It
+       refuses being traced, so a build cannot reach into it to stop the kill,
+       and a worker that cannot stop everything takes no more builds. A per-run
+       control group or process namespace would hold too, but needs privileges
+       the worker does not have.
      - Only the API writes the store. It copies out of staging once, into a
        directory the worker never mounts, and everything after the copy reads
        that copy. It opens the run's directory without following a link and each
@@ -83,10 +95,11 @@ Every change that writes, imports into or serves the store keeps all four.
    - *Not covered:* the bytes a build writes into its own files. A script past
      the first layer chooses them, and the sandbox is what decides content. This
      rule keeps such a script from reaching anything else, and rebuilding the
-     item (rule 2) does not authenticate them either. Nor are runs in flight
-     kept apart from one another: such a script can write into another run's
-     staging directory, or call the worker service, while that run is going.
-     Keeping one run from another inside the worker is the sandbox's job too.
+     item (rule 2) does not authenticate them either. A worker runs one
+     build at a time and refuses another while it does, so no other run is in
+     flight beside a build on its worker. Runs on different workers that share a
+     staging volume are not kept apart: such a script can write into another
+     worker's run while it goes.
 2. **A leaf file enters the store only rebuilt by the engine, or signed.**
    - *Threat:* a package carries a solid or mesh that is not what its recipe
      builds: different geometry, a shape made to look clear of its neighbour, or
@@ -214,9 +227,11 @@ Every change that writes, imports into or serves the store keeps all four.
 - Each item entering the store costs one more process, to measure its verdict
   away from every item script: either a measuring container beside the worker,
   or the worker's build slots held for the measurement while it runs.
-- Killing everything a build started, and keeping the measurement away from item
-  scripts, may need privileges the worker does not have today, or a container
-  per run: a change to the container layer of ADR-0003.
+- Killing everything a build started needed no privileges: a child subreaper is
+  an ordinary process. What it costs is one build at a time on each worker.
+  Keeping the measurement away from item scripts may need privileges the worker
+  does not have, or a container per run: a change to the container layer of
+  ADR-0003.
 - The worker loses everything on the data volume but staging. Anything that
   needs the rest reads it through the API.
 - A part that no enclosing bound covers loses the shortcuts: its pairs are
