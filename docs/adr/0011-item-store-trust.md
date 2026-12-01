@@ -3,11 +3,11 @@
 ## Status
 
 Accepted. Extends [ADR-0003](./0003-three-layer-sandbox.md). The engine's worker
-holds rule 1, but its compose stack does not yet: a build there can still reach
-the API's own port over the network the two share. A build run in the API's own
-process, with no worker configured, holds none of rule 1, and neither does a
-worker given the data directory while `CADLESS_WORKER_STAGING_DIR` is unset,
-which the API warns of at startup. No code holds the other
+and its compose stack hold rule 1. A build run in the API's own process, with no
+worker configured, holds none of it; neither does a worker given the data
+directory while `CADLESS_WORKER_STAGING_DIR` is unset, which the API warns of at
+startup; and a stack that reaches the worker over a network the API's port is on
+leaves a build that port. No code holds the other
 three rules yet. They bind every change that writes, imports into or serves the store,
 and rules 2 and 4 also bind code that exists today: the package import and the
 clearance shortcuts.
@@ -65,6 +65,10 @@ Every change that writes, imports into or serves the store keeps all four.
    - *Must be held by:*
      - Each build is given a staging directory of its own. The worker mounts
        staging and nothing else of the data volume.
+     - The worker is on no network. The API reaches it over a Unix socket in a
+       volume only the two mount, and a worker whose socket a build took ends
+       itself once it has answered. A build reaches staging and nothing else,
+       the API's routes included.
      - The worker service refuses an export directory that is not inside staging
        once its links are resolved.
      - When a build returns, on finishing or on its clock, every process it
@@ -75,7 +79,8 @@ Every change that writes, imports into or serves the store keeps all four.
        detaches. It runs one build at a time, so every descendant it did not have
        before a build is that build's, and it kills them before it answers. It
        refuses being traced, so a build cannot reach into it to stop the kill,
-       and a worker that cannot stop everything takes no more builds. A per-run
+       and a worker that cannot stop everything exits at once, so a restart of
+       its container ends what was left. A per-run
        control group or process namespace would hold too, but needs privileges
        the worker does not have.
      - Only the API writes the store. It copies out of staging once, into a
@@ -87,7 +92,8 @@ Every change that writes, imports into or serves the store keeps all four.
    - *Shown by:* tests that
      - the worker service refuses an export directory outside staging, including
        one reached through a link;
-     - the compose stack mounts no store path in the worker;
+     - the compose stack mounts no store path in the worker, and puts it on no
+       network;
      - a link planted under a fixed name, or a run directory replaced by a link,
        is refused rather than followed;
      - a detached, double-forked process a build left running is gone when the
