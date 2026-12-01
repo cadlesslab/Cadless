@@ -82,6 +82,32 @@ class TestWhetherItCouldFitAtAll:
         why = print_fit.too_big_for([1100.0000000000002, 600.0, 450.0], self.default())
         assert "1100 x 600 x 450" in why
 
+    def test_a_model_made_to_the_bed_s_size_and_turned_by_its_script_fits(self):
+        """Turned, a box made to the bed's size measures a hair over it, and was
+        refused as the size of the bed it fits."""
+        assert (
+            print_fit.too_big_for([210.00000000000006, 200.00000000000006, 10.0], self.default())
+            == ""
+        )
+
+    def test_a_model_just_past_the_bed_reads_as_larger_than_it(self):
+        why = print_fit.too_big_for([210.04, 100.0, 10.0], self.default())
+
+        model, bed = why.split(", and the printer's build volume is ")
+        assert float(model.split()[3]) > float(bed.split()[0])
+
+    def test_a_side_within_the_allowance_does_not_read_as_over(self):
+        """Refused for its height alone, it is no wider or deeper than the bed."""
+        why = print_fit.too_big_for([210.00000000000006, 200.00000000000006, 300.0], self.default())
+
+        assert "is 210 x 200 x 300 mm" in why
+
+    def test_a_height_within_the_allowance_does_not_read_as_over(self):
+        """Refused for its footprint alone, it is no taller than the printer."""
+        why = print_fit.too_big_for([300.0, 100.0, 195.00001], self.default())
+
+        assert "is 300 x 100 x 195 mm" in why
+
     def test_a_bbox_that_is_not_three_numbers_is_not_refused(self):
         # An older version row, or one that never recorded a bbox. Refusing on
         # missing information would block prints that are perfectly printable.
@@ -198,6 +224,11 @@ class TestOfferingToScaleItDown:
         assert print_fit.needs_quarter_turn([195.0, 205.0, 10.0], volume) is True
         assert print_fit.needs_quarter_turn([70.0, 70.0, 12.0], volume) is False
         assert print_fit.needs_quarter_turn(None, volume) is False
+
+    def test_a_model_made_to_the_bed_s_size_the_other_way_round_is_turned(self):
+        """Passed as fitting, it has to be turned to fit, measured with the same allowance."""
+        bbox = [200.00000000000006, 210.00000000000006, 10.0]
+        assert print_fit.needs_quarter_turn(bbox, self.default()) is True
 
 
 class TestWhatTheSlicerIsTold:

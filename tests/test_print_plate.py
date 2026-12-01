@@ -7,6 +7,7 @@ receive it; a refusal is checked for the sentence and for leaving nothing behind
 
 from __future__ import annotations
 
+import re
 import struct
 import zipfile
 from xml.etree import ElementTree
@@ -193,6 +194,101 @@ def test_parts_that_need_more_than_one_plate_are_refused(tmp_path):
 
     assert why is not None and "6 parts" in why and "one plate" in why
     assert not out.exists()
+
+
+def _beam_and_block(tmp_path):
+    """As modelled the two take two rows and overrun the bed; with the beam
+    turned to lie along the bed's depth, they stand side by side in one row."""
+    beam = _box(tmp_path / "beam.stl", (0, 0, 0), (190, 90, 10))
+    block = _box(tmp_path / "block.stl", (300, 0, 0), (90, 120, 10))
+    out = str(tmp_path / "plate.3mf")
+    why = print_plate.make_plate([beam, block], ["beam", "block"], BED, out)
+    return why, out
+
+
+def test_parts_that_share_the_bed_only_with_one_turned_are_laid_out_that_way(tmp_path):
+    why, out = _beam_and_block(tmp_path)
+
+    assert why is None
+    beam = _extent(_objects(out)["beam"])
+    assert (beam[3] - beam[0], beam[4] - beam[1]) == pytest.approx((90, 190))
+
+
+def test_a_part_turned_to_share_the_bed_keeps_its_gap_from_the_next(tmp_path):
+    _, out = _beam_and_block(tmp_path)
+
+    placed = _objects(out)
+    beam, block = _extent(placed["beam"]), _extent(placed["block"])
+    for x0, y0, _, x1, y1, _ in (beam, block):
+        assert 0 <= x0 and x1 <= BED.width and 0 <= y0 and y1 <= BED.depth
+    apart_x = max(block[0] - beam[3], beam[0] - block[3])
+    apart_y = max(block[1] - beam[4], beam[1] - block[4])
+    assert max(apart_x, apart_y) >= 5.0 - 1e-6
+
+
+def test_parts_that_fit_no_layout_tried_say_what_was_tried(tmp_path):
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 90, 10)) for i in range(6)]
+
+    why = print_plate.make_plate(
+        paths, [f"panel {i}" for i in range(6)], BED, str(tmp_path / "plate.3mf")
+    )
+
+    assert why is not None and "shorter side" in why
+    assert "205 x 280" in why and "185 x 310" in why
+
+
+def test_parts_no_turn_lays_out_otherwise_are_refused_naming_one_layout(tmp_path):
+    """Neither part fits with its shorter side along the bed's width, so the
+    second layout would be the first again, and is not named as another."""
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (205, 150, 10)) for i in range(2)]
+
+    why = print_plate.make_plate(paths, ["a", "b"], BED, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.count("205 x 305") == 1
+    assert "shorter side" not in why
+
+
+def _numbers(text: str) -> list[float]:
+    return [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
+
+
+def test_a_part_just_past_the_bed_s_longer_side_reads_as_larger_than_it(tmp_path):
+    """Read against the bed's shorter side, the part's longer side was printed
+    to as few places as it took to beat that, and so read as the bed's longer
+    side exactly."""
+    slab = _box(tmp_path / "slab.stl", (0, 0, 0), (100, 210.00006, 10))
+
+    why = print_plate.make_plate([slab], ["slab"], BED, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("slab is ")
+    _, depth, bed_width, _ = _numbers(why)
+    assert depth > bed_width
+
+
+def test_a_part_over_the_bed_s_shorter_side_both_ways_reads_so(tmp_path):
+    """Each side reads as more than every bed side it is over: read only against
+    the bed's longer side, one would read as the shorter, and the part as one
+    that fits turned."""
+    square = _box(tmp_path / "square.stl", (0, 0, 0), (200.04, 200.04, 10))
+
+    why = print_plate.make_plate([square], ["square"], BED, str(tmp_path / "plate.3mf"))
+
+    assert why is not None
+    width, depth, _, bed_depth = _numbers(why)
+    assert min(width, depth) > bed_depth
+
+
+def test_a_part_a_hair_taller_than_a_bed_given_to_a_hundredth_reads_as_taller(tmp_path):
+    """The bed's own number is printed to as many places as the part's, or the
+    two read as one."""
+    tall = BuildVolume(width=210.0, depth=200.0, height=195.06)
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 195.08))
+
+    why = print_plate.make_plate([post], ["post"], tall, str(tmp_path / "plate.3mf"))
+
+    assert why is not None
+    part, bed = _numbers(why)
+    assert part > bed
 
 
 @pytest.mark.parametrize(

@@ -34,6 +34,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
+from backend.catalog_state import is_catalog_project
 from backend.deps import get_store
 from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
 from cadless.artifact_kinds import parts_held
@@ -105,6 +106,10 @@ router = APIRouter(
 #: The sliced file's name inside the version's artifact directory.
 GCODE_NAME = "print.gcode"
 
+#: The way forward for a model in parts whose files cannot be printed: building
+#: it writes a file for every part, where re-running one in parts is refused.
+BUILD_AGAIN = "Building it again makes a version with an STL file for every part."
+
 
 class AddressBody(BaseModel):
     """An address to test. Optional: omitted means the saved one."""
@@ -130,16 +135,46 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
     sentence somebody reads instead.
     """
     artifacts = await store.list_artifacts(version_id)
+    version = await store.get_version(version_id)
+    names = version.parts if version is not None else None
+    in_parts = parts_held(names, [a.kind for a in artifacts]) > 1
     pieces = sorted((a for a in artifacts if a.kind == "stl"), key=lambda a: a.part)
-    if not pieces or not all(os.path.exists(a.path) for a in pieces):
-        raise HTTPException(
-            status_code=404,
-            detail="This version has no STL to print. Re-run it to export one.",
-        )
-    why = _not_one_file_per_part(await store.get_version(version_id), artifacts, len(pieces))
+    # Before the files on disk, so a part is never named by its place among files
+    # that are not one per part.
+    why = _not_one_file_per_part(version, artifacts, len(pieces)) if pieces else None
     if why is not None:
-        raise HTTPException(status_code=409, detail=why)
+        raise HTTPException(
+            status_code=409, detail=f"{why} {await _way_forward(store, version, in_parts)}"
+        )
+    gone = [i for i, a in enumerate(pieces) if not os.path.exists(a.path)]
+    if gone or not pieces:
+        if in_parts:
+            labels = _part_names(version, len(pieces))
+            lacks = (
+                f"is missing the STL file of {_listed([labels[i] for i in gone])}"
+                if gone
+                else "has no STL files"
+            )
+            detail = f"This model {lacks}, so it is not printed."
+        else:
+            detail = "This version has no STL to print."
+        raise HTTPException(
+            status_code=404, detail=f"{detail} {await _way_forward(store, version, in_parts)}"
+        )
     return [a.path for a in pieces]
+
+
+async def _way_forward(store: ScopedStore, version: ScriptVersion | None, in_parts: bool) -> str:
+    """What makes a version with an STL file for every part, said to the person refused.
+
+    Re-running is refused for a model in parts, and building anything is refused
+    for a catalog item, which is read-only, so each is pointed at what it can do.
+    """
+    catalog = version is not None and await is_catalog_project(store, version.project_id)
+    if catalog:
+        again = "built again" if in_parts else "re-run"
+        return f"Catalog items are read-only, so it can only be {again} from a clone of it."
+    return BUILD_AGAIN if in_parts else "Re-run it to export one."
 
 
 def _not_one_file_per_part(
@@ -440,6 +475,11 @@ async def slice_version(
         # otherwise, and saying it was scaled describes a print that is not there.
         "scaled": outcome.ok and fit_to is not None,
     }
+
+
+def _listed(names: list[str]) -> str:
+    """``names`` as a sentence lists them: "a", "a and b", "a, b and c"."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
