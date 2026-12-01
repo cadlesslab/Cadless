@@ -770,6 +770,33 @@ def _child(tmp_path, capsys, code: str, *args: str) -> dict:
     return json.loads(line[len(SENTINEL) :])
 
 
+def test_a_build_of_several_parts_makes_no_scaled_copy_of_its_whole(tmp_path, capsys, monkeypatch):
+    # Each part is scaled as it is read; a scaled whole would be read by nothing.
+    from build123d import Shape
+
+    scaled = []
+    original = Shape.scale
+
+    def recording(self, factor, *args, **kwargs):
+        scaled.append(len(self.solids()))
+        return original(self, factor, *args, **kwargs)
+
+    monkeypatch.setattr(Shape, "scale", recording)
+    code = (
+        "from build123d import *\n"
+        "result = Compound(children=[Box(1, 2, 3), Pos(3, 0, 0) * Box(1, 2, 3)])\n"
+    )
+
+    payload = _child(tmp_path, capsys, code, str(tmp_path), "10", "", "", "", '["stl"]')
+
+    assert payload["ok"], payload.get("error")
+    assert [n for n in scaled if n > 1] == [], "the whole was scaled"
+    from cadless.catalog.thumbnail import load_mesh
+
+    points = load_mesh(tmp_path / "model_p0.stl").reshape(-1, 3)
+    assert points.max(axis=0) - points.min(axis=0) == pytest.approx([10, 20, 30], abs=1e-3)
+
+
 def test_a_script_calls_split_and_join_without_importing_it(tmp_path, capsys):
     code = (
         "from build123d import *\n"

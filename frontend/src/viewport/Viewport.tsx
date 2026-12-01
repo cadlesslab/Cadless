@@ -35,7 +35,7 @@ import { Readout } from "./Readout";
 import { useAssemblyMotion } from "./useAssemblyMotion";
 import { usePartGroups } from "./usePartGroups";
 import { usePreviewSubject } from "./usePreviewSubject";
-import { ViewCommands } from "./ViewCommands";
+import { FitToModel, ViewCommands } from "./ViewCommands";
 import { ViewportToolbar } from "./ViewportToolbar";
 import { useViewport, viewportStore } from "./viewportStore";
 import type { ThreeEvent } from "@react-three/fiber";
@@ -168,12 +168,12 @@ export function Viewport() {
                 </Html>
               }
             >
-              {/* Bounds lives inside Suspense so it only ever frames a loaded
-                  model (fitting an empty scene yields a NaN camera). */}
-              {/* Ground + Measure add non-model geometry (shadow plane, marker
-                  spheres); they live OUTSIDE Bounds so the observe refit that
-                  fires on every canvas resize measures the model alone. */}
-              <Bounds key={JSON.stringify(urls)} fit clip observe margin={1.25}>
+              {/* Bounds fits nothing itself: FitToModel fits, clips and refits
+                  on resize by the drawn box of the model group, so nothing
+                  else drawn (the ground, the measuring markers) is framed as
+                  the model. Both live inside Suspense, so FitToModel mounts,
+                  and fits, once the model has loaded. */}
+              <Bounds key={JSON.stringify(urls)} margin={1.25}>
                 <group
                   ref={modelRef}
                   onPointerDown={(e: ThreeEvent<PointerEvent>) => {
@@ -201,6 +201,7 @@ export function Viewport() {
                     onUnusable={onFailed}
                   />
                 </group>
+                <FitToModel modelRef={modelRef} />
                 <ViewCommands modelRef={modelRef} />
                 {/* Inside Bounds so it remounts, and measures, with every model. */}
                 <ModelBox modelRef={modelRef} onBox={setModelBox} />

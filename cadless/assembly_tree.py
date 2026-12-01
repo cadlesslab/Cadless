@@ -280,20 +280,28 @@ def _bake(solid, scale: float):
     A solid taken out of a compound keeps a Location of its own, and every
     consumer that is handed one has to compose it correctly. Baked, the
     geometry already sits where the part sits in the assembled model. The
-    scale comes after the placement and, with no Location left, is about the
-    world origin: it converts every coordinate of the part, its position
-    included, into the units the files are written in.
+    scale comes after the placement and is about the world origin: it converts
+    every coordinate of the part, its position included, into the units the
+    files are written in.
+
+    One transform does both, so the geometry is copied once. Rejected:
+    placing a copy and scaling that into a second one, which leaves a copy of
+    every part that nothing reads whenever the scale is not 1.
     """
     from build123d import Solid
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Pnt, gp_Trsf
     from OCP.TopLoc import TopLoc_Location
 
     wrapped = solid.wrapped
-    placement = wrapped.Location().Transformation()
-    baked = Solid(
-        BRepBuilderAPI_Transform(wrapped.Located(TopLoc_Location()), placement, True).Shape()
+    transform = wrapped.Location().Transformation()
+    if scale != 1.0:
+        scaled = gp_Trsf()
+        scaled.SetScale(gp_Pnt(0, 0, 0), scale)
+        transform = scaled.Multiplied(transform)  # the placement first, then the scale
+    return Solid(
+        BRepBuilderAPI_Transform(wrapped.Located(TopLoc_Location()), transform, True).Shape()
     )
-    return baked if scale == 1.0 else baked.scale(scale)
 
 
 def build_tree(result, scale: float = 1.0) -> BuildTree:

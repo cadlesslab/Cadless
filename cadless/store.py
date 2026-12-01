@@ -351,6 +351,34 @@ class ReferencesUnrecognisable(RuntimeError):
     """
 
 
+class PieceMissing(RuntimeError):
+    """One of several numbered files of a kind is missing, so it cannot be copied whole.
+
+    Raised rather than skipped: each copy is numbered after the ones before it,
+    so a copy made without this file would file every later one under the
+    number of the one before it, and a model's pieces under its name as well.
+    """
+
+    def __init__(self, kind: str, part: int, pieces: int) -> None:
+        # Counted from 1 for whoever reads it; ``part`` keeps the stored number.
+        super().__init__(f"{kind} file {part + 1} of {pieces} is missing")
+        self.kind = kind
+        self.part = part
+        self.pieces = pieces
+
+
+def _held_in_pieces(artifacts: Sequence[Artifact]) -> dict[str, int]:
+    """How many numbered files each kind is held in, for the kinds held in more than one.
+
+    Any kind, not only the formats a part is exported to: a guide's frames are
+    numbered files of their own kind, served by number beside the steps.
+    """
+    counts: dict[str, int] = {}
+    for artifact in artifacts:
+        counts[artifact.kind] = counts.get(artifact.kind, 0) + 1
+    return {kind: count for kind, count in counts.items() if count > 1}
+
+
 def _file_key(path: str) -> str:
     """A spelling-independent name for a file, for comparing two of them.
 
@@ -992,6 +1020,11 @@ class Store:
         the copy opens fully populated and editable. Forge candidate rows (losers)
         are not copied. Returns ``None`` if the source project is missing.
 
+        Raises :class:`PieceMissing` when one of several numbered files of a kind
+        is missing, and leaves nothing behind: a file missing from the start is
+        found before anything is written, and a copy that fails once it has begun
+        is deleted. A missing file of a kind held in one is left out of the copy.
+
         Customize-from-catalog (#22) rides on exactly this deep copy:
 
         * **Context seeding is replayed history, not system-prompt injection.**
@@ -1017,62 +1050,87 @@ class Store:
         source = await self.get_project(project_id, owner=owner)
         if source is None:
             return None
+        # Forge losers are not copied; only the main line is.
+        versions = [
+            v
+            for v in await self.list_versions(project_id, owner=owner)
+            if v.candidate_of_version_id is None
+        ]
+        artifacts = {v.id: await self.list_artifacts(v.id, owner=owner) for v in versions}
+        # Every numbered file is looked for before anything is written: nothing
+        # below is one transaction. A missing file of a kind held in one is left
+        # out, which renumbers nothing.
+        for found in artifacts.values():
+            pieces = _held_in_pieces(found)
+            for a in found:
+                if a.kind in pieces and not Path(a.path).exists():
+                    raise PieceMissing(a.kind, a.part, pieces[a.kind])
         mine = acting_owner(owner)
         clone = await self.create_project(name or f"{source.name} (copy)", owner=mine)
-        async with self._connect() as db:
-            await db.execute(
-                "UPDATE projects SET derived_from_project_id=? WHERE id=?", (project_id, clone.id)
-            )
-            await db.commit()
-        id_map: dict[int, int] = {}
-        for v in await self.list_versions(project_id, owner=owner):
-            if v.candidate_of_version_id is not None:
-                continue  # skip forge losers; copy only the main line
-            new_v = await self.add_version(
-                clone.id,
-                v.prompt,
-                v.code,
-                v.ok,
-                v.error,
-                v.volume,
-                v.bbox,
-                parameters=dict(v.parameters),
-                parent_version_id=id_map.get(v.parent_version_id),
-                plan_step=v.plan_step,
-                built_as_assembly=v.built_as_assembly,
-                parts=v.parts,
-                owner=mine,
-                created_at=v.created_at,
-            )
-            id_map[v.id] = new_v.id
-            for a in await self.list_artifacts(v.id, owner=owner):
-                src = Path(a.path)
-                if src.exists():
-                    # Copying by basename assumes the pieces of one kind have
-                    # distinct names, which holds while every writer puts them in
-                    # this one directory — two files there cannot share a name.
-                    # Anything that writes pieces into subdirectories, or copies
-                    # them in from staging, breaks that and needs a part-aware
-                    # destination here.
-                    dst = Path(self.version_artifact_dir(new_v.id)) / src.name
-                    shutil.copyfile(src, dst)
-                    await self.add_artifact(new_v.id, a.kind, str(dst), owner=mine)
-        src_session = await self.get_or_create_session(project_id, owner=owner)
-        new_session = await self.get_or_create_session(clone.id, owner=mine)
-        for m in await self.list_messages(src_session.id, owner=owner):
-            await self.add_message(
-                new_session.id,
-                m.role,
-                m.content,
-                status=m.status,
-                error=m.error,
-                version_id=id_map.get(m.version_id) if m.version_id else None,
-                blocks=m.blocks,
-                owner=mine,
-                created_at=m.created_at,
-            )
-        if source.current_version_id is not None and source.current_version_id in id_map:
-            await self.set_current_version(clone.id, id_map[source.current_version_id], owner=mine)
+        try:
+            async with self._connect() as db:
+                await db.execute(
+                    "UPDATE projects SET derived_from_project_id=? WHERE id=?",
+                    (project_id, clone.id),
+                )
+                await db.commit()
+            id_map: dict[int, int] = {}
+            for v in versions:
+                new_v = await self.add_version(
+                    clone.id,
+                    v.prompt,
+                    v.code,
+                    v.ok,
+                    v.error,
+                    v.volume,
+                    v.bbox,
+                    parameters=dict(v.parameters),
+                    parent_version_id=id_map.get(v.parent_version_id),
+                    plan_step=v.plan_step,
+                    built_as_assembly=v.built_as_assembly,
+                    parts=v.parts,
+                    owner=mine,
+                    created_at=v.created_at,
+                )
+                id_map[v.id] = new_v.id
+                pieces = _held_in_pieces(artifacts[v.id])
+                for a in artifacts[v.id]:
+                    src = Path(a.path)
+                    if not src.exists() and a.kind in pieces:
+                        # Gone since it was looked for: stopped, rather than
+                        # going on to file the later ones one number down.
+                        raise PieceMissing(a.kind, a.part, pieces[a.kind])
+                    if src.exists():
+                        # Copied by basename: a version's files share one folder,
+                        # where no two can share a name, so the pieces of a kind
+                        # land apart. Files kept in subfolders would need a
+                        # part-aware destination here.
+                        dst = Path(self.version_artifact_dir(new_v.id)) / src.name
+                        shutil.copyfile(src, dst)
+                        await self.add_artifact(new_v.id, a.kind, str(dst), owner=mine)
+            src_session = await self.get_or_create_session(project_id, owner=owner)
+            new_session = await self.get_or_create_session(clone.id, owner=mine)
+            for m in await self.list_messages(src_session.id, owner=owner):
+                await self.add_message(
+                    new_session.id,
+                    m.role,
+                    m.content,
+                    status=m.status,
+                    error=m.error,
+                    version_id=id_map.get(m.version_id) if m.version_id else None,
+                    blocks=m.blocks,
+                    owner=mine,
+                    created_at=m.created_at,
+                )
+            if source.current_version_id is not None and source.current_version_id in id_map:
+                await self.set_current_version(
+                    clone.id, id_map[source.current_version_id], owner=mine
+                )
+        except Exception:
+            # Half a copy is no copy: what was made so far goes, and the
+            # failure is the caller's to see.
+            await self.delete_project(clone.id, owner=mine)
+            raise
         return await self.get_project(clone.id, owner=mine)
 
     # ---- versions -------------------------------------------------------

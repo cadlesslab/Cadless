@@ -8,8 +8,9 @@ from pydantic import BaseModel
 from backend.catalog_state import reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import ProjectCreate, ProjectOut, ProjectRename
+from backend.unstoppable import to_completion
 from cadless.scoped_store import ScopedStore
-from cadless.store import Project
+from cadless.store import PieceMissing, Project
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -69,9 +70,18 @@ async def clone_project(
     clone is absent from the catalog ledger (so its params are editable), records
     ``derived_from`` provenance, and — because the copied chat history carries the
     catalog build transcript — its first chat turn already sees the baseline's
-    design context (see ``ScopedStore.clone_project``). No LLM call happens here; the
+    design context (see ``Store.clone_project``). No LLM call happens here; the
     source project is untouched."""
-    clone = await store.clone_project(project_id, name=body.name)
+    try:
+        # Run to its end even if the request goes away: a copy cut off partway
+        # would be left half made, past the reach of its own clean-up.
+        clone = await to_completion(store.clone_project(project_id, name=body.name))
+    except PieceMissing as missing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This project cannot be copied whole: {missing}, so a copy would not "
+            "match the original.",
+        ) from None
     if clone is None:
         raise HTTPException(status_code=404, detail="project not found")
     return await _project_out(store, clone)

@@ -8,7 +8,7 @@
  *
  * True WebGL rendering is not available under jsdom, so — like weld.test.ts —
  * these tests cover the load/scene-graph/bounds layer: GLB parsing yields
- * every body, the union bounding box (what drei's <Bounds> frames) spans all
+ * every body, the union bounding box (what the viewer frames) spans all
  * bodies, framing math stays finite at mm scale, and weldModel merges facet
  * primitives within a body without merging bodies or moving geometry.
  */
@@ -16,6 +16,7 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 
 import { encodeGlb, parseGlb } from "../test/glb";
+import { drawnBox } from "./drawnBox";
 import { frameDistance } from "./math";
 import { weldModel } from "./weld";
 
@@ -98,9 +99,9 @@ describe("mm-scale multi-body GLB (#43)", () => {
     expect(meshesIn(pin!)).toHaveLength(1);
   });
 
-  it("union bounds span all bodies at mm scale (what <Bounds> frames)", async () => {
+  it("union bounds span all bodies at mm scale (what the viewer frames)", async () => {
     const scene = await loadGlb(makeAssemblyGlb());
-    const box = new THREE.Box3().setFromObject(scene);
+    const box = drawnBox(scene);
 
     for (const v of [box.min, box.max]) {
       expect(Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)).toBe(true);
@@ -126,7 +127,7 @@ describe("mm-scale multi-body GLB (#43)", () => {
 
   it("framing math stays finite and sane at mm scale", async () => {
     const scene = await loadGlb(makeAssemblyGlb());
-    const box = new THREE.Box3().setFromObject(scene);
+    const box = drawnBox(scene);
     const size = box.getSize(new THREE.Vector3());
     const dist = frameDistance(Math.max(size.x, size.y, size.z), 50);
 

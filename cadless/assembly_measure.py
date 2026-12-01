@@ -419,6 +419,8 @@ def _disassembly_order(parts, budget, scene=None, labels=None, ignoring=None):
         spheres = _spheres(scene, budget)
     except _BudgetSpent:
         return spent
+    except _Unbounded as unbounded:
+        return None, [], [_unbounded_reason(unbounded.indices, labels)], []
     remaining = list(range(len(parts)))
     removed: list[int] = []
     releases: list[list[float]] = [[] for _ in parts]
@@ -549,6 +551,8 @@ def _confirm_order(parts, budget, scene, labels, order, releases):
                 "the declared order"
             ],
         )
+    except _Unbounded as unbounded:
+        return None, {"outcome": "unreached"}, [_unbounded_reason(unbounded.indices, labels)]
     return proved, {"outcome": "confirmed"}, []
 
 
@@ -699,13 +703,13 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
             own = scene.swept(index, direction, length, budget)
         met = None
         if own is not None:
-            met = _sweep_meets(own, parts[other], scene.reach(other), budget)
+            met = _sweep_meets(own, parts[other], scene.box(other), budget)
         if met is None:
             # No exact sweep of the moving part, or a boolean of it the kernel
             # refused: try the other part swept back.
             theirs = scene.swept(other, -direction, length, budget)
             if theirs is not None:
-                met = _sweep_meets(theirs, parts[index], scene.reach(index), budget)
+                met = _sweep_meets(theirs, parts[index], scene.box(index), budget)
         if met:
             scene.blocking.add((index, other))
             return _BLOCKED
@@ -734,10 +738,9 @@ class _Scene:
     """What the measurement works out once and reuses.
 
     A box that holds each part for certain, which the pairwise phase reads for
-    every pair, and the kernel's box of it, which the sweeps, the bore test and
-    the spheres the search prunes by read its reach from; the volume each pair
-    shares where it stands, which the
-    pairwise phase has already asked or read off the pair's boxes; each part's
+    every pair and the sweeps, the bore test and the spheres the search prunes
+    by read the part's reach from; the volume each pair shares where it stands,
+    which the pairwise phase has already asked or read off the pair's boxes; each part's
     cylinder axes, and whether one of a pair sits inside a bore of the other
     along a line, which a heading and its reverse share and every round asks
     again; each part's sweep along a heading, which every round that rules the
@@ -752,7 +755,6 @@ class _Scene:
         self._nested: dict[tuple, bool] = {}
         self._axes: dict[int, list] = {}
         self._boxes: dict[int, object] = {}
-        self._reach: dict[int, object] = {}
         self._sweeps: dict[tuple, tuple[float, object]] = {}
         #: The volume each pair ``(i, j)``, ``i < j``, shares where it stands --
         #: ``None`` where the kernel could not say. Filled by the pairwise phase,
@@ -780,20 +782,17 @@ class _Scene:
         return self.at_rest[key]
 
     def box(self, index):
-        """A box the part cannot reach out of, taken once; ``None`` where none is known."""
+        """A box the part cannot reach out of, taken once; ``None`` where none is known.
+
+        Every shortcut reads this one, the pairwise phase's and the search's
+        alike: a shortcut ends a check on what its box says the part cannot
+        reach, so a box that can stop short of a face lets it end one wrongly.
+        Taken once, because taking it walks every face and edge of the part and
+        a search asks for the same part's at every heading.
+        """
         if index not in self._boxes:
             self._boxes[index] = _enclosing_box(_shape_of(self.parts[index]))
         return self._boxes[index]
-
-    def reach(self, index):
-        """The box the sweeps, the bore test and the pruning sphere read the part's reach from.
-
-        Taken once, because reading it walks every face and edge of the part and
-        a search asks for the same part's at every heading.
-        """
-        if index not in self._reach:
-            self._reach[index] = _box_of(_shape_of(self.parts[index]))
-        return self._reach[index]
 
     def apart(self, first, second) -> float | None:
         """How far apart the two parts' boxes sit, where that alone settles the pair.
@@ -857,7 +856,7 @@ class _Scene:
         for line in _bore_lines(self.axes(first) + self.axes(second), direction):
             key = (min(first, second), max(first, second), line[2])
             if key not in self._nested:
-                boxes = {first: self.reach(first), second: self.reach(second)}
+                boxes = {first: self.box(first), second: self.box(second)}
                 self._nested[key] = _one_inside_the_other(
                     self.parts, boxes, first, second, line, budget
                 )
@@ -913,12 +912,11 @@ class _NoExactSweep(Exception):
 #: meant to be exact, and nothing more.
 _PARALLEL_COSINE = 1e-9
 
-#: How far each box is grown at the least, in millimetres. The kernel's box
-#: prefilters a sweep's booleans, sizes the sphere the search prunes by and sets
-#: how far the bore test reaches along its axis; the box built from each face's
-#: own bounds settles the pairs too far apart to mate, and is grown by the
-#: shape's own tolerance besides. In each, erring wide costs a little work and
-#: never an answer.
+#: How far each box is grown at the least, in millimetres. The box built from
+#: each face's own bounds settles the pairs too far apart to mate, prefilters a
+#: sweep's booleans, sizes the sphere the search prunes by and sets how far the
+#: bore test reaches along its axis, and is grown by the shape's own tolerance
+#: besides. Erring wide costs a little work and never an answer.
 _BOX_MARGIN_MM = 0.01
 
 
@@ -975,7 +973,10 @@ def _sweep_pieces(part, direction, length):
                 prism = _prism(segment, travel)
                 if prism is None or (curved and not BRepCheck_Analyzer(prism).IsValid()):
                     return None
-                box = _box_of(prism)
+                # Boxed without the test for a solid turned inside out: the
+                # prism is built the right way out, and that test misreads some
+                # thin slanted ones, which would cost the sweep.
+                box = _bound(prism)
                 if box is None:
                     return None
                 pieces.append((prism, box))
@@ -1150,101 +1151,23 @@ def _cut_by_planes(face, planes):
     return out or None
 
 
-def _box_of(shape):
-    """The kernel's box of the shape, widened to hold every control point and grown by
-    the margin, or ``None`` if none could be taken.
-
-    The kernel's tight bound, taken from the exact geometry. The quick bound
-    samples some surfaces -- a surface of revolution among them -- and its box
-    can sit inside the surface, which would let the prefilter skip a boolean that
-    clashes. Never from a mesh the shape may carry either: a mesh cuts across a
-    curved face, and a box taken from it could miss the face.
-
-    The tight bound of a B-spline or Bezier face or edge is found by a search,
-    and the search can stop short of the surface: a box taken so sat inside a
-    ball whose faces are B-splines. Whether it does depends on the build the
-    kernel runs on -- the same version stopped short on one machine and reached
-    the ball on another -- so a machine where it reaches shows nothing about
-    the rest. The box is therefore widened to hold the control points of every
-    such face and edge, which the geometry cannot leave, and on a free-form
-    part it is tight no longer. That costs the prefilter some booleans there.
-    The box :func:`_enclosing_box` builds would cost it more: that one bounds a
-    sphere and a torus whole, however small the piece of one a face is.
-
-    The other kinds the kernel bounds by a search -- a surface turned about an
-    axis from a free-form profile, an offset surface -- have no control points
-    to be held by, and are left to it.
-    """
-    from OCP.Bnd import Bnd_Box
-    from OCP.BRepBndLib import BRepBndLib
-
-    if shape is None:
-        return None
-    box = Bnd_Box()
-    try:
-        BRepBndLib.AddOptimal_s(shape, box, False, False)
-        for surface in _surfaces(shape):
-            _hold_surface_poles(surface, box)
-        for curve in _curves(shape):
-            _hold_curve_poles(curve, box)
-    except Exception:  # noqa: BLE001 - no box, no prefilter: the caller fails closed
-        return None
-    if box.IsVoid():
-        return None
-    box.Enlarge(_BOX_MARGIN_MM)
-    return box
-
-
 def _enclosing_box(shape):
     """A box the shape cannot reach out of, grown by the margin, or ``None`` where none is known.
 
-    What settles a pair without a probe has to hold the part for certain, so
-    this takes nothing from a search over a surface. Each face and edge is
-    bounded by what bounds its kind outright:
-
-    - a plane, a cylinder, a cone and a surface drawn along a straight line are
-      made of straight lines that end on the face's edges, so the edges bound the
-      face;
-    - a sphere and a torus are bounded whole, whatever part of one the face is;
-    - a B-spline or Bezier surface or curve lies among its control points;
-    - a straight edge lies between its ends, and an arc of a circle or an ellipse
-      has a closed form.
-
-    Any other kind -- a surface turned about an axis from a free-form profile, an
-    offset surface -- has no such bound here, and neither has a face of the first
-    kind with no edge to end on; the shape then has no box, and its pairs are
-    measured. The margin is widened by the loosest tolerance the shape carries,
-    since an edge may sit that far off the face it bounds.
-
-    A solid turned inside out has no box either. The kernel takes it for
-    everything outside its shell, and says of a part standing well clear of that
-    shell that the two share the whole of the part; a box drawn round the shell
-    holds none of that.
+    The box is :func:`_bound`'s, for a shape whose solids are all the right way
+    out. A solid turned inside out has none: the kernel takes it for everything
+    outside its shell, and says of a part standing well clear of that shell that
+    the two share the whole of the part; a box drawn round the shell holds none
+    of that. A shape with no box has its pairs measured, and stops the order
+    search, which has no sphere to prune by about it.
     """
-    from OCP.Bnd import Bnd_Box
-    from OCP.BndLib import BndLib
-    from OCP.BRep import BRep_Tool
     from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-    from OCP.GeomAbs import (
-        GeomAbs_Circle,
-        GeomAbs_Cone,
-        GeomAbs_Cylinder,
-        GeomAbs_Ellipse,
-        GeomAbs_Line,
-        GeomAbs_Plane,
-        GeomAbs_Sphere,
-        GeomAbs_SurfaceOfExtrusion,
-        GeomAbs_Torus,
-    )
     from OCP.Precision import Precision
-    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_OUT, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopAbs import TopAbs_OUT, TopAbs_SOLID
     from OCP.TopExp import TopExp_Explorer
-    from OCP.TopoDS import TopoDS
 
     if shape is None:
         return None
-    box = Bnd_Box()
     try:
         # Every solid as it is held, not each distinct one once: a solid held the
         # right way out and again inside out is one solid to a map of shapes.
@@ -1255,38 +1178,50 @@ def _enclosing_box(shape):
             if beyond.State() != TopAbs_OUT:
                 return None
             solids.Next()
+    except Exception:  # noqa: BLE001 - no box, no shortcut: the pair is measured
+        return None
+    return _bound(shape)
+
+
+def _bound(shape):
+    """A box every face and edge of ``shape`` lies in, grown by the margin, or ``None``.
+
+    What settles a pair or ends a check without a probe has to hold the part for
+    certain, so this takes nothing from a search over a surface. Each face and
+    edge is bounded by what bounds its kind outright:
+
+    - a plane, a cylinder, a cone and a surface drawn along a straight line are
+      made of straight lines that end on the face's edges, so the edges bound the
+      face;
+    - a sphere and a torus are bounded whole, whatever part of one the face is;
+    - a B-spline or Bezier surface or curve lies among its control points, and an
+      arc of a hyperbola or a parabola among those of the curve that is exactly
+      it;
+    - a surface turned about an axis from a curve that has one of these bounds
+      lies in the cylinder that bound sweeps out turning (:func:`_hold_turned`);
+    - a surface or a curve offset from one that has a bound lies within the
+      offset of that bound;
+    - a straight edge lies between its ends, and an arc of a circle or an ellipse
+      has a closed form.
+
+    Any other kind has no such bound here, and neither has a face of the first
+    kind with no edge to end on, nor a curve that runs on without end. The
+    margin is widened by the loosest tolerance the shape carries, since an edge
+    may sit that far off the face it bounds.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+    from OCP.TopAbs import TopAbs_VERTEX
+    from OCP.TopoDS import TopoDS
+
+    box = Bnd_Box()
+    try:
         for surface in _surfaces(shape):
-            kind = surface.GetType()
-            if kind in (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_SurfaceOfExtrusion):
-                if not TopExp_Explorer(surface.Face(), TopAbs_EDGE).More():
-                    return None
-            elif kind == GeomAbs_Sphere:
-                ball = surface.Sphere()
-                _hold_about(ball.Location(), [ball.Radius()] * 3, box)
-            elif kind == GeomAbs_Torus:
-                ring = surface.Torus()
-                axis = ring.Axis().Direction()
-                # The ring's middle circle reaches this far along each axis, and
-                # the tube stands its own radius off that circle all round.
-                reach = [
-                    ring.MajorRadius() * math.sqrt(max(0.0, 1.0 - along * along))
-                    + ring.MinorRadius()
-                    for along in (axis.X(), axis.Y(), axis.Z())
-                ]
-                _hold_about(ring.Location(), reach, box)
-            elif not _hold_surface_poles(surface, box):
+            if not _hold_surface(surface, surface.Face(), box):
                 return None
         for curve in _curves(shape):
-            kind = curve.GetType()
-            if kind == GeomAbs_Line:
-                box.Add(curve.Value(curve.FirstParameter()))
-                box.Add(curve.Value(curve.LastParameter()))
-            elif kind in (GeomAbs_Circle, GeomAbs_Ellipse):
-                conic = curve.Circle() if kind == GeomAbs_Circle else curve.Ellipse()
-                arc = Bnd_Box()
-                BndLib.Add_s(conic, curve.FirstParameter(), curve.LastParameter(), 0.0, arc)
-                box.Add(arc)
-            elif not _hold_curve_poles(curve, box):
+            if not _hold_curve(curve, box):
                 return None
         for vertex in _each(shape, TopAbs_VERTEX):
             box.Add(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertex)))
@@ -1297,6 +1232,160 @@ def _enclosing_box(shape):
         return None
     box.Enlarge(_BOX_MARGIN_MM + loosest)
     return box
+
+
+def _hold_surface(surface, face, box) -> bool:
+    """Widen ``box`` to hold what bounds ``surface`` outright, or ``False`` where nothing does.
+
+    ``face`` is the face the surface carries. A surface of straight lines ending
+    on the face's edges adds nothing here, since the edges, bounded with the rest
+    of the shape's, hold it; it only needs edges to end on. An offset surface
+    reads the surface it is offset from, and holds the face's edges the same way.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_OffsetSurface,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+        GeomAbs_Torus,
+    )
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+
+    kind = surface.GetType()
+    if kind in (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_SurfaceOfExtrusion):
+        # Offsetting such a surface along its normal keeps its straight lines, so
+        # an offset face of one is bounded by its own edges too.
+        return TopExp_Explorer(face, TopAbs_EDGE).More()
+    if kind == GeomAbs_Sphere:
+        ball = surface.Sphere()
+        _hold_about(ball.Location(), [ball.Radius()] * 3, box)
+        return True
+    if kind == GeomAbs_Torus:
+        ring = surface.Torus()
+        axis = ring.Axis().Direction()
+        # The ring's middle circle reaches this far along each axis, and the tube
+        # stands its own radius off that circle all round.
+        reach = [
+            ring.MajorRadius() * math.sqrt(max(0.0, 1.0 - along * along)) + ring.MinorRadius()
+            for along in (axis.X(), axis.Y(), axis.Z())
+        ]
+        _hold_about(ring.Location(), reach, box)
+        return True
+    if kind == GeomAbs_SurfaceOfRevolution:
+        return _hold_turned(surface, box)
+    if kind == GeomAbs_OffsetSurface:
+        # Every point of an offset surface stands the offset off a point of the
+        # surface it comes from, so that surface's bound grown by the offset
+        # holds it.
+        basis = Bnd_Box()
+        if not _hold_surface(surface.BasisSurface(), face, basis):
+            return False
+        _hold_grown(basis, abs(surface.OffsetValue()), box)
+        return True
+    return _hold_surface_poles(surface, box)
+
+
+def _hold_turned(surface, box) -> bool:
+    """Widen ``box`` to hold a surface turned about an axis, or ``False`` where its curve has no bound.
+
+    Turning a point about the axis keeps its distance from the axis and its place
+    along it. The curve turned lies in its own bound, a box; distance from a line
+    is greatest at one of that box's corners, being convex, and place along the
+    line is greatest and least at them, being linear. So the surface lies in the
+    cylinder about the axis as wide as the farthest corner and as long as the
+    corners' span along it, whatever arc of a turn the face is.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.gp import gp_Lin, gp_Pnt, gp_Vec
+
+    profile = Bnd_Box()
+    if not _hold_curve(surface.BasisCurve(), profile) or profile.IsVoid():
+        return False
+    axis = surface.AxeOfRevolution()
+    origin, heading = axis.Location(), gp_Vec(axis.Direction())
+    line = gp_Lin(axis)
+    low, high = profile.Get()[:3], profile.Get()[3:]
+    corners = [
+        gp_Pnt(x, y, z)
+        for x in (low[0], high[0])
+        for y in (low[1], high[1])
+        for z in (low[2], high[2])
+    ]
+    along = [gp_Vec(origin, corner).Dot(heading) for corner in corners]
+    radius = max(line.Distance(corner) for corner in corners)
+    if not all(math.isfinite(value) for value in [*along, radius]):
+        return False
+    # A disc of that radius square to the axis reaches this far along each axis.
+    reach = [
+        radius * math.sqrt(max(0.0, 1.0 - part * part))
+        for part in (heading.X(), heading.Y(), heading.Z())
+    ]
+    for distance in (min(along), max(along)):
+        _hold_about(origin.Translated(heading.Multiplied(distance)), reach, box)
+    return True
+
+
+def _hold_curve(curve, box) -> bool:
+    """Widen ``box`` to hold what bounds ``curve`` outright, or ``False`` where nothing does.
+
+    An arc of a hyperbola or a parabola is held by the control points of the
+    curve that is exactly the arc, its weights all positive, rather than by the
+    kernel's closed form for a conic, which takes only the arc's ends and its
+    vertex and so falls short of an arc standing aslant.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BndLib import BndLib
+    from OCP.Geom import Geom_Hyperbola, Geom_Parabola, Geom_TrimmedCurve
+    from OCP.GeomAbs import (
+        GeomAbs_Circle,
+        GeomAbs_Ellipse,
+        GeomAbs_Hyperbola,
+        GeomAbs_Line,
+        GeomAbs_OffsetCurve,
+        GeomAbs_Parabola,
+    )
+    from OCP.GeomAdaptor import GeomAdaptor_Curve
+    from OCP.GeomConvert import GeomConvert
+    from OCP.Precision import Precision
+
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    if Precision.IsInfinite_s(first) or Precision.IsInfinite_s(last):
+        return False
+    kind = curve.GetType()
+    if kind == GeomAbs_Line:
+        box.Add(curve.Value(first))
+        box.Add(curve.Value(last))
+        return True
+    if kind in (GeomAbs_Circle, GeomAbs_Ellipse):
+        conic = curve.Circle() if kind == GeomAbs_Circle else curve.Ellipse()
+        arc = Bnd_Box()
+        BndLib.Add_s(conic, first, last, 0.0, arc)
+        box.Add(arc)
+        return True
+    if kind in (GeomAbs_Hyperbola, GeomAbs_Parabola):
+        conic = (
+            Geom_Hyperbola(curve.Hyperbola())
+            if kind == GeomAbs_Hyperbola
+            else Geom_Parabola(curve.Parabola())
+        )
+        exact = GeomConvert.CurveToBSplineCurve_s(Geom_TrimmedCurve(conic, first, last))
+        return _hold_curve_poles(GeomAdaptor_Curve(exact), box)
+    if kind == GeomAbs_OffsetCurve:
+        # Every point of an offset curve stands the offset off the point of the
+        # curve it comes from at the same parameter, so that curve's bound grown
+        # by the offset holds it.
+        offset = curve.OffsetCurve()
+        basis = Bnd_Box()
+        if not _hold_curve(GeomAdaptor_Curve(offset.BasisCurve(), first, last), basis):
+            return False
+        _hold_grown(basis, abs(offset.Offset()), box)
+        return True
+    return _hold_curve_poles(curve, box)
 
 
 def _shape_of(part):
@@ -1350,6 +1439,25 @@ def _hold_about(centre, reach, box) -> None:
         centre.X() + reach[0],
         centre.Y() + reach[1],
         centre.Z() + reach[2],
+    )
+
+
+def _hold_grown(inner, distance, box) -> None:
+    """Widen ``box`` to hold ``inner`` grown by ``distance`` on every side.
+
+    Taken corner by corner rather than as a gap: a gap belongs to the whole box,
+    and a box with one added to ``box`` would widen all of ``box`` by it.
+    """
+    if inner.IsVoid():
+        return
+    low_x, low_y, low_z, high_x, high_y, high_z = inner.Get()
+    box.Update(
+        low_x - distance,
+        low_y - distance,
+        low_z - distance,
+        high_x + distance,
+        high_y + distance,
+        high_z + distance,
     )
 
 
@@ -1763,11 +1871,22 @@ def _spheres(scene, budget):
     The clock is read before each. Taking a part's box walks all its faces and
     edges, and with many such parts the search would spend its time here before
     it ruled a heading, the clock unread.
+
+    Raises :class:`_Unbounded`, naming every part with no box that holds it for
+    certain. A heading with no sphere in its way is ruled free without a probe,
+    so a sphere drawn about anything less -- the box the part gives of itself
+    among them -- could free a part that clashes; the search stops instead.
     """
-    spheres = []
+    spheres, unbounded = [], []
     for index, part in enumerate(scene.parts):
         budget.check()
-        spheres.append(_sphere(part, scene.reach(index)))
+        bound = scene.box(index)
+        if bound is None:
+            unbounded.append(index)
+        elif not unbounded:
+            spheres.append(_sphere(part, bound))
+    if unbounded:
+        raise _Unbounded(unbounded)
     return spheres
 
 
@@ -1775,21 +1894,18 @@ def _sphere(part, reach):
     """A part's bounding-sphere centre and radius, for the cheap pruning test.
 
     Centred on the middle of the box the part gives of itself, and wide enough
-    to hold ``reach``, the box the sweeps read, where the part has one. The box
-    a part gives of itself is the kernel's own, which can stop short of a
-    free-form face: a sphere about that one alone left the tip of a long
-    free-form solid outside it, and a part passing through the tip was pruned
-    as never in the way.
+    to hold ``reach``, a box that holds the part for certain. The box a part
+    gives of itself is the kernel's own, which can stop short of a free-form
+    face: a sphere about that one alone left the tip of a long free-form solid
+    outside it, and a part passing through the tip was pruned as never in the
+    way.
 
     The centre stays where it was because the headings leading away from a
-    part are drawn from it, and the middle of a box widened by control points
-    can sit well off the part.
+    part are drawn from it, and the middle of the box that holds a free-form
+    part for certain can sit well off the part, out among its control points.
     """
-    box = part.bounding_box()
-    centre, size = box.center(), box.size
+    centre = part.bounding_box().center()
     middle = (float(centre.X), float(centre.Y), float(centre.Z))
-    if reach is None:
-        return middle, float(0.5 * (size.X**2 + size.Y**2 + size.Z**2) ** 0.5)
     corners = reach.Get()
     farthest = [
         max(abs(low - at), abs(high - at))
@@ -1822,6 +1938,21 @@ def _look_ahead(parts) -> float | None:
 
 class _BudgetSpent(Exception):
     """Raised when the measurement has used all the kernel work it was allowed."""
+
+
+class _Unbounded(Exception):
+    """Raised for the parts no box holds for certain, which the search cannot prune by."""
+
+    def __init__(self, indices: list[int]) -> None:
+        super().__init__(indices)
+        self.indices = indices
+
+
+def _unbounded_reason(indices, labels) -> str:
+    """What is said of the order, searched or declared, when :class:`_Unbounded` stopped it."""
+    names = [_at(labels, index) for index in indices]
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"{_ORDER_UNCHECKED_PREFIX} nothing bounds {listed} for certain, so no heading was ruled"
 
 
 class _Budget:

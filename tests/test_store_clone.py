@@ -3,7 +3,9 @@
 import asyncio
 from pathlib import Path
 
-from cadless.store import Store
+import pytest
+
+from cadless.store import PieceMissing, Store
 
 
 def run(coro):
@@ -125,5 +127,155 @@ def test_a_clone_keeps_the_times_of_the_versions_and_messages_it_copies(tmp_path
         assert [m.created_at for m in copied] == [
             m.created_at for m in await s.list_messages(sess.id)
         ]
+
+    run(go())
+
+
+def _kit_missing_its_arm(s):
+    """A project of three stl pieces, base, arm and lid, whose arm has no file."""
+
+    async def go():
+        p = await s.create_project("Kit")
+        parts = [
+            {"index": n, "name": name, "path": ["kit"], "color": None}
+            for n, name in enumerate(["base", "arm", "lid"])
+        ]
+        v = await s.add_version(p.id, "a kit", "result = 1", ok=True, parts=parts)
+        await s.set_current_version(p.id, v.id)
+        d = Path(s.version_artifact_dir(v.id))
+        for n in range(3):
+            f = d / f"model_p{n}.stl"
+            f.write_bytes(bytes([n]) * 84)
+            await s.add_artifact(v.id, "stl", str(f))
+        (d / "model_p1.stl").unlink()
+        return p.id
+
+    return go()
+
+
+def test_a_clone_refuses_a_model_missing_one_of_its_pieces(tmp_path):
+    # Copied without the arm, the lid would be filed as piece 1, which the
+    # copied parts record names the arm.
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        pid = await _kit_missing_its_arm(s)
+        with pytest.raises(PieceMissing) as refused:
+            await s.clone_project(pid)
+        assert (refused.value.kind, refused.value.part, refused.value.pieces) == ("stl", 1, 3)
+
+    run(go())
+
+
+def test_a_refused_clone_writes_nothing_at_all(tmp_path):
+    # Every piece is looked for before the copy is begun, so a refusal known in
+    # advance never makes a project, not even one deleted again afterwards.
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        pid = await _kit_missing_its_arm(s)
+        made = []
+        create_project = s.create_project
+
+        async def recording(*args, **kwargs):
+            project = await create_project(*args, **kwargs)
+            made.append(project.id)
+            return project
+
+        s.create_project = recording
+        with pytest.raises(PieceMissing):
+            await s.clone_project(pid)
+        assert made == []
+
+    run(go())
+
+
+def test_a_clone_leaves_out_a_missing_file_of_a_kind_held_in_one(tmp_path):
+    # One file of its kind renumbers nothing when it is left out, so the copy is
+    # made without it.
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        p = await s.create_project("Bracket")
+        v = await s.add_version(p.id, "a bracket", "result = 1", ok=True)
+        await s.set_current_version(p.id, v.id)
+        d = Path(s.version_artifact_dir(v.id))
+        for name, kind in (("model.stl", "stl"), ("thumbnail.png", "thumbnail")):
+            (d / name).write_bytes(b"x" * 84)
+            await s.add_artifact(v.id, kind, str(d / name))
+        (d / "model.stl").unlink()
+        clone = await s.clone_project(p.id)
+        copied = (await s.list_versions(clone.id))[0]
+        assert [a.kind for a in await s.list_artifacts(copied.id)] == ["thumbnail"]
+
+    run(go())
+
+
+def test_a_clone_refuses_a_guide_missing_one_of_its_frames(tmp_path):
+    # A guide's frames are numbered files too, each shown beside its step, so a
+    # missing one would put every later frame beside the step before its own.
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        p = await s.create_project("Kit")
+        v = await s.add_version(p.id, "a kit", "result = 1", ok=True)
+        d = Path(s.version_artifact_dir(v.id))
+        for n in range(3):
+            (d / f"guide_f{n}.png").write_bytes(bytes([n]) * 8)
+            await s.add_artifact(v.id, "guide", str(d / f"guide_f{n}.png"))
+        (d / "guide_f1.png").unlink()
+        with pytest.raises(PieceMissing) as refused:
+            await s.clone_project(p.id)
+        assert (refused.value.kind, refused.value.part) == ("guide", 1)
+
+    run(go())
+
+
+def test_a_piece_gone_once_the_copy_has_begun_stops_it_and_leaves_nothing(tmp_path):
+    # Looked for and found, then gone before it is copied: stopped rather than
+    # going on to file the lid as the arm.
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        pid = await _kit_missing_its_arm(s)
+        source = (await s.list_versions(pid))[0]
+        arm = Path(s.version_artifact_dir(source.id)) / "model_p1.stl"
+        arm.write_bytes(bytes([1]) * 84)
+        before = [p.id for p in await s.list_projects()]
+        add_version = s.add_version
+
+        async def then_lose_the_arm(*args, **kwargs):
+            made = await add_version(*args, **kwargs)
+            arm.unlink(missing_ok=True)
+            return made
+
+        s.add_version = then_lose_the_arm
+        with pytest.raises(PieceMissing):
+            await s.clone_project(pid)
+        assert [p.id for p in await s.list_projects()] == before
+
+    run(go())
+
+
+def test_a_clone_that_fails_once_begun_leaves_nothing_behind(tmp_path, monkeypatch):
+    # A file can go between being looked for and being copied, and a copy can
+    # fail for its own reasons; either way half a project is not left behind.
+    import cadless.store as module
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        pid = await _kit_missing_its_arm(s)
+        arm = Path(s.version_artifact_dir((await s.list_versions(pid))[0].id)) / "model_p1.stl"
+        arm.write_bytes(bytes([1]) * 84)
+        before = [p.id for p in await s.list_projects()]
+
+        def failing(src, dst):
+            raise OSError("the disk is full")
+
+        monkeypatch.setattr(module.shutil, "copyfile", failing)
+        with pytest.raises(OSError):
+            await s.clone_project(pid)
+        assert [p.id for p in await s.list_projects()] == before
 
     run(go())

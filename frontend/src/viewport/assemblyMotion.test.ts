@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 
+import { expectDrawn, turnedPegs } from "../test/turnedPegs";
+
 import {
   advancePlay,
   apartBox,
@@ -521,6 +523,17 @@ describe("apartBox", () => {
     ]);
     expectVec(box.min.toArray(), [-0.5, -0.5, -0.5]);
     expectVec(box.max.toArray(), [2.5, 10.5, 0.5]);
+  });
+});
+
+describe("apartBox, of parts placed at a turn", () => {
+  it("is what the parts draw, not their shared geometry's box turned", () => {
+    const { model, drawn } = turnedPegs();
+    const groups = new Map(
+      [...model.children].map((peg, i) => [i, new THREE.Group().add(peg)] as [number, THREE.Object3D]),
+    );
+
+    expectDrawn(apartBox(groups, []), drawn);
   });
 });
 
