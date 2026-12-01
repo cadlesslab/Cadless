@@ -180,7 +180,8 @@ There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
 
 - empty → run locally as `python -m cadless._worker_child` in a subprocess;
-- set → POST the job to `<worker_url>/run` and let the worker container run it.
+- set → POST the job to `<worker_url>/run` and let the worker container run it;
+  a `unix:<path>` address is reached over that socket.
 
 Anything you add has to work on both, and the remote path means your change
 crosses a process boundary as JSON. Three constraints follow from that:

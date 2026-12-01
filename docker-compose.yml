@@ -4,10 +4,12 @@
 #   host (127.0.0.1) ──/apps/cadless/*──> proxy:8080 (this stack)
 #   proxy ──/apps/cadless/api/*──> api:8000      (LLM-provider egress)
 #         ──/apps/cadless/*──────> frontend:80   (SPA, base /apps/cadless/)
-#   api ──backnet (internal)──> worker:9000     (no egress; executes build123d)
-#   api + worker share only the `staging` volume: the worker writes a build's
-#   files there and the api copies them out. The `data` volume (database,
-#   artifacts, catalog, settings) is the api's alone.
+#   api ──unix socket──> worker                 (no network at all; executes build123d)
+#   The worker is on no network: the api reaches it through a socket on the
+#   `worker-socket` volume, so nothing a build runs can reach the api's port or
+#   anything else. api + worker share only that and the `staging` volume: the
+#   worker writes a build's files there and the api copies them out. The `data`
+#   volume (database, artifacts, catalog, settings) is the api's alone.
 #
 # Only `proxy` is published on the host. Run: ./start.sh start  (or: make up)
 
@@ -20,6 +22,11 @@ services:
     build:
       context: .
       dockerfile: worker/Dockerfile
+    # On a socket rather than the image's port, since the worker has no network.
+    # Whatever a build left in the socket's directory is cleared first, however
+    # it locked it down, so a worker restarted after one took the socket can
+    # listen there again and nothing a build left there outlives it.
+    command: ["sh", "-c", "chmod -R u+rwx /run/cadless-worker; find /run/cadless-worker -mindepth 1 -delete && exec uvicorn worker.service:app --uds /run/cadless-worker/worker.sock"]
     environment:
       CADLESS_WORKER_URL: "" # force local execution inside the worker
       CADLESS_WORKER_STAGING_DIR: /staging
@@ -33,8 +40,11 @@ services:
       # own files and cannot reach the database, the stored artifacts or the
       # settings (ADR-0011 rule 1).
       - staging:/staging
-    networks:
-      - backnet # internal only -> no network egress for untrusted code
+      # The socket the api reaches the worker on, and nothing else.
+      - worker-socket:/run/cadless-worker
+    # No network: what a build runs can reach neither the api's port nor
+    # anything outside (ADR-0011 rule 1).
+    network_mode: none
     mem_limit: 1024m
     cpus: 2.0
     pids_limit: 256
@@ -49,10 +59,12 @@ services:
     # whatever outlives a worker that died is collected rather than left
     # counted against pids_limit.
     init: true
-    # A worker that could not stop everything a build started takes no more
-    # builds and says so here; it is restarted by hand.
+    # A worker that could not stop everything a build started exits at once,
+    # and restarting the container ends what it left. One that cannot hold what
+    # a build starts at all takes no builds and says so here; it is restarted by
+    # hand.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health')"]
+      test: ["CMD", "python", "-c", "import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(4); s.connect('/run/cadless-worker/worker.sock'); s.sendall(b'GET /health HTTP/1.0' + bytes((13, 10)) * 2); sys.exit(s.recv(64).split()[1:2] != [b'200'])"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -69,7 +81,7 @@ services:
       # up` works with no setup; override CADLESS_CATALOG_ROOT with an absolute host path
       # to serve an external catalog instead.
       CADLESS_CATALOG_ROOT: /catalog
-      CADLESS_WORKER_URL: http://worker:9000
+      CADLESS_WORKER_URL: unix:/run/cadless-worker/worker.sock
       CADLESS_WORKER_STAGING_DIR: /staging
       CADLESS_ROOT_PATH: /apps/cadless/api # for OpenAPI/docs link generation
       # Default provider for a fresh docker run — an Anthropic (Claude) API
@@ -91,7 +103,8 @@ services:
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}
       CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
       # One, as the worker runs one build at a time and there is one worker: a
-      # build past it waits here for its turn instead of being turned away.
+      # build past it waits here for its turn instead of being turned away. Over
+      # the worker's socket the api holds itself to one whatever this says.
       CADLESS_WORKER_MAX_BUILDS: ${CADLESS_WORKER_MAX_BUILDS:-1}
       # Passed through only when set, like the keys below.
       CADLESS_WORKER_FILE_MAX_BYTES:
@@ -107,6 +120,7 @@ services:
     volumes:
       - data:/data
       - staging:/staging
+      - worker-socket:/run/cadless-worker
       # Bundled ./catalog samples by default (or an external catalog via an absolute
       # CADLESS_CATALOG_ROOT), read-only at the container's /catalog.
       - ${CADLESS_CATALOG_ROOT:-./catalog}:/catalog:ro
@@ -114,7 +128,6 @@ services:
       # - ${HOME}/.aws:/home/appuser/.aws:ro
     networks:
       - frontnet # external egress (reaches the LLM provider) + reachable by proxy
-      - backnet # reaches the worker
     # `/packages/import` takes no credentials, and the largest thing it does per
     # request is unpack an archive: a package inside the reader's expansion ratio
     # can reach 128 MiB unpacked, which was measured to peak at 255 MiB while it
@@ -175,11 +188,10 @@ services:
 
 networks:
   frontnet: {}
-  backnet:
-    internal: true # no route to the outside world
 
 volumes:
   data: {}
   staging: {}
+  worker-socket: {}
   caddy_data: {}
   caddy_config: {}

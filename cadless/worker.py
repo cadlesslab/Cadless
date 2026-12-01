@@ -7,14 +7,18 @@ boundary at the process level; the container adds network/FS isolation.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -438,7 +442,13 @@ def _delegate(
     build at a time whatever the cap here says.
     """
     waits_until = time.monotonic() + wall
-    if cfg.worker_max_builds <= 0:
+    # A socket names one worker, which runs one build at a time: a second request
+    # sent while one runs could only be answered by something a build left at
+    # the socket's path, so over a socket the cap is one whatever is set. For
+    # the same reason a build that brought nothing back holds it a moment
+    # longer (``_settle``).
+    size = 1 if cfg.worker_url.startswith(_SOCKET) else cfg.worker_max_builds
+    if size <= 0:
         return _run_remote(
             code,
             export_dir,
@@ -450,7 +460,7 @@ def _delegate(
             kinds=kinds,
             waits_until=waits_until,
         )
-    gate = _slots(cfg.worker_max_builds)
+    gate = _slots(size)
     if not gate.acquire(timeout=wall):
         return ExecResult(
             ok=False,
@@ -539,6 +549,7 @@ def _run_remote(
         # staging while it is read. Without an answer the build may still be
         # running, and what it left is not read at all.
         if not answered:
+            _settle(cfg)
             return result
         return _taken(result, run_dir, export_dir, cfg)
     finally:
@@ -546,13 +557,157 @@ def _run_remote(
             remove_run(run_dir)
 
 
-def _said(refusal) -> str:
+#: How long the slot over a socket stays held after a build that brought no
+#: result back. A worker that could not stop what a build started exits without
+#: answering, and its container ends what was left a moment later; until it
+#: does, what was left can hold the socket's path and answer the next build in
+#: the worker's place. Held this long, the next build finds the container gone.
+_SETTLE_SECS = 1.0
+
+
+def _settle(cfg: Settings) -> None:
+    """Hold the slot a moment after a build over a socket brought nothing back."""
+    if cfg.worker_url.startswith(_SOCKET):
+        time.sleep(_SETTLE_SECS)
+
+
+def _said(refusal, deadline: float) -> str:
     """What a worker's refusal says of itself, as the end of a sentence, or nothing."""
     try:
-        detail = json.loads(refusal.read().decode()).get("detail")
-    except (OSError, ValueError, AttributeError, RecursionError):
+        detail = json.loads(_read_bounded(refusal, deadline, _SAID_MAX_BYTES).decode()).get(
+            "detail"
+        )
+    except (OSError, ValueError, AttributeError, RecursionError, _ReplyRefused):
         return ""  # a gateway's page, or no body: nothing of the worker's to repeat
     return f" ({detail})" if isinstance(detail, str) else ""
+
+
+#: How a worker address names a Unix socket rather than a host: ``unix:`` and
+#: the socket's path.
+_SOCKET = "unix:"
+
+
+def _shut(sock: socket.socket) -> None:
+    """End every read still waiting on ``sock``."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed: nothing is waiting on it
+
+
+class _SocketConnection(http.client.HTTPConnection):
+    """An HTTP connection made over a Unix socket rather than to a host and port.
+
+    Shut at ``deadline``. Each read waits at most the timeout, and anything at
+    the socket's path can answer: one that sends a byte just inside it, the
+    status line and headers included, would otherwise hold the exchange, and
+    the build's one slot, for as long as it kept sending.
+    """
+
+    def __init__(self, host: str, *, path: str, deadline: float, cutoffs: list, **kwargs) -> None:
+        super().__init__(host, **kwargs)
+        self._path = path
+        self._deadline = deadline
+        self._cutoffs = cutoffs
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(self.timeout)
+            sock.connect(self._path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+        cutoff = threading.Timer(max(0.0, self._deadline - time.monotonic()), _shut, (sock,))
+        cutoff.daemon = True
+        cutoff.start()
+        self._cutoffs.append(cutoff)
+
+
+class _SocketHandler(urllib.request.HTTPHandler):
+    """Sends every ``http`` request over one Unix socket, whatever host it names."""
+
+    def __init__(self, path: str, deadline: float, cutoffs: list) -> None:
+        super().__init__()
+        self._path = path
+        self._deadline = deadline
+        self._cutoffs = cutoffs
+
+    def http_open(self, req):
+        return self.do_open(
+            _SocketConnection, req, path=self._path, deadline=self._deadline, cutoffs=self._cutoffs
+        )
+
+
+def _send(
+    req: urllib.request.Request,
+    cfg: Settings,
+    timeout: float,
+    deadline: float,
+    cutoffs: list,
+):
+    """Send ``req`` to the worker at the configured address, over its socket where it names one.
+
+    Over a socket the request goes there and nowhere else. No proxy named in
+    the environment is consulted: it would rewrite the request into the form a
+    proxy takes, which the worker does not route, and the build would be
+    reported as failed. No redirect an answer names is followed, since anything
+    at the socket's path can answer and the api has a network where the worker
+    has none; an answer that redirects is reported as the worker failing. The
+    exchange there ends at ``deadline`` however the answer arrives, by a timer
+    added to ``cutoffs`` for the caller to cancel once it has read what it reads.
+    """
+    if not cfg.worker_url.startswith(_SOCKET):
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        _SocketHandler(cfg.worker_url.removeprefix(_SOCKET), deadline, cutoffs),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener.open(req, timeout=timeout)
+
+
+#: The most of a result taken from a worker. Room for the pairwise lists of an
+#: assembly at the most parts the engine keeps; a result past it -- one carrying
+#: a script's own enormous error, say -- is reported unavailable rather than
+#: repaired. Parsed, a reply can take many times its size, so the cap is held
+#: well below what the api can spare.
+_REPLY_MAX_BYTES = 16 * 1024 * 1024
+
+#: The most of a refusal's body read for what the worker said of it.
+_SAID_MAX_BYTES = 64 * 1024
+
+#: How long past the build's own clock the api waits for the worker's answer:
+#: the worker's start, its measuring and the reply's way back.
+_REPLY_GRACE_SECS = 15.0
+
+
+class _ReplyRefused(Exception):
+    """A worker's reply that is too long, or too slow, to be read."""
+
+
+_PAST_THE_CLOCK = "the worker's reply was still arriving past the build's clock"
+
+
+def _read_bounded(resp, deadline: float, most: int) -> bytes:
+    """A reply's body, read only up to ``most`` bytes and the build's deadline.
+
+    Each read waits at most the request's timeout, so a reply trickled a little
+    at a time would otherwise hold the build for as long as it kept trickling.
+    """
+    chunks, size = [], 0
+    while chunk := resp.read1(1 << 16):
+        size += len(chunk)
+        if size > most:
+            raise _ReplyRefused(f"the worker's reply ran past {most} bytes")
+        if time.monotonic() > deadline:
+            raise _ReplyRefused(_PAST_THE_CLOCK)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _ask_the_worker(
@@ -566,9 +721,6 @@ def _ask_the_worker(
     kinds: tuple[str, ...] | None = None,
 ) -> tuple[ExecResult, bool]:
     """The worker's result for the build, and whether the worker answered with one."""
-    import urllib.error
-    import urllib.request
-
     body = {
         "code": code,
         "export_dir": str(run_dir) if run_dir is not None else None,
@@ -581,15 +733,36 @@ def _ask_the_worker(
     if kinds is not None:
         body["kinds"] = list(kinds)
     payload = json.dumps(body).encode()
+    deadline = time.monotonic() + wall + _REPLY_GRACE_SECS
+    # Over a socket the host is a placeholder the request needs, never looked up.
+    base = "http://worker" if cfg.worker_url.startswith(_SOCKET) else cfg.worker_url.rstrip("/")
     req = urllib.request.Request(
-        cfg.worker_url.rstrip("/") + "/run",
+        base + "/run",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    cutoffs: list[threading.Timer] = []
     try:
-        with urllib.request.urlopen(req, timeout=wall + 15) as resp:
-            data = json.loads(resp.read().decode())
+        return _exchanged(req, cfg, wall, deadline, cutoffs)
+    finally:
+        for cutoff in cutoffs:
+            cutoff.cancel()
+
+
+def _exchanged(
+    req: urllib.request.Request,
+    cfg: Settings,
+    wall: float,
+    deadline: float,
+    cutoffs: list[threading.Timer],
+) -> tuple[ExecResult, bool]:
+    """Send ``req`` and read the worker's answer, refusal or silence into a result."""
+    try:
+        with _send(req, cfg, wall + _REPLY_GRACE_SECS, deadline, cutoffs) as resp:
+            data = json.loads(_read_bounded(resp, deadline, _REPLY_MAX_BYTES).decode())
+    except _ReplyRefused as exc:
+        return ExecResult(ok=False, unavailable=True, error=str(exc)), False
     except urllib.error.HTTPError as exc:
         # Only a busy answer -- a 503 with Retry-After -- asks to be sent again;
         # any other 503, a stopped worker's or a refused directory's, is final.
@@ -600,12 +773,15 @@ def _ask_the_worker(
                 ExecResult(
                     ok=False,
                     unavailable=True,
-                    error=f"the worker gave no answer: {exc}{_said(exc)}",
+                    error=f"the worker gave no answer: {exc}{_said(exc, deadline)}",
                 ),
                 False,
             )
         return ExecResult(ok=False, error=f"the worker failed: {exc}"), False
     except Exception as exc:  # noqa: BLE001 - network/worker failure
+        if time.monotonic() > deadline:
+            # Cut at the deadline before a whole answer came.
+            return ExecResult(ok=False, unavailable=True, error=_PAST_THE_CLOCK), False
         return ExecResult(ok=False, unavailable=True, error=f"worker unreachable: {exc}"), False
     if not isinstance(data, dict):
         return (

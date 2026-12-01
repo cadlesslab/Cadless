@@ -49,7 +49,7 @@ web = [
     # `<1`. FastAPI in particular has shipped breaking changes in minor
     # releases, which makes `<1` a bound that brakes on nothing reachable.
     "fastapi>=0.110,<0.142",
-    "uvicorn>=0.29,<0.54",
+    "uvicorn>=0.41,<0.54",
     "aiosqlite>=0.20,<0.23",
     "sse-starlette>=2.1,<4",
     # cadless/worker.py calls out over HTTP from async request handlers.
@@ -67,7 +67,7 @@ dev = [
     # is not a promise, so the import is declared rather than borrowed.
     "packaging>=24,<27",
     "fastapi>=0.110,<0.142",
-    "uvicorn>=0.29,<0.54",
+    "uvicorn>=0.41,<0.54",
     "aiosqlite>=0.20,<0.23",
     "sse-starlette>=2.1,<4",
     "httpx>=0.27,<0.29",

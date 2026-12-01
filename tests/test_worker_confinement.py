@@ -1,10 +1,16 @@
 """What a build run by the worker service can reach (ADR-0011 rule 1)."""
 
+import contextlib
 import errno
+import http.server
+import json
 import os
 import signal
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +21,10 @@ import worker.service as service
 from cadless.staging import open_run
 from cadless.worker import ExecResult
 from worker import reaper
+
+#: The real one, before the fixture below stands in for it in every test.
+_END_THIS_PROCESS = service._end_this_process
+_END_AT_ONCE = service._end_at_once
 
 
 @pytest.fixture
@@ -34,6 +44,26 @@ def staging(monkeypatch, tmp_path):
 
 #: The reaper reads /proc and calls prctl, which only Linux has.
 _LINUX = pytest.mark.skipif(sys.platform != "linux", reason="the reaper is Linux's alone")
+
+
+@pytest.fixture(autouse=True)
+def ended(monkeypatch):
+    """Each time the worker ended itself: recorded rather than sent, which would end the tests."""
+    ends = []
+    monkeypatch.setattr(service, "_end_this_process", lambda: ends.append(True))
+    return ends
+
+
+class _Exited(Exception):
+    """The worker exiting at once, raised where it would otherwise end the tests."""
+
+
+@pytest.fixture(autouse=True)
+def _exits(monkeypatch):
+    def end_at_once(reason):
+        raise _Exited(reason)
+
+    monkeypatch.setattr(service, "_end_at_once", end_at_once)
 
 
 @pytest.fixture
@@ -291,25 +321,46 @@ def test_a_process_that_was_running_before_the_build_is_left(staging, ran):
         older.wait()
 
 
+@pytest.mark.usefixtures("unreaped")
+def test_a_worker_whose_stop_failed_any_other_way_exits_at_once(staging, ran, monkeypatch, ended):
+    # A stop that broke partway has not shown that nothing was left running.
+    def broken(before):
+        raise RuntimeError("the reaper broke")
+
+    monkeypatch.setattr(reaper, "stop_all_since", broken)
+    with pytest.raises(_Exited) as exited:
+        _run()
+
+    assert str(exited.value) == (
+        "this worker could not stop everything a build started: the reaper broke"
+    )
+    assert ended == []
+
+
 @_LINUX
-def test_a_worker_that_could_not_stop_a_build_takes_no_more(staging, ran, monkeypatch):
+def test_a_worker_that_could_not_stop_a_build_takes_no_more(staging, ran, monkeypatch, ended):
     def short(before):
         raise reaper.StoppedShort("still running")
 
     stop_all_since = reaper.stop_all_since
     monkeypatch.setattr(reaper, "stop_all_since", short)
-    first = _run()
-    # Stopping works again, and the worker stays stopped all the same.
+    with pytest.raises(_Exited) as exited:
+        _run()
+    # Stopping works again, and the worker, stood in for here rather than gone,
+    # stays stopped all the same.
     monkeypatch.setattr(reaper, "stop_all_since", stop_all_since)
     second = _run()
     with TestClient(service.app) as client:
         health = client.get("/health")
 
     reason = "this worker could not stop everything a build started: still running"
-    assert (first.status_code, first.json()["detail"]) == (503, reason)
+    # Exited at once though reached over no socket, answering nothing: what was
+    # left ends with its container.
+    assert str(exited.value) == reason
     assert (second.status_code, second.json()["detail"]) == (503, reason)
     assert (health.status_code, health.json()["status"]) == (503, "stopped")
     assert len(ran) == 1
+    assert ended == []
 
 
 @pytest.mark.usefixtures("unreaped")
@@ -390,12 +441,27 @@ def _compose() -> dict[str, dict]:
     return services
 
 
+def _socket(services: dict[str, dict]) -> tuple[str, str]:
+    """The socket the compose worker listens on, and the volume that holds it."""
+    words = json.loads(services["worker"]["command"])[-1].split()
+    path = words[words.index("--uds") + 1]
+    (volume,) = [
+        entry.split(":")[0]
+        for entry in services["worker"]["volumes"]
+        if entry.split(":")[1] == str(Path(path).parent)
+    ]
+    return path, volume
+
+
 def test_the_compose_worker_mounts_staging_and_no_store_path():
     services = _compose()
     worker, api = services["worker"], services["api"]
     staging = worker["environment"]["CADLESS_WORKER_STAGING_DIR"]
+    _, socket_volume = _socket(services)
 
-    assert worker["volumes"] == [f"staging:{staging}"]
+    assert sorted(worker["volumes"]) == sorted(
+        [f"staging:{staging}", f"{socket_volume}:{Path(_socket(services)[0]).parent}"]
+    )
     # The api names the same directory on the same volume, and keeps its store
     # on a volume the worker does not have.
     assert api["environment"]["CADLESS_WORKER_STAGING_DIR"] == staging
@@ -412,7 +478,8 @@ def test_the_compose_worker_is_given_nothing_but_what_is_listed():
         "build",
         "environment",
         "volumes",
-        "networks",
+        "network_mode",
+        "command",
         "mem_limit",
         "cpus",
         "pids_limit",
@@ -424,6 +491,259 @@ def test_the_compose_worker_is_given_nothing_but_what_is_listed():
         "healthcheck",
         "restart",
     }
+
+
+def test_the_compose_worker_is_on_no_network():
+    # Nothing a build runs can reach the api's port, or anything else, over a
+    # network: the api reaches the worker through a socket instead.
+    worker = _compose()["worker"]
+
+    assert worker["network_mode"] == "none"
+    assert "networks" not in worker
+
+
+def test_the_api_reaches_the_worker_through_a_socket_the_two_alone_share():
+    services = _compose()
+    path, volume = _socket(services)
+
+    # Pinned, not only read back: a worker given another volume at that path
+    # would otherwise pass as well.
+    assert (path, volume) == ("/run/cadless-worker/worker.sock", "worker-socket")
+    # Mounted where the address names, in both: one elsewhere would pass every
+    # other check here and leave builds with no worker to reach.
+    for name in ("api", "worker"):
+        assert f"{volume}:{Path(path).parent}" in services[name]["volumes"]
+    assert services["api"]["environment"]["CADLESS_WORKER_URL"] == f"unix:{path}"
+    assert {
+        name
+        for name, service in services.items()
+        if any(entry.split(":")[0] == volume for entry in service.get("volumes") or ())
+    } == {"api", "worker"}
+
+
+@pytest.mark.parametrize("status, healthy", [(200, True), (503, False)])
+def test_the_compose_worker_s_healthcheck_asks_over_its_socket(sockets, status, healthy):
+    services = _compose()
+    path, _ = _socket(services)
+    check = json.loads(services["worker"]["healthcheck"]["test"])
+    assert check[:3] == ["CMD", "python", "-c"]
+    here = sockets / "w.sock"
+    asked = []
+
+    class Worker(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(status)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = socketserver.UnixStreamServer(str(here), Worker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        run = subprocess.run([sys.executable, "-c", check[3].replace(path, str(here))], timeout=30)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert asked == ["/health"]
+    assert (run.returncode == 0) is healthy
+
+
+def test_the_compose_worker_clears_its_socket_s_directory_before_it_listens(tmp_path):
+    # A build can leave anything at the path -- a file, a directory -- and a
+    # worker that could not bind there again would never start; and anything
+    # it left beside the path would outlive it on the volume.
+    services = _compose()
+    path, _ = _socket(services)
+    command = json.loads(services["worker"]["command"])
+    assert command[:2] == ["sh", "-c"]
+    clearing, _, serving = command[2].partition(" && exec ")
+    assert serving.startswith("uvicorn worker.service:app")
+    socket_dir = tmp_path / "socket-dir"
+    planted = socket_dir / "worker.sock"
+    (planted / "locked" / "deeper").mkdir(parents=True)
+    (planted / "locked").chmod(0)
+    (socket_dir / "left-by-a-build").write_text("for whatever runs next")
+    socket_dir.chmod(0)
+    script = clearing.replace(path, str(planted)).replace(str(Path(path).parent), str(socket_dir))
+
+    try:
+        subprocess.run(["sh", "-c", script], check=True, timeout=30)
+    finally:
+        socket_dir.chmod(0o700)
+        if (planted / "locked").exists():
+            (planted / "locked").chmod(0o700)
+
+    assert socket_dir.is_dir() and list(socket_dir.iterdir()) == []
+
+
+def _on_socket(path):
+    """The worker service as uvicorn serves it on a Unix socket at ``path``."""
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "server": (str(path), None)}
+        await service.app(scope, receive, send)
+
+    return app
+
+
+@pytest.mark.usefixtures("unreaped")
+@pytest.mark.parametrize("taken", ["removed", "replaced", "locked", "linked"])
+def test_a_worker_whose_socket_a_build_took_ends_itself(
+    staging, monkeypatch, sockets, taken, ended
+):
+    path = sockets / "w.sock"
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(path))
+
+    def takes_the_socket(code, **_):
+        if taken == "locked":
+            # Left in place, so the same file, and no longer one anyone can reach.
+            path.chmod(0)
+        elif taken == "linked":
+            # Kept under another name, with a link to it where it stood.
+            path.rename(path.with_name("kept.sock"))
+            path.symlink_to(path.with_name("kept.sock"))
+        else:
+            path.unlink()
+            if taken == "replaced":
+                path.write_text("not a socket")
+        return ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1))
+
+    monkeypatch.setattr(service, "run_code", takes_the_socket)
+    try:
+        with TestClient(_on_socket(path)) as client:
+            reply = client.post("/run", json={"code": "result = 1"})
+            health = client.get("/health")
+    finally:
+        listening.close()
+
+    # The build's own result still goes back; the worker then ends, to be
+    # started afresh on a socket it holds.
+    assert reply.status_code == 200 and reply.json()["ok"]
+    assert ended == [True]
+    assert health.status_code == 503
+
+
+@pytest.mark.usefixtures("unreaped")
+@pytest.mark.parametrize("socket_left", ["in place", "taken"])
+def test_a_worker_that_stopped_short_exits_at_once_whatever_its_socket(
+    staging, ran, monkeypatch, sockets, ended, socket_left
+):
+    # What could not be stopped can take the socket after any look at it, so the
+    # worker exits whether or not it was taken, and answers nothing first.
+    path = sockets / "w.sock"
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(path))
+
+    def stops_short(before):
+        if socket_left == "taken":
+            path.unlink()
+        raise reaper.StoppedShort("one is still running")
+
+    monkeypatch.setattr(reaper, "stop_all_since", stops_short)
+    try:
+        with TestClient(_on_socket(path)) as client, pytest.raises(_Exited):
+            client.post("/run", json={"code": "result = 1"})
+    finally:
+        listening.close()
+
+    assert ended == []
+
+
+def test_a_worker_exits_at_once_though_its_reason_cannot_be_written(monkeypatch):
+    # Not exiting would leave a worker that could not stop a build running beside
+    # what it left, answering the request it was handling as if it had failed.
+    class Unwritable:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def flush(self):
+            raise BrokenPipeError
+
+    exited = []
+    monkeypatch.setattr(service.sys, "stderr", Unwritable())
+    monkeypatch.setattr(service.os, "_exit", exited.append)
+
+    with contextlib.suppress(BrokenPipeError):
+        _END_AT_ONCE("this worker could not stop everything a build started")
+
+    assert exited == [1]
+
+
+def test_an_ending_worker_exits_outright_whatever_is_still_open(monkeypatch):
+    # Asked to stop, the server waits on every open connection, and one held
+    # open by anything at the socket would keep the worker on a socket no longer
+    # its own.
+    signals, exited = [], threading.Event()
+    monkeypatch.setattr(service, "_END_GRACE_SECS", 0.01)
+    monkeypatch.setattr(service.os, "kill", lambda pid, sent: signals.append(sent))
+    monkeypatch.setattr(service.os, "_exit", lambda code: exited.set())
+
+    _END_THIS_PROCESS()
+
+    assert exited.wait(timeout=5)
+    assert signals == [signal.SIGTERM]
+
+
+def test_a_worker_reached_through_no_socket_of_its_own_ends_itself(staging, tmp_path, ended):
+    # A plain file where the socket should be, as a build could have left a
+    # link or a file there before this request came in: nothing it was reached
+    # through is its own, so it ends however the build ends.
+    planted = tmp_path / "worker.sock"
+    planted.write_text("not a socket")
+    held = service._socket_held({"server": (str(planted), None)})
+
+    service._end_if_taken(held)
+
+    assert ended == [True]
+
+
+@pytest.mark.usefixtures("unreaped")
+def test_a_worker_whose_build_raised_after_taking_its_socket_ends_itself(
+    staging, monkeypatch, sockets, ended
+):
+    path = sockets / "w.sock"
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(path))
+
+    def takes_the_socket_and_raises(code, **_):
+        path.unlink()
+        raise RuntimeError("the build broke the worker")
+
+    monkeypatch.setattr(service, "run_code", takes_the_socket_and_raises)
+    try:
+        with TestClient(_on_socket(path), raise_server_exceptions=False) as client:
+            reply = client.post("/run", json={"code": "result = 1"})
+    finally:
+        listening.close()
+
+    assert reply.status_code == 500
+    assert ended == [True]
+
+
+@pytest.mark.usefixtures("unreaped")
+def test_a_worker_whose_socket_is_where_it_was_keeps_running(staging, ran, sockets, ended):
+    path = sockets / "w.sock"
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(path))
+    try:
+        with TestClient(_on_socket(path)) as client:
+            assert client.post("/run", json={"code": "result = 1"}).status_code == 200
+            assert client.get("/health").status_code == 200
+    finally:
+        listening.close()
+
+    assert ended == []
+
+
+def test_the_compose_worker_is_started_again_once_it_ends():
+    # Ending is how it recovers from a build it could not stop or one that took
+    # its socket: only a restart starts it afresh.
+    assert _compose()["worker"]["restart"] == "unless-stopped"
 
 
 def test_the_compose_worker_can_gain_no_privilege():
@@ -473,3 +793,127 @@ def test_the_api_says_at_startup_where_a_worker_is_not_confined_to_staging(
         pass
 
     assert ("CADLESS_WORKER_STAGING_DIR is unset" in caplog.text) is warned
+
+
+# --- ending under the real server, with a connection held open ----------------
+
+#: The worker service under uvicorn on a socket, its reaper and builds stood in
+#: for: "short" stops short of a build's processes, "taken" takes the socket.
+_SERVE = """
+import os
+import sys
+
+import uvicorn
+
+import worker.service as service
+from cadless.worker import ExecResult
+from worker import reaper
+
+path, case = sys.argv[1], sys.argv[2]
+reaper.take_charge = lambda: None
+reaper.running = frozenset
+
+
+def stopped_short(before):
+    raise reaper.StoppedShort("one is still running")
+
+
+def built(code, **_):
+    if case == "taken":
+        os.unlink(path)
+    return ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+
+reaper.stop_all_since = stopped_short if case == "short" else (lambda before: None)
+service.run_code = built
+uvicorn.run(service.app, uds=path, log_level="warning")
+"""
+
+
+def _served(tmp_path, path, case):
+    script = tmp_path / "serve.py"
+    script.write_text(_SERVE)
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "CADLESS_WORKER_STAGING_DIR": str(tmp_path / "staging"),
+    }
+    server = subprocess.Popen(
+        [sys.executable, str(script), str(path), case],
+        env=env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        if server.poll() is not None or time.monotonic() > deadline:
+            server.kill()
+            pytest.fail(f"the worker never listened: {server.stderr.read()}")
+        time.sleep(0.05)
+    return server
+
+
+def _held_open(path):
+    """A connection holding a request open, as a process a build left running could."""
+    held = socket.socket(socket.AF_UNIX)
+    held.connect(str(path))
+    held.sendall(
+        b"POST /run HTTP/1.1\r\nHost: w\r\nContent-Type: application/json\r\n"
+        b"Content-Length: 100000\r\n\r\n{"
+    )
+    return held
+
+
+def _asked_to_build(path) -> bytes:
+    """Everything the worker answers one build with, until it closes the connection."""
+    body = b'{"code": "result = 1"}'
+    asking = socket.socket(socket.AF_UNIX)
+    asking.settimeout(10)
+    asking.connect(str(path))
+    asking.sendall(
+        b"POST /run HTTP/1.1\r\nHost: w\r\nContent-Type: application/json\r\n"
+        b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    )
+    answer = []
+    try:
+        while chunk := asking.recv(65536):
+            answer.append(chunk)
+    except ConnectionResetError:
+        pass  # closed by a worker that exited mid-answer: the answer is what came
+    finally:
+        asking.close()
+    return b"".join(answer)
+
+
+def test_a_worker_that_stopped_short_exits_at_once_under_its_server(tmp_path, sockets):
+    # Answering, or waiting on the connection held open, would give what was
+    # left a moment to take the socket and answer the next build itself.
+    path = sockets / "w.sock"
+    server = _served(tmp_path, path, "short")
+    held = _held_open(path)
+    try:
+        answer = _asked_to_build(path)
+        code = server.wait(timeout=10)
+    finally:
+        held.close()
+        server.kill()
+
+    assert answer == b""
+    assert code == 1
+    assert "could not stop everything a build started" in server.stderr.read()
+
+
+def test_a_worker_whose_socket_was_taken_exits_though_a_connection_is_held_open(tmp_path, sockets):
+    # A graceful stop waits on every open connection; the worker exits anyway.
+    path = sockets / "w.sock"
+    server = _served(tmp_path, path, "taken")
+    held = _held_open(path)
+    try:
+        answer = _asked_to_build(path)
+        code = server.wait(timeout=10)
+    finally:
+        held.close()
+        server.kill()
+
+    assert answer.startswith(b"HTTP/1.1 200")
+    assert code == 1

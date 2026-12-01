@@ -1,14 +1,32 @@
 """Remote worker delegation + worker service tests."""
 
+import contextlib
+import http.server
 import json
 import os
+import socket
+import socketserver
+import threading
+import time
+import urllib.request
 from pathlib import Path
 
 import pytest
 
+from cadless import worker
 from cadless.config import Settings
 from cadless.staging import open_run
 from cadless.worker import run_code
+
+
+class _Once:
+    """Reads as a reply does: its whole body once, then nothing."""
+
+    def read1(self, size=-1):
+        if getattr(self, "_given", False):
+            return b""
+        self._given = True
+        return self.read()
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +47,7 @@ def staging(monkeypatch, tmp_path):
     return root
 
 
-class _Reply:
+class _Reply(_Once):
     def __init__(self, body: dict):
         self._b = json.dumps(body).encode()
 
@@ -68,6 +86,130 @@ def _worker_writing(monkeypatch, files, *, reply=None, sent=None, link=None):
 
 def _remote() -> Settings:
     return Settings(worker_url="http://worker:9000")
+
+
+class _SocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+@pytest.fixture
+def worker_socket(sockets):
+    """A worker answering on a Unix socket: its path, and the requests it was sent."""
+    path, seen = sockets / "worker.sock", []
+
+    class Worker(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(
+                (self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            )
+            reply = json.dumps({"ok": True, "volume": 8.0, "bbox": [2, 2, 2]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *_):
+            pass
+
+    server = _SocketServer(str(path), Worker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield path, seen
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_worker_on_a_unix_socket_is_reached_over_it_and_no_proxy(monkeypatch, worker_socket):
+    path, seen = worker_socket
+    # Were a proxy consulted, the request would reach the worker in the form a
+    # proxy takes, which it does not route.
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+
+    res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert res.ok and res.volume == 8.0
+    assert [(url, body["code"]) for url, body in seen] == [("/run", "result = 1")]
+
+
+def test_a_reply_over_the_socket_cannot_send_the_api_onto_the_network(sockets):
+    # Anything at the socket's path is reached, so a redirect it answers with
+    # must not be followed: the api has a network, the worker does not.
+    outside, reached = socket.socket(), []
+    outside.bind(("127.0.0.1", 0))
+    outside.listen()
+    outside.settimeout(5)
+
+    def note_who_comes():
+        try:
+            reached.append(outside.accept())
+        except OSError:
+            pass
+
+    watcher = threading.Thread(target=note_who_comes, daemon=True)
+    watcher.start()
+    where = f"https://127.0.0.1:{outside.getsockname()[1]}/elsewhere"
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(302)
+            self.send_header("Location", where)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    path = sockets / "worker.sock"
+    server = _SocketServer(str(path), Redirecting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        outside.close()
+        watcher.join(10)
+
+    assert not res.ok
+    assert reached == []
+
+
+def test_a_unix_socket_with_no_worker_on_it_leaves_the_build_unavailable(sockets):
+    res = run_code("result = 1", config=Settings(worker_url=f"unix:{sockets / 'none.sock'}"))
+
+    # Dialled and found absent, not an address the client could not read.
+    assert not res.ok and res.unavailable and "No such file" in res.error
+
+
+def test_a_worker_on_a_socket_that_never_answers_is_given_up_on(sockets):
+    path = sockets / "silent.sock"
+    silent = socket.socket(socket.AF_UNIX)
+    silent.bind(str(path))
+    silent.listen()
+    req = urllib.request.Request("http://worker/run", data=b"{}", method="POST")
+    outcome, cutoffs = [], []
+
+    def ask():
+        try:
+            worker._send(
+                req, Settings(worker_url=f"unix:{path}"), 1.0, time.monotonic() + 30, cutoffs
+            )
+        except OSError as exc:
+            outcome.append(exc)
+        finally:
+            for cutoff in cutoffs:
+                cutoff.cancel()
+
+    asking = threading.Thread(target=ask, daemon=True)
+    try:
+        asking.start()
+        asking.join(10)
+    finally:
+        silent.close()
+
+    assert not asking.is_alive() and outcome
 
 
 def test_run_code_delegates_when_worker_url_set(monkeypatch, tmp_path, staging):
@@ -189,7 +331,7 @@ def test_a_worker_that_gave_no_answer_leaves_the_run_directory_alone(monkeypatch
 def test_run_code_remote_forwards_export_scale(monkeypatch, tmp_path):
     captured = {}
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __init__(self, body):
             self._b = body.encode()
 
@@ -284,7 +426,7 @@ def test_run_code_remote_sends_the_assembly_flag(monkeypatch):
 
     captured = {}
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -310,7 +452,7 @@ def test_run_code_remote_sends_the_clock_the_build_runs_on(monkeypatch, assembly
 
     captured = {}
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -349,7 +491,7 @@ def test_worker_service_runs_a_measured_build_on_the_clock_it_is_sent():
 def test_run_code_remote_rebuilds_the_assembly_measurements(monkeypatch):
     import urllib.request
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -389,7 +531,7 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
         {"index": 1, "name": "wheel", "path": ["car"], "color": [1.0, 0.0, 0.0, 1.0]},
     ]
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -428,7 +570,7 @@ def test_run_code_remote_survives_a_payload_from_a_different_engine_build(monkey
     # instead: read what it recognises, ignore the rest.
     import urllib.request
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -454,7 +596,7 @@ def test_run_code_remote_survives_a_payload_from_a_different_engine_build(monkey
 def test_run_code_remote_without_the_field_leaves_it_unset(monkeypatch):
     import urllib.request
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -525,7 +667,7 @@ def _reply(monkeypatch, body: str, **asked):
     """What the remote path makes of the worker service answering ``body`` to a run asked with ``asked``."""
     import urllib.request
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -589,7 +731,7 @@ def _sent(monkeypatch, **asked) -> dict:
 
     captured = {}
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -641,7 +783,7 @@ def test_a_reply_that_says_nothing_of_an_order_that_binds_does_not_establish_it(
         "assembly": {"part_bboxes": [[1, 1, 1], [1, 1, 1]], "order": [1, 0]},
     }
 
-    class FakeResp:
+    class FakeResp(_Once):
         def __enter__(self):
             return self
 
@@ -853,3 +995,279 @@ def test_worker_service_writes_only_the_kinds_asked(staging):
     assert sorted(path.name for path in run_dir.iterdir()) == ["model_p0.stl", "model_p1.stl"]
     assert reply["stl_path"] == str(run_dir / "model_p0.stl")
     assert (reply["glb_path"], reply["assembly_glb_path"]) == (None, None)
+
+
+_RESULT = json.dumps({"ok": True, "volume": 8.0, "bbox": [2, 2, 2]}).encode()
+
+
+def _answer(handler, status, body):
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+@contextlib.contextmanager
+def _worker_answering(path, answer):
+    """A worker on a Unix socket at ``path`` answering each build with ``answer(handler)``.
+
+    Yields the paths it was asked for, in order. Anything it is asked with GET
+    it answers with a result, so a redirect followed to it would succeed.
+    """
+    asked = []
+
+    class Worker(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            answer(self)
+
+        def do_GET(self):
+            asked.append(self.path)
+            _answer(self, 200, _RESULT)
+
+        def log_message(self, *_):
+            pass
+
+    server = _SocketServer(str(path), Worker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield asked
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_worker_that_gave_no_answer_over_the_socket_leaves_the_build_unavailable(sockets, status):
+    path = sockets / "worker.sock"
+    refused = json.dumps({"detail": "the export directory is not empty"}).encode()
+    with _worker_answering(path, lambda handler: _answer(handler, status, refused)) as asked:
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    # Read as over http, so never repaired as the script's own fault, and,
+    # asking for nothing, never sent again.
+    assert not res.ok and res.unavailable
+    assert res.error.startswith("the worker gave no answer")
+    assert res.error.endswith("(the export directory is not empty)")
+    assert asked == ["/run"]
+
+
+def test_a_worker_busy_over_the_socket_is_sent_the_build_again(sockets, monkeypatch):
+    monkeypatch.setattr(worker, "_BUSY_POLL_SECS", 0.05)
+    path = sockets / "worker.sock"
+    busy = json.dumps({"detail": "this worker is running another build"}).encode()
+
+    def busy_once(handler):
+        if len(asked) == 1:
+            handler.send_response(503)
+            handler.send_header("Retry-After", "1")
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(busy)))
+            handler.end_headers()
+            handler.wfile.write(busy)
+        else:
+            _answer(handler, 200, _RESULT)
+
+    with _worker_answering(path, busy_once) as asked:
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert res.ok and res.volume == 8.0
+    assert asked == ["/run", "/run"]
+
+
+def test_a_worker_that_failed_over_the_socket_fails_the_build(sockets):
+    path = sockets / "worker.sock"
+    failed = json.dumps({"detail": "Internal Server Error"}).encode()
+    with _worker_answering(path, lambda handler: _answer(handler, 500, failed)):
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert not res.ok and not res.unavailable
+    assert res.error.startswith("the worker failed")
+
+
+def test_a_redirect_over_the_socket_is_not_followed_even_to_the_socket(sockets):
+    path = sockets / "worker.sock"
+
+    def redirect(handler):
+        handler.send_response(302)
+        handler.send_header("Location", "http://worker/elsewhere")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    with _worker_answering(path, redirect) as asked:
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert not res.ok and res.error.startswith("the worker failed")
+    assert asked == ["/run"]
+
+
+def test_a_reply_past_the_cap_is_given_up_on_before_it_is_read_whole(sockets, monkeypatch):
+    monkeypatch.setattr(worker, "_REPLY_MAX_BYTES", 1024)
+    path = sockets / "worker.sock"
+    padded = _RESULT + b" " * 4096
+    with _worker_answering(path, lambda handler: _answer(handler, 200, padded)):
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert not res.ok and res.unavailable
+    assert res.error == "the worker's reply ran past 1024 bytes"
+
+
+def test_a_refusal_past_its_cap_is_repeated_without_what_it_said(sockets, monkeypatch):
+    monkeypatch.setattr(worker, "_SAID_MAX_BYTES", 64)
+    path = sockets / "worker.sock"
+    said = json.dumps({"detail": "busy" + " " * 200}).encode()
+    with _worker_answering(path, lambda handler: _answer(handler, 503, said)):
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert not res.ok and res.unavailable
+    assert res.error.endswith("Service Unavailable")
+
+
+def test_a_reply_trickled_past_the_build_s_clock_is_given_up_on(sockets, monkeypatch):
+    monkeypatch.setattr(worker, "_REPLY_GRACE_SECS", 0.0)
+    path = sockets / "worker.sock"
+
+    def trickle(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(_RESULT)))
+        handler.end_headers()
+        try:
+            for at in range(len(_RESULT)):
+                handler.wfile.write(_RESULT[at : at + 1])
+                handler.wfile.flush()
+                time.sleep(0.1)
+        except OSError:
+            pass  # given up on: the api closed the connection
+
+    started = time.monotonic()
+    with _worker_answering(path, trickle):
+        res = run_code(
+            "result = 1", config=Settings(worker_url=f"unix:{path}", exec_timeout_secs=1)
+        )
+
+    # Each byte comes well inside the socket's timeout, so only the deadline
+    # over the whole reply ends it; read to the end, it would take over 4s.
+    assert not res.ok and res.unavailable
+    assert res.error == "the worker's reply was still arriving past the build's clock"
+    assert time.monotonic() - started < 3
+
+
+def test_an_answer_trickled_before_its_body_is_given_up_on_at_the_build_s_clock(
+    sockets, monkeypatch
+):
+    # The status line and headers come a byte at a time, each well inside the
+    # socket's timeout, so only the deadline over the whole exchange ends it.
+    monkeypatch.setattr(worker, "_REPLY_GRACE_SECS", 0.0)
+    path = sockets / "worker.sock"
+    head = b"HTTP/1.1 200 OK\r\n" + b"X-Pad: " + b"a" * 60 + b"\r\n"
+
+    class Trickling(socketserver.StreamRequestHandler):
+        def handle(self):
+            try:
+                for at in range(len(head)):
+                    self.wfile.write(head[at : at + 1])
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass  # given up on: the api closed the connection
+
+    server = _SocketServer(str(path), Trickling)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    started = time.monotonic()
+    try:
+        res = run_code(
+            "result = 1", config=Settings(worker_url=f"unix:{path}", exec_timeout_secs=1)
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Read to its end the head alone would take over 8s.
+    assert not res.ok and res.unavailable
+    assert res.error == "the worker's reply was still arriving past the build's clock"
+    assert time.monotonic() - started < 4
+
+
+def test_a_timed_out_build_answered_just_past_its_clock_is_read_as_timed_out(sockets):
+    # The worker answers a build it ended at its clock a moment after that clock;
+    # the grace past it is what keeps the answer the script's timeout, which is
+    # repaired, rather than no answer at all.
+    path = sockets / "worker.sock"
+    timed_out = json.dumps(
+        {"ok": False, "timed_out": True, "error": "execution exceeded 0.3s wall-clock limit"}
+    ).encode()
+
+    def late(handler):
+        time.sleep(0.6)
+        _answer(handler, 200, timed_out)
+
+    with _worker_answering(path, late):
+        res = run_code(
+            "result = 1", config=Settings(worker_url=f"unix:{path}", exec_timeout_secs=0.3)
+        )
+
+    assert res.timed_out and not res.unavailable
+
+
+def test_a_build_that_brought_nothing_back_over_a_socket_holds_the_slot_a_moment(
+    sockets, monkeypatch
+):
+    # A worker that could not stop what a build started exits without answering,
+    # and what was left can hold the socket until its container ends: the next
+    # build waits that moment out rather than being sent into it.
+    monkeypatch.setattr(worker, "_SETTLE_SECS", 0.5)
+    path = sockets / "worker.sock"
+    arrived, closed, results = [], [], {}
+
+    def silent_first(handler):
+        arrived.append(time.monotonic())
+        if len(arrived) == 1:
+            time.sleep(0.2)  # the next build is waiting on the slot by now
+            handler.close_connection = True
+            closed.append(time.monotonic())
+            return
+        _answer(handler, 200, _RESULT)
+
+    cfg = Settings(worker_url=f"unix:{path}")
+
+    def build(name):
+        results[name] = run_code("result = 1", config=cfg)
+
+    with _worker_answering(path, silent_first):
+        first = threading.Thread(target=build, args=("first",))
+        first.start()
+        while not arrived:
+            time.sleep(0.01)
+        second = threading.Thread(target=build, args=("second",))
+        second.start()
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+    assert results["first"].unavailable
+    assert results["second"].ok
+    assert arrived[1] - closed[0] >= 0.45
+
+
+def _cutoffs_waiting():
+    return [
+        thread
+        for thread in threading.enumerate()
+        if isinstance(thread, threading.Timer)
+        and thread.function is worker._shut
+        and thread.is_alive()
+    ]
+
+
+def test_an_exchange_over_a_socket_leaves_no_cut_off_waiting_once_it_ends(sockets):
+    # Each exchange's cut-off would otherwise sleep out the build's whole clock
+    # and its grace, a thread for every build.
+    path = sockets / "worker.sock"
+    with _worker_answering(path, lambda handler: _answer(handler, 200, _RESULT)):
+        assert run_code("result = 1", config=Settings(worker_url=f"unix:{path}")).ok
+
+    gone_by = time.monotonic() + 5
+    while _cutoffs_waiting() and time.monotonic() < gone_by:
+        time.sleep(0.05)
+    assert _cutoffs_waiting() == []

@@ -19,7 +19,7 @@
 #   pytest>=8.0,<10
 #   ruff>=0.6,<0.17
 #   sse-starlette>=2.1,<4
-#   uvicorn>=0.29,<0.54
+#   uvicorn>=0.41,<0.54
 
 aiosqlite==0.22.1
     # via cadless (pyproject.toml)
