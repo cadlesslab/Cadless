@@ -9,7 +9,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 
 from backend.deps import get_store
-from cadless.artifact_kinds import PART_KINDS
+from cadless.artifact_kinds import PART_KINDS, parts_held
 from cadless.exporters import ASSEMBLY_FILES
 from cadless.scoped_store import ScopedStore
 
@@ -62,12 +62,28 @@ async def _resolve(store: ScopedStore, version_id: int, kind: str) -> str:
 async def _download(version_id: int, kind: str, store: ScopedStore) -> FileResponse:
     """The version's one file of ``kind``.
 
-    A part kind held in several pieces is refused rather than served: any one
-    piece, handed back as the model, would be a fragment with nothing to say it
-    is one. The refusal names where each piece is instead.
+    A part kind held in several pieces, one per part, is refused rather than
+    served: any one piece, handed back as the model, would be a fragment with
+    nothing to say it is one. The refusal names where each piece is instead.
+
+    The parts are counted from everything that records them, not from this
+    kind's files alone: a version whose build named two parts, or wrote two
+    files of another kind, and kept one file of this kind is a model with a part
+    missing from it, and that one file is not the model either.
     """
     if kind in PART_KINDS:
-        parts = sorted(a.part for a in await store.list_artifacts(version_id) if a.kind == kind)
+        artifacts = await store.list_artifacts(version_id)
+        parts = sorted(a.part for a in artifacts if a.kind == kind)
+        version = await store.get_version(version_id)
+        held = parts_held(version.parts if version else None, [a.kind for a in artifacts])
+        if parts and len(parts) < held:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This model is in {held} parts, but {kind} files are kept for only "
+                    f"{len(parts)} of them, so no one {kind} file holds it and none is served."
+                ),
+            )
         if len(parts) > 1:
             listed = f"{', '.join(str(part) for part in parts[:-1])} and {parts[-1]}"
             raise HTTPException(

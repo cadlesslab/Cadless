@@ -174,6 +174,83 @@ def test_the_unnumbered_route_refuses_a_model_in_several_pieces(client, store):
     )
 
 
+def _seed_stl_files(store, *, stl=1, names=None, glb_parts=0):
+    """``stl`` stl files, under the part names and the number of glb files given."""
+
+    async def go():
+        p = await store.create_project("P")
+        parts = [{"index": n, "name": name, "path": []} for n, name in enumerate(names or ())]
+        v = await store.add_version(p.id, "x", "result=1", ok=True, parts=parts or None)
+        d = Path(store.version_artifact_dir(v.id))
+        stems = ["model"] if stl == 1 else [f"model_p{n}" for n in range(stl)]
+        for stem in stems:
+            (d / f"{stem}.stl").write_bytes(b"\x00" * 84)
+            await store.add_artifact(v.id, "stl", str(d / f"{stem}.stl"))
+        for n in range(glb_parts):
+            f = d / f"model_p{n}.glb"
+            f.write_bytes(b"glTF")
+            await store.add_artifact(v.id, "glb", str(f))
+        return v.id
+
+    return asyncio.run(go())
+
+
+def test_one_file_of_a_model_its_record_names_in_parts_is_not_served_as_the_model(client, store):
+    """The file count alone cannot see a part that has no file of this kind: the
+    names its build gave its parts can."""
+    vid = _seed_stl_files(store, names=["base", "lid"])
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 409
+    assert r.json()["detail"] == (
+        "This model is in 2 parts, but stl files are kept for only 1 of them, so no "
+        "one stl file holds it and none is served."
+    )
+
+
+def test_one_file_of_a_model_another_kind_holds_in_parts_is_not_served_as_the_model(client, store):
+    vid = _seed_stl_files(store, glb_parts=3)
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 409
+    assert r.json()["detail"].startswith("This model is in 3 parts, but stl files are kept")
+
+
+def test_several_files_of_a_model_held_in_more_parts_than_that_are_not_named_as_its_pieces(
+    client, store
+):
+    """Named as the model's pieces, two files of a model in three parts would
+    send the person away with two thirds of it."""
+    vid = _seed_stl_files(store, stl=2, names=["base", "lid", "hinge"])
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 409
+    assert r.json()["detail"] == (
+        "This model is in 3 parts, but stl files are kept for only 2 of them, so no "
+        "one stl file holds it and none is served."
+    )
+
+
+def test_a_model_its_record_names_in_parts_with_no_file_of_a_kind_has_none_to_serve(client, store):
+    vid = _seed_stl_files(store, stl=0, names=["base", "lid"])
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 404
+
+
+def test_a_model_of_one_named_part_downloads_as_before(client, store):
+    vid = _seed_stl_files(store, names=["bracket"])
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 200
+    assert r.content == b"\x00" * 84
+
+
 def test_a_kind_with_no_media_type_is_refused_rather_than_served(client, store):
     """A kind is user input on this route, unlike the fixed ones beside it.
 
