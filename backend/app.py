@@ -75,8 +75,8 @@ async def _report_orphans(store: Store) -> None:
 
     Startup is a convenient moment rather than a safe one, and the difference
     matters to whoever reads this next. It is **not** true that nothing is in
-    flight: the worker is its own container on the same volume, restarts
-    independently, and can be finishing an export while this api boots. What
+    flight: more than one api process can share the data volume, and another
+    can be copying a build's files into its run directory while this one boots. What
     makes staging safe is the grace window, not the timing — so lowering the
     grace on the strength of "it runs at startup" would break it.
 
@@ -101,7 +101,7 @@ async def _report_orphans(store: Store) -> None:
         return
     held = 0
     for path in orphans:
-        # One file going while we add up is ordinary on a shared volume, and
+        # One file going while we add up is ordinary while builds are filed, and
         # must cost the byte total rather than the whole report: a count with a
         # partial size still tells the reader what they came for.
         with contextlib.suppress(OSError):
@@ -185,6 +185,21 @@ async def _autoload_catalog(store: Store) -> None:
                 logger.info("autoloaded %d catalog item(s) from %s", len(fresh), catalog_dir)
 
 
+def _warn_if_unconfined() -> None:
+    """Say so where builds go to a worker but staging was left under the data directory.
+
+    Builds still work there, which is why nothing refuses it: a worker that was
+    given the data directory before staging existed keeps running every build,
+    and keeps reaching the database, the stored artifacts and the settings.
+    """
+    if settings.worker_url and settings.worker_staging_dir is None:
+        logger.warning(
+            "CADLESS_WORKER_STAGING_DIR is unset, so staging sits under the data "
+            "directory: a worker that mounts the data directory is not confined to "
+            "staging. Set it, and give the worker that directory alone."
+        )
+
+
 def create_app(store: Store | None = None) -> FastAPI:
     store = store or get_store()
 
@@ -194,6 +209,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         # belongs to a process that has gone.
         started = datetime.now(UTC).isoformat()
         await store.init()
+        _warn_if_unconfined()
         if settings.settle_interrupted_on_start:
             await _settle_interrupted(store, before=started)
         await _report_orphans(store)

@@ -14,19 +14,23 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path
 
 from cadless._worker_child import SENTINEL
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
     AssemblyMeasurements,
     CheckRequest,
     read_check_request,
 )
-from cadless.assembly_tree import parts_record
+from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.print_fit import _dimensions, _number
+from cadless.staging import StagingRefused, open_run, remove_run, take_run
 
 
 @dataclass
@@ -424,16 +428,27 @@ def _delegate(
     check: CheckRequest | None = None,
     kinds: tuple[str, ...] | None = None,
 ) -> ExecResult:
-    """Hand the build to the worker once one of its slots is free.
+    """Hand the build to the worker once one of its slots is free, and the worker with it.
 
     The wait is taken here, before the request is made, so time spent waiting
     never counts against how long the request may take. It lasts at most the
     build's own clock: every caller has one, while not every caller has a turn
-    whose budget could bound it instead.
+    whose budget could bound it instead. A worker that answers it is running
+    another build is asked again within that same wait, since a worker runs one
+    build at a time whatever the cap here says.
     """
+    waits_until = time.monotonic() + wall
     if cfg.worker_max_builds <= 0:
         return _run_remote(
-            code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
+            code,
+            export_dir,
+            export_scale,
+            check_assembly,
+            cfg,
+            wall,
+            check=check,
+            kinds=kinds,
+            waits_until=waits_until,
         )
     gate = _slots(cfg.worker_max_builds)
     if not gate.acquire(timeout=wall):
@@ -444,10 +459,26 @@ def _delegate(
         )
     try:
         return _run_remote(
-            code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
+            code,
+            export_dir,
+            export_scale,
+            check_assembly,
+            cfg,
+            wall,
+            check=check,
+            kinds=kinds,
+            waits_until=waits_until,
         )
     finally:
         gate.release()
+
+
+#: How long a build waits before asking a busy worker again.
+_BUSY_POLL_SECS = 1.0
+
+
+class _Busy(Exception):
+    """The worker is running another build, and asked to be sent this one again."""
 
 
 def _run_remote(
@@ -459,21 +490,88 @@ def _run_remote(
     wall: float,
     check: CheckRequest | None = None,
     kinds: tuple[str, ...] | None = None,
+    *,
+    waits_until: float,
 ) -> ExecResult:
     """Delegate execution to the isolated worker service over HTTP.
 
-    Both api and worker share the artifacts volume at the same path, so the worker
-    writes the run's files into `export_dir` and the api reads them back. ``wall`` is the
-    clock the build runs on there, sent so the worker keeps the api's choice.
-    ``check`` and ``kinds`` are each sent only where one was asked, so a worker is
-    sent what it always was where nothing is.
+    The worker never sees ``export_dir``. Where files are asked for, the build is
+    given a fresh directory of its own in staging, the one part of storage api
+    and worker share; once the worker answers, its files are taken out of it once
+    into ``export_dir`` and the paths it reported are moved onto that copy. A
+    path it reported that was not taken is dropped, so nothing after this reads
+    staging, or anything a reply names. ``wall`` is the clock the build runs on
+    there, sent so the worker keeps the api's choice. ``check`` and ``kinds`` are
+    each sent only where one was asked, so a worker is sent what it always was
+    where nothing is. A worker busy with another build is asked again until
+    ``waits_until``; it refused before touching the directory, so the same one
+    is sent each time.
     """
+    run_dir = None
+    if export_dir:
+        try:
+            run_dir = open_run(cfg.worker_staging_root)
+        except OSError as exc:
+            return ExecResult(
+                ok=False, unavailable=True, error=f"no staging directory could be made: {exc}"
+            )
+    try:
+        while True:
+            try:
+                result, answered = _ask_the_worker(
+                    code, run_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
+                )
+                break
+            except _Busy:
+                left = waits_until - time.monotonic()
+                if left <= 0:
+                    return ExecResult(
+                        ok=False,
+                        unavailable=True,
+                        error=(
+                            f"the worker was still running another build after {wall:g}s, "
+                            "so this build never started"
+                        ),
+                    )
+                time.sleep(min(_BUSY_POLL_SECS, left))
+        # Taken only from a worker that answered with a result: it has stopped
+        # everything the build started before answering, so nothing is writing
+        # staging while it is read. Without an answer the build may still be
+        # running, and what it left is not read at all.
+        if not answered:
+            return result
+        return _taken(result, run_dir, export_dir, cfg)
+    finally:
+        if run_dir is not None:
+            remove_run(run_dir)
+
+
+def _said(refusal) -> str:
+    """What a worker's refusal says of itself, as the end of a sentence, or nothing."""
+    try:
+        detail = json.loads(refusal.read().decode()).get("detail")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return ""  # a gateway's page, or no body: nothing of the worker's to repeat
+    return f" ({detail})" if isinstance(detail, str) else ""
+
+
+def _ask_the_worker(
+    code: str,
+    run_dir: Path | None,
+    export_scale: float,
+    check_assembly: bool,
+    cfg: Settings,
+    wall: float,
+    check: CheckRequest | None = None,
+    kinds: tuple[str, ...] | None = None,
+) -> tuple[ExecResult, bool]:
+    """The worker's result for the build, and whether the worker answered with one."""
     import urllib.error
     import urllib.request
 
     body = {
         "code": code,
-        "export_dir": export_dir,
+        "export_dir": str(run_dir) if run_dir is not None else None,
         "export_scale": export_scale,
         "check_assembly": check_assembly,
         "timeout": wall,
@@ -493,18 +591,82 @@ def _run_remote(
         with urllib.request.urlopen(req, timeout=wall + 15) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
+        # Only a busy answer -- a 503 with Retry-After -- asks to be sent again;
+        # any other 503, a stopped worker's or a refused directory's, is final.
+        if exc.code == 503 and (exc.headers or {}).get("Retry-After") is not None:
+            raise _Busy from None
         if exc.code in _NO_ANSWER_STATUSES:
-            return ExecResult(ok=False, unavailable=True, error=f"the worker gave no answer: {exc}")
-        return ExecResult(ok=False, error=f"the worker failed: {exc}")
+            return (
+                ExecResult(
+                    ok=False,
+                    unavailable=True,
+                    error=f"the worker gave no answer: {exc}{_said(exc)}",
+                ),
+                False,
+            )
+        return ExecResult(ok=False, error=f"the worker failed: {exc}"), False
     except Exception as exc:  # noqa: BLE001 - network/worker failure
-        return ExecResult(ok=False, unavailable=True, error=f"worker unreachable: {exc}")
+        return ExecResult(ok=False, unavailable=True, error=f"worker unreachable: {exc}"), False
     if not isinstance(data, dict):
-        return ExecResult(ok=False, unavailable=True, error="the worker's reply is not a result")
+        return (
+            ExecResult(ok=False, unavailable=True, error="the worker's reply is not a result"),
+            False,
+        )
     rc = data.get("repair_context")
-    return _read_result(
+    result = _read_result(
         data,
         _repair_context_from_payload(rc, "last_traceback") if isinstance(rc, dict) else None,
     )
+    return result, True
+
+
+#: The fields of a result that name a file the build wrote. Read off the result
+#: rather than listed, so a kind added to it is moved onto the copy or dropped
+#: like the rest, never handed on naming staging.
+_FILE_FIELDS = tuple(field.name for field in fields(ExecResult) if field.name.endswith("_path"))
+
+#: The most files one build's run is taken with: every kind of every part the
+#: engine keeps, and the whole-assembly files.
+_MOST_FILES = MAX_PARTS * len(PART_KINDS) + len(ASSEMBLY_FILES)
+
+
+def _taken(
+    result: ExecResult, run_dir: Path | None, export_dir: str | None, cfg: Settings
+) -> ExecResult:
+    """``result`` with the build's files taken out of staging and its paths moved onto them.
+
+    A reported path is kept only where it names a file in the build's own staging
+    directory that was taken; it then names the copy. Every other path is
+    dropped, a run with no directory keeping none, since whatever it names was
+    not copied and is not the api's to read.
+    """
+    if run_dir is None:
+        return replace(result, **dict.fromkeys(_FILE_FIELDS))
+    dest = Path(export_dir)
+    try:
+        taken = take_run(
+            run_dir,
+            dest,
+            cap=cfg.worker_file_max_bytes,
+            max_files=_MOST_FILES,
+            max_bytes=cfg.worker_run_max_bytes,
+        )
+    except StagingRefused as refused:
+        return ExecResult(ok=False, error=f"the build's files were refused: {refused}")
+    except OSError as exc:
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error=f"the build's files could not be copied out of staging: {exc}",
+        )
+
+    def moved(reported: str | None) -> str | None:
+        if reported is None:
+            return None
+        path = Path(reported)
+        return str(dest / path.name) if path.parent == run_dir and path.name in taken else None
+
+    return replace(result, **{field: moved(getattr(result, field)) for field in _FILE_FIELDS})
 
 
 def _parse_payload(stdout: str) -> dict | None:

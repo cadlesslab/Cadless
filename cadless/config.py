@@ -197,13 +197,34 @@ class Settings(BaseSettings):
     # api delegates code execution to the isolated worker service over the internal
     # network instead of spawning a local subprocess. Empty = run locally.
     worker_url: str = ""
-    # How many builds may be with that worker at once; 0 for no cap. Builds the
-    # worker is handed at once share its fixed CPU and memory, so past a few each
-    # slows the rest; a build past the cap waits here for a slot, at most for its
-    # own clock, and one that gets none never starts. Held per process.
+    # How many builds may be with that worker at once; 0 for no cap. One by
+    # default, because a worker runs one build at a time: a second sent
+    # meanwhile is answered as busy and sent again, so past the number of
+    # workers behind the address a higher cap only moves the queue there. A
+    # build waits for a slot and for a busy worker together at most for its own
+    # clock, and one that gets neither in time never starts. Held per process.
     # Operator-only, like the worker's address: it is in none of the settings
     # endpoint's field maps.
-    worker_max_builds: int = 0
+    worker_max_builds: int = 1
+    # Where a delegated build writes its files. For each build the api makes a
+    # directory of its own here, sends it to the worker, and once the worker has
+    # answered copies the build's files out of it once, into the run directory it
+    # keeps under the data directory, and removes it. The worker is given this
+    # and nothing else of storage, so what it runs cannot reach the database, the
+    # stored artifacts or the settings. The api and the worker name the same
+    # directory. Unset, it sits under the data directory.
+    worker_staging_dir: Path | None = None
+    # The largest file the api takes out of staging. A build that leaves a larger
+    # one under a name a build writes is refused rather than cut short.
+    worker_file_max_bytes: int = 256 * 1024 * 1024
+    # The most the api takes out of staging for one build, all its files
+    # together. Each file taken is kept, and a build can name as many parts as
+    # it likes, so without a bound one build could fill the data directory.
+    worker_run_max_bytes: int = 1024 * 1024 * 1024
+
+    @property
+    def worker_staging_root(self) -> Path:
+        return self.worker_staging_dir or self.data_dir / "worker-staging"
 
     # What kind of printing this deployment offers. Operator-only: it is in none
     # of the settings endpoint's field maps, so a request cannot reach it.

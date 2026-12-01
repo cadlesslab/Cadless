@@ -184,11 +184,34 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
 API delegates with `POST /run` to `worker/service.py`, which calls the same
 `run_code` locally inside the worker container. The worker forces
 `worker_url=""` for its own runs, so it can never delegate to itself.
-With `worker_max_builds` set, each API process holds at most that many builds
-with the worker at once: a build past the cap waits for a slot before the request is
+
+The worker is never sent the run directory. `run_code` makes a fresh directory
+for the build under `settings.worker_staging_root`, the one part of storage the
+API and the worker share, and sends that. Once the worker answers with a result,
+it copies the build's files out once into the run directory
+(`cadless/staging.py`): the directory opened without following a link, each file
+relative to it, only the names a build writes, only plain files with one link
+and at most `worker_file_max_bytes`. Anything else under such a name fails the
+build. The reply's paths are moved onto the copy and any that was not taken is
+dropped, then staging is removed; a worker that gave no result has nothing
+taken. The worker service in turn refuses, with 503 since the build never
+started, an export directory that is not a run's own directory directly in its
+staging root once links are resolved, or that already holds anything; holds the clock it is sent to the longest of its
+own plain, assembly and bake clocks; runs one build at a time, answering another
+with a 503 that asks to be sent again, which the API does within the build's own
+wait; and, as a child subreaper, kills every process a build started before
+it answers, however the process detached. A worker that could not stop
+everything answers every later build, and its health check, with 503 until it
+is restarted. The in-process path above runs the child as a subprocess of the
+API, in its container and with the whole data directory, so it does not hold
+[ADR-0011](./adr/0011-item-store-trust.md) rule 1.
+
+Each API process holds at most `worker_max_builds` builds with the worker at
+once (one unless set, `0` for no cap): a build past the cap waits for a slot before the request is
 made, at most its own wall clock, and one that gets none never starts. A build
-that gets no result back — no slot, an unreachable worker, a gateway's error or
-a reply that is not a result — is recorded at stage `unavailable`, never
+that gets no result back — no slot, a worker still busy once the wait is spent,
+one that refused the build's directory, an unreachable one, a gateway's error or a reply that is not
+a result — is recorded at stage `unavailable`, never
 repaired, and ends the chat turn. Any other error the worker answers with is an
 ordinary build failure and is repaired.
 
@@ -235,7 +258,7 @@ and the paths in the result say what was written.
 - **Best-of-N runs candidates in a thread pool**
   (`ThreadPoolExecutor(max_workers=count)`): provider calls are IO-bound and
   execution is a subprocess, so candidates genuinely overlap — up to
-  `worker_max_builds` at once when a cap is set. The rest wait for a slot, and
+  `worker_max_builds` at once, one by default. The rest wait for a slot, and
   one that waits past its clock comes back unavailable and ranks after every
   candidate that ran.
 - **Steering is cross-thread**: `SessionSteerRegistry` (in `agent.py`) holds

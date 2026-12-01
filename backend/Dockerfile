@@ -29,8 +29,10 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends prusa-slicer \
   && rm -rf /var/lib/apt/lists/*
 
-# Pre-create /data owned by appuser so a fresh named volume inherits the ownership.
-RUN useradd -m appuser && mkdir -p /data && chown -R appuser /app /data
+# Pre-create /data and /staging owned by appuser so a fresh named volume inherits
+# the ownership. The uid is fixed, and the same as the worker image's: the two
+# share the staging volume, and each removes what the other made there.
+RUN useradd -m -u 1000 appuser && mkdir -p /data /staging && chown -R appuser /app /data /staging
 USER appuser
 
 EXPOSE 8000

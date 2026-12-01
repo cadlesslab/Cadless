@@ -1,0 +1,474 @@
+"""Taking a delegated build's files out of staging (ADR-0011 rule 1)."""
+
+import os
+import sys
+
+import pytest
+
+from cadless import staging
+from cadless.staging import StagingRefused, build_file, open_run, remove_run, take_run
+
+_CAP = 1024
+
+
+@pytest.fixture
+def run(tmp_path):
+    """A fresh staging directory for one build, and the run directory it is taken into."""
+    return open_run(tmp_path / "staging"), tmp_path / "run"
+
+
+def _take(run_dir, dest, **caps):
+    return take_run(
+        run_dir, dest, **({"cap": _CAP, "max_files": 100, "max_bytes": 100 * _CAP} | caps)
+    )
+
+
+def _write(path, data=b"solid"):
+    path.write_bytes(data)
+    return path
+
+
+def test_a_build_s_files_are_copied_and_named(run):
+    run_dir, dest = run
+    for name in ("model_p0.stl", "model_p1.stl", "assembly.glb"):
+        _write(run_dir / name, name.encode())
+
+    taken = _take(run_dir, dest)
+
+    assert taken == {"model_p0.stl", "model_p1.stl", "assembly.glb"}
+    assert {path.name: path.read_bytes() for path in dest.iterdir()} == {
+        name: name.encode() for name in taken
+    }
+
+
+def test_names_a_build_does_not_write_are_left(run):
+    run_dir, dest = run
+    _write(run_dir / "model.step")
+    for name in ("notes.txt", "model_p01.stl", "model_p٣.stl", "model.exe", "assembly.json"):
+        _write(run_dir / name)
+
+    assert _take(run_dir, dest) == {"model.step"}
+    assert [path.name for path in dest.iterdir()] == ["model.step"]
+
+
+@pytest.mark.parametrize(
+    "name, taken",
+    [
+        ("model.stl", True),
+        ("model_p0.glb", True),
+        ("model_p12.obj", True),
+        ("assembly.step", True),
+        ("model_p.stl", False),
+        ("model_p007.stl", False),
+        ("model_p1\n.stl", False),
+        ("model_p1.json", False),
+    ],
+)
+def test_build_file_takes_only_the_writer_s_own_spelling(name, taken):
+    assert build_file(name) is taken
+
+
+def test_a_link_planted_under_a_fixed_name_is_refused_not_followed(run, tmp_path):
+    run_dir, dest = run
+    secret = _write(tmp_path / "settings.json", b"api keys")
+    (run_dir / "model.stl").symlink_to(secret)
+
+    with pytest.raises(StagingRefused, match="model.stl is not a plain file"):
+        _take(run_dir, dest)
+    assert not dest.exists() or not any(dest.iterdir())
+
+
+def test_a_file_swapped_for_a_link_after_it_was_checked_is_refused(run, tmp_path, monkeypatch):
+    run_dir, dest = run
+    secret = _write(tmp_path / "settings.json", b"api keys")
+    _write(run_dir / "model.stl")
+    check = staging._check
+
+    def swapped_once_checked(found, name, cap):
+        check(found, name, cap)
+        if (run_dir / name).is_file() and not (run_dir / name).is_symlink():
+            (run_dir / name).unlink()
+            (run_dir / name).symlink_to(secret)
+
+    monkeypatch.setattr(staging, "_check", swapped_once_checked)
+
+    with pytest.raises(StagingRefused, match="model.stl was replaced by a link"):
+        _take(run_dir, dest)
+    assert not (dest / "model.stl").exists()
+
+
+def test_a_run_directory_replaced_by_a_link_is_refused(run, tmp_path):
+    run_dir, dest = run
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _write(elsewhere / "model.stl")
+    run_dir.rmdir()
+    run_dir.symlink_to(elsewhere)
+
+    with pytest.raises(StagingRefused, match="could not be opened"):
+        _take(run_dir, dest)
+    assert not dest.exists()
+
+
+def test_a_run_directory_that_is_gone_is_refused(run):
+    run_dir, dest = run
+    run_dir.rmdir()
+
+    with pytest.raises(StagingRefused, match="gone"):
+        _take(run_dir, dest)
+
+
+def test_a_file_with_a_second_link_is_refused(run, tmp_path):
+    # A hard link into the run directory would let the copy read a file the
+    # build was never given, without a symbolic link to show it.
+    run_dir, dest = run
+    other = _write(tmp_path / "another-runs-model.stl")
+    os.link(other, run_dir / "model.stl")
+
+    with pytest.raises(StagingRefused, match="another link"):
+        _take(run_dir, dest)
+
+
+def test_a_file_past_the_cap_is_refused(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"x" * (_CAP + 1))
+
+    with pytest.raises(StagingRefused, match=f"{_CAP + 1} bytes, past the cap of {_CAP}"):
+        _take(run_dir, dest)
+
+
+def test_a_file_at_the_cap_is_taken(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"x" * _CAP)
+
+    assert _take(run_dir, dest) == {"model.stl"}
+
+
+@pytest.mark.parametrize("make", ["directory", "fifo"])
+def test_anything_but_a_plain_file_under_a_fixed_name_is_refused(run, make):
+    run_dir, dest = run
+    if make == "directory":
+        (run_dir / "model.stl").mkdir()
+    else:
+        os.mkfifo(run_dir / "model.stl")
+
+    with pytest.raises(StagingRefused, match="not a plain file"):
+        _take(run_dir, dest)
+
+
+def test_a_refused_run_leaves_the_run_directory_as_it_was(run):
+    run_dir, dest = run
+    dest.mkdir()
+    _write(dest / "model_p0.stl", b"earlier")
+    _write(run_dir / "model.stl")
+    (run_dir / "model.glb").symlink_to(run_dir / "model.stl")
+
+    with pytest.raises(StagingRefused):
+        _take(run_dir, dest)
+    assert [path.name for path in dest.iterdir()] == ["model_p0.stl"]
+
+
+def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
+    run_dir, dest = run
+    dest.mkdir()
+    for name in ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step"):
+        _write(dest / name, b"earlier")
+    for name in ("assembly.json", "guide_f0.png"):
+        _write(dest / name, b"the api's own")
+    _write(run_dir / "model.stl", b"this build")
+
+    _take(run_dir, dest)
+
+    assert {path.name: path.read_bytes() for path in dest.iterdir()} == {
+        "model.stl": b"this build",
+        "assembly.json": b"the api's own",
+        "guide_f0.png": b"the api's own",
+    }
+
+
+def test_open_run_makes_a_fresh_directory_at_its_real_path(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "linked").symlink_to(real)
+
+    first = open_run(tmp_path / "linked")
+    second = open_run(tmp_path / "linked")
+
+    assert first != second
+    assert first.parent == real and not any(first.iterdir())
+
+
+def test_remove_run_removes_a_directory_or_the_link_that_replaced_it(run, tmp_path):
+    run_dir, _ = run
+    _write(run_dir / "model.stl")
+    remove_run(run_dir)
+    assert not run_dir.exists()
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    _write(kept / "model.stl")
+    run_dir.symlink_to(kept)
+    remove_run(run_dir)
+    assert not run_dir.is_symlink() and (kept / "model.stl").exists()
+
+    remove_run(run_dir)  # already gone: nothing to do
+
+
+def _unbuild(run_dir):
+    """Take a chain of ``deeper`` directories down level by level, whatever is left of it.
+
+    The test's own clean-up, independent of the code under test: left behind,
+    such a tree is one no later session's temporary-directory clean-up can
+    remove.
+    """
+    if not run_dir.exists():
+        return
+    level, depth = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY), 0
+    while "deeper" in os.listdir(level):
+        inner = os.open("deeper", os.O_RDONLY | os.O_DIRECTORY, dir_fd=level)
+        os.close(level)
+        level, depth = inner, depth + 1
+    for _ in range(depth):
+        outer = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=level)
+        os.close(level)
+        level = outer
+        os.rmdir("deeper", dir_fd=level)
+    os.close(level)
+
+
+def test_remove_run_removes_a_tree_deeper_than_a_path_can_name(run):
+    # Deeper than the interpreter recurses and longer than a path may be, and
+    # made one level at a time by descriptor, as a build can make it.
+    run_dir, _ = run
+    level = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    for _ in range(1500):
+        os.mkdir("deeper", dir_fd=level)
+        inner = os.open("deeper", os.O_RDONLY | os.O_DIRECTORY, dir_fd=level)
+        os.close(level)
+        level = inner
+    os.close(level)
+
+    try:
+        remove_run(run_dir)
+        assert not run_dir.exists()
+    finally:
+        _unbuild(run_dir)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="O_PATH and /proc/self/fd are Linux's")
+def test_remove_run_removes_what_the_build_made_unreadable(run):
+    run_dir, _ = run
+    locked = run_dir / "locked"
+    locked.mkdir()
+    _write(locked / "model.stl")
+    locked.chmod(0)
+
+    remove_run(run_dir)
+
+    assert not run_dir.exists()
+
+
+def test_remove_run_logs_what_it_could_not_remove(run, monkeypatch, caplog):
+    run_dir, _ = run
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(staging, "_remove_tree", refuse)
+    remove_run(run_dir)
+    assert "could not remove the staging directory" in caplog.text
+
+
+# --- refusals once a file is open ---------------------------------------------
+
+
+def _before_each_copy(monkeypatch, then):
+    copy = staging._copy
+
+    def wrapped(held, name, dest, cap):
+        then(name)
+        return copy(held, name, dest, cap)
+
+    monkeypatch.setattr(staging, "_copy", wrapped)
+
+
+def test_a_file_removed_after_it_was_checked_is_refused(run, monkeypatch):
+    run_dir, dest = run
+    _write(run_dir / "model.stl")
+    _before_each_copy(monkeypatch, lambda name: (run_dir / name).unlink())
+
+    with pytest.raises(StagingRefused, match="removed while it was taken"):
+        _take(run_dir, dest)
+
+
+def test_a_file_given_a_second_link_after_it_was_checked_is_refused_once_open(
+    run, monkeypatch, tmp_path
+):
+    run_dir, dest = run
+    _write(run_dir / "model.stl")
+    _before_each_copy(monkeypatch, lambda name: os.link(run_dir / name, tmp_path / "second"))
+
+    with pytest.raises(StagingRefused, match="another link"):
+        _take(run_dir, dest)
+    assert not (dest / "model.stl").exists()
+
+
+def test_a_file_that_grows_past_the_cap_while_it_is_read_is_refused_and_not_kept(run, monkeypatch):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"x" * _CAP)
+    check, checks = staging._check, []
+
+    def grows_once_open(found, name, cap):
+        check(found, name, cap)
+        checks.append(name)
+        if len(checks) == 2:  # the look once it is open
+            with open(run_dir / name, "ab") as more:
+                more.write(b"x")
+
+    monkeypatch.setattr(staging, "_check", grows_once_open)
+
+    with pytest.raises(StagingRefused, match="grew past the cap"):
+        _take(run_dir, dest)
+    assert not (dest / "model.stl").exists()
+
+
+_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root reads what is unreadable")
+
+
+@_ROOT
+def test_a_file_the_build_made_unreadable_is_refused(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl").chmod(0)
+
+    with pytest.raises(StagingRefused, match="could not be read"):
+        _take(run_dir, dest)
+
+
+@_ROOT
+def test_a_run_directory_the_build_made_unsearchable_is_refused(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl")
+    run_dir.chmod(0o400)
+    try:
+        with pytest.raises(StagingRefused, match="could not be read"):
+            _take(run_dir, dest)
+    finally:
+        run_dir.chmod(0o700)
+
+
+# --- how much one build is taken with -----------------------------------------
+
+
+def test_a_build_that_leaves_more_files_than_the_cap_is_refused_before_any_is_copied(run):
+    run_dir, dest = run
+    for number in range(3):
+        _write(run_dir / f"model_p{number}.stl")
+
+    with pytest.raises(StagingRefused, match="files past the cap of 2"):
+        _take(run_dir, dest, max_files=2)
+    assert not dest.exists()
+
+
+def test_a_build_that_leaves_more_bytes_than_the_cap_in_all_is_refused_before_any_is_copied(run):
+    run_dir, dest = run
+    for number in range(3):
+        _write(run_dir / f"model_p{number}.stl", b"x" * 10)
+
+    with pytest.raises(StagingRefused, match="30 bytes, past the cap of 25"):
+        _take(run_dir, dest, max_bytes=25)
+    assert not dest.exists()
+
+
+def test_a_build_whose_files_grow_past_the_cap_in_all_while_taken_is_refused(run, monkeypatch):
+    run_dir, dest = run
+    for number in range(2):
+        _write(run_dir / f"model_p{number}.stl", b"x" * 10)
+
+    def grow_the_last(name):
+        if name == "model_p1.stl":
+            with open(run_dir / name, "ab") as more:
+                more.write(b"x" * 10)
+
+    _before_each_copy(monkeypatch, grow_the_last)
+
+    with pytest.raises(StagingRefused, match="past the cap of 25 in all"):
+        _take(run_dir, dest, max_bytes=25)
+    assert list(dest.iterdir()) == []
+
+
+# --- the names a build writes ---------------------------------------------------
+
+
+@pytest.mark.parametrize("total", [1, 2, 11])
+def test_every_name_the_writer_gives_a_part_is_one_taken(total):
+    from cadless.artifact_kinds import PART_KINDS
+    from cadless.exporters import part_name
+
+    for index in range(total):
+        for kind in PART_KINDS:
+            assert build_file(f"{part_name(index, total)}.{kind}")
+
+
+# --- removing a run that may still be written -------------------------------
+
+
+def test_remove_run_stops_where_a_directory_it_entered_was_moved_out_of_the_run(
+    run, monkeypatch, caplog
+):
+    run_dir, _ = run
+    root = run_dir.parent
+    other = root / "another-run"
+    other.mkdir()
+    _write(other / "model.stl")
+    (run_dir / "a" / "b").mkdir(parents=True)
+    _write(run_dir / "a" / "b" / "model.stl")
+    enter = staging._enter
+
+    def moved_once_entered(name, dir_fd=None):
+        held = enter(name, dir_fd)
+        if name == "b":
+            # As a build still running can: up into staging, under the same name.
+            os.rename(run_dir / "a" / "b", root / "b")
+        return held
+
+    monkeypatch.setattr(staging, "_enter", moved_once_entered)
+
+    remove_run(run_dir)
+
+    assert (other / "model.stl").read_bytes() == b"solid"
+    assert run_dir.is_dir()
+    assert "could not remove the staging directory" in caplog.text
+
+
+def test_remove_run_leaves_an_unreadable_directory_where_the_host_has_no_o_path(
+    run, monkeypatch, caplog
+):
+    run_dir, _ = run
+    locked = run_dir / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    monkeypatch.delattr(os, "O_PATH", raising=False)
+    try:
+        remove_run(run_dir)
+
+        assert locked.is_dir()
+        assert "could not remove the staging directory" in caplog.text
+    finally:
+        locked.chmod(0o700)
+
+
+def test_remove_run_leaves_no_descriptor_open_where_a_directory_cannot_be_made_its_own(
+    run, monkeypatch
+):
+    run_dir, _ = run
+    (run_dir / "below").mkdir()
+
+    def refused(held, mode):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "fchmod", refused)
+    open_before = len(os.listdir("/proc/self/fd"))
+
+    remove_run(run_dir)
+
+    assert len(os.listdir("/proc/self/fd")) == open_before
