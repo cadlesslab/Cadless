@@ -19,8 +19,14 @@ from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house
 from cadless.config import settings
 from cadless.store import Store
-from tests.cls_fixtures import packed
+from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.depot_origin import DEPOT_CATALOG_ID, DEPOT_DIGEST, DEPOT_SENTENCE
+
+
+@pytest.fixture(autouse=True)
+def _rebuilt_by_a_stand_in(monkeypatch):
+    """Every import here rebuilds its steps through a stand-in for the build worker."""
+    return rebuild_without_a_worker(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

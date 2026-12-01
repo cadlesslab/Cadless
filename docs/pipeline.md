@@ -25,10 +25,15 @@ Pipeline.run(intent, export_dir=None, on_progress=None, prior_code=None,
   `Pipeline`; `Pipeline.run_candidates(intent, n, ...)` runs N fresh
   generations in parallel for best-of-N
   ([ADR-0005](./adr/0005-best-of-n-judge.md)).
-- `rebuild(code, export_dir=None, assembly=None, describe=True) -> Rebuild`
-  runs code that is not the model's to repair — a parameter edit — once, and
-  judges its parts as the loop judges its last attempt, with no model call: the
-  guide it writes names unnamed parts by number.
+- `rebuild(code, export_dir=None, assembly=None, describe=True, config=None,
+  export_scale=1.0, motion_most_bytes=None) -> Rebuild` runs code that is not
+  the model's to repair — a parameter edit, or a step of a package being
+  imported — once, and judges its parts as the loop judges its last attempt,
+  with no model call: the guide it writes names unnamed parts by number.
+  `config` and `export_scale` are the run's own clock and authoring units, for
+  a caller rebuilding code it received; `motion_most_bytes` bounds the motion:
+  past 64 parts none is written, and past that many bytes of part meshes it is
+  written without travel.
 
 ## Stages and owners
 

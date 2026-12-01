@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import re
 import tempfile
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, BinaryIO
 
@@ -30,11 +30,16 @@ from backend.unstoppable import to_completion
 from cadless.catalog.importer import (
     CatalogImportConflict,
     CatalogImportError,
+    CatalogImportNoBuilder,
+    CatalogImportTooLarge,
     CatalogImportUnavailable,
     ImportResult,
+    StagedImport,
     discard_item_dir,
-    import_package,
+    discard_staged,
     occupants_of,
+    place_staged,
+    stage_package,
 )
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import clear_house, load_house, remove_imported_house
@@ -236,30 +241,32 @@ async def _write_in(
     request: everything here has to happen or not, and a cancelled request must
     not be able to stop it partway with the checks it passed already stale.
     """
+    # What is loaded, not what is on disk, is what decides a takeover — and it
+    # is read again before a second placement, because the first thing a
+    # replacement does is change it.
+    already_loaded = set((await store.catalog_item_ids()).values())
+    # Staged in full, rebuild included, before anything here is touched. A
+    # replacement removes what is in the way only once the package is ready to
+    # take its place: removed first, any refusal of the rebuild would leave the
+    # owner with neither the copy they had nor the one they asked for. Without
+    # a replacement, a taken id is refused before anything is built, and so is
+    # a replacement of something no download may replace.
+    if overwrite:
+        await _replaceable(store, package)
     try:
-        imported = await _attempt(store, package, origin, recorded)
+        staged = await _answered(
+            stage_package,
+            package,
+            origin=origin,
+            recorded=recorded,
+            already_loaded=None if overwrite else already_loaded,
+        )
     except CatalogImportConflict as exc:
-        if not overwrite:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        # Still inside the gate the caller holds. Removing reaches for the same
-        # lock, and it is a plain one, so taking it again here would deadlock
-        # the request rather than fail it.
-        #
-        # The refusal above names the first thing in the way, and there can be
-        # more than one. Clearing that one and trying again would meet the next
-        # having already taken something away, so what is in the way is counted
-        # in full first and removed only if all of it is ours to remove.
-        await _make_room(store, ledger, package)
-        try:
-            imported = await _attempt(store, package, origin, recorded)
-        except CatalogImportConflict as still:
-            # Everything nameable was removed and something answers to the
-            # package's name anyway. Not the package's fault, and not something
-            # its owner can edit their way out of.
-            raise HTTPException(
-                status_code=500,
-                detail=f"Something is still in the way after replacing: {still}",
-            ) from still
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        imported = await _placed(store, ledger, staged, already_loaded, overwrite)
+    finally:
+        await asyncio.to_thread(discard_staged, staged)
 
     # The manifest as checked and written, not as it arrived — what the panel is
     # told about should be what the catalog now holds.
@@ -281,29 +288,68 @@ async def _write_in(
     }
 
 
-async def _attempt(
-    store: ScopedStore, package: ClsPackage, origin: str, recorded: Mapping[str, Any] | None = None
+async def _placed(
+    store: ScopedStore,
+    ledger: Ledger,
+    staged: StagedImport,
+    already_loaded: set[str],
+    overwrite: bool,
 ) -> ImportResult:
-    """One go at writing the package, with every refusal but a conflict answered.
-
-    A conflict is left to travel: it is the only one whose remedy is not the
-    caller's to give, because replacing what is in the way is a decision that
-    belongs to whoever owns the copy. Everything else is already an answer, and
-    has to be, since a replacement runs this twice.
+    """Put the staged package in place, or, where something is in the way and the
+    caller may replace it, make room and place it again.
 
     The caller holds the import gate. This does not take it.
     """
-    # What is loaded, not what is on disk, is what decides a takeover — and it
-    # is read again on a second attempt, because the first thing a replacement
-    # does is change it.
+    try:
+        return await _answered(place_staged, staged, already_loaded=already_loaded)
+    except CatalogImportConflict as exc:
+        if not overwrite:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Still inside the gate the caller holds. Removing reaches for the same
+    # lock, and it is a plain one, so taking it again here would deadlock the
+    # request rather than fail it.
+    #
+    # The refusal above names the first thing in the way, and there can be more
+    # than one. Clearing that one and trying again would meet the next having
+    # already taken something away, so what is in the way is counted in full
+    # first and removed only if all of it is ours to remove.
+    await _make_room(store, ledger, staged.package)
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
-        # Running the gate over each step and writing the item is more filesystem
-        # work than an event loop should do inline — the api service is answering
-        # other requests, the worker's among them.
-        return await asyncio.to_thread(_take_in, package, origin, already_loaded, recorded)
+        return await _answered(place_staged, staged, already_loaded=already_loaded)
+    except CatalogImportConflict as still:
+        # Everything nameable was removed and something answers to the
+        # package's name anyway. Not the package's fault, and not something its
+        # owner can edit their way out of.
+        raise HTTPException(
+            status_code=500,
+            detail=f"Something is still in the way after replacing: {still}",
+        ) from still
+
+
+async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run one step of an import in a thread, with every refusal but a conflict
+    answered.
+
+    A conflict is left to travel: it is the only one whose remedy is not the
+    caller's to give, because replacing what is in the way is a decision that
+    belongs to whoever owns the copy. Everything else is already an answer.
+    """
+    try:
+        # Running the gate over each step, rebuilding each on the worker and
+        # writing the item is blocking work, minutes of it, that an event loop
+        # must not do inline — the api service is answering other requests, the
+        # worker's among them.
+        return await asyncio.to_thread(step, *args, **kwargs)
     except CatalogImportConflict:
         raise
+    except CatalogImportNoBuilder as exc:
+        # Every step is rebuilt on the build worker, and this engine has none or
+        # none could take it now. The package may be fine: where the worker was
+        # only busy, asking again later can work.
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except CatalogImportTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except CatalogImportUnavailable as exc:
         # Not the package's fault and not something its owner can edit their way
         # out of, so it must not be reported in the same breath as one that is.
@@ -312,15 +358,9 @@ async def _attempt(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) -> None:
-    """Take away everything standing where a replacement is about to be written.
-
-    Counted in full before any of it goes. More than one thing can answer to a
-    package's name — an item fetched earlier and a bundled sample sharing an id,
-    or two items whose ids fold to the same directory — and the import reports
-    only the first it meets. Removing that one and trying again would meet the
-    next with the first already gone, which is how someone ends up with neither
-    the copy they had nor the one they asked for.
+async def _replaceable(store: ScopedStore, package: ClsPackage) -> list:
+    """Everything standing where the package would go, refused whole if any of
+    it is bundled.
 
     Only items that arrived as packages. The bundled catalog ships with the
     image and the deployment mounts it read-only: it is a product asset, not
@@ -328,12 +368,12 @@ async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) ->
     part of it would make the shipped content something a remote server decides.
     One bundled item in the way is enough to refuse the whole replacement, with
     nothing removed.
-
-    The caller holds the import gate. This does not take it — `DELETE /catalog`
-    does, and reusing that path here would deadlock.
     """
     already_loaded = set((await store.catalog_item_ids()).values())
-    in_the_way = await asyncio.to_thread(occupants_of, package, already_loaded)
+    # Through `_answered`: finding what the package would displace checks its
+    # manifest, and on the replace path that check comes before staging, so a
+    # refusal there is answered like any other.
+    in_the_way = await _answered(occupants_of, package, already_loaded)
 
     bundled = [seen for seen in in_the_way if seen.is_bundled()]
     if bundled:
@@ -345,8 +385,24 @@ async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) ->
                 "something a download may replace. Nothing was removed."
             ),
         )
+    return in_the_way
 
-    for seen in in_the_way:
+
+async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) -> None:
+    """Take away everything standing where a replacement is about to be written.
+
+    Counted in full before any of it goes. More than one thing can answer to a
+    package's name — an item fetched earlier and a bundled sample sharing an id,
+    or two items whose ids fold to the same directory — and the import reports
+    only the first it meets. Removing that one and trying again would meet the
+    next with the first already gone, which is how someone ends up with neither
+    the copy they had nor the one they asked for. What may be removed is
+    :func:`_replaceable`'s to say.
+
+    The caller holds the import gate. This does not take it — `DELETE /catalog`
+    does, and reusing that path here would deadlock.
+    """
+    for seen in await _replaceable(store, package):
         try:
             if seen.where is None:
                 # A project answering to an id no directory claims. Nothing to
@@ -362,22 +418,6 @@ async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) ->
             raise HTTPException(
                 status_code=500, detail=f"Could not remove {seen.occupant!r} to replace it."
             ) from exc
-
-
-def _take_in(
-    package: ClsPackage,
-    origin: str,
-    already_loaded: set[str],
-    recorded: Mapping[str, Any] | None = None,
-) -> ImportResult:
-    """Import, refusing to take over an id the store already holds.
-
-    ``already_loaded`` comes from the db rather than the ledger: what
-    decides a takeover is whether a project answers to that catalog id, and the
-    project rows are that, where the sidecar file was only a record of it. It is
-    resolved before this crosses to the worker thread, since the query is async.
-    """
-    return import_package(package, origin=origin, already_loaded=already_loaded, recorded=recorded)
 
 
 def _require_package_type(header: str) -> None:
@@ -411,8 +451,9 @@ async def _admitted(request: Request) -> AsyncIterator[None]:
     The place is held for the whole import, not only the receiving: the caller
     wraps writing to the catalog in this too, so a turn covers the read of the
     archive and the wait on `import_gate` as well. Only the receiving has a
-    clock (`IMPORT_BODY_TIMEOUT`); what follows it is bounded by being finite
-    work on a package the size limit has already capped.
+    clock (`IMPORT_BODY_TIMEOUT`); what follows it is bounded by the rebuild's
+    own caps, a number of steps each on a clock and a budget for them all,
+    which can hold this place for many minutes.
 
     The semaphore is made on first use and kept on the app, because a process
     can build more than one app and the tests build one per case. That is not

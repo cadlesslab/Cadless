@@ -83,6 +83,12 @@ containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Upgrading
 
+### Importing a package rebuilds it
+An import runs every step of a package again on the build worker and keeps only
+what that rebuild writes and measures. An engine with no `CADLESS_WORKER_URL`
+refuses imports. Items imported by an earlier release keep their package's files
+and sizes until they are imported again.
+
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:
 

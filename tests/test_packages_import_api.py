@@ -39,8 +39,15 @@ from cadless.catalog.importer import imported_catalog_root
 from cadless.catalog.pack import MAX_UNCOMPRESSED_BYTES, digest_of
 from cadless.config import settings
 from cadless.store import Store
-from tests.cls_fixtures import packed
+from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.zip_records import rewritten
+
+
+@pytest.fixture(autouse=True)
+def _rebuilt_by_a_stand_in(monkeypatch):
+    """Every import here rebuilds its steps through a stand-in for the build worker."""
+    return rebuild_without_a_worker(monkeypatch)
+
 
 STEP_SOURCE = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
 BANNED_SOURCE = "import os\n\nresult = os.getcwd()\n"
@@ -147,21 +154,21 @@ def test_two_imports_of_one_id_leave_a_single_project(client, tmp_path, monkeypa
     leaving it to scheduling.
     """
     payload = packaged(tmp_path)
-    real_take_in = packages_router._take_in
+    real_stage = packages_router.stage_package
     through = []
 
-    def slow_take_in(*args, **kwargs):
+    def slow_stage(*args, **kwargs):
         through.append(args)
         time.sleep(0.05)
-        return real_take_in(*args, **kwargs)
+        return real_stage(*args, **kwargs)
 
-    monkeypatch.setattr(packages_router, "_take_in", slow_take_in)
+    monkeypatch.setattr(packages_router, "stage_package", slow_stage)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         codes = sorted(r.status_code for r in pool.map(lambda _: post(client, payload), (1, 2)))
 
     # The delay is the whole experiment, and it only happens if the import path
-    # still reaches `_take_in` through this module. Refactor it into a direct
+    # still reaches `stage_package` through this module. Refactor it into a direct
     # reference and the patch stops biting: both requests would then run to
     # completion one after the other, the second would 409 on an item the first
     # had already finished writing, and the assertions below would still pass
@@ -221,7 +228,7 @@ def test_import_records_no_remote_reference_for_a_package_handed_over(client, tm
     # named absence only discriminates while something writes that name, and
     # nothing here does — this fails the moment any arrival key at all leaks
     # into the hand-over path, whatever it is spelled.
-    assert set(provenance()) <= {"dataset", "representation", "license", "id", "note"}
+    assert set(provenance()) <= {"dataset", "representation", "license", "id", "note", "rebuilt"}
 
 
 def test_import_keeps_control_characters_out_of_what_it_records(client, tmp_path):
@@ -322,18 +329,18 @@ def test_only_so_many_packages_are_taken_in_at_once(client, tmp_path, monkeypatc
     """The limit that bounds what a machine holds for callers who never signed in.
 
     One at a time, no waiting, and three requests: two of them have to be turned
-    away rather than queued. `_take_in` is slowed so all three are in flight at
+    away rather than queued. `stage_package` is slowed so all three are in flight at
     once — without that this only measures how quickly they finish.
     """
     monkeypatch.setattr(packages_router, "MAX_CONCURRENT_IMPORTS", 1)
     monkeypatch.setattr(packages_router, "IMPORT_ADMISSION_TIMEOUT", 0.0)
-    real_take_in = packages_router._take_in
+    real_stage = packages_router.stage_package
 
-    def slow_take_in(*args, **kwargs):
+    def slow_stage(*args, **kwargs):
         time.sleep(0.3)
-        return real_take_in(*args, **kwargs)
+        return real_stage(*args, **kwargs)
 
-    monkeypatch.setattr(packages_router, "_take_in", slow_take_in)
+    monkeypatch.setattr(packages_router, "stage_package", slow_stage)
     payloads = [packaged(tmp_path, f"bracket-{n}") for n in range(3)]
 
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -712,7 +719,7 @@ def test_a_cancelled_import_does_not_leave_the_next_one_to_collide(tmp_path, mon
 
     Staged inside `_write_entries` because that is the window — past the checks,
     short of the rename. Wait on the gate and both are through the write before
-    either could interleave; wait on `_take_in` and the loser is refused by the
+    either could interleave; wait on `stage_package` and the loser is refused by the
     directory the winner has already put in place.
     """
     payload = packaged(tmp_path)
@@ -721,12 +728,12 @@ def test_a_cancelled_import_does_not_leave_the_next_one_to_collide(tmp_path, mon
     may_finish = (threading.Event(), threading.Event())
     turns = itertools.count()
 
-    def staged_write_entries(package, staging):
+    def staged_write_entries(package, manifest, staging):
         turn = next(turns)
         if turn < len(reached):
             reached[turn].set()
             may_finish[turn].wait(20)
-        return unstaged_write_entries(package, staging)
+        return unstaged_write_entries(package, manifest, staging)
 
     monkeypatch.setattr(catalog_importer, "_write_entries", staged_write_entries)
 

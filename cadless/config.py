@@ -186,11 +186,12 @@ class Settings(BaseSettings):
     # refused for running out of time, a sound split reads as one that could not
     # be checked. Every other build keeps the plain clock, measured or not.
     assembly_exec_timeout_secs: float = 90.0
-    # Offline catalog bake/authoring timeout (#34). Re-authored house steps run
-    # 20-200s+ of pure OCCT booleans (cumulative boolean ladders); the 30s limit
-    # above is tuned for *live user codegen* and must not gate offline runs
-    # over committed step code, which take far longer. Read by the private
-    # authoring pipeline, which consumes this module as a library.
+    # The clock for running step code again that already built where it was
+    # written (#34): offline catalog baking and authoring, and the rebuild of a
+    # received package's steps on import. Re-authored house steps run 20-200s+
+    # of pure OCCT booleans (cumulative boolean ladders); the 30s limit above is
+    # tuned for *live user codegen* and must not gate runs over such step code,
+    # which take far longer.
     bake_exec_timeout_secs: float = 300.0
 
     # Remote execution worker. When set, the api delegates code execution to the

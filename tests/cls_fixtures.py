@@ -22,8 +22,10 @@ path checks it.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import struct
 import zipfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -117,3 +119,74 @@ def packed(
     entries.update(extra or {})
 
     return archive(sorted(entries.items(), key=lambda pair: pair[0].encode("utf-8")))
+
+
+class FakeRebuild:
+    """Stands in for the build worker an import rebuilds each step on.
+
+    Writes one file of each part kind, as a one-solid build names them, holding
+    a digest of the code it was handed, so a test can tell the rebuild's files
+    from the package's, or, given ``files``, exactly those. ``parts`` are the
+    names the build gives its parts. ``codes`` records every step it was asked
+    to build.
+    """
+
+    def __init__(
+        self,
+        *,
+        volume: float = 1000.0,
+        bbox=(10.0, 10.0, 10.0),
+        files: Mapping[str, bytes] | None = None,
+        parts: list[str] | None = None,
+    ) -> None:
+        self.codes: list[str] = []
+        self.volume = volume
+        self.bbox = bbox
+        self.files = files
+        self.parts = parts
+
+    def __call__(self, code, *, export_dir, describe, config, export_scale, motion_most_bytes=None):
+        from cadless.pipeline import Rebuild  # noqa: PLC0415 - heavy, and only some tests build
+        from cadless.worker import ExecResult  # noqa: PLC0415
+
+        self.codes.append(code)
+        files = self.files or {
+            f"model.{kind}": self.bytes_for(code, kind) for kind in ("step", "glb", "stl", "obj")
+        }
+        for name, blob in files.items():
+            (Path(export_dir) / name).write_bytes(blob)
+        parts = [{"index": i, "name": name} for i, name in enumerate(self.parts or ())]
+        res = ExecResult(ok=True, volume=self.volume, bbox=self.bbox, parts=parts or None)
+        return Rebuild(res, True, None, None, None)
+
+    @staticmethod
+    def bytes_for(code: str, kind: str) -> bytes:
+        """What this stand-in writes for ``code``'s file of ``kind``.
+
+        The STL is a real binary one, a single triangle under a header naming the
+        code, so an import can draw its picture from it.
+        """
+
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        if kind != "stl":
+            return f"rebuilt {kind} of {digest}\n".encode()
+        header = f"rebuilt stl of {digest}".encode().ljust(80, b" ")
+        triangle = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
+        return header + struct.pack("<I", 1) + triangle
+
+
+def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:
+    """Have every import in the test that passes no ``rebuild`` of its own
+    rebuild through a :class:`FakeRebuild`."""
+    from cadless.catalog import importer  # noqa: PLC0415
+
+    fake = FakeRebuild()
+    real = importer.rebuild_steps
+    monkeypatch.setattr(
+        importer,
+        "rebuild_steps",
+        lambda codes, out_dir, **kwargs: real(
+            codes, out_dir, **{**kwargs, "rebuild": kwargs.get("rebuild") or fake}
+        ),
+    )
+    return fake

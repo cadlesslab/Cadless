@@ -26,11 +26,15 @@ from typing import Any
 
 from pydantic_core import PydanticSerializationError
 
+from cadless.catalog.domains import get_domain
 from cadless.catalog.manifest import (
     CatalogManifest,
+    StepGeometry,
     check_motions,
     discover_houses,
+    load_manifest,
     read_source_json,
+    step_code_path,
 )
 from cadless.catalog.origins import (
     ENGINE_PROVENANCE_KEYS,
@@ -41,7 +45,15 @@ from cadless.catalog.origins import (
     recorded_text as _recorded_text,
 )
 from cadless.catalog.pack import DIGEST_EXCLUDED, META_NAME, ClsPackage, verify_steps
-from cadless.config import settings
+from cadless.catalog.rebuild import (
+    Rebuilder,
+    RebuildRefused,
+    RebuildUnavailable,
+    RebuiltStep,
+    rebuild_steps,
+)
+from cadless.catalog.thumbnail import render_item_thumbnail
+from cadless.config import Settings, settings
 
 # Where this machine's side of a failed import goes. Nothing signs in to import
 # a package, so every word of a refusal is public — and the paths under the data
@@ -50,6 +62,12 @@ from cadless.config import settings
 logger = logging.getLogger(__name__)
 
 IMPORTED_DIRNAME = "imported-catalog"
+
+# The largest rebuilt mesh an import draws a picture of: a binary STL of
+# 200,000 triangles. Drawing runs in this process and takes time and memory
+# in proportion to the triangles, and the mesh is written by a stranger's code;
+# past this the item is kept without a picture.
+DRAWN_MOST_BYTES = 84 + 50 * 200_000
 # Long enough for any id a person would write, short enough that the directory
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128
@@ -115,10 +133,23 @@ class Occupation:
 class CatalogImportUnavailable(CatalogImportError):
     """The catalog on this machine cannot be written.
 
-    Kept apart from the rest because it is the one refusal that says nothing
-    about the package. A deployment that mounted its data directory read-only
-    is not a file anyone can fix by editing it, and reporting it as one sends
-    its owner looking for a fault that is not there.
+    Kept apart from the rest because it says nothing about the package. A
+    deployment that mounted its data directory read-only is not a file anyone
+    can fix by editing it, and reporting it as one sends its owner looking for
+    a fault that is not there.
+    """
+
+
+class CatalogImportTooLarge(CatalogImportError):
+    """The package asks for more rebuilding than one import is given."""
+
+
+class CatalogImportNoBuilder(CatalogImportError):
+    """Nothing can rebuild the package's steps: this engine has no build worker,
+    or none could take the build now.
+
+    Like :class:`CatalogImportUnavailable`, it says nothing about the package;
+    where a worker was only busy, unlike it, trying again later can succeed.
     """
 
 
@@ -306,8 +337,18 @@ def import_package(
     origin: str,
     already_loaded: Collection[str] = (),
     recorded: Mapping[str, Any] | None = None,
+    rebuild: Rebuilder | None = None,
+    config: Settings | None = None,
 ) -> ImportResult:
-    """Write a package into the catalog, or refuse to.
+    """Write a package into the catalog, or refuse to: :func:`stage_package`,
+    then :func:`place_staged`.
+
+    Every step's code is rebuilt, and the item keeps what the rebuild wrote and
+    measured in place of the files and sizes the package carries (ADR-0011 rule
+    2). ``rebuild`` and ``config`` reach :func:`rebuild_steps` as its
+    ``rebuild`` and ``settings``; left out, the steps go to the build worker
+    this engine is configured with, and an engine with none refuses the import
+    with :class:`CatalogImportNoBuilder`.
 
     ``origin`` is where it came from, in words — an address it was fetched from
     or a description of the file. It is recorded rather than inferred: an
@@ -333,6 +374,54 @@ def import_package(
     a project that still answers to that id. A caller that can ask the store and
     does not pass the answer is offering to have somebody's project deleted.
     """
+    staged = stage_package(
+        package,
+        origin=origin,
+        recorded=recorded,
+        already_loaded=already_loaded,
+        rebuild=rebuild,
+        config=config,
+    )
+    try:
+        return place_staged(staged, already_loaded=already_loaded)
+    finally:
+        discard_staged(staged)
+
+
+@dataclass(frozen=True)
+class StagedImport:
+    """A package checked and rebuilt into a directory of its own, not yet in the
+    catalog.
+
+    Placing it is all that is left, and it is the one step a replacement repeats
+    after making room. Everything that can refuse the package for what it
+    carries has run by then, so nothing is removed to make room for a package
+    that is then refused for itself; only the placing itself can still fail.
+    """
+
+    staging: Path
+    item_dir: Path
+    package: ClsPackage
+    manifest: CatalogManifest
+
+
+def stage_package(
+    package: ClsPackage,
+    *,
+    origin: str,
+    recorded: Mapping[str, Any] | None = None,
+    already_loaded: Collection[str] | None = None,
+    rebuild: Rebuilder | None = None,
+    config: Settings | None = None,
+) -> StagedImport:
+    """Check a package and rebuild it into a staging directory, or refuse it and
+    leave nothing behind.
+
+    The arguments are :func:`import_package`'s. ``already_loaded``, given, also
+    refuses a package whose id is taken, before anything is built; a caller that
+    may replace what is there leaves it out and learns of the conflict from
+    :func:`place_staged`.
+    """
     # Checked before anything is unpacked, and before the code gate below, since
     # it costs one set intersection. A caller handing over a key this engine
     # writes itself is a build with a bug in it, and finding out after the whole
@@ -355,33 +444,90 @@ def import_package(
         raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
 
     manifest, item_dir = _placement(package)
-    document = _serialised(manifest)
+    _serialised(manifest)
     item_id = manifest.id
 
     _ensure_writable(item_dir.parent)
-    _reject_taken(item_id, item_dir, already_loaded)
+    if already_loaded is not None:
+        # Before anything is built: a package refused for its name costs nothing.
+        _reject_taken(item_id, item_dir, already_loaded)
 
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix="importing-"))
     try:
-        _write_entries(package, staging)
-        (staging / "source.json").write_text(
-            json.dumps(_provenance(package, item_id, origin, recorded), indent=2) + "\n"
-        )
+        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return StagedImport(staging=staging, item_dir=item_dir, package=package, manifest=manifest)
+
+
+def place_staged(staged: StagedImport, *, already_loaded: Collection[str] = ()) -> ImportResult:
+    """Put a staged package where the catalog finds it, or refuse.
+
+    A refusal leaves the staging directory as it is, so a caller that makes room
+    can place it again. :func:`discard_staged` removes it once the caller is
+    done, which after a placement finds nothing to remove.
+    """
+    _reject_taken(staged.manifest.id, staged.item_dir, already_loaded)
+    try:
+        staged.staging.rename(staged.item_dir)
+    except OSError as exc:
+        logger.exception("could not put the imported item %r in place", staged.manifest.id)
+        raise CatalogImportUnavailable("could not write the imported catalog") from exc
+    return ImportResult(item_dir=staged.item_dir, package=staged.package, manifest=staged.manifest)
+
+
+def discard_staged(staged: StagedImport) -> None:
+    """Remove what is left of a staged package.
+
+    Staging sits outside every root anything scans, so nothing else would
+    remove a leftover: it would stay on the data volume, the package's code and
+    its rebuild with it.
+    """
+    shutil.rmtree(staged.staging, ignore_errors=True)
+
+
+def _staged(
+    package: ClsPackage,
+    manifest: CatalogManifest,
+    staging: Path,
+    origin: str,
+    recorded: Mapping[str, Any] | None,
+    rebuild: Rebuilder | None,
+    config: Settings | None,
+) -> CatalogManifest:
+    """Write the item into ``staging``: the steps' code, their rebuild, its
+    picture, the provenance and the manifest. Returns the manifest written."""
+    try:
+        _write_entries(package, manifest, staging)
+        rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
+        manifest = _drawn(_as_rebuilt(manifest, rebuilt, staging), staging)
+        document = _serialised(manifest)
+        provenance = _provenance(package, manifest.id, origin, recorded)
+        provenance["rebuilt"] = _rebuild_record(rebuilt)
+        (staging / "source.json").write_text(json.dumps(provenance, indent=2) + "\n")
         # Last: a directory holding a manifest is an item, so writing it earlier
         # would publish a half-built one to anything that scans while we work.
         # What is written is the manifest as checked, not as received — anything
         # this side did not validate has no business being obeyed later.
         (staging / "manifest.json").write_text(document)
-        staging.rename(item_dir)
+        # Read back as the catalog reads it, before it is put where the catalog
+        # looks. The manifest now names what the rebuild wrote, and a motion
+        # that does not play over the parts drawn would otherwise leave an item
+        # holding its id that no load will take.
+        try:
+            load_manifest(staging)
+        except ValueError as exc:
+            raise CatalogImportError(f"the rebuilt item would not load: {exc}") from exc
+    except RebuildRefused as exc:
+        refusal = CatalogImportTooLarge if exc.too_large else CatalogImportError
+        raise refusal(f"this package was not imported: {exc}") from exc
+    except RebuildUnavailable as exc:
+        raise CatalogImportNoBuilder(f"this package was not imported: {exc}") from exc
     except OSError as exc:
         logger.exception("could not write the imported catalog into %s", staging)
         raise CatalogImportUnavailable("could not write the imported catalog") from exc
-    finally:
-        # A successful rename leaves nothing here; anything else does, and a
-        # leftover would be found by the next import looking for a free name.
-        shutil.rmtree(staging, ignore_errors=True)
-
-    return ImportResult(item_dir=item_dir, package=package, manifest=manifest)
+    return manifest
 
 
 def _serialised(manifest: CatalogManifest) -> str:
@@ -449,9 +595,10 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
     if indices != list(range(1, len(manifest.steps) + 1)):
         raise CatalogImportError(f"step indices must be contiguous from 1, got {indices}")
 
-    # What will actually be on disk — not every entry. `cls.json` and the two
-    # the digest excludes are read here and never written, so a manifest naming
-    # one of them names a file that will not be there.
+    # The entries the package carries, among which every path a manifest names
+    # has to be. `cls.json` and the two the digest excludes are read here and
+    # never written, and of the rest only the steps' code is: a step's files and
+    # the picture are the rebuild's.
     carried = {name for name in package.entries if name != META_NAME} - DIGEST_EXCLUDED
     # Exactly the set `verify_steps` just read, taken from the package rather
     # than re-derived, so the two can never come to disagree about what a step is.
@@ -474,9 +621,9 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
                     "which this package does not carry"
                 )
     # Read from what the package carries, the same check `load_manifest` makes
-    # on the files: found after the write instead, it would leave an item on
-    # disk holding its id that no load will take. Every path it reads was just
-    # found among the entries.
+    # on the files. The package's motion is not kept, since the rebuild writes
+    # its own, so this refuses a malformed package whole, before anything is
+    # built. Every path it reads was just found among the entries.
     try:
         check_motions(manifest, package.entries.get)
     except ValueError as exc:
@@ -530,28 +677,93 @@ def discard_item_dir(item_dir: Path) -> None:
         logger.exception("removed catalog item left files behind in staging: %s", staging)
 
 
-def _write_entries(package: ClsPackage, staging: Path) -> None:
-    """Write the package's files, without ever handing a name to the filesystem
+def _write_entries(package: ClsPackage, manifest: CatalogManifest, staging: Path) -> None:
+    """Write the steps' code, without ever handing a name to the filesystem
     that has not been checked.
 
     Nothing here unpacks the archive wholesale: `extractall` follows whatever
     names the archive carries, and the reader's name rules exist precisely
     because those names come from someone else.
+
+    The code the manifest names is all of the package that is written. Its
+    artifact files and picture are what the rebuild replaces, and anything else
+    it carries is read by nothing here, so written it would only be a stranger's
+    bytes inside the item for whatever reads the directory later.
     """
     root = staging.resolve()
-    for name, blob in package.entries.items():
-        if name == META_NAME:
-            continue  # its contents are what the manifest and provenance are built from
-        if name in DIGEST_EXCLUDED:
-            # Reserved for a signature block and outside the digest by design.
-            # Nothing here reads them, and writing them would put files the
-            # fingerprint never covered inside an item reported as matching it.
-            continue
+    for name in dict.fromkeys(step.code for step in manifest.steps):
         destination = (staging / name).resolve()
         if not destination.is_relative_to(root):
             raise CatalogImportError(f"{name!r} would be written outside the item")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(blob)
+        destination.write_bytes(package.entries[name])
+
+
+def _rebuild(
+    manifest: CatalogManifest, staging: Path, rebuild: Rebuilder | None, config: Settings
+) -> list[RebuiltStep]:
+    """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``."""
+    codes = [step_code_path(staging, step).read_text(encoding="utf-8") for step in manifest.steps]
+    return rebuild_steps(
+        codes,
+        staging / "artifacts",
+        scale=get_domain(manifest.domain).export_scale,
+        settings=config,
+        rebuild=rebuild,
+    )
+
+
+def _as_rebuilt(
+    manifest: CatalogManifest, rebuilt: list[RebuiltStep], staging: Path
+) -> CatalogManifest:
+    """The manifest with each step's files, size and part names the rebuild's.
+
+    The part names too: the package's are its author's labels, and the rebuild
+    reads the names the code gives its parts, which are what the files are.
+    """
+    steps = [
+        step.model_copy(
+            update={
+                "artifacts": {
+                    key: path.relative_to(staging).as_posix() for key, path in built.files.items()
+                },
+                "geometry": StepGeometry(volume=built.volume, bbox=built.bbox),
+                "parts": built.parts,
+            }
+        )
+        for step, built in zip(manifest.steps, rebuilt, strict=True)
+    ]
+    return manifest.model_copy(update={"steps": steps})
+
+
+def _drawn(manifest: CatalogManifest, staging: Path) -> CatalogManifest:
+    """The manifest with a thumbnail the engine drew from the rebuild, or with none.
+
+    The package's own picture is one of its files, and a file made to trip a
+    viewer reads like any other, so the picture kept is the engine's drawing of
+    what it built. A rebuild that left no mesh to draw, one past
+    :data:`DRAWN_MOST_BYTES`, or one the drawing fails on for any reason leaves
+    the item without a picture rather than refusing it: an item listed without
+    one is the lesser failure, and the mesh is somebody else's code's output.
+    """
+    try:
+        drawn = render_item_thumbnail(staging, manifest, most_bytes=DRAWN_MOST_BYTES)
+    except Exception as exc:  # noqa: BLE001 - any failure to draw leaves no picture
+        logger.warning("drew no thumbnail for the imported item %r: %s", manifest.id, exc)
+        drawn = None
+    return manifest.model_copy(update={"thumbnail": drawn})
+
+
+def _rebuild_record(rebuilt: list[RebuiltStep]) -> dict[str, Any]:
+    """What ``source.json`` keeps of the rebuild: each step's key, or why it has none."""
+    return {
+        "steps": [
+            {"index": built.index, "key": built.key}
+            if built.key is not None
+            else {"index": built.index, "key": None, "unkeyed": built.unkeyed}
+            for built in rebuilt
+        ]
+    }
 
 
 def _provenance(

@@ -7,11 +7,27 @@ and its compose stack hold rule 1. A build run in the API's own process, with no
 worker configured, holds none of it; neither does a worker given the data
 directory while `CADLESS_WORKER_STAGING_DIR` is unset, which the API warns of at
 startup; and a stack that reaches the worker over a network the API's port is on
-leaves a build that port. Rule 3's measurement exists, but no code stores a
-verdict yet, so rule 3 is held only once the store calls it. No code holds
-rules 2 and 4 yet. They bind every change that writes, imports into or serves the store,
-and rules 2 and 4 also bind code that exists today: the package import and the
-clearance shortcuts.
+leaves a build that port.
+
+The package import holds rule 2 for the package format that exists today, whose
+steps are whole scripts with no per-part recipe and no poses, all but its limit
+on starving other builds and the toolchain its keys name. It rebuilds every step
+on the worker, one at a time, under a cap on steps and a time budget for the
+whole import, keeps only what that rebuild wrote and measured, keys each step
+from its script with this engine's toolchain, which is the worker's only where
+both are built from one tree, and refuses a package when there is no worker. On
+a worker that takes one build at a time, as the compose stack's does, each step
+holds the only slot for up to the bake clock, and a build someone is waiting on
+is refused once its own clock runs out waiting. A kit's item key and signatures
+wait for the store, and an item imported before the import rebuilt keeps the
+files and sizes its package carried until it is imported again.
+
+Rule 3's measurement exists, but nothing stores a verdict through it yet, the
+import included: the motion an import keeps is measured by the process that ran
+the step's script, which rule 3 does not accept for the store. Rule 3 is held
+only once the store calls it. No code holds rule 4 yet. The four rules
+bind every change that writes, imports into or serves the store, and rule 4 also
+binds code that exists today: the clearance shortcuts.
 
 ## Context
 
@@ -229,15 +245,17 @@ Every change that writes, imports into or serves the store keeps all four.
 
 ## Consequences
 
-- Importing runs each received recipe in the sandbox on arrival, where today
-  only the static gate reads it. It gets slower, by one sandboxed build per
-  part, and a package whose recipe no longer builds, or that is past the
-  import's caps, is refused rather than stored. This reaches the import that
-  exists today.
+- Importing runs each received recipe in the sandbox on arrival, where before
+  only the static gate read it. It gets slower, by one sandboxed build per part
+  (per step, in the package format that exists today), and a package whose
+  recipe no longer builds, or that is past the import's caps, is refused rather
+  than stored. This reaches the import that exists today.
 - A package's solids, meshes, motion files and drawings are no longer stored
   unless a trusted signer signed them; until the engine rebuilds them or a
   trusted signer signs them, they are at most an unverified preview kept outside
   the store.
+- Importing needs the build worker. An engine run with no worker refuses a
+  package rather than run a stranger's code beside the API.
 - Each item entering the store costs one more process, to measure its verdict
   away from every item script: either a measuring container beside the worker,
   or the worker's build slots held for the measurement while it runs.

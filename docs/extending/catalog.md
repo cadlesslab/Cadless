@@ -43,6 +43,15 @@ $CADLESS_DATA_DIR/
       l-bracket/
 ```
 
+What lands is the engine's own rebuild: every step's code is run again on the
+build worker, and the item keeps the files and sizes that run produced, never
+the ones the package carried (ADR-0011 rule 2). Its thumbnail is drawn by the
+engine from the rebuild, or left out where there is nothing it can draw: no
+mesh, one too large to draw, or one the drawing fails on. The package's code
+and text are kept as they came. An engine with no build worker refuses imports,
+and an import rebuilds at most 32 steps, each on the bake clock or on what is
+left of 900 s for the whole import, whichever is less.
+
 Startup walks both roots. There is no watcher and no scan loop, so a root left
 out of that walk is a root whose items are gone at the next restart.
 
@@ -64,7 +73,7 @@ l-bracket/
 
 Everything under `artifacts/` is generated — never hand-edit it. So is
 `manifest.json`'s `geometry`, `artifacts` and `parts` data, which the authoring
-pipeline measures and fills in.
+pipeline measures and fills in, and which an import replaces with its rebuild's.
 
 A build that publishes produces this same shape from a project without running
 any of that: it reads the ladder out of the store, copies the exports each step
@@ -88,7 +97,12 @@ where it is inside the digest and so cannot be edited off afterwards, and a
 receiver keeps it only after checking it against its own records. A project that began here writes no such key — an absent one and one
 holding nothing are different claims.
 
-An imported item records the same key when the package it arrived in stated
+An imported item's `source.json` also carries `rebuilt`: `{"steps": [...]}`,
+each with its `index` and the leaf `key` its rebuild was given, or `"key": null`
+and `unkeyed`, the key library's reason. The engine writes it; an arrival cannot
+set it.
+
+An imported item records `derived_from` too when the package it arrived in stated
 one. Nothing reads that back today: a copy made from a received item names
 *that* item's listing, which is the honest answer. It is kept because the
 package is not retained after the import, so this file is the only place the
@@ -104,7 +118,7 @@ entry in `steps` has:
 | `index` | 1-based position in the ladder |
 | `instruction` | the natural-language instruction for this step |
 | `code` | path to the step's script, relative to the item directory and inside it: no absolute path, no `..`, nothing that leaves the item through a link |
-| `geometry` | `volume` / `bbox`, measured when the item was authored, in the domain's authoring units; the loader files them on the version in millimetres |
+| `geometry` | `volume` / `bbox`, measured when the item was authored, or by its rebuild when it was imported, in the domain's authoring units; the loader files them on the version in millimetres |
 | `artifacts` | key → relative path, likewise inside the item. The key is the kind (`glb`, `stl`, …) for a step's first file of that kind and `<kind>:<part>` for each later one (`glb:1`, `glb:2`), so a step built as several parts carries one file per part. A step of several parts may also carry its whole build as one file of each, under `assembly_glb` and `assembly_step` — keyed once, and filed as `assembly.glb` / `assembly.step` as a build writes them — and the motion the viewport plays its parts apart and back together from, under `assembly`: keyed once, filed as `assembly.json`, and described in [A kit's assembly motion](#a-kits-assembly-motion). A step need not carry every kind, and gives up what reads the kind it lacks: without `stl` its version is not printed; without `glb` it is not drawn, and is refused where it carries an `assembly` motion, which is read against the parts its `glb` files draw; and an item whose last step carries neither `stl` nor `obj` leaves `render_item_thumbnail` nothing to draw a thumbnail from |
 | `assertions` | optional post-conditions, e.g. `{"volume_tol": 0.05}` |
 | `expected_bodies` | how many disjoint solids the step deliberately produces; absent means 1 |
@@ -144,8 +158,15 @@ and lists it, under the key `assembly`, on any step of two or more `glb` parts i
 wants played. The engine checks the file's shape when the item is loaded, and
 when a package carrying it is imported — before anything is written — and
 refuses the item, with the reason, if it is not a motion the viewport can play
-for that step's parts. It does not measure the parts again: the author vouches
-that they clear one another along the headings given.
+for that step's parts. For an item in the catalog root it does not measure the
+parts again: the author vouches that they clear one another along the headings
+given. An imported item keeps no motion of its package's: the package's file is
+checked before anything is built and then dropped, and the item plays the motion
+its rebuild measured, a part at a time, or none where that rebuild established
+no order. The motion is measured in the API process from what the package's
+code built, so a step of more than 64 parts keeps no motion, and one whose part
+meshes hold more than a 200,000-triangle binary STL between them keeps its
+motion without `travel`.
 
 The file is one JSON object. A part is named by its ordinal, the number of its
 `glb` file in the step (`glb` is 0, `glb:1` is 1, …). Every list indexed by part
