@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, fields, replace
 
 from cadless._worker_child import SENTINEL
@@ -49,6 +50,11 @@ class ExecResult:
     ok: bool
     error: str | None = None
     timed_out: bool = False
+    # No result came back, for a reason that is not the script's: no worker slot
+    # came free in time, the worker could not be reached, a gateway answered in
+    # its place, or what came back was not a result. Changing the code cannot
+    # help, so it is never repaired.
+    unavailable: bool = False
     volume: float | None = None
     bbox: tuple[float, float, float] | None = None
     # Cheap geometry metrics for deterministic post-condition assertions.
@@ -275,7 +281,7 @@ def run_code(
             return ExecResult(ok=False, error=f"the run's export kinds cannot be used: {refused}")
     if cfg.worker_url:
         return _held_to_its_order(
-            _run_remote(
+            _delegate(
                 code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
             ),
             check,
@@ -388,6 +394,62 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
     return replace(result, assembly=unanswered)
 
 
+#: The statuses a gateway in front of the worker answers with when the worker
+#: itself gave no answer -- or, for 503, that the worker refused before the build
+#: started. Any other error status came from a worker that took the build, which
+#: may have run and failed for the script's own reasons.
+_NO_ANSWER_STATUSES = frozenset({502, 503, 504})
+
+#: One gate per cap, shared by every build in this process, so the cap holds
+#: across threads, turns and requests rather than per settings snapshot.
+_SLOTS: dict[int, threading.BoundedSemaphore] = {}
+_SLOTS_LOCK = threading.Lock()
+
+
+def _slots(size: int) -> threading.BoundedSemaphore:
+    with _SLOTS_LOCK:
+        gate = _SLOTS.get(size)
+        if gate is None:
+            gate = _SLOTS[size] = threading.BoundedSemaphore(size)
+        return gate
+
+
+def _delegate(
+    code: str,
+    export_dir: str | None,
+    export_scale: float,
+    check_assembly: bool,
+    cfg: Settings,
+    wall: float,
+    check: CheckRequest | None = None,
+    kinds: tuple[str, ...] | None = None,
+) -> ExecResult:
+    """Hand the build to the worker once one of its slots is free.
+
+    The wait is taken here, before the request is made, so time spent waiting
+    never counts against how long the request may take. It lasts at most the
+    build's own clock: every caller has one, while not every caller has a turn
+    whose budget could bound it instead.
+    """
+    if cfg.worker_max_builds <= 0:
+        return _run_remote(
+            code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
+        )
+    gate = _slots(cfg.worker_max_builds)
+    if not gate.acquire(timeout=wall):
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error=f"every build slot stayed busy for {wall:g}s, so this build never started",
+        )
+    try:
+        return _run_remote(
+            code, export_dir, export_scale, check_assembly, cfg, wall, check=check, kinds=kinds
+        )
+    finally:
+        gate.release()
+
+
 def _run_remote(
     code: str,
     export_dir: str | None,
@@ -406,6 +468,7 @@ def _run_remote(
     ``check`` and ``kinds`` are each sent only where one was asked, so a worker is
     sent what it always was where nothing is.
     """
+    import urllib.error
     import urllib.request
 
     body = {
@@ -429,10 +492,14 @@ def _run_remote(
     try:
         with urllib.request.urlopen(req, timeout=wall + 15) as resp:
             data = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        if exc.code in _NO_ANSWER_STATUSES:
+            return ExecResult(ok=False, unavailable=True, error=f"the worker gave no answer: {exc}")
+        return ExecResult(ok=False, error=f"the worker failed: {exc}")
     except Exception as exc:  # noqa: BLE001 - network/worker failure
-        return ExecResult(ok=False, error=f"worker unreachable: {exc}")
+        return ExecResult(ok=False, unavailable=True, error=f"worker unreachable: {exc}")
     if not isinstance(data, dict):
-        return ExecResult(ok=False, error="the worker's reply is not a result")
+        return ExecResult(ok=False, unavailable=True, error="the worker's reply is not a result")
     rc = data.get("repair_context")
     return _read_result(
         data,

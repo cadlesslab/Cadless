@@ -50,7 +50,8 @@ Pipeline.run(intent, export_dir=None, on_progress=None, prior_code=None,
 max_tries = max(1, settings.repair_max_attempts)   # default 3
 for n in range(1, max_tries + 1):
     validate → (fail → repair, continue)
-    build    → (fail → repair with RepairContext, continue)
+    build    → (no result back → record, stop;
+                fail → repair with RepairContext, continue)
     critique → (mismatch → forced repair)      # only when enabled
     assembly → (fail → forced repair, or on the last attempt refuse
                 on an assembly turn, hand over otherwise)
@@ -183,6 +184,13 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
 API delegates with `POST /run` to `worker/service.py`, which calls the same
 `run_code` locally inside the worker container. The worker forces
 `worker_url=""` for its own runs, so it can never delegate to itself.
+With `worker_max_builds` set, each API process holds at most that many builds
+with the worker at once: a build past the cap waits for a slot before the request is
+made, at most its own wall clock, and one that gets none never starts. A build
+that gets no result back — no slot, an unreachable worker, a gateway's error or
+a reply that is not a result — is recorded at stage `unavailable`, never
+repaired, and ends the chat turn. Any other error the worker answers with is an
+ordinary build failure and is repaired.
 
 **What a caller asks of the assembly check** (`run_code(check=...)`) travels
 with the run on both paths and only where it was asked: as a file beside the
@@ -226,7 +234,10 @@ and the paths in the result say what was written.
   the synchronous pipeline.
 - **Best-of-N runs candidates in a thread pool**
   (`ThreadPoolExecutor(max_workers=count)`): provider calls are IO-bound and
-  execution is a subprocess, so candidates genuinely overlap.
+  execution is a subprocess, so candidates genuinely overlap — up to
+  `worker_max_builds` at once when a cap is set. The rest wait for a slot, and
+  one that waits past its clock comes back unavailable and ranks after every
+  candidate that ran.
 - **Steering is cross-thread**: `SessionSteerRegistry` (in `agent.py`) holds
   a lock-protected queue per session so another request thread can inject a
   user message into an in-flight turn.
