@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { type PartRef, type Version, wholeAssemblyUrl } from "../api";
+import { drawnUrl, type PartRef, type Version } from "../api";
 import type { PartTreeNode } from "../viewport/partTree";
 import { viewportStore } from "../viewport/viewportStore";
 import { PartList } from "./PartList";
@@ -24,7 +24,7 @@ function version(): Version {
 
 /** `nodes` published as read from this version's whole-assembly file. */
 function publish(nodes: PartTreeNode[]) {
-  viewportStore.setPartTree({ url: wholeAssemblyUrl(5, "assembly_glb"), nodes });
+  viewportStore.setPartTree({ url: drawnUrl({ id: 5 }, "assembly_glb"), nodes });
 }
 
 afterEach(() => {
@@ -208,9 +208,16 @@ describe("PartList drawn from a file that groups its parts", () => {
     expect(screen.getAllByRole("checkbox")).toHaveLength(3);
   });
 
+  it("lists an unverified preview's parts in the groups of the file drawn from its own route", () => {
+    const preview = { ...version(), unverified: true };
+    viewportStore.setPartTree({ url: drawnUrl(preview, "assembly_glb"), nodes: TREE });
+    render(<PartList version={preview} />);
+    expect(screen.getByRole("checkbox", { name: "body" })).toBeInTheDocument();
+  });
+
   it("keeps the flat list while the file mounted is another version's", () => {
     // Numbered like this version's parts, and still not its tree.
-    viewportStore.setPartTree({ url: wholeAssemblyUrl(4, "assembly_glb"), nodes: TREE });
+    viewportStore.setPartTree({ url: drawnUrl({ id: 4 }, "assembly_glb"), nodes: TREE });
     render(<PartList version={version()} />);
     expect(screen.queryByRole("checkbox", { name: "body" })).toBeNull();
     expect(screen.getAllByRole("checkbox")).toHaveLength(3);

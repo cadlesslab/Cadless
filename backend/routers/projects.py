@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
-from backend.catalog_state import reject_if_catalog
+from backend.catalog_state import reject_if_catalog, reject_if_preview
 from backend.deps import get_store
 from backend.schemas import ProjectCreate, ProjectOut, ProjectRename
 from backend.unstoppable import to_completion
@@ -71,7 +71,11 @@ async def clone_project(
     ``derived_from`` provenance, and — because the copied chat history carries the
     catalog build transcript — its first chat turn already sees the baseline's
     design context (see ``Store.clone_project``). No LLM call happens here; the
-    source project is untouched."""
+    source project is untouched.
+
+    A preview is not copied: the copy would be an ordinary project, printable and
+    downloadable, made of the package's own files."""
+    await reject_if_preview(store, project_id, "copied")
     try:
         # Run to its end even if the request goes away: a copy cut off partway
         # would be left half made, past the reach of its own clean-up.
@@ -145,6 +149,9 @@ async def branch_project(
     """
     if not await store.get_project(project_id):
         raise HTTPException(status_code=404, detail="project not found")
+    # The new line's first version would carry the package's claimed sizes as
+    # if this engine had measured them.
+    await reject_if_preview(store, project_id, "branched")
     source = await store.get_version(body.version_id)
     if source is None or source.project_id != project_id:
         raise HTTPException(status_code=404, detail="version not found")

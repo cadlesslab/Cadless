@@ -117,6 +117,16 @@ describe("VersionsPanel", () => {
     expect(screen.getByRole("button", { name: "Branch from v1" })).toBeInTheDocument();
   });
 
+  it("offers no branch of an unverified preview's version", () => {
+    renderWithProviders(<VersionsPanel />, {
+      projects: [{ ...project, is_catalog: true }],
+      activeProjectId: 1,
+      versions: [{ ...version(1, "first"), unverified: true }],
+      activeVersionId: 1,
+    });
+    expect(screen.queryByRole("button", { name: "Branch from v1" })).not.toBeInTheDocument();
+  });
+
   it("branches from a version and switches to the new line", async () => {
     const { store } = renderWithProviders(<VersionsPanel />, {
       projects: [project], activeProjectId: 1,

@@ -25,6 +25,7 @@ import backend.routers.chat as chat
 from backend.app import create_app
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house
+from cadless.config import settings
 from cadless.llm.providers import StreamChunk
 from cadless.llm.providers.fake import FakeChatProvider
 from cadless.llm.types import StreamEvent
@@ -49,6 +50,15 @@ USER_2 = "Bore a 6 mm shaft hole through the center."
 ASSISTANT_2 = "Bored a 6 mm hole through the hub."
 
 
+@pytest.fixture(autouse=True)
+def _own_catalog_roots(tmp_path, monkeypatch):
+    # The items here stand for ones shipped with the build, so they are written
+    # under the root the build loads at startup: an item neither root holds
+    # cannot be shown to be the engine's own, and is not copied.
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+
+
 @pytest.fixture
 def store(tmp_path):
     return Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
@@ -62,7 +72,7 @@ def client(store):
 
 def _load_catalog_item(store: Store, tmp_path: Path) -> int:
     """Author + load one transcript-carrying catalog item; return its project id."""
-    house = tmp_path / "catalog" / "spur-gear-1"
+    house = settings.domain_catalog_dir("mechanical") / "spur-gear-1"
     (house / "steps").mkdir(parents=True)
     (house / "steps" / "01.py").write_text(STEP1_CODE)
     (house / "steps" / "02.py").write_text(STEP2_CODE)
@@ -272,7 +282,7 @@ def test_clone_parameters_are_editable_and_original_stays_read_only(
 
 def test_customising_a_multi_part_item_keeps_every_part(client, store, tmp_path):
     """A clone copies each artifact file by its name, so each part needs its own."""
-    house = tmp_path / "catalog" / "two-parts"
+    house = settings.domain_catalog_dir("mechanical") / "two-parts"
     (house / "steps").mkdir(parents=True)
     (house / "steps" / "01.py").write_text(STEP1_CODE)
     (house / "artifacts").mkdir()
@@ -308,7 +318,7 @@ def test_customising_a_multi_part_item_keeps_every_part(client, store, tmp_path)
 
 def _load_sized_item(store: Store, tmp_path: Path, *, item_id: str, domain: str, bbox) -> int:
     """Load a one-step item whose step records ``bbox`` in its domain's units."""
-    house = tmp_path / "catalog" / item_id
+    house = settings.domain_catalog_dir(domain) / item_id
     (house / "steps").mkdir(parents=True)
     (house / "steps" / "01.py").write_text(STEP1_CODE)
     step = {"index": 1, "instruction": "blank", "code": "steps/01.py", "geometry": {"bbox": bbox}}

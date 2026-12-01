@@ -181,6 +181,16 @@ describe("ChatPanel", () => {
     expect(screen.getByPlaceholderText(/Describe or refine your part/)).toBeEnabled();
   });
 
+  it("offers no Customize on an unverified preview, and says why", () => {
+    const catalog = { ...project, name: "Spur Gear", is_catalog: true };
+    const preview = { ...okVersion(), unverified: true };
+    renderWithProviders(<ChatPanel />, {
+      activeProjectId: 1, projects: [catalog], versions: [preview], activeVersionId: preview.id,
+    });
+    expect(screen.queryByRole("button", { name: "Customize" })).toBeNull();
+    expect(screen.getByText(/unverified preview, so it cannot be customized/)).toBeInTheDocument();
+  });
+
   it("hides Customize on ordinary (non-catalog) projects", () => {
     renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project] });
     expect(screen.queryByRole("button", { name: "Customize" })).toBeNull();

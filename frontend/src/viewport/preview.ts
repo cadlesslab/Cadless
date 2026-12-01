@@ -10,13 +10,7 @@
  * different objects. Answers that used to agree by construction have to be
  * decided together, so they are decided here, where they can be tested without
  * a Canvas. */
-import {
-  artifactUrl,
-  glbUrl,
-  hasWholeAssembly,
-  type Version,
-  wholeAssemblyUrl,
-} from "../api";
+import { drawnUrl, hasWholeAssembly, type Version } from "../api";
 import { partsOf } from "../panels/exportFormats";
 import type { Preview } from "./viewportStore";
 
@@ -152,7 +146,7 @@ function modelUrls(
 ): { urls: string[]; parts: number[]; names: (string | null)[]; fromAssemblyFile: boolean } {
   const parts = partsOf(version, "glb");
   if (parts.length < MIN_DRAWN_PARTS) {
-    return { urls: [glbUrl(version.id)], parts: [], names: [], fromAssemblyFile: false };
+    return { urls: [drawnUrl(version, "glb")], parts: [], names: [], fromAssemblyFile: false };
   }
   const ordinals = parts.map((a) => a.part);
   const names = ordinals.map(
@@ -160,14 +154,14 @@ function modelUrls(
   );
   if (!wholeRefused && hasWholeAssembly(version, "assembly_glb")) {
     return {
-      urls: [wholeAssemblyUrl(version.id, "assembly_glb")],
+      urls: [drawnUrl(version, "assembly_glb")],
       parts: ordinals,
       names,
       fromAssemblyFile: true,
     };
   }
   return {
-    urls: parts.map((a) => artifactUrl(version.id, "glb", a.part)),
+    urls: parts.map((a) => drawnUrl(version, "glb", a.part)),
     parts: ordinals,
     names,
     fromAssemblyFile: false,

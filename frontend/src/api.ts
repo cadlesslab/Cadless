@@ -68,6 +68,11 @@ export interface Version {
   /** The version's parts by name. Optional because a server older than part
    * names sends none. */
   parts?: PartRef[];
+  /** Set on a version of an item imported before imports were rebuilt: its
+   * files are the package's own, served only from the preview route for
+   * looking at, and its size is not sent. Optional because a server older than
+   * the field sends none. */
+  unverified?: boolean;
 }
 
 export interface GenerateResponse {
@@ -494,6 +499,10 @@ export interface CatalogItem {
    * build adding a way of arriving would discover is that its own items do not
    * type-check. */
   source: string | null;
+  /** Imported before imports were rebuilt, so shown only as an unverified
+   * preview: it can be looked at, not copied or printed. Optional because a
+   * server older than the field sends none. */
+  unverified?: boolean;
 }
 
 export interface CatalogGroup {
@@ -971,7 +980,6 @@ export const artifactUrl = (versionId: number, kind: ArtifactKind, part?: number
     ? `${BASE}/versions/${versionId}/artifacts/${kind}`
     : `${BASE}/versions/${versionId}/artifacts/${kind}/${part}`;
 export const stepUrl = (versionId: number) => artifactUrl(versionId, "step");
-export const glbUrl = (versionId: number) => artifactUrl(versionId, "glb");
 
 /** Where one drawing of a version's assembly guide lives.
  *
@@ -980,6 +988,21 @@ export const glbUrl = (versionId: number) => artifactUrl(versionId, "glb");
  * download nobody asked for. */
 export const guideFrameUrl = (versionId: number, frame: number) =>
   `${BASE}/versions/${versionId}/artifacts/guide/${frame}`;
+
+/** What the viewport draws a version from. */
+export type DrawnKind = "glb" | "assembly_glb" | "assembly";
+
+const drawnPath = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind, part?: number) =>
+  `/versions/${version.id}/${version.unverified ? "preview" : "artifacts"}/${kind}` +
+  (part === undefined ? "" : `/${part}`);
+
+/** Where the viewport fetches a version's file of a kind, or a numbered piece of it.
+ *
+ * An unverified preview's files are served only from a route of their own, and
+ * the artifact routes refuse them; every other version's are where they have
+ * always been. */
+export const drawnUrl = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind, part?: number) =>
+  `${BASE}${drawnPath(version, kind, part)}`;
 
 /** How a version's assembly comes apart, as the engine measured it.
  *
@@ -1019,8 +1042,8 @@ const ASSEMBLY_KIND = "assembly";
  * so it has to be checked against the parts actually drawn before anything
  * trusts its shape, and a type that claimed the shape would let a caller skip
  * that. */
-export const getAssemblyMotion = (versionId: number) =>
-  req<unknown>(`/versions/${versionId}/artifacts/${ASSEMBLY_KIND}`);
+export const getAssemblyMotion = (version: Pick<Version, "id" | "unverified">) =>
+  req<unknown>(drawnPath(version, ASSEMBLY_KIND));
 
 /** Whether a version carries an assembly motion to fetch.
  *
@@ -1036,9 +1059,6 @@ export const hasAssemblyMotion = (version: Version): boolean =>
  * ArtifactKind is a per-part format fetched by part number, and each of these
  * is one file for the whole build, fetched at an address of its own. */
 export type WholeAssemblyKind = "assembly_glb" | "assembly_step";
-
-export const wholeAssemblyUrl = (versionId: number, kind: WholeAssemblyKind) =>
-  `${BASE}/versions/${versionId}/artifacts/${kind}`;
 
 /** Whether a version carries the whole-assembly file of a kind. */
 export const hasWholeAssembly = (version: Version, kind: WholeAssemblyKind): boolean =>

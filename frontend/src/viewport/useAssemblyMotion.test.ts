@@ -58,6 +58,15 @@ describe("useAssemblyMotion", () => {
     expect(result.current!.order).toEqual([0, 1]);
   });
 
+  it("plays an unverified preview's motion from the preview's own route", async () => {
+    const fetchFn = serve(200, PAYLOAD);
+    const { result } = renderHook(() =>
+      useAssemblyMotion({ ...version(7), unverified: true }, false, PARTS),
+    );
+    await waitFor(() => expect(result.current).not.toBeNull());
+    expect(fetchFn.mock.calls[0][0]).toBe(`${BASE}/versions/7/preview/assembly`);
+  });
+
   it("offers no control for a payload that does not describe the parts drawn", async () => {
     const fetchFn = serve(200, { ...PAYLOAD, order: [0, 1, 2] });
     const { result } = renderHook(() => useAssemblyMotion(version(7), false, PARTS));
@@ -110,6 +119,19 @@ describe("useAssemblyMotion", () => {
       `${BASE}/versions/7/artifacts/assembly`,
       `${BASE}/versions/8/artifacts/assembly`,
     ]);
+  });
+
+  it("asks again from the preview's route when the same version turns out to be one", async () => {
+    const fetchFn = serve(200, PAYLOAD);
+    const { rerender } = renderHook(
+      ({ v }: { v: Version }) => useAssemblyMotion(v, false, PARTS),
+      { initialProps: { v: version(7) } },
+    );
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+    rerender({ v: { ...version(7), unverified: true } });
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(2));
+    expect(fetchFn.mock.calls[1][0]).toBe(`${BASE}/versions/7/preview/assembly`);
   });
 
   it("hands back the same motion while nothing about it has changed", async () => {

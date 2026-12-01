@@ -20,8 +20,12 @@ refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
-wait for the store, and an item imported before the import rebuilt keeps the
-files and sizes its package carried until it is imported again.
+wait for the store. An item imported before the import rebuilt is served only as
+an unverified preview until it is removed and imported again: from a route of
+its own, for viewing only, after a format check and under size caps, never
+printed, copied or branched, and with no size reported as measured. A copy made
+of one by an earlier release keeps its package's files, as any project keeps its
+own, until each of its versions is run again.
 
 Rule 3's measurement exists, but nothing stores a verdict through it yet, the
 import included: the motion an import keeps is measured by the process that ran

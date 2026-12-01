@@ -181,11 +181,12 @@ API's own `data` volume.
 
 The provider seam, sandbox layers, local-first posture, embeddings behavior,
 candidate judging, the identity seam and the image decisions are recorded under
-`docs/adr/` and guarded by the corresponding tests. The trust rules for the item
-store (ADR-0011) bind every change that writes, imports into or serves the store,
-and the clearance shortcuts that exist today; the package import holds rule 2
-but for its limit on starving other builds and the toolchain its keys name,
-keeping only what a rebuild of every step on the build worker wrote and measured.
+`docs/adr/` and guarded by tests. The item store's trust rules (ADR-0011) bind
+every change that writes, imports into or serves the store, and the clearance
+shortcuts that exist today. The package import holds rule 2 but for its limit on
+starving other builds and the toolchain its keys name: it keeps only what a
+rebuild of every step on the worker wrote and measured, and an earlier import is
+served only as an unverified preview, from `/versions/{id}/preview`.
 
 ## Data & Execution Flow
 

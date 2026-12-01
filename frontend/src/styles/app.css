@@ -108,6 +108,7 @@ body.resizing { cursor: col-resize; user-select: none; }
    only on the cards that came from somewhere. Given the accent so the two the
    catalog can be filtered by are findable by eye, not by reading every card. */
 .catalog-card-origin { color: var(--accent); }
+.catalog-card-unverified { color: var(--warn); font-weight: 600; }
 /* Customize (#22): the card's primary action — clone into an editable copy.
    A panel that browses somewhere further away wants the same shape: the same
    slot, asking for the same thing — bring this in and start working on it — and
@@ -510,6 +511,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 /* export & share */
 .export { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
 .export-formats { display: flex; gap: var(--space-1); }
+.export-unverified { margin: 0; font-size: var(--text-xs); color: var(--muted); }
 /* Print and Share travel together so `.export` keeps the two children its
    space-between is balancing. */
 .export-actions { display: flex; align-items: center; gap: var(--space-1); }
@@ -627,6 +629,7 @@ body.resizing { cursor: col-resize; user-select: none; }
    counted — and without this the banner starts at the left and jumps across the
    moment that count lands, on every preview. */
 .vp-overlays > .vp-preview { margin-left: auto; }
+.vp-unverified .vp-preview-what { color: var(--warn); }
 
 /* metrics readout (bottom-left of viewport) */
 .vp-readout {

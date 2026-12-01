@@ -21,6 +21,7 @@ from cadless.config import settings
 from cadless.store import Store
 from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.depot_origin import DEPOT_CATALOG_ID, DEPOT_DIGEST, DEPOT_SENTENCE
+from tests.preview_fixtures import png
 
 
 @pytest.fixture(autouse=True)
@@ -299,6 +300,27 @@ def test_catalog_marks_only_received_items_removable(with_received):
     assert removable["house-1"] is False and removable["part-1"] is False
     # Every one of them is here to be looked at, so none is the other case.
     assert not any(it["files_missing"] for it in body["items"])
+
+
+def test_an_item_imported_before_imports_were_rebuilt_is_listed_as_a_preview(populated):
+    """Its picture is the package's own, so it is fetched from the preview route."""
+    store, ledger = populated
+    for item_id, source in (("old-kit", None), ("new-kit", {"rebuilt": {"steps": []}})):
+        house = _write_house(
+            imported_domain_dir("house"), item_id, "house", item_id, thumbnail="thumbnail.png"
+        )
+        (house / "thumbnail.png").write_bytes(png())
+        if source is not None:
+            (house / "source.json").write_text(json.dumps(source))
+        asyncio.run(load_house(store, ledger, house))
+    with TestClient(create_app(store=store)) as c:
+        listed = {it["house_id"]: it for it in c.get("/catalog").json()["items"]}
+
+    assert listed["old-kit"]["unverified"] is True
+    assert "/preview/thumbnail" in listed["old-kit"]["thumbnail_url"]
+    for item_id in ("new-kit", "house-1"):
+        assert listed[item_id]["unverified"] is False
+    assert "/artifacts/thumbnail" in listed["new-kit"]["thumbnail_url"]
 
 
 def test_catalog_offers_to_remove_a_record_whose_files_are_gone(with_received):
@@ -674,7 +696,7 @@ def test_catalog_thumbnail_url_points_at_final_version(tmp_path):
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     ledger = Ledger(tmp_path / "catalog-ledger.json")
     house = _write_house(
-        tmp_path / "cat", "h1", "house", "Casa", thumbnail="artifacts/thumbnail.png"
+        settings.catalog_root / "house", "h1", "house", "Casa", thumbnail="artifacts/thumbnail.png"
     )
     (house / "artifacts").mkdir(parents=True, exist_ok=True)
     (house / "artifacts" / "thumbnail.png").write_bytes(b"\x89PNG fake")
@@ -700,7 +722,7 @@ def test_a_later_part_of_a_catalog_item_is_served_by_its_number(tmp_path):
     """The viewer asks for `glb/1`; the manifest names that file `glb:1`."""
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     ledger = Ledger(tmp_path / "catalog-ledger.json")
-    house = _write_house(tmp_path / "cat", "h1", "house", "Casa")
+    house = _write_house(settings.catalog_root / "house", "h1", "house", "Casa")
     (house / "artifacts").mkdir()
     (house / "artifacts" / "a.glb").write_bytes(b"first part")
     (house / "artifacts" / "b.glb").write_bytes(b"second part")
@@ -727,7 +749,7 @@ def test_catalog_thumbnail_survives_a_current_version_move(tmp_path):
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     ledger = Ledger(tmp_path / "catalog-ledger.json")
     house = _write_house(
-        tmp_path / "cat", "h1", "house", "Casa", thumbnail="artifacts/thumbnail.png"
+        settings.catalog_root / "house", "h1", "house", "Casa", thumbnail="artifacts/thumbnail.png"
     )
     (house / "artifacts").mkdir(parents=True, exist_ok=True)
     (house / "artifacts" / "thumbnail.png").write_bytes(b"\x89PNG fake")
@@ -956,7 +978,7 @@ def test_a_loaded_item_s_version_names_its_parts_and_serves_its_whole_assembly(t
     from cadless.catalog.loader import load_house
     from cadless.store import Store
 
-    house = tmp_path / "cat" / "kit"
+    house = settings.catalog_root / "kits" / "kit"
     (house / "steps").mkdir(parents=True)
     (house / "steps" / "01.py").write_text("result = 1\n")
     art = house / "artifacts" / "01"

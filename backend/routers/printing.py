@@ -34,7 +34,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
-from backend.catalog_state import is_catalog_project
+from backend.catalog_state import PREVIEW_REFUSAL, is_catalog_project, is_preview_version
 from backend.deps import get_store
 from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
 from cadless.artifact_kinds import parts_held
@@ -133,7 +133,11 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
     asked to be printed whole -- reported as a successful job while hours of
     filament went into the wrong set of shapes. Declining is what makes that a
     sentence somebody reads instead.
+
+    A preview's files are the package's own, which a slicer is never handed.
     """
+    if await is_preview_version(store, version_id):
+        raise HTTPException(status_code=409, detail=PREVIEW_REFUSAL.format(action="printed"))
     artifacts = await store.list_artifacts(version_id)
     version = await store.get_version(version_id)
     names = version.parts if version is not None else None

@@ -32,6 +32,7 @@ import { ModelParts } from "./ModelParts";
 import { firstDrawnHitOn, pickedPart, showsModelAsItIs } from "./partView";
 import { PreviewBanner } from "./PreviewBanner";
 import { Readout } from "./Readout";
+import { UnverifiedBanner } from "./UnverifiedBanner";
 import { useAssemblyMotion } from "./useAssemblyMotion";
 import { usePartGroups } from "./usePartGroups";
 import { usePreviewSubject } from "./usePreviewSubject";
@@ -238,6 +239,7 @@ export function Viewport() {
       {/* One row rather than two corners — see `.vp-overlays`. */}
       <div className="vp-overlays">
         <Readout />
+        <UnverifiedBanner version={version} previewing={subject.previewing} />
         <PreviewBanner />
       </div>
 

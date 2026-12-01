@@ -7,7 +7,7 @@
  * what acts on them; this only reads and sets them. */
 import { useEffect, useRef } from "react";
 
-import { type Version, wholeAssemblyUrl } from "../api";
+import { drawnUrl, type Version } from "../api";
 import { Button } from "../components";
 import type { PartTreeNode, PublishedPartTree } from "../viewport/partTree";
 import { useViewport, viewportStore } from "../viewport/viewportStore";
@@ -18,7 +18,7 @@ import { type PartRow, partRows } from "./partRows";
  * before can still be mounted while this one's loads, and its tree is not this
  * version's however its parts are numbered. */
 function treeFor(tree: PublishedPartTree | null, version: Version, rows: PartRow[]): PartTreeNode[] | null {
-  if (!tree || tree.url !== wholeAssemblyUrl(version.id, "assembly_glb")) return null;
+  if (!tree || tree.url !== drawnUrl(version, "assembly_glb")) return null;
   const listed = tree.nodes.flatMap((node) => node.parts).sort((a, b) => a - b);
   const parts = rows.map((row) => row.part).sort((a, b) => a - b);
   const same = listed.length === parts.length && listed.every((part, i) => part === parts[i]);

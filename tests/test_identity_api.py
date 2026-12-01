@@ -19,6 +19,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from cadless.catalog.ledger import Ledger
+from cadless.catalog.loader import load_house
+from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY, Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.store import Store
@@ -35,9 +38,23 @@ def _by_header(request):
     return Principal(request.headers.get(HEADER, "anonymous"))
 
 
+def _shipped_house(root: Path) -> Path:
+    """One item in the root a build loads at startup, as a shipped item arrives."""
+    house = root / "house" / "demo"
+    (house / "steps").mkdir(parents=True)
+    (house / "steps" / "01.py").write_text("result = 1\n")
+    (house / "manifest.json").write_text(
+        '{"id": "demo", "name": "Demo house", "domain": "house", '
+        '"steps": [{"index": 1, "instruction": "s1", "code": "steps/01.py"}]}'
+    )
+    return house
+
+
 @pytest.fixture
-def hosted(tmp_path):
+def hosted(tmp_path, monkeypatch):
     """A build hosting two people, with one item that shipped with it."""
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
 
     async def seed():
@@ -48,10 +65,9 @@ def hosted(tmp_path):
         blob.write_text("a-geometry")
         await store.add_artifact(av.id, "step", str(blob), owner="user-a")
         b = await store.create_project("B's shelf", owner="user-b")
-        shipped = await store.create_project(
-            "Demo house", catalog_item_id="house/demo", owner=SYSTEM_KEY
-        )
-        return a.id, av.id, b.id, shipped.id
+        ledger = Ledger(tmp_path / "catalog-ledger.json")
+        shipped = await load_house(store, ledger, _shipped_house(settings.catalog_root))
+        return a.id, av.id, b.id, shipped
 
     ids = run(seed())
     register_principal_resolver(_by_header)

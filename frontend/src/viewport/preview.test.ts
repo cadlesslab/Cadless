@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { artifactUrl, glbUrl, type Version, wholeAssemblyUrl } from "../api";
+import { artifactUrl, drawnUrl, type Version } from "../api";
 import { readoutFor, viewerSubject } from "./preview";
 
 function version(over: Partial<Version> = {}): Version {
@@ -25,7 +25,26 @@ function version(over: Partial<Version> = {}): Version {
 describe("viewerSubject", () => {
   it("draws the active version's mesh when nothing is being previewed", () => {
     const s = viewerSubject(version(), null, false);
-    expect(s).toMatchObject({ urls: [glbUrl(7)], previewing: false, emptyReason: null });
+    expect(s).toMatchObject({ urls: [drawnUrl({ id: 7 }, "glb")], previewing: false, emptyReason: null });
+  });
+
+  it("draws an unverified preview from its own route, whichever file it draws", () => {
+    const one = viewerSubject(version({ unverified: true }), null, false);
+    const artifacts = [0, 1].flatMap((part) => [{ kind: "glb" as const, bytes: 1, part }]);
+    const pieces = viewerSubject(version({ unverified: true, artifacts }), null, false);
+    const whole = viewerSubject(
+      version({
+        unverified: true,
+        artifacts: [...artifacts, { kind: "assembly_glb" as never, bytes: 1, part: 0 }],
+      }),
+      null,
+      false,
+    );
+
+    for (const s of [one, pieces, whole]) {
+      expect(s.urls.length).toBeGreaterThan(0);
+      for (const url of s.urls) expect(url).toContain("/versions/7/preview/");
+    }
   });
 
   it("draws every part of a version in several, and only its GLBs", () => {
@@ -63,7 +82,7 @@ describe("viewerSubject", () => {
     it("draws it from that one file, as the parts its files are numbered by", () => {
       const s = viewerSubject(version({ artifacts: rows }), null, false);
       expect(s).toMatchObject({
-        urls: [wholeAssemblyUrl(7, "assembly_glb")],
+        urls: [drawnUrl({ id: 7 }, "assembly_glb")],
         fromAssemblyFile: true,
       });
       expect(s.parts).toEqual([0, 1, 2]);
@@ -81,7 +100,7 @@ describe("viewerSubject", () => {
         { kind: "assembly_glb", bytes: 1, part: 0 },
       ] as Version["artifacts"];
       expect(viewerSubject(version({ artifacts: one }), null, false)).toMatchObject({
-        urls: [glbUrl(7)],
+        urls: [drawnUrl({ id: 7 }, "glb")],
         fromAssemblyFile: false,
       });
     });

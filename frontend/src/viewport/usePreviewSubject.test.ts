@@ -2,7 +2,7 @@ import { useGLTF } from "@react-three/drei";
 import { renderHook, act } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { artifactUrl, type Version, wholeAssemblyUrl } from "../api";
+import { artifactUrl, drawnUrl, type Version } from "../api";
 import { usePreviewSubject } from "./usePreviewSubject";
 import type { Preview } from "./viewportStore";
 
@@ -115,10 +115,10 @@ describe("usePreviewSubject", () => {
         ] as Version["artifacts"],
       });
       const { result } = renderHook(() => usePreviewSubject(withWhole, null));
-      expect(result.current.subject.urls).toEqual([wholeAssemblyUrl(7, "assembly_glb")]);
+      expect(result.current.subject.urls).toEqual([drawnUrl({ id: 7 }, "assembly_glb")]);
 
       act(() => result.current.onFailed());
-      expect(vi.mocked(useGLTF.clear).mock.calls).toEqual([[wholeAssemblyUrl(7, "assembly_glb")]]);
+      expect(vi.mocked(useGLTF.clear).mock.calls).toEqual([[drawnUrl({ id: 7 }, "assembly_glb")]]);
       expect(result.current.subject.urls).toEqual([artifactUrl(7, "glb", 0), artifactUrl(7, "glb", 1)]);
       expect(result.current.subject.emptyReason).toBeNull();
 
@@ -150,7 +150,7 @@ describe("usePreviewSubject", () => {
       seen.length = 0;
       rerender({ v: withWhole(8) });
       // Its very first render already asks for the whole file, not its parts.
-      expect(seen[0]).toEqual([wholeAssemblyUrl(8, "assembly_glb")]);
+      expect(seen[0]).toEqual([drawnUrl({ id: 8 }, "assembly_glb")]);
     });
 
     it("tries a version's whole-assembly file again when it is opened again", () => {
@@ -169,7 +169,7 @@ describe("usePreviewSubject", () => {
       act(() => result.current.onFailed());
       rerender({ v: withWhole(8) });
       rerender({ v: withWhole(7) });
-      expect(result.current.subject.urls).toEqual([wholeAssemblyUrl(7, "assembly_glb")]);
+      expect(result.current.subject.urls).toEqual([drawnUrl({ id: 7 }, "assembly_glb")]);
     });
 
     it("tries again for a version with other parts", () => {

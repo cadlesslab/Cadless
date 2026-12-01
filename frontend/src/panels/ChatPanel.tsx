@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
 
 import { Button, IconButton } from "../components";
-import { useActiveProject, useStoreSelector } from "../state";
+import { useActiveProject, useActiveVersion, useStoreSelector } from "../state";
 import { useApp } from "../useApp";
 import { ChatComposer, type ComposerAttachment } from "./ChatComposer";
 import { ChatMessage } from "./ChatMessage";
@@ -236,6 +236,9 @@ export function ChatPanel({
   // rendered just above the composer says why the field is dead and carries the
   // way out — the same place the user hits the wall, not up in the header.
   const readOnly = activeProject?.is_catalog === true;
+  // A copy of an unverified preview would be an ordinary project made of files
+  // this engine did not build, and the backend refuses it, so none is offered.
+  const copyable = useActiveVersion()?.unverified !== true;
 
   function runChat(message: string, images: ComposerAttachment[] = []) {
     if (generating || activeProjectId == null || readOnly) return;
@@ -354,15 +357,21 @@ export function ChatPanel({
           Cloning switches into the editable copy, and this note goes with it. */}
       {readOnly && activeProject && (
         <div className="chat-readonly-note">
-          <p>Catalog items are read-only. Customize this item to edit it with chat.</p>
-          <Button
-            title="Clone into an editable copy and start modifying it"
-            onClick={() =>
-              void app.cloneCatalogItem(activeProject.id, `${activeProject.name} (copy)`)
-            }
-          >
-            Customize
-          </Button>
+          {copyable ? (
+            <>
+              <p>Catalog items are read-only. Customize this item to edit it with chat.</p>
+              <Button
+                title="Clone into an editable copy and start modifying it"
+                onClick={() =>
+                  void app.cloneCatalogItem(activeProject.id, `${activeProject.name} (copy)`)
+                }
+              >
+                Customize
+              </Button>
+            </>
+          ) : (
+            <p>This catalog item is an unverified preview, so it cannot be customized.</p>
+          )}
         </div>
       )}
 

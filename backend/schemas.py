@@ -163,9 +163,16 @@ class VersionOut(BaseModel):
     built_as_assembly: bool = False
     artifacts: list[ArtifactOut] = []
     parts: list[PartOut] = []
+    # Set on a version of an item imported before imports were rebuilt: its
+    # files are the package's own and are served only from the preview route.
+    # Its volume and box are then the package's claims, and are not sent as if
+    # they had been measured.
+    unverified: bool = False
 
     @classmethod
-    def of(cls, v: ScriptVersion, artifacts: list[Artifact] | None = None) -> VersionOut:
+    def of(
+        cls, v: ScriptVersion, artifacts: list[Artifact] | None = None, *, unverified: bool = False
+    ) -> VersionOut:
         return cls(
             id=v.id,
             project_id=v.project_id,
@@ -173,8 +180,8 @@ class VersionOut(BaseModel):
             code=v.code,
             ok=v.ok,
             error=v.error,
-            volume=v.volume,
-            bbox=v.bbox,
+            volume=None if unverified else v.volume,
+            bbox=None if unverified else v.bbox,
             created_at=v.created_at,
             parameters=v.parameters,
             parent_version_id=v.parent_version_id,
@@ -182,4 +189,5 @@ class VersionOut(BaseModel):
             built_as_assembly=v.built_as_assembly,
             artifacts=[ArtifactOut.of(a) for a in (artifacts or [])],
             parts=_parts_of(v, artifacts or []),
+            unverified=unverified,
         )

@@ -107,6 +107,13 @@ describe("ExportShare", () => {
     expect(screen.queryByRole("button", { name: "STL" })).not.toBeInTheDocument();
   });
 
+  it("offers an unverified preview no download and no print, and says why", () => {
+    renderShare({ ...version(["step", "glb", "stl"]), unverified: true });
+
+    expect(screen.queryAllByRole("button")).toEqual([]);
+    expect(screen.getByRole("note")).toHaveTextContent("removing it and importing its package again");
+  });
+
   it("downloads a format via fetch + blob and toasts success", async () => {
     const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
     vi.stubGlobal("fetch", fetchFn);

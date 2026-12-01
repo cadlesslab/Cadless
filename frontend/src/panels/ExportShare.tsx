@@ -122,6 +122,17 @@ export function ExportShare({ version }: { version: Version }) {
   const { job: usb, choosing, start: startUsbPrint } = useUsbPrint(slicedNow, () =>
     setSliced(null),
   );
+  // The package's own files, served only for looking at: the server refuses
+  // every download and print of them, so none is offered.
+  if (version.unverified) {
+    return (
+      <p className="export-unverified" role="note" data-testid="export-unverified">
+        This item's files could not be shown to be ones this engine rebuilt, so it is an
+        unverified preview: it can be looked at, not downloaded or printed. An item imported by an
+        earlier release is rebuilt by removing it and importing its package again.
+      </p>
+    );
+  }
   const formats = availableFormats(version);
   if (formats.length === 0) return null;
   const printable = formats.includes("stl");

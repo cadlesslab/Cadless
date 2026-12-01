@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 
+from backend.catalog_state import PREVIEW_REFUSAL, is_preview_version
 from backend.deps import get_store
 from cadless.artifact_kinds import PART_KINDS, parts_held
 from cadless.exporters import ASSEMBLY_FILES
@@ -43,13 +44,23 @@ _INLINE = {"glb", "thumbnail", "guide", "assembly", "assembly_glb"}
 
 #: The largest value SQLite stores as an integer. Anything above it raises out of
 #: the driver at bind time rather than answering, so it is refused at the edge.
-_SQLITE_MAX_INT = 2**63
+SQLITE_MAX_INT = 2**63
 
 
 def _serve(path: str, kind: str, filename: str) -> FileResponse:
     if kind in _INLINE:
         return FileResponse(path, media_type=_MEDIA[kind], content_disposition_type="inline")
     return FileResponse(path, media_type=_MEDIA[kind], filename=filename)
+
+
+async def _not_a_preview(store: ScopedStore, version_id: int) -> None:
+    """Refuse a preview's files here: they are served only from their own route."""
+    if await is_preview_version(store, version_id):
+        raise HTTPException(
+            status_code=409,
+            detail=PREVIEW_REFUSAL.format(action="downloaded")
+            + f" A viewer draws it from /versions/{version_id}/preview.",
+        )
 
 
 async def _resolve(store: ScopedStore, version_id: int, kind: str) -> str:
@@ -71,6 +82,7 @@ async def _download(version_id: int, kind: str, store: ScopedStore) -> FileRespo
     files of another kind, and kept one file of this kind is a model with a part
     missing from it, and that one file is not the model either.
     """
+    await _not_a_preview(store, version_id)
     if kind in PART_KINDS:
         artifacts = await store.list_artifacts(version_id)
         parts = sorted(a.part for a in artifacts if a.kind == kind)
@@ -135,6 +147,7 @@ async def get_assembly(version_id: int, store: ScopedStore = Depends(get_store))
 
 
 async def _whole(version_id: int, kind: str, suffix: str, store: ScopedStore) -> FileResponse:
+    await _not_a_preview(store, version_id)
     path = await _resolve(store, version_id, kind)
     return _serve(path, kind, f"model_{version_id}_assembly.{suffix}")
 
@@ -157,7 +170,7 @@ async def get_part(
     kind: str,
     # The floor is the ordinal's own: parts are counted from 0, so a negative
     # one is a malformed address rather than a miss.
-    part: int = PathParam(ge=0, lt=_SQLITE_MAX_INT),
+    part: int = PathParam(ge=0, lt=SQLITE_MAX_INT),
     store: ScopedStore = Depends(get_store),
 ):
     """One numbered file of a kind, for a model that comes in several pieces.
@@ -174,6 +187,7 @@ async def get_part(
         raise HTTPException(status_code=404, detail=f"unknown artifact kind {kind!r}")
     if kind in ASSEMBLY_FILES:
         raise HTTPException(status_code=404, detail=f"{kind} has no numbered parts")
+    await _not_a_preview(store, version_id)
     artifact = await store.get_artifact_part(version_id, kind, part)
     if not artifact or not os.path.exists(artifact.path):
         raise HTTPException(status_code=404, detail=f"{kind} part {part} not found")

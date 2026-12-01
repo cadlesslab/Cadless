@@ -21,7 +21,7 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -95,6 +95,13 @@ UNRESTORED_PREFIX = "unrestored-"
 # leftover that can hold a whole rebuild is worth keeping.
 LEFTOVER_AGE_SECS = 4 * IMPORT_BUDGET_SECS
 _DIR_NAME_SHAPE = re.compile(r"[^a-z0-9]+")
+
+
+def _dir_name(item_id: str) -> str:
+    """The directory an import of ``item_id`` lands in, empty when the id has none."""
+    return _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+
+
 # How a provenance sentence opens, for an arrival that writes one. The prefix
 # and the reader that matches it are the whole contract between the code that
 # fetches and the code that decides where an item came from — so they belong to
@@ -318,7 +325,7 @@ def unclaimed_places_of(item_id: str) -> list[Path]:
     # below it: the registry reads config, and config reads this module.
     from cadless.catalog.domains import all_domains
 
-    name = _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+    name = _dir_name(item_id)
     if not name:
         return []
     root = imported_catalog_root()
@@ -340,6 +347,63 @@ def unclaimed_places_of(item_id: str) -> list[Path]:
         if _manifest_id(candidate, unread) is None and not unread:
             places.append(candidate)
     return places
+
+
+def was_rebuilt(source: object) -> bool:
+    """Whether a ``source.json`` record says the import rebuilt the item it describes.
+
+    Only an import writes ``rebuilt``, and an arrival cannot (it is one of the
+    engine's own provenance keys), so a record without one is an item imported
+    before imports were rebuilt: its files are the package's own.
+    """
+    rebuilt = source.get("rebuilt") if isinstance(source, Mapping) else None
+    return isinstance(rebuilt, Mapping) and isinstance(rebuilt.get("steps"), list)
+
+
+def preview_items(item_ids: Iterable[str]) -> frozenset[str]:
+    """Which of these catalog ids may be shown only as an unverified preview.
+
+    ADR-0011 rule 2: a package's own files are served only as a preview until
+    the engine has rebuilt them. Every import now rebuilds, so what is left is a
+    received item imported before that, whose provenance has no ``rebuilt``.
+
+    The answer fails closed. A received copy wins over a bundled one of the same
+    id, as it does when both are loaded, so an id is taken for bundled only once
+    the received root has been shown not to hold it: a directory that could not
+    be read may be it, if it is the directory an import of this id lands in or
+    one that could hold any id, and so may one standing there that claims no id.
+    An id that neither root can be shown to hold has nothing to vouch for the
+    files loaded under it.
+
+    One walk of each root for the whole batch, so a listing asks once.
+    """
+    wanted = set(item_ids)
+    if not wanted:
+        return frozenset()
+    root = imported_catalog_root()
+    unread: list[Path] = []
+    previews: set[str] = set()
+    for item_id, item_dir in _received_items(unread):
+        if item_id in wanted:
+            wanted.discard(item_id)
+            if not was_rebuilt(read_source_json(item_dir)):
+                previews.add(item_id)
+    if not wanted:
+        return frozenset(previews)
+    # An unread path two levels down is one item's directory; anything higher
+    # is a root or a domain that could have held any id.
+    unread_items = {path.name for path in unread if path.parent.parent == root}
+    blind = any(path.parent.parent != root for path in unread)
+    startup = scan_startup_catalog()
+    for item_id in wanted:
+        if (
+            blind
+            or _dir_name(item_id) in unread_items
+            or unclaimed_places_of(item_id)
+            or not startup.claims(item_id)
+        ):
+            previews.add(item_id)
+    return frozenset(previews)
 
 
 def received_origins(unread: list[Path] | None = None) -> dict[str, ItemOrigin]:
@@ -1067,7 +1131,7 @@ def _placement(package: ClsPackage) -> tuple[CatalogManifest, Path]:
             f"this package declares an unknown domain: {manifest.domain!r}"
         ) from exc
 
-    dir_name = _DIR_NAME_SHAPE.sub("-", manifest.id.lower()).strip("-")
+    dir_name = _dir_name(manifest.id)
     if not dir_name:
         raise CatalogImportError(
             f"{manifest.id!r} has no letters or digits to name a directory with"

@@ -42,6 +42,7 @@ WHO = "X-Test-Principal"
 def settings_in_tmp(monkeypatch, tmp_path):
     """Keep saved settings out of the developer's real data directory."""
     monkeypatch.setattr(settings, "data_dir", tmp_path / "cfg")
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
     (tmp_path / "cfg").mkdir()
     monkeypatch.setattr(user_settings, "_ENV_AT_START", frozenset())
     # Pinned rather than inherited: the mode is process-wide configuration, and
@@ -1286,8 +1287,12 @@ def _cut_before(store, version_id) -> None:
 
 def _catalog_step(store, root: Path, stl: int, glb: int, names: list[str] | None) -> int:
     """Load a catalog item of one step holding ``stl`` STL and ``glb`` glb files,
-    through the loader, and return its version's id."""
-    house = root / "parts-item"
+    through the loader, and return its version's id.
+
+    Written under the root the build loads at startup, as an item shipped with
+    it is: one that root does not hold is shown only as an unverified preview,
+    and refused printing before its files are counted."""
+    house = settings.catalog_root / "parts" / "parts-item"
     (house / "steps").mkdir(parents=True)
     (house / "artifacts").mkdir()
     (house / "steps" / "01.py").write_text("result = 1\n")
