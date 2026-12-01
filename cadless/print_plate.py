@@ -35,6 +35,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
+from cadless.print_fit import SLACK_MM, fits, footprint_against, mm, mm_against
 from cadless.printer_profile import BuildVolume
 
 logger = logging.getLogger(__name__)
@@ -50,15 +51,6 @@ MOST_TRIANGLES = 500_000
 _HEADER = 80
 _COUNT = struct.Struct("<I")
 _FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
-
-#: How far past the bed a part may measure and still count as fitting: enough
-#: for single-precision rounding near the origin, and deliberately no more. The
-#: slicer leaves a part a fraction of a millimetre too tall off the plate
-#: without a word and prints the rest, and it is handed exactly the size
-#: measured here, so a part that measures over is over as printed. One modelled
-#: to the bed's exact size far from the origin can measure over by rounding
-#: alone, and is refused rather than risk that.
-_SLACK_MM = 5e-5
 
 #: Rows formatted at a time on their way into the archive.
 _ROWS = 20_000
@@ -86,6 +78,9 @@ _RELS = (
 )
 
 Size = tuple[float, float, float]
+
+#: A part's width and depth as laid on the bed, and whether it is turned to lie so.
+Footprint = tuple[float, float, bool]
 
 
 class PlateError(ValueError):
@@ -123,20 +118,31 @@ class Slot:
     turned: bool
 
 
-def _mm(value: float) -> str:
-    return f"{round(value, 1):g}"
+def _as_modelled(w: float, d: float, width: float, depth: float) -> Footprint:
+    return (w, d, False) if fits(w, d, width, depth) else (d, w, True)
 
 
-def _mm_against(value: float, limit: float) -> str:
-    """``value`` in millimetres, to as many places as it takes to read as more
-    than ``limit`` where it is, so a refusal never reads as two equal numbers."""
-    if value <= limit:
-        return _mm(value)
-    for places in range(1, 7):
-        shown = f"{value:.{places}f}".rstrip("0").rstrip(".")
-        if float(shown) > limit:
-            return shown
-    return f"{value:.6f}"
+def _shorter_along_x(w: float, d: float, width: float, depth: float) -> Footprint:
+    turned = (d, w, True)
+    if d < w and fits(d, w, width, depth):
+        return turned
+    return (w, d, False) if fits(w, d, width, depth) else turned
+
+
+def _rows(
+    footprints: Sequence[Footprint], width: float
+) -> tuple[list[tuple[float, float]], float, float]:
+    """Each footprint's corner set in rows, deepest first, and the block's width and depth."""
+    placed: dict[int, tuple[float, float]] = {}
+    x = y = row = block_width = 0.0
+    for i in sorted(range(len(footprints)), key=lambda i: -footprints[i][1]):
+        w, d, _ = footprints[i]
+        if x > 0 and x + w > width + SLACK_MM:
+            y, x, row = y + row + GAP_MM, 0.0, 0.0
+        placed[i] = (x, y)
+        block_width = max(block_width, x + w)
+        x, row = x + w + GAP_MM, max(row, d)
+    return [placed[i] for i in range(len(footprints))], block_width, y + row
 
 
 def _most_bytes() -> int:
@@ -175,53 +181,58 @@ def read_stl(path: str, name: str) -> PartMesh:
 def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) -> list[Slot]:
     """Each part's slot on the bed, in part order, or a :class:`PlateError`.
 
-    A part keeps the orientation it was modelled in and is turned a quarter only
-    where that is the one way it fits the bed. The parts are then set in rows,
-    deepest first, left to right with :data:`GAP_MM` between them, and the whole
-    block is centred on the bed. Rows rather than a closer packing because the
-    question asked of a plate is whether one of each part fits, and a layout a
-    reader can predict makes a refusal one they can check.
+    The parts are set in rows, deepest first, left to right with
+    :data:`GAP_MM` between them, and the whole block is centred on the bed.
+    They are laid out first as modelled, each turned a quarter only where that
+    is the one way it fits the bed, and where that overruns the bed, once more
+    with each part's shorter side along the bed's width where it fits that way,
+    which stands narrow parts side by side. A refusal names the size of each
+    layout tried. Rows rather than a closer packing because the question asked
+    of a plate is whether one of each part fits, and a layout a reader can
+    predict makes a refusal one they can check.
     """
     width, depth, height = volume.width, volume.depth, volume.height
-    footprints: list[tuple[float, float, bool]] = []
+    sides: list[tuple[float, float]] = []
     for (w, d, h), name in zip(sizes, names, strict=True):
-        if h > height + _SLACK_MM:
+        if h > height + SLACK_MM:
+            tall, high = mm_against(h, height)
+            raise PlateError(f"{name} is {tall} mm tall, and the printer builds {high} mm high.")
+        if not (fits(w, d, width, depth) or fits(d, w, width, depth)):
+            part, bed = footprint_against(w, d, width, depth)
             raise PlateError(
-                f"{name} is {_mm_against(h, height)} mm tall, and the printer builds "
-                f"{_mm(height)} mm high."
+                f"{name} is {part[0]} x {part[1]} mm, larger than the {bed[0]} x {bed[1]} mm "
+                "bed either way round."
             )
-        if w <= width + _SLACK_MM and d <= depth + _SLACK_MM:
-            footprints.append((w, d, False))
-        elif d <= width + _SLACK_MM and w <= depth + _SLACK_MM:
-            footprints.append((d, w, True))
-        else:
-            raise PlateError(
-                f"{name} is {_mm_against(w, min(width, depth))} x "
-                f"{_mm_against(d, min(width, depth))} mm, larger than the {_mm(width)} x "
-                f"{_mm(depth)} mm bed either way round."
-            )
+        sides.append((w, d))
 
-    placed: dict[int, tuple[float, float]] = {}
-    x = y = row = block_width = 0.0
-    for i in sorted(range(len(footprints)), key=lambda i: -footprints[i][1]):
-        w, d, _ = footprints[i]
-        if x > 0 and x + w > width + _SLACK_MM:
-            y, x, row = y + row + GAP_MM, 0.0, 0.0
-        placed[i] = (x, y)
-        block_width = max(block_width, x + w)
-        x, row = x + w + GAP_MM, max(row, d)
-    block_depth = y + row
-    if block_depth > depth + _SLACK_MM:
-        raise PlateError(
-            f"The {len(footprints)} parts need more than one plate: laid out they take "
-            f"{_mm(block_width)} x {_mm_against(block_depth, depth)} mm, and the bed is {_mm(width)} x "
-            f"{_mm(depth)} mm."
-        )
-    left, front = (width - block_width) / 2, (depth - block_depth) / 2
-    return [
-        Slot(left + placed[i][0], front + placed[i][1], footprints[i][2])
-        for i in range(len(footprints))
-    ]
+    layouts = [[_as_modelled(w, d, width, depth) for w, d in sides]]
+    narrow = [_shorter_along_x(w, d, width, depth) for w, d in sides]
+    if narrow != layouts[0]:
+        layouts.append(narrow)
+    tried: list[tuple[float, float]] = []
+    for footprints in layouts:
+        corners, block_width, block_depth = _rows(footprints, width)
+        if block_depth <= depth + SLACK_MM:
+            left, front = (width - block_width) / 2, (depth - block_depth) / 2
+            return [
+                Slot(left + x, front + y, turned)
+                for (x, y), (_, _, turned) in zip(corners, footprints, strict=True)
+            ]
+        tried.append((block_width, block_depth))
+    # The bed's depth as finely as the nearest overrun needs it.
+    nearest = min(block_depth for _, block_depth in tried)
+    _, bed_depth = mm_against(nearest, depth)
+    taken = [f"{mm(w)} x {mm_against(d, depth)[0]} mm" for w, d in tried]
+    said = (
+        taken[0]
+        if len(taken) == 1
+        else f"{taken[0]}, and {taken[1]} with each part's shorter side along the bed's "
+        "width where it fits that way"
+    )
+    raise PlateError(
+        f"The {len(sides)} parts need more than one plate on the {mm(width)} x {bed_depth} mm "
+        f"bed: laid out in rows they take {said}."
+    )
 
 
 def _placed(part: PartMesh, slot: Slot) -> np.ndarray:

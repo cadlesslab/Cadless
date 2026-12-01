@@ -34,15 +34,85 @@ from cadless.printer_profile import BuildVolume, fmt
 SCALE_MARGIN_MM = 10.0
 
 
-def _mm(value: float) -> str:
+#: How far past the bed a model may measure and still count as fitting: enough
+#: for the rounding a size picks up near the origin -- single precision in a
+#: mesh, a turn in a bounding box -- and deliberately no more. The slicer leaves
+#: a part a fraction of a millimetre over off the plate without a word and
+#: prints the rest, so a part over by more than rounding is over as printed.
+#: Without this, one made to the bed's exact size was refused at the bed's own
+#: size by rounding alone. Far from the origin single precision rounds by more,
+#: and such a part is still refused rather than risk that. Refusing a model that
+#: prints is otherwise the worse error, so a model that fits only turned and is
+#: over by less than this is passed, and a refusal from the slicer once it is
+#: turned comes in the slicer's own words.
+SLACK_MM = 5e-5
+
+
+def fits(width: float, depth: float, bed_width: float, bed_depth: float) -> bool:
+    """Whether a footprint fits the bed laid as it is given."""
+    return width <= bed_width + SLACK_MM and depth <= bed_depth + SLACK_MM
+
+
+def mm(value: float) -> str:
     """A measurement for a sentence somebody reads, rather than for a flag.
 
     Rounded, because a bounding box carries whatever floating-point noise the
     geometry left in it and "1100.0000000000002 x 600 x 450 mm" reads as a bug in
-    the tool. :func:`_fmt` stays exact: it feeds the slicer, where a rounded
+    the tool. :func:`fmt` stays exact: it feeds the slicer, where a rounded
     nozzle diameter would be a different print.
     """
     return fmt(round(value, 1))
+
+
+def _to_places(value: float, places: int) -> str:
+    """``value`` to ``places`` decimal places, without the zeros that add nothing."""
+    return f"{value:.{places}f}".rstrip("0").rstrip(".")
+
+
+def _places_apart(value: float, limit: float) -> int:
+    """The fewest decimal places at which ``value`` reads as more than ``limit``."""
+    for places in range(1, 7):
+        if float(_to_places(value, places)) > float(_to_places(limit, places)):
+            return places
+    return 6
+
+
+def mm_against(value: float, limit: float) -> tuple[str, str]:
+    """``value`` and ``limit`` in millimetres, for a refusal.
+
+    Where ``value`` is over by more than :data:`SLACK_MM`, both go to as many
+    places as make it read as more, the limit included, since a bed given to a
+    hundredth and printed to a tenth can read as the part's own size. Otherwise
+    both are rounded, so a size that counts as fitting does not read as over.
+    """
+    if value <= limit + SLACK_MM:
+        return mm(value), mm(limit)
+    places = _places_apart(value, limit)
+    return _to_places(value, places), _to_places(limit, places)
+
+
+def footprint_against(
+    width: float, depth: float, bed_width: float, bed_depth: float
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """A footprint and the bed, each as two sides for a sentence, in their own order.
+
+    Each side is printed to as many places as make it read as more than every
+    bed side it is over, and each bed side as finely as the sides over it. A
+    side that read as no more than a bed side it is over would describe a part
+    that fits turned.
+    """
+    sides, bed = (width, depth), (bed_width, bed_depth)
+    side_places, bed_places = [1, 1], [1, 1]
+    for i, side in enumerate(sides):
+        for j, limit in enumerate(bed):
+            if side > limit + SLACK_MM:
+                places = _places_apart(side, limit)
+                side_places[i] = max(side_places[i], places)
+                bed_places[j] = max(bed_places[j], places)
+    return (
+        (_to_places(width, side_places[0]), _to_places(depth, side_places[1])),
+        (_to_places(bed_width, bed_places[0]), _to_places(bed_depth, bed_places[1])),
+    )
 
 
 def _number(value: object) -> float | None:
@@ -167,8 +237,8 @@ def needs_quarter_turn(bbox: Sequence[Any] | None, volume: BuildVolume) -> bool:
     if dimensions is None:
         return False
     width, depth, _height = dimensions
-    fits_flat = width <= volume.width and depth <= volume.depth
-    fits_turned = depth <= volume.width and width <= volume.depth
+    fits_flat = fits(width, depth, volume.width, volume.depth)
+    fits_turned = fits(depth, width, volume.width, volume.depth)
     return fits_turned and not fits_flat
 
 
@@ -200,14 +270,16 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
         return ""
     width, depth, height = dimensions
 
-    footprint = sorted((width, depth))
-    bed = sorted((volume.width, volume.depth))
-    fits_flat = footprint[0] <= bed[0] and footprint[1] <= bed[1]
-    if fits_flat and height <= volume.height:
+    either_way = fits(width, depth, volume.width, volume.depth) or fits(
+        depth, width, volume.width, volume.depth
+    )
+    if either_way and height <= volume.height + SLACK_MM:
         return ""
+    model, bed = footprint_against(width, depth, volume.width, volume.depth)
+    tall, high = mm_against(height, volume.height)
     return (
-        f"This model is {_mm(width)} x {_mm(depth)} x {_mm(height)} mm, and the printer's "
-        f"build volume is {_mm(volume.width)} x {_mm(volume.depth)} x {_mm(volume.height)} mm. "
+        f"This model is {model[0]} x {model[1]} x {tall} mm, and the printer's "
+        f"build volume is {bed[0]} x {bed[1]} x {high} mm. "
         "Ask for a smaller model, or set your printer's real size in Settings."
     )
 

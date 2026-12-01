@@ -1177,6 +1177,70 @@ class TestAModelInParts:
         response = client.post(f"/printing/versions/{version_in_two_pieces}/slice")
         assert response.status_code == 404
 
+    def test_a_part_missing_from_disk_is_named_with_a_way_forward(
+        self, client, store, version_in_two_pieces, monkeypatch
+    ):
+        """Re-running a model in parts is refused, so the refusal cannot send
+        anyone there."""
+        _pieces(store, version_in_two_pieces)[1].unlink()
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        detail = client.post(f"/printing/versions/{version_in_two_pieces}/slice").json()["detail"]
+
+        assert "lid" in detail and "Building it again" in detail
+        assert "Re-run" not in detail
+
+    def test_a_model_in_parts_with_no_stl_files_is_not_sent_to_re_run(self, client, store):
+        """A build can be asked for without STL files; it is still in parts."""
+
+        async def go():
+            project = await store.create_project("P")
+            version = await store.add_version(project.id, "a shelf", "result=1", ok=True)
+            directory = Path(store.version_artifact_dir(version.id))
+            for n in range(2):
+                (directory / f"model_p{n}.glb").write_bytes(b"glb")
+                await store.add_artifact(version.id, "glb", str(directory / f"model_p{n}.glb"))
+            return version.id
+
+        version_id = asyncio.run(go())
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 404
+        assert "Building it again" in response.json()["detail"]
+        assert "Re-run" not in response.json()["detail"]
+
+    def test_a_model_only_its_record_says_is_in_parts_is_sent_to_build_again(self, client, store):
+        """Two parts named, no STL file, and one file of another kind: only the
+        names say it is in parts, which re-running is refused for."""
+
+        async def go():
+            project = await store.create_project("P")
+            parts = [{"index": i, "name": n, "path": [n]} for i, n in enumerate(["base", "lid"])]
+            version = await store.add_version(project.id, "a box", "result=1", ok=True, parts=parts)
+            glb = Path(store.version_artifact_dir(version.id)) / "model.glb"
+            glb.write_bytes(b"glb")
+            await store.add_artifact(version.id, "glb", str(glb))
+            return version.id
+
+        version_id = asyncio.run(go())
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 404
+        assert "Building it again" in response.json()["detail"]
+
+    def test_it_is_laid_out_on_the_saved_bed(self, client, version_in_two_pieces, monkeypatch):
+        """Both parts fit the default bed side by side and the saved one only in
+        two rows, which overrun it."""
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        body = client.post(f"/printing/versions/{version_in_two_pieces}/slice").json()
+
+        assert body["ok"] is False
+        assert "100 x 100 mm" in body["detail"]
+
     def _sliced_then_one_part_changed(self, client, store, version_id, monkeypatch):
         monkeypatch.setattr(slicing, "slice_mesh", _slices())
         client.post(f"/printing/versions/{version_id}/slice")
@@ -1329,6 +1393,31 @@ class TestEveryPartOrNone:
     ):
         """Unnamed, as every bundled step is: only its other files count its parts."""
         version_id = _catalog_step(store, tmp_path / "cat", stl=2, glb=3, names=None)
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{version_id}/slice")
+
+        assert response.status_code == 409
+        assert "only 2 of them" in response.json()["detail"]
+
+    def test_a_catalog_item_is_pointed_at_a_clone_rather_than_at_building_it(
+        self, client, store, tmp_path, monkeypatch
+    ):
+        """Building a catalog item again is refused, since it is read-only."""
+        version_id = _catalog_step(store, tmp_path / "cat", stl=2, glb=3, names=None)
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        detail = client.post(f"/printing/versions/{version_id}/slice").json()["detail"]
+
+        assert "clone" in detail and "Building it again" not in detail
+
+    def test_a_part_file_gone_from_a_version_short_of_files_is_not_named_by_its_place(
+        self, client, store, monkeypatch
+    ):
+        """Its record names base, lid and hinge, and it has files for two of them;
+        numbered by its place among those, a gone file would be named wrongly."""
+        version_id = self._three_parts_two_files(store)
+        _pieces(store, version_id)[1].unlink()
         monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
 
         response = client.post(f"/printing/versions/{version_id}/slice")
