@@ -178,7 +178,10 @@ port, bound to loopback.
 
 The provider seam, sandbox layers, local-first posture, embeddings behavior,
 candidate judging, the identity seam and the image decisions are recorded under
-`docs/adr/` and guarded by the corresponding tests.
+`docs/adr/` and guarded by the corresponding tests. The trust rules for the item
+store (ADR-0011) are not yet held by code. They bind every change that writes,
+imports into or serves the store, and also the package import and the clearance
+shortcuts that exist today.
 
 ## Data & Execution Flow
 
