@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1](https://github.com/cadlesslab/Cadless/compare/frontend-v1.6.0...frontend-v1.6.1) (2026-12-01)
+
+
+### Fixes
+
+* frame a model by what its turned repeated parts draw ([#127](https://github.com/cadlesslab/Cadless/issues/127)) ([5a18534](https://github.com/cadlesslab/Cadless/commit/5a18534fcd4bb2b3ec157b9a65b9df2b80b8147d))
+
 ## [1.6.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.5.1...frontend-v1.6.0) (2026-11-29)
 
 
