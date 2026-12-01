@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.9.1](https://github.com/cadlesslab/Cadless/compare/backend-v1.9.0...backend-v1.9.1) (2026-12-01)
+
+
+### Fixes
+
+* free no part on a box the kernel's search can leave short ([#124](https://github.com/cadlesslab/Cadless/issues/124)) ([3d557b4](https://github.com/cadlesslab/Cadless/commit/3d557b4b49b8461fb83d0347eeee046e4d06ea64))
+* refuse the plain download of a model in several pieces ([#125](https://github.com/cadlesslab/Cadless/issues/125)) ([bbafa2e](https://github.com/cadlesslab/Cadless/commit/bbafa2ee6c6b2bd75890ca2cf5b4c0e3af1d6701))
+* refuse to clone a model missing one of its numbered files ([#126](https://github.com/cadlesslab/Cadless/issues/126)) ([41a5165](https://github.com/cadlesslab/Cadless/commit/41a5165fa8bf2883ea112ee5e7296d38dedd4657))
+* refuse to print a model whose parts are not one STL file each ([#129](https://github.com/cadlesslab/Cadless/issues/129)) ([945af8d](https://github.com/cadlesslab/Cadless/commit/945af8d6be2d25dfdb46030b4a520fb9fde70e29))
+
+
+### Performance
+
+* scale no copy of a multi-part build that nothing reads ([#128](https://github.com/cadlesslab/Cadless/issues/128)) ([fe9cc94](https://github.com/cadlesslab/Cadless/commit/fe9cc944631a859530e9ceb7bfae58d69e1ed502))
+
 ## [1.9.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.8.0...backend-v1.9.0) (2026-12-01)
 
 
