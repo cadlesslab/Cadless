@@ -117,6 +117,57 @@ def test_clone_missing_404(client):
     assert client.post("/projects/9999/clone", json={}).status_code == 404
 
 
+def test_a_clone_missing_a_piece_is_refused_with_a_reason(client, store):
+    from pathlib import Path
+
+    async def seed():
+        p = await store.create_project("Kit")
+        v = await store.add_version(p.id, "a kit", "result = 1", ok=True)
+        await store.set_current_version(p.id, v.id)
+        d = Path(store.version_artifact_dir(v.id))
+        for n in range(2):
+            (d / f"model_p{n}.stl").write_bytes(bytes([n]) * 84)
+            await store.add_artifact(v.id, "stl", str(d / f"model_p{n}.stl"))
+        (d / "model_p0.stl").unlink()
+        return p.id
+
+    pid = asyncio.run(seed())
+    r = client.post(f"/projects/{pid}/clone", json={})
+    assert r.status_code == 409
+    assert "stl file 1 of 2 is missing" in r.json()["detail"]
+
+
+def test_a_clone_runs_to_its_end_when_the_request_goes_away():
+    # A copy cut off partway would be left half made, past the reach of its own
+    # clean-up, so the request going away stops the waiting and not the copy.
+    from backend.routers.projects import CloneRequest
+    from backend.routers.projects import clone_project as clone_route
+
+    async def go():
+        began, release, outcome = asyncio.Event(), asyncio.Event(), []
+
+        class Copying:
+            async def clone_project(self, project_id, *, name=None):
+                began.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    outcome.append("cut off")
+                    raise
+                outcome.append("finished")
+
+        request = asyncio.create_task(clone_route(1, CloneRequest(), Copying()))
+        await began.wait()
+        request.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert outcome == ["finished"]
+
+    asyncio.run(go())
+
+
 def test_rename_rejects_catalog_item_403(client, store, tmp_path):
     """Renaming a catalog item splits the two views of it in half: /catalog
     prefers the ledger name while /projects shows the new one."""
