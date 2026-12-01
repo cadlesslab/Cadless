@@ -7,13 +7,16 @@
  * one colour share one material, as the exporter writes them, and a node with no
  * colour has no material at all. A geometry given to more than one node is
  * written once and its accessors shared, as a file that keeps a solid placed
- * more than once as one solid holds it. */
+ * more than once as one solid holds it; each such node can turn it as well as
+ * move it, as the engine writes a solid placed again at a turn. */
 import type * as THREE from "three";
 import { type GLTF, GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 
 export interface GlbNode {
   name: string;
   translation?: [number, number, number];
+  /** A turn, as a unit quaternion (x, y, z, w). */
+  rotation?: [number, number, number, number];
   primitives?: THREE.BufferGeometry[];
   color?: [number, number, number, number];
   children?: GlbNode[];
@@ -95,6 +98,7 @@ export function encodeGlb(roots: GlbNode[]): ArrayBuffer {
   const addNode = (node: GlbNode): number => {
     const entry: Record<string, unknown> = { name: node.name };
     if (node.translation) entry.translation = node.translation;
+    if (node.rotation) entry.rotation = node.rotation;
     const index = nodes.length;
     nodes.push(entry);
     if (node.primitives) {
