@@ -5,9 +5,12 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import sqlite3
+import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -198,6 +201,44 @@ def test_a_source_directory_that_is_a_link_is_refused(solids, tmp_path):
     assert solids.entry(KEY) is None
 
 
+@pytest.mark.parametrize("way", ["in staging", "through a link"])
+def test_a_source_in_staging_is_refused_not_read(solids, tmp_path, way):
+    staged = tmp_path / "data" / "worker-staging"
+    _source(staged / "run", {"solid.brep": b"b"})
+    if way == "through a link":
+        (tmp_path / "via").symlink_to(staged)
+
+    with pytest.raises(SolidRefused, match="is in the worker's staging"):
+        _put(solids, (staged if way == "in staging" else tmp_path / "via") / "run")
+
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
+
+
+def test_a_way_through_staging_re_pointed_as_the_source_is_opened_is_refused(
+    solids, tmp_path, monkeypatch
+):
+    staged = tmp_path / "data" / "worker-staging"
+    _source(staged / "planted" / "s", {"solid.brep": b"planted"})
+    _source(tmp_path / "copy" / "s", {"solid.brep": b"b"})
+    (staged / "run").mkdir()
+    (staged / "run" / "hop").symlink_to(staged / "planted")
+    hold = solid_store.staging.hold
+
+    def re_pointed_once_open(directory):
+        held = hold(directory)
+        (staged / "run" / "hop").unlink()
+        (staged / "run" / "hop").symlink_to(tmp_path / "copy")
+        return held
+
+    monkeypatch.setattr(solid_store.staging, "hold", re_pointed_once_open)
+
+    with pytest.raises(SolidRefused, match="while it was opened"):
+        _put(solids, staged / "run" / "hop" / "s")
+
+    assert solids.entry(KEY) is None
+
+
 def test_a_recipe_the_key_library_refuses_is_not_stored(solids, tmp_path):
     with pytest.raises(ItemKeyError):
         _put(
@@ -279,6 +320,60 @@ def test_an_entry_whose_record_cannot_be_read_is_refused_not_trusted(solids, tmp
         _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
 
+def _recorded(entry, change):
+    meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+    change(meta)
+    (entry / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _named_beside(entry, name, data):
+    (entry / name).write_bytes(data)
+    _recorded(
+        entry,
+        lambda meta: meta["files"].update(
+            {name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}}
+        ),
+    )
+
+
+def _glb_linked(entry):
+    elsewhere = entry.with_name("elsewhere.glb")
+    elsewhere.write_bytes((entry / "model.glb").read_bytes())
+    (entry / "model.glb").unlink()
+    (entry / "model.glb").symlink_to(elsewhere)
+
+
+def _glb_made_a_directory(entry):
+    (entry / "model.glb").unlink()
+    (entry / "model.glb").mkdir()
+    size = (entry / "model.glb").stat().st_size
+    _recorded(entry, lambda meta: meta["files"]["model.glb"].update(bytes=size))
+
+
+# Each damages one thing an entry is checked for, leaving every other check met.
+_DAMAGE = {
+    "solid changed in place": lambda e: (e / "solid.brep").write_bytes(b"FIRST"),
+    "record states another size": lambda e: _recorded(
+        e, lambda m: m["files"]["solid.brep"].update(bytes=4)
+    ),
+    "a file it names gone": lambda e: (e / "model.glb").unlink(),
+    "a file it names now a link": _glb_linked,
+    "a file it names now a directory": _glb_made_a_directory,
+    "record of another key": lambda e: _recorded(e, lambda m: m.update(key="c" * 64)),
+    "record naming a file no entry holds": lambda e: _named_beside(e, "notes.txt", b"n"),
+    "record with no solid": lambda e: _recorded(e, lambda m: m["files"].pop("solid.brep")),
+}
+
+
+@pytest.mark.parametrize("damage", list(_DAMAGE))
+def test_an_entry_not_as_its_record_states_is_refused_not_trusted(solids, tmp_path, damage):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first", "model.glb": b"glb"}))
+    _DAMAGE[damage](solids.entry(KEY))
+
+    with pytest.raises(SolidRefused):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"first", "model.glb": b"glb"}))
+
+
 # ---- with the database --------------------------------------------------
 
 
@@ -317,6 +412,28 @@ def test_rows_left_by_a_retirement_cut_short_follow_the_files_stored_again(store
 
     (blob,) = asyncio.run(store.get_node(KEY)).blobs
     assert (blob.kind, blob.bytes) == ("brep", 2)
+
+
+def _cut_short_then_stored_again(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    (solids.entry(KEY) / "solid.brep").write_bytes(b"fi")
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+
+def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path):
+    _cut_short_then_stored_again(store, solids, tmp_path)
+
+    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    assert (solids.root / blob.path).read_bytes() == b"second"
+    assert (blob.bytes, blob.sha256) == (6, hashlib.sha256(b"second").hexdigest())
+    assert list((solids.root / ".retired").iterdir()) == []
+
+
+def test_a_damaged_entry_replaced_is_logged(store, solids, tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        _cut_short_then_stored_again(store, solids, tmp_path)
+
+    assert f"the entry stored under {KEY} is damaged" in caplog.text
 
 
 def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_path):
@@ -451,10 +568,10 @@ def _slowed(solids, monkeypatch, name):
     started, ended = threading.Event(), threading.Event()
     call = getattr(solids, name)
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         started.set()
         ended.wait(5)
-        return call(*args)
+        return call(*args, **kwargs)
 
     monkeypatch.setattr(solids, name, slow)
     return started, ended
@@ -631,7 +748,7 @@ def test_a_store_that_fails_after_its_caller_has_gone_says_so(
 ):
     writing, written = threading.Event(), threading.Event()
 
-    def failing(*args):
+    def failing(*args, **kwargs):
         writing.set()
         written.wait(5)
         raise OSError(errno.EIO, "the disk failed")
@@ -657,10 +774,11 @@ def test_a_store_that_fails_after_its_caller_has_gone_says_so(
     assert said and "the disk failed" in str(said[0].exc_info[1])
 
 
+@pytest.mark.parametrize("removed_links", [0, 2], ids=["as Linux counts", "as macOS counts"])
 def test_a_directory_swept_before_it_is_claimed_is_given_up_for_a_new_one(
-    solids, tmp_path, monkeypatch
+    solids, tmp_path, monkeypatch, removed_links
 ):
-    flock, swept = fcntl.flock, []
+    flock, fstat, swept = fcntl.flock, os.fstat, []
 
     def swept_first(held, operation):
         if not swept:
@@ -669,7 +787,17 @@ def test_a_directory_swept_before_it_is_claimed_is_given_up_for_a_new_one(
             swept.append(made)
         return flock(held, operation)
 
+    def counted(held):
+        found = fstat(held)
+        if not (stat.S_ISDIR(found.st_mode) and found.st_nlink == 0):
+            return found
+        # A removed directory still open: no links on Linux, its two on macOS.
+        fields = list(found)
+        fields[stat.ST_NLINK] = removed_links
+        return os.stat_result(fields)
+
     monkeypatch.setattr(solid_store.fcntl, "flock", swept_first)
+    monkeypatch.setattr(solid_store.os, "fstat", counted)
 
     stored = _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
 
@@ -677,6 +805,7 @@ def test_a_directory_swept_before_it_is_claimed_is_given_up_for_a_new_one(
     assert _left_incoming(solids) == []
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
 def test_a_claim_that_cannot_be_locked_leaves_no_descriptor_open(solids, tmp_path, monkeypatch):
     def no_locks(held, operation):
         raise OSError(errno.ENOLCK, "no locks here")
@@ -710,6 +839,7 @@ def test_an_entry_being_retired_is_not_swept_from_under_it(solids, tmp_path, mon
     assert gone is not None and gone.is_dir()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
 def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, monkeypatch):
     events = []
     fsync, rename = os.fsync, os.rename
