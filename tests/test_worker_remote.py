@@ -583,6 +583,42 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
     assert res.parts == parts
 
 
+@pytest.mark.parametrize("ok", [True, False], ids=["built", "failed"])
+def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
+    monkeypatch, tmp_path, ok
+):
+    leaves = [
+        {"key": "a" * 64, "hit": True, "error": None},
+        {"key": "b" * 64, "hit": False, "error": "the recipe is refused"},
+    ]
+    _worker_writing(monkeypatch, {}, reply={"ok": ok, "solids": leaves})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.solids == leaves
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"key": "A" * 64, "hit": False, "error": None},
+        {"key": "a" * 63, "hit": False, "error": None},
+        {"key": "a" * 64, "hit": 1, "error": None},
+        {"key": "a" * 64, "hit": False, "error": 7},
+        "a" * 64,
+    ],
+    ids=["key-not-lowercase", "key-short", "hit-not-a-flag", "error-not-text", "not-an-entry"],
+)
+def test_one_leaf_reported_as_anything_else_drops_them_all(monkeypatch, tmp_path, entry):
+    # Read past, it would put the next leaf's outcome under another's key.
+    good = {"key": "c" * 64, "hit": True, "error": None}
+    _worker_writing(monkeypatch, {}, reply={"solids": [good, entry]})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.ok and res.solids is None
+
+
 def test_run_code_remote_carries_the_whole_assembly_paths(monkeypatch, tmp_path):
     run_dir = tmp_path / "run"
     _worker_writing(

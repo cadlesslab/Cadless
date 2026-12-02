@@ -29,12 +29,12 @@ from typing import Annotated, Any, NoReturn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import cadless
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
-from cadless.worker import measure_locally, run_code
+from cadless.worker import build_items_locally, measure_locally, run_code
 from worker import reaper
 
 app = FastAPI(title="Cadless Worker", version=cadless.__version__)
@@ -51,7 +51,9 @@ _stopped: str | None = None
 
 
 class RunRequest(BaseModel):
-    code: str
+    # A script, or a closure's kit: exactly one of the two.
+    code: str | None = None
+    items: ItemsBuild | None = None
     export_dir: str | None = None
     export_scale: float = 1.0  # authoring units -> mm, applied to exports only
     check_assembly: bool = False  # measure how a multi-part result's parts relate
@@ -63,6 +65,12 @@ class RunRequest(BaseModel):
     check: Any = None
     kinds: Any = None
 
+    @model_validator(mode="after")
+    def _one_job(self) -> RunRequest:
+        if (self.code is None) == (self.items is None):
+            raise ValueError("a run is sent either code or items, and not both")
+        return self
+
 
 #: What a measurement request may carry beside the solids' bytes: their base64
 #: is a third larger, and each part's names, groups, colour and placement come
@@ -73,7 +81,10 @@ _MEASURE_OVERHEAD = MAX_PARTS * 1024
 
 
 class _Bounded:
-    """Refuse a measurement request past the cap, reading no more of it than the cap.
+    """Refuse a request that can carry solids past the cap, reading no more of it than the cap.
+
+    A measurement, or a run, which may carry a closure's stored solids: one cap
+    for both, since each is solids sent with their parts.
 
     The body is parsed whole before the route sees it, so a cap there would come
     after the memory was spent. A length it declares past the cap is refused
@@ -86,12 +97,12 @@ class _Bounded:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] != "/measure":
+        if scope["type"] != "http" or scope["path"] not in ("/measure", "/run"):
             await self.app(scope, receive, send)
             return
         cap = Settings().worker_measure_max_bytes * 4 // 3 + _MEASURE_OVERHEAD
         refused = JSONResponse(
-            {"detail": f"a measurement request is at most {cap} bytes"}, status_code=413
+            {"detail": f"a request carrying solids is at most {cap} bytes"}, status_code=413
         )
         length = dict(scope["headers"]).get(b"content-length", b"")
         if length.isdigit() and int(length) > cap:
@@ -274,8 +285,10 @@ def _guarded(export_dir: str | None, timeout: float | None, request: Request, jo
     One job at a time, after this worker has taken charge of whatever the job
     starts; ``export_dir`` held to a run's own directory in staging and the
     clock to this worker's longest; everything the job started stopped before
-    it answers. ``job`` is handed the export directory and the settings it runs
-    under, and returns an :class:`~cadless.worker.ExecResult`.
+    it answers. ``job`` is handed the export directory, the settings it runs
+    under and a call that stops everything started since the job began, for a
+    job of several children to make between them; it returns an
+    :class:`~cadless.worker.ExecResult`.
     """
     if _stopped is not None:
         raise HTTPException(status_code=503, detail=_stopped)
@@ -306,18 +319,24 @@ def _guarded(export_dir: str | None, timeout: float | None, request: Request, jo
         held = _socket_held(request.scope)
         before = reaper.running()
         ended = False
+
+        def settle() -> None:
+            nonlocal ended
+            try:
+                reaper.stop_all_since(before)
+            # Any failure, not only the ones the reaper names: a stop that
+            # did not finish has not shown that nothing was left running.
+            except Exception as exc:  # noqa: BLE001 - fail closed, by exiting
+                _stop(f"this worker could not stop everything a build started: {exc}")
+                ended = True
+                _end_at_once(_stopped)
+
         try:
             try:
-                result = job(confined, cfg)
+                result = job(confined, cfg, settle)
             finally:
-                try:
-                    reaper.stop_all_since(before)
-                # Any failure, not only the ones the reaper names: a stop that
-                # did not finish has not shown that nothing was left running.
-                except Exception as exc:  # noqa: BLE001 - fail closed, by exiting
-                    _stop(f"this worker could not stop everything a build started: {exc}")
-                    ended = True
-                    _end_at_once(_stopped)
+                if not ended:
+                    settle()
         finally:
             # Looked at however the build ended: a build that raised can have
             # taken the socket as surely as one that returned.
@@ -341,11 +360,25 @@ def _sent(req: BaseModel) -> dict:
 
 @app.post("/run")
 def run(req: RunRequest, request: Request) -> dict:
+    if req.items is not None:
+        return _guarded(
+            req.export_dir,
+            req.timeout,
+            request,
+            lambda export_dir, cfg, settle: build_items_locally(
+                req.items.model_dump(),
+                export_dir=export_dir,
+                check=req.check,
+                kinds=req.kinds,
+                config=cfg,
+                settle=settle,
+            ),
+        )
     return _guarded(
         req.export_dir,
         req.timeout,
         request,
-        lambda export_dir, cfg: run_code(
+        lambda export_dir, cfg, _settle: run_code(
             req.code,
             export_dir=export_dir,
             export_scale=req.export_scale,
@@ -392,6 +425,35 @@ class MeasureRequest(BaseModel):
     kinds: Any = None
 
 
+class ItemSolid(BaseModel):
+    """One solid of a closure's kit: the bytes of one the store holds, or the recipe of one to build."""
+
+    # The api's key for it, which names it in what is said of it.
+    key: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    brep: str | None = None  # its bytes in base64, as cadless.solid_bytes writes them
+    recipe: str | None = None
+    params: dict[str, bool | int | float | str] = {}
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ItemSolid:
+        if (self.brep is None) == (self.recipe is None):
+            raise ValueError("a solid is sent either as its bytes or as its recipe, and not both")
+        if self.brep is not None and self.params:
+            raise ValueError("a solid sent as its bytes has no params")
+        return self
+
+
+class ItemsBuild(BaseModel):
+    """A closure, as the api flattened it: its distinct solids, and the parts that place them."""
+
+    name: Annotated[str, Field(max_length=NAME_MAX)] = ""
+    solids: Annotated[list[ItemSolid], Field(min_length=1, max_length=MAX_PARTS)]
+    parts: Annotated[list[MeasuredPart], Field(min_length=1, max_length=MAX_PARTS)]
+
+
+RunRequest.model_rebuild()
+
+
 @app.post("/measure")
 def measure(req: MeasureRequest, request: Request) -> dict:
     """Measure the solids sent again and write their files (ADR-0011 rule 3).
@@ -403,7 +465,7 @@ def measure(req: MeasureRequest, request: Request) -> dict:
         req.export_dir,
         req.timeout,
         request,
-        lambda export_dir, cfg: measure_locally(
+        lambda export_dir, cfg, _settle: measure_locally(
             {
                 "name": req.name,
                 "solids": req.solids,

@@ -11,6 +11,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -19,11 +20,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from cadless._worker_child import MEASURE, SENTINEL
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
     AssemblyMeasurements,
@@ -97,6 +99,18 @@ class ExecResult:
     assembly_glb_path: str | None = None
     assembly_step_path: str | None = None
     repair_context: RepairContext | None = None
+    # A closure's build only, ``None`` for any other: one entry per distinct
+    # leaf, in the order the closure's kit holds them, ``{"key", "hit",
+    # "volume", "bbox", "error"}`` -- ``hit`` where the store already held
+    # it, so nothing ran for it, the volume and box as the store measured it,
+    # and why it was not built or not stored. From the worker, only the key,
+    # the hit and the error are read.
+    solids: list[dict] | None = None
+    # A closure's build only: per placed part, in part order, ``{"index",
+    # "name", "path", "solid", "pose"}``, its leaf by key and where it is
+    # placed as seven numbers. The api's own reading of the closure, never
+    # read from a worker.
+    instances: list[dict] | None = None
 
 
 def _repair_context_from_payload(
@@ -138,6 +152,7 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
             error=_text(payload.get("error")) or "unknown error",
             timed_out=payload.get("timed_out") is True,
             repair_context=repair_context,
+            solids=_leaves_reported(payload.get("solids")),
         )
     volume, bbox = _amount(payload.get("volume")), _dimensions(payload.get("bbox"))
     if volume is None or bbox is None:
@@ -159,7 +174,33 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
         parts=parts_record(payload.get("parts")),
         assembly_glb_path=_text(payload.get("assembly_glb_path")),
         assembly_step_path=_text(payload.get("assembly_step_path")),
+        solids=_leaves_reported(payload.get("solids")),
     )
+
+
+#: A leaf key as the engine writes one: sha256, in lowercase hex.
+_KEY = re.compile(r"[0-9a-f]{64}")
+
+
+def _leaves_reported(value: object) -> list[dict] | None:
+    """The leaves a closure's build reports, each ``{"key", "hit", "error"}``, or ``None``.
+
+    ``None`` for the whole list where any entry is not one: an entry read as
+    something else would put a leaf's outcome under another's key.
+    """
+    if not isinstance(value, list) or not 0 < len(value) <= MAX_PARTS:
+        return None
+    read = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            return None
+        key, hit, error = entry.get("key"), entry.get("hit"), entry.get("error")
+        if not (isinstance(key, str) and _KEY.fullmatch(key)) or not isinstance(hit, bool):
+            return None
+        if error is not None and _text(error) is None:
+            return None
+        read.append({"key": key, "hit": hit, "error": None if error is None else _text(error)})
+    return read
 
 
 def _amount(value: object) -> float | None:
@@ -412,6 +453,144 @@ def measure_locally(
             ),
             check,
         )
+
+
+def build_items_locally(
+    build: dict,
+    *,
+    export_dir: str | None,
+    check,
+    kinds,
+    config: Settings,
+    settle: Callable[[], None] | None = None,
+) -> ExecResult:
+    """Build the kit an items request sent: each leaf to build in a child of its own, then the whole.
+
+    ``build`` is ``{"name", "solids", "parts"}``. Its parts are a kit's, as
+    :func:`measure_solids` sends them; each of its solids is either ``{"key",
+    "brep"}``, a leaf the api's store holds, its bytes in base64, or ``{"key",
+    "recipe", "params"}``, one it does not, its params typed as its key holds
+    them. The keys are the api's; here they only name a leaf in what is said of
+    it.
+
+    Each recipe is gated by the closed-recipe rules here, whoever sent it, then
+    built as a script is, in a child of its own, one at a time, on what is left
+    of the one clock ``config`` gives the whole build; ``settle`` is called after
+    each child, to stop whatever it left running before the next starts. A leaf
+    has to leave exactly one solid. When every leaf is had, the parts are put
+    together in a child that runs no code, as a measurement's are, at scale 1:
+    leaves are in millimetres. Each leaf built is then written into
+    ``export_dir`` under :func:`~cadless.artifact_kinds.leaf_file`, for the api
+    to store.
+
+    A leaf that is not built fails only itself: the others are still built and
+    written, nothing is put together, and the result names each leaf with what
+    became of it in ``solids``.
+
+    Raises ``RuntimeError`` where ``config`` names a worker: like a measurement,
+    a closure is only ever built on one.
+    """
+    if config.worker_url:
+        raise RuntimeError("a closure is built on the worker, never in the API's process")
+    asked = _read_asked(check, kinds)
+    if isinstance(asked, ExecResult):
+        return asked
+    check, kinds = asked
+    deadline = time.monotonic() + config.exec_timeout_secs
+    sent, reported, built, ran_out = [], [], {}, False
+    for n, solid in enumerate(build["solids"]):
+        if solid.get("recipe") is None:
+            sent.append(solid["brep"])
+            reported.append({"key": solid["key"], "hit": True, "error": None})
+            continue
+        left = deadline - time.monotonic()
+        if left <= 0:
+            made, ran_out = "the build's clock ran out before this leaf was reached", True
+        else:
+            made, timed_out = _build_leaf(solid["recipe"], solid["params"], wall=left)
+            ran_out = ran_out or timed_out
+            if settle is not None:
+                settle()
+        if isinstance(made, bytes):
+            built[n] = made
+            sent.append(base64.b64encode(made).decode("ascii"))
+        reported.append(
+            {"key": solid["key"], "hit": False, "error": None if isinstance(made, bytes) else made}
+        )
+    failed = [entry for entry in reported if entry["error"] is not None]
+    left = deadline - time.monotonic()
+    if failed:
+        said = "; ".join(f"{entry['key'][:12]}: {entry['error']}" for entry in failed[:3])
+        more = f" and {len(failed) - 3} more" if len(failed) > 3 else ""
+        result = ExecResult(
+            ok=False,
+            error=f"{len(failed)} of the closure's leaves were not built: {said}{more}",
+            timed_out=ran_out,
+        )
+    elif left <= 0:
+        result = ExecResult(
+            ok=False,
+            error="the build's clock ran out before its parts were put together",
+            timed_out=True,
+        )
+    else:
+        result = measure_locally(
+            {"name": build["name"], "solids": sent, "parts": build["parts"]},
+            export_dir=export_dir,
+            scale=1.0,
+            check=check,
+            kinds=kinds,
+            config=config.model_copy(update={"exec_timeout_secs": left}),
+        )
+    if export_dir:
+        for n, data in built.items():
+            try:
+                # Exclusively: a file already there was not written by this build.
+                with open(os.path.join(export_dir, leaf_file(n)), "xb") as fh:
+                    fh.write(data)
+            except OSError as failed_write:
+                reported[n]["error"] = f"built, but not written for the api: {failed_write}"
+    return replace(result, solids=reported)
+
+
+#: The one kind a leaf's child is asked for: it has to be asked for some, and
+#: its file, never read, costs no mesh.
+_LEAF_KIND = ("step",)
+
+
+def _build_leaf(recipe: str, params: dict, *, wall: float) -> tuple[bytes | str, bool]:
+    """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
+
+    Gated by the closed-recipe rules, its params written into its literal, run
+    as a script is in a child of its own on the clock ``wall``, into a directory
+    of its own that goes with it. The solid is the one the child leaves for the
+    store: the part as the recipe placed it, unscaled, and only where the recipe
+    left exactly one.
+    """
+    from cadless.params import apply_param_overrides  # noqa: PLC0415 - only a closure needs it
+    from cadless.validation import validate_recipe  # noqa: PLC0415 - as above
+
+    gated = validate_recipe(recipe)
+    if not gated:
+        return f"the recipe is refused: {'; '.join(gated.reasons)}", False
+    try:
+        code = apply_param_overrides(recipe, params)
+    except (ValueError, SyntaxError) as refused:
+        return f"its params cannot be written into it: {refused}", False
+    with tempfile.TemporaryDirectory() as tmp:
+        code_file, out = os.path.join(tmp, "model.py"), os.path.join(tmp, "out")
+        with open(code_file, "w", encoding="utf-8") as fh:
+            fh.write(code)
+        os.mkdir(out)
+        ran = _run_child(
+            [code_file, out, "1.0", ""], wall=wall, check=None, kinds=_LEAF_KIND, tmp=tmp
+        )
+        if not ran.ok:
+            return ran.error or "the leaf did not build", ran.timed_out
+        solid = Path(out) / SOLID_FILE
+        if not solid.is_file() or solid.is_symlink():
+            return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+        return solid.read_bytes(), False
 
 
 def _run_child(
