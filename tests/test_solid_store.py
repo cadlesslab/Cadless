@@ -1124,6 +1124,99 @@ def test_stores_of_different_keys_measure_one_at_a_time(store, solids, tmp_path,
     assert seen == [1, 1, 1]
 
 
+def test_a_put_kept_waiting_past_the_gate_s_wait_is_refused(store, solids, tmp_path, monkeypatch):
+    monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.2)
+    measuring = threading.Event()
+    measured = []
+
+    def slow(solid):
+        measured.append(solid)
+        measuring.set()
+        time.sleep(1.0)
+        return _FACTS
+
+    monkeypatch.setattr(solids, "measure", slow)
+
+    def put(n):
+        source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
+        params = {"w": float(n), "n": 2}
+        return store_solid(store, solids, source, recipe=BOX, params=params, types=TYPES)
+
+    async def go():
+        first = asyncio.create_task(put(1))
+        await asyncio.to_thread(measuring.wait, 5)
+        with pytest.raises(SolidRefused, match="busy"):
+            await put(2)
+        return await first
+
+    assert asyncio.run(go()).created
+    assert len(measured) == 1
+
+
+def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
+    store, solids, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.2)
+    measuring = threading.Event()
+    guard, at_once, seen = threading.Lock(), [0], []
+
+    def slow(solid):
+        with guard:
+            at_once[0] += 1
+            seen.append(at_once[0])
+        measuring.set()
+        time.sleep(0.6)
+        with guard:
+            at_once[0] -= 1
+        return _FACTS
+
+    monkeypatch.setattr(solids, "measure", slow)
+
+    def put(n):
+        source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
+        params = {"w": float(n), "n": 2}
+        return store_solid(store, solids, source, recipe=BOX, params=params, types=TYPES)
+
+    async def go():
+        first = asyncio.create_task(put(1))
+        await asyncio.to_thread(measuring.wait, 5)
+        with pytest.raises(SolidRefused, match="busy"):
+            await put(2)
+        await first
+        # Waiting no longer than the gate is held, so neither gives way.
+        monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 5.0)
+        await asyncio.gather(put(3), put(4))
+
+    asyncio.run(go())
+
+    assert seen == [1, 1, 1]
+
+
+def test_the_gate_of_a_closed_loop_is_let_go(store, solids, tmp_path):
+    def contended(tag):
+        async def go():
+            await asyncio.gather(
+                *(
+                    store_solid(
+                        store,
+                        solids,
+                        _source(tmp_path / f"{tag}{n}", {"solid.brep": f"{tag}{n}".encode()}),
+                        recipe=BOX,
+                        params={"w": float(n), "n": 2},
+                        types=TYPES,
+                    )
+                    for n in range(2)
+                )
+            )
+
+        asyncio.run(go())
+
+    contended("a")
+    contended("b")
+
+    assert len(solid_store._GATES) == 1
+
+
 def test_a_copy_given_up_before_it_was_placed_is_removed(store, solids, tmp_path, monkeypatch):
     held = os.open(solids._prefix(KEY), os.O_RDONLY | os.O_DIRECTORY)
     fcntl.flock(held, fcntl.LOCK_EX)

@@ -273,7 +273,7 @@ class ScriptVersion:
     # "color"}`` per part in part order; ``None`` where none was recorded.
     parts: list[dict] | None = None
     # The key of the stored solid this version's build is, held for it; ``None``
-    # where its build was not stored, as for a build of several parts.
+    # where its build's solid was not stored.
     root_key: str | None = None
 
 
@@ -1955,14 +1955,13 @@ class Store:
             raise LookupError(f"no version {version_id} for this owner")
         stored = await store_solid(self, solids, source, recipe=recipe, params=params, types=types)
         async with self._connect() as db:
-            # The node's existence and the version's are both asked again in
-            # the writes: either can go between the store and here, and a root
-            # naming a node that is gone, or a holder of no version, would be
-            # recorded for good.
+            # The node is asked for again in the write: it can be retired between
+            # the store and here, and a root naming a node that is gone would be
+            # recorded for good. A version gone since updates no row either.
             cur = await db.execute(
                 "UPDATE script_versions SET root_key = ? WHERE id = ?"
-                f" AND EXISTS ({mine}) AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
-                (stored.key, version_id, version_id, *owner_params, stored.key),
+                " AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
+                (stored.key, version_id, stored.key),
             )
             if cur.rowcount == 0:
                 raise LookupError(f"version {version_id} or the node {stored.key} is gone")

@@ -521,10 +521,12 @@ async def _persist_tool_version(
     )
     thumb = payload.get("thumbnail")
     src_dir = Path(thumb).parent.resolve() if thumb else None
-    if src_dir and src_dir.is_relative_to(staging.resolve()) and src_dir.exists():
+    built = src_dir is not None and src_dir.is_relative_to(staging.resolve()) and src_dir.exists()
+    if built:
         await artifact_io.copy_and_register(store, version.id, src_dir)
-        await keep_solid(store, version.id, src_dir, payload.get("code"))
     await store.set_current_version(project_id, version.id)
+    if built:
+        await keep_solid(store, version.id, src_dir, payload.get("code"))
     return version.id
 
 

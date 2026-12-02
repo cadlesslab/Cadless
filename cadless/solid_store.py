@@ -53,7 +53,6 @@ import stat
 import threading
 import time
 import uuid
-import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -729,8 +728,9 @@ async def _locked(solids: SolidStore, key: str) -> AsyncIterator[int]:
 
     The lock is the entry's prefix directory, so keys that share a prefix wait
     for one another rather than leaving a lock file behind per key -- for as long
-    as a put renames its copy into place and writes its rows. A holder therefore never takes a
-    second key's lock: where the two keys share a prefix it would wait on itself.
+    as a put renames its copy into place and writes its rows. A holder therefore
+    never takes a second key's lock: where the two keys share a prefix it would
+    wait on itself.
     """
     prefix = await asyncio.to_thread(solids._prefix, key)
     held = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -884,12 +884,25 @@ async def store_solid(
     One put at a time in the running loop, waiting in the loop rather than in a
     thread: each holds a thread of the loop's pool for as long as its solid is
     measured, and a burst of builds let through together would hold every one.
+    A put that waits past :data:`_GATE_WAIT_SECS` at the gate is refused,
+    :class:`SolidRefused`, with nothing stored: the gate is every caller's, so
+    one slow measurement, or a queue of ordinary ones, would otherwise hold every
+    caller behind it.
     """
     key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
-    async with _one_at_a_time():
+    gate = _one_at_a_time()
+    try:
+        await asyncio.wait_for(gate.acquire(), _GATE_WAIT_SECS)
+    except TimeoutError:
+        raise SolidRefused(
+            f"the store was busy for {_GATE_WAIT_SECS:g} s; nothing was stored"
+        ) from None
+    try:
         return await _to_its_end(
             _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
         )
+    finally:
+        gate.release()
 
 
 async def _files_and_rows(
@@ -979,15 +992,22 @@ async def _replaced(
     return stored
 
 
+#: How long a put waits at the gate before it gives way. Every put in the loop
+#: queues at the one gate, so this bounds the wait behind all of them: a put is
+#: best effort, and is refused rather than hold its caller longer.
+_GATE_WAIT_SECS = 10.0
+
 #: The gate each running loop's store puts pass one at a time.
-_GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
-    weakref.WeakKeyDictionary()
-)
+_GATES: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
 
 
 def _one_at_a_time() -> asyncio.Semaphore:
     """The running loop's gate for store puts, made the first time that loop asks."""
     loop = asyncio.get_running_loop()
+    # A closed loop runs no put again, so its gate goes. Held weakly instead, it
+    # would stay: a gate once waited on holds its loop.
+    for closed in [held for held in list(_GATES) if held.is_closed()]:
+        _GATES.pop(closed, None)
     gate = _GATES.get(loop)
     if gate is None:
         gate = _GATES[loop] = asyncio.Semaphore(1)

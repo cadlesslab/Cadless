@@ -83,7 +83,6 @@ IMPORT_BUDGET_SECS = 900.0
 MOTION_MOST_BYTES = 84 + 50 * 200_000
 
 
-#: The literal's Python types, as the key library names the types it keys.
 class RebuildRefused(Exception):
     """A step did not rebuild, or the package is past a cap: the package is not imported.
 

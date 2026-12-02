@@ -826,6 +826,19 @@ def test_a_build_of_several_parts_leaves_no_solid_and_clears_an_earlier_one(tmp_
     assert not (out / "solid.brep").exists()
 
 
+def test_a_build_s_solid_is_the_same_whichever_kinds_it_exports(tmp_path, capsys):
+    code = "from build123d import *\nresult = fillet(Box(10, 10, 10).edges(), radius=1)\n"
+    left = []
+    for asked in ('["step"]', '["stl", "glb"]'):
+        here = tmp_path / asked.strip('[]"').replace('", "', "-")
+        here.mkdir()
+        payload, files = _written(here, capsys, code, asked)
+        assert payload["ok"] is True and "solid.brep" in files
+        left.append((here / "out" / "solid.brep").read_bytes())
+
+    assert left[0] == left[1]
+
+
 def test_a_measurement_leaves_no_solid(tmp_path):
     import base64
 

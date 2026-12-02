@@ -192,7 +192,8 @@ def test_a_refused_run_leaves_the_run_directory_as_it_was(run):
 def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
     run_dir, dest = run
     dest.mkdir()
-    for name in ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step"):
+    earlier = ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step")
+    for name in (*earlier, "solid.brep"):
         _write(dest / name, b"earlier")
     for name in ("assembly.json", "guide_f0.png"):
         _write(dest / name, b"the api's own")
@@ -205,6 +206,59 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
         "assembly.json": b"the api's own",
         "guide_f0.png": b"the api's own",
     }
+
+
+def test_a_build_s_solid_is_taken_last_with_its_files(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "solid.brep", b"its solid")
+
+    assert _take(run_dir, dest) == {"model.stl", "solid.brep"}
+    assert (dest / "solid.brep").read_bytes() == b"its solid"
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [
+        {"max_bytes": len(b"this build") + len(b"its solid, too large") - 1},
+        {"max_files": 1},
+        {"cap": len(b"this build")},
+    ],
+    ids=["past-what-the-files-leave-in-all", "past-the-file-count", "past-a-file-s-cap"],
+)
+def test_a_solid_past_what_the_caps_leave_is_left_and_the_build_taken(run, caps):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "solid.brep", b"its solid, too large")
+
+    assert _take(run_dir, dest, **caps) == {"model.stl"}
+    assert [path.name for path in dest.iterdir()] == ["model.stl"]
+
+
+def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypatch):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "solid.brep", b"its solid")
+    copy = staging.copy_file
+
+    def disk_full(held, name, into, cap):
+        if name == "solid.brep":
+            raise OSError(28, "No space left on device")
+        return copy(held, name, into, cap)
+
+    monkeypatch.setattr(staging, "copy_file", disk_full)
+
+    assert _take(run_dir, dest) == {"model.stl"}
+    assert [path.name for path in dest.iterdir()] == ["model.stl"]
+
+
+def test_a_solid_that_is_a_link_is_left_and_the_build_taken(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    (run_dir / "solid.brep").symlink_to(run_dir / "model.stl")
+
+    assert _take(run_dir, dest) == {"model.stl"}
+    assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
 def test_open_run_makes_a_fresh_directory_at_its_real_path(tmp_path):

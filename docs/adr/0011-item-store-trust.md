@@ -55,7 +55,8 @@ stored, having no key for each part, nor is a script no key names; with no
 worker nothing is stored, and a version whose solid is not stored keeps no root
 and is otherwise as before. So a one-part build is under rule 2, with the
 import's caveat on the toolchain its key names, and under rule 3's scale; meshes
-written from the solid measured rather than the build's are still to come.
+written from the solid measured rather than the build's are still to come, and a
+version that goes does not yet let go of the node it held.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

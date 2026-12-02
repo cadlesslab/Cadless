@@ -40,8 +40,8 @@ def build_file(name: str) -> bool:
     zero. A number spelled any other way is one the reader would parse to the
     same part as the writer's own spelling, and two files claiming one part is
     the filing mistake the names exist to prevent, so such a name is not taken.
-    The whole-assembly files, and the solid a build of one part leaves, are
-    taken by their exact names.
+    The whole-assembly files, and the solid a build leaves for the solid
+    store, are taken by their exact names.
     """
     if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
         return True
@@ -205,8 +205,8 @@ def take_run(
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
 
-    Every name a build writes is checked before anything is copied, so a refused
-    run leaves ``dest`` as it was. Then the files an earlier build left in
+    Every other name a build writes is checked before anything is copied, so a
+    refused run leaves ``dest`` as it was. Then the files an earlier build left in
     ``dest`` are removed, as a build clears its own directory before it writes:
     left in place, an earlier run's extra parts would be read as this run's.
     Other files in ``dest`` -- the motion file and the guide frames the api writes
@@ -220,15 +220,22 @@ def take_run(
     file is checked again once it is open, and a file that changed between the
     two looks -- which takes something still writing staging -- is refused, and
     the files copied before it are removed again.
+
+    The solid a build leaves for the solid store is taken last, on a best-effort
+    basis: only where it fits what the build's own files leave of those caps, and
+    neither a refusal of it nor a failure to copy it fails a build that would
+    have passed without it. One that is not taken is left.
     """
     held = hold(run_dir)
     try:
-        names = []
+        names, solid = [], False
         # Counted as listed, so a directory of a million entries is refused
         # without first being held whole.
         with os.scandir(held) as entries:
             for entry in entries:
-                if build_file(entry.name):
+                if entry.name == SOLID_FILE:
+                    solid = True
+                elif build_file(entry.name):
                     names.append(entry.name)
                     if len(names) > max_files:
                         raise StagingRefused(f"the build left files past the cap of {max_files}")
@@ -250,13 +257,35 @@ def take_run(
                     raise StagingRefused(
                         f"the build's files grew past the cap of {max_bytes} in all"
                     )
+            if (
+                solid
+                and len(names) < max_files
+                and _take_solid(held, dest, min(cap, max_bytes - copied))
+            ):
+                kept.append(SOLID_FILE)
         except BaseException:
             for name in kept:
                 (dest / name).unlink(missing_ok=True)
             raise
     finally:
         os.close(held)
-    return frozenset(names)
+    return frozenset(kept)
+
+
+def _take_solid(held: int, dest: Path, room: int) -> bool:
+    """Copy the build's solid into ``dest`` where it is within ``room``; say why where it is left."""
+    try:
+        check_held(held, [SOLID_FILE], room)
+        copy_file(held, SOLID_FILE, dest, room)
+    except StagingRefused as left:
+        logger.info("the build's solid was left in staging: %s", left)
+        return False
+    except OSError as failed:
+        # Said louder than a refusal: a copy that fails is the disk's doing,
+        # not the build's. What was copied of it is already removed.
+        logger.warning("the build's solid could not be copied out of staging: %s", failed)
+        return False
+    return True
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

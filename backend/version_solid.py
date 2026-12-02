@@ -2,8 +2,9 @@
 
 Best effort, once the version and its files are saved. A version is its code
 and its files whether or not its solid is kept, so a solid that is not stored
-leaves the version as it would have been, its ``root_key`` unset, and the log
-says why.
+leaves the version as it would have been, its ``root_key`` unset. A refusal
+or a fault is logged; a build that left no solid, or a machine with no worker,
+is not, since neither is anything gone wrong.
 """
 
 from __future__ import annotations
@@ -31,8 +32,12 @@ async def keep_solid(
 
     ``code`` is what the version was built from, keyed with its params typed as
     their literals are written: a generated script declares no types, and runs
-    with what its literals say. ``None`` where the build left no solid -- one of
-    several parts leaves none -- or where it was not stored.
+    with what its literals say. ``None`` where the build left no solid, or where
+    it was not stored.
+
+    ``store`` is ``AnyStore`` because that is what the function accepts and what
+    its own test hands it; a route hands it its scoped view, and the import check
+    on the modules a route hands that view to keeps it there.
     """
     # With no worker nothing could measure the solid, and nothing is stored
     # unmeasured: so the store's directory is not even made.
@@ -56,7 +61,8 @@ async def keep_solid(
             types=literal_types(params),
         )
     except (ItemKeyError, SolidRefused, LookupError) as refused:
-        logger.info("version %d's solid was not stored: %s", version_id, refused)
+        # Quoted: a refusal can repeat what the worker said.
+        logger.info("version %d's solid was not stored: %r", version_id, str(refused))
     except Exception:
         # Not passed on: the version is saved by now, and answering for it as a
         # failure would tell its caller a build that is kept had not been.

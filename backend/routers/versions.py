@@ -233,8 +233,8 @@ async def reparametrize_version(
         )
         if rb.ok:
             await artifact_io.copy_and_register(store, new_version.id, staging)
-            await keep_solid(store, new_version.id, staging, new_code)
             await store.set_current_version(version.project_id, new_version.id)
+            await keep_solid(store, new_version.id, staging, new_code)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return ReparametrizeResponse(
