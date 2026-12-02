@@ -46,7 +46,12 @@ Defense in depth, three layers, each catching what the previous one cannot:
    (`cadless/worker.py`) with a POSIX CPU rlimit and a wall-clock timeout.
    `RLIMIT_AS` is deliberately **not** set: OCCT reserves a very large
    virtual address range up front, so an address-space cap produces
-   thrashing, not safety.
+   thrashing, not safety. A measurement of solids a caller sends
+   ([ADR-0011](0011-item-store-trust.md)) runs no script, but hands the kernel
+   bytes it makes room for on trust, so that process holds itself to a data
+   limit: what it holds once the kernel is loaded, plus
+   `CADLESS_WORKER_MEASURE_MEMORY_BYTES`. Past it the process ends, writing
+   no core, and the measurement fails.
 3. **Container** — in the compose stack the worker runs with no egress (an
    internal-only network), a read-only filesystem with tmpfs `/tmp`, cgroup
    memory/CPU/pid limits, and a non-root user. The cgroup is where the real

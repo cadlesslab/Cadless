@@ -11,10 +11,38 @@ its own, so the solid measured could differ from the one served.
 from __future__ import annotations
 
 import io
+import re
 
 from OCP.BinTools import BinTools
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopoDS import TopoDS_Shape
+
+# Each section of the format opens with its name and the number of entries that
+# follow, as text. The reader makes room for each entry the count promises
+# before it finds the bytes have run out. Whitespace and a sign as the reader
+# itself would skip them.
+_SECTION = re.compile(
+    rb"(Locations|Curve2ds|Curves|Polygon3D|PolygonOnTriangulations|Surfaces"
+    rb"|Triangulations|TShapes)\s+\+?(\d{1,20})"
+)
+
+
+def _check_counts(data: bytes) -> None:
+    """Refuse a section that promises more entries than there are bytes left to hold them.
+
+    Every place a section's name is followed by a count is checked, not the
+    first: one written earlier in the bytes cannot stand in for the one the
+    reader reads. An entry is at least a byte, which is all that is assumed of
+    it. What an entry says of its own size is past what this can see: the
+    memory the measurement runs in bounds that.
+    """
+    for found in _SECTION.finditer(data):
+        count, left = int(found.group(2)), len(data) - found.end()
+        if count > left:
+            raise ValueError(
+                f"the bytes are not a solid's: {found.group(1).decode()} claims {count} "
+                f"entries with {left} bytes left"
+            )
 
 
 def encode(solid) -> bytes:
@@ -29,6 +57,7 @@ def decode(data: bytes):
 
     Raises ``ValueError`` where the bytes are not a solid's, or hold anything
     but one solid: a part is one solid, so anything else was not written as one.
+    A count no bytes could hold is refused before the kernel reads any of them.
     Raises it too where the solid is not closed and valid -- a defect the
     kernel's checker finds, or an edge not between exactly two faces. The
     kernel gives such a solid a volume all the same, of space it does not
@@ -39,9 +68,13 @@ def decode(data: bytes):
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
+    _check_counts(data)
     shape = TopoDS_Shape()
     try:
         BinTools.Read_s(shape, io.BytesIO(data))
+    except MemoryError:
+        # Not the bytes' fault as far as anyone can tell: said as what it is.
+        raise
     except Exception as unread:  # noqa: BLE001 - the kernel's own exception types
         raise ValueError(f"the bytes are not a solid's: {type(unread).__name__}") from None
     if shape.IsNull():

@@ -224,10 +224,19 @@ class Settings(BaseSettings):
     worker_run_max_bytes: int = 1024 * 1024 * 1024
 
     # The most solid bytes one measurement may send the worker. A request holds
-    # them several times over while it is read -- as base64, parsed, decoded --
-    # so this stays well inside the worker's memory: past it the worker would
-    # be killed for memory rather than refuse.
-    worker_measure_max_bytes: int = 64 * 1024 * 1024
+    # them several times over while it is read -- as base64, parsed, decoded and
+    # checked, some two dozen times their size in all -- so a measurement at
+    # this cap still decodes within the memory below, with room left to
+    # measure: past it a request is refused, rather than ended for memory.
+    worker_measure_max_bytes: int = 16 * 1024 * 1024
+    # The memory a measurement may take past what the kernel it loads holds
+    # already, and the measuring process is held to it: bytes that ask the
+    # kernel for more -- a count inside a solid's bytes, which no check can see
+    # past -- end that process rather than the worker. Writing a mesh is what
+    # costs most, and that goes by the solid's surface, not its bytes: a solid
+    # whose mesh needs more than this is not written here, as its build would
+    # not have been in a worker limited to about this much past its own.
+    worker_measure_memory_bytes: int = 512 * 1024 * 1024
 
     @property
     def worker_staging_root(self) -> Path:

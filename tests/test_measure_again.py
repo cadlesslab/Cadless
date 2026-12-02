@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -217,7 +218,7 @@ def test_the_measuring_child_runs_no_script(tmp_path):
     probe = (
         "import sys\n"
         "from cadless import _worker_child as child\n"
-        f"code = child.main(['child', child.MEASURE, {str(parts)!r}, '', '1.0', '60'])\n"
+        f"code = child.main(['child', child.MEASURE, {str(parts)!r}, '', '1.0', '{2**29}', '60'])\n"
         "print('RAN-SCRIPTS', 'cadless.script_runtime' in sys.modules, code)\n"
     )
     run = subprocess.run(
@@ -230,6 +231,59 @@ def test_the_measuring_child_runs_no_script(tmp_path):
     )
 
     assert "RAN-SCRIPTS False 0" in run.stdout, run.stdout + run.stderr
+
+
+def _run_python(probe: str) -> str:
+    run = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    return run.stdout
+
+
+def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_within_it():
+    # A count inside an entry, which no count of sections can see past, asks
+    # the kernel for 1.5 GB of nodes; it makes room for them before it reads one.
+    data = encode(Box(1, 2, 3).solids()[0])
+    nodes = (2**26).to_bytes(4, "little")
+    inflated = re.sub(rb"Polygon3D \d+\n", b"Polygon3D 1\n" + nodes + b"\x00", data, count=1)
+    parts = [{"name": "base", "brep": base64.b64encode(inflated).decode("ascii")}]
+    budget = 256 * 1024 * 1024
+    probe = (
+        "import json, resource\n"
+        "from cadless.config import Settings\n"
+        "from cadless.worker import measure_locally\n"
+        f"cfg = Settings(worker_url='', worker_measure_memory_bytes={budget})\n"
+        f"res = measure_locally(json.loads({json.dumps(parts)!r}), export_dir=None, scale=1.0,\n"
+        "                      check=None, kinds=None, config=cfg)\n"
+        "print('PEAK', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, res.ok)\n"
+    )
+
+    peak_kib, ok = _run_python(probe).split("PEAK ")[1].split()
+
+    assert ok == "False"
+    assert int(peak_kib) * 1024 < 2**26 * 24 * 3 // 4, "the kernel took what the bytes asked"
+
+
+def test_a_build_runs_with_no_limit_on_its_memory_but_the_container_s(tmp_path):
+    import resource
+
+    code = tmp_path / "build.py"
+    code.write_text("from build123d import *\nresult = Box(1, 1, 1)\n")
+    probe = (
+        "import resource\n"
+        "from cadless import _worker_child as child\n"
+        f"child.main(['child', {str(code)!r}, '', '1.0', '', '60'])\n"
+        "print('LIMIT', resource.getrlimit(resource.RLIMIT_DATA)[0])\n"
+    )
+
+    limit = int(_run_python(probe).split("LIMIT ")[1].split()[0])
+
+    assert limit == resource.RLIM_INFINITY
 
 
 def test_solids_past_the_cap_are_refused_before_anything_is_sent(monkeypatch):

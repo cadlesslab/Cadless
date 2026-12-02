@@ -1,5 +1,7 @@
 """A stored solid as bytes and back, for measuring it again (ADR-0011 rule 3)."""
 
+import re
+
 import pytest
 from build123d import Box, Compound, Cylinder, Pos
 
@@ -28,3 +30,28 @@ def test_bytes_that_hold_more_than_one_solid_are_refused():
 
     with pytest.raises(ValueError, match="one solid"):
         decode(encode(two))
+
+
+def _never_read(monkeypatch):
+    """Fail the test if the kernel is handed the bytes at all."""
+    import cadless.solid_bytes as solid_bytes
+
+    class Unread:
+        @staticmethod
+        def Read_s(*_):  # noqa: N802 - the kernel's name
+            raise AssertionError("the kernel was handed the bytes")
+
+    monkeypatch.setattr(solid_bytes, "BinTools", Unread)
+
+
+@pytest.mark.parametrize("section", [b"Locations", b"Polygon3D", b"TShapes"])
+def test_a_section_count_the_bytes_could_not_hold_is_refused_unread(monkeypatch, section):
+    # One count raised in a box's bytes once drove the kernel to gigabytes before
+    # it gave up: it makes room for each entry the count promises.
+    data = encode(Box(1, 2, 3).solids()[0])
+    inflated = re.sub(section + rb" \d+\n", section + b" 2147483647\n", data, count=1)
+    assert inflated != data
+    _never_read(monkeypatch)
+
+    with pytest.raises(ValueError, match=section.decode()):
+        decode(inflated)

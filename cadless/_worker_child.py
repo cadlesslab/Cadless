@@ -19,7 +19,7 @@ holds and puts them through the same summary, measurement and export.
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
      python -m cadless._worker_child --measure <parts_file> [<export_dir>] [<scale>]
-     [<wall_secs>] [<check_file>] [<kinds>]
+     <memory_bytes> [<wall_secs>] [<check_file>] [<kinds>]
 """
 
 from __future__ import annotations
@@ -448,32 +448,79 @@ def _asked(check_file: str, kinds_text: str):
     return request, kinds
 
 
-def measure(argv: list[str]) -> int:
-    """Measure and export the solids a caller sends: ``--measure parts export_dir scale wall check kinds``.
+def _limit_memory(budget: int) -> None:
+    """Hold this process to the data it has now and ``budget`` more, writing no core.
 
-    The verdict that enters the store is measured again here, from the solids
-    the caller sends rather than the process that built them (ADR-0011 rule 3).
-    Nothing in this mode runs code: each part is decoded, named as sent, and put
-    through the measurement and export a build's result goes through. The
-    solids arrive in millimetres; ``scale`` is the build's, so what is reported
-    in its units is reported in them again.
+    Set once everything measuring loads is loaded, so ``budget`` is what the
+    work itself may take whatever the kernel reserves on loading, which differs
+    from machine to machine with the threads it starts. Past it an allocation
+    fails, which the kernel does not always survive: the process may end on a
+    signal instead, read by the parent as a measurement that failed. The data
+    limit rather than the address space: the kernel reserves far more address
+    space than it touches, so a limit on that refuses work that would fit.
+
+    Raises ``OSError`` where the memory held cannot be read: measuring without
+    the limit is not the fallback.
+    """
+    import resource  # noqa: PLC0415 - POSIX, and only for a measurement
+
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            held = next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
+    except (OSError, StopIteration, ValueError, IndexError) as unread:
+        raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
+    limit = held + budget
+    _, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+
+
+def measure(argv: list[str]) -> int:
+    """Measure and export the solids a caller sends.
+
+    ``--measure parts export_dir scale memory wall check kinds``. The verdict
+    that enters the store is measured again here, from the solids the caller
+    sends rather than the process that built them (ADR-0011 rule 3). Nothing in
+    this mode runs code: each part is decoded, named as sent, and put through
+    the measurement and export a build's result goes through. The solids arrive
+    in millimetres; ``scale`` is the build's, so what is reported in its units
+    is reported in them again. ``memory`` is the data the work may take past
+    what is loaded before it starts, and nothing is read from the parts before
+    the process is held to it.
     """
     parts_file = argv[2]
     export_dir = argv[3] if len(argv) > 3 and argv[3] else None
     scale = float(argv[4]) if len(argv) > 4 and argv[4] else 1.0
-    wall_secs = float(argv[5]) if len(argv) > 5 and argv[5] else 0.0
+    memory = int(argv[5]) if len(argv) > 5 and argv[5] else 0
+    wall_secs = float(argv[6]) if len(argv) > 6 and argv[6] else 0.0
     if not math.isfinite(scale) or scale <= 0:
         _emit({"ok": False, "error": f"scale {argv[4]!r} is not a positive finite number"})
         return 1
-    asked = _asked(argv[6] if len(argv) > 6 else "", argv[7] if len(argv) > 7 else "")
+    if memory <= 0:
+        _emit({"ok": False, "error": "a measurement needs a limit on its memory, and none was set"})
+        return 1
+    asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
     if asked is None:
         return 1
     request, kinds = asked
+    # Everything measuring loads, loaded before the limit: the budget is for the
+    # work, not for the modules it runs.
+    import base64  # noqa: PLC0415 - lazy, as below
+
+    from build123d import Compound  # noqa: PLC0415 - lazy: the kernel
+
+    import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
+    from cadless.solid_bytes import decode  # noqa: PLC0415 - lazy: the kernel
+
     try:
-        import base64  # noqa: PLC0415 - lazy, as below
-
-        from cadless.solid_bytes import decode  # noqa: PLC0415 - lazy: the kernel
-
+        _limit_memory(memory)
+    except (OSError, ValueError) as unset:
+        _emit({"ok": False, "error": f"a measurement's memory cannot be limited: {unset}"})
+        return 1
+    try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
             sent = json.load(fh)["parts"]
         solids = []
@@ -491,8 +538,9 @@ def measure(argv: list[str]) -> int:
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as refused:
         _emit({"ok": False, "error": f"the parts sent cannot be measured: {refused}"})
         return 1
-    from build123d import Compound  # noqa: PLC0415 - lazy, as above
-
+    except MemoryError:
+        _emit({"ok": False, "error": "the parts sent need more memory than a measurement has"})
+        return 1
     result = solids[0] if len(solids) == 1 else Compound(children=solids)
     return _finish(
         result,

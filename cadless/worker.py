@@ -392,7 +392,13 @@ def measure_locally(
             json.dump({"parts": parts}, fh)
         return _held_to_its_order(
             _run_child(
-                [MEASURE, parts_file, export_dir or "", str(scale)],
+                [
+                    MEASURE,
+                    parts_file,
+                    export_dir or "",
+                    str(scale),
+                    str(config.worker_measure_memory_bytes),
+                ],
                 wall=wall,
                 check=check,
                 kinds=kinds,
