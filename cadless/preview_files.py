@@ -40,6 +40,14 @@ GLB_JSON_MOST_VALUES = 200_000
 GLB_MOST_NODES = 20_000
 GLB_MOST_DRAWS = 20_000
 
+#: How many vertices all the draws together may ask a viewer to process each
+#: frame, an index read counting as one. The accessor bound holds a mesh drawn
+#: once to the file's bytes, but every node naming a mesh draws it again, so a
+#: few bytes of nodes multiply it. This is what the largest preview file holds
+#: as four-byte indices, so drawing one mesh from many nodes buys no more than
+#: a larger file would.
+GLB_MOST_DRAWN = PREVIEW_FILE_MOST_BYTES // 4
+
 #: How many chunks a picture may have. Each costs a read to check, and a
 #: picture needs a header, its data and an end.
 PNG_MOST_CHUNKS = 4096
@@ -163,7 +171,7 @@ def _check_document(document: object, bin_length: int) -> None:
     if sum(_check_accessor(accessor, views) for accessor in accessors) > bin_length:
         raise PreviewRefused("its accessors read more than its binary chunk holds")
     _check_nodes(document)
-    _check_draws(document, len(accessors))
+    _check_draws(document, accessors)
 
 
 def _check_accessor(accessor: dict, views: list) -> int:
@@ -220,30 +228,44 @@ def _check_nodes(document: dict) -> None:
         _ints(scene, "nodes", len(nodes))
 
 
-def _check_draws(document: dict, accessors: int) -> None:
-    """Every primitive reads accessors the file has, and the draws are bounded."""
+def _check_draws(document: dict, accessors: list) -> None:
+    """Every primitive reads accessors the file has, and the draws are bounded.
+
+    Both what is drawn and how often: the primitives drawn, and the vertices
+    they process, an indexed primitive by its indices and any other by its
+    attributes.
+    """
     meshes = _list(document, "meshes")
     primitives = []
+    vertices = []
     for mesh in meshes:
         drawn = _list(mesh, "primitives")
         if not drawn:
             raise PreviewRefused("a mesh has no primitives, which glTF does not allow")
         primitives.append(len(drawn))
+        mesh_vertices = 0
         for primitive in drawn:
             attributes = primitive.get("attributes")
             if not isinstance(attributes, dict) or not attributes:
                 raise PreviewRefused("a primitive has no attributes")
-            read = list(attributes.values())
+            read = [_index(a, len(accessors), "accessors") for a in attributes.values()]
             if "indices" in primitive:
-                read.append(primitive["indices"])
-            for accessor in read:
-                _index(accessor, accessors, "accessors")
+                indices = _index(primitive["indices"], len(accessors), "accessors")
+                mesh_vertices += accessors[indices]["count"]
+            else:
+                mesh_vertices += max(accessors[a]["count"] for a in read)
+        vertices.append(mesh_vertices)
     draws = 0
+    drawn_vertices = 0
     for node in _list(document, "nodes"):
         if "mesh" in node:
-            draws += primitives[_index(node["mesh"], len(meshes), "meshes")]
+            mesh = _index(node["mesh"], len(meshes), "meshes")
+            draws += primitives[mesh]
+            drawn_vertices += vertices[mesh]
     if draws > GLB_MOST_DRAWS:
         raise PreviewRefused(f"it draws {draws} primitives, more than {GLB_MOST_DRAWS}")
+    if drawn_vertices > GLB_MOST_DRAWN:
+        raise PreviewRefused(f"it draws {drawn_vertices} vertices, more than {GLB_MOST_DRAWN}")
 
 
 def _keys(value: object) -> Iterator[str]:

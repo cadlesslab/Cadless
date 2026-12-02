@@ -39,7 +39,14 @@ MEDIA = {
     "thumbnail": "image/png",
 }
 
-_HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
+# Nothing served here is a page. Should a browser render one anyway, the policy
+# lets it load and run nothing, as the fixed type and nosniff keep it from
+# being taken for one.
+_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "no-store",
+}
 _CHUNK = 64 * 1024
 
 

@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -349,15 +350,118 @@ def unclaimed_places_of(item_id: str) -> list[Path]:
     return places
 
 
-def was_rebuilt(source: object) -> bool:
-    """Whether a ``source.json`` record says the import rebuilt the item it describes.
+def was_rebuilt(source: object, manifest: object) -> bool:
+    """Whether a ``source.json`` record says the import rebuilt every step of
+    the item ``manifest`` describes.
 
     Only an import writes ``rebuilt``, and an arrival cannot (it is one of the
     engine's own provenance keys), so a record without one is an item imported
-    before imports were rebuilt: its files are the package's own.
+    before imports were rebuilt: its files are the package's own. The record
+    names each step it rebuilt, and is taken only when those are the manifest's
+    steps, in order: a record covering fewer steps leaves the rest unaccounted
+    for, so it vouches for none of them.
     """
     rebuilt = source.get("rebuilt") if isinstance(source, Mapping) else None
-    return isinstance(rebuilt, Mapping) and isinstance(rebuilt.get("steps"), list)
+    record = rebuilt.get("steps") if isinstance(rebuilt, Mapping) else None
+    steps = manifest.get("steps") if isinstance(manifest, Mapping) else None
+    if not isinstance(record, list) or not isinstance(steps, list) or not steps:
+        return False
+    return _indices(record) == _indices(steps)
+
+
+def _indices(steps: list) -> list[object]:
+    return [step.get("index") if isinstance(step, Mapping) else None for step in steps]
+
+
+def _manifest_document(item_dir: Path) -> object:
+    """The item's manifest as written, or ``None`` when it cannot be read as JSON."""
+    try:
+        return json.loads((item_dir / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+#: How long after a directory last changed its time may key a remembered walk.
+#: A directory's time moves in ticks, so a change in the same tick as the walk
+#: that was remembered would leave its time as it was; a walk of a directory
+#: changed this recently is made again instead of remembered.
+_WALK_SETTLE_NS = 2_000_000_000
+
+
+def _root_mark(root: Path) -> tuple | None:
+    """What adding, removing or replacing an item under ``root`` changes.
+
+    An item is placed or removed by renaming or deleting its whole directory,
+    which moves its domain directory's time; a domain is added or removed the
+    same way under the root. ``None`` when the mark cannot be read, or when a
+    directory changed too recently for its time to show the next change.
+    """
+    try:
+        top = root.stat()
+    except FileNotFoundError:
+        return (str(root),)
+    except OSError:
+        return None
+    marks = [(str(root), top.st_ino, top.st_mtime_ns)]
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_dir():
+                    held = entry.stat()
+                    marks.append((entry.name, held.st_ino, held.st_mtime_ns))
+    except OSError:
+        return None
+    if time.time_ns() - max(mark[2] for mark in marks) < _WALK_SETTLE_NS:
+        return None
+    return tuple(sorted(marks))
+
+
+@dataclass(frozen=True)
+class _ReceivedWalk:
+    """One walk of the received root: each id's directory, and what it could not read."""
+
+    items: dict[str, Path]
+    unread: tuple[Path, ...]
+
+    @property
+    def complete(self) -> bool:
+        return not self.unread
+
+
+def _received_walk() -> _ReceivedWalk:
+    unread: list[Path] = []
+    items: dict[str, Path] = {}
+    for item_id, item_dir in _received_items(unread):
+        items.setdefault(item_id, item_dir)
+    return _ReceivedWalk(items=items, unread=tuple(unread))
+
+
+_remembered: dict[str, tuple[tuple, _ReceivedWalk | RootScan]] = {}
+
+
+def _remember[W: (_ReceivedWalk, RootScan)](root: Path, walk: Callable[[], W]) -> W:
+    """``walk()``, or what it answered while ``root`` was marked as it is now.
+
+    Only a walk that read everything is remembered: one that could not read a
+    directory gave the fail-closed answer, and remembering it would keep that
+    answer after the directory could be read again.
+
+    What is remembered is which directory claims which id; whether an item was
+    rebuilt is read from its own files on every ask. A manifest written into a
+    directory already there, or rewritten in place to claim another id, is
+    therefore not seen until a directory is added, removed or renamed. The
+    engine never writes a manifest that way, and whatever can write one there
+    can as well write the record the answer is read from.
+    """
+    mark = _root_mark(root)
+    key = f"{walk.__name__}:{root}"
+    held = _remembered.get(key)
+    if mark is not None and held is not None and held[0] == mark:
+        return held[1]
+    answer = walk()
+    if mark is not None and answer.complete:
+        _remembered[key] = (mark, answer)
+    return answer
 
 
 def preview_items(item_ids: Iterable[str]) -> frozenset[str]:
@@ -375,26 +479,28 @@ def preview_items(item_ids: Iterable[str]) -> frozenset[str]:
     An id that neither root can be shown to hold has nothing to vouch for the
     files loaded under it.
 
-    One walk of each root for the whole batch, so a listing asks once.
+    One walk of each root for the whole batch, so a listing asks once, and the
+    walk is remembered until a root's items change (`_remember`), so asking for
+    every file a view draws does not read every manifest each time.
     """
     wanted = set(item_ids)
     if not wanted:
         return frozenset()
     root = imported_catalog_root()
-    unread: list[Path] = []
+    received = _remember(root, _received_walk)
     previews: set[str] = set()
-    for item_id, item_dir in _received_items(unread):
-        if item_id in wanted:
-            wanted.discard(item_id)
-            if not was_rebuilt(read_source_json(item_dir)):
-                previews.add(item_id)
+    for item_id in wanted & received.items.keys():
+        item_dir = received.items[item_id]
+        if not was_rebuilt(read_source_json(item_dir), _manifest_document(item_dir)):
+            previews.add(item_id)
+    wanted -= received.items.keys()
     if not wanted:
         return frozenset(previews)
     # An unread path two levels down is one item's directory; anything higher
     # is a root or a domain that could have held any id.
-    unread_items = {path.name for path in unread if path.parent.parent == root}
-    blind = any(path.parent.parent != root for path in unread)
-    startup = scan_startup_catalog()
+    unread_items = {path.name for path in received.unread if path.parent.parent == root}
+    blind = any(path.parent.parent != root for path in received.unread)
+    startup = _remember(settings.catalog_root, scan_startup_catalog)
     for item_id in wanted:
         if (
             blind

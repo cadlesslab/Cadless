@@ -188,6 +188,35 @@ def test_a_glb_drawing_more_primitives_than_the_cap_is_refused(monkeypatch):
         _glb_ok(glb(gltf(nodes=[{"mesh": 0}, {"mesh": 0}], scenes=[{"nodes": [0, 1]}])))
 
 
+def test_a_glb_drawing_one_mesh_from_many_nodes_past_the_cap_is_refused(monkeypatch):
+    """Each node draws its mesh again, so a few bytes of nodes multiply what is drawn."""
+    monkeypatch.setattr(preview_files, "GLB_MOST_DRAWN", 5)
+    _glb_ok(glb())
+
+    with pytest.raises(PreviewRefused, match="draws 6 vertices, more than 5"):
+        _glb_ok(glb(gltf(nodes=[{"mesh": 0}, {"mesh": 0}], scenes=[{"nodes": [0, 1]}])))
+
+
+def test_an_indexed_primitive_is_counted_by_its_indices(monkeypatch):
+    """Three positions read six times are six vertices drawn."""
+    monkeypatch.setattr(preview_files, "GLB_MOST_DRAWN", 5)
+    document = gltf(
+        buffers=[{"byteLength": 48}],
+        bufferViews=[
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12, "target": 34963},
+        ],
+        accessors=[
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+        meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
+    )
+
+    with pytest.raises(PreviewRefused, match="draws 6 vertices, more than 5"):
+        _glb_ok(glb(document, binary=bytes(48)))
+
+
 def test_a_glb_with_anything_after_its_binary_chunk_is_refused():
     data = glb()
     padded = data[:8] + struct.pack("<I", len(data) + 4) + data[12:] + bytes(4)
@@ -245,4 +274,5 @@ def test_the_caps_are_the_ones_decided():
     assert preview_files.GLB_JSON_MOST_BYTES == 2 * 1024 * 1024
     assert preview_files.GLB_JSON_MOST_VALUES == 200_000
     assert preview_files.GLB_MOST_DRAWS == 20_000
+    assert preview_files.GLB_MOST_DRAWN == 16 * 1024 * 1024
     assert preview_files.GLB_MOST_NODES == 20_000

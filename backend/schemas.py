@@ -171,8 +171,10 @@ class VersionOut(BaseModel):
 
     @classmethod
     def of(
-        cls, v: ScriptVersion, artifacts: list[Artifact] | None = None, *, unverified: bool = False
+        cls, v: ScriptVersion, artifacts: list[Artifact] | None = None, *, unverified: bool
     ) -> VersionOut:
+        """The payload of ``v``. ``unverified`` has no default, so no route that
+        sends a version can leave a preview's sizes in by forgetting to ask."""
         return cls(
             id=v.id,
             project_id=v.project_id,

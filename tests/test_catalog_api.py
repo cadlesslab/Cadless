@@ -305,7 +305,10 @@ def test_catalog_marks_only_received_items_removable(with_received):
 def test_an_item_imported_before_imports_were_rebuilt_is_listed_as_a_preview(populated):
     """Its picture is the package's own, so it is fetched from the preview route."""
     store, ledger = populated
-    for item_id, source in (("old-kit", None), ("new-kit", {"rebuilt": {"steps": []}})):
+    for item_id, source in (
+        ("old-kit", None),
+        ("new-kit", {"rebuilt": {"steps": [{"index": 1, "key": "k"}]}}),
+    ):
         house = _write_house(
             imported_domain_dir("house"), item_id, "house", item_id, thumbnail="thumbnail.png"
         )

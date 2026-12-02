@@ -106,8 +106,9 @@ holding nothing are different claims.
 An imported item's `source.json` also carries `rebuilt`: `{"steps": [...]}`,
 each with its `index` and the leaf `key` its rebuild was given, or `"key": null`
 and `unkeyed`, the key library's reason. The engine writes it; an arrival cannot
-set it. A received item without it was imported before imports were rebuilt, and
-its files are the package's own: it is served only as an unverified preview, for
+set it. A received item without it, or whose record does not name each of its
+manifest's steps in order, was not rebuilt as it stands, and its files are taken
+as the package's own: it is served only as an unverified preview, for
 viewing, from `/versions/{id}/preview` (`cadless.catalog.importer.preview_items`
 says which items are). Its version payloads carry `unverified: true` and no size,
 and the artifact, print, copy and branch routes refuse it. A plugin route that

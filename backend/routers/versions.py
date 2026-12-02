@@ -97,10 +97,12 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
     ``candidate_of_version_id`` (empty for a normal, non-raced version), so a UI
     can show the race behind a winning model.
     """
-    if not await store.get_version(version_id):
+    winner = await store.get_version(version_id)
+    if not winner:
         raise HTTPException(status_code=404, detail="version not found")
+    unverified = await is_preview(store, winner.project_id)
     return [
-        VersionOut.of(v, await store.list_artifacts(v.id))
+        VersionOut.of(v, await store.list_artifacts(v.id), unverified=unverified)
         for v in await store.list_candidate_versions(version_id)
     ]
 

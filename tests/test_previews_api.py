@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,8 @@ from backend.app import create_app
 from backend.routers import previews as previews_routes
 from backend.routers import printing as printing_routes
 from cadless import preview_files, user_settings
-from cadless.catalog.importer import imported_domain_dir, preview_items
+from cadless.catalog import importer
+from cadless.catalog.importer import imported_catalog_root, imported_domain_dir, preview_items
 from cadless.config import settings
 from cadless.store import Store
 from tests.preview_fixtures import glb, gltf, motion, png
@@ -48,17 +50,18 @@ def client(store):
         yield c
 
 
-def _item_dir(directory: Path, item_id: str, source: dict | None = None) -> Path:
+def _item_dir(directory: Path, item_id: str, source: dict | None = None, *, steps: int = 1) -> Path:
     item = directory / item_id
     item.mkdir(parents=True)
-    (item / "manifest.json").write_text(json.dumps({"id": item_id}))
+    manifest = {"id": item_id, "steps": [{"index": i + 1} for i in range(steps)]}
+    (item / "manifest.json").write_text(json.dumps(manifest))
     if source is not None:
         (item / "source.json").write_text(json.dumps(source))
     return item
 
 
-def _received(item_id: str, source: dict | None = None) -> Path:
-    return _item_dir(imported_domain_dir("house"), item_id, source)
+def _received(item_id: str, source: dict | None = None, *, steps: int = 1) -> Path:
+    return _item_dir(imported_domain_dir("house"), item_id, source, steps=steps)
 
 
 def _bundled(item_id: str) -> Path:
@@ -117,6 +120,31 @@ def test_a_received_rebuild_record_not_shaped_as_an_import_writes_it_is_a_previe
     _received("kit", {"rebuilt": rebuilt})
 
     assert preview_items(["kit"]) == {"kit"}
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [[], [{"index": 1, "key": "k"}], [{"index": 2, "key": "k"}, {"index": 1, "key": "k"}]],
+    ids=["none", "fewer", "out-of-order"],
+)
+def test_a_rebuild_record_not_naming_each_step_of_the_manifest_is_a_preview(steps):
+    _received("kit", {"rebuilt": {"steps": steps}}, steps=2)
+
+    assert preview_items(["kit"]) == {"kit"}
+
+
+def test_an_empty_rebuild_record_of_a_manifest_with_no_steps_is_a_preview():
+    """Nothing was rebuilt, so nothing vouches for the files the item holds."""
+    _received("kit", {"rebuilt": {"steps": []}}, steps=0)
+
+    assert preview_items(["kit"]) == {"kit"}
+
+
+def test_a_received_item_rebuilt_step_by_step_is_not_a_preview():
+    steps = [{"index": 1, "key": "k"}, {"index": 2, "key": None, "unkeyed": "text"}]
+    _received("kit", {"rebuilt": {"steps": steps}}, steps=2)
+
+    assert preview_items(["kit"]) == set()
 
 
 def test_a_bundled_item_is_not_a_preview():
@@ -188,6 +216,73 @@ def test_a_received_directory_claiming_no_id_where_a_bundled_id_would_land_is_a_
     assert preview_items(["kit"]) == {"kit"}
 
 
+def _settled() -> None:
+    """Every catalog directory's time well past, as in a catalog nothing has touched lately."""
+    past = time.time_ns() - 60 * 1_000_000_000
+    for root in (imported_catalog_root(), settings.catalog_root):
+        for path in [root, *(child for child in root.iterdir() if child.is_dir())]:
+            os.utime(path, ns=(past, past))
+
+
+def test_asking_again_with_no_item_placed_or_removed_reads_no_manifest_again(monkeypatch):
+    _received("kit", REBUILT)
+    _bundled("sample")
+    _settled()
+    asked = ["kit", "sample", "elsewhere"]
+    first = preview_items(asked)
+    read: list[Path] = []
+    real = importer._manifest_id
+    monkeypatch.setattr(
+        importer, "_manifest_id", lambda item, unread=None: read.append(item) or real(item, unread)
+    )
+
+    assert preview_items(asked) == first == {"elsewhere"}
+    assert read == []
+
+
+def test_an_answer_given_blind_is_not_kept_once_the_root_can_be_read():
+    """Changing who may read a directory leaves its time as it was."""
+    _bundled("sample")
+    _received("unrelated")
+    _settled()
+    domain = imported_domain_dir("house")
+    domain.chmod(0)
+    try:
+        assert preview_items(["sample"]) == {"sample"}
+    finally:
+        domain.chmod(0o755)
+
+    assert preview_items(["sample"]) == set()
+
+
+def test_an_item_placed_after_an_answer_is_seen():
+    """A received copy of a bundled id arriving later turns the bundled answer."""
+    _bundled("sample")
+    _received("other", REBUILT)
+    _settled()
+    assert preview_items(["sample"]) == set()
+
+    _received("sample")
+
+    assert preview_items(["sample"]) == {"sample"}
+
+
+def test_an_item_placed_in_the_same_tick_as_an_answer_is_seen():
+    """A directory's time that did not move is no proof that nothing changed under it."""
+    _bundled("sample")
+    _received("other", REBUILT)
+    _settled()
+    domain = imported_domain_dir("house")
+    tick = time.time_ns()
+    os.utime(domain, ns=(tick, tick))
+    assert preview_items(["sample"]) == set()
+
+    _received("sample")
+    os.utime(domain, ns=(tick, tick))
+
+    assert preview_items(["sample"]) == {"sample"}
+
+
 # --- served only from its own route -------------------------------------------
 
 
@@ -208,6 +303,19 @@ def test_a_preview_is_served_from_its_own_route_as_the_engine_types_it(
     assert answer.headers["content-type"] == media
     assert answer.headers["x-content-type-options"] == "nosniff"
     assert answer.content == VIEWED[kind][0]
+
+
+def test_every_preview_answer_tells_a_browser_to_run_nothing_in_it(client, store):
+    """Nothing served here is a page, so a browser that renders one anyway runs nothing."""
+    _received("old-kit")
+    kit = {**VIEWED, "glb": [glb(), glb()], "assembly": [motion(2)]}
+    vid = _version(store, kit, item_id="old-kit")
+
+    for kind in ("glb/1", "assembly_glb", "thumbnail", "assembly"):
+        answer = client.get(f"/versions/{vid}/preview/{kind}")
+
+        assert answer.status_code == 200, kind
+        assert answer.headers["content-security-policy"] == "default-src 'none'; sandbox", kind
 
 
 def test_a_preview_part_is_served_by_its_number(client, store):
@@ -388,6 +496,27 @@ def test_a_preview_version_carries_no_measured_size(client, store, preview):
     for body in (one, listed):
         assert body["unverified"] is True
         assert (body["volume"], body["bbox"]) == (None, None)
+
+
+def test_a_preview_s_raced_candidates_carry_no_measured_size(client, store, preview):
+    async def lost():
+        winner = await store.get_version(preview)
+        return await store.add_version(
+            winner.project_id,
+            "s1",
+            "result = 2\n",
+            ok=True,
+            volume=7.0,
+            bbox=(1.0, 1.0, 1.0),
+            candidate_of_version_id=preview,
+        )
+
+    asyncio.run(lost())
+
+    (candidate,) = client.get(f"/versions/{preview}/candidates").json()
+
+    assert candidate["unverified"] is True
+    assert (candidate["volume"], candidate["bbox"]) == (None, None)
 
 
 def test_a_rebuilt_item_s_version_keeps_its_size(client, store):
