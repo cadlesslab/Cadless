@@ -6,7 +6,7 @@ import pytest
 
 from cadless.api_subset import ALLOWED_EXAMPLE, REJECTED_EXAMPLE
 from cadless.few_shot import FEW_SHOT
-from cadless.validation import validate_code
+from cadless.validation import validate_code, validate_recipe
 
 _CATALOG = Path(__file__).resolve().parents[1] / "catalog"
 _CATALOG_STEPS = sorted(_CATALOG.glob("*/*/steps/*.py"))
@@ -297,4 +297,82 @@ def test_the_bundled_catalog_has_steps_to_check():
 @pytest.mark.parametrize("step", _CATALOG_STEPS, ids=lambda p: str(p.relative_to(_CATALOG)))
 def test_every_bundled_catalog_step_passes_the_gate(step):
     res = validate_code(step.read_text())
+    assert res.ok, res.reasons
+
+
+# ---- the closed-recipe gate: what items mode asks of a leaf beyond the code gate
+
+#: A leaf's recipe as items mode takes one: its params as one literal, and
+#: ``math`` beside build123d.
+_CLOSED = (
+    "import math\nfrom build123d import Box\n"
+    "params = {'w': 2.0}\nresult = Box(params['w'], math.sqrt(4), 1)\n"
+)
+
+
+def _recipe_refused_for(code: str, reason: str) -> bool:
+    """Whether the recipe gate refuses ``code`` with a reason that starts with ``reason``."""
+    res = validate_recipe(code)
+    return not res.ok and any(r.startswith(reason) for r in res.reasons)
+
+
+def test_a_closed_recipe_passes_the_recipe_gate():
+    res = validate_recipe(_CLOSED)
+    assert res.ok, res.reasons
+
+
+def test_a_script_the_code_gate_refuses_is_no_recipe():
+    assert _recipe_refused_for("import os\n" + _CLOSED, "disallowed import: os")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from build123d import Box\nresult = Box(1, 1, 1)\n",
+        "from build123d import Box\nparams = {'w': 1}\nparams = {'w': 2}\nresult = Box(1, 1, 1)\n",
+    ],
+    ids=["no params literal", "two params literals"],
+)
+def test_a_recipe_with_no_canonical_form_is_refused(code):
+    assert _recipe_refused_for(code, "the recipe has no canonical form")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def grow():\n    global n\n    n = 2\n",
+        "def outer():\n    n = 1\n    def inner():\n        nonlocal n\n        n = 2\n    inner()\n",
+    ],
+    ids=["global", "nonlocal"],
+)
+def test_a_recipe_declares_no_global_or_nonlocal_name(code):
+    assert _recipe_refused_for(_CLOSED + code, "global and nonlocal are not allowed in a recipe")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["tag = repr(Box)", "tag = f'{Box!r}'"],
+    ids=["repr", "!r conversion"],
+)
+def test_a_recipe_takes_no_object_s_repr(line):
+    assert _recipe_refused_for(_CLOSED + line + "\n", "an object's repr is not allowed in a recipe")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "parts = set()",
+        "parts = frozenset()",
+        "parts = {result, result}",
+        "parts = {s for s in result.solids()}",
+    ],
+    ids=["set", "frozenset", "set display", "set comprehension"],
+)
+def test_a_recipe_makes_no_set(line):
+    assert _recipe_refused_for(_CLOSED + line + "\n", "sets are not allowed in a recipe")
+
+
+def test_a_dict_is_still_a_recipe_s_to_make():
+    # A display with keys is a dict, ordered as written, which the set rule leaves.
+    res = validate_recipe(_CLOSED + "sizes = {'a': 1, **{'b': 2}}\nwide = {k: 1 for k in 'ab'}\n")
     assert res.ok, res.reasons

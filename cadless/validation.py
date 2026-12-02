@@ -254,7 +254,59 @@ def validate_code(code: str) -> ValidationResult:
     if not _assigns_result(tree):
         reasons.append(f"missing required `{RESULT_VARIABLE}` assignment")
 
-    # De-duplicate while preserving order.
+    return _deduplicated(reasons)
+
+
+def _deduplicated(reasons: list[str]) -> ValidationResult:
+    """The result ``reasons`` give, each said once, in the order first said."""
     seen: set[str] = set()
     deduped = [r for r in reasons if not (r in seen or seen.add(r))]
     return ValidationResult(ok=not deduped, reasons=deduped)
+
+
+# ---- the closed-recipe gate ----------------------------------------------------
+
+_SETS = (
+    "sets are not allowed in a recipe: a set of shapes is in the order of where each is in memory"
+)
+_REPR = "an object's repr is not allowed in a recipe: it shows where the object is in memory"
+
+
+def validate_recipe(source: str) -> ValidationResult:
+    """The code gate, then the rules a leaf's recipe keeps so that one key builds one solid.
+
+    A recipe is keyed by its text and its params alone, so nothing it does may
+    depend on what else ran before it or on where its objects sit in memory: no
+    ``global`` or ``nonlocal``, no ``repr`` of an object, by name or by an
+    f-string's ``!r``, and no set, which orders shapes by their place in memory.
+    It must have a canonical form, one ``params`` literal among it, as its key
+    needs. That ``result`` is exactly one solid is the run's to find, not this
+    gate's.
+
+    Not refused: text made from an object by ``str``, ``format`` or a plain
+    f-string field. The gate cannot tell an object from a number, so a recipe
+    that builds from such text can still build otherwise under one key.
+    """
+    reasons = list(validate_code(source).reasons)
+    if reasons:
+        return _deduplicated(reasons)
+    # Lazily: only a recipe is keyed, and the code gate runs on every script.
+    from cadless.item_key import ItemKeyError, canonical_recipe  # noqa: PLC0415
+
+    try:
+        canonical_recipe(source)
+    except ItemKeyError as refused:
+        reasons.append(f"the recipe has no canonical form: {refused}")
+    # The code gate parsed it, so it parses.
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            reasons.append("global and nonlocal are not allowed in a recipe")
+        elif (isinstance(node, ast.Name) and node.id == "repr") or (
+            isinstance(node, ast.FormattedValue) and node.conversion == ord("r")
+        ):
+            reasons.append(_REPR)
+        elif isinstance(node, (ast.Set, ast.SetComp)) or (
+            isinstance(node, ast.Name) and node.id in {"set", "frozenset"}
+        ):
+            reasons.append(_SETS)
+    return _deduplicated(reasons)
