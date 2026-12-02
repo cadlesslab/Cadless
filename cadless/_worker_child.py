@@ -452,13 +452,14 @@ def _asked(check_file: str, kinds_text: str):
 def _limit_memory(budget: int) -> None:
     """Hold this process to the data it has now and ``budget`` more, writing no core.
 
-    Set once everything measuring loads is loaded, so ``budget`` is what the
-    work itself may take whatever the kernel reserves on loading, which differs
-    from machine to machine with the threads it starts. Past it an allocation
-    fails, which the kernel does not always survive: the process may end on a
-    signal instead, read by the parent as a measurement that failed. The data
-    limit rather than the address space: the kernel reserves far more address
-    space than it touches, so a limit on that refuses work that would fit.
+    Set once everything measuring loads is loaded and the kernel's threads are
+    started, so ``budget`` is what the work itself may take whatever those
+    reserve, which differs from machine to machine with its processors. Past it
+    an allocation fails, which the kernel does not always survive: the process
+    may end on a signal instead, read by the parent as a measurement that
+    failed. The data limit rather than the address space: the kernel reserves
+    far more address space than it touches, so a limit on that refuses work
+    that would fit. A lower limit already set stays: this only ever narrows.
 
     Raises ``OSError`` where the memory held cannot be read: measuring without
     the limit is not the fallback.
@@ -471,9 +472,10 @@ def _limit_memory(budget: int) -> None:
     except (OSError, StopIteration, ValueError, IndexError) as unread:
         raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
     limit = held + budget
-    _, hard = resource.getrlimit(resource.RLIMIT_DATA)
-    if hard != resource.RLIM_INFINITY:
-        limit = min(limit, hard)
+    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    for already in (soft, hard):
+        if already != resource.RLIM_INFINITY:
+            limit = min(limit, already)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
@@ -488,8 +490,8 @@ def measure(argv: list[str]) -> int:
     then put through the measurement and export a build's result goes through.
     The solids arrive in millimetres; ``scale`` is the build's, so what is
     reported in its units is reported in them again. ``memory`` is the data the
-    work may take past what is loaded before it starts, and nothing is read
-    from the kit before the process is held to it.
+    work may take past what is loaded before it starts, and nothing sent -- the
+    kit, the check asked -- is read before the process is held to it.
     """
     parts_file = argv[2]
     export_dir = argv[3] if len(argv) > 3 and argv[3] else None
@@ -502,26 +504,32 @@ def measure(argv: list[str]) -> int:
     if memory <= 0:
         _emit({"ok": False, "error": "a measurement needs a limit on its memory, and none was set"})
         return 1
-    asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
-    if asked is None:
-        return 1
-    request, kinds = asked
     # Everything measuring loads, loaded before the limit: the budget is for the
     # work, not for the modules it runs.
     import base64  # noqa: PLC0415 - lazy, as below
 
-    import build123d  # noqa: F401, PLC0415 - the kernel, loaded before the limit
+    import build123d  # noqa: PLC0415 - the kernel, loaded before the limit
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
 
     import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
     from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
 
+    # The kernel starts a pool of threads, one for each processor, the first
+    # time it meshes in parallel, and keeps them. Started under the limit, their
+    # stacks would come out of the budget, and a machine of many processors
+    # would have none left to measure with.
+    BRepMesh_IncrementalMesh(build123d.Box(1, 1, 1).wrapped, 0.5, False, 0.5, True)
     try:
         _limit_memory(memory)
     except (OSError, ValueError) as unset:
         _emit({"ok": False, "error": f"a measurement's memory cannot be limited: {unset}"})
         return 1
+    asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
+    if asked is None:
+        return 1
+    request, kinds = asked
     try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
             kit = json.load(fh)
@@ -530,6 +538,9 @@ def measure(argv: list[str]) -> int:
             raise ValueError("the solids are not each a solid's bytes in base64")
         kit["solids"] = [base64.b64decode(data, validate=True) for data in solids]
         result = decode_kit(kit)
+        # The bytes, twice over, are done with once decoded: what the budget
+        # holds is for the measurement.
+        del kit, solids
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as refused:
         _emit({"ok": False, "error": f"the parts sent cannot be measured: {refused}"})
         return 1

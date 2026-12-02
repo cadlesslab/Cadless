@@ -36,6 +36,8 @@ services:
       CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
       # Passed through only when set, as on the api, so both hold the same cap.
       CADLESS_WORKER_MEASURE_MAX_BYTES:
+      # Passed through only when set; only the worker measures, so only it reads it.
+      CADLESS_WORKER_MEASURE_MEMORY_BYTES:
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       # Staging and nothing else of storage: what a build runs can write its
@@ -112,7 +114,6 @@ services:
       CADLESS_WORKER_FILE_MAX_BYTES:
       CADLESS_WORKER_RUN_MAX_BYTES:
       CADLESS_WORKER_MEASURE_MAX_BYTES:
-      CADLESS_WORKER_MEASURE_MEMORY_BYTES:
       # Passed through only when set: with no value here, a key left unset
       # stays unset in the container rather than arriving as an empty string.
       ANTHROPIC_API_KEY:

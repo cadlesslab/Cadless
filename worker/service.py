@@ -24,14 +24,15 @@ import sys
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import cadless
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
 from cadless.worker import measure_locally, run_code
 from worker import reaper
@@ -64,8 +65,10 @@ class RunRequest(BaseModel):
 
 
 #: What a measurement request may carry beside the solids' bytes: their base64
-#: is a third larger, and the names, the request and the kinds come with it.
-_MEASURE_OVERHEAD = 1024 * 1024
+#: is a third larger, and each part's names, groups, colour and placement come
+#: with it, with the request and the kinds. A kilobyte a part, for as many parts
+#: as a build may have: a part whose names run past that is in a kit refused.
+_MEASURE_OVERHEAD = MAX_PARTS * 1024
 
 
 class _Bounded:
@@ -352,23 +355,35 @@ def run(req: RunRequest, request: Request) -> dict:
     )
 
 
-class MeasuredPart(BaseModel):
-    """One part of a kit, as cadless.solid_bytes.encode_kit writes it."""
+#: A part's name or a group's, as long as a build's may be.
+_Name = Annotated[str, Field(min_length=1, max_length=NAME_MAX)]
 
-    name: str
-    path: list[str] = []
-    group_ids: list[int] = []
-    color: list[float] | None = None
+
+class MeasuredPart(BaseModel):
+    """One part of a kit, as cadless.solid_bytes.encode_kit writes it.
+
+    Every list held to the length a build's has, checked before its entries
+    are: a request of one long list is refused in one error, rather than read
+    into one error an entry, all held in this process with no limit but the
+    container's.
+    """
+
+    name: _Name
+    path: Annotated[list[_Name], Field(max_length=MAX_DEPTH)] = []
+    group_ids: Annotated[list[int], Field(max_length=MAX_DEPTH)] = []
+    color: Annotated[list[float], Field(min_length=4, max_length=4)] | None = None
     solid: int  # the solid it places, by its place in the kit's solids
-    location: list[float]  # where it places it: a transformation's three rows
+    # Where it places it: a transformation's three rows.
+    location: Annotated[list[float], Field(min_length=12, max_length=12)]
 
 
 class MeasureRequest(BaseModel):
     """A build's parts to measure again, with no code: there is nothing here to run."""
 
-    name: str = ""
-    solids: list[str]  # each solid's bytes in base64, as cadless.solid_bytes writes them
-    parts: list[MeasuredPart]
+    name: Annotated[str, Field(max_length=NAME_MAX)] = ""
+    # Each solid's bytes in base64, as cadless.solid_bytes writes them.
+    solids: Annotated[list[str], Field(max_length=MAX_PARTS)]
+    parts: Annotated[list[MeasuredPart], Field(min_length=1, max_length=MAX_PARTS)]
     export_dir: str | None = None
     scale: float = 1.0
     timeout: float | None = None

@@ -1107,6 +1107,40 @@ def test_a_worker_without_the_measure_route_leaves_a_measurement_unavailable(soc
     assert asked == ["/measure"]
 
 
+def test_a_worker_under_a_path_of_its_own_without_the_route_leaves_it_unavailable():
+    # Its address names a path the routes go under, so the route is not the
+    # whole of the path a request is sent to.
+    import http.server
+
+    from build123d import Box
+
+    from cadless.assembly_tree import build_tree
+
+    asked = []
+
+    class Worker(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the server's name
+            asked.append(self.path)
+            _answer(self, 404, json.dumps({"detail": "Not Found"}).encode())
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Worker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_address[1]}/cad"
+    try:
+        res = measure_solids(
+            encode_kit(build_tree(Box(1, 1, 1))), config=Settings(worker_url=address)
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert not res.ok and res.unavailable
+    assert asked == ["/cad/measure"]
+
+
 def test_a_build_a_worker_answers_not_found_to_is_still_its_failure(sockets):
     path = sockets / "worker.sock"
     missing = json.dumps({"detail": "Not Found"}).encode()

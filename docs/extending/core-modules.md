@@ -208,7 +208,8 @@ crosses a process boundary as JSON. Three constraints follow from that:
    deliberate** — see [ADR-0003](../adr/0003-three-layer-sandbox.md). Do not
    "fix" it by adding `RLIMIT_AS`; a build's memory is bounded at the container
    level instead. A measurement (below) also holds itself to a data limit, set
-   in the child once the kernel is loaded; keep that in measure mode.
+   in the child once the kernel is loaded and its threads started; keep that
+   in measure mode, and start anything else the kernel keeps before it.
 3. **The worker service must never delegate to itself.** `worker/service.py`
    constructs `Settings(worker_url="")` explicitly before calling `run_code`, so
    a worker container that happens to inherit a `worker_url` from its
@@ -228,9 +229,12 @@ measure_solids(kit, *, export_dir=None, scale=1.0, check=None, kinds=None,
 `kit` is what `cadless.solid_bytes.encode_kit` writes from a build's tree:
 each solid once, in millimetres and at no location, and per part its name,
 groups, colour and placement. The child decodes the solids and refuses one that
-is not closed and valid. It puts the parts together as the whole assembly file
-does (`assembly_compound`), so parts that place one solid share it again. The
-result then goes through the same `_finish` a build's does. `scale` divides
+is not closed and valid, or a placement that does more than turn and move. It
+puts the parts together as the build's result held them -- the solid itself, a
+leaf of several, or the parts under their groups as the whole assembly file
+does (`assembly_compound`) -- so parts that place one solid share it again, and
+refuses a kit whose tree does not read back as the one sent. The result then
+goes through the same `_finish` a build's does. `scale` divides
 what is reported back into the build's units, so it comes from the engine's own
 record of the build, never from a package. Builds and measurements share
 `_finish`: a check that belongs to measuring alone goes in `measure` or in the

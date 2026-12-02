@@ -24,13 +24,15 @@ from OCP.BinTools import BinTools
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopoDS import TopoDS_Shape
 
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
+
 # Each section of the format opens with its name and the number of entries that
 # follow, as text. The reader makes room for each entry the count promises
-# before it finds the bytes have run out. Whitespace and a sign as the reader
-# itself would skip them.
+# before it finds the bytes have run out. Whitespace, a sign and leading zeros
+# as the reader itself would skip them, and every digit, as it reads them all.
 _SECTION = re.compile(
     rb"(Locations|Curve2ds|Curves|Polygon3D|PolygonOnTriangulations|Surfaces"
-    rb"|Triangulations|TShapes)\s+\+?(\d{1,20})"
+    rb"|Triangulations|TShapes)\s+\+?0*(\d*)"
 )
 
 
@@ -44,10 +46,18 @@ def _check_counts(data: bytes) -> None:
     memory the measurement runs in bounds that.
     """
     for found in _SECTION.finditer(data):
-        count, left = int(found.group(2)), len(data) - found.end()
-        if count > left:
+        section, digits = found.group(1).decode(), found.group(2)
+        left = len(data) - found.end()
+        # A count of more digits than the number of bytes left has is past them,
+        # and is never made a number: a long enough run of digits is slow to.
+        if len(digits) > len(str(left)):
             raise ValueError(
-                f"the bytes are not a solid's: {found.group(1).decode()} claims {count} "
+                f"the bytes are not a solid's: {section} claims a count of "
+                f"{len(digits)} digits with {left} bytes left"
+            )
+        if int(digits or b"0") > left:
+            raise ValueError(
+                f"the bytes are not a solid's: {section} claims {int(digits)} "
                 f"entries with {left} bytes left"
             )
 
@@ -65,13 +75,14 @@ def decode(data: bytes):
     Raises ``ValueError`` where the bytes are not a solid's, or hold anything
     but one solid: a part is one solid, so anything else was not written as one.
     A count no bytes could hold is refused before the kernel reads any of them.
-    Raises it too where the solid is not closed and valid -- a defect the
-    kernel's checker finds, or an edge not between exactly two faces. The
-    kernel gives such a solid a volume all the same, of space it does not
-    enclose, so measured it would enter the store as a verdict on nothing.
-    Both are asked because the checker does not hold a solid to be manifold.
-    A build keeps such a solid and its own verdict on it; only what is measured
-    again is held to this.
+    Raises it too where the kernel's checker finds the solid is not valid -- a
+    face missing, or its faces turned inward. The kernel gives such a solid a
+    volume all the same, of space it does not enclose, so measured it would
+    enter the store as a verdict on nothing. The checker alone: build123d's own
+    test of an edge between exactly two faces counts a pole or an apex as an
+    edge of one, and so refuses every sphere and pointed cone. A build keeps
+    such a solid and its own verdict on it; only what is measured again is held
+    to this.
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
@@ -89,7 +100,7 @@ def decode(data: bytes):
     if shape.ShapeType() != TopAbs_SOLID:
         raise ValueError(f"the bytes hold a {shape.ShapeType().name}, not one solid")
     solid = Solid(shape)
-    if not solid.is_valid or solid.is_manifold is not True:
+    if not solid.is_valid:
         raise ValueError("not a valid closed solid")
     return solid
 
@@ -136,17 +147,44 @@ def _number(value) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
+#: How far from the origin a part may be placed, in millimetres: a kilometre.
+#: Farther, the coordinates of a placed solid keep less of their precision than
+#: its volume and box are measured to, so a placement could report a solid of
+#: another size.
+_FARTHEST = 1.0e6
+
+#: How far a placement's turn may be from one, in each of its nine numbers: as
+#: near as a turn a build worked out in doubles is, and far short of any scale
+#: or shear.
+_TURN_PRECISION = 1.0e-9
+
+
 def _transformation(values):
-    """The transformation twelve numbers give as three rows, or ``ValueError``."""
+    """The rigid motion twelve numbers give as three rows, or ``ValueError``.
+
+    Only a turn and a move: the kernel takes a scale or a mirror in a placement
+    as readily, and quietly makes a shear into a turn, so either would measure
+    a solid of another size or shape than the one sent -- a scale nobody but
+    the engine may set. A build places a part by a turn and a move alone, the
+    scale of its files baked into the solids.
+    """
     from OCP.gp import gp_Trsf  # noqa: PLC0415 - lazy, as the kernel is
 
     if not isinstance(values, list) or len(values) != 12 or not all(map(_number, values)):
         raise ValueError("its location is not twelve finite numbers")
+    rows = [[float(value) for value in values[at : at + 4]] for at in (0, 4, 8)]
+    for i, row in enumerate(rows):
+        for j, other in enumerate(rows):
+            dot = sum(a * b for a, b in zip(row[:3], other[:3], strict=True))
+            if abs(dot - (i == j)) > _TURN_PRECISION:
+                raise ValueError("its location does more than turn and move what it places")
+    if any(abs(row[3]) > _FARTHEST for row in rows):
+        raise ValueError(f"its location is past {_FARTHEST:g} mm from the origin")
     transformation = gp_Trsf()
-    try:
-        transformation.SetValues(*(float(value) for value in values))
-    except Exception:  # noqa: BLE001 - the kernel's own exception types
-        raise ValueError("its location is no transformation") from None
+    # Rows checked as a turn's cannot be the singular matrix the kernel refuses.
+    transformation.SetValues(*(value for row in rows for value in row))
+    if transformation.IsNegative():
+        raise ValueError("its location mirrors what it places")
     return transformation
 
 
@@ -156,8 +194,14 @@ def _part(index: int, part) -> tuple[str, tuple[str, ...], tuple[int, ...], tupl
         raise ValueError(f"part {index} has no name")
     name, path, ids = part["name"], part.get("path"), part.get("group_ids")
     color = part.get("color")
-    if not isinstance(path, list) or not all(isinstance(label, str) for label in path):
+    if not 0 < len(name) <= NAME_MAX:
+        raise ValueError(f"part {index}: its name is not of 1 to {NAME_MAX} characters")
+    if not isinstance(path, list) or not all(
+        isinstance(label, str) and 0 < len(label) <= NAME_MAX for label in path
+    ):
         raise ValueError(f"{name}: its path is not a list of names")
+    if len(path) > MAX_DEPTH:
+        raise ValueError(f"{name}: it is under more than {MAX_DEPTH} groups")
     if (
         not isinstance(ids, list)
         or len(ids) != len(path)
@@ -173,32 +217,52 @@ def _part(index: int, part) -> tuple[str, tuple[str, ...], tuple[int, ...], tupl
     return name, tuple(path), tuple(ids), None if color is None else tuple(map(float, color))
 
 
+def _named(names: list[str]) -> str:
+    """The parts a refusal names: the first few, and how many more, so it stays short."""
+    shown = ", ".join(names[:3])
+    return shown if len(names) <= 3 else f"{shown} and {len(names) - 3} more"
+
+
 def decode_kit(kit: dict):
     """The shape a kit :func:`encode_kit` wrote stands for, put together again to measure.
 
     ``kit`` as it wrote it, its solids as bytes. Each solid is decoded once, as
     :func:`decode` decodes it, and every part that places it places that one
-    shape, so the parts are found to share it as the build's were. Several parts
-    are put together under their groups as the whole assembly file puts a
-    build's together, and one part with no group is the shape itself, as a build
-    of one solid is: either way the tree read off the result is the build's.
+    shape, so the parts are found to share it as the build's were. The parts are
+    put together as the build's result held them: a named kit whose parts are
+    under no group was a result with no parts of its own, the solid itself or a
+    leaf of several, and is rebuilt as one; any other is put together under its
+    groups as the whole assembly file puts a build's together. Either way the
+    tree read off the result must be the kit's -- the same names, groups and
+    colours in the same order -- or the kit is refused: a kit that does not read
+    back as it was sent describes no build, and what was measured would be
+    written under names it was not sent with.
 
-    Raises ``ValueError`` naming what cannot be used: a part that places no
-    solid sent, or whose path, group ids, colour or location do not read; a
-    solid no part places, or one sent placed, since a kit's solids are at no
-    location and only its parts place them.
+    Raises ``ValueError`` naming what cannot be used: more parts or solids than
+    a build may have; a part that places no solid sent, or whose name, path,
+    group ids, colour or location do not read, or whose location does more than
+    turn and move; a solid no part places, or one sent placed, since a kit's
+    solids are at no location and only its parts place them; parts that read
+    back otherwise.
     """
-    from build123d import Color, Solid  # noqa: PLC0415 - the kernel, only once there is a solid
+    from build123d import Color, Compound, Solid  # noqa: PLC0415 - the kernel, only once needed
     from OCP.TopLoc import TopLoc_Location  # noqa: PLC0415 - lazy, as above
 
-    from cadless.assembly_tree import BuildTree, PartNode, bake  # noqa: PLC0415 - lazy, as above
+    from cadless.assembly_tree import (  # noqa: PLC0415 - lazy, as above
+        BuildTree,
+        PartNode,
+        bake,
+        build_tree,
+    )
     from cadless.exporters import assembly_compound, prepare  # noqa: PLC0415 - lazy, as above
 
     name, sent, parts = kit["name"], kit["solids"], kit["parts"]
-    if not isinstance(name, str):
-        raise ValueError("the kit's name is not text")
+    if not isinstance(name, str) or len(name) > NAME_MAX:
+        raise ValueError(f"the kit's name is not text of at most {NAME_MAX} characters")
     if not isinstance(sent, list) or not isinstance(parts, list) or not parts:
         raise ValueError("no parts were sent")
+    if len(parts) > MAX_PARTS or len(sent) > MAX_PARTS:
+        raise ValueError(f"more than {MAX_PARTS} parts or solids were sent")
     read = [_part(index, part) for index, part in enumerate(parts)]
     placing: dict[int, list[str]] = {}
     for (part_name, *_), part in zip(read, parts, strict=True):
@@ -210,7 +274,7 @@ def decode_kit(kit: dict):
     for index, data in enumerate(sent):
         if index not in placing:
             raise ValueError(f"solid {index} is placed by no part")
-        names = ", ".join(placing[index])
+        names = _named(placing[index])
         try:
             solid = decode(data)
         except ValueError as refused:
@@ -237,11 +301,17 @@ def decode_kit(kit: dict):
                 scale=1.0,
             )
         )
-    if len(nodes) == 1 and not nodes[0].path:
-        only = nodes[0].placed
-        only.label = name
+    if name and not any(node.path for node in nodes):
+        whole = nodes[0].placed if len(nodes) == 1 else Compound([n.placed for n in nodes])
+        whole.label = name
         if nodes[0].color is not None:
-            only.color = Color(*nodes[0].color)
-        return only
-    tree = BuildTree(name=name, parts=nodes, groups=[])
-    return assembly_compound(tree, prepare(tree, mesh=False))
+            whole.color = Color(*nodes[0].color)
+    else:
+        tree = BuildTree(name=name, parts=nodes, groups=[])
+        whole = assembly_compound(tree, prepare(tree, mesh=False))
+    back = build_tree(whole)
+    if back.name != name or [
+        (part.name, part.path, part.group_ids, part.color) for part in back.parts
+    ] != [(node.name, node.path, node.group_ids, node.color) for node in nodes]:
+        raise ValueError("its parts do not read back as they were sent: no build has these")
+    return whole

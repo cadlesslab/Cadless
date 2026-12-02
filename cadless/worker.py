@@ -19,7 +19,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -849,7 +848,7 @@ def _ask_the_worker(
     )
     cutoffs: list[threading.Timer] = []
     try:
-        return _exchanged(req, cfg, wall, deadline, cutoffs)
+        return _exchanged(req, route, cfg, wall, deadline, cutoffs)
     finally:
         for cutoff in cutoffs:
             cutoff.cancel()
@@ -857,12 +856,17 @@ def _ask_the_worker(
 
 def _exchanged(
     req: urllib.request.Request,
+    route: str,
     cfg: Settings,
     wall: float,
     deadline: float,
     cutoffs: list[threading.Timer],
 ) -> tuple[ExecResult, bool]:
-    """Send ``req`` and read the worker's answer, refusal or silence into a result."""
+    """Send ``req`` for ``route`` and read the worker's answer, refusal or silence into a result.
+
+    The route as asked rather than read off the request's address, which a
+    worker reached under a path of its own begins with that path.
+    """
     try:
         with _send(req, cfg, wall + _REPLY_GRACE_SECS, deadline, cutoffs) as resp:
             data = json.loads(_read_bounded(resp, deadline, _REPLY_MAX_BYTES).decode())
@@ -882,7 +886,7 @@ def _exchanged(
                 ),
                 False,
             )
-        if exc.code == 404 and urllib.parse.urlsplit(req.full_url).path in _LATER_ROUTES:
+        if exc.code == 404 and route in _LATER_ROUTES:
             return (
                 ExecResult(
                     ok=False,

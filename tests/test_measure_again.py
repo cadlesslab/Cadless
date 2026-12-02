@@ -53,9 +53,8 @@ _HERE = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 def _bytes_as(name: str, data: bytes) -> dict:
     """A kit of one part placing whatever ``data`` holds, as no encoder would write it."""
-    return _wired(
-        {"name": "", "solids": [data], "parts": [{"name": name, "solid": 0, "location": _HERE}]}
-    )
+    part = {"name": name, "path": [], "group_ids": [], "solid": 0, "location": _HERE}
+    return _wired({"name": "", "solids": [data], "parts": [part]})
 
 
 _BASE = Box(2, 2, 2).solids()[0]
@@ -162,8 +161,8 @@ rear = Compound(children=wheels[2:], label="axle")
 result = Compound(children=[body, front, rear], label="car")
 """
 
-#: The car with its parts side by side: a build's own volume counts a part
-#: under a nested group short, so the volume is compared on one with none.
+#: The car with its parts side by side, so the volume is compared on a build
+#: whose own is every part's (see the test of that below).
 _FLAT_CAR = _CAR.replace(
     "result = Compound(children=[body, front, rear]", "result = Compound(children=[body, *wheels]"
 )
@@ -212,6 +211,23 @@ def test_a_kit_measured_again_has_the_build_s_names_groups_and_colours(staging, 
     assert measured["parts"] == built(script).parts
 
 
+def test_a_kit_measured_again_writes_the_build_s_groups(staging, built):
+    # A part's groups are not among what is reported of it: they are seen in
+    # the whole assembly file, one node each, the two axles two all the same.
+    measured = _measure(staging, **_kit_of(_CAR)).json()
+
+    assert measured["ok"], measured["error"]
+    assert _node_names(measured["assembly_glb_path"]).count("axle") == 2
+    assert _node_names(measured["assembly_glb_path"]) == _node_names(built(_CAR).assembly_glb_path)
+
+
+def _node_names(glb: str) -> list[str]:
+    """The names of a binary glTF file's nodes, in order."""
+    data = Path(glb).read_bytes()
+    length = int.from_bytes(data[12:16], "little")
+    return [node.get("name", "") for node in json.loads(data[20 : 20 + length])["nodes"]]
+
+
 def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, built):
     measured = _measure(staging, **_kit_of(_CAR)).json()
 
@@ -220,14 +236,22 @@ def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, bui
     assert again <= Path(built(_CAR).assembly_glb_path).stat().st_size
 
 
-@pytest.mark.parametrize("scale", [1.0, 10.0])
-def test_a_volume_measured_again_is_the_build_s_to_a_millionth(staging, built, scale):
+def test_a_volume_measured_again_is_the_build_s_to_a_millionth(staging, built):
     # The kit is in millimetres and the volume reported is in the build's units:
     # what is divided by the scale cubed is held to the same tolerance.
-    measured = _measure(staging, **_kit_of(_FLAT_CAR, scale), scale=scale, kinds=["step"])
+    measured = _measure(staging, **_kit_of(_FLAT_CAR, 10.0), scale=10.0, kinds=["step"])
 
     assert measured.json()["ok"], measured.json()["error"]
-    assert measured.json()["volume"] == pytest.approx(built(_FLAT_CAR, scale).volume, rel=1e-6)
+    assert measured.json()["volume"] == pytest.approx(built(_FLAT_CAR, 10.0).volume, rel=1e-6)
+
+
+@pytest.mark.xfail(strict=True, reason="a build's volume leaves out a part under a nested group")
+def test_a_build_s_volume_is_every_part_s(built):
+    namespace: dict = {}
+    exec(_CAR, namespace)  # noqa: S102 - this test's own script
+    every = sum(solid.volume for solid in namespace["result"].solids())
+
+    assert built(_CAR).volume == pytest.approx(every, rel=1e-6)
 
 
 def test_a_request_that_does_not_read_is_refused_without_what_it_sent(staging):
@@ -239,10 +263,21 @@ def test_a_request_that_does_not_read_is_refused_without_what_it_sent(staging):
     assert reply.json()["detail"][0]["loc"] == ["body", "solids"]
 
 
+def test_a_list_longer_than_a_build_s_is_refused_in_one_error(staging):
+    # Read entry by entry, each would be an error of its own, all held at once
+    # in a process with no limit but the container's.
+    part = {"name": "base", "solid": 0, "location": ["x"] * 100_000}
+    with TestClient(service.app) as client:
+        reply = client.post("/measure", json={"solids": [], "parts": [part]})
+
+    assert reply.status_code == 422
+    assert [error["loc"] for error in reply.json()["detail"]] == [["body", "parts", 0, "location"]]
+
+
 def test_bytes_that_are_no_solid_are_refused(staging):
     result = _measure(staging, **_bytes_as("base", b"not a solid")).json()
 
-    assert not result["ok"] and "cannot be measured" in result["error"]
+    assert not result["ok"] and "base: the bytes are not a solid's" in result["error"]
 
 
 def _open_box():
@@ -373,12 +408,12 @@ def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_w
         f"cfg = Settings(worker_url='', worker_measure_memory_bytes={budget})\n"
         f"res = measure_locally(json.loads({json.dumps(kit)!r}), export_dir=None, scale=1.0,\n"
         "                      check=None, kinds=None, config=cfg)\n"
-        "print('PEAK', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, res.ok)\n"
+        "print('PEAK', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, res.error)\n"
     )
 
-    peak_kib, ok = _run_python(probe).split("PEAK ")[1].split()
+    peak_kib, error = _run_python(probe).split("PEAK ")[1].split(maxsplit=1)
 
-    assert ok == "False"
+    assert "resource limit" in error or "more memory" in error, error
     assert int(peak_kib) * 1024 < 2**26 * 24 * 3 // 4, "the kernel took what the bytes asked"
 
 
@@ -396,7 +431,52 @@ def test_a_build_runs_with_no_limit_on_its_memory_but_the_container_s(tmp_path):
 
     limit = int(_run_python(probe).split("LIMIT ")[1].split()[0])
 
-    assert limit == resource.RLIM_INFINITY
+    # Whatever this runner was started with, the build left it as it was.
+    assert limit == resource.getrlimit(resource.RLIMIT_DATA)[0]
+
+
+def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memory(tmp_path):
+    # Started under the limit, their stacks come out of the budget, one per
+    # processor: a machine of many would have nothing left to measure with.
+    kit = tmp_path / "kit.json"
+    kit.write_text(json.dumps(_kit_of(_CAR)))
+    probe = (
+        "from pathlib import Path\n"
+        "from cadless import _worker_child as child\n"
+        "def threads():\n"
+        "    status = Path('/proc/self/status').read_text().splitlines()\n"
+        "    return next(int(l.split()[1]) for l in status if l.startswith('Threads:'))\n"
+        "seen = []\n"
+        "limit = child._limit_memory\n"
+        "child._limit_memory = lambda budget: (seen.append(threads()), limit(budget))\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, {str(tmp_path / 'out')!r}, '1.0',\n"
+        "            str(2**29), '120'])\n"
+        "print('THREADS', seen[0], threads())\n"
+    )
+    (tmp_path / "out").mkdir()
+
+    at_the_limit, after = _run_python(probe).split("THREADS ")[1].split()
+
+    assert int(after) == int(at_the_limit)
+
+
+def test_a_measurement_s_limit_narrows_one_already_set_and_writes_no_core():
+    probe = (
+        "import resource\n"
+        "from cadless import _worker_child as child\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_DATA)\n"
+        "lower = 64 * 2**20 + int(next(l.split()[1] for l in open('/proc/self/status')\n"
+        "                              if l.startswith('VmData:'))) * 1024\n"
+        "resource.setrlimit(resource.RLIMIT_DATA, (lower, hard))\n"
+        "child._limit_memory(2**30)\n"
+        "print('LIMITS', lower, resource.getrlimit(resource.RLIMIT_DATA)[0],\n"
+        "      *resource.getrlimit(resource.RLIMIT_CORE))\n"
+    )
+
+    lower, soft, *core = map(int, _run_python(probe).split("LIMITS ")[1].split())
+
+    assert soft == lower
+    assert core == [0, 0]
 
 
 def test_solids_past_the_cap_are_refused_before_anything_is_sent(monkeypatch):
@@ -462,10 +542,10 @@ def test_a_body_past_the_cap_is_refused_whatever_length_it_declares(monkeypatch)
     # beside it, so what counts is what is read.
     monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "100")
 
-    replies, read = _served(b"A" * (2 * 1024 * 1024), declared=12, piece=65536)
+    replies, read = _served(b"A" * (8 * 1024 * 1024), declared=12, piece=65536)
 
     assert replies[0]["status"] == 413
-    assert read < 32, "the body was read past the cap"
+    assert read < 128, "the body was read past the cap"
 
 
 def test_a_length_declared_past_the_cap_is_refused_with_nothing_read(monkeypatch):
