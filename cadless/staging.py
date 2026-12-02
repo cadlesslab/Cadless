@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +40,10 @@ def build_file(name: str) -> bool:
     zero. A number spelled any other way is one the reader would parse to the
     same part as the writer's own spelling, and two files claiming one part is
     the filing mistake the names exist to prevent, so such a name is not taken.
-    The whole-assembly files are taken by their exact names.
+    The whole-assembly files, and the solid a build of one part leaves, are
+    taken by their exact names.
     """
-    if name in ASSEMBLY_FILES.values():
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
         return True
     stem, dot, kind = name.rpartition(".")
     if not dot or kind not in PART_KINDS:
@@ -60,7 +61,7 @@ def _earlier_build_file(name: str) -> bool:
     it writes: any ``model_p*`` of a part kind, however it is numbered, so that
     nothing an earlier run left can be read as this one's.
     """
-    if name in ASSEMBLY_FILES.values():
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
         return True
     stem, dot, kind = name.rpartition(".")
     return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))

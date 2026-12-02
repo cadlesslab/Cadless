@@ -60,6 +60,8 @@ def test_names_a_build_does_not_write_are_left(run):
         ("model_p0.glb", True),
         ("model_p12.obj", True),
         ("assembly.step", True),
+        ("solid.brep", True),
+        ("model.brep", False),
         ("model_p.stl", False),
         ("model_p007.stl", False),
         ("model_p1\n.stl", False),

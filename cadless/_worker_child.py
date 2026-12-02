@@ -302,6 +302,7 @@ def _finish(
     request,
     kinds,
     wall_secs: float,
+    keeps_solid: bool,
 ) -> int:
     """Measure, export and report ``result``: what every run does once it has a shape.
 
@@ -420,6 +421,22 @@ def _finish(
                 whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
+            # The solid a build of one part made, for the solid store, which
+            # files it under the script's key: so it is the shape as the build
+            # placed it, its placement baked in, and not scaled, since nothing
+            # in the key says what scale its exports were written at. Cleared
+            # first, as every file here is, so a build that leaves none never
+            # leaves an earlier one's.
+            from cadless.artifact_kinds import SOLID_FILE  # noqa: PLC0415 - lazy, as above
+
+            solid_file = Path(export_dir) / SOLID_FILE
+            if solid_file.is_symlink() or solid_file.exists():
+                solid_file.unlink()
+            if keeps_solid and tree is not None and len(tree.parts) == 1:
+                from cadless.assembly_tree import bake  # noqa: PLC0415 - lazy, as above
+                from cadless.solid_bytes import encode  # noqa: PLC0415 - lazy, as above
+
+                solid_file.write_bytes(encode(bake(tree.parts[0].placed, 1.0)))
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1
@@ -605,6 +622,7 @@ def measure(argv: list[str]) -> int:
         request=request,
         kinds=kinds,
         wall_secs=wall_secs,
+        keeps_solid=False,
     )
 
 
@@ -678,6 +696,7 @@ def main(argv: list[str]) -> int:
         request=request,
         kinds=kinds,
         wall_secs=wall_secs,
+        keeps_solid=True,
     )
 
 
