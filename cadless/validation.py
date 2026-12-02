@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import re
 from dataclasses import dataclass, field
 
 from cadless.api_subset import (
@@ -271,21 +272,31 @@ _SETS = (
 )
 _REPR = "an object's repr is not allowed in a recipe: it shows where the object is in memory"
 
+#: An f-string field's conversions that write an object's repr.
+_REPR_CONVERSIONS = frozenset({ord("r"), ord("a")})
+
+#: A printf-style ``%r`` or ``%a`` conversion, with whatever key, flags, width and
+#: precision it may take: text holding one formats an object's repr.
+_PRINTF_REPR = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[ra]")
+
 
 def validate_recipe(source: str) -> ValidationResult:
     """The code gate, then the rules a leaf's recipe keeps so that one key builds one solid.
 
     A recipe is keyed by its text and its params alone, so nothing it does may
     depend on what else ran before it or on where its objects sit in memory: no
-    ``global`` or ``nonlocal``, no ``repr`` of an object, by name or by an
-    f-string's ``!r``, and no set, which orders shapes by their place in memory.
-    It must have a canonical form, one ``params`` literal among it, as its key
-    needs. That ``result`` is exactly one solid is the run's to find, not this
-    gate's.
+    ``global`` or ``nonlocal``; no ``repr`` of an object, by name, by an
+    f-string's ``!r`` or ``!a``, or by a ``%r`` or ``%a`` in any text the recipe
+    writes; and no set, by name, display or comprehension, which orders shapes
+    by their place in memory. It must have a canonical form, one ``params``
+    literal among it, as its key needs. That ``result`` is exactly one solid is
+    the run's to find, not this gate's.
 
-    Not refused: text made from an object by ``str``, ``format`` or a plain
-    f-string field. The gate cannot tell an object from a number, so a recipe
-    that builds from such text can still build otherwise under one key.
+    Not refused, since the gate cannot tell an object from a number: text made
+    from an object by ``str``, ``format``, ``%s`` or a plain f-string field; a
+    format the recipe puts together as it runs; and a set made by an operator on
+    a dict's keys or items. A recipe that builds from one can still build
+    otherwise under one key.
     """
     reasons = list(validate_code(source).reasons)
     if reasons:
@@ -301,8 +312,14 @@ def validate_recipe(source: str) -> ValidationResult:
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             reasons.append("global and nonlocal are not allowed in a recipe")
-        elif (isinstance(node, ast.Name) and node.id == "repr") or (
-            isinstance(node, ast.FormattedValue) and node.conversion == ord("r")
+        elif (
+            (isinstance(node, ast.Name) and node.id == "repr")
+            or (isinstance(node, ast.FormattedValue) and node.conversion in _REPR_CONVERSIONS)
+            or (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and _PRINTF_REPR.search(node.value)
+            )
         ):
             reasons.append(_REPR)
         elif isinstance(node, (ast.Set, ast.SetComp)) or (

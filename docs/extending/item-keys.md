@@ -234,17 +234,21 @@ values `typed_params` returns for each leaf it keys; and the worker starts every
 build's child with `PYTHONHASHSEED=0`, in UTF-8 mode, and with no other
 `PYTHON*` setting from its environment beyond where Python, its packages and its
 bytecode live.
-Both files are among `RUN_AND_BAKE_FILES`, so a change to either changes every
-key.
+Both files -- `cadless/params.py`, which writes the literal, and
+`cadless/worker.py`, which starts the child -- are among `RUN_AND_BAKE_FILES`,
+so a change to either changes every key.
 
 A recipe must also not depend on object identity, which differs from one run to
 the next whatever the hash seed: `repr()` of a function shows its address, and a
 set of shapes, which hash by identity, orders them differently each time. The
-closed-recipe rules refuse `repr`, an `!r` conversion and every set. They do not
-refuse text made from an object by `str`, `format` or a plain f-string field,
-since a gate cannot tell an object from a number there, so such a recipe is still
-a way for a leaf to build differently under one key; the store logs a second
-build of a key that gives another solid, and keeps the first.
+closed-recipe rules refuse `repr`, an `!r` or `!a` conversion, a `%r` or `%a`
+in any text a recipe writes, and a set by name, display or comprehension. They
+do not refuse text made from an object by `str`, `format`, `%s` or a plain
+f-string field, a format a recipe puts together as it runs, or a set made by an
+operator on a dict's keys or items, since a gate cannot tell an object from a
+number there; such a recipe is still a way for a leaf to build differently under
+one key. The store logs a second build of a key that gives another solid, and
+keeps the first.
 
 ## Item keys
 
@@ -258,7 +262,7 @@ whenever a member's does, to any depth, while a member's own `key` field stays i
 The closed-recipe rules are what a recipe has to pass to be built as a leaf.
 `leaf_key` applies the text rule, and `cadless.validation.validate_recipe` the
 rest a gate can check, on the worker before a leaf is built: the code gate, one
-canonical params literal, no `global` or `nonlocal`, and no `repr`, `!r` or set.
+canonical params literal, no `global` or `nonlocal`, and no repr or set as above.
 A leaf has to leave exactly one solid, which the worker checks once it has run.
 Keys assume what they require:
 

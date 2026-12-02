@@ -51,9 +51,7 @@ _stopped: str | None = None
 
 
 class RunRequest(BaseModel):
-    # A script, or a closure's kit: exactly one of the two.
-    code: str | None = None
-    items: ItemsBuild | None = None
+    code: str
     export_dir: str | None = None
     export_scale: float = 1.0  # authoring units -> mm, applied to exports only
     check_assembly: bool = False  # measure how a multi-part result's parts relate
@@ -64,12 +62,6 @@ class RunRequest(BaseModel):
     # before run_code saw it.
     check: Any = None
     kinds: Any = None
-
-    @model_validator(mode="after")
-    def _one_job(self) -> RunRequest:
-        if (self.code is None) == (self.items is None):
-            raise ValueError("a run is sent either code or items, and not both")
-        return self
 
 
 #: What a measurement request may carry beside the solids' bytes: their base64
@@ -83,8 +75,8 @@ _MEASURE_OVERHEAD = MAX_PARTS * 1024
 class _Bounded:
     """Refuse a request that can carry solids past the cap, reading no more of it than the cap.
 
-    A measurement, or a run, which may carry a closure's stored solids: one cap
-    for both, since each is solids sent with their parts.
+    A measurement, or a closure's build, which carries its stored solids: one
+    cap for both, since each is solids sent with their parts.
 
     The body is parsed whole before the route sees it, so a cap there would come
     after the memory was spent. A length it declares past the cap is refused
@@ -97,7 +89,7 @@ class _Bounded:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in ("/measure", "/run"):
+        if scope["type"] != "http" or scope["path"] not in ("/measure", "/items"):
             await self.app(scope, receive, send)
             return
         cap = Settings().worker_measure_max_bytes * 4 // 3 + _MEASURE_OVERHEAD
@@ -360,20 +352,6 @@ def _sent(req: BaseModel) -> dict:
 
 @app.post("/run")
 def run(req: RunRequest, request: Request) -> dict:
-    if req.items is not None:
-        return _guarded(
-            req.export_dir,
-            req.timeout,
-            request,
-            lambda export_dir, cfg, settle: build_items_locally(
-                req.items.model_dump(),
-                export_dir=export_dir,
-                check=req.check,
-                kinds=req.kinds,
-                config=cfg,
-                settle=settle,
-            ),
-        )
     return _guarded(
         req.export_dir,
         req.timeout,
@@ -443,15 +421,16 @@ class ItemSolid(BaseModel):
         return self
 
 
-class ItemsBuild(BaseModel):
+class ItemsRequest(BaseModel):
     """A closure, as the api flattened it: its distinct solids, and the parts that place them."""
 
     name: Annotated[str, Field(max_length=NAME_MAX)] = ""
     solids: Annotated[list[ItemSolid], Field(min_length=1, max_length=MAX_PARTS)]
     parts: Annotated[list[MeasuredPart], Field(min_length=1, max_length=MAX_PARTS)]
-
-
-RunRequest.model_rebuild()
+    export_dir: str | None = None
+    timeout: float | None = None
+    check: Any = None
+    kinds: Any = None
 
 
 @app.post("/measure")
@@ -476,5 +455,31 @@ def measure(req: MeasureRequest, request: Request) -> dict:
             check=req.check,
             kinds=req.kinds,
             config=cfg,
+        ),
+    )
+
+
+@app.post("/items")
+def items(req: ItemsRequest, request: Request) -> dict:
+    """Build a closure's kit: each leaf it sends as a recipe in a child of its own, then the whole.
+
+    Behind every guard a build is, with whatever each leaf's child left running
+    stopped before the next starts.
+    """
+    return _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg, settle: build_items_locally(
+            {
+                "name": req.name,
+                "solids": [solid.model_dump() for solid in req.solids],
+                "parts": [part.model_dump() for part in req.parts],
+            },
+            export_dir=export_dir,
+            check=req.check,
+            kinds=req.kinds,
+            config=cfg,
+            settle=settle,
         ),
     )

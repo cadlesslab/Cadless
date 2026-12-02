@@ -4,7 +4,7 @@ import asyncio
 import math
 
 import pytest
-from build123d import Box
+from build123d import Box, Location, Pos
 from fastapi import FastAPI
 from pydantic import BaseModel
 
@@ -12,7 +12,7 @@ from cadless import closure, worker
 from cadless.assembly_tree import bake
 from cadless.closure import ClosureRefused, Leaf, Members, Placement, build_closure, resolve
 from cadless.config import Settings
-from cadless.item_key import helpers_called, leaf_key, toolchain_identity
+from cadless.item_key import canonical_pose, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_bytes import decode_kit, encode
 from cadless.solid_store import Measured, SolidStore, Stored
 from cadless.store import Store
@@ -72,7 +72,7 @@ def test_two_labels_of_one_leaf_are_one_solid_and_other_params_another():
     assert [leaf.params for leaf in resolved.leaves] == [{"w": 3.0}, {"w": 4.0}]
 
 
-def test_a_closure_is_flattened_to_a_kit_that_reads_back_at_its_world_placements():
+def test_a_closure_is_flattened_to_a_kit_that_reads_back_placed_and_coloured():
     red = (1, 0, 0, 1)
     resolved = _resolve(
         {
@@ -96,6 +96,38 @@ def test_a_closure_is_flattened_to_a_kit_that_reads_back_at_its_world_placements
     assert [part["color"] for part in resolved.parts] == [None, [1.0, 0.0, 0.0, 1.0]]
     centres = sorted((round(s.center().X, 6), round(s.center().Y, 6)) for s in whole.solids())
     assert centres == [(0.0, 0.0), (10.0, 5.0)]
+
+
+#: Half the square root of two, as a pose's quaternion rounds it.
+_S = 0.707107
+
+
+def test_turns_down_the_tree_compose_in_order_for_a_leaf_off_its_centre():
+    # A quarter about z at the root, then a quarter about x beneath it: in the
+    # other order, or with a turn's rows read as columns, the leaf lands and
+    # lies otherwise.
+    resolved = _resolve(
+        {
+            "root": _placed(Placement("arm", "arm", (10, 0, 0, 0, 0, _S, _S))),
+            "arm": _placed(Placement("hand", "hand", (0, 5, 0, _S, 0, 0, _S))),
+            "hand": _placed(Placement("tip", "box", (0, 0, 2, *_HERE_Q))),
+            "box": Leaf(BOX),
+        }
+    )
+    off_centre = bake((Pos(1, 0, 0) * Box(3, 1, 2)).solids()[0], 1.0)
+    whole = decode_kit({"name": "", "solids": [encode(off_centre)], "parts": list(resolved.parts)})
+    world = Location((10, 0, 0), (0, 0, 90)) * Location((0, 5, 0), (90, 0, 0)) * Location((0, 0, 2))
+    expected = world * off_centre
+    turn = world.wrapped.Transformation().GetRotation()
+
+    [placed] = whole.solids()
+    assert tuple(placed.center()) == pytest.approx(tuple(expected.center()), abs=1e-4)
+    assert tuple(placed.bounding_box().size) == pytest.approx(
+        tuple(expected.bounding_box().size), abs=1e-4
+    )
+    assert resolved.instances[0]["pose"] == pytest.approx(
+        list(canonical_pose((*world.position, turn.X(), turn.Y(), turn.Z(), turn.W()))), abs=1e-5
+    )
 
 
 def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
@@ -141,7 +173,44 @@ def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
         (
             {"root": _placed(Placement("", "box")), "box": Leaf(BOX)},
             "root",
-            "whose name is not 1 to",
+            "a member of 'root' is named '', which no part reads back under",
+        ),
+        (
+            {"root": _placed(Placement("a  b", "box")), "box": Leaf(BOX)},
+            "root",
+            "is named 'a  b', which no part reads back under",
+        ),
+        (
+            {"root": _placed(Placement(" a", "box")), "box": Leaf(BOX)},
+            "root",
+            "is named ' a', which no part reads back under",
+        ),
+        (
+            {"root": _placed(Placement("\u200b", "box")), "box": Leaf(BOX)},
+            "root",
+            # The repr the message prints escapes a character no one sees.
+            "is named '\\u200b', which no part reads back under",
+        ),
+        ({"x" * 129: Leaf(BOX)}, "x" * 129, "the root is named"),
+        (
+            {"root": _placed(Placement("a", "box", color=(1, 0, 0))), "box": Leaf(BOX)},
+            "root",
+            "'a' in 'root': a colour is four numbers from 0 to 1",
+        ),
+        (
+            {"root": _placed(Placement("a", "box", color=(1.5, 0, 0, 1))), "box": Leaf(BOX)},
+            "root",
+            "'a' in 'root': a colour is four numbers from 0 to 1",
+        ),
+        (
+            {"root": _placed(Placement("a", "box", color="red")), "box": Leaf(BOX)},
+            "root",
+            "'a' in 'root': a colour is four numbers from 0 to 1",
+        ),
+        (
+            {"root": _placed(Placement("a", "box", (2e6, 0, 0, *_HERE_Q))), "box": Leaf(BOX)},
+            "root",
+            "'a' in 'root' is placed past 1e+06 mm from the origin",
         ),
         (
             {"root": _placed(Placement("a", "box", (0, 0, 0, 0, 0, 0, 0))), "box": Leaf(BOX)},
@@ -158,6 +227,11 @@ def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
             "root",
             "the leaf 'box' cannot be keyed",
         ),
+        (
+            {"root": _placed(Placement("a", "box")), "box": Leaf("params = {[1]: 2}\n")},
+            "root",
+            "the leaf 'box' cannot be keyed",
+        ),
     ],
     ids=[
         "no-root",
@@ -167,9 +241,18 @@ def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
         "empty",
         "two-of-one-name",
         "no-name",
+        "two-spaces",
+        "a-leading-space",
+        "only-a-zero-width-space",
+        "root-name-too-long",
+        "three-numbers-of-colour",
+        "colour-past-one",
+        "colour-not-numbers",
         "pose",
+        "too-far",
         "params-not-in-the-literal",
         "no-params-literal",
+        "a-params-literal-no-recipe-holds",
     ],
 )
 def test_a_closure_that_cannot_be_built_as_given_is_refused(items, root, said):
@@ -178,12 +261,22 @@ def test_a_closure_that_cannot_be_built_as_given_is_refused(items, root, said):
     assert said in str(refused.value)
 
 
-def test_more_parts_than_a_build_may_have_are_refused(monkeypatch):
+def test_a_members_item_of_more_placements_than_a_build_has_parts_is_refused_unread(monkeypatch):
+    # Refused before any placement is read: each would otherwise be, names and all.
     monkeypatch.setattr(closure, "MAX_PARTS", 1)
-    items = {"root": _placed(Placement("a", "box"), Placement("b", "box")), "box": Leaf(BOX)}
+    items = {"root": _placed(Placement("a", "gone"), Placement("b", "gone"))}
 
     with pytest.raises(ClosureRefused, match="more than 1 parts"):
         _resolve(items)
+
+
+def test_more_parts_down_the_tree_than_a_build_may_have_are_refused(monkeypatch):
+    monkeypatch.setattr(closure, "MAX_PARTS", 3)
+    pair = _placed(Placement("a", "box"), Placement("b", "box"))
+    items = {"root": _placed(Placement("x", "pair"), Placement("y", "pair")), "pair": pair}
+
+    with pytest.raises(ClosureRefused, match="more than 3 parts"):
+        _resolve(items | {"box": Leaf(BOX)})
 
 
 def test_members_deeper_than_a_build_may_nest_are_refused(monkeypatch):
@@ -293,9 +386,9 @@ def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
 
 def test_a_failing_leaf_is_named_by_key_and_every_other_built_is_stored(worker_up, store, tmp_path):
     items = {
-        "root": _placed(Placement("good", "box"), Placement("bad", "unclosed")),
+        "root": _placed(Placement("good", "box"), Placement("bad", "with_a_set")),
         "box": Leaf(BOX),
-        "unclosed": Leaf(BOX + "kept = {1, 2}\n"),
+        "with_a_set": Leaf(BOX + "kept = {1, 2}\n"),
     }
 
     result = _build(items, worker_up, store, tmp_path)
@@ -361,7 +454,7 @@ def test_a_worker_that_does_not_build_items_is_unavailable(data, store, tmp_path
         live.stop()
 
     assert result.unavailable
-    assert result.error.startswith("the worker does not build items")
+    assert result.error.startswith("the worker is of a release that cannot do this")
 
 
 def test_stored_solids_past_the_cap_are_refused_with_nothing_sent(
@@ -408,21 +501,25 @@ def test_recipes_that_take_a_closure_past_the_cap_are_refused_with_nothing_sent(
 
 
 def _worker_reports(monkeypatch, said, *, writes=True):
-    """``run_items`` stood in for: it writes leaf 0 and says ``said`` of the leaves."""
+    """``run_items`` stood in for: it writes a leaf for each solid sent and says ``said`` of them.
+
+    And one numbered past them, as nothing but a build that took staging would.
+    """
 
     def run_items(build, *, export_dir, **_):
         if writes:
             out = closure.Path(export_dir)
             out.mkdir(parents=True, exist_ok=True)
-            (out / "leaf_0.brep").write_bytes(b"its solid")
+            for n in [*range(len(build["solids"])), 9999]:
+                (out / f"leaf_{n}.brep").write_bytes(b"its solid")
         return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), solids=said(build))
 
     monkeypatch.setattr(closure, "run_items", run_items)
 
 
-def _one_box(data, store, tmp_path):
+def _one_box(data, store, tmp_path, items=None, timeout=None):
     cfg = Settings(worker_url="http://worker:9000", data_dir=data)
-    items = {"root": _placed(Placement("a", "box")), "box": Leaf(BOX)}
+    items = items or {"root": _placed(Placement("a", "box")), "box": Leaf(BOX)}
     return asyncio.run(
         build_closure(
             items,
@@ -431,12 +528,66 @@ def _one_box(data, store, tmp_path):
             solids=SolidStore.for_settings(cfg),
             export_dir=str(tmp_path / "out"),
             config=cfg,
+            timeout=timeout,
         )
     )
 
 
 def _built(build):
-    return [{"key": build["solids"][0]["key"], "hit": False, "error": None}]
+    return [{"key": solid["key"], "hit": False, "error": None} for solid in build["solids"]]
+
+
+def test_a_report_that_says_a_leaf_sent_as_a_recipe_was_held_is_not_taken_as_said(
+    data, store, tmp_path, monkeypatch
+):
+    _worker_reports(monkeypatch, lambda build: [{**_built(build)[0], "hit": True}])
+    monkeypatch.setattr(closure, "store_solid", pytest.fail)
+
+    result = _one_box(data, store, tmp_path)
+
+    assert result.solids[0]["error"] == "the worker did not say"
+
+
+def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
+    data, store, tmp_path, monkeypatch
+):
+    _worker_reports(monkeypatch, _built)
+    stored = []
+
+    async def slow(store, solids, alone, *, recipe, params, types):
+        await asyncio.sleep(0.3)
+        stored.append(params["w"])
+        return Stored(_key_of(recipe, params, types)[0], True, (), Measured(1.0, (1, 1, 1), True))
+
+    monkeypatch.setattr(closure, "store_solid", slow)
+    items = {
+        "root": _placed(Placement("a", "box"), Placement("b", "wider")),
+        "box": Leaf(BOX),
+        "wider": Leaf(BOX, {"w": 4.0}),
+    }
+
+    result = _one_box(data, store, tmp_path, items, timeout=0.2)
+
+    assert stored == [3.0]
+    assert [entry["error"] for entry in result.solids] == [
+        None,
+        "built, but the closure's clock ran out before it was stored",
+    ]
+
+
+def test_a_leaf_that_cannot_be_set_apart_to_store_is_named(data, store, tmp_path, monkeypatch):
+    _worker_reports(monkeypatch, _built)
+    monkeypatch.setattr(closure, "store_solid", pytest.fail)
+
+    def disk_full(built):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(closure, "_set_apart", disk_full)
+
+    result = _one_box(data, store, tmp_path)
+
+    assert result.ok
+    assert result.solids[0]["error"].startswith("built, but not stored: [Errno 28]")
 
 
 def test_a_report_that_is_not_of_the_leaves_sent_is_not_taken_as_said(

@@ -598,6 +598,15 @@ def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
     assert res.solids == leaves
 
 
+def test_what_a_worker_says_of_a_leaf_is_cut_short(monkeypatch, tmp_path):
+    said = {"key": "a" * 64, "hit": False, "error": "x" * 100_000}
+    _worker_writing(monkeypatch, {}, reply={"ok": False, "solids": [said]})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert 0 < len(res.solids[0]["error"]) <= 1000
+
+
 @pytest.mark.parametrize(
     "entry",
     [

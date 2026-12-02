@@ -36,7 +36,7 @@ from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.print_fit import _dimensions, _finite
-from cadless.staging import StagingRefused, open_run, remove_run, take_run
+from cadless.staging import StagingRefused, hold, open_run, read_file, remove_run, take_run
 
 
 @dataclass
@@ -186,7 +186,8 @@ def _leaves_reported(value: object) -> list[dict] | None:
     """The leaves a closure's build reports, each ``{"key", "hit", "error"}``, or ``None``.
 
     ``None`` for the whole list where any entry is not one: an entry read as
-    something else would put a leaf's outcome under another's key.
+    something else would put a leaf's outcome under another's key. What it
+    says of a leaf is cut short.
     """
     if not isinstance(value, list) or not 0 < len(value) <= MAX_PARTS:
         return None
@@ -199,8 +200,15 @@ def _leaves_reported(value: object) -> list[dict] | None:
             return None
         if error is not None and _text(error) is None:
             return None
-        read.append({"key": key, "hit": hit, "error": None if error is None else _text(error)})
+        read.append(
+            {"key": key, "hit": hit, "error": None if error is None else error[:_SAID_OF_A_LEAF]}
+        )
     return read
+
+
+#: How much of what a worker says of one leaf is kept: enough to name the fault,
+#: and no more of a reply's bytes than that for each of up to every part.
+_SAID_OF_A_LEAF = 1000
 
 
 def _amount(value: object) -> float | None:
@@ -423,8 +431,8 @@ def run_items(
     for the whole closure, the plain build clock where it is not given.
     ``check`` and ``kinds`` are read as :func:`run_code` reads them.
 
-    Only ever on a worker: with no worker address it answers unavailable, since
-    a closure's leaves run user code and nothing does beside the API.
+    Only ever on a worker: with no worker address it answers unavailable, as it
+    does where the worker is of a release that builds no closure.
     """
     cfg = config or settings
     if not cfg.worker_url:
@@ -439,7 +447,7 @@ def run_items(
     check, kinds = asked
     wall = cfg.exec_timeout_secs if wall is None else wall
     return _held_to_its_order(
-        _delegate("/run", _asked_of({"items": build}, check, kinds), export_dir, cfg, wall), check
+        _delegate("/items", _asked_of(build, check, kinds), export_dir, cfg, wall), check
     )
 
 
@@ -513,8 +521,10 @@ def build_items_locally(
     Each recipe is gated by the closed-recipe rules here, whoever sent it, then
     built as a script is, in a child of its own, one at a time, on what is left
     of the one clock ``config`` gives the whole build; ``settle`` is called after
-    each child, to stop whatever it left running before the next starts. A leaf
-    has to leave exactly one solid. When every leaf is had, the parts are put
+    each child, to stop whatever it left running before its solid is read or the
+    next starts. A leaf has to leave exactly one solid, and the leaves built no
+    more bytes than a measurement may send beside the stored solids sent with
+    them. When every leaf is had, the parts are put
     together in a child that runs no code, as a measurement's are, at scale 1:
     leaves are in millimetres. Each leaf built is then written into
     ``export_dir`` under :func:`~cadless.artifact_kinds.leaf_file`, for the api
@@ -534,6 +544,11 @@ def build_items_locally(
         return asked
     check, kinds = asked
     deadline = time.monotonic() + config.exec_timeout_secs
+    # What the leaves built may add to the kit: what a measurement may send,
+    # less the stored solids sent with them, base64 being a third larger.
+    room = config.worker_measure_max_bytes - sum(
+        len(solid["brep"]) * 3 // 4 for solid in build["solids"] if solid.get("recipe") is None
+    )
     sent, reported, built, ran_out = [], [], {}, False
     for n, solid in enumerate(build["solids"]):
         if solid.get("recipe") is None:
@@ -544,11 +559,12 @@ def build_items_locally(
         if left <= 0:
             made, ran_out = "the build's clock ran out before this leaf was reached", True
         else:
-            made, timed_out = _build_leaf(solid["recipe"], solid["params"], wall=left)
+            made, timed_out = _build_leaf(
+                solid["recipe"], solid["params"], wall=left, room=room, settle=settle
+            )
             ran_out = ran_out or timed_out
-            if settle is not None:
-                settle()
         if isinstance(made, bytes):
+            room -= len(made)
             built[n] = made
             sent.append(base64.b64encode(made).decode("ascii"))
         reported.append(
@@ -595,14 +611,24 @@ def build_items_locally(
 _LEAF_KIND = ("step",)
 
 
-def _build_leaf(recipe: str, params: dict, *, wall: float) -> tuple[bytes | str, bool]:
+def _build_leaf(
+    recipe: str,
+    params: dict,
+    *,
+    wall: float,
+    room: int,
+    settle: Callable[[], None] | None = None,
+) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
 
     Gated by the closed-recipe rules, its params written into its literal, run
     as a script is in a child of its own on the clock ``wall``, into a directory
     of its own that goes with it. The solid is the one the child leaves for the
     store: the part as the recipe placed it, unscaled, and only where the recipe
-    left exactly one.
+    left exactly one. It is read as a build's files are taken -- without
+    following a link, a plain file within ``room`` bytes -- and only once
+    ``settle`` has stopped whatever the child left running, which could
+    otherwise change it as it is read.
     """
     from cadless.params import apply_param_overrides  # noqa: PLC0415 - only a closure needs it
     from cadless.validation import validate_recipe  # noqa: PLC0415 - as above
@@ -619,15 +645,25 @@ def _build_leaf(recipe: str, params: dict, *, wall: float) -> tuple[bytes | str,
         with open(code_file, "w", encoding="utf-8") as fh:
             fh.write(code)
         os.mkdir(out)
-        ran = _run_child(
-            [code_file, out, "1.0", ""], wall=wall, check=None, kinds=_LEAF_KIND, tmp=tmp
-        )
+        try:
+            ran = _run_child(
+                [code_file, out, "1.0", ""], wall=wall, check=None, kinds=_LEAF_KIND, tmp=tmp
+            )
+        finally:
+            if settle is not None:
+                settle()
         if not ran.ok:
             return ran.error or "the leaf did not build", ran.timed_out
-        solid = Path(out) / SOLID_FILE
-        if not solid.is_file() or solid.is_symlink():
+        if SOLID_FILE not in os.listdir(out):
             return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
-        return solid.read_bytes(), False
+        try:
+            held = hold(Path(out))
+            try:
+                return read_file(held, SOLID_FILE, max(room, 0)), False
+            finally:
+                os.close(held)
+        except StagingRefused as refused:
+            return f"its solid cannot be sent with the closure: {refused}", False
 
 
 def _run_child(
@@ -758,7 +794,7 @@ _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
 #: The routes a worker of an earlier release does not have. Asked of one, it
 #: answers that it has no such route, which says nothing of the job: there is
 #: no worker here to do it. Every worker has ``/run``, so a build is not one.
-_LATER_ROUTES = frozenset({"/measure"})
+_LATER_ROUTES = frozenset({"/measure", "/items"})
 
 #: One gate per cap, shared by every build in this process, so the cap holds
 #: across threads, turns and requests rather than per settings snapshot.
@@ -1063,7 +1099,7 @@ def _ask_the_worker(
     )
     cutoffs: list[threading.Timer] = []
     try:
-        return _exchanged(req, route, cfg, wall, deadline, cutoffs, items="items" in body)
+        return _exchanged(req, route, cfg, wall, deadline, cutoffs)
     finally:
         for cutoff in cutoffs:
             cutoff.cancel()
@@ -1076,15 +1112,11 @@ def _exchanged(
     wall: float,
     deadline: float,
     cutoffs: list[threading.Timer],
-    *,
-    items: bool = False,
 ) -> tuple[ExecResult, bool]:
     """Send ``req`` for ``route`` and read the worker's answer, refusal or silence into a result.
 
     The route as asked rather than read off the request's address, which a
-    worker reached under a path of its own begins with that path. ``items``
-    where the request is a closure's: a worker of a release before items mode
-    refuses one as a body it cannot read, which says nothing of the closure.
+    worker reached under a path of its own begins with that path.
     """
     try:
         with _send(req, cfg, wall + _REPLY_GRACE_SECS, deadline, cutoffs) as resp:
@@ -1102,15 +1134,6 @@ def _exchanged(
                     ok=False,
                     unavailable=True,
                     error=f"the worker gave no answer: {exc}{_said(exc, deadline)}",
-                ),
-                False,
-            )
-        if exc.code == 422 and items:
-            return (
-                ExecResult(
-                    ok=False,
-                    unavailable=True,
-                    error=f"the worker does not build items: {exc}{_said(exc, deadline)}",
                 ),
                 False,
             )

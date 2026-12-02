@@ -19,14 +19,17 @@ import asyncio
 import base64
 import logging
 import math
+import os
 import shutil
 import tempfile
+import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from cadless.artifact_kinds import SOLID_FILE, leaf_file
-from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
+from cadless.artifact_kinds import SOLID_FILE, earlier_leaf, leaf_file
+from cadless.assembly_tree import FARTHEST, MAX_DEPTH, MAX_PARTS, NAME_MAX, readable
 from cadless.config import Settings, settings
 from cadless.item_key import ItemKeyError, canonical_pose, literal_types, typed_params
 from cadless.params import extract_params
@@ -114,9 +117,13 @@ def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Re
     Raises :class:`ClosureRefused`, naming what cannot be used: a root or a
     placement naming no item; a members item reaching itself, placing nothing,
     or placing two members under one name; an item the root does not reach; a
-    name that is not 1 to ``NAME_MAX`` characters; a pose ``canonical_pose``
-    refuses; more than ``MAX_PARTS`` parts or ``MAX_DEPTH`` levels of members;
-    and a leaf that cannot be keyed, by its label.
+    name a part would not read back under -- blank, past ``NAME_MAX``
+    characters, holding a character no name may, or spaced otherwise than one
+    space between words; a colour that is not four numbers from 0 to 1; a pose
+    ``canonical_pose`` refuses, or one placing a part past ``FARTHEST`` from
+    the origin; more than ``MAX_PARTS`` parts or ``MAX_DEPTH`` levels of
+    members; and a leaf that cannot be keyed, by its label. So nothing the
+    worker would refuse of the kit is sent.
     """
     if root not in items:
         raise ClosureRefused(f"the root {root!r} is no item of the closure")
@@ -126,6 +133,7 @@ def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Re
     if isinstance(item, Members):
         walk.members(root, item, path=(), ids=(), color=None, world=_HERE, within=(root,))
     elif isinstance(item, Leaf):
+        _check_name(root, "the root")
         walk.leaf(root, item, name=root, path=(), ids=(), color=None, world=_HERE)
     else:
         raise ClosureRefused(f"{root!r} is neither a leaf nor a members item")
@@ -159,13 +167,14 @@ class _Walk:
     def members(self, label, item, *, path, ids, color, world, within) -> None:
         if not item.placements:
             raise ClosureRefused(f"the members item {label!r} places nothing")
-        names = [placement.name for placement in item.placements]
-        for name in names:
-            if not isinstance(name, str) or not 0 < len(name) <= NAME_MAX:
-                raise ClosureRefused(
-                    f"{label!r} places a member whose name is not 1 to {NAME_MAX} characters"
-                )
-        twice = sorted({name for name in names if names.count(name) > 1})
+        # Each places a part at least, so more could never be sent.
+        if len(item.placements) > MAX_PARTS:
+            raise ClosureRefused(f"the closure places more than {MAX_PARTS} parts")
+        for placement in item.placements:
+            _check_name(placement.name, f"a member of {label!r}")
+        twice = sorted(
+            name for name, n in Counter(p.name for p in item.placements).items() if n > 1
+        )
         if twice:
             # Read back, two of one name would be one member.
             raise ClosureRefused(f"{label!r} places more than one member named {twice[0]!r}")
@@ -178,6 +187,14 @@ class _Walk:
             except ItemKeyError as refused:
                 raise ClosureRefused(f"{placement.name!r} in {label!r}: {refused}") from None
             placed = _composed(world, pose)
+            if not all(abs(at) <= FARTHEST for at in placed[0]):
+                raise ClosureRefused(
+                    f"{placement.name!r} in {label!r} is placed past {FARTHEST:g} mm from the origin"
+                )
+            if placement.color is not None and not _is_colour(placement.color):
+                raise ClosureRefused(
+                    f"{placement.name!r} in {label!r}: a colour is four numbers from 0 to 1"
+                )
             tint = placement.color if placement.color is not None else color
             self.reached.add(ref)
             child = self.items[ref]
@@ -236,14 +253,40 @@ class _Walk:
     def _key(self, label: str, item: Leaf) -> ResolvedLeaf:
         if not isinstance(item.recipe, str):
             raise ClosureRefused(f"the leaf {label!r} has no recipe")
-        literal = extract_params(item.recipe)
         try:
+            literal = extract_params(item.recipe)
             types = dict(item.types) if item.types is not None else literal_types(literal)
             params = typed_params({**literal, **item.params}, types)
             key, _ = self.key_of(item.recipe, params, types)
-        except ItemKeyError as refused:
+        # A params literal a recipe cannot hold -- a list for a name -- raises
+        # outside the key's own refusals, as do params or types of no mapping.
+        except (ItemKeyError, ValueError, TypeError) as refused:
             raise ClosureRefused(f"the leaf {label!r} cannot be keyed: {refused}") from None
         return ResolvedLeaf(key, label, item.recipe, params, types)
+
+
+def _check_name(name: object, what: str) -> None:
+    """Refuse ``name`` unless a part or group would read back under it as it is."""
+    if (
+        not isinstance(name, str)
+        or not 0 < len(name) <= NAME_MAX
+        or name != " ".join(name.split())
+        or not readable(name)
+    ):
+        raise ClosureRefused(
+            f"{what} is named {name!r}, which no part reads back under: a name is 1 to "
+            f"{NAME_MAX} characters, words one space apart, of characters a name may hold"
+        )
+
+
+def _is_colour(colour: object) -> bool:
+    return (
+        isinstance(colour, (tuple, list))
+        and len(colour) == 4
+        and all(
+            not isinstance(c, bool) and isinstance(c, (int, float)) and 0 <= c <= 1 for c in colour
+        )
+    )
 
 
 def _composed(world: _World, pose: tuple[float, ...]) -> _World:
@@ -303,7 +346,9 @@ async def build_closure(
     not built or not stored -- and :attr:`~cadless.worker.ExecResult.instances`
     each place one is put. Each leaf the worker built is stored with
     :func:`~cadless.solid_store.store_solid`; one that is not is named, and the
-    build stands. ``timeout`` is the clock for the whole closure.
+    build stands. ``timeout`` is the clock for the whole closure's build, and
+    storing what it built has a clock as long again; a leaf built but not
+    stored by then is named, and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, the closure
     is unavailable; with more bytes of stored solids and recipes to send than a
@@ -349,9 +394,13 @@ async def build_closure(
         ],
         "parts": list(resolved.parts),
     }
+    wall = cfg.exec_timeout_secs if timeout is None else timeout
     result = await asyncio.to_thread(
-        run_items, build, export_dir=export_dir, check=check, kinds=kinds, config=cfg, wall=timeout
+        run_items, build, export_dir=export_dir, check=check, kinds=kinds, config=cfg, wall=wall
     )
+    # Storing what was built is measured on the worker, a request a leaf, so it
+    # has a clock of its own, as long as the build's.
+    stores_until = time.monotonic() + wall
     reported = _reported(result, resolved, held)
     out = Path(export_dir)
     entries = []
@@ -364,13 +413,18 @@ async def build_closure(
                 entries.append(_entry(leaf.key, False, None, said or "the worker did not say"))
             elif reported[n]["error"] is not None:
                 entries.append(_entry(leaf.key, False, None, reported[n]["error"]))
+            elif time.monotonic() > stores_until:
+                said = "built, but the closure's clock ran out before it was stored"
+                entries.append(_entry(leaf.key, False, None, said))
             else:
                 measured, error = await _stored(store, solids, out / leaf_file(n), leaf)
                 entries.append(_entry(leaf.key, False, measured, error))
     finally:
-        # Not the build's files: each leaf is stored, or named as not stored.
-        for n in range(len(resolved.leaves)):
-            (out / leaf_file(n)).unlink(missing_ok=True)
+        # Not the build's files: each leaf is stored, or named as not stored, and
+        # one numbered past the closure's leaves is none of them.
+        for name in os.listdir(out) if out.is_dir() else ():
+            if earlier_leaf(name):
+                (out / name).unlink(missing_ok=True)
     return replace(result, solids=entries, instances=list(resolved.instances))
 
 
@@ -403,7 +457,11 @@ async def _stored(
     """Store the leaf the worker built at ``built``: what was measured of it, or why it was not."""
     if not built.is_file() or built.is_symlink():
         return None, "built, but not taken out of staging"
-    alone = await asyncio.to_thread(_set_apart, built)
+    try:
+        alone = await asyncio.to_thread(_set_apart, built)
+    except OSError as failed:
+        logger.warning("the leaf %s could not be set apart to store: %s", leaf.key, failed)
+        return None, f"built, but not stored: {failed}"
     try:
         kept = await store_solid(
             store, solids, alone, recipe=leaf.recipe, params=leaf.params, types=leaf.types

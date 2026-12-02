@@ -258,17 +258,18 @@ run_items(build, *, export_dir, check=None, kinds=None, config=None,
           wall=None) -> ExecResult
 ```
 
-**A closure's kit is built on the worker, leaf by leaf**, as `/run`'s `items`.
+**A closure's kit is built on the worker, leaf by leaf**, at `/items`.
 `build` is a kit whose solids are each either a stored leaf's bytes or a leaf's
 recipe and typed params, named by key; `cadless/closure.py` writes it and is
 what a caller uses. The worker gates each recipe with `validate_recipe`, builds
 each in a child of its own, one at a time on `wall` for the whole closure,
-stopping whatever each left running before the next, and refuses a leaf that is
-not exactly one solid. With every leaf had, it puts the kit together as a
-measurement does, at scale 1, and writes each leaf it built into the run as
-`leaf_<n>.brep`, which staging takes outside the file count. Like
-`measure_solids` it answers unavailable with no worker, and so does a worker
-that answers a closure with a 422, which is one of an earlier release.
+stopping whatever each left running before its solid is read or the next
+starts, and refuses a leaf that is not exactly one solid, or whose solid would
+take the kit past what a measurement may send. With every leaf had, it puts the
+kit together as a measurement does, at scale 1, and writes each leaf it built
+into the run as `leaf_<n>.brep`, which staging takes outside the file count.
+Like `measure_solids` it answers unavailable with no worker, and so does a
+worker of a release without the route. What it reports of a leaf is cut short.
 
 ## Adding an export format
 

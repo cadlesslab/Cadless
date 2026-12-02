@@ -2,6 +2,7 @@
 
 import base64
 import time
+from pathlib import Path
 
 import pytest
 from build123d import Box
@@ -59,7 +60,7 @@ def _run(staging, solids, **body):
     run_dir = open_run(staging)
     items = {"name": "", "solids": solids, "parts": _parts(len(solids))}
     with TestClient(service.app) as client:
-        reply = client.post("/run", json={"items": items, "export_dir": str(run_dir), **body})
+        reply = client.post("/items", json={**items, "export_dir": str(run_dir), **body})
     return reply, run_dir
 
 
@@ -95,8 +96,8 @@ def test_a_closure_whose_leaves_are_all_stored_starts_no_leaf_child(staging, mon
 
 def test_a_recipe_the_closed_recipe_rules_refuse_fails_its_leaf_alone(staging):
     # A set, which the code gate lets a script make: only a recipe may not.
-    unclosed = _RECIPE + "kept = {1, 2}\n"
-    reply, run_dir = _run(staging, [_to_build("c" * 64, unclosed), _to_build()])
+    with_a_set = _RECIPE + "kept = {1, 2}\n"
+    reply, run_dir = _run(staging, [_to_build("c" * 64, with_a_set), _to_build()])
 
     result = reply.json()
     assert not result["ok"]
@@ -130,7 +131,7 @@ def test_params_its_literal_does_not_hold_fail_the_leaf_before_it_runs(tmp_path,
 
 
 def _fake_leaves(monkeypatch, seen, *, takes=0.0):
-    def built(recipe, params, *, wall):
+    def built(recipe, params, *, wall, **_):
         seen.append(("built", params["w"]))
         time.sleep(takes)
         return b"its solid", False
@@ -139,23 +140,86 @@ def _fake_leaves(monkeypatch, seen, *, takes=0.0):
     monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: pytest.fail("put together"))
 
 
-def test_each_leaf_child_is_settled_before_the_next_starts(tmp_path, monkeypatch):
-    seen = []
-    _fake_leaves(monkeypatch, seen)
-    solids = [_to_build(params={"w": 1.0}), _stored(), _to_build("c" * 64, params={"w": 2.0})]
-    build = {"name": "", "solids": solids, "parts": _parts(3)}
+def _children_leaving(monkeypatch, seen, solid=b"as the child left it"):
+    """Each leaf's child stood in for: it leaves ``solid`` where the child leaves its solid."""
+
+    def child(args, **_):
+        seen.append("child")
+        out = Path(args[1])
+        if isinstance(solid, Path):
+            (out / "solid.brep").symlink_to(solid)
+        else:
+            (out / "solid.brep").write_bytes(solid)
+        seen.append(out)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), part_count=1)
+
+    monkeypatch.setattr(worker, "_run_child", child)
     monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: worker.ExecResult(ok=True))
 
-    build_items_locally(
-        build,
+
+def _build(tmp_path, solids, settle=None, **config):
+    return build_items_locally(
+        {"name": "", "solids": solids, "parts": _parts(len(solids))},
         export_dir=str(tmp_path),
         check=None,
         kinds=None,
-        config=Settings(worker_url=""),
-        settle=lambda: seen.append("settled"),
+        config=Settings(worker_url="", **config),
+        settle=settle,
     )
 
-    assert seen == [("built", 1.0), "settled", ("built", 2.0), "settled"]
+
+def test_each_leaf_child_is_settled_before_the_next_starts(tmp_path, monkeypatch):
+    seen = []
+    _children_leaving(monkeypatch, seen)
+    solids = [_to_build(params={"w": 1.0}), _stored(), _to_build("c" * 64, params={"w": 2.0})]
+
+    _build(tmp_path, solids, settle=lambda: seen.append("settled"))
+
+    assert [step for step in seen if isinstance(step, str)] == [
+        "child",
+        "settled",
+        "child",
+        "settled",
+    ]
+
+
+def test_a_leaf_s_solid_is_read_once_its_child_is_settled(tmp_path, monkeypatch):
+    # Whatever the child left running can change the file until it is stopped.
+    seen = []
+    _children_leaving(monkeypatch, seen)
+
+    def settle():
+        (seen[-1] / "solid.brep").write_bytes(b"as it stood once settled")
+
+    _build(tmp_path, [_to_build()], settle=settle)
+
+    assert (tmp_path / "leaf_0.brep").read_bytes() == b"as it stood once settled"
+
+
+def test_leaves_past_what_the_closure_may_send_are_refused(tmp_path, monkeypatch):
+    # Room for the stored solid and one built leaf of nine bytes, and no more.
+    stored = _stored()
+    room = len(stored["brep"]) * 3 // 4 + len(b"nine byte")
+    _children_leaving(monkeypatch, [], solid=b"nine byte")
+
+    result = _build(
+        tmp_path,
+        [stored, _to_build(), _to_build("c" * 64, params={"w": 5.0})],
+        worker_measure_max_bytes=room,
+    )
+
+    assert [entry["error"] is None for entry in result.solids] == [True, True, False]
+    assert result.solids[2]["error"].startswith("its solid cannot be sent with the closure")
+
+
+def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch):
+    elsewhere = tmp_path / "elsewhere.brep"
+    elsewhere.write_bytes(b"not the leaf's")
+    _children_leaving(monkeypatch, [], solid=elsewhere)
+
+    result = _build(tmp_path / "out", [_to_build()])
+
+    assert result.solids[0]["error"].startswith("its solid cannot be sent with the closure")
 
 
 def test_leaves_the_clock_does_not_reach_are_named_and_the_build_timed_out(tmp_path, monkeypatch):
@@ -196,24 +260,29 @@ def test_a_leaf_file_already_there_is_not_written_over(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "body",
     [
-        {"code": "result = 1", "items": {"solids": [_stored()], "parts": _parts(1)}},
-        {},
-        {"items": {"solids": [{**_stored(), "recipe": _RECIPE}], "parts": _parts(1)}},
-        {"items": {"solids": [{**_stored(), "key": "A" * 64}], "parts": _parts(1)}},
+        {"solids": [], "parts": _parts(1)},
+        {"solids": [{**_stored(), "recipe": _RECIPE}], "parts": _parts(1)},
+        {"solids": [{"key": "a" * 64}], "parts": _parts(1)},
+        {"solids": [{**_stored(), "key": "A" * 64}], "parts": _parts(1)},
     ],
-    ids=["code and items", "neither", "bytes and a recipe", "a key not in lowercase hex"],
+    ids=[
+        "no solids",
+        "bytes and a recipe",
+        "neither bytes nor a recipe",
+        "a key not lowercase hex",
+    ],
 )
-def test_a_run_that_is_not_one_job_is_refused_before_it_starts(staging, body):
+def test_a_closure_request_that_does_not_read_is_refused_before_it_starts(staging, body):
     with TestClient(service.app) as client:
-        reply = client.post("/run", json=body)
+        reply = client.post("/items", json=body)
     assert reply.status_code == 422
 
 
-def test_a_run_past_the_cap_on_solids_is_refused_unread(staging, monkeypatch):
+def test_a_closure_request_past_the_cap_on_solids_is_refused(staging, monkeypatch):
     monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "3")
     cap = 3 * 4 // 3 + service._MEASURE_OVERHEAD
     with TestClient(service.app) as client:
-        reply = client.post("/run", json={"code": "x" * cap})
+        reply = client.post("/items", json={"name": "x" * cap})
     assert reply.status_code == 413
 
 
@@ -224,8 +293,7 @@ def test_the_service_settles_each_leaf_child_and_the_build(staging, monkeypatch)
     monkeypatch.setattr(reaper, "take_charge", lambda: None)
     monkeypatch.setattr(reaper, "running", frozenset)
     monkeypatch.setattr(reaper, "stop_all_since", lambda before: stops.append(before))
-    monkeypatch.setattr(worker, "_build_leaf", lambda *a, **k: (b"its solid", False))
-    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: worker.ExecResult(ok=True))
+    _children_leaving(monkeypatch, [])
 
     reply, _ = _run(staging, [_to_build(), _stored(), _to_build("c" * 64)])
 

@@ -351,11 +351,22 @@ def test_a_recipe_declares_no_global_or_nonlocal_name(code):
 
 @pytest.mark.parametrize(
     "line",
-    ["tag = repr(Box)", "tag = f'{Box!r}'"],
-    ids=["repr", "!r conversion"],
+    [
+        "tag = repr(Box)",
+        "tag = f'{Box!r}'",
+        "tag = f'{Box!a}'",
+        "tag = '%r' % (Box,)",
+        "form = 'at %(where)-8a'\ntag = form % {'where': Box}",
+    ],
+    ids=["repr", "!r conversion", "!a conversion", "%r", "%a with a key and a width"],
 )
 def test_a_recipe_takes_no_object_s_repr(line):
     assert _recipe_refused_for(_CLOSED + line + "\n", "an object's repr is not allowed in a recipe")
+
+
+@pytest.mark.parametrize("line", ["tag = '%s %d%%' % ('w', 3)", "tag = f'{Box}'"])
+def test_text_that_writes_no_repr_is_still_a_recipe_s_to_write(line):
+    assert validate_recipe(_CLOSED + line + "\n")
 
 
 @pytest.mark.parametrize(
