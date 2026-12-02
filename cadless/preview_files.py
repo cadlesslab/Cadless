@@ -4,9 +4,11 @@ ADR-0011 rule 2: a package's own files are shown only as a preview, after a
 format check and under a size cap. They are a stranger's bytes handed to a
 browser, so the check accepts only the shape this engine itself writes and
 refuses the rest, rather than trying to recognise what is dangerous: a GLB with
-no images, no extensions and no external references, whose accessors read no
-more than its one binary chunk holds and whose nodes and draws are bounded, so
-what a viewer builds is bounded by the file; a still PNG of bounded sides. The
+no images, no extensions, no animation or morph targets and no external
+references, whose accessors read no more than its one binary chunk holds and
+whose nodes, draw calls and vertices drawn are bounded by its size, so those a
+viewer builds and processes are bounded by the file -- though not the pixels
+each triangle covers; a still PNG of bounded sides. The
 check itself runs in the API process, so what it parses is bounded as well.
 Each check reads from an open file, so the bytes judged are the bytes then
 served from it.
@@ -40,13 +42,29 @@ GLB_JSON_MOST_VALUES = 200_000
 GLB_MOST_NODES = 20_000
 GLB_MOST_DRAWS = 20_000
 
-#: How many vertices all the draws together may ask a viewer to process each
-#: frame, an index read counting as one. The accessor bound holds a mesh drawn
-#: once to the file's bytes, but every node naming a mesh draws it again, so a
-#: few bytes of nodes multiply it. This is what the largest preview file holds
-#: as four-byte indices, so drawing one mesh from many nodes buys no more than
-#: a larger file would.
+#: How many vertices a file's draws may ask a viewer to process each frame, an
+#: index read counting as one. The accessor bound holds a mesh drawn once to the
+#: file's bytes, but every node naming a mesh draws it again, so a few bytes of
+#: nodes multiply it. This is what the largest preview file holds as four-byte
+#: indices, so drawing one mesh from many nodes buys no more than a larger file
+#: would.
 GLB_MOST_DRAWN = PREVIEW_FILE_MOST_BYTES // 4
+
+#: And at most one node, one draw and one vertex drawn for each this many of the
+#: file's bytes. A view draws every file of a version at once, so a file asking
+#: more than its size would leave the version's byte cap bounding nothing of
+#: what they cost together.
+GLB_BYTES_PER_NODE = 64
+GLB_BYTES_PER_DRAW = 128
+GLB_BYTES_PER_DRAWN = 4
+
+#: How deep a GLB's nodes may nest. A viewer walks the tree by recursion, once
+#: as it loads and again every frame, so a chain deep enough runs out its stack.
+GLB_MOST_DEPTH = 64
+
+#: The longest key or string a GLB's JSON may hold. A name or key on a mesh
+#: many nodes draw is copied, or joined into another string, once for each.
+GLB_MOST_TEXT = 256
 
 #: How many chunks a picture may have. Each costs a read to check, and a
 #: picture needs a header, its data and an end.
@@ -67,11 +85,28 @@ _TYPE_COMPONENTS = {
     "MAT4": 16,
 }
 # Top-level arrays the engine never writes. Each is a way to make a viewer
-# fetch or decode something other than the geometry in the file.
-_ABSENT = ("images", "textures", "samplers", "extensionsUsed", "extensionsRequired")
-# Keys refused at any depth: an external reference, and an extension object a
-# viewer may act on whether or not the file declares it.
-_NOWHERE = frozenset({"uri", "extensions"})
+# fetch or decode something other than the geometry in the file, or work every
+# frame beyond drawing it.
+_ABSENT = (
+    "images",
+    "textures",
+    "samplers",
+    "extensionsUsed",
+    "extensionsRequired",
+    "animations",
+    "skins",
+)
+# Keys refused at any depth: an external reference, an extension object a viewer
+# may act on whether or not the file declares it, morph targets and their
+# weights, which a viewer blends into every vertex every frame, and extras,
+# which a viewer copies onto every object built from what carries them.
+_NOWHERE = frozenset({"uri", "extensions", "targets", "weights", "extras"})
+# The one primitive mode the engine writes, and the default: a viewer rewrites a
+# strip or a fan into a larger list of triangles than its count says.
+_TRIANGLES = 4
+# The attributes the engine writes. A viewer copies and welds each attribute a
+# primitive names, so one accessor named many ways would cost it once a name.
+_ATTRIBUTES = frozenset({"POSITION", "NORMAL"})
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # Bit depths each PNG colour type allows.
@@ -107,7 +142,7 @@ def check_glb(fh: BinaryIO, size: int) -> None:
     bin_length, bin_type = struct.unpack("<II", bin_head)
     if bin_type != _CHUNK_BIN or 28 + json_length + bin_length != size:
         raise PreviewRefused("it is not one JSON chunk followed by one binary chunk")
-    _check_document(document, bin_length)
+    _check_document(document, bin_length, size)
 
 
 def _parse(raw: bytes) -> object:
@@ -141,15 +176,19 @@ def _parse(raw: bytes) -> object:
         raise PreviewRefused("its JSON chunk is not JSON") from exc
 
 
-def _check_document(document: object, bin_length: int) -> None:
+def _check_document(document: object, bin_length: int, size: int) -> None:
     if not isinstance(document, dict):
         raise PreviewRefused("its JSON is not a glTF document")
     for key in _ABSENT:
         if document.get(key):
             raise PreviewRefused(f"it has {key}, which this engine never writes")
-    for key in _keys(document):
-        if key in _NOWHERE:
-            raise PreviewRefused(f"it has {key!r}, which this engine never writes")
+    for text, is_key in _texts(document):
+        if len(text) > GLB_MOST_TEXT:
+            raise PreviewRefused(
+                f"it has a name or key of {len(text)} characters, more than {GLB_MOST_TEXT}"
+            )
+        if is_key and text in _NOWHERE:
+            raise PreviewRefused(f"it has {text!r}, which this engine never writes")
     buffers = _list(document, "buffers")
     if len(buffers) != 1:
         raise PreviewRefused("it does not have exactly one buffer")
@@ -157,6 +196,10 @@ def _check_document(document: object, bin_length: int) -> None:
     if buffer_length > bin_length:
         raise PreviewRefused("its buffer is longer than its binary chunk")
     views = _list(document, "bufferViews")
+    # A viewer copies each view whole, so views laid over the same bytes would
+    # cost it more than the buffer holds; the engine lays its views end to end.
+    if sum(_whole(view, "byteLength") for view in views) > buffer_length:
+        raise PreviewRefused("its buffer views hold more than its buffer")
     for view in views:
         if _whole(view, "buffer") != 0:
             raise PreviewRefused("a buffer view names a buffer it does not have")
@@ -170,8 +213,8 @@ def _check_document(document: object, bin_length: int) -> None:
     # same bytes would cost it far more than the file holds.
     if sum(_check_accessor(accessor, views) for accessor in accessors) > bin_length:
         raise PreviewRefused("its accessors read more than its binary chunk holds")
-    _check_nodes(document)
-    _check_draws(document, accessors)
+    _check_nodes(document, size)
+    _check_draws(document, accessors, size)
 
 
 def _check_accessor(accessor: dict, views: list) -> int:
@@ -192,21 +235,27 @@ def _check_accessor(accessor: dict, views: list) -> int:
     view = views[view_index]
     element = component * components
     stride = view.get("byteStride") or element
+    # Interleaved, a view is built once for each accessor reading it, each the
+    # whole stride long: refused, as the engine writes each attribute apart.
+    if stride != element:
+        raise PreviewRefused("an accessor reads a buffer view interleaved with others")
     end = _whole(accessor, "byteOffset", 0) + stride * (count - 1) + element
     if end > _whole(view, "byteLength"):
         raise PreviewRefused("an accessor runs past its buffer view")
     return count * element
 
 
-def _check_nodes(document: dict) -> None:
-    """Nodes form a forest: a viewer walking a cycle never comes back.
+def _check_nodes(document: dict, size: int) -> None:
+    """Nodes form a forest no deeper than :data:`GLB_MOST_DEPTH`: a viewer
+    walking a cycle never comes back.
 
     With no node given two parents, a node no walk down from the roots reaches
     is on a cycle or hangs off one; the walk visits each node at most once.
     """
     nodes = _list(document, "nodes")
-    if len(nodes) > GLB_MOST_NODES:
-        raise PreviewRefused(f"it has {len(nodes)} nodes, more than {GLB_MOST_NODES}")
+    most = _most(GLB_MOST_NODES, size, GLB_BYTES_PER_NODE)
+    if len(nodes) > most:
+        raise PreviewRefused(f"it has {len(nodes)} nodes, more than {most}")
     children = [_ints(node, "children", len(nodes)) for node in nodes]
     parented: set[int] = set()
     for kids in children:
@@ -214,26 +263,32 @@ def _check_nodes(document: dict) -> None:
             if child in parented:
                 raise PreviewRefused("its nodes are not a tree")
             parented.add(child)
-    stack = [index for index in range(len(nodes)) if index not in parented]
+    stack = [(index, 1) for index in range(len(nodes)) if index not in parented]
     reached = 0
     while stack:
+        index, depth = stack.pop()
+        if depth > GLB_MOST_DEPTH:
+            raise PreviewRefused(f"its nodes nest more than {GLB_MOST_DEPTH} deep")
         reached += 1
-        stack.extend(children[stack.pop()])
+        stack.extend((child, depth + 1) for child in children[index])
     if reached != len(nodes):
         raise PreviewRefused("its nodes are not a tree")
     scenes = _list(document, "scenes")
     if len(scenes) > 1:
         raise PreviewRefused("it has more than the one scene this engine writes")
     for scene in scenes:
-        _ints(scene, "nodes", len(nodes))
+        # A viewer takes a root out and puts it back for each time it is named.
+        roots = _ints(scene, "nodes", len(nodes))
+        if len(set(roots)) != len(roots):
+            raise PreviewRefused("its scene names a node twice")
 
 
-def _check_draws(document: dict, accessors: list) -> None:
+def _check_draws(document: dict, accessors: list, size: int) -> None:
     """Every primitive reads accessors the file has, and the draws are bounded.
 
     Both what is drawn and how often: the primitives drawn, and the vertices
-    they process, an indexed primitive by its indices and any other by its
-    attributes.
+    they process, an indexed primitive by its indices or its vertices,
+    whichever are more, and any other by its vertices.
     """
     meshes = _list(document, "meshes")
     primitives = []
@@ -248,12 +303,21 @@ def _check_draws(document: dict, accessors: list) -> None:
             attributes = primitive.get("attributes")
             if not isinstance(attributes, dict) or not attributes:
                 raise PreviewRefused("a primitive has no attributes")
+            if primitive.get("mode", _TRIANGLES) != _TRIANGLES:
+                raise PreviewRefused("a primitive draws other than triangles")
+            unwritten = sorted(attributes.keys() - _ATTRIBUTES)
+            if unwritten:
+                raise PreviewRefused(
+                    f"a primitive has attribute {unwritten[0]!r}, which this engine never writes"
+                )
             read = [_index(a, len(accessors), "accessors") for a in attributes.values()]
+            # Indexed, by its indices or its vertices, whichever are more: a
+            # viewer works through every vertex a mesh holds, however few are drawn.
+            counted = max(accessors[a]["count"] for a in read)
             if "indices" in primitive:
                 indices = _index(primitive["indices"], len(accessors), "accessors")
-                mesh_vertices += accessors[indices]["count"]
-            else:
-                mesh_vertices += max(accessors[a]["count"] for a in read)
+                counted = max(counted, accessors[indices]["count"])
+            mesh_vertices += counted
         vertices.append(mesh_vertices)
     draws = 0
     drawn_vertices = 0
@@ -262,22 +326,33 @@ def _check_draws(document: dict, accessors: list) -> None:
             mesh = _index(node["mesh"], len(meshes), "meshes")
             draws += primitives[mesh]
             drawn_vertices += vertices[mesh]
-    if draws > GLB_MOST_DRAWS:
-        raise PreviewRefused(f"it draws {draws} primitives, more than {GLB_MOST_DRAWS}")
-    if drawn_vertices > GLB_MOST_DRAWN:
-        raise PreviewRefused(f"it draws {drawn_vertices} vertices, more than {GLB_MOST_DRAWN}")
+    most = _most(GLB_MOST_DRAWS, size, GLB_BYTES_PER_DRAW)
+    if draws > most:
+        raise PreviewRefused(f"it draws {draws} primitives, more than {most}")
+    most = _most(GLB_MOST_DRAWN, size, GLB_BYTES_PER_DRAWN)
+    if drawn_vertices > most:
+        raise PreviewRefused(f"it draws {drawn_vertices} vertices, more than {most}")
 
 
-def _keys(value: object) -> Iterator[str]:
-    """Every key in a parsed JSON value, at every depth, without recursion."""
+def _most(cap: int, size: int, per: int) -> int:
+    """``cap``, or one for each ``per`` of a file's ``size`` bytes where that is fewer."""
+    return min(cap, size // per)
+
+
+def _texts(value: object) -> Iterator[tuple[str, bool]]:
+    """Every key and string in a parsed JSON value, at every depth, without
+    recursion, each with whether it is a key."""
     stack = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            yield from item
-            stack.extend(item.values())
+            for key, held in item.items():
+                yield key, True
+                stack.append(held)
         elif isinstance(item, list):
             stack.extend(item)
+        elif isinstance(item, str):
+            yield item, False
 
 
 def _list(owner: dict, key: str) -> list:

@@ -73,6 +73,53 @@ def test_a_glb_from_a_real_build_is_served(tmp_path):
             "not a tree",
         ),
         (glb(gltf(scenes=[{"nodes": [5]}])), "names nodes"),
+        # Each a way to make a viewer work every frame beyond drawing what it holds.
+        (
+            glb(
+                gltf(
+                    meshes=[
+                        {
+                            "primitives": [
+                                {"attributes": {"POSITION": 0}, "targets": [{"POSITION": 0}]}
+                            ]
+                        }
+                    ]
+                )
+            ),
+            "'targets'",
+        ),
+        (
+            glb(gltf(meshes=[{"primitives": [{"attributes": {"POSITION": 0}}], "weights": [1.0]}])),
+            "'weights'",
+        ),
+        (glb(gltf(animations=[{"channels": [], "samplers": []}])), "has animations"),
+        (glb(gltf(skins=[{"joints": [0]}])), "has skins"),
+        (
+            glb(gltf(meshes=[{"primitives": [{"attributes": {"POSITION": 0}}], "extras": {}}])),
+            "'extras'",
+        ),
+        (
+            glb(gltf(meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "mode": 5}]}])),
+            "other than triangles",
+        ),
+        (
+            glb(
+                gltf(
+                    bufferViews=[
+                        {"buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": 24}
+                    ],
+                    accessors=[
+                        {"bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3"}
+                    ],
+                )
+            ),
+            "interleaved",
+        ),
+        (
+            glb(gltf(meshes=[{"primitives": [{"attributes": {"POSITION": 0, "_X": 0}}]}])),
+            "attribute '_X'",
+        ),
+        (glb(gltf(scenes=[{"nodes": [0, 0]}])), "names a node twice"),
     ],
     ids=[
         "short",
@@ -91,6 +138,15 @@ def test_a_glb_from_a_real_build_is_served(tmp_path):
         "node-own-child",
         "node-two-parents",
         "scene-node-missing",
+        "morph-targets",
+        "morph-weights",
+        "animations",
+        "skins",
+        "extras",
+        "triangle-strip",
+        "interleaved",
+        "attribute-not-written",
+        "scene-node-twice",
     ],
 )
 def test_a_glb_the_engine_would_not_write_is_refused(data, reason):
@@ -217,6 +273,143 @@ def test_an_indexed_primitive_is_counted_by_its_indices(monkeypatch):
         _glb_ok(glb(document, binary=bytes(48)))
 
 
+@pytest.mark.parametrize("indexed", [False, True], ids=["by-attributes", "by-indices"])
+def test_a_mesh_s_primitives_are_counted_together(monkeypatch, indexed):
+    """A mesh draws every one of its primitives."""
+    monkeypatch.setattr(preview_files, "GLB_MOST_DRAWN", 5)
+    primitive = {"attributes": {"POSITION": 0}, "mode": 4}
+    document = gltf(meshes=[{"primitives": [primitive, primitive]}])
+    binary = bytes(36)
+    if indexed:
+        primitive["indices"] = 1
+        document = gltf(
+            buffers=[{"byteLength": 39}],
+            bufferViews=[
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 3, "target": 34963},
+            ],
+            accessors=[
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5121, "count": 3, "type": "SCALAR"},
+            ],
+            meshes=[{"primitives": [primitive, primitive]}],
+        )
+        binary = bytes(39)
+
+    with pytest.raises(PreviewRefused, match="draws 6 vertices, more than 5"):
+        _glb_ok(glb(document, binary=binary))
+
+
+def test_an_indexed_primitive_is_counted_by_its_vertices_where_they_are_more(monkeypatch):
+    """A viewer works through every vertex a mesh holds, whatever few indices draw."""
+    monkeypatch.setattr(preview_files, "GLB_MOST_DRAWN", 5)
+    document = gltf(
+        buffers=[{"byteLength": 75}],
+        bufferViews=[
+            {"buffer": 0, "byteOffset": 0, "byteLength": 72, "target": 34962},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 3, "target": 34963},
+        ],
+        accessors=[
+            {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 3, "type": "SCALAR"},
+        ],
+        meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
+    )
+
+    with pytest.raises(PreviewRefused, match="draws 6 vertices, more than 5"):
+        _glb_ok(glb(document, binary=bytes(75)))
+
+
+def test_buffer_views_holding_more_than_their_buffer_are_refused():
+    """A viewer copies each view whole, so views laid over the same bytes multiply them."""
+    views = [{"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962}] * 2
+
+    with pytest.raises(PreviewRefused, match="buffer views hold more than its buffer"):
+        _glb_ok(glb(gltf(bufferViews=views)))
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        gltf(nodes=[{"mesh": 0, "name": "n" * 257}]),
+        gltf(meshes=[{"primitives": [{"attributes": {"P" * 257: 0}, "mode": 4}]}]),
+    ],
+    ids=["string", "key"],
+)
+def test_a_glb_with_a_name_or_key_past_the_cap_is_refused(document):
+    """A name a mesh shares is copied once for every node that draws it."""
+    with pytest.raises(PreviewRefused, match="257 characters, more than 256"):
+        _glb_ok(glb(document))
+
+
+def _chain(levels: int) -> bytes:
+    """Nodes each the one child of the last, ``levels`` deep, in a file large enough for them."""
+    nodes = [{"children": [index + 1]} for index in range(levels - 1)] + [{"mesh": 0}]
+    return glb(gltf(nodes=nodes), binary=bytes(64 * levels + 36))
+
+
+def test_nodes_nested_deeper_than_the_cap_are_refused():
+    """A viewer walks the tree by recursion, so a deep enough chain runs out its stack."""
+    _glb_ok(_chain(64))
+
+    with pytest.raises(PreviewRefused, match="nest more than 64 deep"):
+        _glb_ok(_chain(65))
+
+
+def test_a_name_that_is_a_refused_key_is_taken():
+    """Only keys are refused by name: a part may be called anything."""
+    _glb_ok(glb(gltf(nodes=[{"mesh": 0, "name": "weights"}])))
+
+
+def test_a_glb_with_names_at_the_cap_is_taken():
+    _glb_ok(glb(gltf(nodes=[{"mesh": 0, "name": "n" * 256}])))
+
+
+def _indexed(indices: int) -> bytes:
+    """Three positions, drawn by ``indices`` one-byte indices."""
+    document = gltf(
+        buffers=[{"byteLength": 36 + indices}],
+        bufferViews=[
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+            {"buffer": 0, "byteOffset": 36, "byteLength": indices, "target": 34963},
+        ],
+        accessors=[
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": indices, "type": "SCALAR"},
+        ],
+        meshes=[{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
+    )
+    return glb(document, binary=bytes(36 + indices))
+
+
+def test_a_glb_of_more_nodes_than_its_bytes_allow_is_refused():
+    """Bounded by the file's size, a version's byte cap bounds what all its files build."""
+    data = glb(gltf(nodes=[{} for _ in range(40)]))
+    assert len(data) // 64 < 40 < preview_files.GLB_MOST_NODES
+
+    with pytest.raises(PreviewRefused, match="40 nodes, more than"):
+        _glb_ok(data)
+
+
+def test_a_glb_of_more_draws_than_its_bytes_allow_is_refused():
+    primitive = {"attributes": {"POSITION": 0}, "mode": 4}
+    data = glb(gltf(meshes=[{"primitives": [primitive] * 40}]))
+    assert len(data) // 128 < 40 < preview_files.GLB_MOST_DRAWS
+
+    with pytest.raises(PreviewRefused, match="draws 40 primitives, more than"):
+        _glb_ok(data)
+
+
+def test_a_glb_drawing_more_than_its_bytes_allow_is_refused():
+    """Bounded by the file's size, a version's byte cap bounds what all its files draw."""
+    _glb_ok(_indexed(48))
+    data = _indexed(1200)
+    assert len(data) < 4 * 1200 < 4 * preview_files.GLB_MOST_DRAWN
+
+    with pytest.raises(PreviewRefused, match="draws 1200 vertices"):
+        _glb_ok(data)
+
+
 def test_a_glb_with_anything_after_its_binary_chunk_is_refused():
     data = glb()
     padded = data[:8] + struct.pack("<I", len(data) + 4) + data[12:] + bytes(4)
@@ -276,3 +469,8 @@ def test_the_caps_are_the_ones_decided():
     assert preview_files.GLB_MOST_DRAWS == 20_000
     assert preview_files.GLB_MOST_DRAWN == 16 * 1024 * 1024
     assert preview_files.GLB_MOST_NODES == 20_000
+    assert preview_files.GLB_BYTES_PER_NODE == 64
+    assert preview_files.GLB_BYTES_PER_DRAW == 128
+    assert preview_files.GLB_BYTES_PER_DRAWN == 4
+    assert preview_files.GLB_MOST_TEXT == 256
+    assert preview_files.GLB_MOST_DEPTH == 64

@@ -384,7 +384,9 @@ def _manifest_document(item_dir: Path) -> object:
 #: How long after a directory last changed its time may key a remembered walk.
 #: A directory's time moves in ticks, so a change in the same tick as the walk
 #: that was remembered would leave its time as it was; a walk of a directory
-#: changed this recently is made again instead of remembered.
+#: changed this recently is made again instead of remembered. Measured against
+#: this host's clock, which is the one a local filesystem stamps a directory
+#: with: a filesystem whose clock runs behind it narrows the window by as much.
 _WALK_SETTLE_NS = 2_000_000_000
 
 
@@ -449,9 +451,11 @@ def _remember[W: (_ReceivedWalk, RootScan)](root: Path, walk: Callable[[], W]) -
     What is remembered is which directory claims which id; whether an item was
     rebuilt is read from its own files on every ask. A manifest written into a
     directory already there, or rewritten in place to claim another id, is
-    therefore not seen until a directory is added, removed or renamed. The
-    engine never writes a manifest that way, and whatever can write one there
-    can as well write the record the answer is read from.
+    therefore not seen until a directory is added, removed or renamed. Under
+    the received root that costs nothing a fresh walk would not: whatever can
+    write a manifest there can as well write the record the answer is read
+    from. Under the bundled root there is no record to read, and an id a
+    rewritten manifest newly claims is answered as a preview until then.
     """
     mark = _root_mark(root)
     key = f"{walk.__name__}:{root}"

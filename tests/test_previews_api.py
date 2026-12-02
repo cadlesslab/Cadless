@@ -224,7 +224,7 @@ def _settled() -> None:
             os.utime(path, ns=(past, past))
 
 
-def test_asking_again_with_no_item_placed_or_removed_reads_no_manifest_again(monkeypatch):
+def test_asking_again_with_no_item_placed_or_removed_walks_neither_root_again(monkeypatch):
     _received("kit", REBUILT)
     _bundled("sample")
     _settled()
@@ -240,6 +240,7 @@ def test_asking_again_with_no_item_placed_or_removed_reads_no_manifest_again(mon
     assert read == []
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
 def test_an_answer_given_blind_is_not_kept_once_the_root_can_be_read():
     """Changing who may read a directory leaves its time as it was."""
     _bundled("sample")
