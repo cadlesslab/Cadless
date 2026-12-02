@@ -447,13 +447,14 @@ def test_the_measuring_child_runs_no_script(tmp_path):
     assert "RAN-SCRIPTS False 0" in run.stdout, run.stdout + run.stderr
 
 
-def _run_python(probe: str) -> str:
+def _run_python(probe: str, env: dict[str, str] | None = None) -> str:
     run = subprocess.run(
         [sys.executable, "-c", probe],
         capture_output=True,
         text=True,
         timeout=300,
         cwd=Path(__file__).resolve().parents[1],
+        env=env,
     )
     assert run.returncode == 0, run.stdout + run.stderr
     return run.stdout
@@ -567,6 +568,31 @@ def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_pa
     )
 
     assert _run_python(probe).split("POOL ")[1].split()[0] == "3"
+
+
+def test_a_measurement_given_one_processor_holds_one_thread_when_it_is_limited(tmp_path):
+    # The linear algebra the kernel's Python loads starts threads of its own,
+    # as many as the machine has processors, unless the environment says
+    # otherwise: here it says nothing.
+    kit = tmp_path / "kit.json"
+    kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))
+    probe = (
+        "from pathlib import Path\n"
+        "from cadless import _worker_child as child\n"
+        "child._processors = lambda: 1\n"
+        "def threads():\n"
+        "    status = Path('/proc/self/status').read_text().splitlines()\n"
+        "    return next(int(l.split()[1]) for l in status if l.startswith('Threads:'))\n"
+        "seen = []\n"
+        "limit = child._limit_memory\n"
+        "child._limit_memory = lambda budget: (seen.append(threads()), limit(budget))\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(2**29), '120'])\n"
+        "print('THREADS', seen[0])\n"
+    )
+    unset = {"OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS"}
+    env = {name: value for name, value in os.environ.items() if name not in unset}
+
+    assert _run_python(probe, env).split("THREADS ")[1].split()[0] == "1"
 
 
 @pytest.mark.parametrize(

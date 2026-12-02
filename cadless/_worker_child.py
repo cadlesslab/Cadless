@@ -562,6 +562,11 @@ def measure(argv: list[str]) -> int:
     if memory <= 0:
         _emit({"ok": False, "error": "a measurement needs a limit on its memory, and none was set"})
         return 1
+    # The linear algebra numpy and scipy load (OpenBLAS) starts a pool of
+    # threads as it loads, as many as the machine has processors whatever this
+    # process is given, each holding data of its own. A measurement asks little
+    # of it, so it is held to one thread.
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
     # Everything measuring loads, loaded before the limit: the budget is for the
     # work, not for the modules it runs.
     import base64  # noqa: PLC0415 - lazy, as below
