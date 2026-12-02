@@ -1,0 +1,151 @@
+"""A stored solid's meshes: the fine one and its coarser levels, none larger than the one before."""
+
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.build123d
+
+
+def _parts():
+    from build123d import Box, Cylinder, Pos, Sphere, Torus
+
+    return {
+        "box": Box(10, 10, 10),
+        "cylinder": Cylinder(5, 20),
+        "torus": Torus(20, 5),
+        "sphere-with-a-cut": Sphere(10) - Pos(5, 5, 5) * Box(10, 10, 10),
+    }
+
+
+_CURVED = ("cylinder", "torus", "sphere-with-a-cut")
+
+
+def _levels(part, out: Path):
+    from cadless.exporters import export_glb, export_levels
+
+    export_glb(part, str(out))
+    return export_levels(part, str(out))
+
+
+@pytest.mark.parametrize("name", list(_parts()))
+def test_no_level_holds_more_triangles_or_bytes_than_the_one_finer_than_it(name, tmp_path):
+    levels = _levels(_parts()[name], tmp_path)
+
+    assert [level["file"] for level in levels] == ["model.glb", "lod1.glb", "lod2.glb"]
+    sizes = [(tmp_path / level["file"]).stat().st_size for level in levels]
+    triangles = [level["triangles"] for level in levels]
+    assert sizes == sorted(sizes, reverse=True)
+    assert triangles == sorted(triangles, reverse=True)
+
+
+@pytest.mark.parametrize("name", _CURVED)
+def test_on_a_curved_part_the_first_level_keeps_at_most_a_quarter_of_the_triangles(name, tmp_path):
+    fine, coarse, _ = _levels(_parts()[name], tmp_path)
+
+    assert coarse["triangles"] * 4 <= fine["triangles"]
+
+
+def test_each_level_is_counted_from_the_file_written(tmp_path):
+    from cadless.exporters import glb_triangles
+
+    levels = _levels(_parts()["torus"], tmp_path)
+
+    assert [level["triangles"] for level in levels] == [
+        glb_triangles(tmp_path / level["file"]) for level in levels
+    ]
+
+
+def test_a_box_s_glb_holds_its_twelve_triangles(tmp_path):
+    from cadless.exporters import export_glb, glb_triangles
+
+    assert glb_triangles(export_glb(_parts()["box"], str(tmp_path))) == 12
+
+
+def test_each_level_is_named_by_its_deflections_and_one_mesher(tmp_path, monkeypatch):
+    from cadless import exporters
+
+    monkeypatch.setattr(exporters, "COARSE_LEVELS", ((0.8, 0.5), (2.0, 1.0)))
+    levels = _levels(_parts()["torus"], tmp_path)
+
+    assert [(level["level"], level["linear"], level["angular"]) for level in levels] == [
+        (0, 0.1, 0.1),
+        (1, 0.8, 0.5),
+        (2, 2.0, 1.0),
+    ]
+    assert len({level["mesher"] for level in levels}) == 1
+
+
+def test_the_mesher_names_the_kernel_and_the_exporter_s_own_code():
+    import hashlib
+
+    import cadless.exporters as exporters
+
+    named = exporters.mesher()
+
+    assert "ocp=" in named and "build123d=" in named
+    assert hashlib.sha256(Path(exporters.__file__).read_bytes()).hexdigest() in named
+    # It sits inside a blob's level name, whose fields are split on these.
+    assert ";" not in named and "\n" not in named
+
+
+def test_a_level_that_would_come_out_larger_is_the_finer_one_again(tmp_path, monkeypatch):
+    from cadless import exporters
+
+    # Finer than the fine level: cut as asked, it would hold more triangles.
+    monkeypatch.setattr(exporters, "COARSE_LEVELS", ((0.02, 0.05), (2.0, 1.0)))
+    fine, coarse, coarsest = _levels(_parts()["torus"], tmp_path)
+
+    assert (tmp_path / "lod1.glb").read_bytes() == (tmp_path / "model.glb").read_bytes()
+    assert (coarse["linear"], coarse["angular"], coarse["triangles"]) == (
+        fine["linear"],
+        fine["angular"],
+        fine["triangles"],
+    )
+    assert coarsest["triangles"] < fine["triangles"]
+
+
+def test_a_part_that_still_carries_a_fine_mesh_is_cut_coarse_all_the_same(tmp_path):
+    from cadless.exporters import export_glb, export_levels
+
+    part = _parts()["torus"]
+    export_glb(part, str(tmp_path))
+    # A mesh left on it, as finely as the fine level: the mesher keeps a mesh at
+    # least as fine as the one asked for, so meshed in place it would stay fine.
+    part.mesh(0.1, 0.1)
+
+    fine, coarse, _ = export_levels(part, str(tmp_path))
+
+    assert coarse["triangles"] < fine["triangles"]
+
+
+def test_levels_need_the_fine_mesh_written_first(tmp_path):
+    from cadless.exporters import export_levels
+
+    with pytest.raises(FileNotFoundError):
+        export_levels(_parts()["box"], str(tmp_path))
+
+
+def test_a_coarser_angle_reaches_the_mesh(tmp_path):
+    from cadless.exporters import export_glb, glb_triangles
+
+    part = _parts()["cylinder"]
+    fine = glb_triangles(export_glb(part, str(tmp_path)))
+    coarse = glb_triangles(export_glb(part, str(tmp_path), name="coarse", angular=0.5))
+
+    assert coarse < fine
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [b"", b"glTF\x02\x00\x00\x00", b"PK\x03\x04" + b"\x00" * 32],
+    ids=["empty", "header-only", "not-a-glb"],
+)
+def test_a_file_that_is_no_glb_has_no_triangles_to_count(tmp_path, damage):
+    from cadless.exporters import glb_triangles
+
+    path = tmp_path / "model.glb"
+    path.write_bytes(damage)
+
+    with pytest.raises(ValueError):
+        glb_triangles(path)
