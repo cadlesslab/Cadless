@@ -40,6 +40,7 @@ from cadless.catalog.importer import (
     StagedImport,
     discard_set_aside,
     discard_staged,
+    keep_unrestored,
     occupants_of,
     place_staged,
     put_back,
@@ -447,14 +448,24 @@ async def _set_aside(in_the_way: list[Occupation]) -> list[tuple[Path, Path]]:
 
 def _put_back(aside: list[tuple[Path, Path]]) -> None:
     """Return what :func:`_set_aside` moved, last first. Nothing of the store was
-    changed by then, so the copies are as they were once their files are back."""
+    changed by then, so the copies are as they were once their files are back.
+
+    A copy that cannot be returned is kept where no start removes it, and where
+    is logged: it may be the only one of its item.
+    """
     for moved, was in reversed(aside):
         try:
             put_back(moved, was)
         except OSError:
             # Raised past, the refusal the caller is answering would be lost;
             # the copy is still whole where it was moved to, and that is said.
-            logger.exception("could not put back %s, which is still at %s", was, moved)
+            logger.exception("could not put back %s", was)
+            try:
+                kept = keep_unrestored(moved)
+            except OSError:
+                logger.exception("could not keep it aside either; it is still at %s", moved)
+                continue
+            logger.error("kept %s at %s, to be put back by hand", was, kept)
 
 
 async def _clear_replaced(
@@ -473,8 +484,15 @@ async def _clear_replaced(
         for seen in in_the_way:
             await clear_house(store, ledger, seen.occupant)
     except OSError as exc:
+        # The new copy is in place by now, so this is not a replacement refused;
+        # what did not happen is the loading, which the caller would otherwise
+        # have done next.
         raise HTTPException(
-            status_code=500, detail=f"Could not remove {seen.occupant!r} to replace it."
+            status_code=500,
+            detail=(
+                f"The package was put in place, but the record of {seen.occupant!r} it "
+                "replaces could not be cleared, so it is not loaded."
+            ),
         ) from exc
     finally:
         for moved, _ in aside:

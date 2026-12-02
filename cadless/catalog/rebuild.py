@@ -44,13 +44,14 @@ MOST_STEPS = 32
 MOST_CODE_BYTES = 1024 * 1024
 
 #: The most parts one step's rebuild may build. Each part is a file of every part
-#: kind, kept in the item and copied again into the store when it loads, and the
-#: number of parts is what lets a few lines of code leave thousands of files.
+#: kind kept in the item, and the number of parts is what lets a few lines of code
+#: leave thousands of files.
 MOST_PARTS = 64
 
 #: The most bytes, and the most files, an import keeps of what its rebuilds wrote,
 #: counted after each step. They are the ceilings a package is read under, so an
-#: import keeps no more than a package of this format could have brought.
+#: import keeps no more of what its rebuilds wrote than a package of this format
+#: could have brought.
 MOST_KEPT_BYTES = MAX_UNCOMPRESSED_BYTES
 MOST_KEPT_FILES = MAX_ENTRIES
 
@@ -88,9 +89,9 @@ class RebuildUnavailable(Exception):
     """Nothing could rebuild the package now: no worker, or none that could take the build.
 
     Not the package's fault, so it is reported as unavailable, never as a
-    package that does not build. ``transient`` is set where a worker is
-    configured and could not take the build: asking again later can work, where
-    with no worker at all it cannot.
+    package that does not build. ``transient`` is set where the worker was busy
+    with other builds for all the step could wait: asking again later can work,
+    where with no worker, or one whose answer was final, it cannot.
     """
 
     def __init__(self, reason: str, *, transient: bool = False) -> None:
@@ -213,8 +214,11 @@ def rebuild_steps(
             # and the refusal goes to whoever sent the package: logged, not sent.
             logger.warning("step %d of an import could not be rebuilt: %s", index, res.error)
             raise RebuildUnavailable(
-                f"step {index} could not be rebuilt now: the build worker could not take it",
-                transient=True,
+                f"step {index} could not be rebuilt now: the build worker was busy with other "
+                "builds"
+                if res.busy
+                else f"step {index} could not be rebuilt: the build worker gave no result for it",
+                transient=res.busy,
             )
         if not outcome.ok:
             if res.timed_out:

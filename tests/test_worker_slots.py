@@ -158,7 +158,7 @@ def test_a_build_that_gets_no_slot_in_time_never_starts(monkeypatch):
         release.set()
         holder.join(timeout=10)
 
-    assert not res.ok and res.unavailable
+    assert not res.ok and res.unavailable and res.busy
     assert "busy" in res.error
     assert stand_in.calls == 1
 
@@ -268,7 +268,7 @@ def test_a_worker_still_busy_when_the_build_s_wait_is_spent_never_starts_it(monk
         "result = 1", config=Settings(worker_url="http://worker:9000", exec_timeout_secs=0.3)
     )
 
-    assert not res.ok and res.unavailable
+    assert not res.ok and res.unavailable and res.busy
     assert res.error == (
         "the worker was still running another build after 0.3s, so this build never started"
     )
@@ -321,7 +321,7 @@ def test_a_refusal_that_does_not_ask_to_be_sent_again_is_not(monkeypatch):
         "result = 1", config=Settings(worker_url="http://worker:9000", exec_timeout_secs=1)
     )
 
-    assert not res.ok and res.unavailable
+    assert not res.ok and res.unavailable and not res.busy
     assert len(asked) == 1
 
 
@@ -350,7 +350,7 @@ def test_a_build_that_got_no_result_back_is_unavailable(monkeypatch, reply):
 
     res = run_code("result = 1", config=Settings(worker_url="http://worker:9000"))
 
-    assert not res.ok and res.unavailable
+    assert not res.ok and res.unavailable and not res.busy
 
 
 @pytest.mark.parametrize(

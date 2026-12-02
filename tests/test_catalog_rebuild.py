@@ -76,6 +76,16 @@ def test_a_step_whose_code_is_past_the_cap_is_refused_before_it_is_built(tmp_pat
     assert [call["code"] for call in builder.calls] == [BOX]
 
 
+def test_a_step_whose_code_is_at_the_cap_is_built(tmp_path):
+    at_the_cap = BOX + "#" * (1024 * 1024 - len(BOX.encode()))
+
+    steps = rebuild_steps(
+        [at_the_cap], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder()
+    )
+
+    assert len(steps) == 1
+
+
 def _parts(count: int, kinds=("stl",)) -> tuple[str, ...]:
     return tuple(f"model_p{part}.{kind}" for part in range(count) for kind in kinds)
 

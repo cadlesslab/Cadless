@@ -78,16 +78,19 @@ DRAWN_MOST_BYTES = 84 + 50 * 200_000
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128
 # What this module names what it makes under the staging root: an import being
-# built, an item being removed, and an item set aside while its replacement is
-# placed. A start removes leftovers by these names and touches nothing else there.
+# built, an item being removed, an item set aside while its replacement is
+# placed, and one of those that could not be put back. A start removes leftovers
+# of the first two by these names and touches nothing else there: the last two
+# can be the only copy of an item.
 STAGED_PREFIX = "importing-"
 REMOVING_PREFIX = "removing-"
 REPLACED_PREFIX = "replaced-"
+UNRESTORED_PREFIX = "unrestored-"
 # How long a leftover under the staging root must have stood before a start
 # removes it. More than one api process can share the data directory, so a start
 # can find another process's import still being built there. A staged import is
 # held for its rebuild, which `IMPORT_BUDGET_SECS` bounds give or take one step,
-# and moments of writing; four budgets is well past that, and far sooner than a
+# and moments of writing; this is set well past that, and far sooner than a
 # leftover that can hold a whole rebuild is worth keeping.
 LEFTOVER_AGE_SECS = 4 * IMPORT_BUDGET_SECS
 _DIR_NAME_SHAPE = re.compile(r"[^a-z0-9]+")
@@ -458,9 +461,10 @@ def stage_package(
             f"the provenance record must stay what the import witnessed"
         )
 
-    # Before the code gate: the manifest is checked without parsing any step's
-    # code, and a package past the step or code caps is refused before the gate
-    # parses code that would never be built.
+    # Before the code gate: the manifest is checked without reading any step's
+    # code, and a package past the step or code caps, or carrying step code no
+    # step names, is refused before the gate parses code that would never be
+    # built.
     manifest, item_dir = _placement(package)
 
     # Before anything is written. The gate is the reason this import exists: the
@@ -624,11 +628,24 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
     indices = [step.index for step in manifest.steps]
     if indices != list(range(1, len(manifest.steps) + 1)):
         raise CatalogImportError(f"step indices must be contiguous from 1, got {indices}")
-    # Off the manifest and the entries' lengths, before any step's code is read:
-    # every step may name the same file, so what reading them costs is not what
-    # the package weighs.
+    # Off the manifest and the entries' names and lengths, before any step's code
+    # is read: every step may name the same file, so what reading them costs is
+    # not what the package weighs.
     try:
         refuse_past_step_cap(len(manifest.steps))
+        # Exactly the set `verify_steps` reads, taken from the package rather
+        # than re-derived, so the two can never come to disagree about what a
+        # step is. The gate parses every one, which takes memory far past what
+        # the file weighs, and the cap below weighs only the code a step names:
+        # code no step names is code nothing here would run.
+        gated = package.step_names()
+        unnamed = sorted(gated - {step.code for step in manifest.steps})
+        if unnamed:
+            more = f" (nor {len(unnamed) - 1} more)" if len(unnamed) > 1 else ""
+            raise CatalogImportError(
+                f"this package carries {unnamed[0]!r} under steps/, and no step of its "
+                f"manifest names it{more}"
+            )
         for step in manifest.steps:
             refuse_past_code_cap(step.index, len(package.entries.get(step.code, b"")))
     except RebuildRefused as exc:
@@ -639,9 +656,6 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
     # never written, and of the rest only the steps' code is: a step's files and
     # the picture are the rebuild's.
     carried = {name for name in package.entries if name != META_NAME} - DIGEST_EXCLUDED
-    # Exactly the set `verify_steps` just read, taken from the package rather
-    # than re-derived, so the two can never come to disagree about what a step is.
-    gated = set(package.steps())
     for step in manifest.steps:
         if step.code not in gated:
             raise CatalogImportError(
@@ -732,6 +746,19 @@ def put_back(aside: Path, item_dir: Path) -> None:
     aside.parent.rmdir()
 
 
+def keep_unrestored(aside: Path) -> Path:
+    """Rename what holds a directory :func:`set_aside` moved and :func:`put_back`
+    could not return, so no start removes it, and return where the directory is now.
+
+    It can be the only copy of an item, so it is kept for its owner to put back
+    by hand rather than removed with the leftovers of imports.
+    """
+    holding = aside.parent
+    kept = holding.with_name(UNRESTORED_PREFIX + holding.name.removeprefix(REPLACED_PREFIX))
+    holding.rename(kept)
+    return kept / aside.name
+
+
 def discard_set_aside(aside: Path) -> None:
     """Delete a directory :func:`set_aside` moved, and what holds it."""
     try:
@@ -749,10 +776,16 @@ def remove_import_leftovers() -> list[Path]:
 
     Staging sits outside every root anything scans, so nothing else would: an
     import killed partway leaves its rebuild there for good. Only a directory
-    this module names (``STAGED_PREFIX`` and the rest), not a link, and older
+    named with ``STAGED_PREFIX`` or ``REMOVING_PREFIX``, not a link, and older
     than :data:`LEFTOVER_AGE_SECS`; and nothing at all under a staging root that
     is itself a link, which would delete wherever it points. A leftover that
     cannot be deleted is logged and the rest are still tried.
+
+    A copy a replacement set aside, under ``REPLACED_PREFIX`` or
+    ``UNRESTORED_PREFIX``, is never removed: a replacement cut short between
+    moving it aside and placing what replaces it, or one that could not put it
+    back, leaves it the only copy of its item. One as old is logged instead, so
+    its owner can put it back under the catalog or delete it.
     """
     root = settings.data_dir / ".importing"
     try:
@@ -766,14 +799,22 @@ def remove_import_leftovers() -> list[Path]:
         logger.exception("could not look for leftover imports under %s", root)
         return []
     cutoff = time.time() - LEFTOVER_AGE_SECS
-    prefixes = (STAGED_PREFIX, REMOVING_PREFIX, REPLACED_PREFIX)
     removed: list[Path] = []
     for entry in entries:
-        if not entry.name.startswith(prefixes):
+        removable = entry.name.startswith((STAGED_PREFIX, REMOVING_PREFIX))
+        if not removable and not entry.name.startswith((REPLACED_PREFIX, UNRESTORED_PREFIX)):
             continue
         try:
             found = entry.lstat()
             if not stat.S_ISDIR(found.st_mode) or found.st_mtime > cutoff:
+                continue
+            if not removable:
+                logger.warning(
+                    "kept %s: it holds a catalog item a replacement moved aside, which may "
+                    "be that item's only copy; move it back under %s or delete it",
+                    entry,
+                    imported_catalog_root(),
+                )
                 continue
             shutil.rmtree(entry)
         except OSError:

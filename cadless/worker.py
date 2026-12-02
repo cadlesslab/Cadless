@@ -64,6 +64,12 @@ class ExecResult:
     # its place, or what came back was not a result. Changing the code cannot
     # help, so it is never repaired.
     unavailable: bool = False
+    # Set with ``unavailable`` where the build waited all it may for a worker
+    # busy with other builds: no slot came free, or the worker kept answering
+    # that it was running another. Asking again later can work, where every other
+    # unavailable answer -- a stopped worker's, a gateway's, no answer at all --
+    # is final.
+    busy: bool = False
     volume: float | None = None
     bbox: tuple[float, float, float] | None = None
     # Cheap geometry metrics for deterministic post-condition assertions.
@@ -573,6 +579,7 @@ def _delegate(
         return ExecResult(
             ok=False,
             unavailable=True,
+            busy=True,
             error=f"every build slot stayed busy for {wall:g}s, so this build never started",
         )
     try:
@@ -629,6 +636,7 @@ def _run_remote(
                     return ExecResult(
                         ok=False,
                         unavailable=True,
+                        busy=True,
                         error=(
                             f"the worker was still running another build after {wall:g}s, "
                             "so this build never started"

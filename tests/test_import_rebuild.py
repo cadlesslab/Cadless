@@ -12,6 +12,8 @@ import io
 import json
 import os
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
@@ -24,6 +26,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.routers import packages as packages_router
+from cadless import worker as worker_client
 from cadless.catalog import importer
 from cadless.catalog.importer import (
     CatalogImportConflict,
@@ -269,6 +272,18 @@ def test_a_package_past_the_step_cap_is_refused_before_any_step_s_code_is_read(t
     entries = _ReadsRecorded(package.entries)
 
     with pytest.raises(CatalogImportTooLarge):
+        import_package(replace(package, entries=entries), origin="a file", rebuild=FakeRebuild())
+
+    assert [name for name in entries.read if name.startswith("steps/")] == []
+
+
+def test_a_package_carrying_step_code_no_step_names_is_refused_before_any_is_read(tmp_path):
+    """The code gate parses every step file a package carries, and parsing costs
+    far more than the file weighs; code no step names is code nothing would run."""
+    package = read_cls(carried(extra={"steps/zz.py": b"x = 1\n"}))
+    entries = _ReadsRecorded(package.entries)
+
+    with pytest.raises(CatalogImportError, match="steps/zz.py"):
         import_package(replace(package, entries=entries), origin="a file", rebuild=FakeRebuild())
 
     assert [name for name in entries.read if name.startswith("steps/")] == []
@@ -570,7 +585,7 @@ def _no_longer_builds(code, *, export_dir, **_):
 
 
 def _worker_busy(code, *, export_dir, **_):
-    res = ExecResult(ok=False, unavailable=True, error="busy")
+    res = ExecResult(ok=False, unavailable=True, busy=True, error="busy")
     return Rebuild(res, False, res.error, None, None)
 
 
@@ -588,18 +603,24 @@ def test_a_replacement_no_worker_can_take_leaves_the_copy_that_was_there(tmp_pat
     assert _replaced(tmp_path, monkeypatch, carried(), _worker_busy) == (503, True)
 
 
-def test_a_replacement_whose_placing_fails_keeps_the_copy_that_was_there(tmp_path, monkeypatch):
-    """Making room moves the copy here aside, and only a placement that worked
-    removes it: removed first, a placement that then failed would leave neither."""
-    rebuild_without_a_worker(monkeypatch)
-    placing = packages_router.place_staged
+def _failing_on(call: int, real, error: Exception):
+    """``real``, except that its ``call``-th call raises ``error``."""
     calls = []
 
-    def fails_once_room_is_made(staged, **kwargs):
-        calls.append(staged)
-        if len(calls) == 2:
-            raise importer.CatalogImportUnavailable("could not write the imported catalog")
-        return placing(staged, **kwargs)
+    def stand_in(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == call:
+            raise error
+        return real(*args, **kwargs)
+
+    return stand_in
+
+
+def _replacing(tmp_path, monkeypatch, swapped: dict, *, then=None) -> tuple[HTTPException, bool]:
+    """Import the kit, run ``then``, and ask to replace the kit with each of the
+    router's names in ``swapped`` stood in for: the refusal, and whether the kit
+    is still loaded."""
+    rebuild_without_a_worker(monkeypatch)
 
     async def go():
         store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
@@ -611,14 +632,77 @@ def test_a_replacement_whose_placing_fails_keeps_the_copy_that_was_there(tmp_pat
         await packages_router.place_package(
             request, origin="first.cls", payload=carried(), **placing_in
         )
-        monkeypatch.setattr(packages_router, "place_staged", fails_once_room_is_made)
-        with pytest.raises(HTTPException):
+        if then is not None:
+            then()
+        for name, stand_in in swapped.items():
+            monkeypatch.setattr(packages_router, name, stand_in)
+        with pytest.raises(HTTPException) as refused:
             await packages_router.place_package(
                 request, origin="again.cls", payload=carried(), overwrite=True, **placing_in
             )
-        return "kit" in (await store.catalog_item_ids()).values()
+        return refused.value, "kit" in (await store.catalog_item_ids()).values()
 
-    assert asyncio.run(go()) and not nothing_imported()
+    return asyncio.run(go())
+
+
+def _placing_fails_once_room_is_made():
+    error = importer.CatalogImportUnavailable("could not write the imported catalog")
+    return _failing_on(2, packages_router.place_staged, error)
+
+
+def test_a_replacement_whose_placing_fails_keeps_the_copy_that_was_there(tmp_path, monkeypatch):
+    """Making room moves the copy here aside, and only a placement that worked
+    removes it: removed first, a placement that then failed would leave neither."""
+    _, held = _replacing(
+        tmp_path, monkeypatch, {"place_staged": _placing_fails_once_room_is_made()}
+    )
+
+    assert held and not nothing_imported()
+
+
+def test_a_copy_that_could_not_be_put_back_is_kept_where_no_start_removes_it(tmp_path, monkeypatch):
+    swapped = {
+        "place_staged": _placing_fails_once_room_is_made(),
+        "put_back": _failing_on(1, importer.put_back, OSError("the disk said no")),
+    }
+
+    _replacing(tmp_path, monkeypatch, swapped)
+
+    staging = Path(settings.data_dir) / ".importing"
+    assert list(staging.glob(f"{importer.UNRESTORED_PREFIX}*/kit/manifest.json"))
+
+
+def test_a_replacement_that_cannot_move_everything_aside_puts_back_what_it_moved(
+    tmp_path, monkeypatch
+):
+    """Two directories answer to the kit's id; the second will not move."""
+    first = importer.imported_domain_dir("mechanical") / "kit"
+    other = importer.imported_domain_dir("house") / "kit-again"
+
+    def another_answering_to_the_id():
+        other.mkdir(parents=True)
+        (other / "manifest.json").write_text(json.dumps({"id": "kit"}))
+
+    swapped = {"set_aside": _failing_on(2, importer.set_aside, OSError("the disk said no"))}
+
+    refused, _ = _replacing(tmp_path, monkeypatch, swapped, then=another_answering_to_the_id)
+
+    assert refused.status_code == 500
+    assert set(imported_catalog_root().glob("*/*/manifest.json")) == {
+        first / "manifest.json",
+        other / "manifest.json",
+    }
+
+
+def test_a_replacement_placed_whose_old_record_could_not_be_cleared_says_it_is_not_loaded(
+    tmp_path, monkeypatch
+):
+    async def cannot_clear(*_args, **_kwargs):
+        raise OSError("the disk said no")
+
+    refused, _ = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
+
+    assert "put in place" in refused.detail and "not loaded" in refused.detail
 
 
 def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypatch):
@@ -626,25 +710,41 @@ def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypa
     assert nothing_staged()
 
 
-def _rebuilt_by(monkeypatch, rebuild) -> None:
-    real = importer.rebuild_steps
-    monkeypatch.setattr(
-        importer,
-        "rebuild_steps",
-        lambda codes, out, **kw: real(codes, out, **{**kw, "rebuild": rebuild}),
-    )
+def _worker_refusing(monkeypatch, headers: dict[str, str]) -> None:
+    """Every build sent to the worker over http refused with a 503 carrying ``headers``,
+    through the engine's own worker client, on a short clock."""
+    monkeypatch.setattr(settings, "worker_url", "http://worker:9000")
+    monkeypatch.setattr(settings, "bake_exec_timeout_secs", 0.3)
+    monkeypatch.setattr(worker_client, "_BUSY_POLL_SECS", 0.05)
+
+    def urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", headers, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
 
-def test_a_worker_that_could_not_take_the_build_is_answered_with_when_to_ask_again(
+def test_a_worker_still_busy_when_the_wait_is_spent_is_answered_with_when_to_ask_again(
     tmp_path, monkeypatch
 ):
-    _rebuilt_by(monkeypatch, _worker_busy)
+    _worker_refusing(monkeypatch, {"Retry-After": "1"})
 
     with pytest.raises(HTTPException) as refused:
         _place(tmp_path, carried(), overwrite=False)
 
     assert refused.value.status_code == 503
     assert int(refused.value.headers["Retry-After"]) >= 1
+
+
+def test_a_stopped_worker_s_refusal_is_not_answered_as_busy(tmp_path, monkeypatch):
+    """A 503 with no Retry-After is final at the worker client, so it is here."""
+    _worker_refusing(monkeypatch, {})
+
+    with pytest.raises(HTTPException) as refused:
+        _place(tmp_path, carried(), overwrite=False)
+
+    assert refused.value.status_code == 503
+    assert "Retry-After" not in (refused.value.headers or {})
+    assert "gave no result" in refused.value.detail
 
 
 def test_with_no_worker_at_all_the_answer_does_not_ask_to_be_sent_again(tmp_path, monkeypatch):
@@ -680,13 +780,49 @@ def test_a_start_removes_what_an_interrupted_import_left(tmp_path):
     assert not leftover.exists()
 
 
-@pytest.mark.parametrize("name", ["importing-x1", "removing-x1", "replaced-x1"])
+@pytest.mark.parametrize("name", ["importing-x1", "removing-x1"])
 def test_each_kind_of_leftover_an_import_makes_is_removed(name):
     leftover = _leftover(name, age=TWO_HOURS)
 
     importer.remove_import_leftovers()
 
     assert not leftover.exists()
+
+
+@pytest.mark.parametrize("name", ["replaced-x1", "unrestored-x1"])
+def test_a_copy_a_replacement_set_aside_is_never_removed(name):
+    """It can be the only copy of an item: a replacement cut short between moving
+    it aside and placing the new one, or one whose putting back failed."""
+    kept = _leftover(name, age=TWO_HOURS)
+
+    importer.remove_import_leftovers()
+
+    assert kept.exists()
+
+
+def test_a_copy_a_replacement_set_aside_is_named_at_start(caplog):
+    kept = _leftover("replaced-x1", age=TWO_HOURS)
+
+    with caplog.at_level("WARNING", logger=importer.__name__):
+        importer.remove_import_leftovers()
+
+    assert str(kept) in caplog.text
+
+
+def test_a_directory_that_could_not_be_set_aside_leaves_nothing_staged(tmp_path):
+    with pytest.raises(OSError):
+        importer.set_aside(tmp_path / "not-there")
+
+    assert nothing_staged()
+
+
+def test_a_directory_put_back_leaves_nothing_staged(tmp_path):
+    item = tmp_path / "kit"
+    item.mkdir()
+
+    importer.put_back(importer.set_aside(item), item)
+
+    assert nothing_staged()
 
 
 def test_a_leftover_young_enough_to_be_another_process_s_import_is_kept():
