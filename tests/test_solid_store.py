@@ -136,6 +136,29 @@ def test_the_same_solid_stored_again_is_not_logged(solids, tmp_path, caplog):
     assert caplog.text == ""
 
 
+def test_a_put_of_a_key_already_stored_copies_and_measures_nothing(solids, tmp_path, monkeypatch):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+    measured, copied = [], []
+    copy = solid_store.staging.copy_file
+    monkeypatch.setattr(solids, "measure", lambda solid: measured.append(solid) or _FACTS)
+    monkeypatch.setattr(
+        solid_store.staging, "copy_file", lambda *args: copied.append(args[1]) or copy(*args)
+    )
+
+    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert not again.created
+    assert measured == [] and copied == []
+    assert _left_incoming(solids) == []
+
+
+def test_a_put_of_a_key_already_stored_still_needs_a_solid(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+
+    with pytest.raises(SolidRefused, match="no solid.brep"):
+        _put(solids, _source(tmp_path / "b", {"model.step": b"step"}))
+
+
 def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_path):
     writers = 8
     sources = [
@@ -327,6 +350,21 @@ def test_a_source_whose_way_passes_through_staging_is_refused_not_read(solids, t
 
     assert solids.entry(KEY) is None
     assert _left_incoming(solids) == []
+
+
+def test_a_source_in_staging_is_refused_where_its_key_is_already_stored(
+    solids, tmp_path, monkeypatch
+):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    read, digest = [], solid_store.staging.digest_file
+    monkeypatch.setattr(
+        solid_store.staging, "digest_file", lambda *args: read.append(args) or digest(*args)
+    )
+
+    with pytest.raises(SolidRefused, match="the worker's staging"):
+        _put(solids, _in_staging(tmp_path))
+
+    assert read == []
 
 
 def test_a_relative_source_in_staging_is_refused(solids, tmp_path, monkeypatch):
@@ -535,6 +573,7 @@ def test_an_entry_not_as_its_record_states_is_refused_not_trusted(solids, tmp_pa
 
     with pytest.raises(SolidRefused):
         _put(solids, _source(tmp_path / "b", {"solid.brep": b"first", "model.glb": b"glb"}))
+    assert _left_incoming(solids) == []
 
 
 # ---- with the database --------------------------------------------------
@@ -667,19 +706,19 @@ def test_an_entry_another_put_placed_after_the_damage_was_found_is_not_set_aside
 ):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     _cut_short(solids.entry(KEY))
-    settle, met = solids._settle, []
+    place, met = solids._place, []
 
-    def then_retired_and_put_again(incoming):
+    def then_retired_and_put_again(prepared):
         try:
-            return settle(incoming)
+            return place(prepared)
         except solid_store.EntryDamaged:
             if not met:  # a direct retirement and put, which take no lock
-                met.append(incoming.key)
-                solids.retire(incoming.key)
+                met.append(prepared.key)
+                solids.retire(prepared.key)
                 _put(solids, _source(tmp_path / "c", {"solid.brep": b"placed meanwhile"}))
             raise
 
-    monkeypatch.setattr(solids, "_settle", then_retired_and_put_again)
+    monkeypatch.setattr(solids, "_place", then_retired_and_put_again)
 
     _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
@@ -691,13 +730,13 @@ def test_an_entry_found_sound_and_retired_before_the_put_is_done_is_not_replaced
     solids, tmp_path, monkeypatch
 ):
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
-    settle, retired = solids._settle, []
+    place, retired = solids._place, []
 
-    def retired_first(incoming):
-        retired.append(solids.retire(incoming.key))
-        return settle(incoming)
+    def retired_first(prepared):
+        retired.append(solids.retire(prepared.key))
+        return place(prepared)
 
-    monkeypatch.setattr(solids, "_settle", retired_first)
+    monkeypatch.setattr(solids, "_place", retired_first)
 
     with pytest.raises(SolidRefused):
         _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
@@ -770,18 +809,18 @@ def test_other_writers_are_not_kept_waiting_while_a_replacement_is_measured(
     assert written == [True]
 
 
-def test_a_copy_not_measured_where_a_sound_entry_stood_never_takes_its_place(
+def test_a_put_made_ready_where_a_sound_entry_stood_never_replaces_it(
     store, solids, tmp_path, monkeypatch
 ):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
-    settle, measured = solids._settle, []
+    place, measured = solids._place, []
     monkeypatch.setattr(solids, "measure", lambda solid: measured.append(solid) or _FACTS)
 
-    def damaged_meanwhile(incoming):
-        _cut_short(solids.entry(KEY))  # sound when the copy was made, so not measured
-        return settle(incoming)
+    def damaged_meanwhile(prepared):
+        _cut_short(solids.entry(KEY))  # sound when the put was made ready, so not copied
+        return place(prepared)
 
-    monkeypatch.setattr(solids, "_settle", damaged_meanwhile)
+    monkeypatch.setattr(solids, "_place", damaged_meanwhile)
 
     with pytest.raises(solid_store.EntryDamaged):
         _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
@@ -938,7 +977,7 @@ def test_a_cancelled_store_keeps_the_key_s_lock_until_its_files_and_rows_are_wri
     store, solids, tmp_path, monkeypatch, cancels, slow
 ):
     if slow == "files":
-        writing, written = _slowed(solids, monkeypatch, "_put")
+        writing, written = _slowed(solids, monkeypatch, "_place")
     else:
         writing, written = threading.Event(), threading.Event()
         record = store.record_solid_node
@@ -1004,7 +1043,7 @@ def test_the_key_s_lock_outlasts_a_task_cancelled_outright_while_its_thread_writ
     source = _source(tmp_path / "s", {"solid.brep": b"b"})
     if write == "retire":
         _store_solid(store, solids, source)
-    writing, written = _slowed(solids, monkeypatch, "_take_away" if write == "retire" else "_put")
+    writing, written = _slowed(solids, monkeypatch, "_take_away" if write == "retire" else "_place")
 
     def work():
         if write == "retire":
@@ -1027,6 +1066,96 @@ def test_the_key_s_lock_outlasts_a_task_cancelled_outright_while_its_thread_writ
 
     assert not asyncio.run(go())
     assert _lock_is_free(solids)
+    if write == "store":
+        # The copy was the thread's to place, and nothing took it from under it.
+        assert _held(solids)["solid.brep"] == b"b"
+
+
+@pytest.mark.parametrize("replacing", [False, True], ids=["first", "replacing a damaged entry"])
+def test_a_store_measures_with_no_key_s_lock_held(store, solids, tmp_path, monkeypatch, replacing):
+    if replacing:
+        _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+        _cut_short(solids.entry(KEY))
+    free = []
+
+    def measuring(solid):
+        solids._prefix(KEY)  # the lock's directory, so whether it is held can be asked
+        free.append(_lock_is_free(solids))
+        return _FACTS
+
+    monkeypatch.setattr(solids, "measure", measuring)
+
+    assert _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"})).created
+    assert free == [True]
+
+
+def test_stores_of_different_keys_measure_one_at_a_time(store, solids, tmp_path, monkeypatch):
+    guard, at_once, seen = threading.Lock(), [0], []
+
+    def measuring(solid):
+        with guard:
+            at_once[0] += 1
+            seen.append(at_once[0])
+        time.sleep(0.2)
+        with guard:
+            at_once[0] -= 1
+        return _FACTS
+
+    monkeypatch.setattr(solids, "measure", measuring)
+
+    async def go():
+        return await asyncio.gather(
+            *(
+                store_solid(
+                    store,
+                    solids,
+                    _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()}),
+                    recipe=BOX,
+                    params={"w": float(n), "n": 2},
+                    types=TYPES,
+                )
+                for n in range(3)
+            )
+        )
+
+    stored = asyncio.run(go())
+
+    assert len({s.key for s in stored}) == 3 and all(s.created for s in stored)
+    assert seen == [1, 1, 1]
+
+
+def test_a_copy_given_up_before_it_was_placed_is_removed(store, solids, tmp_path, monkeypatch):
+    held = os.open(solids._prefix(KEY), os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    waiting = threading.Event()
+    prefix = solids._prefix
+
+    def asked(key):
+        waiting.set()  # the copy is made and measured, and the put waits on the lock
+        return prefix(key)
+
+    monkeypatch.setattr(solids, "_prefix", asked)
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    async def go():
+        writer = asyncio.create_task(
+            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+        )
+        await asyncio.to_thread(waiting.wait, 5)
+        await asyncio.sleep(0.05)
+        for task in asyncio.all_tasks():  # as a loop shutting down does
+            if task is not asyncio.current_task():
+                task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+
+    try:
+        asyncio.run(go())
+    finally:
+        os.close(held)
+
+    assert _left_incoming(solids) == []
+    assert solids.entry(KEY) is None
 
 
 def test_a_hold_given_up_before_its_thread_starts_lets_the_lock_go_and_runs_nothing(solids):
@@ -1110,7 +1239,7 @@ def test_a_store_that_fails_after_its_caller_has_gone_says_so(
         written.wait(5)
         raise OSError(errno.EIO, "the disk failed")
 
-    monkeypatch.setattr(solids, "_put", failing)
+    monkeypatch.setattr(solids, "_place", failing)
     source = _source(tmp_path / "s", {"solid.brep": b"b"})
 
     async def go():
@@ -1577,7 +1706,7 @@ def test_a_copy_whose_removal_is_still_waiting_is_already_let_go(
         solids,
         monkeypatch,
         _source(tmp_path / "b", {"solid.brep": b"second"}),
-        held_back_after="_put",
+        held_back_after="_place",
         while_it_waits=lambda: solids.sweep(grace=0),
     )
 
@@ -1596,7 +1725,7 @@ def test_a_refused_copy_is_removed_though_every_task_is_cancelled_while_its_remo
         solids,
         monkeypatch,
         _source(tmp_path / "b", {"solid.brep": b"second"}),
-        held_back_after="_put",
+        held_back_after="_place",
     )
 
     assert _left_incoming(solids) == []

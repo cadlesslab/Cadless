@@ -53,6 +53,7 @@ import stat
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -175,6 +176,58 @@ class Stored:
     measured: Measured
 
 
+@dataclass
+class _Prepared:
+    """A put made ready to be put in place: a measured copy, or none where a sound entry stood.
+
+    ``digest`` is of this build's solid, copied or not. ``incoming`` and
+    ``claim`` are the copy, under ``.incoming/``, and the lock that keeps a
+    sweep from it, until :meth:`unclaim` or :meth:`release` lets both go;
+    ``None`` where nothing was copied. Kept across a put that finds the entry under its key damaged and
+    the swap that replaces it, so the copy is made and measured once, before the
+    swap's transaction.
+    """
+
+    key: str
+    digest: str | None
+    incoming: Path | None = None
+    claim: int | None = None
+    files: tuple[StoredFile, ...] = ()
+    measured: Measured | None = None
+    #: The damaged entry found under the key, as it stood when found; ``None``
+    #: where nothing stood there by then.
+    damaged: os.stat_result | None = None
+    #: Where the swap set the damaged entry aside, recorded by the thread that
+    #: did it, so it is removed even where the swap's awaiter was cancelled.
+    set_aside: Path | None = None
+
+    def place(self, final: Path) -> bool:
+        """Rename the copy into place as ``final``, unless an entry already stands there."""
+        if not _placed(self.incoming, final):
+            return False
+        self.incoming = None
+        return True
+
+    def unclaim(self) -> Path | None:
+        """Let the claim go, and return the copy to remove where it was not placed; once.
+
+        Nothing here waits on the disk, so a caller on the event loop lets the
+        claim go at once, where no cancellation can skip it, and removes the
+        copy in a thread; where the process ends first, the sweep removes what
+        no put claims any longer.
+        """
+        incoming, claim, self.incoming, self.claim = self.incoming, self.claim, None, None
+        if claim is not None:
+            os.close(claim)
+        return incoming
+
+    def release(self) -> None:
+        """Let the claim go and remove the copy unless it was placed, in this thread; once."""
+        incoming = self.unclaim()
+        if incoming is not None:
+            _discard(incoming)
+
+
 #: Where a measurement of a stored solid places it: where it stands, as stored.
 _UNMOVED = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 #: How much of the worker's own words a refusal repeats.
@@ -226,56 +279,6 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     return measure
 
 
-class _Incoming:
-    """The entry one put writes under ``.incoming/``, claimed until it is let go.
-
-    Kept across a put that finds the entry under its key damaged and the swap
-    that replaces it, so the copy is made and measured once, before the swap's
-    transaction.
-    """
-
-    def __init__(self, key: str):
-        self.key = key
-        self.path: Path | None = None
-        self.claim: int | None = None
-        self.files: tuple[StoredFile, ...] = ()
-        #: What was measured of the copy; ``None`` where it was not measured, as
-        #: where a sound entry stood when it was made, so it is never put in place.
-        self.measured: Measured | None = None
-        #: The damaged entry found under the key, as it stood when found; ``None``
-        #: where nothing stood there by then.
-        self.damaged: os.stat_result | None = None
-        #: Where the swap set the damaged entry aside, recorded by the thread that
-        #: did it, so it is removed even where the swap's awaiter was cancelled.
-        self.set_aside: Path | None = None
-
-    def place(self, final: Path) -> bool:
-        """Rename the entry into place as ``final``, unless an entry already stands there."""
-        if not _placed(self.path, final):
-            return False
-        self.path = None
-        return True
-
-    def unclaim(self) -> Path | None:
-        """Let the claim go, and return the entry to remove where it was not placed; once.
-
-        Nothing here waits on the disk, so a caller on the event loop lets the
-        claim go at once, where no cancellation can skip it, and removes the
-        entry in a thread; where the process ends first, the sweep removes what
-        no put claims any longer.
-        """
-        path, claim, self.path, self.claim = self.path, self.claim, None, None
-        if claim is not None:
-            os.close(claim)
-        return path
-
-    def release(self) -> None:
-        """Let the claim go and remove the entry unless it was placed, in this thread; once."""
-        path = self.unclaim()
-        if path is not None:
-            _discard(path)
-
-
 class SolidStore:
     """The solid store's files, under ``root``.
 
@@ -285,10 +288,10 @@ class SolidStore:
 
     ``measure`` is handed the store's own copy of each solid before its entry is
     put in place; what it returns is the entry's record of the solid, and where
-    it raises, nothing is stored. It runs with the key's lock held where
-    :func:`store_solid` took it, so a second writer of the key waits for it
-    rather than measuring the same solid again -- and so does every writer of a
-    key sharing its prefix, for as long as the worker takes, not briefly.
+    it raises, nothing is stored. It runs with no key's lock held, since every
+    key sharing a prefix would wait on the worker too: a writer that finds a
+    sound entry in place measures nothing, and two that find none, or a damaged
+    one, each measure their own copy, the one put in place first being kept.
 
     Only :func:`store_solid` and :func:`retire_solid` are kept apart from each
     other, by the key's lock; :meth:`put` and :meth:`retire` called directly
@@ -392,43 +395,81 @@ class SolidStore:
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
-    def _put(
-        self, source: Path, key: str, toolchain: str, incoming: _Incoming | None = None
-    ) -> Stored:
-        """Store ``source`` under ``key``, as :meth:`put` does.
-
-        Where ``incoming`` is given it is the caller's to let go, and where the
-        entry under ``key`` is found damaged the entry written for this put is
-        left in it, claimed, for :meth:`_swap`. Otherwise it is let go here.
-        """
-        mine = incoming is None
-        incoming = _Incoming(key) if incoming is None else incoming
-        handed_on = False
+    def _put(self, source: Path, key: str, toolchain: str) -> Stored:
+        prepared = self._prepare(source, key, toolchain)
         try:
-            self._write_incoming(incoming, source, toolchain)
-            return self._settle(incoming)
-        except EntryDamaged:
-            handed_on = not mine
-            raise
+            return self._place(prepared)
         finally:
-            if not handed_on:
-                incoming.release()
+            prepared.release()
 
-    def _write_incoming(self, incoming: _Incoming, source: Path, toolchain: str) -> None:
-        """Write the entry for ``source`` under ``.incoming/``, claimed and flushed, into ``incoming``.
+    def _prepare(self, source: Path, key: str, toolchain: str) -> _Prepared:
+        """``source`` made ready to be put in place under ``key``, with no key's lock held.
 
-        Measured only where it may be put in place: a sound entry already under
-        the key is kept whatever this copy measures, with what was measured of
-        it, while a damaged one, or a directory with no record, is replaced by a
-        copy measured as a first put's is.
+        Where a sound entry already stands under the key, nothing is copied and
+        nothing measured: it is kept whatever this build gave, and only the
+        digest of this build's solid is taken, to say whether the two differ.
+        Otherwise -- no entry, or a damaged one, which this copy may replace --
+        the store's own copy is made under ``.incoming``, measured, and its
+        record written, all under the copy's own claim, so the key's lock --
+        which every key sharing its prefix waits on -- is never held while the
+        worker measures. The caller lets the copy go, with :meth:`_Prepared.release`.
         """
         self._writable()
-        incoming.path, incoming.claim = self._claim_incoming()
-        incoming.files = self._take(source, incoming.path)
-        if not self._sound(incoming.key):
-            incoming.measured = self._measured(incoming.path / SOLID)
-            _write_meta(incoming.path, incoming.key, toolchain, incoming.files, incoming.measured)
-        self._prefix(incoming.key)
+        if self._sound(key):
+            return _Prepared(key, digest=self._digest_of(source))
+        incoming, claim = self._claim_incoming()
+        try:
+            files = self._take(source, incoming)
+            measured = self._measured(incoming / SOLID)
+            _write_meta(incoming, key, toolchain, files, measured)
+        except BaseException:
+            _discard(incoming)
+            os.close(claim)
+            raise
+        return _Prepared(key, _digest(files, SOLID), incoming, claim, files, measured)
+
+    def _place(self, prepared: _Prepared) -> Stored:
+        """Put ``prepared`` in place, or answer with the sound entry that stands in its place.
+
+        Under the key's lock where :func:`store_solid` took it. A copy renamed
+        into place is the entry; one that finds another put there first, or an
+        entry that stood all along, gives way to it, and its record is what is
+        returned, whichever put returns it. Raises :class:`EntryDamaged` where
+        the one there is damaged, recording in ``prepared`` the entry found, for
+        :meth:`_swap`.
+        """
+        key, final = prepared.key, self._dir(prepared.key)
+        if prepared.incoming is not None:
+            self._prefix(key)
+            if prepared.place(final):
+                return Stored(key, True, prepared.files, prepared.measured)
+        try:
+            found = os.lstat(final)
+        except FileNotFoundError:
+            found = None
+        try:
+            kept, measured = _kept(final, key)
+        except EntryDamaged:
+            prepared.damaged = found
+            raise
+        if _digest(kept, SOLID) != prepared.digest:
+            logger.warning(
+                "a second build of %s gave a different solid; the one stored first is kept", key
+            )
+        return Stored(key, False, kept, measured)
+
+    def _digest_of(self, source: Path) -> str:
+        """The sha256 of the solid in ``source``, read as it would be taken."""
+        try:
+            held = self._opened(source)
+            try:
+                if SOLID not in os.listdir(held):
+                    raise SolidRefused(f"there is no {SOLID} to store")
+                return staging.digest_file(held, SOLID, self.cap)[1]
+            finally:
+                os.close(held)
+        except StagingRefused as refused:
+            raise SolidRefused(str(refused)) from None
 
     def _claim_incoming(self) -> tuple[Path, int]:
         """A new directory under ``.incoming/`` to write an entry in, and the lock claiming it.
@@ -466,31 +507,6 @@ class SolidStore:
                 raise
             os.close(claim)
 
-    def _settle(self, incoming: _Incoming) -> Stored:
-        """Rename the entry in ``incoming`` into place, or return the sound one already there.
-
-        A copy that was not measured is never renamed into place. Raises
-        :class:`EntryDamaged` where the one there is damaged, recording in
-        ``incoming`` the entry found, for :meth:`_swap`.
-        """
-        key, final = incoming.key, self._dir(incoming.key)
-        if incoming.measured is not None and incoming.place(final):
-            return Stored(key, True, incoming.files, incoming.measured)
-        try:
-            found = os.lstat(final)
-        except FileNotFoundError:
-            found = None
-        try:
-            kept, measured = _kept(final, key)
-        except EntryDamaged:
-            incoming.damaged = found
-            raise
-        if _digest(kept, SOLID) != _digest(incoming.files, SOLID):
-            logger.warning(
-                "a second build of %s gave a different solid; the one stored first is kept", key
-            )
-        return Stored(key, False, kept, measured)
-
     def _measured(self, solid: Path) -> Measured:
         """What :attr:`measure` measured of ``solid``, refused unless it reads as a solid's facts.
 
@@ -505,10 +521,10 @@ class SolidStore:
         except ValueError as unread:
             raise SolidRefused(f"the solid did not measure as a solid: {unread}") from None
 
-    def _swap(self, incoming: _Incoming) -> Stored:
-        """Put the entry in ``incoming`` in place of the damaged one it found.
+    def _swap(self, prepared: _Prepared) -> Stored:
+        """Put the copy in ``prepared`` in place of the damaged entry it found.
 
-        Returns what then stands under the key, and records in ``incoming`` where
+        Returns what then stands under the key, and records in ``prepared`` where
         the damaged entry was set aside, to be removed once the swap has ended.
 
         Replaced rather than refused: refused, a damaged entry would keep its
@@ -520,16 +536,16 @@ class SolidStore:
         :meth:`retire` and :meth:`put`, which take none, may have placed a sound
         entry since, which stands as any first write does.
         """
-        key, final = incoming.key, self._dir(incoming.key)
+        key, final = prepared.key, self._dir(prepared.key)
         try:
             there = os.lstat(final)
         except FileNotFoundError:
             there = None
-        damaged = incoming.damaged
+        damaged = prepared.damaged
         if there is not None and damaged is not None and os.path.samestat(there, damaged):
-            incoming.set_aside = self._take_away(key)
-        if incoming.place(final):
-            return Stored(key, True, incoming.files, incoming.measured)
+            prepared.set_aside = self._take_away(key)
+        if prepared.place(final):
+            return Stored(key, True, prepared.files, prepared.measured)
         return Stored(key, False, *_kept(final, key))
 
     def _prefix(self, key: str) -> Path:
@@ -598,16 +614,24 @@ class SolidStore:
                 )
         return here
 
-    def _take(self, source: Path, incoming: Path) -> tuple[StoredFile, ...]:
+    def _opened(self, source: Path) -> int:
+        """``source`` opened as staging holds a directory, unless its way passes through staging.
+
+        Raises ``StagingRefused`` where staging would refuse to hold it.
+        """
         resolved = self._resolved_outside_staging(source)
+        held = staging.hold(source)
+        # Asked of the directory held as well as of the path: a link on the way
+        # to it could be pointed elsewhere between the resolving and the opening.
+        if not _still_named(held, resolved):
+            os.close(held)
+            raise SolidRefused(f"{source} changed while it was opened")
+        return held
+
+    def _take(self, source: Path, incoming: Path) -> tuple[StoredFile, ...]:
         try:
-            held = staging.hold(source)
+            held = self._opened(source)
             try:
-                # Asked of the directory held as well as of the path: a link on
-                # the way to it could be pointed elsewhere between the resolving
-                # and the opening.
-                if not _still_named(held, resolved):
-                    raise SolidRefused(f"{source} changed while it was opened")
                 names = sorted(set(os.listdir(held)) & _KINDS.keys())
                 if SOLID not in names:
                     raise SolidRefused(f"there is no {SOLID} to store")
@@ -705,7 +729,7 @@ async def _locked(solids: SolidStore, key: str) -> AsyncIterator[int]:
 
     The lock is the entry's prefix directory, so keys that share a prefix wait
     for one another rather than leaving a lock file behind per key -- for as long
-    as a put's measurement takes on the worker. A holder therefore never takes a
+    as a put renames its copy into place and writes its rows. A holder therefore never takes a
     second key's lock: where the two keys share a prefix it would wait on itself.
     """
     prefix = await asyncio.to_thread(solids._prefix, key)
@@ -845,82 +869,129 @@ async def store_solid(
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
     Files first: an entry whose rows a crash left unwritten is recorded by the
-    next put of the same leaf, which finds its files already stored.
+    next put of the same leaf, which finds its files already stored. The copy is
+    made and measured before the key's lock is taken, and only the rename and
+    the rows are written under it.
 
-    An entry found damaged is replaced by this one. The copy is made, measured
-    and checked first, outside any transaction; only the swap and the rows then
-    run in the one write transaction that finds no stored item keyed by the
-    solid, as a retirement does, so no other writer waits on a copy or on the
-    worker. Raises :class:`SolidRefused`, with the damaged entry left as it is,
-    where a stored item is keyed by it: such a solid is recalled by retiring the
-    item first, never changed under it.
+    An entry found damaged is replaced by this one, its copy made and measured
+    as a first put's is, with no key's lock held and outside any transaction;
+    only the swap and the rows then run in the one write transaction that finds
+    no stored item keyed by the solid, as a retirement does, so no other writer
+    waits on a copy or on the worker. Raises :class:`SolidRefused`, with the
+    damaged entry left as it is, where a stored item is keyed by it: such a solid
+    is recalled by retiring the item first, never changed under it.
+
+    One put at a time in the running loop, waiting in the loop rather than in a
+    thread: each holds a thread of the loop's pool for as long as its solid is
+    measured, and a burst of builds let through together would hold every one.
     """
     key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    async with _one_at_a_time():
+        return await _to_its_end(
+            _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
+        )
+
+
+async def _files_and_rows(
+    store: Store,
+    solids: SolidStore,
+    source: Path,
+    key: str,
+    toolchain: str,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> Stored:
     rows = {
         "doc": {"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
         "recipe": recipe,
         "params": {"values": dict(params), "types": dict(types)},
     }
-
-    async def replaced(lock: int, incoming: _Incoming, damaged: EntryDamaged) -> Stored:
-        swapped: list[Stored] = []
-
-        async def swap() -> list[Blob]:
-            swapped.append(await _in_thread(lock, solids._swap, incoming))
-            return blobs(key, swapped[0].files)
-
-        try:
-            await store.replace_solid_node(key, **rows, then=swap)
-        except NodeInUse as held:
-            logger.warning(
-                "the entry stored under %s is damaged (%s), and %s, which is keyed by it: "
-                "retire that first",
-                key,
-                damaged,
-                held,
-            )
-            raise SolidRefused(
-                f"the entry stored under {key} is damaged, and {held}, which is keyed by it: "
-                "retire that first"
-            ) from None
-        finally:
-            # Removed once the swap has ended, committed, failed or cancelled: the
-            # thread recorded where it set the damaged entry aside, so it is
-            # found here even where the awaiter never heard the swap's answer.
-            if incoming.set_aside is not None:
-                await _removed(incoming.set_aside)
-        stored = swapped[0]
-        if stored.created:
-            logger.warning(
-                "the entry stored under %s is damaged (%s); this build replaced it", key, damaged
-            )
-        return stored
-
-    async def files_and_rows(lock: int) -> Stored:
-        incoming = _Incoming(key)
-        try:
+    # A copy made here and then given up by a loop shutting down is left under
+    # its claim until the process ends, and then for the sweep.
+    prepared = await asyncio.to_thread(solids._prepare, source, key, toolchain)
+    try:
+        async with _locked(solids, key) as lock:
             try:
-                stored = await _in_thread(lock, solids._put, source, key, toolchain, incoming)
+                stored = await _in_thread(lock, solids._place, prepared)
             except EntryDamaged as damaged:
-                if incoming.measured is None:
-                    # Found sound when this copy was made, so it was not
-                    # measured, and damaged since: nothing measured can take its
-                    # place.
+                if prepared.incoming is None:
+                    # Found sound when the put was made ready, so nothing was
+                    # copied or measured, and damaged since: nothing measured
+                    # can take its place.
                     raise
-                return await replaced(lock, incoming, damaged)
+                return await _replaced(store, solids, lock, prepared, damaged, rows)
             await store.record_solid_node(key, **rows, blobs=blobs(key, stored.files))
             return stored
-        finally:
-            # The claim is let go here, before any await, rather than in a
-            # thread, which a cancellation could keep from ever starting,
-            # leaving the entry claimed for good; the entry itself is removed off
-            # the event loop.
-            left = incoming.unclaim()
-            if left is not None:
-                await _removed(left)
+    finally:
+        # The claim is let go here, before any await, rather than in a thread,
+        # which a cancellation could keep from ever starting, leaving the copy
+        # claimed for good; the copy itself is removed off the event loop. A
+        # thread that began to place it has ended by now, as :func:`_in_thread`
+        # waits it out, so the copy is never taken apart while it is renamed
+        # into place.
+        left = prepared.unclaim()
+        if left is not None:
+            await _removed(left)
 
-    async with _locked(solids, key) as lock:
-        return await _to_its_end(files_and_rows(lock))
+
+async def _replaced(
+    store: Store,
+    solids: SolidStore,
+    lock: int,
+    prepared: _Prepared,
+    damaged: EntryDamaged,
+    rows: dict,
+) -> Stored:
+    """The damaged entry under ``prepared.key`` swapped for its copy, and its rows with it."""
+    key = prepared.key
+    swapped: list[Stored] = []
+
+    async def swap() -> list[Blob]:
+        swapped.append(await _in_thread(lock, solids._swap, prepared))
+        return blobs(key, swapped[0].files)
+
+    try:
+        await store.replace_solid_node(key, **rows, then=swap)
+    except NodeInUse as held:
+        logger.warning(
+            "the entry stored under %s is damaged (%s), and %s, which is keyed by it: "
+            "retire that first",
+            key,
+            damaged,
+            held,
+        )
+        raise SolidRefused(
+            f"the entry stored under {key} is damaged, and {held}, which is keyed by it: "
+            "retire that first"
+        ) from None
+    finally:
+        # Removed once the swap has ended, committed, failed or cancelled: the
+        # thread recorded where it set the damaged entry aside, so it is found
+        # here even where the awaiter never heard the swap's answer.
+        if prepared.set_aside is not None:
+            await _removed(prepared.set_aside)
+    stored = swapped[0]
+    if stored.created:
+        logger.warning(
+            "the entry stored under %s is damaged (%s); this build replaced it", key, damaged
+        )
+    return stored
+
+
+#: The gate each running loop's store puts pass one at a time.
+_GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _one_at_a_time() -> asyncio.Semaphore:
+    """The running loop's gate for store puts, made the first time that loop asks."""
+    loop = asyncio.get_running_loop()
+    gate = _GATES.get(loop)
+    if gate is None:
+        gate = _GATES[loop] = asyncio.Semaphore(1)
+    return gate
 
 
 async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:

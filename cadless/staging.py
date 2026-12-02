@@ -17,7 +17,7 @@ import logging
 import os
 import stat
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE
@@ -138,8 +138,45 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
     it is read; nothing of it is left in ``dest`` then.
     """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        target = dest / name
+        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            with open(written, "wb") as writer:
+                copied = 0
+                digest = hashlib.sha256()
+                for chunk in _chunks(reader, name, cap):
+                    copied += len(chunk)
+                    writer.write(chunk)
+                    digest.update(chunk)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return copied, digest.hexdigest()
+
+
+def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
+    """The size and sha256 of ``name`` in the held directory, read as :func:`copy_file` reads it.
+
+    Nothing is written. Raises :class:`StagingRefused` as :func:`copy_file` does.
+    """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        size = 0
+        digest = hashlib.sha256()
+        for chunk in _chunks(reader, name, cap):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _open_taken(held: int, name: str) -> int:
+    """``name`` in the held directory, opened for reading without following a link."""
     try:
-        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
     except OSError as refused:
         # Not followed: a file swapped for a link since the first look is no
         # longer the build's to take, nor is one that has gone, nor one the
@@ -151,24 +188,16 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
         if refused.errno in (errno.EACCES, errno.EPERM):
             raise StagingRefused(f"{name} could not be read") from None
         raise
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
-        target = dest / name
-        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-        try:
-            with open(written, "wb") as writer:
-                copied = 0
-                digest = hashlib.sha256()
-                while chunk := reader.read(_CHUNK):
-                    copied += len(chunk)
-                    if copied > cap:
-                        raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
-                    writer.write(chunk)
-                    digest.update(chunk)
-        except BaseException:
-            target.unlink(missing_ok=True)
-            raise
-    return copied, digest.hexdigest()
+
+
+def _chunks(reader, name: str, cap: int) -> Iterator[bytes]:
+    """What ``reader`` holds, a chunk at a time, refused once it grows past ``cap``."""
+    read = 0
+    while chunk := reader.read(_CHUNK):
+        read += len(chunk)
+        if read > cap:
+            raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
+        yield chunk
 
 
 def take_run(
