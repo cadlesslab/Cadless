@@ -10,7 +10,11 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import time
 import zipfile
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,12 +58,16 @@ def carried(
     domain: str = "mechanical",
     thumbnail: str = "artifacts/thumbnail.png",
     extra: dict[str, bytes] | None = None,
+    codes: dict[int, str] | None = None,
 ) -> bytes:
-    """A package of ``steps`` steps, each carrying an STL that is not what it builds."""
+    """A package of ``steps`` steps, each carrying an STL that is not what it builds.
+
+    Each step's code is ``STEP`` unless ``codes`` gives another for its index.
+    """
     entries = {thumbnail: b"\x89PNG\r\n", **(extra or {})}
     manifest_steps = []
     for index in range(1, steps + 1):
-        entries[f"steps/{index:02}.py"] = STEP.encode()
+        entries[f"steps/{index:02}.py"] = (codes or {}).get(index, STEP).encode()
         entries[f"artifacts/{index:02}/model.stl"] = PACKAGED_STL
         manifest_steps.append(
             {
@@ -231,6 +239,71 @@ def test_a_package_past_the_step_cap_is_refused_as_too_large(tmp_path):
 
     assert rebuild.codes == []
     assert nothing_imported()
+
+
+class _ReadsRecorded(Mapping[str, bytes]):
+    """A package's entries, recording every name whose bytes are read."""
+
+    def __init__(self, entries: Mapping[str, bytes]) -> None:
+        self.entries = dict(entries)
+        self.read: list[str] = []
+
+    def __getitem__(self, name: str) -> bytes:
+        self.read.append(name)
+        return self.entries[name]
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.entries
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+
+def test_a_package_past_the_step_cap_is_refused_before_any_step_s_code_is_read(tmp_path):
+    """The manifest says how many steps there are; the code they name is not needed
+    to refuse a package for having too many."""
+    package = read_cls(carried(33))
+    entries = _ReadsRecorded(package.entries)
+
+    with pytest.raises(CatalogImportTooLarge):
+        import_package(replace(package, entries=entries), origin="a file", rebuild=FakeRebuild())
+
+    assert [name for name in entries.read if name.startswith("steps/")] == []
+
+
+def test_a_step_whose_code_is_past_the_cap_is_refused_before_anything_is_built(tmp_path):
+    rebuild = FakeRebuild()
+    package = carried(2, codes={2: STEP + "#" * (1024 * 1024)})
+
+    with pytest.raises(CatalogImportTooLarge, match="step 2's code"):
+        import_package(read_cls(package), origin="a file", rebuild=rebuild)
+
+    assert rebuild.codes == []
+
+
+def test_each_step_s_code_is_read_only_when_its_turn_to_be_built_comes(tmp_path, monkeypatch):
+    """Read up front, a package whose steps all name one file would hold that
+    file once for every step."""
+    events = []
+    reader = importer.step_code_path
+
+    def reading(item, step):
+        events.append(f"read {step.index}")
+        return reader(item, step)
+
+    monkeypatch.setattr(importer, "step_code_path", reading)
+    fake = FakeRebuild()
+
+    def rebuild(code, **kwargs):
+        events.append(f"build {len(fake.codes) + 1}")
+        return fake(code, **kwargs)
+
+    import_package(read_cls(carried(2)), origin="a file", rebuild=rebuild)
+
+    assert events == ["read 1", "build 1", "read 2", "build 2"]
 
 
 def test_with_no_build_worker_nothing_is_imported(tmp_path, monkeypatch):
@@ -513,6 +586,134 @@ def test_a_replacement_that_no_longer_builds_leaves_the_copy_that_was_there(tmp_
 
 def test_a_replacement_no_worker_can_take_leaves_the_copy_that_was_there(tmp_path, monkeypatch):
     assert _replaced(tmp_path, monkeypatch, carried(), _worker_busy) == (503, True)
+
+
+def test_a_replacement_whose_placing_fails_keeps_the_copy_that_was_there(tmp_path, monkeypatch):
+    """Making room moves the copy here aside, and only a placement that worked
+    removes it: removed first, a placement that then failed would leave neither."""
+    rebuild_without_a_worker(monkeypatch)
+    placing = packages_router.place_staged
+    calls = []
+
+    def fails_once_room_is_made(staged, **kwargs):
+        calls.append(staged)
+        if len(calls) == 2:
+            raise importer.CatalogImportUnavailable("could not write the imported catalog")
+        return placing(staged, **kwargs)
+
+    async def go():
+        store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+        await store.init()
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
+        )
+        placing_in = {"store": store, "expected_digest": None}
+        await packages_router.place_package(
+            request, origin="first.cls", payload=carried(), **placing_in
+        )
+        monkeypatch.setattr(packages_router, "place_staged", fails_once_room_is_made)
+        with pytest.raises(HTTPException):
+            await packages_router.place_package(
+                request, origin="again.cls", payload=carried(), overwrite=True, **placing_in
+            )
+        return "kit" in (await store.catalog_item_ids()).values()
+
+    assert asyncio.run(go()) and not nothing_imported()
+
+
+def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypatch):
+    assert _replaced(tmp_path, monkeypatch, carried(), FakeRebuild()) == (200, True)
+    assert nothing_staged()
+
+
+def _rebuilt_by(monkeypatch, rebuild) -> None:
+    real = importer.rebuild_steps
+    monkeypatch.setattr(
+        importer,
+        "rebuild_steps",
+        lambda codes, out, **kw: real(codes, out, **{**kw, "rebuild": rebuild}),
+    )
+
+
+def test_a_worker_that_could_not_take_the_build_is_answered_with_when_to_ask_again(
+    tmp_path, monkeypatch
+):
+    _rebuilt_by(monkeypatch, _worker_busy)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(tmp_path, carried(), overwrite=False)
+
+    assert refused.value.status_code == 503
+    assert int(refused.value.headers["Retry-After"]) >= 1
+
+
+def test_with_no_worker_at_all_the_answer_does_not_ask_to_be_sent_again(tmp_path, monkeypatch):
+    """Asking again cannot help, and a 503 with Retry-After is a busy answer."""
+    monkeypatch.setattr(settings, "worker_url", "")
+
+    with pytest.raises(HTTPException) as refused:
+        _place(tmp_path, carried(), overwrite=False)
+
+    assert "Retry-After" not in (refused.value.headers or {})
+
+
+def _leftover(name: str, *, age: float, under: Path | None = None) -> Path:
+    """A directory as an interrupted import leaves one, last changed ``age`` seconds ago."""
+    leftover = (under or Path(settings.data_dir) / ".importing") / name
+    (leftover / "steps").mkdir(parents=True)
+    (leftover / "steps" / "01.py").write_text(STEP)
+    then = time.time() - age
+    os.utime(leftover, (then, then))
+    return leftover
+
+
+TWO_HOURS = 2 * 3600.0
+
+
+def test_a_start_removes_what_an_interrupted_import_left(tmp_path):
+    leftover = _leftover("importing-x1", age=TWO_HOURS)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert not leftover.exists()
+
+
+@pytest.mark.parametrize("name", ["importing-x1", "removing-x1", "replaced-x1"])
+def test_each_kind_of_leftover_an_import_makes_is_removed(name):
+    leftover = _leftover(name, age=TWO_HOURS)
+
+    importer.remove_import_leftovers()
+
+    assert not leftover.exists()
+
+
+def test_a_leftover_young_enough_to_be_another_process_s_import_is_kept():
+    """More than one api process can share the data directory."""
+    leftover = _leftover("importing-x1", age=60.0)
+
+    importer.remove_import_leftovers()
+
+    assert leftover.exists()
+
+
+def test_what_the_import_did_not_name_is_kept():
+    other = _leftover("kept-by-someone", age=TWO_HOURS)
+
+    importer.remove_import_leftovers()
+
+    assert other.exists()
+
+
+def test_a_staging_root_that_is_a_link_is_not_followed(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    kept = _leftover("importing-x1", age=TWO_HOURS, under=elsewhere)
+    (Path(settings.data_dir) / ".importing").symlink_to(elsewhere)
+
+    importer.remove_import_leftovers()
+
+    assert kept.exists()
 
 
 def test_a_package_at_the_step_cap_is_imported(tmp_path):

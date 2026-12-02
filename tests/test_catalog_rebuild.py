@@ -59,6 +59,85 @@ def test_a_package_past_the_step_cap_is_refused_before_anything_is_built(tmp_pat
     assert builder.calls == []
 
 
+def test_a_step_whose_code_is_past_the_cap_is_refused_before_it_is_built(tmp_path):
+    """Every step may name one file, and its code is held here while it builds."""
+    builder = _Builder()
+
+    with pytest.raises(RebuildRefused, match="step 2's code") as refused:
+        rebuild_steps(
+            [BOX, BOX + "#" * (1024 * 1024)],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=builder,
+        )
+
+    assert refused.value.too_large
+    assert [call["code"] for call in builder.calls] == [BOX]
+
+
+def _parts(count: int, kinds=("stl",)) -> tuple[str, ...]:
+    return tuple(f"model_p{part}.{kind}" for part in range(count) for kind in kinds)
+
+
+def test_a_step_that_builds_more_parts_than_an_import_keeps_is_refused(tmp_path):
+    """A few lines of code can build hundreds of parts, each a file of every kind."""
+    builder = _Builder(writes=_parts(65))
+
+    with pytest.raises(RebuildRefused, match="step 1 built 65 parts") as refused:
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert refused.value.too_large
+
+
+def test_a_step_of_as_many_parts_as_an_import_keeps_is_kept(tmp_path):
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(writes=_parts(64))
+    )
+
+    assert len(step.files) == 64
+
+
+def test_an_import_past_the_files_it_keeps_is_refused_at_the_step_that_crossed(tmp_path):
+    """Counted over the whole import, after each step: 256 files a step is 2,048 by the eighth."""
+    builder = _Builder(writes=_parts(64, kinds=("step", "glb", "stl", "obj")))
+
+    with pytest.raises(RebuildRefused, match="by step 8") as refused:
+        rebuild_steps([BOX] * 8, tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert refused.value.too_large
+
+
+def test_an_import_past_the_bytes_it_keeps_is_refused_at_the_step_that_crossed(tmp_path):
+    """Two steps of 70 MiB each: the second takes the import past 128 MiB."""
+    builder = _Builder(writes=("model.stl",))
+
+    def large(code, **kwargs):
+        result = builder(code, **kwargs)
+        # Sparse: the size is what is counted, and the disk need not hold it.
+        with (Path(kwargs["export_dir"]) / "model.stl").open("r+b") as mesh:
+            mesh.truncate(70 * 1024 * 1024)
+        return result
+
+    with pytest.raises(RebuildRefused, match="by step 2") as refused:
+        rebuild_steps([BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=large)
+
+    assert refused.value.too_large
+
+
+def test_identical_code_is_keyed_once(tmp_path, monkeypatch):
+    """Keying parses the code, and every step of a package may be the same code."""
+    parsed = []
+    real = rebuilding.extract_params
+    monkeypatch.setattr(
+        rebuilding, "extract_params", lambda code: parsed.append(code) or real(code)
+    )
+
+    rebuild_steps([BOX, BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
+
+    assert parsed == [BOX]
+
+
 def test_each_step_is_rebuilt_with_a_bound_on_the_meshes_its_motion_reads(tmp_path):
     """The motion's travel is measured from the step's meshes in this process,
     and the step's code is a stranger's."""
@@ -279,6 +358,38 @@ def test_every_bundled_item_would_import_under_the_step_cap():
 
     assert steps
     assert max(steps) <= rebuilding.MOST_STEPS
+
+
+def _bundled_items() -> list[Path]:
+    return [
+        manifest.parent
+        for manifest in (Path(__file__).parents[1] / "catalog").glob("*/*/manifest.json")
+    ]
+
+
+def test_every_bundled_step_s_code_is_under_the_code_cap():
+    sizes = [
+        (item / step["code"]).stat().st_size
+        for item in _bundled_items()
+        for step in json.loads((item / "manifest.json").read_text())["steps"]
+    ]
+
+    assert sizes
+    assert max(sizes) <= rebuilding.MOST_CODE_BYTES
+
+
+def test_every_bundled_item_s_files_are_within_what_an_import_keeps():
+    """The files a bundled item was baked with stand in for what its rebuild writes."""
+    baked = [
+        [path for path in (item / "artifacts").rglob("*") if path.is_file()]
+        for item in _bundled_items()
+    ]
+
+    assert baked
+    assert max(len(files) for files in baked) <= rebuilding.MOST_KEPT_FILES
+    assert max(sum(path.stat().st_size for path in files) for files in baked) <= (
+        rebuilding.MOST_KEPT_BYTES
+    )
 
 
 def test_the_step_cap_is_the_one_decided():

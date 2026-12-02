@@ -16,10 +16,12 @@ would be the one nobody was reading.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, BinaryIO
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -34,15 +36,18 @@ from cadless.catalog.importer import (
     CatalogImportTooLarge,
     CatalogImportUnavailable,
     ImportResult,
+    Occupation,
     StagedImport,
-    discard_item_dir,
+    discard_set_aside,
     discard_staged,
     occupants_of,
     place_staged,
+    put_back,
+    set_aside,
     stage_package,
 )
 from cadless.catalog.ledger import Ledger
-from cadless.catalog.loader import clear_house, load_house, remove_imported_house
+from cadless.catalog.loader import clear_house, load_house
 from cadless.catalog.pack import (
     MAX_UNCOMPRESSED_BYTES,
     ClsError,
@@ -52,6 +57,10 @@ from cadless.catalog.pack import (
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
+
+# Where what this machine knows of a failed replacement goes: paths under the
+# data directory are not told to whoever sent the package.
+logger = logging.getLogger(__name__)
 
 
 # What a received package may weigh. The reader will not expand an archive past
@@ -313,18 +322,30 @@ async def _placed(
     # than one. Clearing that one and trying again would meet the next having
     # already taken something away, so what is in the way is counted in full
     # first and removed only if all of it is ours to remove.
-    await _make_room(store, ledger, staged.package)
-    already_loaded = set((await store.catalog_item_ids()).values())
+    in_the_way = await _replaceable(store, staged.package)
+    # Moved aside rather than removed, and its record left as it is, until the
+    # new copy is in place: removed first, a placement that then failed would
+    # leave the owner with neither. What is in the way answers to the ids being
+    # replaced, so the placement is asked about the store less those.
+    aside = await _set_aside(in_the_way)
     try:
-        return await _answered(place_staged, staged, already_loaded=already_loaded)
-    except CatalogImportConflict as still:
-        # Everything nameable was removed and something answers to the
-        # package's name anyway. Not the package's fault, and not something its
-        # owner can edit their way out of.
-        raise HTTPException(
-            status_code=500,
-            detail=f"Something is still in the way after replacing: {still}",
-        ) from still
+        replaced = {seen.occupant for seen in in_the_way}
+        already_loaded = set((await store.catalog_item_ids()).values()) - replaced
+        try:
+            placed = await _answered(place_staged, staged, already_loaded=already_loaded)
+        except CatalogImportConflict as still:
+            # Everything nameable was moved aside and something answers to the
+            # package's name anyway. Not the package's fault, and not something
+            # its owner can edit their way out of.
+            raise HTTPException(
+                status_code=500,
+                detail=f"Something is still in the way after replacing: {still}",
+            ) from still
+    except BaseException:
+        await asyncio.to_thread(_put_back, aside)
+        raise
+    await _clear_replaced(store, ledger, in_the_way, aside)
+    return placed
 
 
 async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -346,8 +367,13 @@ async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     except CatalogImportNoBuilder as exc:
         # Every step is rebuilt on the build worker, and this engine has none or
         # none could take it now. The package may be fine: where the worker was
-        # only busy, asking again later can work.
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        # only busy, asking again later can work, and only then is it said so —
+        # a 503 with a Retry-After is a busy answer, one a client sends again.
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers=_retry_after() if exc.transient else None,
+        ) from exc
     except CatalogImportTooLarge as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except CatalogImportUnavailable as exc:
@@ -358,7 +384,7 @@ async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _replaceable(store: ScopedStore, package: ClsPackage) -> list:
+async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupation]:
     """Everything standing where the package would go, refused whole if any of
     it is bundled.
 
@@ -388,36 +414,71 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list:
     return in_the_way
 
 
-async def _make_room(store: ScopedStore, ledger: Ledger, package: ClsPackage) -> None:
-    """Take away everything standing where a replacement is about to be written.
+async def _set_aside(in_the_way: list[Occupation]) -> list[tuple[Path, Path]]:
+    """Move every directory standing where a replacement is about to be placed
+    out of the catalog, and return each as (where it went, where it was).
 
-    Counted in full before any of it goes. More than one thing can answer to a
+    Counted in full before any of it moves. More than one thing can answer to a
     package's name — an item fetched earlier and a bundled sample sharing an id,
     or two items whose ids fold to the same directory — and the import reports
-    only the first it meets. Removing that one and trying again would meet the
+    only the first it meets. Moving that one and trying again would meet the
     next with the first already gone, which is how someone ends up with neither
-    the copy they had nor the one they asked for. What may be removed is
-    :func:`_replaceable`'s to say.
+    the copy they had nor the one they asked for. What may be moved is
+    :func:`_replaceable`'s to say. A directory of ours that no id answers to — a
+    manifest this build can no longer read — is moved too: it still occupies
+    the place it sits in.
+
+    One that cannot be moved puts back what was, and refuses the replacement.
+    """
+    aside: list[tuple[Path, Path]] = []
+    for seen in in_the_way:
+        if seen.where is None or any(seen.where == was for _, was in aside):
+            continue
+        try:
+            moved = await asyncio.to_thread(set_aside, seen.where)
+        except OSError as exc:
+            await asyncio.to_thread(_put_back, aside)
+            raise HTTPException(
+                status_code=500, detail=f"Could not remove {seen.occupant!r} to replace it."
+            ) from exc
+        aside.append((moved, seen.where))
+    return aside
+
+
+def _put_back(aside: list[tuple[Path, Path]]) -> None:
+    """Return what :func:`_set_aside` moved, last first. Nothing of the store was
+    changed by then, so the copies are as they were once their files are back."""
+    for moved, was in reversed(aside):
+        try:
+            put_back(moved, was)
+        except OSError:
+            # Raised past, the refusal the caller is answering would be lost;
+            # the copy is still whole where it was moved to, and that is said.
+            logger.exception("could not put back %s, which is still at %s", was, moved)
+
+
+async def _clear_replaced(
+    store: ScopedStore,
+    ledger: Ledger,
+    in_the_way: list[Occupation],
+    aside: list[tuple[Path, Path]],
+) -> None:
+    """Take away what a replacement placed over: the records of the ids it
+    answered to, then the files that were moved aside.
 
     The caller holds the import gate. This does not take it — `DELETE /catalog`
     does, and reusing that path here would deadlock.
     """
-    for seen in await _replaceable(store, package):
-        try:
-            if seen.where is None:
-                # A project answering to an id no directory claims. Nothing to
-                # delete; the record is what stands in the way.
-                await clear_house(store, ledger, seen.occupant)
-            elif not await remove_imported_house(store, ledger, seen.occupant):
-                # A directory of ours that no id answers to — a manifest this
-                # build can no longer read still occupies the place it sits in.
-                # There is no id to remove it by, and leaving it would block
-                # every future fetch of that name with no way to clear it.
-                await asyncio.to_thread(discard_item_dir, seen.where)
-        except OSError as exc:
-            raise HTTPException(
-                status_code=500, detail=f"Could not remove {seen.occupant!r} to replace it."
-            ) from exc
+    try:
+        for seen in in_the_way:
+            await clear_house(store, ledger, seen.occupant)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not remove {seen.occupant!r} to replace it."
+        ) from exc
+    finally:
+        for moved, _ in aside:
+            await asyncio.to_thread(discard_set_aside, moved)
 
 
 def _require_package_type(header: str) -> None:
@@ -483,13 +544,19 @@ async def _admitted(request: Request) -> AsyncIterator[None]:
             raise HTTPException(
                 status_code=503,
                 detail="This machine is already taking as many packages as it will hold at once.",
-                headers={"Retry-After": str(max(1, round(IMPORT_ADMISSION_TIMEOUT)))},
+                headers=_retry_after(),
             ) from None
 
     try:
         yield
     finally:
         admissions.release()
+
+
+def _retry_after() -> dict[str, str]:
+    """The header every busy answer of this route carries: ask again after about
+    as long as a package waits for a turn here."""
+    return {"Retry-After": str(max(1, round(IMPORT_ADMISSION_TIMEOUT)))}
 
 
 async def _received(request: Request) -> tempfile.SpooledTemporaryFile:
