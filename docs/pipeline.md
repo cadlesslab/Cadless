@@ -231,8 +231,9 @@ made, at most its own wall clock, and one that gets none never starts. A build
 that gets no result back — no slot, a worker still busy once the wait is spent,
 one that refused the build's directory, an unreachable one, a gateway's error or a reply that is not
 a result — is recorded at stage `unavailable`, never
-repaired, and ends the chat turn. Any other error the worker answers with is an
-ordinary build failure and is repaired.
+repaired, and ends the chat turn. Only the first two are marked `busy` on the
+result, as worth asking again later; the rest are final. Any other error the
+worker answers with is an ordinary build failure and is repaired.
 
 Over a `unix:` address anything at the socket's path can answer, and a build
 runs as the worker's user, so the exchange is held tighter than over a network.

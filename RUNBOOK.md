@@ -99,19 +99,28 @@ one at a time, and keeps only what that rebuild writes and measures.
   checked between steps, and a step's clock bounds its run but not waiting for a
   busy worker or taking its files back, so an import can end past 900 s by about
   one step's clock.
-- **Refused (400):** a step that no longer builds, with the build's error less
-  this machine's data and staging paths. That includes a step whose result is a
-  sketch or anything else with no volume (`degenerate solid (volume <= 0)`). Also
-  a rebuilt item that would not load as the catalog loads it (`the rebuilt item
-  would not load: ...`), such as one whose motion does not play over the parts
-  the rebuild drew.
-- **Unavailable (503):** no `CADLESS_WORKER_URL`, which asking again does not
-  change; or a worker that could not take the build now, answered with a
-  `Retry-After`.
+- **Refused (400):** a package carrying code under `steps/` that no step of its
+  manifest names, refused before any code is read. A step that no longer builds,
+  with the build's error less this machine's data and staging paths. That
+  includes a step whose result is a sketch or anything else with no volume
+  (`degenerate solid (volume <= 0)`). Also a rebuilt item that would not load as
+  the catalog loads it (`the rebuilt item would not load: ...`), such as one
+  whose motion does not play over the parts the rebuild drew.
+- **Unavailable (503):** no `CADLESS_WORKER_URL`, or a worker whose answer was
+  final — stopped, unreachable, a gateway answering for it — which asking again
+  does not change; or a worker still busy with other builds when the step's wait
+  ran out, answered with a `Retry-After`.
 - **Leftovers.** An import is built under `$CADLESS_DATA_DIR/.importing/` and
   moved into place whole. One cut short — the process killed, the container
   restarted — leaves its directory there, and each start removes those older
   than an hour; a younger one may be another API process's import in progress.
+- **Copies set aside.** A replacement moves the copy it replaces to
+  `.importing/replaced-*` until the new one is placed, and to
+  `.importing/unrestored-*` if it could not put it back after a failed
+  placement. Either can be the only copy of its item, so no start removes them;
+  each start logs those older than an hour. Move the item directory inside back
+  under its domain's directory in `$CADLESS_DATA_DIR/imported-catalog/` and
+  restart, or delete it.
 
 ## Upgrading
 
