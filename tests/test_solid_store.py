@@ -233,12 +233,43 @@ def _at_a_link_in_it_from_a_link_outside(tmp_path):
     return tmp_path / "api" / "at-builds-link" / "p1"
 
 
+def _at_a_link_in_it_from_a_relative_link_outside(tmp_path):
+    builds = _out_through_a_link_in_staging(tmp_path).parent
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "at-builds-link").symlink_to(os.path.relpath(builds, tmp_path / "api"))
+    return tmp_path / "api" / "at-builds-link" / "p1"
+
+
+def _into_it_through_dot_dot(tmp_path):
+    (tmp_path / "data" / "copy").mkdir(parents=True)
+    _in_staging(tmp_path)
+    return tmp_path / "data" / "copy" / ".." / "worker-staging" / "run"
+
+
+def _in_staging_written_from_two_slashes(tmp_path):
+    # POSIX keeps a leading "//" as a root of its own spelling; the kernel reads "/".
+    return Path("/" + str(_in_staging(tmp_path)))
+
+
+def _at_a_link_in_it_from_a_link_outside_written_from_two_slashes(tmp_path):
+    builds = _out_through_a_link_in_staging(tmp_path).parent
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "at-builds-link").symlink_to("/" + str(builds))
+    return tmp_path / "api" / "at-builds-link" / "p1"
+
+
 _STAGED_WAYS = {
     "in staging": _in_staging,
     "through a link to it": _through_a_link_to_staging,
     "out through a link in it": _out_through_a_link_in_staging,
     "out through '..'": _out_through_dot_dot,
+    "into it through '..'": _into_it_through_dot_dot,
     "at a link in it, from a link outside": _at_a_link_in_it_from_a_link_outside,
+    "at a link in it, from a relative link outside": _at_a_link_in_it_from_a_relative_link_outside,
+    "in staging, written from '//'": _in_staging_written_from_two_slashes,
+    "at a link in it, from a link outside to '//'": (
+        _at_a_link_in_it_from_a_link_outside_written_from_two_slashes
+    ),
 }
 
 

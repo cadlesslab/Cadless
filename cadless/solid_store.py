@@ -73,6 +73,7 @@ _RECORD_DAMAGED = frozenset({errno.ENOENT, errno.EISDIR, errno.ELOOP})
 #: The most links a source's path is followed through before it is refused, as
 #: Linux follows no more in one path; past it the way is taken to loop.
 _MOST_LINKS = 40
+_ROOT = Path("/")
 #: How long a waiter sleeps between tries at a key's lock. Polled rather than
 #: blocked on in a thread, so a cancelled waiter cannot take the lock afterwards
 #: and hold it with nobody left to let it go.
@@ -380,7 +381,10 @@ class SolidStore:
             raise SolidRefused(
                 f"the worker's staging could not be resolved: {unresolved}"
             ) from None
-        here, ahead, links = Path(given.anchor), list(reversed(given.parts[1:])), 0
+        # From "/", not the path's own anchor: POSIX keeps a leading "//" as an
+        # anchor of its own spelling, which the kernel reads as "/", and staging
+        # is compared as spelled from "/".
+        here, ahead, links = _ROOT, list(reversed(given.parts[1:])), 0
         while ahead:
             name = ahead.pop()
             if name == "..":
@@ -401,7 +405,7 @@ class SolidStore:
                         )
                     pointed = Path(target)
                     if pointed.is_absolute():
-                        here, pointed = Path(pointed.anchor), pointed.relative_to(pointed.anchor)
+                        here, pointed = _ROOT, pointed.relative_to(pointed.anchor)
                     ahead.extend(reversed(pointed.parts))
                     continue
                 here = step
