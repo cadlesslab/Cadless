@@ -22,10 +22,10 @@ holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
 wait for the store. An item imported before the import rebuilt is served only as
 an unverified preview until it is removed and imported again: from a route of
-its own (`/versions/{id}/preview`), for viewing only, after a format check and under size caps, never
-printed, copied or branched, and with no size reported as measured. A copy made
-of one by an earlier release keeps its package's files, as any project keeps its
-own, until each of its versions is run again.
+its own (`/versions/{id}/preview`), for viewing only, after a format check and
+under size caps, never printed, copied or branched, and with no size reported as
+measured. A copy made of one by an earlier release keeps its package's files, as
+any project keeps its own, until each of its versions is run again.
 
 The solid store exists (`cadless/solid_store.py`), keyed by leaf key. It files
 a solid only under the key it computes from the recipe and params it is given
@@ -78,7 +78,7 @@ A closure of items is built by key (`cadless/closure.py`), though nothing calls
 it yet. The API keys every leaf it reaches, with the import's caveat on the
 toolchain, reads each the store holds, and sends the worker that solid's bytes
 and every other leaf's recipe with its typed params; no label in a closure is
-taken for a key, and nothing the worker would refuse of the kit is sent. The
+taken for a key, nor is a name, colour or placement the worker would refuse. The
 worker, which mounts only staging, gates each recipe by the closed-recipe rules,
 builds it in a child of its own, keeps it only as one solid read once that child
 is stopped, and puts the whole together as it measures a kit, so a closure whose

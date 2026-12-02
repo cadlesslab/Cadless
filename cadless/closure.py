@@ -120,10 +120,10 @@ def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Re
     name a part would not read back under -- blank, past ``NAME_MAX``
     characters, holding a character no name may, or spaced otherwise than one
     space between words; a colour that is not four numbers from 0 to 1; a pose
-    ``canonical_pose`` refuses, or one placing a part past ``FARTHEST`` from
-    the origin; more than ``MAX_PARTS`` parts or ``MAX_DEPTH`` levels of
-    members; and a leaf that cannot be keyed, by its label. So nothing the
-    worker would refuse of the kit is sent.
+    ``canonical_pose`` refuses, or one placing a part, or the origin of a
+    members item, past ``FARTHEST`` from the origin; more than ``MAX_PARTS`` parts or ``MAX_DEPTH`` levels of
+    members; and a leaf that cannot be keyed, by its label. So no name, colour
+    or placement the worker reads a kit by is sent for it to refuse.
     """
     if root not in items:
         raise ClosureRefused(f"the root {root!r} is no item of the closure")
@@ -186,8 +186,11 @@ class _Walk:
                 pose = canonical_pose(placement.at)
             except ItemKeyError as refused:
                 raise ClosureRefused(f"{placement.name!r} in {label!r}: {refused}") from None
-            placed = _composed(world, pose)
-            if not all(abs(at) <= FARTHEST for at in placed[0]):
+            try:
+                placed = _composed(world, pose)
+            except OverflowError:  # a move past any float, so past FARTHEST too
+                placed = None
+            if placed is None or not all(abs(at) <= FARTHEST for at in placed[0]):
                 raise ClosureRefused(
                     f"{placement.name!r} in {label!r} is placed past {FARTHEST:g} mm from the origin"
                 )
@@ -347,8 +350,8 @@ async def build_closure(
     each place one is put. Each leaf the worker built is stored with
     :func:`~cadless.solid_store.store_solid`; one that is not is named, and the
     build stands. ``timeout`` is the clock for the whole closure's build, and
-    storing what it built has a clock as long again; a leaf built but not
-    stored by then is named, and the next build of it stores it.
+    storing what it built has a clock as long again; a leaf whose storing has
+    not begun by then is named, and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, the closure
     is unavailable; with more bytes of stored solids and recipes to send than a

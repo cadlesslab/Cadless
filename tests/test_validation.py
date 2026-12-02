@@ -1,5 +1,6 @@
 """Static-validation tests."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -357,16 +358,53 @@ def test_a_recipe_declares_no_global_or_nonlocal_name(code):
         "tag = f'{Box!a}'",
         "tag = '%r' % (Box,)",
         "form = 'at %(where)-8a'\ntag = form % {'where': Box}",
+        "tag = '%(a(b))r' % {'a(b)': Box}",
+        "tag = '%%%*.*lr' % (3, 2, Box)",
+        "tag = (b'%a' % (Box,)).decode()",
     ],
-    ids=["repr", "!r conversion", "!a conversion", "%r", "%a with a key and a width"],
+    ids=[
+        "repr",
+        "!r conversion",
+        "!a conversion",
+        "%r",
+        "%a with a key and a width",
+        "%r with a key holding parentheses",
+        "%r after a percent sign, starred, with a length",
+        "%a in bytes",
+    ],
 )
 def test_a_recipe_takes_no_object_s_repr(line):
     assert _recipe_refused_for(_CLOSED + line + "\n", "an object's repr is not allowed in a recipe")
 
 
-@pytest.mark.parametrize("line", ["tag = '%s %d%%' % ('w', 3)", "tag = f'{Box}'"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "tag = '%s %d%%' % ('w', 3)",
+        "tag = f'{Box}'",
+        "tag = '%%r'",
+        "note = '50% and 10% relative'",
+        "tag = '%(%r)s' % {'%' + 'r': 1}",
+    ],
+)
 def test_text_that_writes_no_repr_is_still_a_recipe_s_to_write(line):
     assert validate_recipe(_CLOSED + line + "\n")
+
+
+@pytest.mark.parametrize(
+    "text", ["%(" * 200_000, "%" + "0" * 400_000 + "x"], ids=["unclosed keys", "zeros"]
+)
+def test_text_a_pattern_would_read_again_and_again_is_gated_in_one_reading(text):
+    # Searched for from every ``%``, or matched by flags and a width that can
+    # each take a zero, this text is read again and again, on a worker holding
+    # the only build.
+    line = f"tag = '{text}'\n"
+
+    started = time.perf_counter()
+    result = validate_recipe(_CLOSED + line)
+
+    assert result, result.reasons
+    assert time.perf_counter() - started < 5.0
 
 
 @pytest.mark.parametrize(

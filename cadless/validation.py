@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import re
 from dataclasses import dataclass, field
 
 from cadless.api_subset import (
@@ -275,9 +274,43 @@ _REPR = "an object's repr is not allowed in a recipe: it shows where the object 
 #: An f-string field's conversions that write an object's repr.
 _REPR_CONVERSIONS = frozenset({ord("r"), ord("a")})
 
-#: A printf-style ``%r`` or ``%a`` conversion, with whatever key, flags, width and
-#: precision it may take: text holding one formats an object's repr.
-_PRINTF_REPR = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[ra]")
+
+def _formats_a_repr(text: str) -> bool:
+    """Whether ``text``, read as the ``%`` operator reads a format, holds a ``%r`` or ``%a``.
+
+    Read once from the left, each spec past its key, flags, width, precision
+    and length, as the operator reads them: a pattern searched for from every
+    ``%`` reads the rest of the text again from each, which on a recipe's text
+    is the gate's whole run, on a worker holding the only build.
+    """
+    at, end = 0, len(text)
+    while (at := text.find("%", at) + 1) > 0:
+        if text.startswith("(", at):
+            # A key ends at the parenthesis that closes it, as the operator counts them.
+            depth, at = 1, at + 1
+            while at < end and depth:
+                depth += {"(": 1, ")": -1}.get(text[at], 0)
+                at += 1
+        flagged = at
+        while at < end and text[at] in "-#0 +":
+            at += 1
+        # As prose reads: "50% and" is a space-flagged %a to the operator.
+        spaced = " " in text[flagged:at]
+        for _ in range(2):  # the width, then the precision past a dot
+            if text.startswith("*", at):
+                at += 1
+            else:
+                while at < end and text[at] in "0123456789":
+                    at += 1
+            if not text.startswith(".", at):
+                break
+            at += 1
+        if at < end and text[at] in "hlL":
+            at += 1
+        if at < end and text[at] in "ra" and not spaced:
+            return True
+        at += 1
+    return False
 
 
 def validate_recipe(source: str) -> ValidationResult:
@@ -286,8 +319,8 @@ def validate_recipe(source: str) -> ValidationResult:
     A recipe is keyed by its text and its params alone, so nothing it does may
     depend on what else ran before it or on where its objects sit in memory: no
     ``global`` or ``nonlocal``; no ``repr`` of an object, by name, by an
-    f-string's ``!r`` or ``!a``, or by a ``%r`` or ``%a`` in any text the recipe
-    writes; and no set, by name, display or comprehension, which orders shapes
+    f-string's ``!r`` or ``!a``, or by a ``%r`` or ``%a`` in any text or bytes
+    the recipe writes; and no set, by name, display or comprehension, which orders shapes
     by their place in memory. It must have a canonical form, one ``params``
     literal among it, as its key needs. That ``result`` is exactly one solid is
     the run's to find, not this gate's.
@@ -295,8 +328,9 @@ def validate_recipe(source: str) -> ValidationResult:
     Not refused, since the gate cannot tell an object from a number: text made
     from an object by ``str``, ``format``, ``%s`` or a plain f-string field; a
     format the recipe puts together as it runs; and a set made by an operator on
-    a dict's keys or items. A recipe that builds from one can still build
-    otherwise under one key.
+    a dict's keys or items. Nor a ``%r`` or ``%a`` flagged with a space, which
+    the gate cannot tell from prose such as "50% and". A recipe that builds from
+    one can still build otherwise under one key.
     """
     reasons = list(validate_code(source).reasons)
     if reasons:
@@ -317,8 +351,11 @@ def validate_recipe(source: str) -> ValidationResult:
             or (isinstance(node, ast.FormattedValue) and node.conversion in _REPR_CONVERSIONS)
             or (
                 isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and _PRINTF_REPR.search(node.value)
+                and isinstance(node.value, (str, bytes))
+                # Bytes format by the same grammar, %a writing ascii() and %r its alias.
+                and _formats_a_repr(
+                    node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+                )
             )
         ):
             reasons.append(_REPR)

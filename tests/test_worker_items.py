@@ -1,6 +1,7 @@
 """The worker's items mode: a closure's kit, its leaves built one by one, then put together."""
 
 import base64
+import shutil
 import time
 from pathlib import Path
 
@@ -210,6 +211,32 @@ def test_leaves_past_what_the_closure_may_send_are_refused(tmp_path, monkeypatch
 
     assert [entry["error"] is None for entry in result.solids] == [True, True, False]
     assert result.solids[2]["error"].startswith("its solid cannot be sent with the closure")
+
+
+def test_what_is_said_of_a_leaf_is_cut_before_the_worker_replies(tmp_path, monkeypatch):
+    # Uncut, one leaf's fault could take the reply past what the API reads, and
+    # every leaf built beside it with it.
+    said = worker.ExecResult(ok=False, error="x" * 100_000)
+    monkeypatch.setattr(worker, "_run_child", lambda *a, **k: said)
+
+    result = _build(tmp_path, [_to_build(), _to_build("c" * 64, params={"w": 2.0})])
+
+    assert all(0 < len(entry["error"]) <= 1000 for entry in result.solids)
+    assert len(result.error) <= 3000
+
+
+def test_a_leaf_whose_child_took_its_output_away_fails_alone(tmp_path, monkeypatch):
+    def child(args, **_):
+        shutil.rmtree(args[1])
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), part_count=1)
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: pytest.fail("put together"))
+
+    result = _build(tmp_path, [_to_build(), _stored()])
+
+    assert result.solids[0]["error"].startswith("its solid cannot be sent with the closure")
+    assert result.solids[1] == {"key": _STORED, "hit": True, "error": None}
 
 
 def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch):

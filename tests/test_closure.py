@@ -213,6 +213,16 @@ def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
             "'a' in 'root' is placed past 1e+06 mm from the origin",
         ),
         (
+            {
+                # Turned an eighth, a move each float holds sums past any.
+                "root": _placed(Placement("arm", "arm", (0, 0, 0, 0, 0, 0.382683, 0.92388))),
+                "arm": _placed(Placement("a", "box", (1.5e308, 1.5e308, 0, *_HERE_Q))),
+                "box": Leaf(BOX),
+            },
+            "root",
+            "'a' in 'arm' is placed past 1e+06 mm from the origin",
+        ),
+        (
             {"root": _placed(Placement("a", "box", (0, 0, 0, 0, 0, 0, 0))), "box": Leaf(BOX)},
             "root",
             "'a' in 'root': ",
@@ -248,8 +258,9 @@ def test_a_pose_rounded_off_unit_length_still_places_by_a_turn():
         "three-numbers-of-colour",
         "colour-past-one",
         "colour-not-numbers",
-        "pose",
         "too-far",
+        "too-far-for-a-float",
+        "pose",
         "params-not-in-the-literal",
         "no-params-literal",
         "a-params-literal-no-recipe-holds",

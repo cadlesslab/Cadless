@@ -242,11 +242,12 @@ A recipe must also not depend on object identity, which differs from one run to
 the next whatever the hash seed: `repr()` of a function shows its address, and a
 set of shapes, which hash by identity, orders them differently each time. The
 closed-recipe rules refuse `repr`, an `!r` or `!a` conversion, a `%r` or `%a`
-in any text a recipe writes, and a set by name, display or comprehension. They
+in any text or bytes a recipe writes, and a set by name, display or comprehension. They
 do not refuse text made from an object by `str`, `format`, `%s` or a plain
 f-string field, a format a recipe puts together as it runs, or a set made by an
 operator on a dict's keys or items, since a gate cannot tell an object from a
-number there; such a recipe is still a way for a leaf to build differently under
+number there, nor a `%r` or `%a` flagged with a space, which it cannot tell
+from prose such as "50% and"; such a recipe is still a way for a leaf to build differently under
 one key. The store logs a second build of a key that gives another solid, and
 keeps the first.
 

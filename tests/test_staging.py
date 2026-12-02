@@ -270,7 +270,7 @@ def test_a_solid_that_is_a_link_is_left_and_the_build_taken(run, extra):
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
-def test_a_closure_s_leaves_are_taken_after_its_files_and_outside_their_count(run):
+def test_a_closure_s_leaves_are_taken_outside_the_count_of_its_files(run):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
     for n in (0, 1, 2):

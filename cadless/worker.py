@@ -206,8 +206,9 @@ def _leaves_reported(value: object) -> list[dict] | None:
     return read
 
 
-#: How much of what a worker says of one leaf is kept: enough to name the fault,
-#: and no more of a reply's bytes than that for each of up to every part.
+#: How many characters of what is said of one leaf the worker sends and the API
+#: keeps: enough to name the fault. Cut before the reply, so one leaf's fault
+#: cannot take the reply past what the API reads, and every other leaf with it.
 _SAID_OF_A_LEAF = 1000
 
 
@@ -568,7 +569,11 @@ def build_items_locally(
             built[n] = made
             sent.append(base64.b64encode(made).decode("ascii"))
         reported.append(
-            {"key": solid["key"], "hit": False, "error": None if isinstance(made, bytes) else made}
+            {
+                "key": solid["key"],
+                "hit": False,
+                "error": None if isinstance(made, bytes) else made[:_SAID_OF_A_LEAF],
+            }
         )
     failed = [entry for entry in reported if entry["error"] is not None]
     left = deadline - time.monotonic()
@@ -654,15 +659,17 @@ def _build_leaf(
                 settle()
         if not ran.ok:
             return ran.error or "the leaf did not build", ran.timed_out
-        if SOLID_FILE not in os.listdir(out):
-            return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
         try:
+            if SOLID_FILE not in os.listdir(out):
+                return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
             held = hold(Path(out))
             try:
                 return read_file(held, SOLID_FILE, max(room, 0)), False
             finally:
                 os.close(held)
-        except StagingRefused as refused:
+        # The child could reach its own output, so what it left there may be
+        # gone or unreadable: that fails this leaf, not the closure.
+        except (StagingRefused, OSError) as refused:
             return f"its solid cannot be sent with the closure: {refused}", False
 
 
