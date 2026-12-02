@@ -181,6 +181,17 @@ def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def read_file(held: int, name: str, cap: int) -> bytes:
+    """``name`` in the held directory, read whole as :func:`copy_file` reads it.
+
+    Raises :class:`StagingRefused` as :func:`copy_file` does.
+    """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        return b"".join(_chunks(reader, name, cap))
+
+
 def _open_taken(held: int, name: str) -> int:
     """``name`` in the held directory, opened for reading without following a link."""
     try:

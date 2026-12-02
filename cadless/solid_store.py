@@ -375,6 +375,46 @@ class SolidStore:
             return False
         return True
 
+    def held(self, key: str, cap: int) -> tuple[bytes, Measured] | None:
+        """The solid stored under ``key`` and what was measured of it, to build with.
+
+        ``None`` where no entry stands under ``key``, or where it cannot be read:
+        its record damaged or failing to be read, or a solid that is not the one
+        its record names. Either is built again rather than failing a build, so
+        it is logged. Raises :class:`SolidRefused` where the solid is past
+        ``cap`` bytes, before it is read.
+        """
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            files, measured = _read_meta(found, key)
+            directory = staging.hold(found)
+        except (SolidRefused, StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            try:
+                size = staging.check_held(directory, [SOLID], self.cap)
+            except StagingRefused as unread:
+                logger.warning("the solid stored under %s cannot be read: %s", key, unread)
+                return None
+            if size > cap:
+                raise SolidRefused(
+                    f"the solid stored under {key} is {size} bytes, past the cap of {cap}"
+                )
+            try:
+                data = staging.read_file(directory, SOLID, cap)
+            except (StagingRefused, OSError) as unread:
+                logger.warning("the solid stored under %s cannot be read: %s", key, unread)
+                return None
+        finally:
+            os.close(directory)
+        if hashlib.sha256(data).hexdigest() != _digest(files, SOLID):
+            logger.warning("the solid stored under %s is not the one its record names", key)
+            return None
+        return data, measured
+
     def put(
         self,
         source: Path,

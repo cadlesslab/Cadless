@@ -406,6 +406,43 @@ def measure_solids(
     )
 
 
+def run_items(
+    build: dict,
+    *,
+    export_dir: str,
+    check: CheckRequest | dict | None = None,
+    kinds: list[str] | tuple[str, ...] | None = None,
+    config: Settings | None = None,
+    wall: float | None = None,
+) -> ExecResult:
+    """Send a closure's kit to the worker to build, and take back its files and new leaves.
+
+    ``build`` as :func:`build_items_locally` reads it. What the worker wrote is
+    taken into ``export_dir`` as a build's files are, each leaf it built among
+    them under :func:`~cadless.artifact_kinds.leaf_file`. ``wall`` is the clock
+    for the whole closure, the plain build clock where it is not given.
+    ``check`` and ``kinds`` are read as :func:`run_code` reads them.
+
+    Only ever on a worker: with no worker address it answers unavailable, since
+    a closure's leaves run user code and nothing does beside the API.
+    """
+    cfg = config or settings
+    if not cfg.worker_url:
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error="building a closure needs a worker: it never runs beside the API",
+        )
+    asked = _read_asked(check, kinds)
+    if isinstance(asked, ExecResult):
+        return asked
+    check, kinds = asked
+    wall = cfg.exec_timeout_secs if wall is None else wall
+    return _held_to_its_order(
+        _delegate("/run", _asked_of({"items": build}, check, kinds), export_dir, cfg, wall), check
+    )
+
+
 def measure_locally(
     kit: dict,
     *,
@@ -1026,7 +1063,7 @@ def _ask_the_worker(
     )
     cutoffs: list[threading.Timer] = []
     try:
-        return _exchanged(req, route, cfg, wall, deadline, cutoffs)
+        return _exchanged(req, route, cfg, wall, deadline, cutoffs, items="items" in body)
     finally:
         for cutoff in cutoffs:
             cutoff.cancel()
@@ -1039,11 +1076,15 @@ def _exchanged(
     wall: float,
     deadline: float,
     cutoffs: list[threading.Timer],
+    *,
+    items: bool = False,
 ) -> tuple[ExecResult, bool]:
     """Send ``req`` for ``route`` and read the worker's answer, refusal or silence into a result.
 
     The route as asked rather than read off the request's address, which a
-    worker reached under a path of its own begins with that path.
+    worker reached under a path of its own begins with that path. ``items``
+    where the request is a closure's: a worker of a release before items mode
+    refuses one as a body it cannot read, which says nothing of the closure.
     """
     try:
         with _send(req, cfg, wall + _REPLY_GRACE_SECS, deadline, cutoffs) as resp:
@@ -1061,6 +1102,15 @@ def _exchanged(
                     ok=False,
                     unavailable=True,
                     error=f"the worker gave no answer: {exc}{_said(exc, deadline)}",
+                ),
+                False,
+            )
+        if exc.code == 422 and items:
+            return (
+                ExecResult(
+                    ok=False,
+                    unavailable=True,
+                    error=f"the worker does not build items: {exc}{_said(exc, deadline)}",
                 ),
                 False,
             )
