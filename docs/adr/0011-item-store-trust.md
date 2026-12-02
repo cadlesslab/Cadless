@@ -52,22 +52,22 @@ params to measuring as it was built, both as the worker measures the kit the
 store sends, run in the test's process, and as read back from the store. Its
 first writer (`backend/version_solid.py`) is a version saved from a build of one
 part, by generation, a chat tool or a change of params, once the route that
-saved it has answered: the solid that build wrote on the worker is stored alone,
-unscaled and measured in its own units, under the key of the version's script
-with its params typed as their literals are written, and the version holds the
-node and records its key as its root. A build that is not one solid alone is not stored: one of several
-parts has no key for each part, and a solid beside other geometry is not the
-build. Nor is a script no key names; with no worker nothing is stored, and a
-version whose solid is not stored keeps no root and is otherwise as before. A
-deleted project's versions let go of the nodes they held, and deleting it from
-its route retires each of those nodes that nothing holds or is keyed by any
-longer; so is a solid stored for a version whose project was deleted while it
-was being stored. A node records its recipe without the script's comments, and
-without its docstrings unless a body opens with two strings, as dropping the
-first would leave the second out of the key; so no writer's comments stay in a
-node another version still holds. So a one-part build is under rule 2, with the
-import's caveat on the toolchain its key names, and under rule 3's scale, its
-meshes included.
+saved it has answered: the solid that build wrote on the worker is stored
+without the build's own files, unscaled and measured in its own units, under the
+key of the version's script with its params typed as their literals are written,
+and the version holds the node and records its key as its root. A build that is
+not one solid alone is not stored: one of several parts has no key for each
+part, and a solid beside other geometry is not the build. Nor is a script no key
+names; with no worker nothing is stored, and a version whose solid is not stored
+keeps no root and is otherwise as before. A deleted project's versions let go of
+the nodes they held, and deleting it from its route retires each of those nodes
+that nothing holds or is keyed by any longer; so is a solid stored for a version
+whose project was deleted while it was being stored. A node records its recipe
+without the script's comments, and without its docstrings unless a body opens
+with two strings, as dropping the first would leave the second out of the key;
+so no writer's comments stay in a node another version still holds. So a
+one-part build is under rule 2, with the import's caveat on the toolchain its
+key names, and under rule 3's scale, its meshes included.
 
 These writers are ordinary user builds, so they fill the store every build
 shares, and the first writer of a key wins. A script that gets past the first

@@ -2123,7 +2123,10 @@ def _two_keys():
 
 
 #: Each mesh kind with the name its exporter takes a fineness under.
-_ASKED_AS = [("glb", "deflection"), ("stl", "tolerance"), ("obj", "tolerance")]
+_ASKED_AS = [("glb", "deflection"), ("glb", "angular"), ("stl", "tolerance"), ("obj", "tolerance")]
+#: Each fineness asked for, well finer than the one a part carries: a length cut
+#: at a ten-thousandth, an angle at a tenth of its default.
+_FINER = {"deflection": 0.0001, "angular": 0.01, "tolerance": 0.0001}
 
 
 def _mesh_size(kind: str, path: str) -> int:
@@ -2146,8 +2149,10 @@ def test_a_fineness_asked_of_a_prepared_part_is_cut_for_it(kind, asked, tmp_path
     part = prepare(build_tree(_two_keys()), mesh=True).meshed[0]
 
     as_carried = _mesh_size(kind, EXPORTERS[kind](part, str(tmp_path / "carried")))
-    # Fine enough that the hole's rim is cut by its length and no longer by its turn.
-    finer = _mesh_size(kind, EXPORTERS[kind](part, str(tmp_path / "finer"), **{asked: 0.0001}))
+    # Fine enough that the hole's rim is cut into more segments than it carries.
+    finer = _mesh_size(
+        kind, EXPORTERS[kind](part, str(tmp_path / "finer"), **{asked: _FINER[asked]})
+    )
 
     assert finer > as_carried
 
@@ -2164,7 +2169,7 @@ def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, as
     part = prepare(build_tree(_two_keys()), mesh=True).meshed[0]
     carried = face_meshes(part.wrapped)
 
-    EXPORTERS[kind](part, str(tmp_path), **{asked: 0.0001})
+    EXPORTERS[kind](part, str(tmp_path), **{asked: _FINER[asked]})
 
     left = face_meshes(part.wrapped)
     assert len(left) == len(carried)
@@ -2175,7 +2180,7 @@ def test_a_fineness_asked_of_a_prepared_part_leaves_the_mesh_it_carries(kind, as
 @pytest.mark.parametrize(
     ("kind", "asked"),
     [*_ASKED_AS, ("glb", None), ("stl", None), ("obj", None)],
-    ids=["glb finer", "stl finer", "obj finer", "glb", "stl", "obj"],
+    ids=["glb finer", "glb finer angle", "stl finer", "obj finer", "glb", "stl", "obj"],
 )
 def test_prepared_parts_held_as_children_of_a_caller_s_shape_keep_the_mesh_they_carry(
     kind, asked, scale, tmp_path
@@ -2197,7 +2202,7 @@ def test_prepared_parts_held_as_children_of_a_caller_s_shape_keep_the_mesh_they_
     carried = [face_meshes(part.wrapped) for part in parts]
     theirs = Compound(children=[*parts, Pos(0, 0, 60 * scale) * Box(3, 3, 3)])
 
-    fineness = {} if asked is None else {asked: 0.0001}
+    fineness = {} if asked is None else {asked: _FINER[asked]}
     path = EXPORTERS[kind](theirs, str(tmp_path), **fineness)
 
     assert os.path.getsize(path) > 0

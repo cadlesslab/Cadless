@@ -842,8 +842,15 @@ def _damaged_then_stored_again(store, solids, tmp_path, damage=_cut_short):
         _DAMAGE["record gone"],
         lambda e: _recorded(e, lambda m: m.pop("measured")),
         _DAMAGE["a coarser mesh changed in place"],
+        lambda e: _recorded(e, lambda m: m.pop("meshes")),
     ],
-    ids=["solid cut short", "record gone", "record of no facts", "a coarser mesh changed"],
+    ids=[
+        "solid cut short",
+        "record gone",
+        "record of no facts",
+        "a coarser mesh changed",
+        "record of meshes that are not its files",
+    ],
 )
 def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path, damage):
     _damaged_then_stored_again(store, solids, tmp_path, damage)
@@ -2510,17 +2517,51 @@ def test_an_entry_records_its_meshes_and_a_later_put_answers_with_them(solids, t
     assert again.meshes == first.meshes and len(first.meshes) == len(LEVELS)
 
 
-def test_an_entry_recorded_before_meshes_were_made_with_it_has_none(solids, tmp_path):
-    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
-    meta_file = solids.entry(KEY) / "meta.json"
-    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+def _as_recorded_before_meshes(solids):
+    """The entry under ``KEY`` as one stored before meshes were made with it: its
+    solid and the build's own glb, and a record naming no meshes."""
+    entry = solids.entry(KEY)
+    for name in LEVELS[1:]:
+        (entry / name).unlink()
+    (entry / "model.glb").write_bytes(b"the build's")
+    meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
     del meta["meshes"]
-    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    meta["files"] = {
+        "solid.brep": meta["files"]["solid.brep"],
+        "model.glb": {"bytes": 11, "sha256": hashlib.sha256(b"the build's").hexdigest()},
+    }
+    (entry / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
-    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
+
+def test_an_entry_recorded_before_meshes_were_made_with_it_has_none(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+    _as_recorded_before_meshes(solids)
+
+    again = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
 
     assert again.meshes == ()
     assert solids.held(KEY, 100) == (b"brep", _FACTS)
+    rows = asyncio.run(store.get_node(KEY)).blobs
+    assert sorted((b.kind, b.lod) for b in rows) == [("brep", ""), ("glb", "")]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda meta: meta.pop("meshes"),
+        lambda meta: meta["files"].pop("lod2.glb"),
+    ],
+    ids=["a-level-s-file-with-no-mesh", "a-mesh-with-no-file"],
+)
+def test_an_entry_whose_meshes_are_not_its_files_cannot_be_read(solids, tmp_path, damage):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+    meta_file = solids.entry(KEY) / "meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    damage(meta)
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    with pytest.raises(SolidRefused, match="cannot be read"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
 
 
 def test_an_entry_recording_meshes_that_are_not_a_level_s_cannot_be_read(solids, tmp_path):
@@ -2545,9 +2586,9 @@ def test_the_meshes_are_written_apart_from_the_copy_measured(solids, tmp_path):
     _put(solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
 
     ((copy, into, there),) = handed
-    assert into.parent == copy and into.name == ".meshes"
+    assert into.parent == copy and into.name not in ("solid.brep", *LEVELS)
     assert there == []
-    assert not (solids.entry(KEY) / ".meshes").exists()
+    assert not (solids.entry(KEY) / into.name).exists()
 
 
 def _measured_on(monkeypatch, result):
@@ -2586,9 +2627,11 @@ def test_the_worker_is_asked_to_write_every_level_as_a_glb_where_it_is_told(monk
 @pytest.mark.parametrize(
     ("levels", "match"),
     [(None, "made no meshes"), ([{"level": 0}], "not a solid's")],
-    ids=["none", "not-a-level"],
+    ids=["none", "a-level-without-its-facts"],
 )
-def test_a_worker_that_describes_no_levels_stores_nothing(monkeypatch, tmp_path, levels, match):
+def test_a_worker_s_levels_that_are_missing_or_unread_are_refused(
+    monkeypatch, tmp_path, levels, match
+):
     _measured_on(
         monkeypatch,
         ExecResult(True, volume=6.0, bbox=(1.0, 2.0, 3.0), manifold=True, levels=levels),

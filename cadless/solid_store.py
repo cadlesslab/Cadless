@@ -190,9 +190,11 @@ class Mesh:
 
     ``level`` counts from the finest, 0, and names its ``file``; ``linear`` and
     ``angular`` are the deflections it was cut at, the first relative to each
-    edge's size and the second in radians; ``triangles`` is how many its file
-    holds. With ``mesher`` they are what names a mesh: the leaf's key leaves out
-    whatever cuts and writes one.
+    edge's size and the second in radians, and with ``mesher`` the three are
+    what names a mesh beside the leaf's key, which leaves out whatever cuts and
+    writes one. ``triangles`` is how many the measurement counted in its file,
+    taken at its word as the volume is: what the store records of a solid is
+    what the worker measured of it.
     """
 
     level: int
@@ -206,11 +208,12 @@ class Mesh:
     def read(cls, facts: object) -> Mesh:
         """``facts`` as a record holds them, :meth:`written`'s form.
 
-        Raises ``ValueError`` where they are not a level's: a level that is not
-        one of :data:`LEVELS` or a file other than its own, a deflection that is
-        not a finite number above nought, a count that is not a whole number of
-        nought or more, or a mesher that is not printable text without the
-        semicolon a blob's level name is split on.
+        Raises ``ValueError`` where they are not a level's: a level that is no
+        index of :data:`LEVELS`, or a file other than that level's, a deflection
+        that is not a finite number above nought, a count that is not a whole
+        number of nought or more, or a mesher that is not one to four hundred
+        printable ASCII characters, none of them the semicolon that parts the
+        fields of :meth:`named`.
         """
         fields = {"level", "file", "linear", "angular", "triangles", "mesher"}
         if not isinstance(facts, dict) or set(facts) != fields:
@@ -220,8 +223,7 @@ class Mesh:
             raise ValueError(f"{level!r} is no level"[:_SAID])
         if facts["file"] != LEVELS[level]:
             raise ValueError(f"level {level} is {LEVELS[level]}, not {facts['file']!r}"[:_SAID])
-        sent = (facts["linear"], facts["angular"])
-        linear, angular = (None, None) if bool in map(type, sent) else map(_finite, sent)
+        linear, angular = _finite(facts["linear"]), _finite(facts["angular"])
         if linear is None or linear <= 0 or angular is None or angular <= 0:
             raise ValueError(
                 f"level {level}'s deflections are not above nought: "
@@ -363,8 +365,8 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     so a solid past what a measurement may send is refused unread. The kit is
     written here rather than by the kernel's encoder, so the API never loads the
     kernel to send it. The worker writes the solid's meshes at every level in
-    the same request, from the solid it measures, and they are taken into the
-    directory the store hands over as a build's files are.
+    the same request, from the solid it measures, into the directory the store
+    hands over: :func:`measure_solids` is told it as a build's export directory.
 
     Raises :class:`SolidRefused` where no worker answers -- with no worker
     address there is none, and nothing is stored -- where the worker refuses
@@ -714,8 +716,8 @@ class SolidStore:
         Refused unless the facts read as a solid's and the meshes as every one
         of :data:`LEVELS`, finest first, each no larger than the one finer than
         it in triangles or in bytes: so an entry is never put in place with a
-        record it would itself refuse to read back, or a coarse mesh no
-        smaller than the fine one. The meshes are written into a directory of
+        record it would itself refuse to read back, or a coarse mesh larger than
+        the one finer than it. The meshes are written into a directory of
         their own inside ``incoming`` and taken from it as staged files are,
         each a plain file under its own name and the size cap, then copied in
         beside the solid; the directory is removed whatever comes of it.
@@ -1452,7 +1454,9 @@ def _read_meta(entry: Path, key: str) -> _Recorded:
     A record of no facts, or of facts that are not a solid's, is damage: nothing
     is put in place unmeasured, so the entry was not put there as it stands. One
     recording no meshes has none, as an entry stored before they were made with
-    it does; one recording meshes that are not a level's is damage.
+    it does; one recording meshes that are not a level's, a mesh whose file it
+    does not hold, or a coarser level's file with no mesh for it is damage, since
+    no put of this store writes one.
     """
     try:
         held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1476,6 +1480,9 @@ def _read_meta(entry: Path, key: str) -> _Recorded:
         )
         measured = Measured.read(meta["measured"])
         meshes = tuple(Mesh.read(mesh) for mesh in meta.get("meshes", []))
+        listed, meshed = {f.name for f in files}, {mesh.file for mesh in meshes}
+        if not meshed <= listed or not (listed & set(LEVEL_FILES)) <= meshed:
+            raise ValueError(f"its meshes {sorted(meshed)} are not its files {sorted(listed)}")
     # RecursionError for a record nested past the parser's depth, which no
     # put writes either.
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as damaged:

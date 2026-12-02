@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
+from cadless.artifact_kinds import LEVEL_FILES
 from cadless.config import settings
 
 #: How one part of a build is named, and how that name is read back.
@@ -106,7 +107,7 @@ def exported_parts(src_dir: Path, kind: str) -> list[Path]:
 _METRES_PER_UNIT = 0.001
 
 #: The angle a tessellated curve may turn between segments, in radians: the
-#: value every GLB has been meshed at, so a file's mesh stays as fine as it was.
+#: value every build's GLB has been meshed at, so its mesh stays as fine as it was.
 _ANGULAR_DEFLECTION = 0.1
 
 #: STEP settings the files have always been written with: each edge's curves on
@@ -548,8 +549,8 @@ def export_glb(
 
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
     ``settings.gltf_deflection``. ``angular`` is the angle a curve may turn
-    between segments, in radians, defaulting to the one every GLB has been
-    meshed at. A part ``prepare`` meshed, handed as ``prepare`` made it, is
+    between segments, in radians, defaulting to the one every build's GLB has
+    been meshed at. A part ``prepare`` meshed, handed as ``prepare`` made it, is
     written from the mesh it carries. Asked for either fineness it is meshed for
     that on a copy (``_to_cut_anew``): the mesh it carries was cut at the
     default. Given a location of its own it is written as any located shape is,
@@ -577,8 +578,8 @@ def export_glb(
 #: A stored solid's coarser meshes, as (linear, angular) deflections, coarsest
 #: last, each written beside the fine ``model.glb`` under ``LEVEL_FILES``. The
 #: angle coarsens with the length: the linear deflection is relative to each
-#: edge's size, so a curve is held to the angle first, and eight times the length
-#: at the fine angle meshes most curved parts exactly as finely as the fine level.
+#: edge's size, so a curve is held to the angle first, and a coarser length
+#: alone leaves a curved part as fine as before.
 COARSE_LEVELS = ((0.8, 0.5), (2.0, 1.0))
 
 #: How a stored mesh was cut and written, before the versions that name it.
@@ -646,9 +647,9 @@ def export_levels(result, out_dir: str) -> list[dict]:
 
     ``model.glb`` is read as level 0: it must already be in ``out_dir``, written
     by :func:`export_glb` at the default fineness. Each level of
-    ``COARSE_LEVELS`` is then cut from a copy of ``result`` with no mesh on it:
-    the mesher keeps a mesh at least as fine as the one asked for, so a shape
-    still carrying a finer one would be written fine again. A level that comes
+    ``COARSE_LEVELS`` is then cut from a deep copy of ``result``, which carries
+    no mesh: the mesher keeps a mesh at least as fine as the one asked for, so
+    a shape still carrying a finer one would be written fine again. A level that comes
     out with more triangles or bytes than the level finer than it is written as
     that finer level, and described as it, so no coarser file is ever the larger.
 
@@ -656,10 +657,6 @@ def export_levels(result, out_dir: str) -> list[dict]:
     1 and 2, each file by its name in ``out_dir``. Raises ``FileNotFoundError``
     where there is no ``model.glb`` to read.
     """
-    from OCP.BRepTools import BRepTools  # noqa: PLC0415 - lazy, as the kernel is
-
-    from cadless.artifact_kinds import LEVEL_FILES  # noqa: PLC0415 - lazy, as above
-
     out = Path(out_dir)
     named = mesher()
 
@@ -679,7 +676,6 @@ def export_levels(result, out_dir: str) -> list[dict]:
     ):
         finer = levels[-1]
         bare = copy.deepcopy(result)
-        BRepTools.Clean_s(bare.wrapped)
         export_glb(bare, out_dir, Path(file).stem, deflection=linear, angular=angular)
         cut = level(number, file, linear, angular)
         larger = (out / file).stat().st_size > (out / finer["file"]).stat().st_size

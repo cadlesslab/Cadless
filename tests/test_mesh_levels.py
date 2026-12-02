@@ -62,18 +62,18 @@ def test_a_box_s_glb_holds_its_twelve_triangles(tmp_path):
     assert glb_triangles(export_glb(_parts()["box"], str(tmp_path))) == 12
 
 
-def test_each_level_is_named_by_its_deflections_and_one_mesher(tmp_path, monkeypatch):
+def test_each_level_is_described_by_the_deflections_it_was_cut_at(tmp_path, monkeypatch):
     from cadless import exporters
 
-    monkeypatch.setattr(exporters, "COARSE_LEVELS", ((0.8, 0.5), (2.0, 1.0)))
+    monkeypatch.setattr(exporters, "COARSE_LEVELS", ((0.6, 0.4), (1.5, 0.9)))
     levels = _levels(_parts()["torus"], tmp_path)
 
     assert [(level["level"], level["linear"], level["angular"]) for level in levels] == [
         (0, 0.1, 0.1),
-        (1, 0.8, 0.5),
-        (2, 2.0, 1.0),
+        (1, 0.6, 0.4),
+        (2, 1.5, 0.9),
     ]
-    assert len({level["mesher"] for level in levels}) == 1
+    assert {level["mesher"] for level in levels} == {exporters.mesher()}
 
 
 def test_the_mesher_names_the_kernel_and_the_exporter_s_own_code():
@@ -85,8 +85,9 @@ def test_the_mesher_names_the_kernel_and_the_exporter_s_own_code():
 
     assert "ocp=" in named and "build123d=" in named
     assert hashlib.sha256(Path(exporters.__file__).read_bytes()).hexdigest() in named
-    # It sits inside a blob's level name, whose fields are split on these.
-    assert ";" not in named and "\n" not in named
+    # It sits inside a blob's level name, whose fields a semicolon parts, and the
+    # store records only a mesher of printable text.
+    assert ";" not in named and named.isprintable()
 
 
 def test_a_level_that_would_come_out_larger_is_the_finer_one_again(tmp_path, monkeypatch):
@@ -103,6 +104,30 @@ def test_a_level_that_would_come_out_larger_is_the_finer_one_again(tmp_path, mon
         fine["triangles"],
     )
     assert coarsest["triangles"] < fine["triangles"]
+
+
+@pytest.mark.parametrize("larger", ["bytes", "triangles"])
+def test_a_level_larger_by_one_measure_alone_is_the_finer_one_again(tmp_path, monkeypatch, larger):
+    from cadless import exporters
+
+    counted = exporters.glb_triangles
+    if larger == "bytes":
+        # Cut finer than the fine level, so its file is the larger, while every
+        # level is counted as holding as many triangles as the next.
+        monkeypatch.setattr(exporters, "COARSE_LEVELS", ((0.02, 0.05), (2.0, 1.0)))
+        monkeypatch.setattr(exporters, "glb_triangles", lambda path: 1)
+    else:
+        # Cut as it is, so its file is the smaller, while it is counted as
+        # holding more triangles than the fine one.
+        monkeypatch.setattr(
+            exporters,
+            "glb_triangles",
+            lambda path: 10**6 if Path(path).name == "lod1.glb" else counted(path),
+        )
+
+    _levels(_parts()["torus"], tmp_path)
+
+    assert (tmp_path / "lod1.glb").read_bytes() == (tmp_path / "model.glb").read_bytes()
 
 
 def test_a_part_that_still_carries_a_fine_mesh_is_cut_coarse_all_the_same(tmp_path):
@@ -136,10 +161,33 @@ def test_a_coarser_angle_reaches_the_mesh(tmp_path):
     assert coarse < fine
 
 
+def _glb(document: bytes, *, said: int | None = None) -> bytes:
+    """A binary glTF holding ``document`` as its JSON, whose chunk says it is ``said`` long."""
+    import struct
+
+    size = len(document) if said is None else said
+    return (
+        struct.pack("<4sII", b"glTF", 2, 20 + len(document))
+        + struct.pack("<I4s", size, b"JSON")
+        + document
+    )
+
+
+_LINES = b'{"accessors": [{"count": 6}], "meshes": [{"primitives": [{"mode": 1, "indices": 0}]}]}'
+_NO_ACCESSOR = b'{"accessors": [], "meshes": [{"primitives": [{"indices": 0}]}]}'
+
+
 @pytest.mark.parametrize(
     "damage",
-    [b"", b"glTF\x02\x00\x00\x00", b"PK\x03\x04" + b"\x00" * 32],
-    ids=["empty", "header-only", "not-a-glb"],
+    [
+        b"",
+        _glb(b"{}", said=100),
+        b"PK\x03\x04" + b"\x00" * 32,
+        _glb(b"not json"),
+        _glb(_LINES),
+        _glb(_NO_ACCESSOR),
+    ],
+    ids=["empty", "its-json-cut-short", "not-a-glb", "not-json", "lines", "no-accessor"],
 )
 def test_a_file_that_is_no_glb_has_no_triangles_to_count(tmp_path, damage):
     from cadless.exporters import glb_triangles

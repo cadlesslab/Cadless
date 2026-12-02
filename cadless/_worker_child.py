@@ -20,7 +20,7 @@ summary, measurement and export.
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
      python -m cadless._worker_child --measure <kit_file> [<export_dir>] [<scale>]
-     <memory_bytes> [<wall_secs>] [<check_file>] [<kinds>]
+     <memory_bytes> [<levels>] [<wall_secs>] [<check_file>] [<kinds>]
 """
 
 from __future__ import annotations
@@ -451,8 +451,10 @@ def _finish(
                 # second field would be a second place for the two to disagree.
                 summary[f"{kind}_path"] = paths[0]
             # By exact name: ``assembly.json`` beside them is the pipeline's
-            # motion file, not this build's to clear.
-            for name in exporters.ASSEMBLY_FILES.values():
+            # motion file, not this build's to clear. A level is cleared whatever
+            # was asked, so a run that writes none never leaves an earlier one's
+            # to be read as its own.
+            for name in (*exporters.ASSEMBLY_FILES.values(), *LEVEL_FILES):
                 stale = Path(export_dir) / name
                 if stale.is_symlink() or stale.exists():
                     stale.unlink()
@@ -463,12 +465,6 @@ def _finish(
                 whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
-            # Cleared whatever was asked, as every file here is, so a run that
-            # writes none never leaves an earlier one's to be read as its own.
-            for name in LEVEL_FILES:
-                stale = Path(export_dir) / name
-                if stale.is_symlink() or stale.exists():
-                    stale.unlink()
             # From the very part just measured and written as the glb, so the
             # meshes stored with a solid are of the solid its verdict is of.
             if levels:

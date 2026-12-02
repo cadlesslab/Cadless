@@ -862,17 +862,25 @@ def test_a_level_an_earlier_run_left_is_cleared(tmp_path):
     assert not (tmp_path / "lod1.glb").exists()
 
 
+_NOT_ONE_PART = "levels are made of one part's solid, not of a build"
+_NO_GLB = "levels are written beside a glb, and none is written"
+
+
 @pytest.mark.parametrize(
-    "asked",
+    ("asked", "refused"),
     [
-        {**_overlapping(), "kinds": ["glb"]},
-        {**_sent(("solid", _BASE)), "kinds": ["stl"]},
-        {**_sent(("solid", _BASE)), "kinds": ["glb"], "export_dir": None},
+        ({**_overlapping(), "kinds": ["glb"]}, _NOT_ONE_PART),
+        ({**_sent(("solid", _BASE)), "kinds": ["stl"]}, _NO_GLB),
+        ({**_sent(("solid", _BASE)), "kinds": ["glb"], "export_dir": None}, _NO_GLB),
     ],
     ids=["two-parts", "no-glb", "no-export-dir"],
 )
-def test_levels_are_made_only_of_one_solid_written_as_a_glb(staging, asked):
-    result = _measure(staging, **asked, levels=True).json()
+def test_levels_are_made_only_of_one_solid_written_as_a_glb(staging, asked, refused):
+    # Refused as asked, before anything is decoded or written: not left to fail
+    # later for want of the one glb the levels are cut beside.
+    run = open_run(staging)
 
-    assert not result["ok"]
-    assert "levels" in result["error"]
+    result = _measure(staging, **{"export_dir": str(run), **asked}, levels=True).json()
+
+    assert (result["ok"], result["error"]) == (False, refused)
+    assert list(run.iterdir()) == []

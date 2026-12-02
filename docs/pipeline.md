@@ -222,7 +222,8 @@ placement that does more than turn and move, and puts the parts together as the
 build had them, sharing a solid between the parts that place it; a kit that
 does not read back as the tree it was sent as is refused. It then measures and exports them through the same steps a
 build's result takes, so the files written are the build's model, though not
-its bytes: a bare solid comes back a compound of one. The files come back
+its bytes: a bare solid comes back a compound of one; the solid store also asks
+for a solid's two coarser meshes beside its glb. The files come back
 through staging as a build's do, and the request is held to its order as a
 build's is. It runs only on a worker; with no worker address, or a worker of a
 release without the route, it answers unavailable. Solids past
