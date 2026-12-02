@@ -587,6 +587,21 @@ def test_the_processors_a_measurement_is_given_are_held_to_its_quota(
     assert child._processors(str(quota_file)) == given
 
 
+@pytest.mark.parametrize(
+    ("counted", "given"), [(6, 6), (None, 1)], ids=["the machine's", "none counted"]
+)
+def test_where_no_processors_are_named_to_it_a_measurement_counts_the_machine_s(
+    monkeypatch, tmp_path, counted, given
+):
+    # Only Linux names the processors a process may run on.
+    from cadless import _worker_child as child
+
+    monkeypatch.delattr(child.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(child.os, "cpu_count", lambda: counted)
+
+    assert child._processors(str(tmp_path / "cpu.max")) == given
+
+
 def test_a_check_that_needs_more_memory_than_measuring_has_is_refused_saying_so(tmp_path):
     kit = tmp_path / "kit.json"
     kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))

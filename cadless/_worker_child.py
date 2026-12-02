@@ -490,9 +490,14 @@ def _processors(quota_file: str = "/sys/fs/cgroup/cpu.max") -> int:
 
     The quota rather than the processors alone: a container held to two of a
     machine's sixty-four may run on any of them, two at a time. Where the quota
-    cannot be read, or there is none, the processors it may run on.
+    cannot be read, or there is none, the processors it may run on. Only Linux
+    names those; elsewhere the machine's are counted, or one where they cannot
+    be.
     """
-    count = len(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count() or 1
     try:
         with open(quota_file, encoding="ascii") as fh:
             quota, period = fh.read().split()
