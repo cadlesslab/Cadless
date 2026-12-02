@@ -2,6 +2,7 @@
 
 import base64
 import json
+import math
 import os
 import re
 import subprocess
@@ -161,11 +162,32 @@ rear = Compound(children=wheels[2:], label="axle")
 result = Compound(children=[body, front, rear], label="car")
 """
 
-#: The car with its parts side by side, so the volume is compared on a build
-#: whose own is every part's (see the test of that below).
-_FLAT_CAR = _CAR.replace(
-    "result = Compound(children=[body, front, rear]", "result = Compound(children=[body, *wheels]"
+#: The car with its axles in a chassis beside a seat: each wheel is under a
+#: group under a group.
+_DEEP_CAR = _CAR.replace(
+    'result = Compound(children=[body, front, rear], label="car")',
+    'chassis = Compound(children=[body, front, rear], label="chassis")\n'
+    "seat = Pos(0, 0, 2.5) * Box(1, 1, 1)\n"
+    'seat.label = "seat"\n'
+    'result = Compound(children=[seat, chassis], label="car")',
 )
+
+#: Each car's volume from the sizes its script gives its parts: the body, the
+#: wheel placed four times, and the seat of the deeper one.
+_EVERY_PART = {
+    _CAR: 6 * 3 * 1 + 4 * (math.pi * 1**2 * 0.5),
+    _DEEP_CAR: 1**3 + 6 * 3 * 1 + 4 * (math.pi * 1**2 * 0.5),
+}
+
+#: Two parts under no group that overlap.
+_OVERLAPPING = """
+from build123d import *
+base = Box(2, 2, 2)
+base.label = "base"
+lid = Pos(1, 0, 0) * Box(2, 3, 4)
+lid.label = "lid"
+result = Compound(children=[base, lid])
+"""
 
 
 @pytest.fixture(scope="module")
@@ -262,20 +284,40 @@ def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, bui
 
 def test_a_volume_measured_again_is_the_build_s_to_a_millionth(staging, built):
     # The kit is in millimetres and the volume reported is in the build's units:
-    # what is divided by the scale cubed is held to the same tolerance.
-    measured = _measure(staging, **_kit_of(_FLAT_CAR, 10.0), scale=10.0, kinds=["step"])
+    # what is divided by the scale cubed is held to the same tolerance. The kit
+    # puts the parts under their groups otherwise than the script did.
+    measured = _measure(staging, **_kit_of(_DEEP_CAR, 10.0), scale=10.0, kinds=["step"])
 
     assert measured.json()["ok"], measured.json()["error"]
-    assert measured.json()["volume"] == pytest.approx(built(_FLAT_CAR, 10.0).volume, rel=1e-6)
+    assert measured.json()["volume"] == pytest.approx(built(_DEEP_CAR, 10.0).volume, rel=1e-6)
 
 
-@pytest.mark.xfail(strict=True, reason="a build's volume leaves out a part under a nested group")
-def test_a_build_s_volume_is_every_part_s(built):
-    namespace: dict = {}
-    exec(_CAR, namespace)  # noqa: S102 - this test's own script
-    every = sum(solid.volume for solid in namespace["result"].solids())
+@pytest.mark.parametrize("script", [_CAR, _DEEP_CAR], ids=["groups", "groups-in-groups"])
+def test_a_build_s_volume_is_every_part_s(built, script):
+    assert built(script).volume == pytest.approx(_EVERY_PART[script], rel=1e-6)
 
-    assert built(_CAR).volume == pytest.approx(every, rel=1e-6)
+
+@pytest.mark.parametrize("script", [_CAR, _DEEP_CAR], ids=["groups", "groups-in-groups"])
+def test_a_volume_measured_again_is_every_part_s(staging, script):
+    measured = _measure(staging, **_kit_of(script), kinds=["step"]).json()
+
+    assert measured["ok"], measured["error"]
+    assert measured["volume"] == pytest.approx(_EVERY_PART[script], rel=1e-6)
+
+
+def test_parts_under_no_group_count_each_whole_where_they_overlap(built):
+    # What a build of parts side by side has always reported: each part's own
+    # volume, the space two of them share counted in both, not the space they
+    # fill together.
+    assert built(_OVERLAPPING).volume == pytest.approx(2 * 2 * 2 + 2 * 3 * 4, rel=1e-9)
+
+
+def test_a_closed_shell_counts_as_it_always_has():
+    from cadless._worker_child import _volume
+
+    beside = Compound([Shell(Box(1, 2, 3).faces()), Pos(5, 0, 0) * Box(1, 1, 1)])
+
+    assert _volume(beside) == pytest.approx(1 * 2 * 3 + 1, rel=1e-9)
 
 
 def test_a_request_that_does_not_read_is_refused_without_what_it_sent(staging):

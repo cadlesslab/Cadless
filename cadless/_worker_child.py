@@ -178,11 +178,47 @@ def _degenerate(summary: dict) -> str | None:
     return None
 
 
+def _volume(result) -> float:
+    """Every solid's and shell's volume under ``result``, however deep its groups go.
+
+    build123d's volume of a compound reads what it holds and what the compounds
+    directly in it hold, no deeper -- and its ``Part`` is a compound around its
+    solid, so one group of them was already too deep. A build would then report
+    a volume missing parts, and its measurement made again, the same parts under
+    groups put together another way, a different one. Walked here, each
+    placement counts whatever its depth. A sum, not the space the parts fill
+    together: parts that overlap count twice, as parts side by side under no
+    group always have.
+    """
+    from build123d import Shell, Solid  # noqa: PLC0415 - lazy, as the exporters are
+    from build123d.topology import downcast  # noqa: PLC0415 - as above
+    from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_SHELL, TopAbs_SOLID  # noqa: PLC0415
+    from OCP.TopoDS import TopoDS_Compound, TopoDS_Iterator  # noqa: PLC0415
+
+    if not isinstance(result.wrapped, TopoDS_Compound):
+        return float(result.volume)
+    measured = {TopAbs_SOLID: Solid, TopAbs_SHELL: Shell}
+    total = 0.0
+    # A list rather than recursion: how deep a script nests is the script's.
+    pending = [result.wrapped]
+    while pending:
+        children = TopoDS_Iterator(pending.pop())
+        while children.More():
+            child = children.Value()
+            kind = child.ShapeType()
+            if kind == TopAbs_COMPOUND:
+                pending.append(child)
+            elif kind in measured:
+                total += measured[kind](downcast(child)).volume
+            children.Next()
+    return total
+
+
 def _summarise(result) -> dict:
     bbox = result.bounding_box()
     size = bbox.size
     return {
-        "volume": float(result.volume),
+        "volume": _volume(result),
         "bbox": [float(size.X), float(size.Y), float(size.Z)],
         # Cheap, deterministic metrics for post-condition assertions.
         # min_wall_thickness is deliberately omitted: a robust OCCT thickness probe

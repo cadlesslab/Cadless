@@ -175,6 +175,11 @@ is what it gives up.
 `ExecResult` carries `ok` / `error` / `timed_out`, the geometry summary
 (`volume`, `bbox`, `part_count`, `manifold`, `min_wall_thickness`), the four
 artifact paths, and a `repair_context` the loop feeds back to the model.
+`volume` is every part's own, summed however deep its groups nest: parts that
+overlap count in each, not the space they fill together. build123d's own
+volume of a compound reads no deeper than the compounds directly in it, so it
+left out parts under groups, and a build and its measurement made again, which
+nest the same parts otherwise, disagreed.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
