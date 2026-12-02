@@ -510,23 +510,32 @@ def measure(argv: list[str]) -> int:
 
     import build123d  # noqa: PLC0415 - the kernel, loaded before the limit
     from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
+    from OCP.OSD import OSD_ThreadPool  # noqa: PLC0415 - as above
 
     import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
     from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
 
-    # The kernel starts a pool of threads, one for each processor, the first
-    # time it meshes in parallel, and keeps them. Started under the limit, their
-    # stacks would come out of the budget, and a machine of many processors
-    # would have none left to measure with.
-    BRepMesh_IncrementalMesh(build123d.Box(1, 1, 1).wrapped, 0.5, False, 0.5, True)
+    # The kernel keeps a pool of threads, one for each processor, and starts
+    # them as its parallel work first asks for them: no more than a job has
+    # items. Started under the limit, their stacks would come out of the
+    # budget, and a machine of many processors would have none left to measure
+    # with. So all of them are started here, by a mesh of more boxes than the
+    # pool has threads.
+    threads = OSD_ThreadPool.DefaultPool_s().NbThreads()
+    boxes = [build123d.Pos(2 * at, 0, 0) * build123d.Box(1, 1, 1) for at in range(threads + 1)]
+    BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
     try:
         _limit_memory(memory)
     except (OSError, ValueError) as unset:
         _emit({"ok": False, "error": f"a measurement's memory cannot be limited: {unset}"})
         return 1
-    asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
+    try:
+        asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
+    except MemoryError:
+        _emit({"ok": False, "error": "the check asked needs more memory than a measurement has"})
+        return 1
     if asked is None:
         return 1
     request, kinds = asked

@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from build123d import Box, Color, Compound, Cone, Cylinder, Pos, Rot, Sphere
+from build123d import Box, Color, Compound, Cone, Cylinder, Line, Pos, Rot, Solid, Sphere
 
 from cadless.solid_bytes import decode, encode
 
@@ -109,9 +109,17 @@ def _car():
     return Compound(children=[body, front, rear], label="car")
 
 
-#: One of each way a build's result holds its parts, as the tree reads them.
+def _rig():
+    """Groups, one of them named and holding no solid: a build numbers it all the same."""
+    guide = Compound(children=[Line((0, 0), (10, 0))], label="guide")
+    body = Compound(children=[_labelled(Pos(5, 0, 0) * Box(1, 1, 1), "box")], label="body")
+    return Compound(children=[_labelled(Box(2, 2, 2), "base"), guide, body], label="rig")
+
+
+#: Builds whose results hold their parts in different ways, as the tree reads them.
 _BUILDS = {
     "groups": _car,
+    "a-group-of-no-solid": _rig,
     "one-named-solid": lambda: _labelled(Box(4, 2, 1), "brick", (0.2, 0.4, 0.9, 1)),
     "one-solid": lambda: Box(1, 2, 3),
     "bare-root-of-one-named": lambda: Compound(children=[_labelled(Box(1, 2, 3), "body")]),
@@ -126,12 +134,19 @@ _BUILDS = {
 
 
 def _read(tree):
-    """What a tree says of a build: its name, its groups, and each part with its box."""
+    """What a tree says of a build: its name, and each part with its groups and box.
+
+    Group ids by the order they first appear: a build counts a group holding no
+    solid, which nothing it writes shows, so only the groups' order is its own.
+    """
+    first: dict[int, int] = {}
     boxes = [part.solid.bounding_box() for part in tree.parts]
     return (
         tree.name,
-        tree.groups,
-        [(p.name, p.path, p.group_ids, p.color) for p in tree.parts],
+        [
+            (p.name, p.path, [first.setdefault(i, len(first)) for i in p.group_ids], p.color)
+            for p in tree.parts
+        ],
         [tuple(round(v, 6) for v in (*box.min, *box.max)) for box in boxes],
     )
 
@@ -144,6 +159,24 @@ def test_a_kit_reads_back_as_the_tree_it_was_written_from(build):
     tree = build_tree(build())
 
     assert _read(build_tree(decode_kit(encode_kit(tree)))) == _read(tree)
+
+
+def test_an_unnamed_build_of_one_solid_comes_back_as_that_solid():
+    # Its kit reads as a bare root holding one solid too; most builds are the
+    # solid, and a file written of a root holding it has a node more.
+    from cadless.assembly_tree import build_tree
+    from cadless.solid_bytes import decode_kit, encode_kit
+
+    assert isinstance(decode_kit(encode_kit(build_tree(Box(1, 2, 3)))), Solid)
+
+
+def test_a_solid_turned_inside_out_whole_is_refused():
+    # The checker passes it, and its volume is less than none: beside other
+    # parts it would take from theirs.
+    inside_out = Solid(Box(1, 2, 3).solids()[0].wrapped.Reversed())
+
+    with pytest.raises(ValueError, match="not a valid closed solid"):
+        decode(encode(inside_out))
 
 
 def _kit():

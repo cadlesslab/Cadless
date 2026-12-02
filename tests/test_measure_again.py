@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from build123d import Box, Compound, Pos, Shell, Solid
+from build123d import Box, Compound, Cylinder, Pos, Shell, Solid
 from fastapi.testclient import TestClient
 
 import worker.service as service
@@ -437,11 +437,19 @@ def test_a_build_runs_with_no_limit_on_its_memory_but_the_container_s(tmp_path):
 
 def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memory(tmp_path):
     # Started under the limit, their stacks come out of the budget, one per
-    # processor: a machine of many would have nothing left to measure with.
+    # processor: a machine of many would have nothing left to measure with. The
+    # pool is made as large as such a machine's, so this runner stands for one,
+    # and the part measured has edges enough to ask for every thread of it.
+    plate = Box(40, 40, 2)
+    for x in range(8):
+        for y in range(5):
+            plate -= Pos(-15 + 4 * x, -10 + 5 * y, 0) * Cylinder(1, 3)
     kit = tmp_path / "kit.json"
-    kit.write_text(json.dumps(_kit_of(_CAR)))
+    kit.write_text(json.dumps(_wired(encode_kit(build_tree(plate)))))
     probe = (
         "from pathlib import Path\n"
+        "from OCP.OSD import OSD_ThreadPool\n"
+        "OSD_ThreadPool.DefaultPool_s(32)\n"
         "from cadless import _worker_child as child\n"
         "def threads():\n"
         "    status = Path('/proc/self/status').read_text().splitlines()\n"
@@ -545,7 +553,7 @@ def test_a_body_past_the_cap_is_refused_whatever_length_it_declares(monkeypatch)
     replies, read = _served(b"A" * (8 * 1024 * 1024), declared=12, piece=65536)
 
     assert replies[0]["status"] == 413
-    assert read < 128, "the body was read past the cap"
+    assert read <= 32, "the body was read past the cap"
 
 
 def test_a_length_declared_past_the_cap_is_refused_with_nothing_read(monkeypatch):

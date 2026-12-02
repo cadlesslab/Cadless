@@ -67,7 +67,8 @@ class RunRequest(BaseModel):
 #: What a measurement request may carry beside the solids' bytes: their base64
 #: is a third larger, and each part's names, groups, colour and placement come
 #: with it, with the request and the kinds. A kilobyte a part, for as many parts
-#: as a build may have: a part whose names run past that is in a kit refused.
+#: as a build may have: a kit of that many whose parts take more on average,
+#: written out, is refused.
 _MEASURE_OVERHEAD = MAX_PARTS * 1024
 
 

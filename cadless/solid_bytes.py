@@ -7,8 +7,8 @@ is the solid that was encoded, and written again it is the same bytes.
 Rejected: STEP, which reads back through a repairing reader with tolerances of
 its own, so the solid measured could differ from the one served.
 
-A build of several parts travels as a kit: each solid once, and per part its
-name, its groups, its colour and where it places its solid. Measured again from
+Every measurement travels as a kit: each solid once, and per part its name,
+its groups, its colour and where it places its solid. Measured again from
 that, the build's tree comes back whole -- names, groups, colours, and which
 parts place one solid -- so what is written from it is what the build wrote,
 rather than every part grey, flat and meshed apart.
@@ -24,7 +24,7 @@ from OCP.BinTools import BinTools
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopoDS import TopoDS_Shape
 
-from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX, unnamed
 
 # Each section of the format opens with its name and the number of entries that
 # follow, as text. The reader makes room for each entry the count promises
@@ -76,13 +76,15 @@ def decode(data: bytes):
     but one solid: a part is one solid, so anything else was not written as one.
     A count no bytes could hold is refused before the kernel reads any of them.
     Raises it too where the kernel's checker finds the solid is not valid -- a
-    face missing, or its faces turned inward. The kernel gives such a solid a
-    volume all the same, of space it does not enclose, so measured it would
-    enter the store as a verdict on nothing. The checker alone: build123d's own
-    test of an edge between exactly two faces counts a pole or an apex as an
-    edge of one, and so refuses every sphere and pointed cone. A build keeps
-    such a solid and its own verdict on it; only what is measured again is held
-    to this.
+    face missing, or some of its faces turned inward -- or where its volume is
+    not more than nothing, as a solid turned inside out whole is, which the
+    checker passes. The kernel gives either a volume all the same, of space it
+    does not enclose or less than none, so measured it would enter the store as
+    a verdict on nothing, or take from the parts beside it. The checker rather
+    than build123d's test of an edge between exactly two faces, which counts a
+    pole or an apex as an edge of one and so refuses every sphere and pointed
+    cone. A build keeps such a solid and its own verdict on it; only what is
+    measured again is held to this.
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
@@ -100,7 +102,7 @@ def decode(data: bytes):
     if shape.ShapeType() != TopAbs_SOLID:
         raise ValueError(f"the bytes hold a {shape.ShapeType().name}, not one solid")
     solid = Solid(shape)
-    if not solid.is_valid:
+    if not solid.is_valid or not solid.volume > 0:
         raise ValueError("not a valid closed solid")
     return solid
 
@@ -148,14 +150,14 @@ def _number(value) -> bool:
 
 
 #: How far from the origin a part may be placed, in millimetres: a kilometre.
-#: Farther, the coordinates of a placed solid keep less of their precision than
-#: its volume and box are measured to, so a placement could report a solid of
-#: another size.
+#: Far past any build's size, and well inside where a placed solid's
+#: coordinates would lose the precision its volume and box are measured to --
+#: past which a placement could report a solid of another size.
 _FARTHEST = 1.0e6
 
-#: How far a placement's turn may be from one, in each of its nine numbers: as
-#: near as a turn a build worked out in doubles is, and far short of any scale
-#: or shear.
+#: How far the product of two of a placement's rows may be from a turn's -- one
+#: for a row with itself, nought for two rows -- as near as a turn a build
+#: worked out in doubles is, and far short of any scale or shear.
 _TURN_PRECISION = 1.0e-9
 
 
@@ -301,7 +303,10 @@ def decode_kit(kit: dict):
                 scale=1.0,
             )
         )
-    if name and not any(node.path for node in nodes):
+    # An unnamed kit of one unnamed part is a bare solid or a bare root holding
+    # one: read the same, and taken as the first, which most builds are.
+    bare = not name and len(nodes) == 1 and nodes[0].name == unnamed(0)
+    if (name or bare) and not any(node.path for node in nodes):
         whole = nodes[0].placed if len(nodes) == 1 else Compound([n.placed for n in nodes])
         whole.label = name
         if nodes[0].color is not None:
@@ -310,8 +315,26 @@ def decode_kit(kit: dict):
         tree = BuildTree(name=name, parts=nodes, groups=[])
         whole = assembly_compound(tree, prepare(tree, mesh=False))
     back = build_tree(whole)
-    if back.name != name or [
-        (part.name, part.path, part.group_ids, part.color) for part in back.parts
-    ] != [(node.name, node.path, node.group_ids, node.color) for node in nodes]:
+    if back.name != name or _canonical(back.parts) != _canonical(nodes):
         raise ValueError("its parts do not read back as they were sent: no build has these")
     return whole
+
+
+def _canonical(parts) -> list[tuple]:
+    """Each part's name, path, group ids and colour, its ids renumbered as they first appear.
+
+    A build numbers every named group it walks, one holding no solid among
+    them, and a kit holds only the groups its parts are in: the numbers differ
+    by those gaps where the groups they stand for do not. Renumbered, one group
+    named two ways, or one group's parts split apart, still differ.
+    """
+    seen: dict[int, int] = {}
+    return [
+        (
+            part.name,
+            part.path,
+            tuple(seen.setdefault(i, len(seen)) for i in part.group_ids),
+            part.color,
+        )
+        for part in parts
+    ]
