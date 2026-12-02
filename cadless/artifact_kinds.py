@@ -17,6 +17,35 @@ ASSEMBLY_FILES = {"assembly_glb": "assembly.glb", "assembly_step": "assembly.ste
 #: kind: no version registers it, so nothing a reader is shown changes for it.
 SOLID_FILE = "solid.brep"
 
+_LEAF_PREFIX, _LEAF_SUFFIX = "leaf_", ".brep"
+
+
+def leaf_file(n: int) -> str:
+    """The name a closure's ``n``-th solid is written under once the worker has built it.
+
+    Not an artifact either: the api stores the leaf and keeps no file of it.
+    """
+    return f"{_LEAF_PREFIX}{n}{_LEAF_SUFFIX}"
+
+
+def leaf_number(name: str) -> int | None:
+    """The ``n`` of a name :func:`leaf_file` writes, or ``None`` where ``name`` is none of them.
+
+    Only as the writer spells it, plain ASCII digits with no leading zero:
+    another spelling of the same number would name one solid twice.
+    """
+    number = name.removeprefix(_LEAF_PREFIX).removesuffix(_LEAF_SUFFIX)
+    if len(number) + len(_LEAF_PREFIX) + len(_LEAF_SUFFIX) != len(name):
+        return None
+    if not (number.isascii() and number.isdigit()) or number != str(int(number)):
+        return None
+    return int(number)
+
+
+def earlier_leaf(name: str) -> bool:
+    """Whether ``name`` is a leaf's however its number is spelled, as an earlier run's is cleared."""
+    return name.startswith(_LEAF_PREFIX) and name.endswith(_LEAF_SUFFIX)
+
 
 def parts_held(names: list | None, kinds: list[str]) -> int:
     """How many parts a version holds, given its build's part names and the kind
