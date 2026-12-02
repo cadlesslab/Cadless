@@ -21,6 +21,13 @@ from cadless.solid_bytes import encode, encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
 
+# A measurement holds itself to a limit set from the memory it holds, which it
+# reads from /proc. Where there is none it refuses every request, as it is meant
+# to, so there is nothing here to measure.
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="a measurement's memory limit is read from /proc"
+)
+
 
 @pytest.fixture
 def staging(monkeypatch, tmp_path):

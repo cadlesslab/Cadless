@@ -214,7 +214,9 @@ crosses a process boundary as JSON. Three constraints follow from that:
    "fix" it by adding `RLIMIT_AS`; a build's memory is bounded at the container
    level instead. A measurement (below) also holds itself to a data limit, set
    in the child once the kernel is loaded and its threads started; keep that
-   in measure mode, and start anything else the kernel keeps before it.
+   in measure mode, and start anything else the kernel keeps before it. The
+   limit is set from the memory the child holds, read from `/proc`, so off
+   Linux a measurement refuses rather than run without it.
 3. **The worker service must never delegate to itself.** `worker/service.py`
    constructs `Settings(worker_url="")` explicitly before calling `run_code`, so
    a worker container that happens to inherit a `worker_url` from its
