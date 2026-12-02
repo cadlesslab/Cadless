@@ -24,7 +24,9 @@ React client -> FastAPI API -> provider-neutral AI engine
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 then places the worker on an internal network. Only the proxy publishes a host
-port, bound to loopback.
+port, bound to loopback. The worker mounts only the `staging` volume it shares
+with the API; the database, artifacts, imported catalog and settings are on the
+API's own `data` volume.
 
 ## Architectural Invariants (HARD CONSTRAINTS)
 
@@ -273,9 +275,10 @@ shortcuts that exist today.
    A caller may also name the export kinds the run writes, which travel and are
    read the same way; a run that names none writes every kind.
 5. The worker executes build123d and writes the export kinds the run asked for
-   (STEP, GLB, STL, and OBJ, all four unless the caller named fewer) to the
-   shared data volume — one file per kind, or one per solid where the build
-   produced several. It reads the result as the tree build123d makes
+   (STEP, GLB, STL, and OBJ, all four unless the caller named fewer) into a
+   staging directory the API made for that build, which the API copies out once
+   into its own run directory before anything reads them — one file per kind,
+   or one per solid where the build produced several. It reads the result as the tree build123d makes
    (`cadless/assembly_tree.py`): the parts are the result's solids in the order
    `solids()` returns them, which is the order every part file is numbered by,
    and each is named from the label of the leaf it came from, or `part<i>`.
@@ -428,12 +431,33 @@ catalog content read-only.
   cm, m, in, ft) or as bare figures, read as millimetres; a size written in
   another language's unit words backs no side, which holds the build to less
   and never refuses it.
-- The API and worker share the data volume because the worker writes artifacts
-  that the API serves. The catalog mount is separate and read-only at runtime.
+- The API and the worker share only the staging volume
+  ([ADR-0011](./adr/0011-item-store-trust.md) rule 1). `run_code` gives each
+  delegated build a staging directory of its own and takes its files out once
+  (`cadless/staging.py`): opened without following a link, only the names a
+  build writes, only plain files with one link under `CADLESS_WORKER_FILE_MAX_BYTES`,
+  and no more files or bytes in all than the caps allow; anything else fails the
+  build, and a path the reply names that was not taken is dropped. The catalog
+  mount is separate and read-only at runtime.
+- The in-process path (`CADLESS_WORKER_URL` empty) runs the child as a
+  subprocess of the API, in the API's own container, with the whole data directory and the API's
+  environment, so it does not hold ADR-0011 rule 1. It is for local development
+  and tests.
+- The worker service runs one build at a time and, as a child subreaper, kills
+  every process a build started before it answers, so nothing a build left
+  running writes staging after its files are taken. Runs are kept apart by that
+  alone, so one staging volume serves one worker. A busy worker answers 503 with
+  `Retry-After`, and the API sends the build again within its own wait, so a cap
+  above the number of workers queues builds rather than losing them.
+- A build can still reach the API's port over the internal network the API and
+  the worker share, and the API's routes take no credentials, so what those
+  routes read or write — the settings endpoint and its saved keys among them —
+  is not yet out of a build's reach; the volumes alone do not hold rule 1
+  against that route.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   An empty value intentionally selects the subprocess path used by tests.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
-  worker at once (unset: no cap). A build that gets no result back is never
+  worker at once (unset: no cap; the compose stack sets one). A build that gets no result back is never
   repaired and ends the turn; `docs/pipeline.md` has the sequence.
 - A build on a turn that asked for an assembly runs on its own clock,
   `assembly_exec_timeout_secs`, and the CPU limit follows it; every other build

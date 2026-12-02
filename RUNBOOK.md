@@ -71,16 +71,44 @@ Exits non-zero on any failure.
   to the worker via `CADLESS_WORKER_URL`, persists projects/versions/artifacts.
 - `worker` runs the LLM-generated build123d code. It is on an **internal-only**
   network (`backnet`, no egress), runs **non-root** with a **read-only** root FS
-  (only `/data` + `/tmp`), and is capped by cgroup limits (`mem_limit` 1 GB,
+  (only `/staging` + `/tmp`), and is capped by cgroup limits (`mem_limit` 1 GB,
   `cpus`, `pids_limit`) — this is the real memory cap.
-- `api` + `worker` share the `data` volume so artifacts written by the worker are
-  served by the api.
+- `api` + `worker` share only the `staging` volume: the worker writes a build's
+  files there and the api copies them out. The `data` volume is the api's alone.
 
 ## PoC security posture
 For a PoC, isolation is "good enough", not hardened: shared-kernel
 containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Upgrading
+
+### Builds delegated to a worker: staging, one build at a time
+From the release that gives the worker a staging directory of its own:
+
+- Upgrade the API with or before the worker. A new worker refuses an export
+  directory outside its staging directory, which is every directory an older
+  API sends.
+- Set `CADLESS_WORKER_STAGING_DIR` to the same path in both, and give the worker
+  that directory alone. Left unset, staging sits under the data directory and a
+  worker that mounts it is not confined; the API warns at startup.
+- A worker runs one build at a time, where an older one ran several at once.
+  It answers another as busy, and the API sends that build again until the
+  build's own clock runs out, so no build is lost to a busy worker while it is
+  within its clock, whatever `CADLESS_WORKER_MAX_BUILDS` says. That setting now
+  defaults to 1.
+- A deployment that sets `CADLESS_WORKER_MAX_BUILDS` above its number of
+  workers -- 2 against one worker over http, say, sized by the worker's CPUs --
+  keeps working, but its builds now run one after another, and a build that
+  waits longer than its own clock is reported unavailable. To run two at once,
+  run two workers behind the address; otherwise set the cap to 1 so builds
+  queue in the API, where the wait is the same.
+- A worker that could not stop everything a build started refuses every build
+  until it is restarted, and says so on `/health` with a 503. Restart it on a
+  failing health check.
+- Give the worker the API's clock settings
+  (`CADLESS_EXEC_TIMEOUT_SECS`, `CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS`,
+  `CADLESS_BAKE_EXEC_TIMEOUT_SECS`) wherever one of them is raised: the worker
+  holds a build to the longest of its own.
 
 ### Past backend 1.5.1: every script runs inside the sandbox
 From the release after 1.5.1, every path that runs a script holds it to the

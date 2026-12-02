@@ -110,3 +110,16 @@ unless you ask us not to.
 The default configuration is not the one you want. Read ADR-0003 and ADR-0004
 first: you need kernel-level isolation for the worker and authentication in
 front of the settings endpoint before anyone but you can reach the stack.
+
+The compose stack keeps the worker to the staging volume it shares with the API and stops
+everything a build starts before the worker answers (ADR-0011 rule 1). That needs
+`CADLESS_WORKER_STAGING_DIR` set, and the worker given that directory alone:
+unset, staging sits under the data directory, and a worker that still mounts the
+data directory keeps reaching all of it. The API warns at startup when a worker
+is configured and the staging directory is not. Running
+builds in process, with `CADLESS_WORKER_URL` empty, does neither: a build's
+child then runs beside the database and the saved keys, which is for local
+development only. A build can still reach the API's own port over the internal
+network the API and the worker share, and the API's routes take no credentials,
+so what those routes read or write — the settings endpoint and its saved keys
+among them — is not yet out of a build's reach.

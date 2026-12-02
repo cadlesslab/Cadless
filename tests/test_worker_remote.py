@@ -1,57 +1,192 @@
 """Remote worker delegation + worker service tests."""
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
 from cadless.config import Settings
+from cadless.staging import open_run
 from cadless.worker import run_code
 
 
-def test_run_code_delegates_when_worker_url_set(monkeypatch):
-    captured = {}
+@pytest.fixture(autouse=True)
+def unreaped(monkeypatch):
+    """The worker's reaper stood in for: no test here is about it, and it is Linux's alone."""
+    from worker import reaper
 
-    class FakeResp:
-        def __init__(self, body):
-            self._b = body.encode()
+    monkeypatch.setattr(reaper, "take_charge", lambda: None)
+    monkeypatch.setattr(reaper, "running", frozenset)
+    monkeypatch.setattr(reaper, "stop_all_since", lambda before: None)
 
-        def read(self):
-            return self._b
 
-        def __enter__(self):
-            return self
+@pytest.fixture(autouse=True)
+def staging(monkeypatch, tmp_path):
+    """The staging root every setting built in a test here names, api and worker alike."""
+    root = tmp_path / "staging"
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(root))
+    return root
 
-        def __exit__(self, *a):
-            return False
 
-    def fake_urlopen(req, timeout=None):
-        captured["url"] = req.full_url
-        captured["body"] = json.loads(req.data.decode())
-        return FakeResp(
-            json.dumps(
-                {
-                    "ok": True,
-                    "volume": 8.0,
-                    "bbox": [2, 2, 2],
-                    "step_path": "/data/artifacts/1/model.step",
-                    "glb_path": "/data/artifacts/1/model.glb",
-                }
-            )
-        )
+class _Reply:
+    def __init__(self, body: dict):
+        self._b = json.dumps(body).encode()
 
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _worker_writing(monkeypatch, files, *, reply=None, sent=None, link=None):
+    """A worker that writes ``files`` into the directory it is sent and reports their paths.
+
+    ``link`` maps a name to a target the worker plants there as a link instead.
+    """
     import urllib.request
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    cfg = Settings(worker_url="http://worker:9000")
-    res = run_code(
-        "from build123d import *\nresult = Box(2,2,2)", export_dir="/data/artifacts/1", config=cfg
-    )
+    def worker(req, timeout=None):
+        body = json.loads(req.data.decode())
+        if sent is not None:
+            sent.update(body, url=req.full_url)
+        where = Path(body["export_dir"])
+        paths = {}
+        for field, (name, data) in files.items():
+            (where / name).write_bytes(data)
+            paths[field] = str(where / name)
+        for name, target in (link or {}).items():
+            os.symlink(target, where / name)
+        return _Reply({"ok": True, "volume": 8.0, "bbox": [2, 2, 2], **paths, **(reply or {})})
+
+    monkeypatch.setattr(urllib.request, "urlopen", worker)
+
+
+def _remote() -> Settings:
+    return Settings(worker_url="http://worker:9000")
+
+
+def test_run_code_delegates_when_worker_url_set(monkeypatch, tmp_path, staging):
+    sent = {}
+    _worker_writing(monkeypatch, {}, sent=sent)
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
     assert res.ok and res.volume == 8.0 and res.bbox == (2, 2, 2)
-    assert captured["url"].endswith("/run")
-    assert captured["body"]["export_dir"] == "/data/artifacts/1"
+    assert sent["url"] == "http://worker:9000/run"
+    # Never the run directory itself: a staging directory of the build's own.
+    assert Path(sent["export_dir"]).parent == staging.resolve()
 
 
-def test_run_code_remote_forwards_export_scale(monkeypatch):
+def test_the_build_s_files_are_taken_out_of_staging_into_the_run_directory(
+    monkeypatch, tmp_path, staging
+):
+    run_dir = tmp_path / "run"
+    sent = {}
+    _worker_writing(
+        monkeypatch,
+        {"step_path": ("model.step", b"step"), "glb_path": ("model.glb", b"glb")},
+        sent=sent,
+    )
+
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote())
+
+    assert (res.step_path, res.glb_path) == (
+        str(run_dir / "model.step"),
+        str(run_dir / "model.glb"),
+    )
+    assert (run_dir / "model.step").read_bytes() == b"step"
+    # Staging is cleared once taken: nothing reads it again.
+    assert not Path(sent["export_dir"]).exists()
+
+
+def test_a_reported_path_that_was_not_taken_is_dropped(monkeypatch, tmp_path):
+    secret = tmp_path / "settings.json"
+    secret.write_text("keys")
+    _worker_writing(
+        monkeypatch,
+        {"step_path": ("model.step", b"step")},
+        reply={"stl_path": str(secret), "obj_path": "/elsewhere/model.obj"},
+    )
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.ok and res.step_path == str(tmp_path / "run" / "model.step")
+    assert (res.stl_path, res.obj_path) == (None, None)
+
+
+def test_a_run_with_no_export_directory_keeps_no_path(monkeypatch):
+    import urllib.request
+
+    reported = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], "stl_path": "/shared/model.stl"}
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Reply(reported))
+
+    res = run_code("result = 1", config=_remote())
+
+    assert res.ok and res.stl_path is None
+
+
+def test_a_link_the_build_left_in_staging_fails_it(monkeypatch, tmp_path):
+    secret = tmp_path / "settings.json"
+    secret.write_text("keys")
+    run_dir = tmp_path / "run"
+    _worker_writing(monkeypatch, {}, link={"model.stl": secret})
+
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote())
+
+    assert (res.ok, res.unavailable) == (False, False)
+    assert res.error == "the build's files were refused: model.stl is not a plain file"
+    assert not (run_dir / "model.stl").exists()
+
+
+def test_a_worker_refusing_the_build_s_directory_says_why_and_is_not_repaired(
+    monkeypatch, tmp_path
+):
+    import io
+    import urllib.error
+    import urllib.request
+
+    said = b'{"detail": "the export directory is not empty"}'
+
+    def refused(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(said))
+
+    monkeypatch.setattr(urllib.request, "urlopen", refused)
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.unavailable
+    assert res.error.endswith("(the export directory is not empty)")
+
+
+def test_a_worker_that_gave_no_answer_leaves_the_run_directory_alone(monkeypatch, tmp_path):
+    import urllib.error
+    import urllib.request
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "model.stl").write_bytes(b"an earlier attempt")
+    sent = {}
+
+    def no_answer(req, timeout=None):
+        sent.update(json.loads(req.data.decode()))
+        (Path(sent["export_dir"]) / "model.stl").write_bytes(b"half written")
+        raise urllib.error.HTTPError(req.full_url, 503, "busy", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_answer)
+
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote())
+
+    assert res.unavailable
+    assert (run_dir / "model.stl").read_bytes() == b"an earlier attempt"
+    assert not Path(sent["export_dir"]).exists()
+
+
+def test_run_code_remote_forwards_export_scale(monkeypatch, tmp_path):
     captured = {}
 
     class FakeResp:
@@ -75,7 +210,7 @@ def test_run_code_remote_forwards_export_scale(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     cfg = Settings(worker_url="http://worker:9000")
-    run_code("result = 1", export_dir="/data/artifacts/1", export_scale=1000.0, config=cfg)
+    run_code("result = 1", export_dir=str(tmp_path / "run"), export_scale=1000.0, config=cfg)
     assert captured["body"]["export_scale"] == 1000.0
 
 
@@ -122,7 +257,7 @@ def test_worker_service_health():
 
 
 @pytest.mark.build123d
-def test_worker_service_run_executes_build123d(tmp_path):
+def test_worker_service_run_executes_build123d(staging):
     from fastapi.testclient import TestClient
 
     from worker.service import app
@@ -132,7 +267,7 @@ def test_worker_service_run_executes_build123d(tmp_path):
             "/run",
             json={
                 "code": "from build123d import *\nresult = Box(3,3,3)",
-                "export_dir": str(tmp_path),
+                "export_dir": str(open_run(staging)),
             },
         )
     assert r.status_code == 200
@@ -271,32 +406,19 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
     assert res.parts == parts
 
 
-def test_run_code_remote_carries_the_whole_assembly_paths(monkeypatch):
-    import urllib.request
-
-    class FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def read(self):
-            return json.dumps(
-                {
-                    "ok": True,
-                    "volume": 1.0,
-                    "bbox": [1, 1, 1],
-                    "assembly_glb_path": "/d/assembly.glb",
-                    "assembly_step_path": "/d/assembly.step",
-                }
-            ).encode()
-
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: FakeResp())
-    res = run_code("result = 1", config=Settings(worker_url="http://worker:9000"))
+def test_run_code_remote_carries_the_whole_assembly_paths(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    _worker_writing(
+        monkeypatch,
+        {
+            "assembly_glb_path": ("assembly.glb", b"glb"),
+            "assembly_step_path": ("assembly.step", b"step"),
+        },
+    )
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote())
     assert (res.assembly_glb_path, res.assembly_step_path) == (
-        "/d/assembly.glb",
-        "/d/assembly.step",
+        str(run_dir / "assembly.glb"),
+        str(run_dir / "assembly.step"),
     )
 
 
@@ -649,17 +771,22 @@ def test_kinds_that_cannot_be_used_are_refused_before_a_worker_is_asked(monkeypa
     assert (res.ok, res.error) == (False, _REFUSED_KINDS + fault)
 
 
-def test_a_worker_that_takes_no_kinds_is_reported_as_writing_every_kind_it_wrote(monkeypatch):
+def test_a_worker_that_takes_no_kinds_is_reported_as_writing_every_kind_it_wrote(
+    monkeypatch, tmp_path
+):
     # The api and the worker can be of different releases. A worker that
     # predates the kinds ignores them, and what it wrote is not passed off as
     # what was asked.
-    written = {f"{kind}_path": f"/shared/model.{kind}" for kind in ("step", "glb", "stl", "obj")}
-    reply = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], **written}
+    kinds = ("step", "glb", "stl", "obj")
+    _worker_writing(monkeypatch, {f"{kind}_path": (f"model.{kind}", b"") for kind in kinds})
 
-    res = _reply(monkeypatch, json.dumps(reply), kinds=["glb"])
+    run_dir = tmp_path / "run"
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote(), kinds=["glb"])
 
     assert res.ok is True
-    assert (res.step_path, res.glb_path, res.stl_path, res.obj_path) == tuple(written.values())
+    assert (res.step_path, res.glb_path, res.stl_path, res.obj_path) == tuple(
+        str(run_dir / f"model.{kind}") for kind in kinds
+    )
 
 
 def test_worker_service_hands_kinds_to_run_code_only_where_they_were_asked(monkeypatch):
@@ -712,16 +839,17 @@ def test_worker_service_answers_kinds_it_cannot_use_with_the_reader_s_sentence(s
 
 
 @pytest.mark.build123d
-def test_worker_service_writes_only_the_kinds_asked(tmp_path):
+def test_worker_service_writes_only_the_kinds_asked(staging):
     from fastapi.testclient import TestClient
 
     from worker.service import app
 
-    asked = {"code": _TWO_BLOCKS, "export_dir": str(tmp_path), "kinds": ["stl"]}
+    run_dir = open_run(staging)
+    asked = {"code": _TWO_BLOCKS, "export_dir": str(run_dir), "kinds": ["stl"]}
     with TestClient(app) as c:
         reply = c.post("/run", json=asked).json()
 
     assert reply["ok"] is True
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["model_p0.stl", "model_p1.stl"]
-    assert reply["stl_path"] == str(tmp_path / "model_p0.stl")
+    assert sorted(path.name for path in run_dir.iterdir()) == ["model_p0.stl", "model_p1.stl"]
+    assert reply["stl_path"] == str(run_dir / "model_p0.stl")
     assert (reply["glb_path"], reply["assembly_glb_path"]) == (None, None)

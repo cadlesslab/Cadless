@@ -72,8 +72,9 @@ async def persist_generation(
 
     ``intent`` is the request that produced this version — the user prompt for a
     fresh generation, or the delta instruction for a refinement (``prior_code``
-    set). Exports go to a staging dir under the shared artifacts volume (not a
-    local tempdir) so the isolated worker container and the api see the same files.
+    set). Exports go to a run directory under the artifacts directory rather than
+    a local tempdir: a delegated build's files are copied into it out of staging,
+    and the version's artifacts are filed from it.
     """
     # Persist the in-flight conversation turn up-front so a reload mid-generation
     # shows the pending turn (the assistant message settles to ok/error below).

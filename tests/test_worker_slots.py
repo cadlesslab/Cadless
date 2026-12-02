@@ -104,11 +104,25 @@ def test_without_a_cap_builds_reach_the_worker_together(monkeypatch):
     together = threading.Barrier(3, timeout=5)
     stand_in = _Worker(hold=together.wait)
     monkeypatch.setattr(urllib.request, "urlopen", stand_in.urlopen)
-    cfg = Settings(worker_url="http://worker:9000", exec_timeout_secs=10)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=0, exec_timeout_secs=10)
 
     results = _all_at_once(cfg, 3)
 
     assert stand_in.most == 3
+    assert all(r.ok for r in results)
+
+
+def test_a_worker_address_with_no_cap_set_is_handed_one_build_at_a_time(monkeypatch):
+    # The worker runs one build at a time, so with nothing set the second waits
+    # here for a slot rather than at the worker.
+    monkeypatch.delenv("CADLESS_WORKER_MAX_BUILDS", raising=False)
+    stand_in = _Worker()
+    monkeypatch.setattr(urllib.request, "urlopen", stand_in.urlopen)
+    cfg = Settings(worker_url="http://worker:9000", exec_timeout_secs=10)
+
+    results = _all_at_once(cfg, 3)
+
+    assert stand_in.most == 1
     assert all(r.ok for r in results)
 
 
@@ -178,6 +192,123 @@ def test_a_slot_is_given_back_when_the_request_raises(monkeypatch):
     res = run_code("result = 1", config=cfg)
 
     assert res.ok
+
+
+def _busy(request) -> urllib.error.HTTPError:
+    """The worker's answer while it runs another build."""
+    return urllib.error.HTTPError(
+        request.full_url, 503, "Service Unavailable", {"Retry-After": "1"}, None
+    )
+
+
+class _OneAtATime:
+    """A stand-in worker that runs one build at a time and answers another as busy.
+
+    The build it runs is held until another has been turned away, so every test
+    using it sees a busy answer.
+    """
+
+    def __init__(self):
+        self._running = threading.Lock()
+        self.turned_away = threading.Event()
+
+    def urlopen(self, request, timeout=None):
+        if not self._running.acquire(blocking=False):
+            self.turned_away.set()
+            raise _busy(request)
+        try:
+            self.turned_away.wait(timeout=5)
+        finally:
+            self._running.release()
+        return _Reply(json.dumps({"ok": True, "volume": 1.0, "bbox": [1, 1, 1]}))
+
+
+def test_a_cap_above_the_one_worker_queues_its_builds_there_rather_than_losing_one(
+    monkeypatch,
+):
+    # Two over http against one worker, as a stack that sizes the cap by the
+    # worker's CPUs sets it: the second build is answered busy and sent again.
+    monkeypatch.setattr(worker, "_BUSY_POLL_SECS", 0.05)
+    stand_in = _OneAtATime()
+    monkeypatch.setattr(urllib.request, "urlopen", stand_in.urlopen)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=2, exec_timeout_secs=10)
+
+    results = _all_at_once(cfg, 2)
+
+    assert stand_in.turned_away.is_set()
+    assert all(r.ok for r in results)
+
+
+def test_a_worker_still_busy_when_the_build_s_wait_is_spent_never_starts_it(monkeypatch):
+    monkeypatch.setattr(worker, "_BUSY_POLL_SECS", 0.05)
+    asked = []
+
+    def urlopen(request, timeout=None):
+        asked.append(request.full_url)
+        raise _busy(request)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    started = time.monotonic()
+
+    res = run_code(
+        "result = 1", config=Settings(worker_url="http://worker:9000", exec_timeout_secs=0.3)
+    )
+
+    assert not res.ok and res.unavailable
+    assert res.error == (
+        "the worker was still running another build after 0.3s, so this build never started"
+    )
+    assert len(asked) > 1
+    assert 0.3 <= time.monotonic() - started < 2
+
+
+def test_a_build_s_wait_for_a_slot_and_for_a_busy_worker_is_one_clock(monkeypatch):
+    # Time spent waiting for the slot is not given again to a busy worker: the
+    # build ends at its clock, not at its clock past the slot it waited for.
+    monkeypatch.setattr(worker, "_BUSY_POLL_SECS", 0.05)
+    entered = threading.Event()
+
+    def urlopen(request, timeout=None):
+        if not entered.is_set():
+            entered.set()
+            time.sleep(1.5)
+            return _Reply(json.dumps({"ok": True, "volume": 1.0, "bbox": [1, 1, 1]}))
+        raise _busy(request)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=1, exec_timeout_secs=2)
+    holder = threading.Thread(target=run_code, args=("result = 1",), kwargs={"config": cfg})
+    holder.start()
+    assert entered.wait(timeout=5)
+    started = time.monotonic()
+
+    res = run_code("result = 1", config=cfg)
+
+    waited = time.monotonic() - started
+    holder.join(timeout=10)
+    assert not res.ok and res.unavailable
+    assert "still running another build" in res.error
+    # About one clock (2s); waiting the clock again past the slot would take 3.5s.
+    assert waited < 3.0
+
+
+def test_a_refusal_that_does_not_ask_to_be_sent_again_is_not(monkeypatch):
+    # A stopped worker, a refused directory and a gateway's 503 are all final.
+    monkeypatch.setattr(worker, "_BUSY_POLL_SECS", 0.05)
+    asked = []
+
+    def urlopen(request, timeout=None):
+        asked.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    res = run_code(
+        "result = 1", config=Settings(worker_url="http://worker:9000", exec_timeout_secs=1)
+    )
+
+    assert not res.ok and res.unavailable
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize(

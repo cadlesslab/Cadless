@@ -20,7 +20,7 @@ containers read-only (`docker-compose.yml` mounts it with `:ro`), and nothing
 here writes to it.
 
 One writer does run container-side, and it does not contradict that — it writes
-to the data volume the containers own, never to the `:ro` mount:
+to the data volume the api owns, never to the `:ro` mount:
 
 - `POST /packages/import` takes a received `.cls` into the catalog, under
   `$CADLESS_DATA_DIR/imported-catalog/`. What a user receives is their own data

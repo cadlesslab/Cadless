@@ -1,0 +1,301 @@
+"""A delegated build's staging directory, and taking its files out of it.
+
+The worker mounts staging and nothing else of storage, so whatever it runs can
+write there and nowhere else. What a build leaves there is therefore read as a
+stranger's would be: once, from a directory opened without following a link,
+each file opened relative to that directory, and only a plain file with one
+link, under a name a build writes and under a size cap. Everything after the
+copy reads the copy, never staging, so nothing a build left running could change
+what was read after it was read.
+"""
+
+from __future__ import annotations
+
+import errno
+import logging
+import os
+import stat
+import uuid
+from pathlib import Path
+
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
+
+logger = logging.getLogger(__name__)
+
+#: How much of a file is read at a time while it is copied.
+_CHUNK = 1 << 20
+
+
+class StagingRefused(ValueError):
+    """What a build left in staging is not what a build writes, so none of it is taken."""
+
+
+def build_file(name: str) -> bool:
+    """Whether ``name`` is one a build writes, and so one that is taken.
+
+    A part file is ``model.<kind>`` or ``model_p<N>.<kind>`` for a part kind, its
+    number written as the writer writes it: plain ASCII digits with no leading
+    zero. A number spelled any other way is one the reader would parse to the
+    same part as the writer's own spelling, and two files claiming one part is
+    the filing mistake the names exist to prevent, so such a name is not taken.
+    The whole-assembly files are taken by their exact names.
+    """
+    if name in ASSEMBLY_FILES.values():
+        return True
+    stem, dot, kind = name.rpartition(".")
+    if not dot or kind not in PART_KINDS:
+        return False
+    if stem == "model":
+        return True
+    number = stem.removeprefix("model_p")
+    return number != stem and number.isascii() and number.isdigit() and number == str(int(number))
+
+
+def _earlier_build_file(name: str) -> bool:
+    """Whether ``name`` is a file an earlier build left in a run directory.
+
+    Wider than :func:`build_file` on purpose, matching what a build clears before
+    it writes: any ``model_p*`` of a part kind, however it is numbered, so that
+    nothing an earlier run left can be read as this one's.
+    """
+    if name in ASSEMBLY_FILES.values():
+        return True
+    stem, dot, kind = name.rpartition(".")
+    return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))
+
+
+def open_run(root: Path) -> Path:
+    """Make a new, empty staging directory for one build, and return its real path.
+
+    Real rather than as configured: the worker refuses an export directory it
+    cannot find inside staging once its links are resolved, and reports the paths
+    it wrote under the resolved one, which is the path they are matched against.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    run_dir = root.resolve() / uuid.uuid4().hex
+    run_dir.mkdir()
+    return run_dir
+
+
+def _check(found: os.stat_result, name: str, cap: int) -> None:
+    if not stat.S_ISREG(found.st_mode):
+        raise StagingRefused(f"{name} is not a plain file")
+    if found.st_nlink != 1:
+        raise StagingRefused(f"{name} has another link to it")
+    if found.st_size > cap:
+        raise StagingRefused(f"{name} is {found.st_size} bytes, past the cap of {cap}")
+
+
+def _copy(held: int, name: str, dest: Path, cap: int) -> int:
+    try:
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+    except OSError as refused:
+        # Not followed: a file swapped for a link since the first look is no
+        # longer the build's to take, nor is one that has gone, nor one the
+        # build made unreadable.
+        if refused.errno == errno.ELOOP:
+            raise StagingRefused(f"{name} was replaced by a link") from None
+        if refused.errno == errno.ENOENT:
+            raise StagingRefused(f"{name} was removed while it was taken") from None
+        if refused.errno in (errno.EACCES, errno.EPERM):
+            raise StagingRefused(f"{name} could not be read") from None
+        raise
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        target = dest / name
+        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            with open(written, "wb") as writer:
+                copied = 0
+                while chunk := reader.read(_CHUNK):
+                    copied += len(chunk)
+                    if copied > cap:
+                        raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
+                    writer.write(chunk)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return copied
+
+
+def take_run(
+    run_dir: Path, dest: Path, *, cap: int, max_files: int, max_bytes: int
+) -> frozenset[str]:
+    """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
+
+    Every name a build writes is checked before anything is copied, so a refused
+    run leaves ``dest`` as it was. Then the files an earlier build left in
+    ``dest`` are removed, as a build clears its own directory before it writes:
+    left in place, an earlier run's extra parts would be read as this run's.
+    Other files in ``dest`` -- the motion file and the guide frames the api writes
+    there itself -- are left alone. Names a build does not write are not copied.
+
+    Raises :class:`StagingRefused` where the directory is gone or has been
+    replaced by a link, or where a name a build writes is anything but a plain
+    file with one link and at most ``cap`` bytes, or where there are more than
+    ``max_files`` of them or more than ``max_bytes`` in all: each file taken
+    becomes a row the api keeps, and a build can name as many as it likes. Each
+    file is checked again once it is open, and a file that changed between the
+    two looks -- which takes something still writing staging -- is refused, and
+    the files copied before it are removed again.
+    """
+    try:
+        held = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise StagingRefused("the build's directory is gone") from None
+    except OSError as refused:
+        # A directory replaced by a link is not followed: opened without
+        # following, it answers ENOTDIR or ELOOP depending on what it points at.
+        raise StagingRefused(
+            f"the build's directory could not be opened as one: {refused.strerror}"
+        ) from None
+    try:
+        names = []
+        # Counted as listed, so a directory of a million entries is refused
+        # without first being held whole.
+        with os.scandir(held) as entries:
+            for entry in entries:
+                if build_file(entry.name):
+                    names.append(entry.name)
+                    if len(names) > max_files:
+                        raise StagingRefused(f"the build left files past the cap of {max_files}")
+        names.sort()
+        total = 0
+        for name in names:
+            try:
+                found = os.stat(name, dir_fd=held, follow_symlinks=False)
+            except PermissionError:
+                raise StagingRefused(f"{name} could not be read") from None
+            _check(found, name, cap)
+            total += found.st_size
+        if total > max_bytes:
+            raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
+        dest.mkdir(parents=True, exist_ok=True)
+        for earlier in os.listdir(dest):
+            if _earlier_build_file(earlier):
+                (dest / earlier).unlink()
+        copied, kept = 0, []
+        try:
+            for name in names:
+                copied += _copy(held, name, dest, cap)
+                kept.append(name)
+                if copied > max_bytes:
+                    raise StagingRefused(
+                        f"the build's files grew past the cap of {max_bytes} in all"
+                    )
+        except BaseException:
+            for name in kept:
+                (dest / name).unlink(missing_ok=True)
+            raise
+    finally:
+        os.close(held)
+    return frozenset(names)
+
+
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _enter(name: str | Path, dir_fd: int | None = None) -> int:
+    """Open a directory without following a link, and make it the owner's to change.
+
+    One the build made unreadable is first made readable through a handle on it
+    taken without following a link, so the change lands on that directory even
+    if its name is swapped for a link meanwhile, and the open after it refuses
+    the link.
+    """
+    try:
+        held = os.open(name, _DIRECTORY, dir_fd=dir_fd)
+    except PermissionError:
+        if not hasattr(os, "O_PATH"):
+            # Not Linux: no handle can be taken on it without following a link,
+            # so it is left rather than changed through a name a link may hold.
+            raise OSError(
+                errno.ENOSYS, f"{name} is unreadable, and this host cannot reopen it safely"
+            ) from None
+        pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            if not stat.S_ISDIR(os.fstat(pinned).st_mode):
+                raise
+            os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+        finally:
+            os.close(pinned)
+        held = os.open(name, _DIRECTORY, dir_fd=dir_fd)
+    try:
+        os.fchmod(held, 0o700)
+    except BaseException:
+        os.close(held)
+        raise
+    return held
+
+
+def _identity(held: int) -> tuple[int, int]:
+    found = os.fstat(held)
+    return found.st_dev, found.st_ino
+
+
+def _remove_tree(run_dir: Path) -> None:
+    """Remove ``run_dir`` and everything under it, by descriptor and without recursing.
+
+    A build can leave a tree deeper than the interpreter recurses or than a path
+    can name, and directories it has made unreadable; a removal that raised on
+    any of them would leave the tree in staging for good. So one directory is
+    held open at a time, entered by name and left through its ``..``.
+
+    That ``..`` is taken only where it is the very directory it was entered
+    from. A build still running -- one whose worker never answered -- can move
+    the directory being removed out of the tree, and its ``..`` is then
+    another's: staging itself, or one above it. Raises ``OSError`` there,
+    leaving the rest in place. Within staging nothing is checked further: such
+    a build can already write and remove anything there itself.
+    """
+    here = _enter(run_dir)
+    # Each name entered, with the directory it was entered from.
+    entered: list[tuple[str, tuple[int, int]]] = []
+    try:
+        while True:
+            below = None
+            with os.scandir(here) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        below = entry.name
+                        break
+                    os.unlink(entry.name, dir_fd=here)
+            if below is not None:
+                inner = _enter(below, here)
+                entered.append((below, _identity(here)))
+                os.close(here)
+                here = inner
+            elif entered:
+                name, came_from = entered.pop()
+                outer = os.open("..", _DIRECTORY, dir_fd=here)
+                os.close(here)
+                here = outer
+                if _identity(here) != came_from:
+                    raise OSError(
+                        errno.ESTALE,
+                        f"{name} was moved out of {run_dir} while it was removed; the rest is left",
+                    )
+                os.rmdir(name, dir_fd=here)
+            else:
+                break
+    finally:
+        os.close(here)
+    os.rmdir(run_dir)
+
+
+def remove_run(run_dir: Path) -> None:
+    """Remove a build's staging directory and what is in it.
+
+    A failure is logged and not raised: the build's files were already taken, or
+    the build already failed, and a directory left behind holds nothing the api
+    reads again.
+    """
+    try:
+        if run_dir.is_symlink():
+            run_dir.unlink()
+        else:
+            _remove_tree(run_dir)
+    except FileNotFoundError:
+        return
+    except OSError:
+        logger.warning("could not remove the staging directory %s", run_dir, exc_info=True)
