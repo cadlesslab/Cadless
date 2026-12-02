@@ -211,6 +211,30 @@ def test_a_kit_measured_again_has_the_build_s_names_groups_and_colours(staging, 
     assert measured["parts"] == built(script).parts
 
 
+#: A build of one solid, unnamed: the build most scripts are.
+_BOX = """
+from build123d import *
+result = Box(1, 2, 3)
+"""
+
+
+@pytest.mark.parametrize("script", [_BOX, _BRICK], ids=["unnamed", "named"])
+def test_a_build_of_one_solid_measured_again_writes_the_build_s_files(staging, built, script):
+    # One part's kit could stand for a bare root holding it too, whose files
+    # have a node and a product more.
+    measured = _measure(staging, **_kit_of(script)).json()
+    build = built(script)
+
+    assert measured["ok"], measured["error"]
+    assert _node_names(measured["glb_path"]) == _node_names(build.glb_path)
+    assert _products(measured["step_path"]) == _products(build.step_path)
+
+
+def _products(step: str) -> list[str]:
+    """The names of a STEP file's products, in order."""
+    return re.findall(r"PRODUCT\('([^']*)'", Path(step).read_text())
+
+
 def test_a_kit_measured_again_writes_the_build_s_groups(staging, built):
     # A part's groups are not among what is reported of it: they are seen in
     # the whole assembly file, one node each, the two axles two all the same.
@@ -485,6 +509,54 @@ def test_a_measurement_s_limit_narrows_one_already_set_and_writes_no_core():
 
     assert soft == lower
     assert core == [0, 0]
+
+
+def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_path):
+    # Each thread's work takes memory of its own: a pool sized to the whole
+    # machine would ask more of the budget the more processors it has.
+    kit = tmp_path / "kit.json"
+    kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))
+    probe = (
+        "from OCP.OSD import OSD_ThreadPool\n"
+        "from cadless import _worker_child as child\n"
+        "child._processors = lambda: 3\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(2**29), '120'])\n"
+        "print('POOL', OSD_ThreadPool.DefaultPool_s().NbThreads())\n"
+    )
+
+    assert _run_python(probe).split("POOL ")[1].split()[0] == "3"
+
+
+@pytest.mark.parametrize(
+    ("quota", "given"),
+    [("150000 100000", 2), ("max 100000", 8), (None, 8)],
+    ids=["a quota of one and a half", "no quota", "no cgroup of its own"],
+)
+def test_the_processors_a_measurement_is_given_are_held_to_its_quota(
+    monkeypatch, tmp_path, quota, given
+):
+    from cadless import _worker_child as child
+
+    monkeypatch.setattr(child.os, "sched_getaffinity", lambda _pid: set(range(8)))
+    quota_file = tmp_path / "cpu.max"
+    if quota is not None:
+        quota_file.write_text(quota + "\n")
+
+    assert child._processors(str(quota_file)) == given
+
+
+def test_a_check_that_needs_more_memory_than_measuring_has_is_refused_saying_so(tmp_path):
+    kit = tmp_path / "kit.json"
+    kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))
+    check = tmp_path / "check.json"
+    check.write_text("[" + "0," * 20_000_000 + "0]")
+    probe = (
+        "from cadless import _worker_child as child\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(64 * 2**20), '120',\n"
+        f"            {str(check)!r}, ''])\n"
+    )
+
+    assert "the check asked needs more memory than a measurement has" in _run_python(probe)
 
 
 def test_solids_past_the_cap_are_refused_before_anything_is_sent(monkeypatch):

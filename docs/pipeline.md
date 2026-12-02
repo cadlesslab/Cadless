@@ -230,8 +230,9 @@ refuses a request that large having read no more of it than the cap allows, as
 base64 with a margin for the rest, and refuses one whose lists run past what a
 build's may hold before reading their entries. The child holds itself to
 `worker_measure_memory_bytes` past what the kernel holds once loaded and its
-threads started, so bytes that ask the kernel for more end the measurement,
-not the worker.
+threads started -- as many as the processors the worker is given, not the
+machine's -- so bytes that ask the kernel for more end the measurement, not the
+worker.
 
 Each API process holds at most `worker_max_builds` builds with the worker at
 once (one unless set, `0` for no cap; a `unix:` worker address is held to

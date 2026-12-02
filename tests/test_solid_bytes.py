@@ -161,15 +161,6 @@ def test_a_kit_reads_back_as_the_tree_it_was_written_from(build):
     assert _read(build_tree(decode_kit(encode_kit(tree)))) == _read(tree)
 
 
-def test_an_unnamed_build_of_one_solid_comes_back_as_that_solid():
-    # Its kit reads as a bare root holding one solid too; most builds are the
-    # solid, and a file written of a root holding it has a node more.
-    from cadless.assembly_tree import build_tree
-    from cadless.solid_bytes import decode_kit, encode_kit
-
-    assert isinstance(decode_kit(encode_kit(build_tree(Box(1, 2, 3)))), Solid)
-
-
 def test_a_solid_turned_inside_out_whole_is_refused():
     # The checker passes it, and its volume is less than none: beside other
     # parts it would take from theirs.
@@ -226,6 +217,13 @@ def _long_name(kit):
     kit["parts"][0]["name"] = "n" * 129
 
 
+def _group_split(kit):
+    # One group's parts with another's between them: put together, it is two.
+    kit["parts"].append(dict(kit["parts"][0]))
+    for part, path, ids in zip(kit["parts"], [["x"], ["y"], ["x"]], [[0], [1], [0]], strict=True):
+        part |= {"path": path, "group_ids": ids}
+
+
 def _groups_at_odds(kit):
     # One group, named two ways: put together it has one name, not both.
     kit["parts"][0] |= {"path": ["a"], "group_ids": [0]}
@@ -248,6 +246,7 @@ def _groups_at_odds(kit):
         (_too_many, "more than 2000 parts"),
         (_long_name, "1 to 128 characters"),
         (_groups_at_odds, "do not read back"),
+        (_group_split, "do not read back"),
     ],
     ids=[
         "placed-solid",
@@ -263,6 +262,7 @@ def _groups_at_odds(kit):
         "too-many",
         "long-name",
         "groups-at-odds",
+        "group-split",
     ],
 )
 def test_a_kit_that_does_not_read_is_refused_saying_why(spoil, said):

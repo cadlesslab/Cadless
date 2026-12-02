@@ -449,6 +449,23 @@ def _asked(check_file: str, kinds_text: str):
     return request, kinds
 
 
+def _processors(quota_file: str = "/sys/fs/cgroup/cpu.max") -> int:
+    """The processors this process is given: those it may run on, held to its cgroup's quota.
+
+    The quota rather than the processors alone: a container held to two of a
+    machine's sixty-four may run on any of them, two at a time. Where the quota
+    cannot be read, or there is none, the processors it may run on.
+    """
+    count = len(os.sched_getaffinity(0))
+    try:
+        with open(quota_file, encoding="ascii") as fh:
+            quota, period = fh.read().split()
+        held = count if quota == "max" else math.ceil(int(quota) / int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        return count  # no quota of its own to read, as outside a container
+    return min(count, max(1, held))
+
+
 def _limit_memory(budget: int) -> None:
     """Hold this process to the data it has now and ``budget`` more, writing no core.
 
@@ -517,13 +534,15 @@ def measure(argv: list[str]) -> int:
     import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
     from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
 
-    # The kernel keeps a pool of threads, one for each processor, and starts
-    # them as its parallel work first asks for them: no more than a job has
-    # items. Started under the limit, their stacks would come out of the
-    # budget, and a machine of many processors would have none left to measure
-    # with. So all of them are started here, by a mesh of more boxes than the
-    # pool has threads.
-    threads = OSD_ThreadPool.DefaultPool_s().NbThreads()
+    # The kernel keeps a pool of threads, one for each processor of the
+    # machine unless told otherwise, and each runs work that takes memory of
+    # its own: on a machine of many processors a measurement would need more
+    # than on one of few. So the pool is made only as large as the processors
+    # this process is given. The kernel starts its threads as its parallel work
+    # first asks for them, no more than a job has items; started under the
+    # limit, their stacks would come out of the budget. So all of them are
+    # started here, by a mesh of more boxes than the pool has threads.
+    threads = OSD_ThreadPool.DefaultPool_s(_processors()).NbThreads()
     boxes = [build123d.Pos(2 * at, 0, 0) * build123d.Box(1, 1, 1) for at in range(threads + 1)]
     BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
     try:

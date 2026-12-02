@@ -173,7 +173,7 @@ Every variable is optional. See `.env.example` for the full list.
 | `CADLESS_WORKER_STAGING_DIR` | `/staging` | Where the worker writes a build's files, and the only storage it mounts; the API copies them out of it once. API and worker name the same directory. Unset, it sits under the data directory, which a worker mounting that directory reaches whole |
 | `CADLESS_WORKER_FILE_MAX_BYTES` | `268435456` | The largest file the API takes out of staging; a build leaving a larger one under a name a build writes fails |
 | `CADLESS_WORKER_RUN_MAX_BYTES` | `1073741824` | The most the API takes out of staging for one build, all its files together; a build leaving more fails |
-| `CADLESS_WORKER_MEASURE_MEMORY_BYTES` | `536870912` | The memory the worker lets one measurement of a stored model take past what the kernel holds once loaded; the measuring process ends past it, and the measurement fails |
+| `CADLESS_WORKER_MEASURE_MEMORY_BYTES` | `536870912` | The memory the worker lets one measurement of a stored model take past what the kernel holds once loaded, its threads as many as the processors the worker is given; the measuring process ends past it, and the measurement fails |
 | `CADLESS_WORKER_MEASURE_MAX_BYTES` | `16777216` | The most solid bytes one measurement of a stored model may send the worker; the API refuses more before sending, the worker refuses a larger request having read no more than the cap's base64 and a margin of a kilobyte for each part a build may have. Set it the same for both |
 | `CADLESS_ASSEMBLY_ENABLED` | `false` | Lets a turn ask for a part split into interlocking pieces that fit the printer's bed (the chat's **Assembly** toggle) |
 | `CADLESS_PROXY_PORT` | `8800` | Published port |

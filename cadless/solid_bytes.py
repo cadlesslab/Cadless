@@ -303,11 +303,13 @@ def decode_kit(kit: dict):
                 scale=1.0,
             )
         )
-    # An unnamed kit of one unnamed part is a bare solid or a bare root holding
-    # one: read the same, and taken as the first, which most builds are.
+    # An unnamed kit of one unnamed part is a shape of one solid or a bare root
+    # holding one: read the same, and taken as the first, which most builds are.
+    # A shape built of solids is a compound of them, one or many, so it is
+    # rebuilt as one: written, it is then the file its build wrote.
     bare = not name and len(nodes) == 1 and nodes[0].name == unnamed(0)
     if (name or bare) and not any(node.path for node in nodes):
-        whole = nodes[0].placed if len(nodes) == 1 else Compound([n.placed for n in nodes])
+        whole = Compound([node.placed for node in nodes])
         whole.label = name
         if nodes[0].color is not None:
             whole.color = Color(*nodes[0].color)
