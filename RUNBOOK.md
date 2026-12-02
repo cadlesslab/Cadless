@@ -69,12 +69,13 @@ Exits non-zero on any failure.
 - `frontend` (nginx) serves the SPA; the bundled Caddy routes `/api/*` to `api`.
 - `api` (FastAPI) orchestrates: calls the configured LLM provider for code-gen, delegates **execution**
   to the worker via `CADLESS_WORKER_URL`, persists projects/versions/artifacts.
-- `worker` runs the LLM-generated build123d code. It is on an **internal-only**
-  network (`backnet`, no egress), runs **non-root** with a **read-only** root FS
-  (only `/staging` + `/tmp`), and is capped by cgroup limits (`mem_limit` 1 GB,
+- `worker` runs the LLM-generated build123d code. It is on **no network**
+  (`network_mode: none`; the api reaches it over a Unix socket on the
+  `worker-socket` volume), runs **non-root** with a **read-only** root FS
+  (only `/staging`, `/run/cadless-worker` + `/tmp`), and is capped by cgroup limits (`mem_limit` 1 GB,
   `cpus`, `pids_limit`) — this is the real memory cap.
-- `api` + `worker` share only the `staging` volume: the worker writes a build's
-  files there and the api copies them out. The `data` volume is the api's alone.
+- `api` + `worker` share only the `staging` and `worker-socket` volumes: the
+  worker writes a build's files to staging and the api copies them out. The `data` volume is the api's alone.
 
 ## PoC security posture
 For a PoC, isolation is "good enough", not hardened: shared-kernel
@@ -109,6 +110,22 @@ From the release that gives the worker a staging directory of its own:
   (`CADLESS_EXEC_TIMEOUT_SECS`, `CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS`,
   `CADLESS_BAKE_EXEC_TIMEOUT_SECS`) wherever one of them is raised: the worker
   holds a build to the longest of its own.
+
+### The worker on no network, behind a socket
+From the release that puts the compose worker on no network:
+
+- The compose stack reaches the worker over `unix:/run/cadless-worker/worker.sock`
+  on the `worker-socket` volume. A stack of its own needs the worker on uvicorn
+  0.41 or later, run with `--uds`, and the API's `CADLESS_WORKER_URL` set to
+  `unix:<path>`; over a socket the API hands the worker one build at a time
+  whatever `CADLESS_WORKER_MAX_BUILDS` says.
+- A worker that could not stop everything a build started now exits at once,
+  over http as well, where it used to refuse every build until restarted. Run it
+  where its exit restarts it whole -- a container with a restart policy, as the
+  compose stack's is -- which ends what the build left. One that cannot hold
+  what a build starts at all still refuses every build and says so on `/health`.
+- A worker that finds its socket taken answers, then ends, and is restarted the
+  same way.
 
 ### Past backend 1.5.1: every script runs inside the sandbox
 From the release after 1.5.1, every path that runs a script holds it to the

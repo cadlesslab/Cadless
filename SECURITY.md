@@ -59,7 +59,7 @@ limit we documented as absent is not.
   builtin a script is not handed. The AST gate is a security boundary;
   loosening it is a security decision.
 - **Execution escape** — breaking out of the worker subprocess or its
-  container: reaching the network from the internal-only worker network,
+  container: reaching the network from a worker that is on none,
   writing outside the paths the worker is meant to write, escalating past the
   non-root container user, or defeating the CPU and wall-clock limits in a way
   that reaches the host.
@@ -119,7 +119,9 @@ data directory keeps reaching all of it. The API warns at startup when a worker
 is configured and the staging directory is not. Running
 builds in process, with `CADLESS_WORKER_URL` empty, does neither: a build's
 child then runs beside the database and the saved keys, which is for local
-development only. A build can still reach the API's own port over the internal
-network the API and the worker share, and the API's routes take no credentials,
-so what those routes read or write — the settings endpoint and its saved keys
-among them — is not yet out of a build's reach.
+development only. The compose worker is also on no network at all: the API
+reaches it through a socket on a volume only the two mount, so a build reaches
+neither the API's port, whose routes take no credentials, nor anything outside.
+A build still runs as the worker's own user, so it can make the worker
+unavailable, by stopping it or filling staging; a worker whose socket a build
+took ends itself and is started afresh.

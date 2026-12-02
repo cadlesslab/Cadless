@@ -193,18 +193,18 @@ class Settings(BaseSettings):
     # authoring pipeline, which consumes this module as a library.
     bake_exec_timeout_secs: float = 300.0
 
-    # Remote execution worker. When set (e.g. http://worker:9000), the
-    # api delegates code execution to the isolated worker service over the internal
-    # network instead of spawning a local subprocess. Empty = run locally.
+    # Remote execution worker. When set, the api delegates code execution to the
+    # isolated worker service instead of spawning a local subprocess: an http://
+    # address over a network, or unix:<path> over that socket. Empty = run locally.
     worker_url: str = ""
     # How many builds may be with that worker at once; 0 for no cap. One by
     # default, because a worker runs one build at a time: a second sent
     # meanwhile is answered as busy and sent again, so past the number of
-    # workers behind the address a higher cap only moves the queue there. A
-    # build waits for a slot and for a busy worker together at most for its own
-    # clock, and one that gets neither in time never starts. Held per process.
-    # Operator-only, like the worker's address: it is in none of the settings
-    # endpoint's field maps.
+    # workers behind an http address a higher cap only moves the queue there; a
+    # unix: address is held to one whatever this says. A build waits for a slot
+    # and for a busy worker together at most for its own clock, and one that
+    # gets neither in time never starts. Held per process. Operator-only, like
+    # the worker's address: it is in none of the settings endpoint's field maps.
     worker_max_builds: int = 1
     # Where a delegated build writes its files. For each build the api makes a
     # directory of its own here, sends it to the worker, and once the worker has

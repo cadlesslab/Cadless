@@ -8,6 +8,7 @@ by a stand-in that counts who is inside it.
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import time
@@ -27,18 +28,11 @@ def _fresh_slots(monkeypatch):
     monkeypatch.setattr(worker, "_SLOTS", {})
 
 
-class _Reply:
+class _Reply(io.BytesIO):
+    """A reply's body, read as one is."""
+
     def __init__(self, body: str):
-        self._body = body.encode()
-
-    def read(self):
-        return self._body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
+        super().__init__(body.encode())
 
 
 class _Worker:
@@ -91,6 +85,26 @@ def test_no_more_builds_reach_the_worker_than_the_cap(monkeypatch):
     stand_in = _Worker()
     monkeypatch.setattr(urllib.request, "urlopen", stand_in.urlopen)
     cfg = Settings(worker_url="http://worker:9000", worker_max_builds=1, exec_timeout_secs=10)
+
+    results = _all_at_once(cfg, 3)
+
+    assert stand_in.most == 1
+    assert all(r.ok for r in results)
+
+
+@pytest.mark.parametrize("cap", [0, 3])
+def test_a_worker_on_a_socket_is_handed_one_build_at_a_time_whatever_the_cap(monkeypatch, cap):
+    stand_in = _Worker()
+    monkeypatch.setattr(
+        worker,
+        "_send",
+        lambda request, _cfg, timeout, _deadline, _cutoffs: stand_in.urlopen(request, timeout),
+    )
+    cfg = Settings(
+        worker_url="unix:/run/cadless-worker/worker.sock",
+        worker_max_builds=cap,
+        exec_timeout_secs=10,
+    )
 
     results = _all_at_once(cfg, 3)
 

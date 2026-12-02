@@ -23,9 +23,10 @@ React client -> FastAPI API -> provider-neutral AI engine
 | `cadless/catalog/` | Catalog loading and the item manifest; reading a `.cls` package (`pack`). This build does not assemble one — core import depends only on reading, and a build that publishes takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
-then places the worker on an internal network. Only the proxy publishes a host
-port, bound to loopback. The worker mounts only the `staging` volume it shares
-with the API; the database, artifacts, imported catalog and settings are on the
+and puts the worker on no network: the API reaches it through a Unix socket on
+the `worker-socket` volume. Only the proxy publishes a host port, bound to
+loopback. The worker mounts only that and the `staging` volume it shares with
+the API; the database, artifacts, imported catalog and settings are on the
 API's own `data` volume.
 
 ## Architectural Invariants (HARD CONSTRAINTS)
@@ -449,16 +450,19 @@ catalog content read-only.
   alone, so one staging volume serves one worker. A busy worker answers 503 with
   `Retry-After`, and the API sends the build again within its own wait, so a cap
   above the number of workers queues builds rather than losing them.
-- A build can still reach the API's port over the internal network the API and
-  the worker share, and the API's routes take no credentials, so what those
-  routes read or write — the settings endpoint and its saved keys among them —
-  is not yet out of a build's reach; the volumes alone do not hold rule 1
-  against that route.
+- The compose worker is on no network, so a build cannot reach the API's port,
+  whose routes take no credentials, or anything outside; the API reaches it at a
+  `unix:<path>` address. The worker image still listens on port 9000 by default,
+  giving a build the worker's network. A build that takes the socket ends the
+  worker after its answer, and compose clears the path before restarting it.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   An empty value intentionally selects the subprocess path used by tests.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
-  worker at once (unset: no cap; the compose stack sets one). A build that gets no result back is never
-  repaired and ends the turn; `docs/pipeline.md` has the sequence.
+  worker at once (one unless set, `0` for no cap). A `unix:` address is held to
+  one whatever it says, in the one API process compose runs, and a second longer
+  after a build that brought nothing back, so the next is not sent while a
+  worker that exited unanswered is still ending. A build that gets no result
+  back is never repaired and ends the turn; `docs/pipeline.md` has the sequence.
 - A build on a turn that asked for an assembly runs on its own clock,
   `assembly_exec_timeout_secs`, and the CPU limit follows it; every other build
   keeps `exec_timeout_secs`. The pipeline measures every build, so it is the

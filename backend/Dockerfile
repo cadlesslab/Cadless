@@ -29,10 +29,12 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends prusa-slicer \
   && rm -rf /var/lib/apt/lists/*
 
-# Pre-create /data and /staging owned by appuser so a fresh named volume inherits
-# the ownership. The uid is fixed, and the same as the worker image's: the two
-# share the staging volume, and each removes what the other made there.
-RUN useradd -m -u 1000 appuser && mkdir -p /data /staging && chown -R appuser /app /data /staging
+# Pre-create /data, /staging and the worker socket's directory owned by appuser so
+# a fresh named volume inherits the ownership. The uid is fixed, and the same as
+# the worker image's: the two share the staging volume and the socket's, and each
+# removes what the other made there.
+RUN useradd -m -u 1000 appuser && mkdir -p /data /staging /run/cadless-worker \
+  && chown -R appuser /app /data /staging /run/cadless-worker
 USER appuser
 
 EXPOSE 8000

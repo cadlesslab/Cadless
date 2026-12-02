@@ -180,7 +180,9 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
   placed where a coordinate is NaN or infinite leaves the whole a finite
   volume.
 
-**Remote worker** (`worker_url=http://worker:9000` — the compose stack). The
+**Remote worker** (`worker_url=unix:/run/cadless-worker/worker.sock` in the
+compose stack, where the worker is on no network; an `http://` address reaches
+one over a network). The
 API delegates with `POST /run` to `worker/service.py`, which calls the same
 `run_code` locally inside the worker container. The worker forces
 `worker_url=""` for its own runs, so it can never delegate to itself.
@@ -201,19 +203,31 @@ own plain, assembly and bake clocks; runs one build at a time, answering another
 with a 503 that asks to be sent again, which the API does within the build's own
 wait; and, as a child subreaper, kills every process a build started before
 it answers, however the process detached. A worker that could not stop
-everything answers every later build, and its health check, with 503 until it
-is restarted. The in-process path above runs the child as a subprocess of the
+everything exits at once, answering nothing, so its container is started afresh
+and what the build left ends with it. The in-process path above runs the child as a subprocess of the
 API, in its container and with the whole data directory, so it does not hold
 [ADR-0011](./adr/0011-item-store-trust.md) rule 1.
 
 Each API process holds at most `worker_max_builds` builds with the worker at
-once (one unless set, `0` for no cap): a build past the cap waits for a slot before the request is
+once (one unless set, `0` for no cap; a `unix:` worker address is held to
+one whatever is set): a build past the cap waits for a slot before the request is
 made, at most its own wall clock, and one that gets none never starts. A build
 that gets no result back — no slot, a worker still busy once the wait is spent,
 one that refused the build's directory, an unreachable one, a gateway's error or a reply that is not
 a result — is recorded at stage `unavailable`, never
 repaired, and ends the chat turn. Any other error the worker answers with is an
 ordinary build failure and is repaired.
+
+Over a `unix:` address anything at the socket's path can answer, and a build
+runs as the worker's user, so the exchange is held tighter than over a network.
+No proxy named in the environment is consulted and no redirect is followed; the
+whole exchange, status line and headers included, ends at the build's clock and
+its grace. The cap of one holds per API process, so a second process on the same
+socket could reach a build that took it while it ran; the compose stack runs
+one. And a build that brought nothing back holds the slot a second longer: a
+worker that could not stop what a build started exits without answering, and
+until its container has ended what was left, that could hold the path and
+answer the next build in the worker's place.
 
 **What a caller asks of the assembly check** (`run_code(check=...)`) travels
 with the run on both paths and only where it was asked: as a file beside the
@@ -258,7 +272,8 @@ and the paths in the result say what was written.
 - **Best-of-N runs candidates in a thread pool**
   (`ThreadPoolExecutor(max_workers=count)`): provider calls are IO-bound and
   execution is a subprocess, so candidates genuinely overlap — up to
-  `worker_max_builds` at once, one by default. The rest wait for a slot, and
+  `worker_max_builds` at once, one by default and always one over a `unix:`
+  worker address. The rest wait for a slot, and
   one that waits past its clock comes back unavailable and ranks after every
   candidate that ran.
 - **Steering is cross-thread**: `SessionSteerRegistry` (in `agent.py`) holds

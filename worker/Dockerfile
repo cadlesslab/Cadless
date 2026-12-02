@@ -35,10 +35,12 @@ RUN pip install --no-cache-dir -c constraints.txt ".[web]"
 # App code for the worker service.
 COPY worker ./worker
 
-# Pre-create /staging owned by appuser so a fresh named volume inherits the ownership.
-# The uid is fixed, and the same as the api image's: the two share the staging
-# volume, and each removes what the other made there.
-RUN useradd -m -u 1000 appuser && mkdir -p /staging && chown -R appuser /app /staging
+# Pre-create /staging and the socket's directory owned by appuser so a fresh named
+# volume inherits the ownership. The uid is fixed, and the same as the api image's:
+# the two share the staging volume and the socket's, and each removes what the
+# other made there.
+RUN useradd -m -u 1000 appuser && mkdir -p /staging /run/cadless-worker \
+  && chown -R appuser /app /staging /run/cadless-worker
 USER appuser
 
 EXPOSE 9000

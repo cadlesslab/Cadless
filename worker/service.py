@@ -16,12 +16,16 @@ Run: uvicorn worker.service:app --host 0.0.0.0 --port 9000
 from __future__ import annotations
 
 import math
+import os
+import signal
+import stat
+import sys
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -107,8 +111,88 @@ def _stop(reason: str) -> None:
     _stopped = reason
 
 
+def _file_at(path: str) -> tuple[int, int, int] | None:
+    """The socket at ``path``, as its device, inode and mode, or ``None`` where none is.
+
+    Looked at without following a link, so a link a build put there in the
+    socket's place, pointing at it under another name, is not taken for it. The
+    mode with the rest: a build can leave the socket where it is and take away
+    the api's way in by changing it alone.
+    """
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(found.st_mode):
+        return None
+    return found.st_dev, found.st_ino, found.st_mode
+
+
+def _socket_held(scope: dict) -> tuple[str, tuple[int, int, int] | None] | None:
+    """The Unix socket a request came in on, as its path and what stands there now.
+
+    ``None`` for a request over a network, where there is no file to take away.
+    """
+    server = scope.get("server")
+    if not server or server[1] is not None:
+        return None
+    return server[0], _file_at(server[0])
+
+
+#: How long an ending worker gives the answers in hand to go out before it
+#: exits with whatever is still open.
+_END_GRACE_SECS = 1.0
+
+
+def _end_at_once(reason: str) -> NoReturn:
+    """Exit now, answering nothing, so the container ends with everything left in it.
+
+    For a worker that could not stop everything a build started: what is still
+    running could take the socket in the moment an answer and a graceful stop
+    take, and answer the api's next build in this worker's place. The api reads
+    the closed connection as no worker answering, as it would the refusal.
+    """
+    try:
+        print(f"cadless worker: {reason}; exiting", file=sys.stderr, flush=True)
+    finally:
+        # Exited whether or not the reason could be written.
+        os._exit(1)
+
+
+def _end_this_process() -> None:
+    """Stop serving once the answers in hand are sent, so the container starts afresh.
+
+    Asked to stop, the server waits on every connection still open, and
+    anything that can reach the socket -- the api included, with a build it is
+    sending -- can hold one open for as long as it likes, keeping the worker on
+    a socket that is no longer its own. So the worker exits outright a moment
+    later, whatever is still open.
+    """
+    os.kill(os.getpid(), signal.SIGTERM)
+    outright = threading.Timer(_END_GRACE_SECS, os._exit, (1,))
+    outright.daemon = True
+    outright.start()
+
+
+def _end_if_taken(held: tuple[str, tuple[int, int, int] | None] | None) -> None:
+    """End this worker where the socket it was reached on is no longer the one at its path.
+
+    A build runs as this worker's own user, so it can take that socket, and
+    nothing after it could reach the worker again. The answer in hand still
+    goes back on its connection; the worker then ends, and its container
+    starts it on a socket of its own.
+    """
+    # A request that came in on a path with no socket of this worker's at it
+    # ends the worker too: nothing it was reached through is its own.
+    if held is None or (held[1] is not None and _file_at(held[0]) == held[1]):
+        return
+    if _stopped is None:
+        _stop("a build took the socket this worker listens on")
+    _end_this_process()
+
+
 @app.post("/run")
-def run(req: RunRequest) -> dict:
+def run(req: RunRequest, request: Request) -> dict:
     if _stopped is not None:
         raise HTTPException(status_code=503, detail=_stopped)
     # Not waited for: a build waiting here would spend its clock queued behind
@@ -142,22 +226,33 @@ def run(req: RunRequest) -> dict:
             for name in ("check", "kinds")
             if getattr(req, name) is not None
         }
+        held = _socket_held(request.scope)
         before = reaper.running()
+        ended = False
         try:
-            result = run_code(
-                req.code,
-                export_dir=export_dir,
-                export_scale=req.export_scale,
-                check_assembly=req.check_assembly,
-                config=cfg,
-                **asked,
-            )
-        finally:
             try:
-                reaper.stop_all_since(before)
-            except (reaper.StoppedShort, OSError) as exc:
-                _stop(f"this worker could not stop everything a build started: {exc}")
-                raise HTTPException(status_code=503, detail=_stopped) from None
+                result = run_code(
+                    req.code,
+                    export_dir=export_dir,
+                    export_scale=req.export_scale,
+                    check_assembly=req.check_assembly,
+                    config=cfg,
+                    **asked,
+                )
+            finally:
+                try:
+                    reaper.stop_all_since(before)
+                # Any failure, not only the ones the reaper names: a stop that
+                # did not finish has not shown that nothing was left running.
+                except Exception as exc:  # noqa: BLE001 - fail closed, by exiting
+                    _stop(f"this worker could not stop everything a build started: {exc}")
+                    ended = True
+                    _end_at_once(_stopped)
+        finally:
+            # Looked at however the build ended: a build that raised can have
+            # taken the socket as surely as one that returned.
+            if not ended:
+                _end_if_taken(held)
         return asdict(result)
     finally:
         _ONE_BUILD.release()

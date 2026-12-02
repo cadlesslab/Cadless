@@ -169,7 +169,7 @@ Every variable is optional. See `.env.example` for the full list.
 | `CADLESS_DATA_DIR` | `/data` | Database and saved settings |
 | `CADLESS_EXEC_TIMEOUT_SECS` | `30` | Per-execution wall-clock limit |
 | `CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS` | `90` | The same limit for a build on a turn that asked for an assembly, whose order search needs the time |
-| `CADLESS_WORKER_MAX_BUILDS` | `1` | How many builds each API process hands the execution worker at once (`0`: no cap). The rest wait for a slot, at most their own wall-clock limit. A worker runs one build at a time; a build it answers as busy is sent again within the same wait |
+| `CADLESS_WORKER_MAX_BUILDS` | `1` | How many builds each API process hands the execution worker at once (`0`: no cap; a `unix:` worker address is held to one whatever this says). The rest wait for a slot, at most their own wall-clock limit. A worker runs one build at a time; a build it answers as busy is sent again within the same wait |
 | `CADLESS_WORKER_STAGING_DIR` | `/staging` | Where the worker writes a build's files, and the only storage it mounts; the API copies them out of it once. API and worker name the same directory. Unset, it sits under the data directory, which a worker mounting that directory reaches whole |
 | `CADLESS_WORKER_FILE_MAX_BYTES` | `268435456` | The largest file the API takes out of staging; a build leaving a larger one under a name a build writes fails |
 | `CADLESS_WORKER_RUN_MAX_BYTES` | `1073741824` | The most the API takes out of staging for one build, all its files together; a build leaving more fails |
