@@ -183,7 +183,9 @@ measurement made again from the build's kit has none to count -- and a build of
 shells alone is refused as no solid. build123d's own volume of a compound reads
 no deeper than the compounds directly in it, so it left out parts under groups,
 and a build and its measurement made again, which nest the same parts
-otherwise, disagreed.
+otherwise, disagreed. A closure's build (below) also fills `solids`, each
+distinct leaf by key, and `instances`, each place one is put; both are `None`
+for any other build.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
@@ -250,6 +252,23 @@ what is reported back into the build's units, so it comes from the engine's own
 record of the build, never from a package. Builds and measurements share
 `_finish`: a check that belongs to measuring alone goes in `measure` or in the
 decode, not there.
+
+```python
+run_items(build, *, export_dir, check=None, kinds=None, config=None,
+          wall=None) -> ExecResult
+```
+
+**A closure's kit is built on the worker, leaf by leaf**, as `/run`'s `items`.
+`build` is a kit whose solids are each either a stored leaf's bytes or a leaf's
+recipe and typed params, named by key; `cadless/closure.py` writes it and is
+what a caller uses. The worker gates each recipe with `validate_recipe`, builds
+each in a child of its own, one at a time on `wall` for the whole closure,
+stopping whatever each left running before the next, and refuses a leaf that is
+not exactly one solid. With every leaf had, it puts the kit together as a
+measurement does, at scale 1, and writes each leaf it built into the run as
+`leaf_<n>.brep`, which staging takes outside the file count. Like
+`measure_solids` it answers unavailable with no worker, and so does a worker
+that answers a closure with a 422, which is one of an earlier release.
 
 ## Adding an export format
 
