@@ -626,9 +626,10 @@ def _build_leaf(
 ) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
 
-    Gated by the closed-recipe rules, its params written into its literal, run
-    as a script is in a child of its own on the clock ``wall``, into a directory
-    of its own that goes with it. The solid is the one the child leaves for the
+    Its params written into its literal, then gated by the closed-recipe rules
+    as the child will run it -- a param is text the recipe writes too -- run as
+    a script is in a child of its own on the clock ``wall``, into a directory of
+    its own that goes with it. The solid is the one the child leaves for the
     store: the part as the recipe placed it, unscaled, and only where the recipe
     left exactly one. It is read as a build's files are taken -- without
     following a link, a plain file within ``room`` bytes -- and only once
@@ -638,13 +639,13 @@ def _build_leaf(
     from cadless.params import apply_param_overrides  # noqa: PLC0415 - only a closure needs it
     from cadless.validation import validate_recipe  # noqa: PLC0415 - as above
 
-    gated = validate_recipe(recipe)
-    if not gated:
-        return f"the recipe is refused: {'; '.join(gated.reasons)}", False
     try:
         code = apply_param_overrides(recipe, params)
     except (ValueError, SyntaxError) as refused:
         return f"its params cannot be written into it: {refused}", False
+    gated = validate_recipe(code)
+    if not gated:
+        return f"the recipe is refused: {'; '.join(gated.reasons)}", False
     with tempfile.TemporaryDirectory() as tmp:
         code_file, out = os.path.join(tmp, "model.py"), os.path.join(tmp, "out")
         with open(code_file, "w", encoding="utf-8") as fh:

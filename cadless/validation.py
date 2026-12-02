@@ -278,6 +278,9 @@ _REPR_CONVERSIONS = frozenset({ord("r"), ord("a")})
 def _formats_a_repr(text: str) -> bool:
     """Whether ``text``, read as the ``%`` operator reads a format, holds a ``%r`` or ``%a``.
 
+    One flagged with a space is not taken for one: the operator reads "50% and"
+    as a ``%a``, and so would the gate, of every recipe's prose.
+
     Read once from the left, each spec past its key, flags, width, precision
     and length, as the operator reads them: a pattern searched for from every
     ``%`` reads the rest of the text again from each, which on a recipe's text

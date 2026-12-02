@@ -262,8 +262,9 @@ whenever a member's does, to any depth, while a member's own `key` field stays i
 
 The closed-recipe rules are what a recipe has to pass to be built as a leaf.
 `leaf_key` applies the text rule, and `cadless.validation.validate_recipe` the
-rest a gate can check, on the worker before a leaf is built: the code gate, one
-canonical params literal, no `global` or `nonlocal`, and no repr or set as above.
+rest a gate can check, on the worker before a leaf is built and with its params
+written in, as the child runs it: the code gate, one canonical params literal, no
+`global` or `nonlocal`, and no repr or set as above.
 A leaf has to leave exactly one solid, which the worker checks once it has run.
 Keys assume what they require:
 

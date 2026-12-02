@@ -121,9 +121,10 @@ def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Re
     characters, holding a character no name may, or spaced otherwise than one
     space between words; a colour that is not four numbers from 0 to 1; a pose
     ``canonical_pose`` refuses, or one placing a part, or the origin of a
-    members item, past ``FARTHEST`` from the origin; more than ``MAX_PARTS`` parts or ``MAX_DEPTH`` levels of
-    members; and a leaf that cannot be keyed, by its label. So no name, colour
-    or placement the worker reads a kit by is sent for it to refuse.
+    members item, past ``FARTHEST`` from the origin; more than ``MAX_PARTS``
+    parts or ``MAX_DEPTH`` levels of members; and a leaf that cannot be keyed,
+    by its label. So no name, colour or placement the worker reads a kit by is
+    sent for it to refuse.
     """
     if root not in items:
         raise ClosureRefused(f"the root {root!r} is no item of the closure")

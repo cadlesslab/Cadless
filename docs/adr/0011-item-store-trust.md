@@ -78,14 +78,14 @@ A closure of items is built by key (`cadless/closure.py`), though nothing calls
 it yet. The API keys every leaf it reaches, with the import's caveat on the
 toolchain, reads each the store holds, and sends the worker that solid's bytes
 and every other leaf's recipe with its typed params; no label in a closure is
-taken for a key, nor is a name, colour or placement the worker would refuse. The
-worker, which mounts only staging, gates each recipe by the closed-recipe rules,
-builds it in a child of its own, keeps it only as one solid read once that child
-is stopped, and puts the whole together as it measures a kit, so a closure whose
-leaves are all stored runs no recipe. Each leaf it built comes back through
-staging and is stored as the worker measured it; one that is not stored is
-named, and the build stands. A closure of members is not keyed or stored: its
-item document has no format yet.
+taken for a key, and no name, colour or placement the worker would refuse is
+sent. The worker, which mounts only staging, gates each recipe by the
+closed-recipe rules, builds it in a child of its own, keeps it only as one solid
+read once that child is stopped, and puts the whole together as it measures a
+kit, so a closure whose leaves are all stored runs no recipe. Each leaf it built
+comes back through staging and is stored as the worker measured it; one that is
+not stored is named, and the build stands. A closure of members is not keyed or
+stored: its item document has no format yet.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

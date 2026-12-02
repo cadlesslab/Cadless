@@ -131,6 +131,20 @@ def test_params_its_literal_does_not_hold_fail_the_leaf_before_it_runs(tmp_path,
     assert result.solids[0]["error"].startswith("its params cannot be written into it")
 
 
+def test_a_leaf_is_gated_as_its_params_write_it_not_as_its_literal_did(tmp_path, monkeypatch):
+    # Its literal formats by %s; the params sent make it a %r, which the child would run.
+    recipe = (
+        "from build123d import Box\nparams = {'w': 3.0, 'form': '%s'}\n"
+        "result = Box(params['w'], 1, 1)\ntag = params['form'] % (result,)\n"
+    )
+    monkeypatch.setattr(worker, "_run_child", lambda *a, **k: pytest.fail("the leaf was run"))
+    sent = _to_build(recipe=recipe, params={"w": 4.0, "form": "%r"})
+
+    result = _build(tmp_path, [sent])
+
+    assert result.solids[0]["error"].startswith("the recipe is refused: an object's repr")
+
+
 def _fake_leaves(monkeypatch, seen, *, takes=0.0):
     def built(recipe, params, *, wall, **_):
         seen.append(("built", params["w"]))
