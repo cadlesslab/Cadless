@@ -43,10 +43,13 @@ recipe's is the caller's word. Before an entry is put in place, one that
 replaces a damaged entry included, the store's own copy of its solid is sent
 alone to the worker and measured there; what the worker measured is the entry's
 record, and a solid that does not measure, or with no worker to measure it, is
-not stored. Nothing writes the store yet, so no rule is held through it; the
-stage that composes builds into it brings it under rule 2, and under the rest of
-rule 3: the scale a solid is measured at, and meshes written from the solid
-measured rather than the build's.
+not stored. A test holds every solid the bundled catalog builds at its default
+params to measuring as it was built, both as the worker measures the kit the
+store sends, run in the test's process, and as read back from the store.
+Nothing writes the store yet, so no rule is held through it; the stage that
+composes builds into it brings it under rule 2, and under the rest of rule 3:
+the scale a solid is measured at, and meshes written from the solid measured
+rather than the build's.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

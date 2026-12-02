@@ -1,0 +1,162 @@
+"""A solid read back from the store measures as the one built (ADR-0011 rule 3).
+
+Every solid the bundled catalog builds is stored as a kit carries it, unplaced,
+measured as the worker measures the kit the store sends, and read back from the
+store and measured again: what was recorded and what is read back must both be
+the built solid's volume and box. The worker's measurer is run on solids with a
+pole and an apex too, which no catalog step need hold.
+"""
+
+import base64
+import json
+import math
+from pathlib import Path
+
+import pytest
+from build123d import Box, Cone, Pos, Solid, Sphere
+from OCP.TopLoc import TopLoc_Location
+
+from cadless import solid_store
+from cadless._worker_child import _summarise
+from cadless.assembly_tree import build_tree
+from cadless.config import settings
+from cadless.script_runtime import run_script
+from cadless.solid_bytes import decode, decode_kit, encode
+from cadless.solid_store import Measured, SolidRefused, SolidStore, kit_of, on_the_worker
+from cadless.worker import measure_locally
+
+pytestmark = pytest.mark.build123d
+
+_CATALOG = Path(__file__).resolve().parents[1] / "catalog"
+
+#: How near a solid read back from the store must measure to the one built: as
+#: a fraction of each, on its volume and on each side of its box.
+_TOLERANCE = 1e-9
+
+#: The recipe every solid here is filed under, told apart by its param: what
+#: is proved is the solid's round trip, not its key.
+_RECIPE = 'params = {"n": 0}\nresult = Box(1, 1, 1)\n'
+
+
+def _steps() -> list[Path]:
+    return [
+        manifest.parent / step["code"]
+        for manifest in sorted(_CATALOG.glob("*-catalog/*/manifest.json"))
+        for step in json.loads(manifest.read_text(encoding="utf-8"))["steps"]
+    ]
+
+
+_STEPS = _steps()
+
+
+def _unplaced(solid) -> Solid:
+    """``solid`` in its own frame, as a kit carries it: with no location at all.
+
+    Not a location that moves it nowhere: the worker refuses any location on a
+    solid sent, since only a part places one.
+    """
+    return Solid(solid.wrapped.Located(TopLoc_Location()))
+
+
+def _facts(solid) -> Measured:
+    """What a build reports of ``solid``, measured as the worker measures one.
+
+    Taken as the summary gives it, not through the store's reader of facts: a
+    reader that rounded or clamped them would do it to both sides of the
+    comparison, and nothing would differ.
+    """
+    summary = _summarise(solid)
+    return Measured(summary["volume"], tuple(summary["bbox"]), summary["manifold"])
+
+
+def _in_this_process(solid: Path) -> Measured:
+    return _facts(decode_kit(kit_of(solid.read_bytes())))
+
+
+def _differs(measured: Measured, built: Measured) -> bool:
+    near = [
+        math.isclose(a, b, rel_tol=_TOLERANCE)
+        for a, b in zip((measured.volume, *measured.bbox), (built.volume, *built.bbox), strict=True)
+    ]
+    return not all(near) or measured.manifold != built.manifold
+
+
+def _store(tmp_path: Path, measure) -> SolidStore:
+    return SolidStore(
+        tmp_path / "solids",
+        staging_root=tmp_path / "staging",
+        cap=settings.worker_file_max_bytes,
+        measure=measure,
+    )
+
+
+def _put(store: SolidStore, solid, tmp_path: Path, n: int):
+    source = tmp_path / "built" / str(n)
+    source.mkdir(parents=True)
+    (source / "solid.brep").write_bytes(encode(solid))
+    return store.put(source, recipe=_RECIPE, params={"n": n}, types={"n": "int"})
+
+
+def test_the_sweep_has_steps_to_build():
+    # An empty sweep is skipped, not failed: a catalog moved away would leave it
+    # proving nothing.
+    assert _STEPS
+
+
+@pytest.mark.parametrize(
+    "step", _STEPS, ids=[str(s.relative_to(_CATALOG).with_suffix("")) for s in _STEPS]
+)
+def test_a_bundled_solid_read_back_from_the_store_measures_as_the_one_built(step, tmp_path):
+    result = run_script(step.read_text(encoding="utf-8"), str(step))["result"]
+    store = _store(tmp_path, _in_this_process)
+    built = [
+        (part.name, _unplaced(solid))
+        for part in build_tree(result).parts
+        for solid in part.solid.solids()
+    ]
+
+    differences = []
+    for n, (name, solid) in enumerate(built):
+        expected = _facts(solid)
+        stored = _put(store, solid, tmp_path, n)
+        back = decode((store.entry(stored.key) / "solid.brep").read_bytes())
+        for how, measured in (("recorded", stored.measured), ("read back", _facts(back))):
+            if _differs(measured, expected):
+                differences.append(f"{name} {how}: {measured}, built {expected}")
+
+    assert built
+    assert differences == []
+
+
+def _on_a_local_worker(kit, *, config):
+    """``measure_solids`` as a worker answers it.
+
+    With the HTTP, the worker's request model and its one-job guard between them
+    left out.
+    """
+    sent = kit | {"solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]]}
+    return measure_locally(sent, export_dir=None, scale=1.0, check=None, kinds=None, config=config)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [lambda: Box(4, 2, 1), lambda: Sphere(5), lambda: Cone(5, 0, 10)],
+    ids=["box", "sphere", "pointed-cone"],
+)
+def test_the_worker_records_what_the_stored_solid_measures(shape, monkeypatch, tmp_path):
+    monkeypatch.setattr(solid_store, "measure_solids", _on_a_local_worker)
+    solid = _unplaced(shape().solids()[0])
+    store = _store(tmp_path, on_the_worker(settings.model_copy(update={"worker_url": ""})))
+
+    stored = _put(store, solid, tmp_path, 0)
+
+    assert not _differs(stored.measured, _facts(solid))
+
+
+def test_a_solid_stored_placed_is_refused_rather_than_measured_elsewhere(monkeypatch, tmp_path):
+    monkeypatch.setattr(solid_store, "measure_solids", _on_a_local_worker)
+    store = _store(tmp_path, on_the_worker(settings.model_copy(update={"worker_url": ""})))
+
+    with pytest.raises(SolidRefused, match="sent placed"):
+        _put(store, (Pos(5, 0, 0) * Box(1, 1, 1)).solids()[0], tmp_path, 0)
+    assert store.entry(store.key_of(_RECIPE, {"n": 0}, {"n": "int"})[0]) is None
