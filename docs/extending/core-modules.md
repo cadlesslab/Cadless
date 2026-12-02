@@ -185,7 +185,8 @@ no deeper than the compounds directly in it, so it left out parts under groups,
 and a build and its measurement made again, which nest the same parts
 otherwise, disagreed. A closure's build (below) also fills `solids`, each
 distinct leaf by key, and `instances`, each place one is put; both are `None`
-for any other build.
+for any other build. A measurement asked for levels fills `levels`, `None`
+otherwise.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
@@ -234,7 +235,7 @@ the summary, because the catalog goldens depend on it.
 
 ```python
 measure_solids(kit, *, export_dir=None, scale=1.0, check=None, kinds=None,
-               config=None) -> ExecResult
+               config=None, levels=False) -> ExecResult
 ```
 
 **The child's second mode measures a build again with no script**
@@ -251,7 +252,12 @@ goes through the same `_finish` a build's does. `scale` divides
 what is reported back into the build's units, so it comes from the engine's own
 record of the build, never from a package. Builds and measurements share
 `_finish`: a check that belongs to measuring alone goes in `measure` or in the
-decode, not there.
+decode, not there. With `levels`, which the solid store asks for, a kit of one
+part written as a glb also gets `lod1.glb` and `lod2.glb` beside it, cut from
+the same solid by `exporters.export_levels`, and `levels` describes all three by
+file name rather than path: a coarser level that came out larger is written as
+the finer one. Asked of more than one part, or with no glb or no directory to
+write, the measurement is refused.
 
 ```python
 run_items(build, *, export_dir, check=None, kinds=None, config=None,
