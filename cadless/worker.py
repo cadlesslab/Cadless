@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -311,7 +312,7 @@ def run_code(
 
 
 def measure_solids(
-    parts,
+    kit: dict,
     *,
     export_dir: str | None = None,
     scale: float = 1.0,
@@ -319,16 +320,20 @@ def measure_solids(
     kinds: list[str] | tuple[str, ...] | None = None,
     config: Settings | None = None,
 ) -> ExecResult:
-    """Measure ``parts`` again on the worker, where no item script runs (ADR-0011 rule 3).
+    """Measure a build's parts again on the worker, where no item script runs (ADR-0011 rule 3).
 
-    ``parts`` is each part as ``(name, solid bytes)``, in index order, the bytes
-    as :func:`cadless.solid_bytes.encode` writes them, in millimetres. The
-    worker measures them as a build's parts are measured and writes their files
-    from the same solids; the files are taken into ``export_dir`` as a build's
-    are. ``scale`` is the build's, so what the measurement reports in its units
-    is reported in them again. ``check`` and ``kinds`` are read as
-    :func:`run_code` reads them, and a check request is held to its order the
-    same way.
+    ``kit`` as :func:`cadless.solid_bytes.encode_kit` writes it, in millimetres:
+    each solid once, and per part its name, groups, colour and where it places
+    its solid. The worker puts the parts together again as the build had them,
+    measures them as a build's are measured and writes their files from the same
+    solids; the files are taken into ``export_dir`` as a build's are.
+
+    ``scale`` is the factor the engine built those solids at, from its own
+    record of the build -- never from what a package says of itself. What the
+    measurement reports is divided by it to read in the build's units, so a
+    scale from anywhere else reports a solid of another size. ``check`` and
+    ``kinds`` are read as :func:`run_code` reads them, and a check request is
+    held to its order the same way.
 
     Only ever on a worker: with no worker address it answers unavailable rather
     than measure beside the API, which the rule forbids.
@@ -344,15 +349,18 @@ def measure_solids(
     if isinstance(asked, ExecResult):
         return asked
     check, kinds = asked
-    parts = list(parts)
-    size = sum(len(data) for _, data in parts)
+    size = sum(len(data) for data in kit["solids"])
     if size > cfg.worker_measure_max_bytes:
         return ExecResult(
             ok=False,
             error=f"the solids are {size} bytes, past the cap of {cfg.worker_measure_max_bytes}",
         )
-    sent = [{"name": name, "brep": base64.b64encode(data).decode("ascii")} for name, data in parts]
-    body = {"parts": sent, "scale": scale}
+    body = {
+        "name": kit["name"],
+        "solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]],
+        "parts": kit["parts"],
+        "scale": scale,
+    }
     wall = cfg.assembly_exec_timeout_secs
     return _held_to_its_order(
         _delegate("/measure", _asked_of(body, check, kinds), export_dir, cfg, wall), check
@@ -360,7 +368,7 @@ def measure_solids(
 
 
 def measure_locally(
-    parts: list[dict],
+    kit: dict,
     *,
     export_dir: str | None,
     scale: float,
@@ -368,11 +376,11 @@ def measure_locally(
     kinds,
     config: Settings,
 ) -> ExecResult:
-    """Measure the parts a measurement request sent, in a child of this process.
+    """Measure the kit a measurement request sent, in a child of this process.
 
-    ``parts`` as :func:`measure_solids` sends them, each ``{"name", "brep"}``
-    with the bytes in base64, handed to the child unopened. The child runs no
-    code; it decodes, measures and exports.
+    ``kit`` as :func:`measure_solids` sends it, ``{"name", "solids", "parts"}``
+    with each solid's bytes in base64, handed to the child unopened. The child
+    runs no code; it decodes, puts the parts together, measures and exports.
 
     Raises ``RuntimeError`` where ``config`` names a worker, as the API's
     settings do: the API never measures (ADR-0011 rule 3), it asks
@@ -387,9 +395,9 @@ def measure_locally(
     check, kinds = asked
     wall = config.exec_timeout_secs
     with tempfile.TemporaryDirectory() as tmp:
-        parts_file = os.path.join(tmp, "parts.json")
+        parts_file = os.path.join(tmp, "kit.json")
         with open(parts_file, "w", encoding="utf-8") as fh:
-            json.dump({"parts": parts}, fh)
+            json.dump(kit, fh)
         return _held_to_its_order(
             _run_child(
                 [
@@ -532,6 +540,11 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
 #: started. Any other error status came from a worker that took the build, which
 #: may have run and failed for the script's own reasons.
 _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
+
+#: The routes a worker of an earlier release does not have. Asked of one, it
+#: answers that it has no such route, which says nothing of the job: there is
+#: no worker here to do it. Every worker has ``/run``, so a build is not one.
+_LATER_ROUTES = frozenset({"/measure"})
 
 #: One gate per cap, shared by every build in this process, so the cap holds
 #: across threads, turns and requests rather than per settings snapshot.
@@ -866,6 +879,15 @@ def _exchanged(
                     ok=False,
                     unavailable=True,
                     error=f"the worker gave no answer: {exc}{_said(exc, deadline)}",
+                ),
+                False,
+            )
+        if exc.code == 404 and urllib.parse.urlsplit(req.full_url).path in _LATER_ROUTES:
+            return (
+                ExecResult(
+                    ok=False,
+                    unavailable=True,
+                    error=f"the worker is of a release that cannot do this: {exc}",
                 ),
                 False,
             )

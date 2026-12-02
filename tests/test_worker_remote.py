@@ -16,7 +16,7 @@ import pytest
 
 from cadless import worker
 from cadless.config import Settings
-from cadless.solid_bytes import encode
+from cadless.solid_bytes import encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
 
@@ -231,12 +231,16 @@ def test_a_stored_solid_goes_to_the_worker_s_measure_route_as_its_bytes_and_no_c
 ):
     from build123d import Box
 
+    from cadless.assembly_tree import build_tree
+
     sent = {}
     _worker_writing(monkeypatch, {"stl_path": ("model.stl", b"stl")}, sent=sent)
-    data = encode(Box(1, 1, 1).solids()[0])
+    base = Box(1, 1, 1)
+    base.label = "base"
+    kit = encode_kit(build_tree(base))
 
     res = measure_solids(
-        [("base", data)],
+        kit,
         export_dir=str(tmp_path / "run"),
         scale=10.0,
         check={"order": [0]},
@@ -247,9 +251,8 @@ def test_a_stored_solid_goes_to_the_worker_s_measure_route_as_its_bytes_and_no_c
     assert res.ok and res.stl_path == str(tmp_path / "run" / "model.stl")
     assert sent["url"] == "http://worker:9000/measure"
     assert "code" not in sent
-    assert [(part["name"], base64.b64decode(part["brep"])) for part in sent["parts"]] == [
-        ("base", data)
-    ]
+    assert [base64.b64decode(data) for data in sent["solids"]] == kit["solids"]
+    assert sent["parts"] == kit["parts"] and sent["name"] == "base"
     assert sent["scale"] == 10.0
     assert sent["check"]["order"] == [0] and sent["kinds"] == ["stl"]
     # A measurement of several parts is an assembly's, and runs on its clock.
@@ -1084,6 +1087,33 @@ def test_a_worker_that_gave_no_answer_over_the_socket_leaves_the_build_unavailab
     assert res.error.startswith("the worker gave no answer")
     assert res.error.endswith("(the export directory is not empty)")
     assert asked == ["/run"]
+
+
+def test_a_worker_without_the_measure_route_leaves_a_measurement_unavailable(sockets):
+    # A worker of a release from before measuring has no such route: no worker
+    # here measures, which is not a verdict on the solids.
+    from build123d import Box
+
+    from cadless.assembly_tree import build_tree
+
+    path = sockets / "worker.sock"
+    missing = json.dumps({"detail": "Not Found"}).encode()
+    with _worker_answering(path, lambda handler: _answer(handler, 404, missing)) as asked:
+        res = measure_solids(
+            encode_kit(build_tree(Box(1, 1, 1))), config=Settings(worker_url=f"unix:{path}")
+        )
+
+    assert not res.ok and res.unavailable
+    assert asked == ["/measure"]
+
+
+def test_a_build_a_worker_answers_not_found_to_is_still_its_failure(sockets):
+    path = sockets / "worker.sock"
+    missing = json.dumps({"detail": "Not Found"}).encode()
+    with _worker_answering(path, lambda handler: _answer(handler, 404, missing)):
+        res = run_code("result = 1", config=Settings(worker_url=f"unix:{path}"))
+
+    assert not res.ok and not res.unavailable
 
 
 def test_a_worker_busy_over_the_socket_is_sent_the_build_again(sockets, monkeypatch):

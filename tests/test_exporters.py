@@ -530,14 +530,14 @@ def test_the_assembly_glb_has_the_shape_build123d_gave_it(tmp_path):
 
     from cadless.assembly_tree import build_tree
     from cadless.config import settings
-    from cadless.exporters import _assembly_compound, export_assembly
+    from cadless.exporters import assembly_compound, export_assembly
     from tests.glb_bounds import read_glb
 
     tree = build_tree(_car())
     ours = export_assembly(tree, str(tmp_path / "ours"))["assembly_glb"]
     theirs = str(tmp_path / "theirs.glb")
     assert export_gltf(
-        _assembly_compound(tree), theirs, binary=True, linear_deflection=settings.gltf_deflection
+        assembly_compound(tree), theirs, binary=True, linear_deflection=settings.gltf_deflection
     )
 
     assert _shape_of(read_glb(ours)[0]) == _shape_of(read_glb(theirs)[0])
@@ -609,12 +609,12 @@ def test_the_assembly_step_has_the_data_build123d_gave_it(tmp_path):
     from build123d import export_step as build123d_export_step
 
     from cadless.assembly_tree import build_tree
-    from cadless.exporters import _assembly_compound, export_assembly
+    from cadless.exporters import assembly_compound, export_assembly
 
     tree = build_tree(_car())
     ours = export_assembly(tree, str(tmp_path / "ours"))["assembly_step"]
     theirs = str(tmp_path / "theirs.step")
-    build123d_export_step(_assembly_compound(tree), theirs)
+    build123d_export_step(assembly_compound(tree), theirs)
 
     assert _step_data(ours) == _step_data(theirs)
 
@@ -954,7 +954,7 @@ def test_the_whole_is_not_put_together_where_neither_of_its_kinds_is_asked(tmp_p
         raise AssertionError("the whole was put together for no file")
 
     tree = build_tree(_car())
-    monkeypatch.setattr(exporters, "_assembly_compound", put_together)
+    monkeypatch.setattr(exporters, "assembly_compound", put_together)
 
     assert exporters.export_assembly(tree, str(tmp_path), kinds=("stl",)) == {}
     assert list(tmp_path.iterdir()) == []
@@ -2348,12 +2348,12 @@ def test_the_whole_step_places_each_part_where_it_is_under_its_name_and_colour(
 def test_a_build_with_no_solid_placed_twice_writes_the_whole_step_it_always_wrote(tmp_path):
     """Each part as a product of its own in the world frame, at the export scale."""
     from cadless.assembly_tree import build_tree
-    from cadless.exporters import _assembly_compound, _write_step, export_assembly
+    from cadless.exporters import _write_step, assembly_compound, export_assembly
 
     tree = build_tree(_car(), scale=2.0)
     ours = export_assembly(tree, str(tmp_path), kinds=("step",))["assembly_step"]
     before = str(tmp_path / "before.step")
-    _write_step(_assembly_compound(tree), before)
+    _write_step(assembly_compound(tree), before)
 
     assert _step_data(ours) == _step_data(before)
 
@@ -2443,7 +2443,7 @@ def test_a_preparation_with_no_mesh_is_not_what_the_whole_glb_is_written_from(tm
     """A run asked for the step alone prepares without a mesh; the same preparation
     handed on for a glb is made again rather than written from."""
     from cadless.assembly_tree import build_tree
-    from cadless.exporters import _assembly_compound, export_assembly, prepare
+    from cadless.exporters import assembly_compound, export_assembly, prepare
     from tests.glb_bounds import glb_parts
 
     tree = build_tree(_rack(pegs=3))
@@ -2453,7 +2453,7 @@ def test_a_preparation_with_no_mesh_is_not_what_the_whole_glb_is_written_from(tm
 
     assert all(part["points"] for part in glb_parts(whole))
     with pytest.raises(ValueError, match="no mesh"):
-        _assembly_compound(tree, bare, meshed=True)
+        assembly_compound(tree, bare, meshed=True)
 
 
 @pytest.mark.parametrize(

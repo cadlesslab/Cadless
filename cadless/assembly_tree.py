@@ -274,7 +274,7 @@ def _groups(shape) -> list[tuple[str, tuple[str, ...]]]:
     return found
 
 
-def _bake(solid, scale: float):
+def bake(solid, scale: float):
     """``solid`` with its placement moved into its geometry, then scaled.
 
     A solid taken out of a compound keeps a Location of its own, and every
@@ -332,7 +332,7 @@ def build_tree(result, scale: float = 1.0) -> BuildTree:
                 name=(leaf.name if leaf is not None and leaf.name else unnamed(index)),
                 path=leaf.path if leaf is not None else (),
                 color=leaf.color if leaf is not None else None,
-                solid=_bake(solid, scale),
+                solid=bake(solid, scale),
                 group_ids=leaf.group_ids if leaf is not None else (),
                 placed=solid,
                 scale=scale,

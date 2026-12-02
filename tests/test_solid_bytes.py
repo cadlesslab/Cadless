@@ -55,3 +55,53 @@ def test_a_section_count_the_bytes_could_not_hold_is_refused_unread(monkeypatch,
 
     with pytest.raises(ValueError, match=section.decode()):
         decode(inflated)
+
+
+def _kit():
+    """A good kit of two parts placing one solid."""
+    from build123d import Compound
+
+    from cadless.assembly_tree import build_tree
+    from cadless.solid_bytes import encode_kit
+
+    box = Box(1, 1, 1)
+    kit = encode_kit(build_tree(Compound(children=[box, Pos(3, 0, 0) * box])))
+    assert len(kit["solids"]) == 1
+    return kit
+
+
+def _placed_solid(kit):
+    kit["solids"][0] = encode((Pos(1, 0, 0) * Box(1, 1, 1)).solids()[0])
+
+
+def _past_the_solids(kit):
+    kit["parts"][1]["solid"] = 1
+
+
+def _unplaced(kit):
+    kit["solids"].append(encode(Box(2, 2, 2).solids()[0]))
+
+
+def _no_transformation(kit):
+    kit["parts"][0]["location"] = [0.0] * 12
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (_placed_solid, "sent placed"),
+        (_past_the_solids, "places no solid that was sent"),
+        (_unplaced, "solid 1 is placed by no part"),
+        (_no_transformation, "no transformation"),
+    ],
+    ids=["placed-solid", "past-the-solids", "unplaced", "no-transformation"],
+)
+def test_a_kit_that_does_not_read_is_refused_saying_why(spoil, said):
+    from cadless.solid_bytes import decode_kit
+
+    kit = _kit()
+    assert decode_kit(_kit()) is not None
+    spoil(kit)
+
+    with pytest.raises(ValueError, match=said):
+        decode_kit(kit)

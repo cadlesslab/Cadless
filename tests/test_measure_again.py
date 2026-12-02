@@ -10,12 +10,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from build123d import Box, Pos, Shell, Solid
+from build123d import Box, Compound, Pos, Shell, Solid
 from fastapi.testclient import TestClient
 
 import worker.service as service
+from cadless.assembly_tree import build_tree
 from cadless.config import Settings
-from cadless.solid_bytes import encode
+from cadless.solid_bytes import encode, encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
 
@@ -30,11 +31,31 @@ def staging(monkeypatch, tmp_path):
     return root
 
 
+def _wired(kit: dict) -> dict:
+    """``kit`` as a request carries it: each solid's bytes in base64."""
+    return {**kit, "solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]]}
+
+
 def _sent(*named):
-    return [
-        {"name": name, "brep": base64.b64encode(encode(solid)).decode("ascii")}
-        for name, solid in named
-    ]
+    """The kit of a build whose result is these solids, each named and where it is."""
+    solids = []
+    for name, solid in named:
+        own = Solid(solid.wrapped)
+        own.label = name
+        solids.append(own)
+    result = solids[0] if len(solids) == 1 else Compound(children=solids)
+    return _wired(encode_kit(build_tree(result)))
+
+
+#: Where a part places its solid when it places it where it is.
+_HERE = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _bytes_as(name: str, data: bytes) -> dict:
+    """A kit of one part placing whatever ``data`` holds, as no encoder would write it."""
+    return _wired(
+        {"name": "", "solids": [data], "parts": [{"name": name, "solid": 0, "location": _HERE}]}
+    )
 
 
 _BASE = Box(2, 2, 2).solids()[0]
@@ -66,7 +87,7 @@ def _stl_bounds(path: Path) -> list[float]:
 
 def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
     # The order is the certificate's: it says what is checked, never what holds.
-    reply = _measure(staging, parts=_overlapping(), check={"order": [0, 1]})
+    reply = _measure(staging, **_overlapping(), check={"order": [0, 1]})
 
     assert reply.status_code == 200
     result = reply.json()
@@ -78,8 +99,8 @@ def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
 def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging):
     # The solids arrive in millimetres; a build authored at ten to the
     # millimetre reports its overlaps in its own units, and so does this.
-    mm = _measure(staging, parts=_overlapping(), scale=1.0).json()
-    its = _measure(staging, parts=_overlapping(), scale=10.0).json()
+    mm = _measure(staging, **_overlapping(), scale=1.0).json()
+    its = _measure(staging, **_overlapping(), scale=10.0).json()
     in_mm, in_its_units = mm["assembly"], its["assembly"]
 
     assert its["bbox"] == pytest.approx([side / 10 for side in mm["bbox"]])
@@ -95,7 +116,7 @@ def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging
 
 
 def test_the_files_written_are_of_the_solids_measured(staging):
-    reply = _measure(staging, parts=_overlapping(), kinds=["stl"])
+    reply = _measure(staging, **_overlapping(), kinds=["stl"])
 
     result = reply.json()
     assert result["ok"], result["error"]
@@ -117,15 +138,109 @@ def test_the_files_written_are_of_the_solids_measured(staging):
 
 
 def test_each_part_keeps_the_name_it_was_sent_with(staging):
-    result = _measure(staging, parts=_overlapping(), kinds=["stl"]).json()
+    result = _measure(staging, **_overlapping(), kinds=["stl"]).json()
 
     assert [part["name"] for part in result["parts"]] == ["base", "lid"]
 
 
-def test_bytes_that_are_no_solid_are_refused(staging):
-    sent = [{"name": "base", "brep": base64.b64encode(b"not a solid").decode("ascii")}]
+#: A build with groups, colours, and one solid placed four times. The two axles
+#: share a label and are two groups all the same.
+_CAR = """
+from build123d import *
+wheel = Cylinder(1, 0.5, rotation=(90, 0, 0))
+body = Pos(0, 0, 1) * Box(6, 3, 1)
+body.label = "body"
+body.color = Color(0.8, 0.1, 0.1, 1)
+wheels = []
+for x, y in [(-2, -2), (2, -2), (-2, 2), (2, 2)]:
+    placed = Pos(x, y, 0) * wheel
+    placed.label = "wheel"
+    placed.color = Color(0.1, 0.1, 0.1, 1)
+    wheels.append(placed)
+front = Compound(children=wheels[:2], label="axle")
+rear = Compound(children=wheels[2:], label="axle")
+result = Compound(children=[body, front, rear], label="car")
+"""
 
-    result = _measure(staging, parts=sent).json()
+#: The car with its parts side by side: a build's own volume counts a part
+#: under a nested group short, so the volume is compared on one with none.
+_FLAT_CAR = _CAR.replace(
+    "result = Compound(children=[body, front, rear]", "result = Compound(children=[body, *wheels]"
+)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    """A script built as any build is, at the scale asked, once per script and scale."""
+    made = {}
+
+    def build(script: str, scale: float = 1.0):
+        if (script, scale) not in made:
+            made[script, scale] = run_code(
+                script,
+                export_dir=str(tmp_path_factory.mktemp("build")),
+                export_scale=scale,
+                config=Settings(worker_url="", exec_timeout_secs=120),
+            )
+            assert made[script, scale].ok, made[script, scale].error
+        return made[script, scale]
+
+    return build
+
+
+def _kit_of(script: str, scale: float = 1.0) -> dict:
+    """A script's kit, from the script read in this process as its build read it."""
+    namespace: dict = {}
+    exec(script, namespace)  # noqa: S102 - this test's own script
+    return _wired(encode_kit(build_tree(namespace["result"], scale)))
+
+
+#: A build of one solid, named and coloured: its result is the solid itself.
+_BRICK = """
+from build123d import *
+result = Box(4, 2, 1)
+result.label = "brick"
+result.color = Color(0.2, 0.4, 0.9, 1)
+"""
+
+
+@pytest.mark.parametrize("script", [_CAR, _BRICK], ids=["car", "brick"])
+def test_a_kit_measured_again_has_the_build_s_names_groups_and_colours(staging, built, script):
+    measured = _measure(staging, **_kit_of(script)).json()
+
+    assert measured["ok"], measured["error"]
+    assert measured["parts"] == built(script).parts
+
+
+def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, built):
+    measured = _measure(staging, **_kit_of(_CAR)).json()
+
+    assert measured["ok"], measured["error"]
+    again = Path(measured["assembly_glb_path"]).stat().st_size
+    assert again <= Path(built(_CAR).assembly_glb_path).stat().st_size
+
+
+@pytest.mark.parametrize("scale", [1.0, 10.0])
+def test_a_volume_measured_again_is_the_build_s_to_a_millionth(staging, built, scale):
+    # The kit is in millimetres and the volume reported is in the build's units:
+    # what is divided by the scale cubed is held to the same tolerance.
+    measured = _measure(staging, **_kit_of(_FLAT_CAR, scale), scale=scale, kinds=["step"])
+
+    assert measured.json()["ok"], measured.json()["error"]
+    assert measured.json()["volume"] == pytest.approx(built(_FLAT_CAR, scale).volume, rel=1e-6)
+
+
+def test_a_request_that_does_not_read_is_refused_without_what_it_sent(staging):
+    with TestClient(service.app) as client:
+        reply = client.post("/measure", json={"solids": "x" * 5_000_000, "parts": []})
+
+    assert reply.status_code == 422
+    assert len(reply.content) < 64 * 1024, "the refusal repeats what was sent"
+    assert reply.json()["detail"][0]["loc"] == ["body", "solids"]
+
+
+def test_bytes_that_are_no_solid_are_refused(staging):
+    result = _measure(staging, **_bytes_as("base", b"not a solid")).json()
 
     assert not result["ok"] and "cannot be measured" in result["error"]
 
@@ -153,7 +268,7 @@ def _inside_out_box():
 
 @pytest.mark.parametrize("made", [_open_box, _inside_out_box], ids=["open", "inside-out"])
 def test_a_solid_that_is_not_closed_and_valid_is_refused(staging, made):
-    result = _measure(staging, parts=_sent(("base", _BASE), ("lid", made()))).json()
+    result = _measure(staging, **_sent(("base", _BASE), ("lid", made()))).json()
 
     assert not result["ok"]
     assert "lid: not a valid closed solid" in result["error"]
@@ -180,9 +295,7 @@ def test_bytes_of_no_shape_at_all_are_refused(staging):
 
     stream = io.BytesIO()
     BinTools.Write_s(TopoDS_Shape(), stream)
-    sent = [{"name": "base", "brep": base64.b64encode(stream.getvalue()).decode("ascii")}]
-
-    result = _measure(staging, parts=sent).json()
+    result = _measure(staging, **_bytes_as("base", stream.getvalue())).json()
 
     assert not result["ok"] and "nothing was read" in result["error"]
 
@@ -196,7 +309,7 @@ def test_a_worker_named_in_the_worker_s_own_settings_does_not_stop_a_measurement
 
     monkeypatch.setattr(worker.settings, "worker_url", "unix:/run/cadless-worker/worker.sock")
 
-    result = _measure(staging, parts=_overlapping()).json()
+    result = _measure(staging, **_overlapping()).json()
 
     assert result["ok"], result["error"]
 
@@ -204,7 +317,7 @@ def test_a_worker_named_in_the_worker_s_own_settings_does_not_stop_a_measurement
 def test_a_measurement_is_not_made_while_a_build_is_running(staging):
     assert service._ONE_BUILD.acquire(blocking=False)
     try:
-        reply = _measure(staging, parts=_overlapping())
+        reply = _measure(staging, **_overlapping())
     finally:
         service._ONE_BUILD.release()
 
@@ -213,8 +326,8 @@ def test_a_measurement_is_not_made_while_a_build_is_running(staging):
 
 
 def test_the_measuring_child_runs_no_script(tmp_path):
-    parts = tmp_path / "parts.json"
-    parts.write_text(json.dumps({"parts": _overlapping()}))
+    parts = tmp_path / "kit.json"
+    parts.write_text(json.dumps(_overlapping()))
     probe = (
         "import sys\n"
         "from cadless import _worker_child as child\n"
@@ -251,14 +364,14 @@ def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_w
     data = encode(Box(1, 2, 3).solids()[0])
     nodes = (2**26).to_bytes(4, "little")
     inflated = re.sub(rb"Polygon3D \d+\n", b"Polygon3D 1\n" + nodes + b"\x00", data, count=1)
-    parts = [{"name": "base", "brep": base64.b64encode(inflated).decode("ascii")}]
+    kit = _bytes_as("base", inflated)
     budget = 256 * 1024 * 1024
     probe = (
         "import json, resource\n"
         "from cadless.config import Settings\n"
         "from cadless.worker import measure_locally\n"
         f"cfg = Settings(worker_url='', worker_measure_memory_bytes={budget})\n"
-        f"res = measure_locally(json.loads({json.dumps(parts)!r}), export_dir=None, scale=1.0,\n"
+        f"res = measure_locally(json.loads({json.dumps(kit)!r}), export_dir=None, scale=1.0,\n"
         "                      check=None, kinds=None, config=cfg)\n"
         "print('PEAK', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, res.ok)\n"
     )
@@ -293,7 +406,7 @@ def test_solids_past_the_cap_are_refused_before_anything_is_sent(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: asked.append(a))
     cfg = Settings(worker_url="http://worker:9000", worker_measure_max_bytes=100)
 
-    res = measure_solids([("base", encode(Box(1, 1, 1).solids()[0]))], config=cfg)
+    res = measure_solids(encode_kit(build_tree(Box(1, 1, 1))), config=cfg)
 
     assert not res.ok and "past the cap of 100" in res.error
     assert asked == []
@@ -367,7 +480,7 @@ def test_a_length_declared_past_the_cap_is_refused_with_nothing_read(monkeypatch
 def test_a_body_that_arrives_in_pieces_is_measured_whole(staging):
     # A server hands a body of any size on in pieces; the route must see them
     # all, in order, as one.
-    body = json.dumps({"export_dir": str(open_run(staging)), "parts": _overlapping()}).encode()
+    body = json.dumps({"export_dir": str(open_run(staging)), **_overlapping()}).encode()
 
     replies, read = _served(body, declared=len(body), piece=1024)
 
@@ -384,12 +497,10 @@ def test_the_worker_s_runner_will_not_measure_where_a_worker_is_named(monkeypatc
     named = Settings(worker_url="unix:/run/cadless-worker/worker.sock")
 
     with pytest.raises(RuntimeError, match="measure_solids"):
-        worker.measure_locally([], export_dir=None, scale=1.0, check=None, kinds=None, config=named)
+        worker.measure_locally({}, export_dir=None, scale=1.0, check=None, kinds=None, config=named)
 
 
 def test_with_no_worker_a_stored_solid_is_not_measured_beside_the_api():
-    res = measure_solids(
-        [("base", encode(Box(1, 1, 1).solids()[0]))], config=Settings(worker_url="")
-    )
+    res = measure_solids(encode_kit(build_tree(Box(1, 1, 1))), config=Settings(worker_url=""))
 
     assert not res.ok and res.unavailable

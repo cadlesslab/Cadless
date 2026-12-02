@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -57,7 +58,7 @@ class RunRequest(BaseModel):
     # What the caller asks of that measurement, and the export kinds it asks for.
     # Typed as anything, so that run_code reads both and answers for what it
     # cannot use. Typed as what each should be, a wrong shape was answered here
-    # before run_code saw it, with all of what was sent repeated back.
+    # before run_code saw it.
     check: Any = None
     kinds: Any = None
 
@@ -117,6 +118,20 @@ class _Bounded:
 
 
 app.add_middleware(_Bounded)
+
+
+@app.exception_handler(RequestValidationError)
+async def _refused_unread(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Refuse a request that does not read, saying where and why but not what it held.
+
+    The framework's own refusal repeats each field's value, and a field can be
+    a request's worth of bytes: refused, it would be sent back whole.
+    """
+    told = [
+        {key: error[key] for key in ("type", "loc", "msg") if key in error}
+        for error in exc.errors()
+    ]
+    return JSONResponse({"detail": told}, status_code=422)
 
 
 @app.get("/health")
@@ -338,13 +353,21 @@ def run(req: RunRequest, request: Request) -> dict:
 
 
 class MeasuredPart(BaseModel):
+    """One part of a kit, as cadless.solid_bytes.encode_kit writes it."""
+
     name: str
-    brep: str  # the solid's bytes in base64, as cadless.solid_bytes writes them
+    path: list[str] = []
+    group_ids: list[int] = []
+    color: list[float] | None = None
+    solid: int  # the solid it places, by its place in the kit's solids
+    location: list[float]  # where it places it: a transformation's three rows
 
 
 class MeasureRequest(BaseModel):
-    """Solids to measure again, with no code: there is nothing here to run."""
+    """A build's parts to measure again, with no code: there is nothing here to run."""
 
+    name: str = ""
+    solids: list[str]  # each solid's bytes in base64, as cadless.solid_bytes writes them
     parts: list[MeasuredPart]
     export_dir: str | None = None
     scale: float = 1.0
@@ -365,7 +388,11 @@ def measure(req: MeasureRequest, request: Request) -> dict:
         req.timeout,
         request,
         lambda export_dir, cfg: measure_locally(
-            [part.model_dump() for part in req.parts],
+            {
+                "name": req.name,
+                "solids": req.solids,
+                "parts": [part.model_dump() for part in req.parts],
+            },
             export_dir=export_dir,
             scale=req.scale,
             check=req.check,

@@ -13,12 +13,13 @@ not write; plus, for a build of several parts, the whole as one GLB and one
 STEP where those kinds are written, clearing an earlier build's pair by exact
 name.
 
-Given ``--measure`` first, it runs no script: it decodes the solids a parts file
-holds and puts them through the same summary, measurement and export.
+Given ``--measure`` first, it runs no script: it decodes the kit a file holds,
+puts its parts together as their build had them, and puts that through the same
+summary, measurement and export.
 
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
-     python -m cadless._worker_child --measure <parts_file> [<export_dir>] [<scale>]
+     python -m cadless._worker_child --measure <kit_file> [<export_dir>] [<scale>]
      <memory_bytes> [<wall_secs>] [<check_file>] [<kinds>]
 """
 
@@ -478,17 +479,17 @@ def _limit_memory(budget: int) -> None:
 
 
 def measure(argv: list[str]) -> int:
-    """Measure and export the solids a caller sends.
+    """Measure and export the kit a caller sends.
 
-    ``--measure parts export_dir scale memory wall check kinds``. The verdict
-    that enters the store is measured again here, from the solids the caller
-    sends rather than the process that built them (ADR-0011 rule 3). Nothing in
-    this mode runs code: each part is decoded, named as sent, and put through
-    the measurement and export a build's result goes through. The solids arrive
-    in millimetres; ``scale`` is the build's, so what is reported in its units
-    is reported in them again. ``memory`` is the data the work may take past
-    what is loaded before it starts, and nothing is read from the parts before
-    the process is held to it.
+    ``--measure kit export_dir scale memory wall check kinds``. The verdict that
+    enters the store is measured again here, from the solids the caller sends
+    rather than the process that built them (ADR-0011 rule 3). Nothing in this
+    mode runs code: the kit is decoded and put together as its build had it,
+    then put through the measurement and export a build's result goes through.
+    The solids arrive in millimetres; ``scale`` is the build's, so what is
+    reported in its units is reported in them again. ``memory`` is the data the
+    work may take past what is loaded before it starts, and nothing is read
+    from the kit before the process is held to it.
     """
     parts_file = argv[2]
     export_dir = argv[3] if len(argv) > 3 and argv[3] else None
@@ -509,11 +510,12 @@ def measure(argv: list[str]) -> int:
     # work, not for the modules it runs.
     import base64  # noqa: PLC0415 - lazy, as below
 
-    from build123d import Compound  # noqa: PLC0415 - lazy: the kernel
+    import build123d  # noqa: F401, PLC0415 - the kernel, loaded before the limit
 
     import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
-    from cadless.solid_bytes import decode  # noqa: PLC0415 - lazy: the kernel
+    from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
 
     try:
         _limit_memory(memory)
@@ -522,26 +524,18 @@ def measure(argv: list[str]) -> int:
         return 1
     try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
-            sent = json.load(fh)["parts"]
-        solids = []
-        for part in sent:
-            if not isinstance(part["name"], str):
-                raise ValueError(f"part {len(solids)} has no name")
-            try:
-                solid = decode(base64.b64decode(part["brep"], validate=True))
-            except ValueError as refused:
-                raise ValueError(f"{part['name']}: {refused}") from None
-            solid.label = part["name"]
-            solids.append(solid)
-        if not solids:
-            raise ValueError("no parts were sent")
+            kit = json.load(fh)
+        solids = kit["solids"]
+        if not isinstance(solids, list) or not all(isinstance(data, str) for data in solids):
+            raise ValueError("the solids are not each a solid's bytes in base64")
+        kit["solids"] = [base64.b64decode(data, validate=True) for data in solids]
+        result = decode_kit(kit)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as refused:
         _emit({"ok": False, "error": f"the parts sent cannot be measured: {refused}"})
         return 1
     except MemoryError:
         _emit({"ok": False, "error": "the parts sent need more memory than a measurement has"})
         return 1
-    result = solids[0] if len(solids) == 1 else Compound(children=solids)
     return _finish(
         result,
         code="",
