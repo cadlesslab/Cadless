@@ -51,6 +51,7 @@ from backend.deps import get_store
 from backend.sse import SSE_HEADERS
 from backend.turns import INTERRUPTED_NOTE, RunningTurn, TurnRegistry
 from backend.unstoppable import to_completion
+from backend.version_solid import keep_solid
 from cadless import user_settings
 from cadless.agent import (
     GENERATE_MODEL,
@@ -522,6 +523,7 @@ async def _persist_tool_version(
     src_dir = Path(thumb).parent.resolve() if thumb else None
     if src_dir and src_dir.is_relative_to(staging.resolve()) and src_dir.exists():
         await artifact_io.copy_and_register(store, version.id, src_dir)
+        await keep_solid(store, version.id, src_dir, payload.get("code"))
     await store.set_current_version(project_id, version.id)
     return version.id
 

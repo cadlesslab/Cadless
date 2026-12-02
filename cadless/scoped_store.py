@@ -27,11 +27,15 @@ file answers is "is anything missing".
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from cadless.identity import SYSTEM_KEY, Principal
 from cadless.llm.types import ContentBlock
 from cadless.store import Artifact, ChatMessage, ChatSession, KBEntry, Project, ScriptVersion, Store
+
+if TYPE_CHECKING:
+    from cadless.solid_store import SolidStore
 
 
 class ScopedStore:
@@ -174,6 +178,26 @@ class ScopedStore:
 
     async def set_current_version(self, project_id: int, version_id: int) -> bool:
         return await self._store.set_current_version(project_id, version_id, owner=self._owner)
+
+    async def keep_version_solid(
+        self,
+        version_id: int,
+        solids: SolidStore,
+        source: Path,
+        *,
+        recipe: str,
+        params: Mapping[str, Any],
+        types: Mapping[str, str],
+    ) -> str:
+        return await self._store.keep_version_solid(
+            version_id,
+            solids,
+            source,
+            recipe=recipe,
+            params=params,
+            types=types,
+            owner=self._owner,
+        )
 
     # ---- artifacts ------------------------------------------------------
     async def add_artifact(self, version_id: int, kind: str, path: str) -> Artifact:

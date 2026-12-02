@@ -24,6 +24,7 @@ from backend.catalog_state import is_preview, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.sse import SSE_HEADERS
+from backend.version_solid import keep_solid
 from cadless.pipeline import generate_cad  # monkeypatched in tests
 from cadless.scoped_store import ScopedStore
 from cadless.store import ScriptVersion
@@ -105,6 +106,7 @@ async def persist_generation(
         )
         if result.ok:
             await artifact_io.copy_and_register(store, version.id, staging)
+            await keep_solid(store, version.id, staging, result.code)
             await store.set_current_version(project_id, version.id)
             await store.update_message(assistant.id, status="ok", version_id=version.id)
         else:

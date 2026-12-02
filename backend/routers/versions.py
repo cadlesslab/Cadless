@@ -20,6 +20,7 @@ from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import is_preview, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
+from backend.version_solid import keep_solid
 from cadless.exporters import EXPORTERS
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
@@ -232,6 +233,7 @@ async def reparametrize_version(
         )
         if rb.ok:
             await artifact_io.copy_and_register(store, new_version.id, staging)
+            await keep_solid(store, new_version.id, staging, new_code)
             await store.set_current_version(version.project_id, new_version.id)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

@@ -45,11 +45,17 @@ alone to the worker and measured there; what the worker measured is the entry's
 record, and a solid that does not measure, or with no worker to measure it, is
 not stored. A test holds every solid the bundled catalog builds at its default
 params to measuring as it was built, both as the worker measures the kit the
-store sends, run in the test's process, and as read back from the store.
-Nothing writes the store yet, so no rule is held through it; the stage that
-composes builds into it brings it under rule 2, and under the rest of rule 3:
-the scale a solid is measured at, and meshes written from the solid measured
-rather than the build's.
+store sends, run in the test's process, and as read back from the store. Its
+first writer is a version saved from a build of one part, by generation, a chat
+tool or a change of params: the solid that build wrote on the worker is stored
+alone, unscaled and measured in its own units, under the key of the version's
+script with its params typed as their literals are written, and the version
+holds the node and records its key as its root. A build of several parts is not
+stored, having no key for each part, nor is a script no key names; with no
+worker nothing is stored, and a version whose solid is not stored keeps no root
+and is otherwise as before. So a one-part build is under rule 2, with the
+import's caveat on the toolchain its key names, and under rule 3's scale; meshes
+written from the solid measured rather than the build's are still to come.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

@@ -27,7 +27,13 @@ from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
-from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
+from cadless.item_key import (
+    ItemKeyError,
+    helpers_called,
+    leaf_key,
+    literal_types,
+    toolchain_identity,
+)
 from cadless.params import extract_params
 
 logger = logging.getLogger(__name__)
@@ -76,10 +82,8 @@ IMPORT_BUDGET_SECS = 900.0
 #: the step's motion is kept without its travel.
 MOTION_MOST_BYTES = 84 + 50 * 200_000
 
+
 #: The literal's Python types, as the key library names the types it keys.
-_LITERAL_TYPES = {bool: "bool", int: "int", float: "float", str: "str"}
-
-
 class RebuildRefused(Exception):
     """A step did not rebuild, or the package is past a cap: the package is not imported.
 
@@ -338,19 +342,14 @@ def _key(code: str) -> tuple[str | None, str | None]:
 
     A package of this format declares no param types, so each is typed as its
     literal is written. That is what the code runs with, since nothing here
-    overrides a value, so the key names the solid that was rebuilt. A value of
-    another type is left untyped and the library refuses the recipe for it.
+    overrides a value, so the key names the solid that was rebuilt.
 
     The toolchain named is this process's, where the key wants the one the leaf
     was built on, the worker's.
     """
     try:
         params = extract_params(code)
-        types = {
-            name: _LITERAL_TYPES[type(value)]
-            for name, value in params.items()
-            if type(value) in _LITERAL_TYPES
-        }
+        types = literal_types(params)
         # TECH-DEBT: the key names this process's toolchain, not the worker's the
         # leaf was built on / key with the toolchain the worker reports with its build
         return leaf_key(code, params, types, toolchain_identity(helpers_called(code))), None

@@ -108,6 +108,23 @@ _ESCAPES = {
 
 PARAM_TYPES = ("float", "int", "str", "bool")
 
+_LITERAL_TYPES = {bool: "bool", int: "int", float: "float", str: "str"}
+
+
+def literal_types(params: Mapping[str, object]) -> dict[str, str]:
+    """The type of each of ``params`` as its value is written, for a recipe that declares none.
+
+    What such a recipe runs with is what its literals say, so a key taken with
+    these names the solid it builds. A value of any other type is left untyped,
+    and :func:`leaf_key` refuses the recipe for it.
+    """
+    return {
+        name: _LITERAL_TYPES[type(value)]
+        for name, value in params.items()
+        if type(value) in _LITERAL_TYPES
+    }
+
+
 # Poses are rounded to this many decimal places (a millionth of a millimetre for a
 # translation); a quaternion further than this from unit length is refused.
 _POSE_DECIMALS = 6

@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 from pydantic import ValidationError
@@ -44,6 +44,9 @@ from cadless.identity import (
     writable_owners,
 )
 from cadless.llm.types import ContentBlock
+
+if TYPE_CHECKING:
+    from cadless.solid_store import SolidStore
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +272,9 @@ class ScriptVersion:
     # The build's parts as its tree named them, one ``{"index", "name", "path",
     # "color"}`` per part in part order; ``None`` where none was recorded.
     parts: list[dict] | None = None
+    # The key of the stored solid this version's build is, held for it; ``None``
+    # where its build was not stored, as for a build of several parts.
+    root_key: str | None = None
 
 
 @dataclass
@@ -1908,6 +1914,65 @@ class Store:
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return scored[:top_k]
 
+    # ---- a version's stored solid ----------------------------
+    async def keep_version_solid(
+        self,
+        version_id: int,
+        solids: SolidStore,
+        source: Path,
+        *,
+        recipe: str,
+        params: Mapping[str, Any],
+        types: Mapping[str, str],
+        owner: Owner = UNSCOPED,
+    ) -> str:
+        """Store the solid ``version_id`` was built as, and make it the version's root.
+
+        ``source`` holds that solid, built from ``recipe`` with ``params``, as
+        :func:`cadless.solid_store.store_solid` takes it. The node is held for
+        the version, as ``version:<id>``, and its key recorded as the version's
+        ``root_key``; the key is returned.
+
+        Scoped where the node rows are not: storing is open to a request only
+        for a version its owner may write, which is asked before anything is
+        stored or measured. The node itself is still the installation's.
+
+        Raises :class:`LookupError` when this owner has no such version, or
+        where the version or the node is gone by the time it is recorded; and
+        whatever storing the solid raises.
+        """
+        # Imported here: the solid store's module imports this one.
+        from cadless.solid_store import store_solid  # noqa: PLC0415
+
+        pred, owner_params = _owner_sql(owner, write=True)
+        mine = (
+            "SELECT 1 FROM script_versions JOIN projects ON projects.id ="
+            f" script_versions.project_id WHERE script_versions.id = ? AND {pred}"
+        )
+        async with self._connect() as db:
+            found = await (await db.execute(mine, (version_id, *owner_params))).fetchone()
+        if found is None:
+            raise LookupError(f"no version {version_id} for this owner")
+        stored = await store_solid(self, solids, source, recipe=recipe, params=params, types=types)
+        async with self._connect() as db:
+            # The node's existence and the version's are both asked again in
+            # the writes: either can go between the store and here, and a root
+            # naming a node that is gone, or a holder of no version, would be
+            # recorded for good.
+            cur = await db.execute(
+                "UPDATE script_versions SET root_key = ? WHERE id = ?"
+                f" AND EXISTS ({mine}) AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
+                (stored.key, version_id, version_id, *owner_params, stored.key),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"version {version_id} or the node {stored.key} is gone")
+            await db.execute(
+                "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                (stored.key, f"version:{version_id}"),
+            )
+            await db.commit()
+        return stored.key
+
     # ---- the solid store's rows ----------------------------
     # Installation-wide: a node is content under the key the engine computed for
     # it, never a person's, and no route reaches these. The files themselves are
@@ -2260,6 +2325,7 @@ def _version(r) -> ScriptVersion:
         r["plan_step"],
         bool(r["built_as_assembly"]),
         parts_record(json.loads(r["parts_json"])) if r["parts_json"] else None,
+        r["root_key"],
     )
 
 
