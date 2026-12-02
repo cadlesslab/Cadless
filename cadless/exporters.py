@@ -674,7 +674,9 @@ def export_levels(result, out_dir: str) -> list[dict]:
         }
 
     levels = [level(0, "model.glb", settings.gltf_deflection, _ANGULAR_DEFLECTION)]
-    for number, ((linear, angular), file) in enumerate(zip(COARSE_LEVELS, LEVEL_FILES), 1):
+    for number, ((linear, angular), file) in enumerate(
+        zip(COARSE_LEVELS, LEVEL_FILES, strict=True), 1
+    ):
         finer = levels[-1]
         bare = copy.deepcopy(result)
         BRepTools.Clean_s(bare.wrapped)

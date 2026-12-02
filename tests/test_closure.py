@@ -16,7 +16,7 @@ from cadless.closure import ClosureRefused, Leaf, Members, Placement, build_clos
 from cadless.config import Settings
 from cadless.item_key import canonical_pose, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_bytes import decode_kit, encode
-from cadless.solid_store import Measured, SolidStore, Stored
+from cadless.solid_store import LEVELS, Measured, SolidStore, Stored
 from cadless.store import Store
 from tests.live_server import LiveServer
 from worker import reaper, service
@@ -438,6 +438,20 @@ def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
     assert second.ok, second.error
     assert second.solids == [{**built, "hit": True}]
     assert second.volume == pytest.approx(first.volume)
+
+
+def test_a_leaf_stored_over_the_worker_holds_a_mesh_at_every_level(worker_up, store, tmp_path):
+    first = _build(_TWO_BOXES, worker_up, store, tmp_path)
+
+    key = first.solids[0]["key"]
+    entry = SolidStore.for_settings(worker_up).entry(key)
+    assert all((entry / name).stat().st_size > 0 for name in LEVELS)
+    rows = asyncio.run(store.get_node(key)).blobs
+    assert sorted(b.lod.split(";")[0] for b in rows if b.kind == "glb") == [
+        "lod=0",
+        "lod=1",
+        "lod=2",
+    ]
 
 
 def test_a_failing_leaf_is_named_by_key_and_every_other_built_is_stored(worker_up, store, tmp_path):
