@@ -282,16 +282,36 @@ def test_a_package_past_the_step_cap_is_refused_before_any_step_s_code_is_read(t
     assert [name for name in entries.read if name.startswith("steps/")] == []
 
 
-def test_a_package_carrying_step_code_no_step_names_is_refused_before_any_is_read(tmp_path):
-    """The code gate parses every step file a package carries, and parsing costs
-    far more than the file weighs; code no step names is code nothing would run."""
-    package = read_cls(carried(extra={"steps/zz.py": b"x = 1\n"}))
+@pytest.mark.parametrize("unnamed", ["steps/zz.py", "steps/02.PY", "steps/notes.txt"])
+def test_a_package_carrying_step_code_no_step_names_is_refused_before_any_is_read(
+    tmp_path, unnamed
+):
+    """The code gate parses every file a package carries under steps/, whatever it
+    is called, and parsing costs far more than the file weighs; code no step names
+    is code nothing would run."""
+    package = read_cls(carried(extra={unnamed: b"x = 1\n"}))
     entries = _ReadsRecorded(package.entries)
 
-    with pytest.raises(CatalogImportError, match="steps/zz.py"):
+    with pytest.raises(CatalogImportError, match=unnamed) as refused:
         import_package(replace(package, entries=entries), origin="a file", rebuild=FakeRebuild())
 
+    # A package wrongly made, not one asking for too much: the route answers the
+    # subclass of this that is too large with 413 rather than 400.
+    assert type(refused.value) is CatalogImportError
     assert [name for name in entries.read if name.startswith("steps/")] == []
+
+
+def test_a_manifest_that_names_no_steps_is_refused_as_bad(tmp_path):
+    """Its rebuild would vouch for no steps, so for nothing, and importing the
+    package again could not change that."""
+    rebuild = FakeRebuild()
+
+    with pytest.raises(CatalogImportError, match="no steps") as refused:
+        import_package(read_cls(carried(0)), origin="a file", rebuild=rebuild)
+
+    assert type(refused.value) is CatalogImportError
+    assert rebuild.codes == []
+    assert nothing_imported()
 
 
 def _code_of(size: int) -> str:
@@ -598,10 +618,10 @@ def test_a_route_import_whose_place_is_taken_while_it_rebuilds_leaves_nothing_st
     assert nothing_staged()
 
 
-def _replaced(tmp_path, monkeypatch, second: bytes, rebuild) -> tuple[int, bool]:
-    """Import a one-step kit, then ask to replace it with ``second``, rebuilt by
-    ``rebuild``: the status the replacement got, and whether the kit is still
-    in the catalog."""
+def _replaced(tmp_path, monkeypatch, second: bytes, rebuild, *, then=None) -> tuple[int, bool]:
+    """Import a one-step kit, run ``then``, then ask to replace it with ``second``,
+    rebuilt by ``rebuild``: the status the replacement got, and whether the kit is
+    still in the catalog."""
     current = {"rebuild": FakeRebuild()}
     real = importer.rebuild_steps
     monkeypatch.setattr(
@@ -621,6 +641,8 @@ def _replaced(tmp_path, monkeypatch, second: bytes, rebuild) -> tuple[int, bool]
             request, origin="first.cls", payload=carried(), **placing
         )
         current["rebuild"] = rebuild
+        if then is not None:
+            then()
         try:
             await packages_router.place_package(
                 request, origin="again.cls", payload=second, overwrite=True, **placing
@@ -763,6 +785,32 @@ def test_a_replacement_placed_whose_old_record_could_not_be_cleared_says_it_is_n
 def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypatch):
     assert _replaced(tmp_path, monkeypatch, carried(), FakeRebuild()) == (200, True)
     assert nothing_staged()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root deletes from a read-only directory anyway")
+def test_what_a_replacement_could_not_delete_of_the_copy_it_replaced_is_left_to_a_start(
+    tmp_path, monkeypatch
+):
+    """The new copy is in place, so the old one is no longer its item's only copy:
+    what is left of it is a leftover a start removes, not a copy a start keeps."""
+    locked = importer.imported_domain_dir("mechanical") / "kit" / "locked"
+
+    def lock():
+        locked.mkdir()
+        (locked / "held").write_text("held")
+        locked.chmod(0o555)
+
+    staging = Path(settings.data_dir) / ".importing"
+    try:
+        assert _replaced(tmp_path, monkeypatch, carried(), FakeRebuild(), then=lock) == (200, True)
+        assert list(staging.glob(f"{importer.REPLACED_PREFIX}*")) == []
+        (left,) = staging.glob(f"{importer.REMOVING_PREFIX}*")
+    finally:
+        for found in staging.glob("*/kit/locked"):
+            found.chmod(0o755)
+    os.utime(left, (time.time() - TWO_HOURS,) * 2)
+
+    assert importer.remove_import_leftovers() == [left]
 
 
 def _worker_refusing(monkeypatch, headers: dict[str, str]) -> None:

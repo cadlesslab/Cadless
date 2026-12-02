@@ -101,9 +101,10 @@ one at a time, and keeps only what that rebuild writes and measures.
   checked between steps, and a step's clock bounds its run but not waiting for a
   busy worker or taking its files back, so an import can end past 900 s by about
   one step's clock.
-- **Refused (400):** a package carrying code under `steps/` that no step of its
-  manifest names, refused before any code is read. A step that no longer builds,
-  with the build's error less this machine's data and staging paths. That
+- **Refused (400):** a manifest that names no steps, so nothing in it could be
+  rebuilt, and a package carrying code under `steps/` that no step of its
+  manifest names, both refused before any code is read. A step that no longer
+  builds, with the build's error less this machine's data and staging paths. That
   includes a step whose result is a sketch or anything else with no volume
   (`degenerate solid (volume <= 0)`). Also a rebuilt item that would not load as
   the catalog loads it (`the rebuilt item would not load: ...`), such as one
@@ -117,12 +118,14 @@ one at a time, and keeps only what that rebuild writes and measures.
   restarted — leaves its directory there, and each start removes those older
   than an hour; a younger one may be another API process's import in progress.
 - **Copies set aside.** A replacement moves the copy it replaces to
-  `.importing/replaced-*` until the new one is placed, and to
-  `.importing/unrestored-*` if it could not put it back after a failed
-  placement. Either can be the only copy of its item, so no start removes them;
-  each start logs those older than an hour. Move the item directory inside back
-  under its domain's directory in `$CADLESS_DATA_DIR/imported-catalog/` and
-  restart, or delete it.
+  `.importing/replaced-*` until the new one is placed, then renames it
+  `removing-*` and deletes it, so what a failed delete leaves is removed by a
+  later start like any leftover. One still under `replaced-*` is from a
+  replacement cut short; one it could not put back after a failed placement is
+  moved to `.importing/unrestored-*`. Either can be the only copy of its item,
+  so no start removes them; each start logs those older than an hour. Move the
+  item directory inside back under its domain's directory in
+  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
 
 ## Upgrading
 

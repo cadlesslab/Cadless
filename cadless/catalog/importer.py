@@ -625,6 +625,12 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
             f"this package's item id is longer than {MAX_ITEM_ID_LENGTH} characters"
         )
 
+    if not manifest.steps:
+        # A rebuild of no steps would vouch for nothing, and importing the same
+        # package again could not change that.
+        raise CatalogImportError(
+            "this package's manifest names no steps, so nothing in it could be rebuilt"
+        )
     manifest.steps.sort(key=lambda step: step.index)
     indices = [step.index for step in manifest.steps]
     if indices != list(range(1, len(manifest.steps) + 1)):
@@ -765,14 +771,27 @@ def keep_unrestored(aside: Path) -> Path:
 
 
 def discard_set_aside(aside: Path) -> None:
-    """Delete a directory :func:`set_aside` moved, and what holds it."""
+    """Delete a directory :func:`set_aside` moved, and what holds it.
+
+    What holds it is first renamed with ``REMOVING_PREFIX``: it is being deleted
+    because nothing needs it, so whatever a delete that fails or is cut short
+    leaves is a leftover a start removes, never a copy kept as an item's only one.
+    The old name is kept after the prefix rather than replaced, so the new name
+    is not one :func:`set_aside` makes.
+    """
+    holding = aside.parent
+    if not holding.name.startswith(REMOVING_PREFIX):
+        try:
+            holding = holding.rename(holding.with_name(REMOVING_PREFIX + holding.name))
+        except OSError:
+            logger.exception("could not mark %s for removal; deleting it where it is", holding)
     try:
-        shutil.rmtree(aside.parent)
+        shutil.rmtree(holding)
     except OSError:
         # The item is already out of the catalog; this is leftover bytes, not a
         # failed removal. Say so rather than reporting a removal that did not
         # finish, and rather than swallowing it.
-        logger.exception("removed catalog item left files behind in staging: %s", aside.parent)
+        logger.exception("removed catalog item left files behind in staging: %s", holding)
 
 
 def remove_import_leftovers() -> list[Path]:
