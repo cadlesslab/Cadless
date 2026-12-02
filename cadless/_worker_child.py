@@ -179,45 +179,21 @@ def _degenerate(summary: dict) -> str | None:
 
 
 def _volume(result) -> float:
-    """The volume of the solid ``result`` is, or of the solids in its compounds, however deep.
+    """The volume of the solids in ``result``, read from the list its parts are.
 
     Solids alone: a part is a solid, and the kit a measurement is made again
     from carries nothing else, so a shell's volume, closed or not, is one no
-    measurement could give back. A result that is no solid and has none in its
-    compounds has no volume, and is refused as no solid. Only compounds are
-    walked into: the solids of a compsolid are not counted, as build123d's own
-    volume never counted them.
-
-    build123d's volume of a compound reads what it holds and what the compounds
-    directly in it hold, no deeper -- and its ``Part`` is a compound around its
-    solid, so one group of them was already too deep. A build would then report
-    a volume missing parts, and its measurement made again, the same parts under
-    groups put together another way, a different one. Walked here through every
-    compound, each solid counts whatever its depth. A sum, not the space the
-    parts fill together: parts that overlap count in each, as parts side by
-    side under no group always have.
+    measurement could give back, and a result with no solid has no volume and
+    is refused as no solid. Read from ``solids()``, as the parts, their count and
+    the kit are, rather than from build123d's volume of a compound, which reads
+    no deeper than the compounds directly in it -- and its ``Part`` is a compound
+    around its solid, so one group of them was already too deep. A build then
+    reports the volume its measurement made again gives back, however its parts
+    are grouped, and a solid put in twice counts once, as its kit carries it.
+    A sum, not the space the parts fill together: parts that overlap count in
+    each, as parts side by side under no group always have.
     """
-    from build123d import Solid  # noqa: PLC0415 - lazy, as the exporters are
-    from build123d.topology import downcast  # noqa: PLC0415 - as above
-    from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_SOLID  # noqa: PLC0415
-    from OCP.TopoDS import TopoDS_Iterator  # noqa: PLC0415
-
-    kind = result.wrapped.ShapeType()
-    if kind == TopAbs_SOLID:
-        return float(result.volume)
-    total = 0.0
-    # A list rather than recursion: how deep a script nests is the script's.
-    pending = [result.wrapped] if kind == TopAbs_COMPOUND else []
-    while pending:
-        children = TopoDS_Iterator(pending.pop())
-        while children.More():
-            child = children.Value()
-            if child.ShapeType() == TopAbs_COMPOUND:
-                pending.append(child)
-            elif child.ShapeType() == TopAbs_SOLID:
-                total += Solid(downcast(child)).volume
-            children.Next()
-    return total
+    return float(sum(solid.volume for solid in result.solids()))
 
 
 def _summarise(result) -> dict:

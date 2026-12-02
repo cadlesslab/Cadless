@@ -331,6 +331,14 @@ def test_parts_under_no_group_count_each_whole_where_they_overlap(built):
     assert built(_OVERLAPPING).volume == pytest.approx(2 * 2 * 2 + 2 * 3 * 4, rel=1e-9)
 
 
+def test_a_solid_listed_twice_counts_once_as_its_kit_carries_it(built):
+    # Volume and parts are read from the one list of solids, so a script that
+    # puts the same solid in twice reports what its parts and kit hold.
+    twice = "from build123d import *\nbox = Box(1, 2, 3)\nresult = Compound([box, box])\n"
+
+    assert built(twice).volume == pytest.approx(6.0, rel=1e-9)
+
+
 @pytest.mark.parametrize(
     "shells",
     ["Shell(Box(1, 2, 3).faces())", "Compound([Shell(Box(1, 2, 3).faces())])"],
