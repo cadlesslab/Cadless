@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import http.client
 import json
-import math
 import os
 import socket
 import subprocess
@@ -34,7 +33,7 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
-from cadless.print_fit import _dimensions, _number
+from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused, open_run, remove_run, take_run
 
 
@@ -165,8 +164,8 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
 
 def _amount(value: object) -> float | None:
     """``value`` where it is a finite number no smaller than zero, else ``None``."""
-    number = _number(value)
-    return number if number is not None and math.isfinite(number) and number >= 0.0 else None
+    number = _finite(value)
+    return number if number is not None and number >= 0.0 else None
 
 
 def _count(value: object) -> int | None:

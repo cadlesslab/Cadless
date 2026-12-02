@@ -21,9 +21,18 @@ import pytest
 
 import cadless.store
 from cadless import solid_store
+from cadless.config import settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
-from cadless.solid_store import SolidRefused, SolidStore, retire_solid, store_solid
+from cadless.solid_store import (
+    Measured,
+    SolidRefused,
+    SolidStore,
+    on_the_worker,
+    retire_solid,
+    store_solid,
+)
 from cadless.store import Store
+from cadless.worker import ExecResult
 
 BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 PARAMS = {"w": 10.0, "n": 2}
@@ -31,12 +40,21 @@ TYPES = {"w": "float", "n": "int"}
 TOOLCHAIN = toolchain_identity(helpers_called(BOX))
 KEY = leaf_key(BOX, PARAMS, TYPES, TOOLCHAIN)
 _CAP = 1024
+#: What the stand-in measurer says of every solid: these tests' solids are not
+#: the kernel's bytes, so nothing could measure them.
+_FACTS = Measured(6.0, (1.0, 2.0, 3.0), True)
+
+
+def _measure(solid):
+    return _FACTS
 
 
 @pytest.fixture
 def solids(tmp_path):
     data = tmp_path / "data"
-    return SolidStore(data / "solids", staging_root=data / "worker-staging", cap=_CAP)
+    return SolidStore(
+        data / "solids", staging_root=data / "worker-staging", cap=_CAP, measure=_measure
+    )
 
 
 @pytest.fixture
@@ -127,6 +145,13 @@ def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_pa
     start = threading.Barrier(writers)
     results = [None] * writers
 
+    def measure(solid):
+        # Each writer's solid measures apart, so a writer that lost the race
+        # and answered with its own facts rather than the winner's is seen.
+        return Measured(1.0 + int(solid.read_bytes().removeprefix(b"brep")), (9.0, 9.0, 9.0), True)
+
+    solids.measure = measure
+
     def write(i):
         start.wait()
         results[i] = _put(solids, sources[i])
@@ -142,7 +167,26 @@ def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_pa
     winner = held["solid.brep"].removeprefix(b"brep")
     assert held["model.step"] == b"step" + winner
     assert {result.files for result in results} == {results[0].files}
+    assert {result.measured.volume for result in results} == {1.0 + int(winner)}
     assert _left_incoming(solids) == []
+
+
+def test_a_writer_that_loses_the_rename_answers_with_the_winner_s_facts(solids, tmp_path):
+    won, lost = Measured(2.0, (9.0, 9.0, 9.0), True), Measured(3.0, (9.0, 9.0, 9.0), True)
+
+    def measure(_solid):
+        # Another writer puts the key while this one is still measuring, so
+        # this one finds the entry in place only when it renames.
+        solids.measure = lambda _other: won
+        _put(solids, _source(tmp_path / "winner", {"solid.brep": b"winner"}))
+        return lost
+
+    solids.measure = measure
+    stored = _put(solids, _source(tmp_path / "loser", {"solid.brep": b"loser"}))
+
+    assert not stored.created
+    assert stored.measured == won
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"winner"
 
 
 def test_nothing_is_stored_without_a_solid(solids, tmp_path):
@@ -296,7 +340,7 @@ def test_a_source_in_staging_configured_through_a_link_is_refused(tmp_path):
     data = tmp_path / "data"
     (data / "worker-staging").mkdir(parents=True)
     (data / "staging").symlink_to(data / "worker-staging")
-    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP, measure=_measure)
 
     with pytest.raises(SolidRefused, match="the worker's staging"):
         _put(solids, _in_staging(tmp_path))
@@ -355,7 +399,7 @@ def test_a_recipe_the_key_library_refuses_is_not_stored(solids, tmp_path):
 )
 def test_a_store_overlapping_staging_is_refused(tmp_path, root, staged):
     with pytest.raises(SolidRefused, match="overlaps"):
-        SolidStore(tmp_path / root, staging_root=tmp_path / staged, cap=_CAP)
+        SolidStore(tmp_path / root, staging_root=tmp_path / staged, cap=_CAP, measure=_measure)
 
 
 def test_a_store_reaching_staging_through_a_link_is_refused(tmp_path):
@@ -363,7 +407,9 @@ def test_a_store_reaching_staging_through_a_link_is_refused(tmp_path):
     (tmp_path / "solids").symlink_to(tmp_path / "staging")
 
     with pytest.raises(SolidRefused, match="overlaps"):
-        SolidStore(tmp_path / "solids", staging_root=tmp_path / "staging", cap=_CAP)
+        SolidStore(
+            tmp_path / "solids", staging_root=tmp_path / "staging", cap=_CAP, measure=_measure
+        )
 
 
 @pytest.mark.parametrize("key", ["../" + "a" * 61, "A" * 64, "ab", "a" * 65, 7])
@@ -403,6 +449,16 @@ def test_an_entry_that_is_a_link_is_not_read_as_one(solids, tmp_path):
     (solids.root / KEY[:2] / KEY).symlink_to(elsewhere)
 
     assert solids.entry(KEY) is None
+
+
+def test_an_empty_directory_at_a_key_is_no_entry_and_the_put_takes_its_place(solids, tmp_path):
+    (solids.root / KEY[:2] / KEY).mkdir(parents=True)
+
+    stored = _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+
+    assert stored.created
+    assert stored.measured == _FACTS
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"brep"
 
 
 def test_an_entry_whose_record_cannot_be_read_is_refused_not_trusted(solids, tmp_path):
@@ -532,7 +588,13 @@ def _damaged_then_stored_again(store, solids, tmp_path, damage=_cut_short):
 
 
 @pytest.mark.parametrize(
-    "damage", [_cut_short, _DAMAGE["record gone"]], ids=["solid cut short", "record gone"]
+    "damage",
+    [
+        _cut_short,
+        _DAMAGE["record gone"],
+        lambda e: _recorded(e, lambda m: m.pop("measured")),
+    ],
+    ids=["solid cut short", "record gone", "record of no facts"],
 )
 def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path, damage):
     _damaged_then_stored_again(store, solids, tmp_path, damage)
@@ -637,6 +699,68 @@ def test_other_writers_are_not_kept_waiting_while_a_replacement_copies(
     assert written and all(written)
 
 
+def test_a_damaged_entry_is_replaced_by_a_copy_measured_as_a_first_put_is(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    replacing, handed = Measured(5.0, (1.0, 2.0, 3.0), False), []
+
+    def measure(solid):
+        standing = (solids.entry(KEY) / "solid.brep").read_bytes()
+        handed.append((solid.parent.parent, solid.read_bytes(), standing))
+        return replacing
+
+    solids.measure = measure
+
+    stored = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert handed == [(solids.root / ".incoming", b"second", b"fi")]
+    assert stored.created and stored.measured == replacing
+    meta = json.loads((solids.entry(KEY) / "meta.json").read_text(encoding="utf-8"))
+    assert meta["measured"] == replacing.written()
+
+
+def test_other_writers_are_not_kept_waiting_while_a_replacement_is_measured(
+    store, solids, tmp_path
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    written = []
+
+    def another_write_meanwhile(_solid):
+        try:
+            asyncio.run(store.create_project("someone else's"))
+            written.append(True)
+        except sqlite3.OperationalError:
+            written.append(False)
+        return _FACTS
+
+    solids.measure = another_write_meanwhile
+
+    assert _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"})).created
+    assert written == [True]
+
+
+def test_a_copy_not_measured_where_a_sound_entry_stood_never_takes_its_place(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    settle, measured = solids._settle, []
+    monkeypatch.setattr(solids, "measure", lambda solid: measured.append(solid) or _FACTS)
+
+    def damaged_meanwhile(incoming):
+        _cut_short(solids.entry(KEY))  # sound when the copy was made, so not measured
+        return settle(incoming)
+
+    monkeypatch.setattr(solids, "_settle", damaged_meanwhile)
+
+    with pytest.raises(solid_store.EntryDamaged):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert measured == []
+    assert _held(solids)["solid.brep"] == b"fi"
+    assert _left_incoming(solids) == []
+
+
 def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_path):
     _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
     asyncio.run(store.hold_node(KEY, "catalog:bracket"))
@@ -700,7 +824,7 @@ def test_the_key_names_this_engine_s_toolchain_not_one_a_caller_states(
 @pytest.mark.parametrize("write", ["put", "store", "retire", "retire files", "sweep"])
 def test_a_root_that_has_come_to_reach_staging_is_refused_at_every_write(store, tmp_path, write):
     data = tmp_path / "data"
-    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP, measure=_measure)
     (data / "staging").mkdir(parents=True)
     (data / "solids").symlink_to(data / "staging")
     source = _source(tmp_path / "s", {"solid.brep": b"b"})
@@ -723,7 +847,7 @@ def test_a_root_that_comes_to_reach_staging_as_a_put_begins_copies_nothing_there
 ):
     data = tmp_path / "data"
     (data / "staging").mkdir(parents=True)
-    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP, measure=_measure)
     solids.root.mkdir(parents=True)
     source = _source(tmp_path / "s", {"solid.brep": b"b"})
     mkdir, copy, copied_into = Path.mkdir, solid_store.staging.copy_file, []
@@ -1614,3 +1738,147 @@ def test_a_database_made_before_the_solid_store_gains_it_in_place(tmp_path):
     migrated.close()
     assert {"nodes", "node_members", "blobs", "node_owners"} <= tables
     assert "root_key" in columns and root_key is None
+
+
+def test_the_store_measures_its_own_copy_before_putting_it_in_place(solids, tmp_path):
+    source = _source(tmp_path / "s", {"solid.brep": b"the solid"})
+    handed = []
+
+    def measure(solid):
+        handed.append((solid, solid.read_bytes(), solids.entry(KEY)))
+        return _FACTS
+
+    solids.measure = measure
+    _put(solids, source)
+
+    ((path, data, entry_then),) = handed
+    assert path.parent.parent == solids.root / ".incoming"
+    assert data == b"the solid"
+    assert entry_then is None, "measured after the entry was put in place"
+
+
+def test_what_was_measured_is_the_entry_s_record(solids, tmp_path):
+    stored = _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert stored.measured == _FACTS
+    meta = json.loads((solids.entry(KEY) / "meta.json").read_text(encoding="utf-8"))
+    assert meta["measured"] == {"volume": 6.0, "bbox": [1.0, 2.0, 3.0], "manifold": True}
+
+
+@pytest.mark.parametrize(
+    "measured",
+    [
+        SolidRefused("the worker refused it"),
+        Measured(0.0, (1.0, 1.0, 1.0), True),
+        Measured(float("nan"), (1.0, 1.0, 1.0), True),
+        Measured(1.0, (1.0, float("inf"), 1.0), True),
+        Measured(10**400, (1.0, 1.0, 1.0), True),
+        Measured(1.0, (1.0, -1.0, 1.0), None),
+        Measured(7.0, (1.0, 2.0, 3.0), True),
+        None,
+    ],
+    ids=[
+        "refused",
+        "no-volume",
+        "nan-volume",
+        "infinite-side",
+        "volume-past-any-float",
+        "negative-side",
+        "more-than-its-box-holds",
+        "not-facts",
+    ],
+)
+def test_a_solid_that_does_not_measure_as_one_is_not_stored(solids, tmp_path, measured):
+    def measure(_solid):
+        if isinstance(measured, Exception):
+            raise measured
+        return measured
+
+    solids.measure = measure
+
+    with pytest.raises(SolidRefused):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    assert solids.entry(KEY) is None
+    assert list((solids.root / ".incoming").iterdir()) == []
+
+
+def test_a_key_already_stored_is_not_measured_again(solids, tmp_path):
+    calls = []
+
+    def measure(solid):
+        calls.append(solid)
+        return _FACTS
+
+    solids.measure = measure
+    first = _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"other"}))
+
+    assert len(calls) == 1
+    assert (first.created, again.created) == (True, False)
+    assert again.measured == first.measured == _FACTS
+
+
+@pytest.mark.parametrize(
+    "measured",
+    [
+        None,
+        {"volume": 6.0, "bbox": [1, 2], "manifold": True},
+        {"volume": 10**400, "bbox": [1, 2, 3], "manifold": True},
+        {"volume": 6.0, "bbox": [1, 2, 3], "manifold": "yes"},
+    ],
+    ids=["none", "a-box-of-two-sides", "a-volume-past-any-float", "a-manifold-of-text"],
+)
+def test_an_entry_recording_no_facts_of_its_solid_cannot_be_read(solids, tmp_path, measured):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    meta_file = solids.entry(KEY) / "meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if measured is None:
+        del meta["measured"]
+    else:
+        meta["measured"] = measured
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    with pytest.raises(SolidRefused, match="cannot be read"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"b"}))
+
+
+def _no_worker(**changes):
+    return settings.model_copy(update={"worker_url": ""} | changes)
+
+
+def test_with_no_worker_nothing_is_stored(tmp_path):
+    data = tmp_path / "data"
+    solids = SolidStore(
+        data / "solids",
+        staging_root=data / "staging",
+        cap=_CAP,
+        measure=on_the_worker(_no_worker()),
+    )
+
+    with pytest.raises(SolidRefused, match="no worker measured the solid"):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    assert solids.entry(KEY) is None
+
+
+def test_a_solid_past_what_a_measurement_may_send_is_refused_unread(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(solid_store, "measure_solids", lambda kit, **_: sent.append(kit))
+    solid = tmp_path / "solid.brep"
+    solid.write_bytes(b"12345")
+    solid.chmod(0)
+
+    with pytest.raises(SolidRefused, match="past the 4"):
+        on_the_worker(_no_worker(worker_measure_max_bytes=4))(solid)
+    assert sent == []
+
+
+def test_a_refusal_repeats_only_the_start_of_what_the_worker_said(monkeypatch, tmp_path):
+    said = "the worker's own words " * 1000
+    monkeypatch.setattr(solid_store, "measure_solids", lambda kit, **_: ExecResult(False, said))
+    solid = tmp_path / "solid.brep"
+    solid.write_bytes(b"b")
+
+    with pytest.raises(SolidRefused) as refused:
+        on_the_worker(_no_worker())(solid)
+    assert said[:300] in str(refused.value)
+    assert len(str(refused.value)) < 400

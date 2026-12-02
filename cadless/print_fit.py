@@ -131,6 +131,15 @@ def _number(value: object) -> float | None:
         return None
 
 
+def _finite(value: object) -> float | None:
+    """``value`` as a float where it is a finite number, or ``None``.
+
+    As :func:`_number`, with NaN and the infinities no number either.
+    """
+    number = _number(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
 def _dimensions(bbox: Sequence[Any] | None) -> tuple[float, float, float] | None:
     """The bounding box as three usable lengths, or ``None``.
 

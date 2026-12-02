@@ -33,21 +33,28 @@ and this engine's toolchain, which is the worker's only where both are built
 from one tree. It never stores over a sound entry it holds; one whose files are
 not as its record states is replaced by the next store of its leaf, unless a
 stored item is keyed by it, when the store is refused and the item has to be
-retired first, as for a retirement. A record that is gone, a directory, a link
-or unparsable is damage; one that fails to be read otherwise fails the store
-and replaces nothing. It takes files as rule 1 takes them out of staging, but
-only from the API's own copy: a source whose path, followed link by link,
-passes through staging is refused, as is one it cannot follow. It refuses a
-root that overlaps staging. Whether the solid is the recipe's is the caller's
-word. Nothing writes it yet, so no rule is held through it; the stages that
-compose builds into it bring it under rules 2 and 3.
+retired first, as for a retirement. A record that is gone, a directory, a link,
+unparsable or recording no measurement is damage; one that fails to be read
+otherwise fails the store and replaces nothing. It takes files as rule 1 takes
+them out of staging, but only from the API's own copy: a source whose path,
+followed link by link, passes through staging is refused, as is one it cannot
+follow. It refuses a root that overlaps staging. Whether the solid is the
+recipe's is the caller's word. Before an entry is put in place, one that
+replaces a damaged entry included, the store's own copy of its solid is sent
+alone to the worker and measured there; what the worker measured is the entry's
+record, and a solid that does not measure, or with no worker to measure it, is
+not stored. Nothing writes the store yet, so no rule is held through it; the
+stage that composes builds into it brings it under rule 2, and under the rest of
+rule 3: the scale a solid is measured at, and meshes written from the solid
+measured rather than the build's.
 
-Rule 3's measurement exists, but nothing stores a verdict through it yet, the
-import included: the motion an import keeps is measured by the process that ran
-the step's script, which rule 3 does not accept for the store. Rule 3 is held
-only once the store calls it. No code holds rule 4 yet. The four rules
-bind every change that writes, imports into or serves the store, and rule 4 also
-binds code that exists today: the clearance shortcuts.
+Rule 3's measurement is the store's: a solid is in the store only as the worker
+measured it. Nothing stores a verdict through it yet: the store records a
+solid's volume, box and manifold reading and asks for no check, and the motion
+an import keeps is measured by the process that ran the step's script, which
+rule 3 does not accept for the store. No code holds rule 4 yet.
+The four rules bind every change that writes, imports into or serves the store,
+and rule 4 also binds code that exists today: the clearance shortcuts.
 
 ## Context
 

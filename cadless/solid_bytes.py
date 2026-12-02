@@ -20,7 +20,6 @@ their last digits.
 from __future__ import annotations
 
 import io
-import math
 import re
 
 from OCP.BinTools import BinTools
@@ -28,6 +27,7 @@ from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopoDS import TopoDS_Shape
 
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX, unnamed
+from cadless.print_fit import _finite
 
 # Each section of the format opens with its name and the number of entries that
 # follow, as text. The reader makes room for each entry the count promises
@@ -148,10 +148,6 @@ def encode_kit(tree) -> dict:
     return {"name": tree.name, "solids": solids, "parts": parts}
 
 
-def _number(value) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-
-
 #: How far from the origin a part may be placed, in millimetres: a kilometre.
 #: Far past any build's size, and well inside where a placed solid's
 #: coordinates would lose the precision its volume and box are measured to --
@@ -175,7 +171,7 @@ def _transformation(values):
     """
     from OCP.gp import gp_Trsf  # noqa: PLC0415 - lazy, as the kernel is
 
-    if not isinstance(values, list) or len(values) != 12 or not all(map(_number, values)):
+    if not isinstance(values, list) or len(values) != 12 or None in map(_finite, values):
         raise ValueError("its location is not twelve finite numbers")
     rows = [[float(value) for value in values[at : at + 4]] for at in (0, 4, 8)]
     for i, row in enumerate(rows):
@@ -216,7 +212,7 @@ def _part(index: int, part) -> tuple[str, tuple[str, ...], tuple[int, ...], tupl
     if color is not None and (
         not isinstance(color, list)
         or len(color) != 4
-        or not all(_number(c) and 0 <= c <= 1 for c in color)
+        or not all(_finite(c) is not None and 0 <= c <= 1 for c in color)
     ):
         raise ValueError(f"{name}: its colour is not four numbers from 0 to 1")
     return name, tuple(path), tuple(ids), None if color is None else tuple(map(float, color))

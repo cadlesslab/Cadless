@@ -121,6 +121,7 @@ _BUILDS = {
     "groups": _car,
     "a-group-of-no-solid": _rig,
     "one-named-solid": lambda: _labelled(Box(4, 2, 1), "brick", (0.2, 0.4, 0.9, 1)),
+    "a-colour-holding-nought": lambda: _labelled(Box(4, 2, 1), "brick", (1, 0, 0, 1)),
     "one-solid": lambda: Box(1, 2, 3),
     "bare-root-of-one-named": lambda: Compound(children=[_labelled(Box(1, 2, 3), "body")]),
     "named-leaf-of-two": lambda: _labelled(
@@ -192,6 +193,14 @@ def _placed_solid(kit):
     kit["solids"][0] = encode((Pos(1, 0, 0) * Box(1, 1, 1)).solids()[0])
 
 
+def _location_past_any_float(kit):
+    kit["parts"][0]["location"][3] = 10**400
+
+
+def _colour_past_any_float(kit):
+    kit["parts"][0]["color"] = [10**400, 0, 0, 1]
+
+
 def _past_the_solids(kit):
     kit["parts"][1]["solid"] = 1
 
@@ -241,6 +250,8 @@ def _groups_at_odds(kit):
         (_placed_at([1, 0.5, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]), "more than turn and move"),
         (_placed_at([-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]), "mirrors"),
         (_placed_at([1, 0, 0, 2e6], [0, 1, 0, 0], [0, 0, 1, 0]), "past 1e\\+06 mm"),
+        (_location_past_any_float, "not twelve finite numbers"),
+        (_colour_past_any_float, "colour is not four numbers"),
         (_ids_without_a_path, "one count for each name"),
         (_too_deep, "more than 16 groups"),
         (_too_many, "more than 2000 parts"),
@@ -257,6 +268,8 @@ def _groups_at_odds(kit):
         "sheared",
         "mirrored",
         "far",
+        "location-past-any-float",
+        "colour-past-any-float",
         "ids-without-a-path",
         "too-deep",
         "too-many",
