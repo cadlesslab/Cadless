@@ -90,10 +90,12 @@ one at a time, and keeps only what that rebuild writes and measures.
   as its rebuild runs (see the budget below). Keep it reachable only by callers
   you trust. Behind a proxy that times requests out sooner than that, run
   imports off the request path instead of shortening them.
-- **Too large (413)**, refused before anything is built: more than 32 steps, or
-  a step whose code is past 1 MiB. Refused once a step is built: a step of more
-  than 64 parts, or a rebuild that, counted after each step, keeps more than
-  128 MiB or 2,000 files across the import. The refusal names the step.
+- **Too large (413)**, refused before anything is built: more than 32 steps, a
+  step whose code is past 256 KiB, or steps whose code comes to more than 1 MiB
+  together, a file counted once for every step that names it. Refused once a
+  step is built: a step of more than 64 parts, or a rebuild that, counted after
+  each step, keeps more than 128 MiB or 2,000 files across the import. The
+  refusal names the step, or says "together" for the code of all of them.
 - **Time budget (413).** Each step runs on the bake clock, cut to what is left of
   900 s for the whole import, and no step starts once the budget is spent. It is
   checked between steps, and a step's clock bounds its run but not waiting for a

@@ -49,12 +49,14 @@ the ones the package carried (ADR-0011 rule 2). Its thumbnail is drawn by the
 engine from the rebuild, or left out where there is nothing it can draw: no
 mesh, one too large to draw, or one the drawing fails on. The package's code
 and text are kept as they came. An engine with no build worker refuses imports,
-and an import rebuilds at most 32 steps of at most 1 MiB of code each, each on
+and an import rebuilds at most 32 steps of at most 256 KiB of code each and
+1 MiB together, a file counted once for every step that names it, each step on
 the bake clock or on what is left of 900 s for the whole import, whichever is
-less. Those two caps are checked off the manifest before any code is read, and
-so is code under `steps/` that no step names, which refuses the package. A step
-of more than 64 parts, or a rebuild that comes to more than a package may carry
-unpacked (128 MiB, or 2,000 files) counted after each step, refuses the package.
+less. Those caps are checked off the manifest and the entries' lengths before
+any code is checked or built, and so is code under `steps/` that no step names,
+which refuses the package. A step of more than 64 parts, or a rebuild that comes
+to more than a package may carry unpacked (128 MiB, or 2,000 files) counted
+after each step, refuses the package.
 
 Startup walks both roots. There is no watcher and no scan loop, so a root left
 out of that walk is a root whose items are gone at the next restart.

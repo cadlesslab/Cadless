@@ -39,9 +39,16 @@ MOST_STEPS = 32
 
 #: The most bytes of code one step may hold, far past any recipe a person writes.
 #: A step's code is held in this process while the step builds and is parsed to
-#: key it, and every step of a package may name the same file, so without this
-#: the cost of a package would be its largest file times its steps.
-MOST_CODE_BYTES = 1024 * 1024
+#: key it, and a parse holds far more than the code weighs, so this is what bounds
+#: what one step's code costs to hold and parse.
+MOST_CODE_BYTES = 256 * 1024
+
+#: The most bytes of code a package's steps may hold together, a step's counted
+#: again for every step that names it, since each step reads and builds its own.
+#: The cap above bounds what one step's code costs; this bounds how many times an
+#: import pays it, which a package could otherwise make the cap above times its
+#: steps.
+MOST_PACKAGE_CODE_BYTES = 1024 * 1024
 
 #: The most parts one step's rebuild may build. Each part is a file of every part
 #: kind kept in the item, and the number of parts is what lets a few lines of code
@@ -137,6 +144,17 @@ def refuse_past_code_cap(index: int, size: int) -> None:
         raise RebuildRefused(
             f"step {index}'s code is {size} bytes, and an import rebuilds at most "
             f"{MOST_CODE_BYTES} bytes of code a step",
+            too_large=True,
+        )
+
+
+def refuse_past_package_code_cap(size: int) -> None:
+    """Raise :class:`RebuildRefused`, as too large, for steps whose code comes to
+    ``size`` bytes together, past :data:`MOST_PACKAGE_CODE_BYTES`."""
+    if size > MOST_PACKAGE_CODE_BYTES:
+        raise RebuildRefused(
+            f"this package's steps hold {size} bytes of code together, and an import "
+            f"rebuilds at most {MOST_PACKAGE_CODE_BYTES} bytes of code together",
             too_large=True,
         )
 

@@ -56,6 +56,7 @@ from cadless.catalog.rebuild import (
     RebuiltStep,
     rebuild_steps,
     refuse_past_code_cap,
+    refuse_past_package_code_cap,
     refuse_past_step_cap,
 )
 from cadless.catalog.thumbnail import render_item_thumbnail
@@ -646,8 +647,12 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
                 f"this package carries {unnamed[0]!r} under steps/, and no step of its "
                 f"manifest names it{more}"
             )
-        for step in manifest.steps:
-            refuse_past_code_cap(step.index, len(package.entries.get(step.code, b"")))
+        sizes = {step.index: len(package.entries.get(step.code, b"")) for step in manifest.steps}
+        for index, size in sizes.items():
+            refuse_past_code_cap(index, size)
+        # Every step that names a file counts it again: each step reads and builds
+        # its own copy of the code it names.
+        refuse_past_package_code_cap(sum(sizes.values()))
     except RebuildRefused as exc:
         raise CatalogImportTooLarge(f"this package was not imported: {exc}") from exc
 

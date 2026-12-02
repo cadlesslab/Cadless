@@ -65,7 +65,7 @@ def test_a_step_whose_code_is_past_the_cap_is_refused_before_it_is_built(tmp_pat
 
     with pytest.raises(RebuildRefused, match="step 2's code") as refused:
         rebuild_steps(
-            [BOX, BOX + "#" * (1024 * 1024)],
+            [BOX, BOX + "#" * (rebuilding.MOST_CODE_BYTES - len(BOX.encode()) + 1)],
             tmp_path,
             scale=1.0,
             settings=_settings(),
@@ -77,7 +77,7 @@ def test_a_step_whose_code_is_past_the_cap_is_refused_before_it_is_built(tmp_pat
 
 
 def test_a_step_whose_code_is_at_the_cap_is_built(tmp_path):
-    at_the_cap = BOX + "#" * (1024 * 1024 - len(BOX.encode()))
+    at_the_cap = BOX + "#" * (rebuilding.MOST_CODE_BYTES - len(BOX.encode()))
 
     steps = rebuild_steps(
         [at_the_cap], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder()
@@ -388,6 +388,19 @@ def test_every_bundled_step_s_code_is_under_the_code_cap():
     assert max(sizes) <= rebuilding.MOST_CODE_BYTES
 
 
+def test_every_bundled_item_s_code_is_under_the_package_code_cap():
+    totals = [
+        sum(
+            (item / step["code"]).stat().st_size
+            for step in json.loads((item / "manifest.json").read_text())["steps"]
+        )
+        for item in _bundled_items()
+    ]
+
+    assert totals
+    assert max(totals) <= rebuilding.MOST_PACKAGE_CODE_BYTES
+
+
 def test_every_bundled_item_s_files_are_within_what_an_import_keeps():
     """The files a bundled item was baked with stand in for what its rebuild writes."""
     baked = [
@@ -405,3 +418,11 @@ def test_every_bundled_item_s_files_are_within_what_an_import_keeps():
 def test_the_step_cap_is_the_one_decided():
     """A change to it is a decision about what an import may cost the worker."""
     assert rebuilding.MOST_STEPS == 32
+
+
+def test_the_code_caps_are_the_ones_decided():
+    """A step's cap bounds what checking or building its code holds, and the
+    package's how much of that an import does: a change to either is a decision
+    about what an import may cost this process."""
+    assert rebuilding.MOST_CODE_BYTES == 256 * 1024
+    assert rebuilding.MOST_PACKAGE_CODE_BYTES == 1024 * 1024

@@ -38,6 +38,7 @@ from cadless.catalog.importer import (
 )
 from cadless.catalog.manifest import load_manifest
 from cadless.catalog.pack import read_cls
+from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
 from cadless.config import settings
 from cadless.pipeline import Rebuild
 from cadless.store import Store
@@ -62,21 +63,25 @@ def carried(
     thumbnail: str = "artifacts/thumbnail.png",
     extra: dict[str, bytes] | None = None,
     codes: dict[int, str] | None = None,
+    same_code: bool = False,
 ) -> bytes:
     """A package of ``steps`` steps, each carrying an STL that is not what it builds.
 
-    Each step's code is ``STEP`` unless ``codes`` gives another for its index.
+    Each step's code is ``STEP`` unless ``codes`` gives another for its index. With
+    ``same_code``, every step names the first step's file, the only one carried.
     """
     entries = {thumbnail: b"\x89PNG\r\n", **(extra or {})}
     manifest_steps = []
     for index in range(1, steps + 1):
-        entries[f"steps/{index:02}.py"] = (codes or {}).get(index, STEP).encode()
+        code = "steps/01.py" if same_code else f"steps/{index:02}.py"
+        if code not in entries:
+            entries[code] = (codes or {}).get(index, STEP).encode()
         entries[f"artifacts/{index:02}/model.stl"] = PACKAGED_STL
         manifest_steps.append(
             {
                 "index": index,
                 "instruction": f"Step {index}.",
-                "code": f"steps/{index:02}.py",
+                "code": code,
                 "artifacts": {"stl": f"artifacts/{index:02}/model.stl"},
                 "geometry": {"volume": 1.0, "bbox": [1.0, 1.0, 1.0]},
             }
@@ -289,11 +294,61 @@ def test_a_package_carrying_step_code_no_step_names_is_refused_before_any_is_rea
     assert [name for name in entries.read if name.startswith("steps/")] == []
 
 
+def _code_of(size: int) -> str:
+    """A step's code of exactly ``size`` bytes: ``STEP``, padded with a comment."""
+    return STEP + "#" * (size - len(STEP.encode()))
+
+
 def test_a_step_whose_code_is_past_the_cap_is_refused_before_anything_is_built(tmp_path):
     rebuild = FakeRebuild()
-    package = carried(2, codes={2: STEP + "#" * (1024 * 1024)})
+    package = carried(2, codes={2: _code_of(MOST_CODE_BYTES + 1)})
 
     with pytest.raises(CatalogImportTooLarge, match="step 2's code"):
+        import_package(read_cls(package), origin="a file", rebuild=rebuild)
+
+    assert rebuild.codes == []
+
+
+def test_steps_at_the_code_caps_are_imported(tmp_path):
+    """Each step at the cap a step has, and together at the one a package has."""
+    steps, left = divmod(MOST_PACKAGE_CODE_BYTES, MOST_CODE_BYTES)
+    sizes = [MOST_CODE_BYTES] * steps + ([left] if left else [])
+    codes = {index: _code_of(size) for index, size in enumerate(sizes, start=1)}
+    rebuild = FakeRebuild()
+
+    import_package(read_cls(carried(len(sizes), codes=codes)), origin="a file", rebuild=rebuild)
+
+    assert len(rebuild.codes) == len(sizes)
+
+
+def test_steps_past_the_package_code_cap_together_are_refused_before_the_gate_reads_them(
+    tmp_path,
+):
+    """Each under the cap a step has, and together past the one a package has.
+    Weighing a step looks its entry up once, for its length; the code gate would
+    look it up again to check it."""
+    steps = MOST_PACKAGE_CODE_BYTES // MOST_CODE_BYTES + 1
+    each = _code_of(MOST_PACKAGE_CODE_BYTES // steps + 1)
+    package = read_cls(carried(steps, codes=dict.fromkeys(range(1, steps + 1), each)))
+    entries = _ReadsRecorded(package.entries)
+    rebuild = FakeRebuild()
+
+    with pytest.raises(CatalogImportTooLarge, match="together"):
+        import_package(replace(package, entries=entries), origin="a file", rebuild=rebuild)
+
+    assert sorted(name for name in entries.read if name.startswith("steps/")) == sorted(
+        package.step_names()
+    )
+    assert rebuild.codes == []
+
+
+def test_code_named_by_several_steps_counts_toward_the_package_code_cap_for_each(tmp_path):
+    """Each step reads and builds its own copy of the code it names."""
+    steps = MOST_PACKAGE_CODE_BYTES // MOST_CODE_BYTES + 1
+    package = carried(steps, codes={1: _code_of(MOST_CODE_BYTES)}, same_code=True)
+    rebuild = FakeRebuild()
+
+    with pytest.raises(CatalogImportTooLarge, match="together"):
         import_package(read_cls(package), origin="a file", rebuild=rebuild)
 
     assert rebuild.codes == []
