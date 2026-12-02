@@ -15,13 +15,15 @@ exported from it and its record; the database's rows index it.
   of two writers of one key exactly one is kept. A later write is never stored
   over it, and where its solid differs that is logged: a recall is a retirement.
   An entry is believed only once its files are found as its record states; one
-  that is not is damaged, and :func:`store_solid` replaces it.
+  that is not is damaged, and :func:`store_solid` replaces it, unless a stored
+  item is keyed by it: that solid is recalled by retiring the item first.
 - **Only the API writes it** (ADR-0011 rule 1). Files are taken as a build's are
   taken out of staging: from a directory opened without following a link, each
-  a plain file with one link under a fixed name and the size cap, and never from
-  staging itself, which a build can still write: only from the API's own copy.
-  The store refuses a root that overlaps the worker's staging, asked again before
-  every write.
+  a plain file with one link under a fixed name and the size cap. A source is
+  refused where any leading part of its path as given resolves into staging,
+  which a build can still write, so only the API's own copy is taken. The store
+  refuses a root that overlaps the worker's staging, asked again before every
+  write.
 - **Files and rows change together.** :func:`store_solid` and
   :func:`retire_solid` hold the key's lock across a key's files and its rows, so
   neither meets the other half done.
@@ -64,6 +66,11 @@ _META = "meta.json"
 _INCOMING = ".incoming"
 _RETIRED = ".retired"
 _KEY = re.compile(r"[0-9a-f]{64}")
+#: What opening or reading an entry's record answers where the record itself is
+#: damaged: gone, a directory, or a link. Any other error is the reading's, and
+#: is passed on rather than taken for damage, which would have a sound entry
+#: replaced.
+_RECORD_DAMAGED = frozenset({errno.ENOENT, errno.EISDIR, errno.ELOOP})
 #: How long a waiter sleeps between tries at a key's lock. Polled rather than
 #: blocked on in a thread, so a cancelled waiter cannot take the lock afterwards
 #: and hold it with nobody left to let it go.
@@ -72,6 +79,10 @@ _LOCK_POLL_SECONDS = 0.02
 
 class SolidRefused(ValueError):
     """What the store was asked was refused, and nothing was stored or removed for it."""
+
+
+class EntryDamaged(SolidRefused):
+    """The entry stored under a key is not as its record states, so it is not trusted."""
 
 
 @dataclass(frozen=True)
@@ -85,8 +96,8 @@ class StoredFile:
 class Stored:
     """The entry under ``key`` after a put.
 
-    ``created`` is whether this put wrote it; ``files`` are the entry's files as
-    stored, which are the first writer's whichever put returns them.
+    ``created`` is whether this put wrote it; ``files`` are the files of the
+    entry that stands under ``key``, whichever put returns them.
     """
 
     key: str
@@ -174,14 +185,16 @@ class SolidStore:
         ``model.glb``; anything else in it is left.
 
         Raises ``ItemKeyError`` where the recipe cannot be keyed;
-        :class:`SolidRefused` where ``source`` holds no solid, where it lies in
-        the worker's staging once its links are resolved, where it or a file in
-        it is anything but what a build writes, where the entry already stored
-        under the key is damaged -- its record unreadable, naming another key, a
-        file an entry does not hold or no solid, or a file it names not a plain
-        file of the size and digest it records -- or where the store's root no
-        longer resolves where it did; and ``OSError`` where a file cannot be read
-        or the store cannot be written. Nothing is stored then.
+        :class:`SolidRefused` where ``source`` holds no solid, where any leading
+        part of its path resolves into the worker's staging or cannot be
+        resolved, where it or a file in it is anything but what a build writes,
+        or where the store's root no longer resolves where it did;
+        :class:`EntryDamaged`, one of those, where the entry already stored under
+        the key is damaged -- its record gone, a directory, a link, unparsable,
+        naming another key, a file an entry does not hold or no solid, or a file
+        it names not a plain file of the size and digest it records; and
+        ``OSError`` where a file cannot be read or the store cannot be written.
+        Nothing is stored then.
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
@@ -249,10 +262,14 @@ class SolidStore:
                 return Stored(key, True, files)
             try:
                 kept = _kept(final, key)
-            except SolidRefused as damaged:
+            except EntryDamaged as damaged:
                 if not replace_damaged:
                     raise
-                return self._replace(key, incoming, final, files, damaged)
+                if self._replace(key, incoming, final, damaged):
+                    return Stored(key, True, files)
+                # Another put placed an entry once the damaged one was set aside;
+                # it stands as any first write does, and is not replaced in turn.
+                kept = _kept(final, key)
         except BaseException:
             _discard(incoming)
             raise
@@ -263,34 +280,30 @@ class SolidStore:
             )
         return Stored(key, False, kept)
 
-    def _replace(
-        self,
-        key: str,
-        incoming: Path,
-        final: Path,
-        files: tuple[StoredFile, ...],
-        damaged: SolidRefused,
-    ) -> Stored:
-        """Put the entry written in ``incoming`` in place of the damaged one under ``key``.
+    def _replace(self, key: str, incoming: Path, final: Path, damaged: EntryDamaged) -> bool:
+        """Put the entry in ``incoming`` in place of the damaged one under ``key``.
+
+        Returns whether it was put there: not where another put placed an entry
+        once the damaged one was set aside.
 
         Replaced rather than refused: refused, a damaged entry would keep its
         bytes under the key and fail every later store of its leaf until someone
-        retired it, while a sound entry still wins over every later write. Done
-        only under the key's lock, which :func:`store_solid` holds: a put taking
-        none could set aside an entry another put placed after this one found the
-        damage.
+        retired it, while a sound entry still wins over every later write. Called
+        only under the key's lock, which :func:`store_solid` holds, and that lock
+        keeps it apart only from other :func:`store_solid` and
+        :func:`retire_solid` calls: a direct :meth:`put` or :meth:`retire` takes
+        none, so one could retire the damaged entry and put a sound one after the
+        damage was found, and that sound one would be set aside here.
         """
         logger.warning(
             "the entry stored under %s is damaged (%s); this build replaces it", key, damaged
         )
         set_aside = self._take_away(key)
         try:
-            os.rename(incoming, final)
+            return _placed(incoming, final)
         finally:
             if set_aside is not None:
                 _discard(set_aside)
-        _sync(final.parent)
-        return Stored(key, True, files)
 
     def _prefix(self, key: str) -> Path:
         """The directory the entry under ``key`` sits in, made and flushed where it was not there."""
@@ -304,28 +317,46 @@ class SolidStore:
         _sync(self.root)
         return prefix
 
-    def _outside_staging_held(self, source: Path, held: int) -> None:
-        """Refuse ``source``, open as ``held``, where it lies in staging once its links are resolved.
+    def _resolved_outside_staging(self, source: Path) -> Path:
+        """``source`` resolved, refused where any leading part of it resolves into staging.
 
         Whatever a build runs can still write staging, and an entry is kept for
-        good, so only the API's own copy of a build's files is taken. Asked of the
-        directory held as well as of the name: a link in staging on the way to it
-        could be pointed elsewhere between the opening and the asking.
+        good, so only the API's own copy of a build's files is taken. Each leading
+        part of the path as given -- its names in turn, ``..`` kept rather than
+        collapsed -- is resolved, so a path that passes through staging is
+        refused wherever it ends: a name a build wrote there can point anywhere.
+        What is not seen is a link outside staging that leads into it and out
+        again; only what writes outside staging can make one. A path that cannot
+        be resolved is refused.
         """
-        resolved = Path(source).resolve()
-        if resolved.is_relative_to(self._staging.resolve()):
-            raise SolidRefused(
-                f"{source} is in the worker's staging, which what a build runs can write; "
-                "only the API's own copy of a build's files is stored"
-            )
-        if not _still_named(held, resolved):
-            raise SolidRefused(f"{source} changed while it was opened")
+        given = Path(source).absolute()
+        resolved = Path(given.anchor)
+        try:
+            staged = self._staging.resolve()
+            reached = resolved
+            for name in given.parts[1:]:
+                reached = reached / name
+                resolved = reached.resolve()
+                if resolved.is_relative_to(staged):
+                    raise SolidRefused(
+                        f"{source} passes through the worker's staging, which what a build "
+                        "runs can write; only the API's own copy of a build's files is stored"
+                    )
+        except (OSError, RuntimeError) as unresolved:
+            # A link loop: refused, since where it leads cannot be said.
+            raise SolidRefused(f"{source} could not be resolved: {unresolved}") from None
+        return resolved
 
     def _take(self, source: Path, incoming: Path) -> tuple[StoredFile, ...]:
+        resolved = self._resolved_outside_staging(source)
         try:
             held = staging.hold(source)
             try:
-                self._outside_staging_held(source, held)
+                # Asked of the directory held as well as of the path: a link on
+                # the way to it could be pointed elsewhere between the resolving
+                # and the opening.
+                if not _still_named(held, resolved):
+                    raise SolidRefused(f"{source} changed while it was opened")
                 names = sorted(set(os.listdir(held)) & _KINDS.keys())
                 if SOLID not in names:
                     raise SolidRefused(f"there is no {SOLID} to store")
@@ -521,16 +552,44 @@ async def store_solid(
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
     Files first: an entry whose rows a crash left unwritten is recorded by the
-    next put of the same leaf, which finds its files already stored. An entry
-    found damaged is replaced by this one, and its rows with it.
+    next put of the same leaf, which finds its files already stored.
+
+    An entry found damaged is replaced by this one, and its rows with it, inside
+    the transaction that finds no stored item keyed by it, as a retirement is.
+    Raises :class:`SolidRefused`, with the damaged entry left as it is, where a
+    stored item is keyed by it: such a solid is recalled by retiring the item
+    first, never changed under it.
     """
     key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
-    put = functools.partial(solids._put, replace_damaged=True)
+
+    async def replaced(lock: int, damaged: EntryDamaged) -> Stored:
+        hold = _Hold(lock)
+        put = functools.partial(solids._put, replace_damaged=True)
+        try:
+            return await store.replace_node_files(
+                key, then=functools.partial(hold.run, put, source, key, toolchain)
+            )
+        except NodeInUse as held:
+            logger.warning(
+                "the entry stored under %s is damaged (%s), and %s, which is keyed by it: "
+                "retire that first",
+                key,
+                damaged,
+                held,
+            )
+            raise SolidRefused(
+                f"the entry stored under {key} is damaged, and {held}, which is keyed by it: "
+                "retire that first"
+            ) from None
+        finally:
+            hold.give_up()
 
     async def files_and_rows(lock: int) -> Stored:
         hold = _Hold(lock)
         try:
-            stored = await asyncio.to_thread(hold.run, put, source, key, toolchain)
+            stored = await asyncio.to_thread(hold.run, solids._put, source, key, toolchain)
+        except EntryDamaged as damaged:
+            stored = await replaced(lock, damaged)
         finally:
             hold.give_up()
         await store.record_solid_node(
@@ -604,33 +663,47 @@ def _write_meta(entry: Path, key: str, toolchain: str, files: tuple[StoredFile, 
 def _kept(entry: Path, key: str) -> tuple[StoredFile, ...]:
     """The files of the entry under ``key``, once each is found as its record states.
 
-    Raises :class:`SolidRefused` where the entry is damaged: where its record
-    cannot be read, names another key, a file an entry does not hold or no
-    solid, or where a file it names is not a plain file of the size and digest
-    it records.
+    Raises :class:`EntryDamaged` where its record is gone, a directory, a link or
+    unparsable, names another key, a file an entry does not hold or no solid, or
+    where a file it names is not a plain file of the size and digest it records;
+    and ``OSError`` where reading fails otherwise, which says nothing of the
+    entry.
     """
     files = _read_meta(entry, key)
     for recorded in files:
         if not _as_recorded(entry, recorded):
-            raise SolidRefused(f"{recorded.name} under {key} is not what its record states")
+            raise EntryDamaged(f"{recorded.name} under {key} is not what its record states")
     return files
 
 
 def _read_meta(entry: Path, key: str) -> tuple[StoredFile, ...]:
     try:
-        meta = json.loads((entry / _META).read_text(encoding="utf-8"))
+        held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            with open(held, "rb", closefd=False) as reader:
+                raw = reader.read()
+        finally:
+            os.close(held)
+    except OSError as error:
+        if error.errno not in _RECORD_DAMAGED:
+            raise
+        raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
+    try:
+        meta = json.loads(raw.decode("utf-8"))
         named = meta["key"]
         files = tuple(
             StoredFile(name, int(found["bytes"]), str(found["sha256"]))
             for name, found in sorted(meta["files"].items())
         )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as damaged:
-        raise SolidRefused(f"the entry stored under {key} cannot be read: {damaged}") from None
+    except (ValueError, KeyError, TypeError, AttributeError) as damaged:
+        raise EntryDamaged(
+            f"the record of the entry under {key} cannot be read: {damaged}"
+        ) from None
     if named != key:
-        raise SolidRefused(f"the entry stored under {key} is recorded as {named!r}")
+        raise EntryDamaged(f"the entry stored under {key} is recorded as {named!r}")
     names = {f.name for f in files}
     if SOLID not in names or not names <= _KINDS.keys():
-        raise SolidRefused(
+        raise EntryDamaged(
             f"the entry stored under {key} records {sorted(names)}, "
             f"not {SOLID} and the files exported from it"
         )

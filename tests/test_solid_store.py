@@ -201,40 +201,81 @@ def test_a_source_directory_that_is_a_link_is_refused(solids, tmp_path):
     assert solids.entry(KEY) is None
 
 
-@pytest.mark.parametrize("way", ["in staging", "through a link"])
-def test_a_source_in_staging_is_refused_not_read(solids, tmp_path, way):
+def _in_staging(tmp_path):
     staged = tmp_path / "data" / "worker-staging"
-    _source(staged / "run", {"solid.brep": b"b"})
-    if way == "through a link":
-        (tmp_path / "via").symlink_to(staged)
+    return _source(staged / "run", {"solid.brep": b"b"})
 
-    with pytest.raises(SolidRefused, match="is in the worker's staging"):
-        _put(solids, (staged if way == "in staging" else tmp_path / "via") / "run")
+
+def _through_a_link_to_staging(tmp_path):
+    (tmp_path / "via").symlink_to(_in_staging(tmp_path).parent)
+    return tmp_path / "via" / "run"
+
+
+def _out_through_a_link_in_staging(tmp_path):
+    # Written by the build in its own run directory, pointing at another project.
+    elsewhere = _source(tmp_path / "data" / "a" / "other-project" / "p1", {"solid.brep": b"b"})
+    run = _in_staging(tmp_path)
+    (run / "parts").symlink_to(elsewhere.parent)
+    return run / "parts" / "p1"
+
+
+def _out_through_dot_dot(tmp_path):
+    _source(tmp_path / "data" / "copy", {"solid.brep": b"b"})
+    return _in_staging(tmp_path) / ".." / ".." / "copy"
+
+
+_STAGED_WAYS = {
+    "in staging": _in_staging,
+    "through a link to it": _through_a_link_to_staging,
+    "out through a link in it": _out_through_a_link_in_staging,
+    "out through '..'": _out_through_dot_dot,
+}
+
+
+@pytest.mark.parametrize("way", list(_STAGED_WAYS))
+def test_a_source_whose_way_passes_through_staging_is_refused_not_read(solids, tmp_path, way):
+    source = _STAGED_WAYS[way](tmp_path)
+
+    with pytest.raises(SolidRefused, match="the worker's staging"):
+        _put(solids, source)
 
     assert solids.entry(KEY) is None
     assert _left_incoming(solids) == []
 
 
-def test_a_way_through_staging_re_pointed_as_the_source_is_opened_is_refused(
-    solids, tmp_path, monkeypatch
-):
+def test_a_source_in_staging_configured_through_a_link_is_refused(tmp_path):
+    data = tmp_path / "data"
+    (data / "worker-staging").mkdir(parents=True)
+    (data / "staging").symlink_to(data / "worker-staging")
+    solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP)
+
+    with pytest.raises(SolidRefused, match="the worker's staging"):
+        _put(solids, _in_staging(tmp_path))
+
+
+def test_a_source_that_cannot_be_resolved_is_refused(solids, tmp_path):
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+
+    with pytest.raises(SolidRefused, match="could not be resolved"):
+        _put(solids, tmp_path / "loop" / "s")
+
+
+def test_a_source_re_pointed_into_staging_as_it_is_opened_is_refused(solids, tmp_path, monkeypatch):
     staged = tmp_path / "data" / "worker-staging"
     _source(staged / "planted" / "s", {"solid.brep": b"planted"})
     _source(tmp_path / "copy" / "s", {"solid.brep": b"b"})
-    (staged / "run").mkdir()
-    (staged / "run" / "hop").symlink_to(staged / "planted")
+    (tmp_path / "via").symlink_to(tmp_path / "copy")
     hold = solid_store.staging.hold
 
-    def re_pointed_once_open(directory):
-        held = hold(directory)
-        (staged / "run" / "hop").unlink()
-        (staged / "run" / "hop").symlink_to(tmp_path / "copy")
-        return held
+    def re_pointed_as_it_is_opened(directory):
+        (tmp_path / "via").unlink()
+        (tmp_path / "via").symlink_to(staged / "planted")
+        return hold(directory)
 
-    monkeypatch.setattr(solid_store.staging, "hold", re_pointed_once_open)
+    monkeypatch.setattr(solid_store.staging, "hold", re_pointed_as_it_is_opened)
 
     with pytest.raises(SolidRefused, match="while it was opened"):
-        _put(solids, staged / "run" / "hop" / "s")
+        _put(solids, tmp_path / "via" / "s")
 
     assert solids.entry(KEY) is None
 
@@ -350,8 +391,22 @@ def _glb_made_a_directory(entry):
     _recorded(entry, lambda meta: meta["files"]["model.glb"].update(bytes=size))
 
 
+def _record_linked(entry):
+    elsewhere = entry.with_name("elsewhere.json")
+    (entry / "meta.json").rename(elsewhere)
+    (entry / "meta.json").symlink_to(elsewhere)
+
+
+def _record_made_a_directory(entry):
+    (entry / "meta.json").unlink()
+    (entry / "meta.json").mkdir()
+
+
 # Each damages one thing an entry is checked for, leaving every other check met.
 _DAMAGE = {
+    "record gone": lambda e: (e / "meta.json").unlink(),
+    "record now a directory": _record_made_a_directory,
+    "record now a link": _record_linked,
     "solid changed in place": lambda e: (e / "solid.brep").write_bytes(b"FIRST"),
     "record states another size": lambda e: _recorded(
         e, lambda m: m["files"]["solid.brep"].update(bytes=4)
@@ -414,14 +469,21 @@ def test_rows_left_by_a_retirement_cut_short_follow_the_files_stored_again(store
     assert (blob.kind, blob.bytes) == ("brep", 2)
 
 
-def _cut_short_then_stored_again(store, solids, tmp_path):
+def _cut_short(entry):
+    (entry / "solid.brep").write_bytes(b"fi")
+
+
+def _damaged_then_stored_again(store, solids, tmp_path, damage=_cut_short):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
-    (solids.entry(KEY) / "solid.brep").write_bytes(b"fi")
-    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+    damage(solids.entry(KEY))
+    return _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
 
-def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path):
-    _cut_short_then_stored_again(store, solids, tmp_path)
+@pytest.mark.parametrize(
+    "damage", [_cut_short, _DAMAGE["record gone"]], ids=["solid cut short", "record gone"]
+)
+def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path, damage):
+    _damaged_then_stored_again(store, solids, tmp_path, damage)
 
     (blob,) = asyncio.run(store.get_node(KEY)).blobs
     assert (solids.root / blob.path).read_bytes() == b"second"
@@ -431,9 +493,48 @@ def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids
 
 def test_a_damaged_entry_replaced_is_logged(store, solids, tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
-        _cut_short_then_stored_again(store, solids, tmp_path)
+        _damaged_then_stored_again(store, solids, tmp_path)
 
     assert f"the entry stored under {KEY} is damaged" in caplog.text
+
+
+def test_a_record_that_fails_to_be_read_fails_the_store_and_keeps_the_entry(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    opened = os.open
+
+    def failing_on_the_record(path, *args, **kwargs):
+        if Path(path).name == "meta.json":
+            raise OSError(errno.EIO, "Input/output error")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(solid_store.os, "open", failing_on_the_record)
+
+    with pytest.raises(OSError, match="Input/output error"):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"first build"
+
+
+def test_an_entry_another_put_placed_while_the_damaged_one_was_set_aside_stands(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    take_away = solids._take_away
+
+    def then_another_put(key):
+        gone = take_away(key)
+        _put(solids, _source(tmp_path / "c", {"solid.brep": b"placed meanwhile"}))
+        return gone
+
+    monkeypatch.setattr(solids, "_take_away", then_another_put)
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    assert (solids.root / blob.path).read_bytes() == b"placed meanwhile"
 
 
 def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_path):
@@ -839,8 +940,7 @@ def test_an_entry_being_retired_is_not_swept_from_under_it(solids, tmp_path, mon
     assert gone is not None and gone.is_dir()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
-def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, monkeypatch):
+def _flushes(monkeypatch):
     events = []
     fsync, rename = os.fsync, os.rename
 
@@ -849,22 +949,56 @@ def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, m
         fsync(fd)
 
     def renamed(source, target):
-        events.append(("rename", str(source)))
         rename(source, target)
+        events.append(("rename", str(source)))
 
     monkeypatch.setattr(solid_store.os, "fsync", synced)
     monkeypatch.setattr(solid_store.os, "rename", renamed)
+    return events
+
+
+def _around_the_rename_into_place(events):
+    """The entry renamed into place, and what was flushed before and after it."""
+    (into_place,) = [
+        i for i, (what, path) in enumerate(events) if what == "rename" and ".incoming" in path
+    ]
+
+    def flushed(span):
+        return {path for what, path in span if what == "sync"}
+
+    return events[into_place][1], flushed(events[:into_place]), flushed(events[into_place + 1 :])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
+def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, monkeypatch):
+    events = _flushes(monkeypatch)
 
     _put(solids, _source(tmp_path / "s", {"solid.brep": b"b", "model.step": b"s"}))
 
-    (into_place,) = [i for i, (what, path) in enumerate(events) if what == "rename"]
-    incoming = events[into_place][1]
-    flushed = {path for what, path in events[:into_place] if what == "sync"}
+    incoming, before, after = _around_the_rename_into_place(events)
     assert {incoming, *(f"{incoming}/{n}" for n in ("solid.brep", "model.step", "meta.json"))} <= (
-        flushed
+        before
     )
     # The entry's new prefix directory is itself an entry of the root.
-    assert str(solids.root) in flushed
+    assert str(solids.root) in before
+    assert str(solids.entry(KEY).parent) in after
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
+def test_an_entry_replacing_a_damaged_one_is_flushed_around_its_rename(
+    solids, tmp_path, monkeypatch
+):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    events = _flushes(monkeypatch)
+
+    solids._put(
+        _source(tmp_path / "b", {"solid.brep": b"second"}), KEY, TOOLCHAIN, replace_damaged=True
+    )
+
+    incoming, before, after = _around_the_rename_into_place(events)
+    assert {incoming, f"{incoming}/solid.brep", f"{incoming}/meta.json"} <= before
+    assert str(solids.entry(KEY).parent) in after
 
 
 def test_the_first_row_and_its_holders_outlast_a_second_store(store, solids, tmp_path):
@@ -1031,6 +1165,63 @@ def test_a_solid_an_item_is_keyed_by_is_not_retired(store, solids, tmp_path):
 
     assert solids.entry(KEY) is not None
     assert asyncio.run(store.get_node(KEY)) is not None
+
+
+def _damaged_and_keyed_by_an_item(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    asyncio.run(_member_of(store, "c" * 64, KEY))
+    _cut_short(solids.entry(KEY))
+
+
+def test_a_damaged_entry_an_item_is_keyed_by_is_refused_not_replaced(store, solids, tmp_path):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+
+    with pytest.raises(SolidRefused, match="retire that first"):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"fi"
+
+
+def test_a_damaged_entry_an_item_is_keyed_by_is_logged(store, solids, tmp_path, caplog):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="cadless.solid_store"),
+        contextlib.suppress(SolidRefused),
+    ):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    said = [r.getMessage() for r in caplog.records if "retire that first" in r.getMessage()]
+    assert said and f"the entry stored under {KEY} is damaged" in said[0]
+
+
+def test_no_item_is_keyed_by_a_solid_while_it_is_replaced(store, solids, tmp_path, monkeypatch):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    put, added = solids._put, []
+
+    def an_item_stored_meanwhile(*args, replace_damaged=False):
+        if replace_damaged:
+            other = sqlite3.connect(store.db_path, timeout=0.05)
+            try:
+                other.execute(
+                    "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
+                    " VALUES (?, 'leg', ?, '[]')",
+                    ("c" * 64, KEY),
+                )
+                other.commit()
+                added.append(True)
+            except sqlite3.OperationalError:
+                added.append(False)
+            finally:
+                other.close()
+        return put(*args, replace_damaged=replace_damaged)
+
+    monkeypatch.setattr(solids, "_put", an_item_stored_meanwhile)
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert added == [False]
 
 
 def test_a_node_is_held_and_let_go_by_its_owners(store, solids, tmp_path):

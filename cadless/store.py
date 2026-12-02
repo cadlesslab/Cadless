@@ -1924,9 +1924,9 @@ class Store:
         """Record the solid stored under ``key`` and its files.
 
         A node already recorded keeps its row, as its files keep their bytes: the
-        first write wins. Its blob rows are made to match ``blobs``, which are the
-        files the store holds now, so rows left from before a retirement do not
-        describe files that are gone.
+        first sound write wins. Its blob rows are made to match ``blobs``, which
+        are the files the store holds now, so rows left from before a retirement
+        or a replacement do not describe files that are gone.
         """
         async with self._connect() as db:
             await db.execute(
@@ -2009,20 +2009,28 @@ class Store:
         # Uncommitted when the connection closes on a raise, so rolled back.
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            rows = await (
-                await db.execute(
-                    "SELECT DISTINCT parent_key FROM node_members WHERE child_key = ?"
-                    " ORDER BY parent_key",
-                    (key,),
-                )
-            ).fetchall()
-            if rows:
-                raise NodeInUse(key, [r["parent_key"] for r in rows])
+            await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
             if then is not None:
                 await asyncio.to_thread(then)
             await db.commit()
         return cursor.rowcount > 0
+
+    async def replace_node_files[T](self, key: str, *, then: Callable[[], T]) -> T:
+        """Run ``then``, which replaces the files of ``key``, and return what it returns.
+
+        Run inside one write transaction that first finds ``key`` a member of no
+        other node, so no member is added between the check and the replacement;
+        nothing is written in it. Raises :class:`NodeInUse`, with ``then`` not
+        run, where ``key`` is a member: an item is keyed by its members' solids,
+        so one is never changed under it.
+        """
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await _refuse_a_member(db, key)
+            done = await asyncio.to_thread(then)
+            await db.commit()
+        return done
 
     # ---- housekeeping ---------------------------------------
     async def sweep_orphans(
@@ -2108,6 +2116,18 @@ class _ConfiguredConnection:
 
     async def __aexit__(self, *exc):
         await self._db.close()
+
+
+async def _refuse_a_member(db: aiosqlite.Connection, key: str) -> None:
+    """Raise :class:`NodeInUse` where ``key`` is a member of another node."""
+    rows = await (
+        await db.execute(
+            "SELECT DISTINCT parent_key FROM node_members WHERE child_key = ? ORDER BY parent_key",
+            (key,),
+        )
+    ).fetchall()
+    if rows:
+        raise NodeInUse(key, [r["parent_key"] for r in rows])
 
 
 def _project(r) -> Project:

@@ -60,6 +60,7 @@ UNSCOPED_BY_DESIGN = {
     "release_node",
     "node_holders",
     "forget_node",
+    "replace_node_files",
 }
 
 # On the scoped view but taking no owner, because they read no rows.

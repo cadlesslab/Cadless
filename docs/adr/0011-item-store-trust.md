@@ -31,12 +31,17 @@ The solid store exists (`cadless/solid_store.py`), keyed by leaf key. It files
 a solid only under the key it computes from the recipe and params it is given
 and this engine's toolchain, which is the worker's only where both are built
 from one tree. It never stores over a sound entry it holds; one whose files are
-not as its record states is replaced by the next store of its leaf. It takes
-files as rule 1 takes them out of staging, but only from the API's own copy,
-refusing a source that lies in staging, and refuses a root that overlaps
-staging. Whether the solid is the recipe's is the caller's word. Nothing writes
-it yet, so no rule is held through it; the stages that compose builds into it
-bring it under rules 2 and 3.
+not as its record states is replaced by the next store of its leaf, unless a
+stored item is keyed by it, when the store is refused and the item has to be
+retired first, as for a retirement. A record that is gone, a directory, a link
+or unparsable is damage; one that fails to be read otherwise fails the store
+and replaces nothing. It takes files as rule 1 takes them out of staging, but
+only from the API's own copy: a source any leading part of whose path, as
+given, resolves into staging is refused. A link outside staging that leads into
+it and out again is not seen. It refuses a root that overlaps staging. Whether
+the solid is the recipe's is the caller's word. Nothing writes it yet, so no
+rule is held through it; the stages that compose builds into it bring it under
+rules 2 and 3.
 
 Rule 3's measurement exists, but nothing stores a verdict through it yet, the
 import included: the motion an import keeps is measured by the process that ran
