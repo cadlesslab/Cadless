@@ -29,6 +29,13 @@ def decode(data: bytes):
 
     Raises ``ValueError`` where the bytes are not a solid's, or hold anything
     but one solid: a part is one solid, so anything else was not written as one.
+    Raises it too where the solid is not closed and valid -- a defect the
+    kernel's checker finds, or an edge not between exactly two faces. The
+    kernel gives such a solid a volume all the same, of space it does not
+    enclose, so measured it would enter the store as a verdict on nothing.
+    Both are asked because the checker does not hold a solid to be manifold.
+    A build keeps such a solid and its own verdict on it; only what is measured
+    again is held to this.
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
@@ -41,4 +48,7 @@ def decode(data: bytes):
         raise ValueError("the bytes are not a solid's: nothing was read")
     if shape.ShapeType() != TopAbs_SOLID:
         raise ValueError(f"the bytes hold a {shape.ShapeType().name}, not one solid")
-    return Solid(shape)
+    solid = Solid(shape)
+    if not solid.is_valid or solid.is_manifold is not True:
+        raise ValueError("not a valid closed solid")
+    return solid

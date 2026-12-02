@@ -9,14 +9,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from build123d import Box, Pos
+from build123d import Box, Pos, Shell, Solid
 from fastapi.testclient import TestClient
 
 import worker.service as service
 from cadless.config import Settings
 from cadless.solid_bytes import encode
 from cadless.staging import open_run
-from cadless.worker import measure_solids
+from cadless.worker import measure_solids, run_code
 
 
 @pytest.fixture
@@ -127,6 +127,46 @@ def test_bytes_that_are_no_solid_are_refused(staging):
     result = _measure(staging, parts=sent).json()
 
     assert not result["ok"] and "cannot be measured" in result["error"]
+
+
+def _open_box():
+    """A box with its top left off: the kernel still gives it a volume."""
+    return Solid(Shell(Box(2, 2, 2).faces()[:5]))
+
+
+def _inside_out_box():
+    """A box with one face turned inside out: closed, every edge between two faces."""
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Shell, TopoDS_Solid
+
+    faces = [face.wrapped for face in Box(2, 2, 2).faces()]
+    builder = BRep_Builder()
+    shell, solid = TopoDS_Shell(), TopoDS_Solid()
+    builder.MakeShell(shell)
+    for face in [faces[0].Reversed(), *faces[1:]]:
+        builder.Add(shell, face)
+    builder.MakeSolid(solid)
+    builder.Add(solid, shell)
+    return Solid(solid)
+
+
+@pytest.mark.parametrize("made", [_open_box, _inside_out_box], ids=["open", "inside-out"])
+def test_a_solid_that_is_not_closed_and_valid_is_refused(staging, made):
+    result = _measure(staging, parts=_sent(("base", _BASE), ("lid", made()))).json()
+
+    assert not result["ok"]
+    assert "lid: not a valid closed solid" in result["error"]
+
+
+def test_a_build_of_a_solid_with_a_face_missing_reports_it_as_built():
+    # The refusal is the measurement's own: a build keeps the verdict it always gave.
+    res = run_code(
+        "from build123d import *\nresult = Solid(Shell(Box(2, 2, 2).faces()[:5]))\n",
+        config=Settings(worker_url=""),
+    )
+
+    assert res.ok, res.error
+    assert res.manifold is False
 
 
 def test_bytes_of_no_shape_at_all_are_refused(staging):

@@ -480,7 +480,10 @@ def measure(argv: list[str]) -> int:
         for part in sent:
             if not isinstance(part["name"], str):
                 raise ValueError(f"part {len(solids)} has no name")
-            solid = decode(base64.b64decode(part["brep"], validate=True))
+            try:
+                solid = decode(base64.b64decode(part["brep"], validate=True))
+            except ValueError as refused:
+                raise ValueError(f"{part['name']}: {refused}") from None
             solid.label = part["name"]
             solids.append(solid)
         if not solids:
