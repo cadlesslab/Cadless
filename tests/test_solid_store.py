@@ -1299,6 +1299,23 @@ def test_a_damaged_entry_an_item_is_keyed_by_is_refused_not_replaced(store, soli
     assert _left_incoming(solids) == []
 
 
+def test_a_copy_let_go_is_removed_off_the_event_loop(store, solids, tmp_path, monkeypatch):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+    discard, on_the_loop = solid_store._discard, []
+
+    def discarded(path):
+        on_the_loop.append(threading.current_thread() is threading.main_thread())
+        discard(path)
+
+    monkeypatch.setattr(solid_store, "_discard", discarded)
+
+    with pytest.raises(SolidRefused, match="retire that first"):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert on_the_loop == [False]
+    assert _left_incoming(solids) == []
+
+
 def test_a_damaged_entry_an_item_is_keyed_by_is_logged(store, solids, tmp_path, caplog):
     _damaged_and_keyed_by_an_item(store, solids, tmp_path)
 
@@ -1345,6 +1362,24 @@ def test_no_item_is_keyed_by_a_solid_while_it_is_replaced(store, solids, tmp_pat
     assert added == [False]
 
 
+def test_no_item_is_keyed_by_a_solid_while_its_rows_are_replaced(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    write, added = cadless.store._write_solid_rows, []
+
+    async def an_item_stored_as_the_rows_are_written(db, key, **rows):
+        added.append(_an_item_keyed_by_it_is_stored_now(store.db_path))
+        await write(db, key, **rows)
+
+    monkeypatch.setattr(cadless.store, "_write_solid_rows", an_item_stored_as_the_rows_are_written)
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert added == [False]
+
+
 @pytest.mark.parametrize("write", ["replace", "retire"])
 def test_no_item_is_keyed_by_a_solid_while_a_write_cancelled_outright_still_acts_on_it(
     store, solids, tmp_path, monkeypatch, write
@@ -1363,9 +1398,11 @@ def test_no_item_is_keyed_by_a_solid_while_a_write_cancelled_outright_still_acts
     async def go():
         writer = asyncio.create_task(work())
         await asyncio.to_thread(taking.wait, 5)
-        for task in asyncio.all_tasks():  # as a loop shutting down does
-            if task is not asyncio.current_task():
-                task.cancel()
+        for _ in range(2):  # as a loop shutting down does, and then again
+            for task in asyncio.all_tasks():
+                if task is not asyncio.current_task():
+                    task.cancel()
+            await asyncio.sleep(0.05)
         await asyncio.wait({writer}, timeout=0.2)
         added = _an_item_keyed_by_it_is_stored_now(store.db_path)
         taken.set()
@@ -1374,6 +1411,8 @@ def test_no_item_is_keyed_by_a_solid_while_a_write_cancelled_outright_still_acts
         return added
 
     assert asyncio.run(go()) is False
+    # What the cancelled write set aside is removed all the same.
+    assert list((solids.root / ".retired").iterdir()) == []
 
 
 def test_a_node_is_held_and_let_go_by_its_owners(store, solids, tmp_path):

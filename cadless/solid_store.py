@@ -124,6 +124,9 @@ class _Incoming:
         self.files: tuple[StoredFile, ...] = ()
         #: The damaged entry found under the key, as it stood when found.
         self.damaged: os.stat_result | None = None
+        #: Where the swap set the damaged entry aside, recorded by the thread that
+        #: did it, so it is removed even where the swap's awaiter was cancelled.
+        self.set_aside: Path | None = None
 
     def place(self, final: Path) -> bool:
         """Rename the entry into place as ``final``, unless an entry already stands there."""
@@ -132,15 +135,24 @@ class _Incoming:
         self.path = None
         return True
 
-    def release(self) -> None:
-        """Remove the entry unless it was placed, and let its claim go; once."""
+    def unclaim(self) -> Path | None:
+        """Let the claim go, and return the entry to remove where it was not placed; once.
+
+        Nothing here waits on the disk, so a caller on the event loop lets the
+        claim go at once, where no cancellation can skip it, and removes the
+        entry in a thread; where the process ends first, the sweep removes what
+        no put claims any longer.
+        """
         path, claim, self.path, self.claim = self.path, self.claim, None, None
-        try:
-            if path is not None:
-                _discard(path)
-        finally:
-            if claim is not None:
-                os.close(claim)
+        if claim is not None:
+            os.close(claim)
+        return path
+
+    def release(self) -> None:
+        """Let the claim go and remove the entry unless it was placed, in this thread; once."""
+        path = self.unclaim()
+        if path is not None:
+            _discard(path)
 
 
 class SolidStore:
@@ -323,11 +335,11 @@ class SolidStore:
             )
         return Stored(key, False, kept)
 
-    def _swap(self, incoming: _Incoming) -> tuple[Stored, Path | None]:
+    def _swap(self, incoming: _Incoming) -> Stored:
         """Put the entry in ``incoming`` in place of the damaged one it found.
 
-        Returns what then stands under the key, and where the damaged entry was
-        set aside, to be removed once the swap is committed.
+        Returns what then stands under the key, and records in ``incoming`` where
+        the damaged entry was set aside, to be removed once the swap has ended.
 
         Replaced rather than refused: refused, a damaged entry would keep its
         bytes under the key and fail every later store of its leaf until someone
@@ -343,12 +355,11 @@ class SolidStore:
             there = os.lstat(final)
         except FileNotFoundError:
             there = None
-        set_aside = None
         if there is not None and os.path.samestat(there, incoming.damaged):
-            set_aside = self._take_away(key)
+            incoming.set_aside = self._take_away(key)
         if incoming.place(final):
-            return Stored(key, True, incoming.files), set_aside
-        return Stored(key, False, _kept(final, key)), set_aside
+            return Stored(key, True, incoming.files)
+        return Stored(key, False, _kept(final, key))
 
     def _prefix(self, key: str) -> Path:
         """The directory the entry under ``key`` sits in, made and flushed where it was not there."""
@@ -666,11 +677,11 @@ async def store_solid(
     }
 
     async def replaced(lock: int, incoming: _Incoming, damaged: EntryDamaged) -> Stored:
-        swapped: list[tuple[Stored, Path | None]] = []
+        swapped: list[Stored] = []
 
         async def swap() -> list[Blob]:
             swapped.append(await _in_thread(lock, solids._swap, incoming))
-            return blobs(key, swapped[0][0].files)
+            return blobs(key, swapped[0].files)
 
         try:
             await store.replace_solid_node(key, **rows, then=swap)
@@ -687,10 +698,12 @@ async def store_solid(
                 "retire that first"
             ) from None
         finally:
-            # Removed once the swap is committed, or has failed: never kept.
-            if swapped and swapped[0][1] is not None:
-                await asyncio.to_thread(_discard, swapped[0][1])
-        stored = swapped[0][0]
+            # Removed once the swap has ended, committed, failed or cancelled: the
+            # thread recorded where it set the damaged entry aside, so it is
+            # found here even where the awaiter never heard the swap's answer.
+            if incoming.set_aside is not None:
+                await asyncio.to_thread(_discard, incoming.set_aside)
+        stored = swapped[0]
         if stored.created:
             logger.warning(
                 "the entry stored under %s is damaged (%s); this build replaced it", key, damaged
@@ -707,9 +720,12 @@ async def store_solid(
             await store.record_solid_node(key, **rows, blobs=blobs(key, stored.files))
             return stored
         finally:
-            # Let go here rather than in a thread, which a cancellation could keep
-            # from ever starting, leaving the entry claimed for good.
-            incoming.release()
+            # The claim is let go here rather than in a thread, which a
+            # cancellation could keep from ever starting, leaving the entry
+            # claimed for good; the entry itself is removed off the event loop.
+            left = incoming.unclaim()
+            if left is not None:
+                await asyncio.to_thread(_discard, left)
 
     async with _locked(solids, key) as lock:
         return await _to_its_end(files_and_rows(lock))
@@ -732,13 +748,17 @@ async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
     async def rows_and_files(lock: int) -> bool:
         return await store.forget_node(key, then=functools.partial(_in_thread, lock, take_away))
 
-    async with _locked(solids, key) as lock:
-        try:
-            forgotten = await _to_its_end(rows_and_files(lock))
-        except NodeInUse as held:
-            raise SolidRefused(f"{held}, which is keyed by it: retire that first") from None
-    if taken[0] is not None:
-        await asyncio.to_thread(_discard, taken[0])
+    try:
+        async with _locked(solids, key) as lock:
+            try:
+                forgotten = await _to_its_end(rows_and_files(lock))
+            except NodeInUse as held:
+                raise SolidRefused(f"{held}, which is keyed by it: retire that first") from None
+    finally:
+        # Removed whatever came of the rows, cancelled or not: the thread recorded
+        # where it set the files aside, and they are never put back.
+        if taken[0] is not None:
+            await asyncio.to_thread(_discard, taken[0])
     return forgotten or taken[0] is not None
 
 
