@@ -10,8 +10,11 @@ its own, so the solid measured could differ from the one served.
 Every measurement travels as a kit: each solid once, and per part its name,
 its groups, its colour and where it places its solid. Measured again from
 that, the build's tree comes back whole -- names, groups, colours, and which
-parts place one solid -- so what is written from it is what the build wrote,
-rather than every part grey, flat and meshed apart.
+parts place one solid -- so what is written from it is the model the build
+wrote, rather than every part grey, flat and meshed apart. The same model, not
+the same bytes: a build whose result was a bare solid wrote it as that, where
+it is written again as a compound of one, and the numbers written can differ in
+their last digits.
 """
 
 from __future__ import annotations
@@ -306,7 +309,7 @@ def decode_kit(kit: dict):
     # An unnamed kit of one unnamed part is a shape of one solid or a bare root
     # holding one: read the same, and taken as the first, which most builds are.
     # A shape built of solids is a compound of them, one or many, so it is
-    # rebuilt as one: written, it is then the file its build wrote.
+    # rebuilt as one: written, it is then the model its build wrote.
     bare = not name and len(nodes) == 1 and nodes[0].name == unnamed(0)
     if (name or bare) and not any(node.path for node in nodes):
         whole = Compound([node.placed for node in nodes])

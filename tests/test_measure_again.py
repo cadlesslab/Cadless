@@ -241,7 +241,9 @@ result = Box(1, 2, 3)
 
 
 @pytest.mark.parametrize("script", [_BOX, _BRICK], ids=["unnamed", "named"])
-def test_a_build_of_one_solid_measured_again_writes_the_build_s_files(staging, built, script):
+def test_a_build_of_one_solid_measured_again_writes_the_build_s_nodes_and_products(
+    staging, built, script
+):
     # One part's kit could stand for a bare root holding it too, whose files
     # have a node and a product more.
     measured = _measure(staging, **_kit_of(script)).json()

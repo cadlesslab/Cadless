@@ -223,11 +223,13 @@ class Settings(BaseSettings):
     # it likes, so without a bound one build could fill the data directory.
     worker_run_max_bytes: int = 1024 * 1024 * 1024
 
-    # The most solid bytes one measurement may send the worker. A request holds
-    # them many times over while it is read -- as base64, parsed, decoded and
-    # checked -- so the cap is set well below the memory below, for a
-    # measurement at it to decode with room left to measure: past it a request
-    # is refused, rather than ended for memory.
+    # The most solid bytes one measurement may send the worker: past it a
+    # request is refused before it is sent, and the worker reads no more of
+    # one than their base64 and a margin. It bounds the bytes a request holds
+    # while it is read, many times over as base64 and parsed, not what
+    # decoding and measuring them take: that goes by the solids' faces as
+    # much as by their bytes, so a valid solid under the cap can still need
+    # more than the memory below, and its measurement then ends for memory.
     worker_measure_max_bytes: int = 16 * 1024 * 1024
     # The memory a measurement may take past what the kernel it loads holds
     # already, and the measuring process is held to it: bytes that ask the
