@@ -215,14 +215,20 @@ API, in its container and with the whole data directory, so it does not hold
 
 **Measured again** (`measure_solids` → `POST /measure`). The seam through which a
 verdict that is to be stored is measured from its solids rather than taken from
-the build: the API sends each part's solid as bytes, the worker's child
-decodes them in a mode that runs no code, and measures and exports them through
-the same steps a build's result takes. The files come back through staging as a
-build's do, and the request is held to its order as a build's is. It runs only on
-a worker; with no worker address it answers unavailable. Solids past
+the build. The API sends the build's kit: each solid once as bytes, and each
+part's name, groups, colour and placement. The worker's child decodes them in a
+mode that runs no code, refuses a solid that is not closed and valid, and puts
+the parts together as the build had them, sharing a solid between the parts
+that place it. It then measures and exports them through the same steps a
+build's result takes, so the files written are the build's. The files come back
+through staging as a build's do, and the request is held to its order as a
+build's is. It runs only on a worker; with no worker address, or a worker of a
+release without the route, it answers unavailable. Solids past
 `worker_measure_max_bytes` are refused before they are sent, and the worker
-refuses a request that large having read no more of it than the cap allows,
-as base64 with a margin for the rest.
+refuses a request that large having read no more of it than the cap allows, as
+base64 with a margin for the rest. The child holds itself to
+`worker_measure_memory_bytes` past what the kernel holds once loaded, so bytes
+that ask the kernel for more end the measurement, not the worker.
 
 Each API process holds at most `worker_max_builds` builds with the worker at
 once (one unless set, `0` for no cap; a `unix:` worker address is held to

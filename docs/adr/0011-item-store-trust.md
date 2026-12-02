@@ -219,7 +219,14 @@ Every change that writes, imports into or serves the store keeps all four.
        configured, nothing is measured again.
      - The API sends it the solid's bytes from the API's own copy, in the
        request, so the measuring side never mounts that copy. The solid travels
-       as OCCT's binary BREP. The child returns the verdict and the meshes it
+       as OCCT's binary BREP; a build of several parts travels as a kit, each
+       solid once with each part's groups, colour and placement, so the build's
+       tree, and which of its parts share a solid, is measured again whole. A
+       solid that is not closed and valid is refused, though its build kept
+       it: measured, it gives a volume of space it does not enclose. The scale
+       what is measured is reported at is the engine's own record of the
+       build's, never what a package says of itself, since a wrong one reports
+       a solid of another size. The child returns the verdict and the meshes it
        wrote from that same solid through a fresh staging directory, which the
        API takes by rule 1's single copy, and the API writes the motion file
        from that verdict, as it does for every build. The verdict and what is
