@@ -81,13 +81,47 @@ Exits non-zero on any failure.
 For a PoC, isolation is "good enough", not hardened: shared-kernel
 containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
+## Importing packages
+`POST /packages/import` runs every step of a package again on the build worker,
+one at a time, and keeps only what that rebuild writes and measures.
+
+- **Trusted callers only.** The route takes no credentials, and an import holds
+  the import gate, an admission place and the worker's build slot for as long
+  as its rebuild runs (see the budget below). Keep it reachable only by callers
+  you trust. Behind a proxy that times requests out sooner than that, run
+  imports off the request path instead of shortening them.
+- **Too large (413)**, refused before anything is built: more than 32 steps, or
+  a step whose code is past 1 MiB. Refused once a step is built: a step of more
+  than 64 parts, or a rebuild that, counted after each step, keeps more than
+  128 MiB or 2,000 files across the import. The refusal names the step.
+- **Time budget (413).** Each step runs on the bake clock, cut to what is left of
+  900 s for the whole import, and no step starts once the budget is spent. It is
+  checked between steps, and a step's clock bounds its run but not waiting for a
+  busy worker or taking its files back, so an import can end past 900 s by about
+  one step's clock.
+- **Refused (400):** a step that no longer builds, with the build's error less
+  this machine's data and staging paths. That includes a step whose result is a
+  sketch or anything else with no volume (`degenerate solid (volume <= 0)`). Also
+  a rebuilt item that would not load as the catalog loads it (`the rebuilt item
+  would not load: ...`), such as one whose motion does not play over the parts
+  the rebuild drew.
+- **Unavailable (503):** no `CADLESS_WORKER_URL`, which asking again does not
+  change; or a worker that could not take the build now, answered with a
+  `Retry-After`.
+- **Leftovers.** An import is built under `$CADLESS_DATA_DIR/.importing/` and
+  moved into place whole. One cut short — the process killed, the container
+  restarted — leaves its directory there, and each start removes those older
+  than an hour; a younger one may be another API process's import in progress.
+
 ## Upgrading
 
 ### Importing a package rebuilds it
 An import runs every step of a package again on the build worker and keeps only
-what that rebuild writes and measures. An engine with no `CADLESS_WORKER_URL`
-refuses imports. Items imported by an earlier release keep their package's files
-and sizes until they are imported again.
+what that rebuild writes and measures ([Importing packages](#importing-packages)).
+An engine with no `CADLESS_WORKER_URL` refuses imports, and a package past the
+import's limits is refused where it used to be imported. Items imported by an
+earlier release keep their package's files and sizes until they are imported
+again.
 
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:

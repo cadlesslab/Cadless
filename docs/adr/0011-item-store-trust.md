@@ -12,10 +12,11 @@ leaves a build that port.
 The package import holds rule 2 for the package format that exists today, whose
 steps are whole scripts with no per-part recipe and no poses, all but its limit
 on starving other builds and the toolchain its keys name. It rebuilds every step
-on the worker, one at a time, under a cap on steps and a time budget for the
-whole import, keeps only what that rebuild wrote and measured, keys each step
-from its script with this engine's toolchain, which is the worker's only where
-both are built from one tree, and refuses a package when there is no worker. On
+on the worker, one at a time, under caps on its steps, their code, their parts
+and what it keeps, and a time budget for the whole import, keeps only what that
+rebuild wrote and measured, keys each step from its script with this engine's
+toolchain, which is the worker's only where both are built from one tree, and
+refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
