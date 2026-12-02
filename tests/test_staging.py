@@ -68,6 +68,11 @@ def test_names_a_build_does_not_write_are_left(run):
         ("leaf_x.brep", False),
         ("leaf_1.stl", False),
         ("leaf_1", False),
+        ("lod1.glb", True),
+        ("lod2.glb", True),
+        ("lod3.glb", False),
+        ("lod01.glb", False),
+        ("lod1.stl", False),
         ("model.brep", False),
         ("model_p.stl", False),
         ("model_p007.stl", False),
@@ -200,7 +205,7 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
     run_dir, dest = run
     dest.mkdir()
     earlier = ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step")
-    for name in (*earlier, "solid.brep", "leaf_0.brep", "leaf_07.brep"):
+    for name in (*earlier, "solid.brep", "leaf_0.brep", "leaf_07.brep", "lod1.glb", "lod2.glb"):
         _write(dest / name, b"earlier")
     for name in ("assembly.json", "guide_f0.png"):
         _write(dest / name, b"the api's own")

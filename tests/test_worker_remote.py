@@ -1501,3 +1501,23 @@ def test_an_exchange_over_a_socket_leaves_no_cut_off_waiting_once_it_ends(socket
     while _cutoffs_waiting() and time.monotonic() < gone_by:
         time.sleep(0.05)
     assert _cutoffs_waiting() == []
+
+
+def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tmp_path):
+    levels = [{"level": n, "file": name} for n, name in enumerate(("model.glb", "lod1.glb"))]
+    _worker_writing(monkeypatch, {}, reply={"levels": levels})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.levels == levels
+
+
+@pytest.mark.parametrize(
+    "said", ["lod1.glb", [1, 2], {"level": 0}], ids=["text", "numbers", "a-record"]
+)
+def test_levels_that_are_not_a_list_of_records_are_read_as_none(monkeypatch, tmp_path, said):
+    _worker_writing(monkeypatch, {}, reply={"levels": said})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.levels is None

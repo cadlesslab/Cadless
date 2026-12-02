@@ -321,8 +321,12 @@ def _finish(
     kinds,
     wall_secs: float,
     keeps_solid: bool,
+    levels: bool = False,
 ) -> int:
     """Measure, export and report ``result``: what every run does once it has a shape.
+
+    ``levels`` writes the coarser meshes of the one part beside its glb once
+    every other file is written, and reports them as ``levels``.
 
     One function for a build and for a measurement made again, so a verdict made
     again is made exactly as the build's was. ``export_scale`` scales the parts
@@ -388,7 +392,7 @@ def _finish(
             from pathlib import Path  # noqa: PLC0415 - lazy, as below
 
             from cadless import exporters  # lazy: only when export requested
-            from cadless.artifact_kinds import SOLID_FILE  # noqa: PLC0415 - lazy, as above
+            from cadless.artifact_kinds import LEVEL_FILES, SOLID_FILE  # noqa: PLC0415 - lazy
 
             # The solid a build of one part made, for the solid store, which
             # files it under the script's key: so it is the shape as the build
@@ -459,6 +463,16 @@ def _finish(
                 whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
+            # Cleared whatever was asked, as every file here is, so a run that
+            # writes none never leaves an earlier one's to be read as its own.
+            for name in LEVEL_FILES:
+                stale = Path(export_dir) / name
+                if stale.is_symlink() or stale.exists():
+                    stale.unlink()
+            # From the very part just measured and written as the glb, so the
+            # meshes stored with a solid are of the solid its verdict is of.
+            if levels:
+                summary["levels"] = exporters.export_levels(parts[0], export_dir)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1
@@ -554,21 +568,24 @@ def _limit_memory(budget: int) -> None:
 def measure(argv: list[str]) -> int:
     """Measure and export the kit a caller sends.
 
-    ``--measure kit export_dir scale memory wall check kinds``. The verdict that
-    enters the store is measured again here, from the solids the caller sends
-    rather than the process that built them (ADR-0011 rule 3). Nothing in this
-    mode runs code: the kit is decoded and put together as its build had it,
-    then put through the measurement and export a build's result goes through.
-    The solids arrive in millimetres; ``scale`` is the build's, so what is
-    reported in its units is reported in them again. ``memory`` is the data the
-    work may take past what is loaded before it starts, and nothing sent -- the
-    kit, the check asked -- is read before the process is held to it.
+    ``--measure kit export_dir scale memory levels wall check kinds``. The
+    verdict that enters the store is measured again here, from the solids the
+    caller sends rather than the process that built them (ADR-0011 rule 3).
+    Nothing in this mode runs code: the kit is decoded and put together as its
+    build had it, then put through the measurement and export a build's result
+    goes through. The solids arrive in millimetres; ``scale`` is the build's, so
+    what is reported in its units is reported in them again. ``memory`` is the
+    data the work may take past what is loaded before it starts, and nothing
+    sent -- the kit, the check asked -- is read before the process is held to it.
+    ``levels`` reads ``levels`` where the coarser meshes of a stored solid are
+    asked for beside its glb, and is empty where they are not.
     """
     parts_file = argv[2]
     export_dir = argv[3] if len(argv) > 3 and argv[3] else None
     scale = float(argv[4]) if len(argv) > 4 and argv[4] else 1.0
     memory = int(argv[5]) if len(argv) > 5 and argv[5] else 0
-    wall_secs = float(argv[6]) if len(argv) > 6 and argv[6] else 0.0
+    levels = len(argv) > 6 and argv[6] == "levels"
+    wall_secs = float(argv[7]) if len(argv) > 7 and argv[7] else 0.0
     if not math.isfinite(scale) or scale <= 0:
         _emit({"ok": False, "error": f"scale {argv[4]!r} is not a positive finite number"})
         return 1
@@ -610,16 +627,25 @@ def measure(argv: list[str]) -> int:
         _emit({"ok": False, "error": f"a measurement's memory cannot be limited: {unset}"})
         return 1
     try:
-        asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
+        asked = _asked(argv[8] if len(argv) > 8 else "", argv[9] if len(argv) > 9 else "")
     except MemoryError:
         _emit({"ok": False, "error": "the check asked needs more memory than a measurement has"})
         return 1
     if asked is None:
         return 1
     request, kinds = asked
+    # The levels are cut beside the glb a stored solid is written as, so a
+    # request that writes none has nothing to put them beside.
+    if levels and (export_dir is None or (kinds is not None and "glb" not in kinds)):
+        _emit({"ok": False, "error": "levels are written beside a glb, and none is written"})
+        return 1
     try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
             kit = json.load(fh)
+        # A stored solid is one part's: the levels describe one solid, not a build.
+        if levels and len(kit["parts"]) != 1:
+            _emit({"ok": False, "error": "levels are made of one part's solid, not of a build"})
+            return 1
         solids = kit["solids"]
         if not isinstance(solids, list) or not all(isinstance(data, str) for data in solids):
             raise ValueError("the solids are not each a solid's bytes in base64")
@@ -645,6 +671,7 @@ def measure(argv: list[str]) -> int:
         kinds=kinds,
         wall_secs=wall_secs,
         keeps_solid=False,
+        levels=levels,
     )
 
 

@@ -111,6 +111,12 @@ class ExecResult:
     # placed as seven numbers. The api's own reading of the closure, never
     # read from a worker.
     instances: list[dict] | None = None
+    # A measurement asked for a stored solid's meshes only, ``None`` for any
+    # other: per level, finest first, ``{"level", "file", "linear", "angular",
+    # "triangles", "mesher"}``, each file by its name in the export directory
+    # rather than by a path, so nothing here moves it. Read as the worker sent
+    # it; the store holds each level to what it stores.
+    levels: list[dict] | None = None
 
 
 def _repair_context_from_payload(
@@ -180,7 +186,15 @@ def _read_result(
         assembly_glb_path=_text(payload.get("assembly_glb_path")),
         assembly_step_path=_text(payload.get("assembly_step_path")),
         solids=_leaves_reported(payload.get("solids")) if leaves else None,
+        levels=_records(payload.get("levels")),
     )
+
+
+def _records(value: object) -> list[dict] | None:
+    """``value`` where it is a list of records, ``None`` where it is anything else."""
+    if isinstance(value, list) and all(isinstance(entry, dict) for entry in value):
+        return value
+    return None
 
 
 #: A leaf key as the engine writes one: sha256, in lowercase hex.
@@ -372,6 +386,7 @@ def measure_solids(
     check: CheckRequest | dict | None = None,
     kinds: list[str] | tuple[str, ...] | None = None,
     config: Settings | None = None,
+    levels: bool = False,
 ) -> ExecResult:
     """Measure a build's parts again on the worker, where no item script runs (ADR-0011 rule 3).
 
@@ -387,6 +402,11 @@ def measure_solids(
     scale from anywhere else reports a solid of another size. ``check`` and
     ``kinds`` are read as :func:`run_code` reads them, and a check request is
     held to its order the same way.
+
+    ``levels`` asks for a stored solid's coarser meshes beside its ``model.glb``,
+    described in :attr:`ExecResult.levels`: only of a kit of one part, written
+    as a glb into ``export_dir``. Sent only where asked, so a request that asks
+    for none reads as one always has.
 
     Only ever on a worker: with no worker address it answers unavailable rather
     than measure beside the API, which the rule forbids.
@@ -414,6 +434,8 @@ def measure_solids(
         "parts": kit["parts"],
         "scale": scale,
     }
+    if levels:
+        body["levels"] = True
     wall = cfg.assembly_exec_timeout_secs
     return _held_to_its_order(
         _delegate("/measure", _asked_of(body, check, kinds), export_dir, cfg, wall), check
@@ -465,12 +487,14 @@ def measure_locally(
     check,
     kinds,
     config: Settings,
+    levels: bool = False,
 ) -> ExecResult:
     """Measure the kit a measurement request sent, in a child of this process.
 
     ``kit`` as :func:`measure_solids` sends it, ``{"name", "solids", "parts"}``
     with each solid's bytes in base64, handed to the child unopened. The child
-    runs no code; it decodes, puts the parts together, measures and exports.
+    runs no code; it decodes, puts the parts together, measures and exports,
+    and writes the coarser meshes too where ``levels`` asks for them.
 
     Raises ``RuntimeError`` where ``config`` names a worker, as the API's
     settings do: the API never measures (ADR-0011 rule 3), it asks
@@ -496,6 +520,7 @@ def measure_locally(
                     export_dir or "",
                     str(scale),
                     str(config.worker_measure_memory_bytes),
+                    "levels" if levels else "",
                 ],
                 wall=wall,
                 check=check,
