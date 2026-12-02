@@ -23,7 +23,7 @@ import logging
 import math
 import shutil
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1929,16 +1929,7 @@ class Store:
         or a replacement do not describe files that are gone.
         """
         async with self._connect() as db:
-            await db.execute(
-                "INSERT OR IGNORE INTO nodes (key, kind, doc_json, recipe, params_json, created_at)"
-                " VALUES (?, 'solid', ?, ?, ?, ?)",
-                (key, json.dumps(doc, sort_keys=True), recipe, json.dumps(params), _now()),
-            )
-            await db.execute("DELETE FROM blobs WHERE key = ?", (key,))
-            await db.executemany(
-                "INSERT INTO blobs (key, kind, lod, path, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)",
-                [(key, b.kind, b.lod, b.path, b.bytes, b.sha256) for b in blobs],
-            )
+            await _write_solid_rows(db, key, doc=doc, recipe=recipe, params=params, blobs=blobs)
             await db.commit()
 
     async def get_node(self, key: str) -> StoredNode | None:
@@ -1996,15 +1987,22 @@ class Store:
             ).fetchall()
         return [r["owner"] for r in rows]
 
-    async def forget_node(self, key: str, *, then: Callable[[], object] | None = None) -> bool:
+    async def forget_node(
+        self, key: str, *, then: Callable[[], Awaitable[object]] | None = None
+    ) -> bool:
         """Remove the rows of ``key``: the node, its files, its holders and its members.
 
-        ``then`` runs once the rows are removed and before that is committed, in
-        the one write transaction, so where it raises nothing is removed. Returns
-        whether there was a node. Raises :class:`NodeInUse`, with nothing removed
-        and ``then`` not run, where ``key`` is a member of another node: an item
-        cannot lose a member it is keyed by. Checked in that same transaction, so
-        no member is added between the check and the removal.
+        ``then`` is awaited once the rows are removed and before that is
+        committed, in the one write transaction, so where it raises nothing is
+        removed. Returns whether there was a node. Raises :class:`NodeInUse`,
+        with nothing removed and ``then`` not run, where ``key`` is a member of
+        another node: an item cannot lose a member it is keyed by. Checked in
+        that same transaction, so no member is added between the check and the
+        removal.
+
+        The connection, and with it the write lock, is held until ``then``
+        returns, cancelled or not; ``then`` therefore returns only once it no
+        longer acts, waiting out any thread it runs.
         """
         # Uncommitted when the connection closes on a raise, so rolled back.
         async with self._connect() as db:
@@ -2012,25 +2010,40 @@ class Store:
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
             if then is not None:
-                await asyncio.to_thread(then)
+                await then()
             await db.commit()
         return cursor.rowcount > 0
 
-    async def replace_node_files[T](self, key: str, *, then: Callable[[], T]) -> T:
-        """Run ``then``, which replaces the files of ``key``, and return what it returns.
+    async def replace_solid_node(
+        self,
+        key: str,
+        *,
+        doc: Mapping[str, Any],
+        recipe: str,
+        params: Mapping[str, Any],
+        then: Callable[[], Awaitable[Sequence[Blob]]],
+    ) -> None:
+        """Replace the files of the solid ``key`` by awaiting ``then``, and record them.
 
-        Run inside one write transaction that first finds ``key`` a member of no
-        other node, so no member is added between the check and the replacement;
-        nothing is written in it. Raises :class:`NodeInUse`, with ``then`` not
-        run, where ``key`` is a member: an item is keyed by its members' solids,
-        so one is never changed under it.
+        In one write transaction: ``key`` is first found a member of no other
+        node, then ``then`` replaces the files and returns their blob rows, which
+        are recorded as :meth:`record_solid_node` records them, and only then is
+        it committed. So no member is added between the check and the
+        replacement, and the rows change with the files. Raises
+        :class:`NodeInUse`, with ``then`` not run, where ``key`` is a member: an
+        item is keyed by its members' solids, so one is never changed under it.
+
+        The transaction holds the database's write lock, so ``then`` is to do no
+        more than the swap itself. The connection, and the lock, is held until
+        ``then`` returns, cancelled or not; ``then`` therefore returns only once
+        it no longer acts, waiting out any thread it runs.
         """
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             await _refuse_a_member(db, key)
-            done = await asyncio.to_thread(then)
+            blobs = await then()
+            await _write_solid_rows(db, key, doc=doc, recipe=recipe, params=params, blobs=blobs)
             await db.commit()
-        return done
 
     # ---- housekeeping ---------------------------------------
     async def sweep_orphans(
@@ -2116,6 +2129,28 @@ class _ConfiguredConnection:
 
     async def __aexit__(self, *exc):
         await self._db.close()
+
+
+async def _write_solid_rows(
+    db: aiosqlite.Connection,
+    key: str,
+    *,
+    doc: Mapping[str, Any],
+    recipe: str,
+    params: Mapping[str, Any],
+    blobs: Sequence[Blob],
+) -> None:
+    """Write the node of the solid ``key``, unless it is there, and make its blob rows ``blobs``."""
+    await db.execute(
+        "INSERT OR IGNORE INTO nodes (key, kind, doc_json, recipe, params_json, created_at)"
+        " VALUES (?, 'solid', ?, ?, ?, ?)",
+        (key, json.dumps(doc, sort_keys=True), recipe, json.dumps(params), _now()),
+    )
+    await db.execute("DELETE FROM blobs WHERE key = ?", (key,))
+    await db.executemany(
+        "INSERT INTO blobs (key, kind, lod, path, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)",
+        [(key, b.kind, b.lod, b.path, b.bytes, b.sha256) for b in blobs],
+    )
 
 
 async def _refuse_a_member(db: aiosqlite.Connection, key: str) -> None:

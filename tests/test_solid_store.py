@@ -18,6 +18,7 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
+import cadless.store
 from cadless import solid_store
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import SolidRefused, SolidStore, retire_solid, store_solid
@@ -224,11 +225,20 @@ def _out_through_dot_dot(tmp_path):
     return _in_staging(tmp_path) / ".." / ".." / "copy"
 
 
+def _at_a_link_in_it_from_a_link_outside(tmp_path):
+    # The outer link is written outside staging; the one it points at, by the build.
+    builds = _out_through_a_link_in_staging(tmp_path).parent
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "at-builds-link").symlink_to(builds)
+    return tmp_path / "api" / "at-builds-link" / "p1"
+
+
 _STAGED_WAYS = {
     "in staging": _in_staging,
     "through a link to it": _through_a_link_to_staging,
     "out through a link in it": _out_through_a_link_in_staging,
     "out through '..'": _out_through_dot_dot,
+    "at a link in it, from a link outside": _at_a_link_in_it_from_a_link_outside,
 }
 
 
@@ -243,6 +253,13 @@ def test_a_source_whose_way_passes_through_staging_is_refused_not_read(solids, t
     assert _left_incoming(solids) == []
 
 
+def test_a_relative_source_in_staging_is_refused(solids, tmp_path, monkeypatch):
+    monkeypatch.chdir(_in_staging(tmp_path).parent)
+
+    with pytest.raises(SolidRefused, match="the worker's staging"):
+        _put(solids, Path("run"))
+
+
 def test_a_source_in_staging_configured_through_a_link_is_refused(tmp_path):
     data = tmp_path / "data"
     (data / "worker-staging").mkdir(parents=True)
@@ -253,11 +270,14 @@ def test_a_source_in_staging_configured_through_a_link_is_refused(tmp_path):
         _put(solids, _in_staging(tmp_path))
 
 
-def test_a_source_that_cannot_be_resolved_is_refused(solids, tmp_path):
-    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+@pytest.mark.parametrize("way", ["through a link loop", "through a name not there"])
+def test_a_source_that_cannot_be_resolved_is_refused(solids, tmp_path, way):
+    if way == "through a link loop":
+        (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    hop = "loop" if way == "through a link loop" else "gone"
 
     with pytest.raises(SolidRefused, match="could not be resolved"):
-        _put(solids, tmp_path / "loop" / "s")
+        _put(solids, tmp_path / hop / "s")
 
 
 def test_a_source_re_pointed_into_staging_as_it_is_opened_is_refused(solids, tmp_path, monkeypatch):
@@ -531,10 +551,58 @@ def test_an_entry_another_put_placed_while_the_damaged_one_was_set_aside_stands(
 
     monkeypatch.setattr(solids, "_take_away", then_another_put)
 
-    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+    stored = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     (blob,) = asyncio.run(store.get_node(KEY)).blobs
     assert (solids.root / blob.path).read_bytes() == b"placed meanwhile"
+    assert blob.sha256 == hashlib.sha256(b"placed meanwhile").hexdigest()
+    assert not stored.created
+
+
+def test_an_entry_another_put_placed_after_the_damage_was_found_is_not_set_aside(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    kept, met = solid_store._kept, []
+
+    def then_retired_and_put_again(entry, key):
+        try:
+            return kept(entry, key)
+        except solid_store.EntryDamaged:
+            if not met:  # a direct retirement and put, which take no lock
+                met.append(key)
+                solids.retire(key)
+                _put(solids, _source(tmp_path / "c", {"solid.brep": b"placed meanwhile"}))
+            raise
+
+    monkeypatch.setattr(solid_store, "_kept", then_retired_and_put_again)
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"placed meanwhile"
+
+
+def test_other_writers_are_not_kept_waiting_while_a_replacement_copies(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    copy, written = solid_store.staging.copy_file, []
+
+    def another_write_meanwhile(held, name, dest, cap):
+        try:
+            asyncio.run(store.create_project("someone else's"))
+            written.append(True)
+        except sqlite3.OperationalError:
+            written.append(False)
+        return copy(held, name, dest, cap)
+
+    monkeypatch.setattr(solid_store.staging, "copy_file", another_write_meanwhile)
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert written and all(written)
 
 
 def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_path):
@@ -763,10 +831,12 @@ def test_the_key_s_lock_outlasts_a_task_cancelled_outright_while_its_thread_writ
         for task in asyncio.all_tasks():  # as a loop shutting down does
             if task is not asyncio.current_task():
                 task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await writer
+        # Ended, or waiting for its thread: either way the lock is asked of now.
+        await asyncio.wait({writer}, timeout=0.2)
         free_while_writing = _lock_is_free(solids)
         written.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
         return free_while_writing
 
     assert not asyncio.run(go())
@@ -986,15 +1056,13 @@ def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, m
 
 @pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
 def test_an_entry_replacing_a_damaged_one_is_flushed_around_its_rename(
-    solids, tmp_path, monkeypatch
+    store, solids, tmp_path, monkeypatch
 ):
-    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     _cut_short(solids.entry(KEY))
     events = _flushes(monkeypatch)
 
-    solids._put(
-        _source(tmp_path / "b", {"solid.brep": b"second"}), KEY, TOOLCHAIN, replace_damaged=True
-    )
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     incoming, before, after = _around_the_rename_into_place(events)
     assert {incoming, f"{incoming}/solid.brep", f"{incoming}/meta.json"} <= before
@@ -1156,6 +1224,23 @@ async def _member_of(store, parent, child):
         await db.commit()
 
 
+def test_no_item_is_keyed_by_a_solid_between_the_check_and_its_retirement(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    refuse, added = cadless.store._refuse_a_member, []
+
+    async def then_an_item_stored(db, key):
+        await refuse(db, key)
+        added.append(_an_item_keyed_by_it_is_stored_now(store.db_path))
+
+    monkeypatch.setattr(cadless.store, "_refuse_a_member", then_an_item_stored)
+
+    asyncio.run(retire_solid(store, solids, KEY))
+
+    assert added == [False]
+
+
 def test_a_solid_an_item_is_keyed_by_is_not_retired(store, solids, tmp_path):
     _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
     asyncio.run(_member_of(store, "c" * 64, KEY))
@@ -1180,6 +1265,7 @@ def test_a_damaged_entry_an_item_is_keyed_by_is_refused_not_replaced(store, soli
         _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"fi"
+    assert _left_incoming(solids) == []
 
 
 def test_a_damaged_entry_an_item_is_keyed_by_is_logged(store, solids, tmp_path, caplog):
@@ -1195,33 +1281,68 @@ def test_a_damaged_entry_an_item_is_keyed_by_is_logged(store, solids, tmp_path, 
     assert said and f"the entry stored under {KEY} is damaged" in said[0]
 
 
+def _an_item_keyed_by_it_is_stored_now(db_path):
+    """Whether another connection adds an item keyed by the solid, without waiting."""
+    other = sqlite3.connect(db_path, timeout=0.05)
+    try:
+        other.execute(
+            "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
+            " VALUES (?, 'leg', ?, '[]')",
+            ("c" * 64, KEY),
+        )
+        other.commit()
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        other.close()
+
+
 def test_no_item_is_keyed_by_a_solid_while_it_is_replaced(store, solids, tmp_path, monkeypatch):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     _cut_short(solids.entry(KEY))
-    put, added = solids._put, []
+    take_away, added = solids._take_away, []
 
-    def an_item_stored_meanwhile(*args, replace_damaged=False):
-        if replace_damaged:
-            other = sqlite3.connect(store.db_path, timeout=0.05)
-            try:
-                other.execute(
-                    "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
-                    " VALUES (?, 'leg', ?, '[]')",
-                    ("c" * 64, KEY),
-                )
-                other.commit()
-                added.append(True)
-            except sqlite3.OperationalError:
-                added.append(False)
-            finally:
-                other.close()
-        return put(*args, replace_damaged=replace_damaged)
+    def an_item_stored_as_it_is_set_aside(key):
+        added.append(_an_item_keyed_by_it_is_stored_now(store.db_path))
+        return take_away(key)
 
-    monkeypatch.setattr(solids, "_put", an_item_stored_meanwhile)
+    monkeypatch.setattr(solids, "_take_away", an_item_stored_as_it_is_set_aside)
 
     _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     assert added == [False]
+
+
+@pytest.mark.parametrize("write", ["replace", "retire"])
+def test_no_item_is_keyed_by_a_solid_while_a_write_cancelled_outright_still_acts_on_it(
+    store, solids, tmp_path, monkeypatch, write
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    if write == "replace":
+        _cut_short(solids.entry(KEY))
+    taking, taken = _slowed(solids, monkeypatch, "_take_away")
+
+    def work():
+        if write == "retire":
+            return retire_solid(store, solids, KEY)
+        second = _source(tmp_path / "b", {"solid.brep": b"second"})
+        return store_solid(store, solids, second, recipe=BOX, params=PARAMS, types=TYPES)
+
+    async def go():
+        writer = asyncio.create_task(work())
+        await asyncio.to_thread(taking.wait, 5)
+        for task in asyncio.all_tasks():  # as a loop shutting down does
+            if task is not asyncio.current_task():
+                task.cancel()
+        await asyncio.wait({writer}, timeout=0.2)
+        added = _an_item_keyed_by_it_is_stored_now(store.db_path)
+        taken.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await writer
+        return added
+
+    assert asyncio.run(go()) is False
 
 
 def test_a_node_is_held_and_let_go_by_its_owners(store, solids, tmp_path):

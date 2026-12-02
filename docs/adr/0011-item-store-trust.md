@@ -36,12 +36,11 @@ stored item is keyed by it, when the store is refused and the item has to be
 retired first, as for a retirement. A record that is gone, a directory, a link
 or unparsable is damage; one that fails to be read otherwise fails the store
 and replaces nothing. It takes files as rule 1 takes them out of staging, but
-only from the API's own copy: a source any leading part of whose path, as
-given, resolves into staging is refused. A link outside staging that leads into
-it and out again is not seen. It refuses a root that overlaps staging. Whether
-the solid is the recipe's is the caller's word. Nothing writes it yet, so no
-rule is held through it; the stages that compose builds into it bring it under
-rules 2 and 3.
+only from the API's own copy: a source whose path, followed link by link,
+passes through staging is refused, as is one it cannot follow. It refuses a
+root that overlaps staging. Whether the solid is the recipe's is the caller's
+word. Nothing writes it yet, so no rule is held through it; the stages that
+compose builds into it bring it under rules 2 and 3.
 
 Rule 3's measurement exists, but nothing stores a verdict through it yet, the
 import included: the motion an import keeps is measured by the process that ran
