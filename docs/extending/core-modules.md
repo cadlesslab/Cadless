@@ -176,10 +176,12 @@ is what it gives up.
 (`volume`, `bbox`, `part_count`, `manifold`, `min_wall_thickness`), the four
 artifact paths, and a `repair_context` the loop feeds back to the model.
 `volume` is every part's own, summed however deep its groups nest: parts that
-overlap count in each, not the space they fill together. build123d's own
-volume of a compound reads no deeper than the compounds directly in it, so it
-left out parts under groups, and a build and its measurement made again, which
-nest the same parts otherwise, disagreed.
+overlap count in each, not the space they fill together. A part is a solid, so
+a shell counts nothing -- a measurement made again from the build's kit has
+none to count -- and a build of shells alone is refused as no solid.
+build123d's own volume of a compound reads no deeper than the compounds
+directly in it, so it left out parts under groups, and a build and its
+measurement made again, which nest the same parts otherwise, disagreed.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:

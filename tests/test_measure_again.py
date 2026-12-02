@@ -331,12 +331,37 @@ def test_parts_under_no_group_count_each_whole_where_they_overlap(built):
     assert built(_OVERLAPPING).volume == pytest.approx(2 * 2 * 2 + 2 * 3 * 4, rel=1e-9)
 
 
-def test_a_closed_shell_counts_as_it_always_has():
-    from cadless._worker_child import _volume
+@pytest.mark.parametrize(
+    "shells",
+    ["Shell(Box(1, 2, 3).faces())", "Compound([Shell(Box(1, 2, 3).faces())])"],
+    ids=["bare", "in a compound"],
+)
+def test_a_build_of_closed_shells_alone_is_refused_as_no_solid(shells):
+    # A kit carries solids alone, so no measurement made again could give a
+    # shell's volume back: a build of nothing else is refused as the
+    # measurement would refuse it.
+    res = run_code(f"from build123d import *\nresult = {shells}\n", config=Settings(worker_url=""))
 
-    beside = Compound([Shell(Box(1, 2, 3).faces()), Pos(5, 0, 0) * Box(1, 1, 1)])
+    assert not res.ok
+    assert res.error.startswith("degenerate solid"), res.error
 
-    assert _volume(beside) == pytest.approx(1 * 2 * 3 + 1, rel=1e-9)
+
+#: A closed shell two groups down, beside a box: the kit carries the box alone.
+_SHELL_BESIDE = """
+from build123d import *
+shell = Shell(Box(1, 2, 3).faces())
+box = Pos(5, 0, 0) * Box(1, 1, 1)
+inner = Compound(children=[Compound([shell])])
+result = Compound(children=[box, Compound(children=[inner])])
+"""
+
+
+@_measures
+def test_a_build_holding_a_closed_shell_measures_again_as_it_built(staging, built):
+    measured = _measure(staging, **_kit_of(_SHELL_BESIDE), kinds=["step"]).json()
+
+    assert measured["ok"], measured["error"]
+    assert measured["volume"] == pytest.approx(built(_SHELL_BESIDE).volume, rel=1e-6)
 
 
 def test_a_request_that_does_not_read_is_refused_without_what_it_sent(staging):
