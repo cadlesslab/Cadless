@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.6.1...frontend-v1.7.0) (2026-12-03)
+
+
+### Features
+
+* serve an item imported before rebuilds only as an unverified preview ([#139](https://github.com/cadlesslab/Cadless/issues/139)) ([e11f11e](https://github.com/cadlesslab/Cadless/commit/e11f11ee7649158901db0202ac8a1653074fe671))
+
 ## [1.6.1](https://github.com/cadlesslab/Cadless/compare/frontend-v1.6.0...frontend-v1.6.1) (2026-12-01)
 
 
