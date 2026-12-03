@@ -47,16 +47,28 @@ not stored. A test holds every solid the bundled catalog builds at its default
 params to measuring as it was built, both as the worker measures the kit the
 store sends, run in the test's process, and as read back from the store. Its
 first writer is a version saved from a build of one part, by generation, a chat
-tool or a change of params: the solid that build wrote on the worker is stored
-alone, unscaled and measured in its own units, under the key of the version's
-script with its params typed as their literals are written, and the version
-holds the node and records its key as its root. A build of several parts is not
-stored, having no key for each part, nor is a script no key names; with no
-worker nothing is stored, and a version whose solid is not stored keeps no root
-and is otherwise as before. So a one-part build is under rule 2, with the
-import's caveat on the toolchain its key names, and under rule 3's scale; meshes
-written from the solid measured rather than the build's are still to come, and a
-version that goes does not yet let go of the node it held.
+tool or a change of params, once the route that saved it has answered: the
+solid that build wrote on the worker is stored alone, unscaled and measured in
+its own units, under the key of the version's script with its params typed as
+their literals are written, and the version holds the node and records its key
+as its root. A build that is not one solid alone is not stored: one of several
+parts has no key for each part, and a solid beside other geometry is not the
+build. Nor is a script no key names; with no worker nothing is stored, and a
+version whose solid is not stored keeps no root and is otherwise as before. A
+deleted project's versions let go of the nodes they held, and deleting it from
+its route retires each of those nodes that nothing holds or is keyed by any
+longer; so is a solid stored for a version whose project was deleted while it
+was being stored. So a one-part build is under rule 2, with the import's caveat
+on the toolchain its key names, and under rule 3's scale; meshes written from
+the solid measured rather than the build's are still to come.
+
+These writers are ordinary user builds, so they fill the store every build
+shares, and the first writer of a key wins. A script that gets past the first
+sandbox layer can therefore plant the solid that every later build of the same
+recipe resolves to, the catalog's code included, and it is kept for as long as
+any version holds it, the planting one among them. That is not covered yet.
+Scoping roots to their owner, or letting only trusted builds write shared
+entries, would close it.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a
