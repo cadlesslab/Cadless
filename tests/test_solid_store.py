@@ -747,6 +747,28 @@ def test_an_entry_found_sound_and_retired_before_the_put_is_done_is_not_replaced
     assert _left_incoming(solids) == []
 
 
+def test_a_copy_that_lost_its_place_to_an_entry_retired_since_is_put_in_place(
+    store, solids, tmp_path, monkeypatch
+):
+    placed, lost = solid_store._placed, []
+
+    def lost_once(incoming, final):
+        # As if another put had placed an entry first, retired by the time it is
+        # looked for: nothing stands, yet this put made a copy to put there.
+        if not lost:
+            lost.append(final)
+            return False
+        return placed(incoming, final)
+
+    monkeypatch.setattr(solid_store, "_placed", lost_once)
+
+    stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    assert lost
+    assert stored.created
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"built"
+
+
 def test_other_writers_are_not_kept_waiting_while_a_replacement_copies(
     store, solids, tmp_path, monkeypatch
 ):
