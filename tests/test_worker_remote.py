@@ -583,14 +583,18 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
     assert res.parts == parts
 
 
-def _closure(tmp_path):
-    """A closure's kit of one stored solid, sent to the worker's items route."""
-    build = {
-        "name": "",
+def _closure_named(length):
+    """A closure's kit of one stored solid, named by ``length`` characters."""
+    return {
+        "name": "x" * length,
         "solids": [{"key": "c" * 64, "brep": "YnJlcA=="}],
         "parts": [{"name": "a", "solid": 0, "location": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}],
     }
-    return worker.run_items(build, export_dir=str(tmp_path / "run"), config=_remote())
+
+
+def _closure(tmp_path):
+    """A closure's kit of one stored solid, sent to the worker's items route."""
+    return worker.run_items(_closure_named(0), export_dir=str(tmp_path / "run"), config=_remote())
 
 
 @pytest.mark.parametrize("ok", [True, False], ids=["built", "failed"])
@@ -656,6 +660,39 @@ def test_a_measurement_past_what_the_worker_reads_is_refused_with_nothing_sent(
 
     assert not res.ok and not res.unavailable
     assert res.error.startswith("the request is ")
+    assert not sent
+
+
+def test_a_request_past_what_the_worker_reads_waits_for_no_slot(monkeypatch, tmp_path):
+    # Refused however long it waited: waiting out the slot, it read as a busy worker.
+    monkeypatch.setattr(worker, "_SLOTS", {})
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000, "worker_max_builds": 1})
+    taken = worker._slots(1)
+    taken.acquire()
+    try:
+        res = worker.run_items(
+            _closure_named(3_000_000), export_dir=str(tmp_path / "run"), config=cfg, wall=0.5
+        )
+    finally:
+        taken.release()
+
+    assert not res.ok and not res.unavailable and not res.busy
+    assert res.error.startswith("the request is ")
+
+
+def test_a_request_its_directory_takes_past_what_the_worker_reads_is_refused_unsent(
+    monkeypatch, tmp_path
+):
+    sent = {}
+    _worker_writing(monkeypatch, {}, sent=sent)
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000})
+    # Exactly at the cap with no directory named, so past it once one is.
+    bare = len(worker._request(_closure_named(0), None, 30.0))
+    build = _closure_named(worker.solids_request_cap(cfg) - bare)
+
+    res = worker.run_items(build, export_dir=str(tmp_path / "run"), config=cfg, wall=30.0)
+
+    assert not res.ok and res.error.startswith("the request is ")
     assert not sent
 
 

@@ -863,7 +863,16 @@ def _delegate(
     whose budget could bound it instead. A worker that answers it is running
     another build is asked again within that same wait, since a worker runs one
     build at a time whatever the cap here says.
+
+    A request to a route in :data:`SOLIDS_ROUTES` already larger than the
+    worker reads, before its directory and clock are added, is refused without
+    waiting: it would be refused however long it waited, and a wait that ran
+    out would read as a busy worker.
     """
+    if route in SOLIDS_ROUTES:
+        refused = _too_large(len(_request(body, None, wall)), cfg)
+        if refused is not None:
+            return refused
     waits_until = time.monotonic() + wall
     # A socket names one worker, which runs one build at a time: a second request
     # sent while one runs could only be answered by something a build left at
@@ -918,7 +927,9 @@ def _run_remote(
 
     A request to a route in :data:`SOLIDS_ROUTES` larger than the worker reads
     of one, :func:`solids_request_cap`, is refused with nothing sent: sent, the
-    worker would cut it off unread, which reads as no worker at all.
+    worker would cut it off unread, which reads as no worker at all. Measured
+    here as it is sent, this is what refuses one that only its directory and
+    clock take past the cap.
     """
     run_dir = None
     if export_dir:
@@ -930,12 +941,9 @@ def _run_remote(
             )
     try:
         payload = _request(body, run_dir, wall)
-        cap = solids_request_cap(cfg)
-        if route in SOLIDS_ROUTES and len(payload) > cap:
-            return ExecResult(
-                ok=False,
-                error=f"the request is {len(payload)} bytes, past the {cap} the worker reads",
-            )
+        refused = _too_large(len(payload), cfg) if route in SOLIDS_ROUTES else None
+        if refused is not None:
+            return refused
         while True:
             try:
                 result, answered = _ask_the_worker(route, payload, cfg, wall)
@@ -1117,6 +1125,16 @@ def _read_bounded(resp, deadline: float, most: int) -> bytes:
             raise _ReplyRefused(_PAST_THE_CLOCK)
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _too_large(size: int, cfg: Settings) -> ExecResult | None:
+    """The refusal of a request carrying solids of ``size`` bytes, or ``None`` where the worker reads it."""
+    cap = solids_request_cap(cfg)
+    if size <= cap:
+        return None
+    return ExecResult(
+        ok=False, error=f"the request is {size} bytes, past the {cap} the worker reads"
+    )
 
 
 def _request(body: dict, run_dir: Path | None, wall: float) -> bytes:
