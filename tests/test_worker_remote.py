@@ -1529,13 +1529,32 @@ def test_a_stored_solid_s_levels_are_asked_for_and_taken_out_of_staging(monkeypa
     }
 
 
+_ONE_SOLID = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+
+
 def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tmp_path):
     levels = [{"level": n, "file": name} for n, name in enumerate(("model.glb", "lod1.glb"))]
     _worker_writing(monkeypatch, {}, reply={"levels": levels})
 
-    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+    res = measure_solids(
+        _ONE_SOLID, export_dir=str(tmp_path / "run"), config=_remote(), levels=True
+    )
 
     assert res.levels == levels
+
+
+@pytest.mark.parametrize("route", ["run", "measure-not-asked"])
+def test_levels_any_other_reply_reports_are_not_read(monkeypatch, tmp_path, route):
+    # Only a measurement asked for its levels writes them; any other reply has none.
+    _worker_writing(monkeypatch, {}, reply={"levels": [{"level": 0, "file": "model.glb"}]})
+    out = str(tmp_path / "run")
+
+    if route == "run":
+        res = run_code("result = 1", export_dir=out, config=_remote())
+    else:
+        res = measure_solids(_ONE_SOLID, export_dir=out, config=_remote())
+
+    assert res.ok and res.levels is None
 
 
 @pytest.mark.parametrize(
@@ -1544,6 +1563,8 @@ def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tm
 def test_levels_that_are_not_a_list_of_records_are_read_as_none(monkeypatch, tmp_path, said):
     _worker_writing(monkeypatch, {}, reply={"levels": said})
 
-    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+    res = measure_solids(
+        _ONE_SOLID, export_dir=str(tmp_path / "run"), config=_remote(), levels=True
+    )
 
     assert res.levels is None

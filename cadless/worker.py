@@ -140,7 +140,11 @@ def _repair_context_from_payload(
 
 
 def _read_result(
-    payload: dict, repair_context: RepairContext | None, *, leaves: bool = False
+    payload: dict,
+    repair_context: RepairContext | None,
+    *,
+    leaves: bool = False,
+    levels: bool = True,
 ) -> ExecResult:
     """The result a child printed or the worker service sent, every field checked.
 
@@ -156,6 +160,8 @@ def _read_result(
 
     ``leaves`` reads what a closure's build says of its leaves, for the reply
     to a closure alone: a ``solids`` list any other build sends is not read.
+    ``levels`` reads the coarser meshes a measurement says it wrote; a reply to
+    any other route is not read for them.
     """
     if payload.get("ok") is not True:
         return ExecResult(
@@ -186,7 +192,7 @@ def _read_result(
         assembly_glb_path=_text(payload.get("assembly_glb_path")),
         assembly_step_path=_text(payload.get("assembly_step_path")),
         solids=_leaves_reported(payload.get("solids")) if leaves else None,
-        levels=_records(payload.get("levels")),
+        levels=_records(payload.get("levels")) if levels else None,
     )
 
 
@@ -437,9 +443,11 @@ def measure_solids(
     if levels:
         body["levels"] = True
     wall = cfg.assembly_exec_timeout_secs
-    return _held_to_its_order(
+    result = _held_to_its_order(
         _delegate("/measure", _asked_of(body, check, kinds), export_dir, cfg, wall), check
     )
+    # A measurement not asked for its levels has none, whatever its reply says.
+    return result if levels else replace(result, levels=None)
 
 
 def run_items(
@@ -1250,6 +1258,7 @@ def _exchanged(
         data,
         _repair_context_from_payload(rc, "last_traceback") if isinstance(rc, dict) else None,
         leaves=route == "/items",
+        levels=route == "/measure",
     )
     return result, True
 
