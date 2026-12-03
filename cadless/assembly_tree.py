@@ -369,6 +369,65 @@ def _is_colour(value: Any) -> bool:
     return isinstance(value, list) and len(value) == 4 and all(map(_is_component, value))
 
 
+def kit_record(raw: Any) -> list[dict] | None:
+    """``raw`` as the layout of a build of several parts, or ``None`` where it is not one.
+
+    One entry per part, in the tree's order, with exactly ``name``, ``path``,
+    ``group_ids``, ``color``, ``solid`` and ``location``, as a kit's parts carry
+    them; keys it does not know are dropped. ``solid`` is the place of the
+    distinct solid the part places, the solids numbered as the parts first place
+    them, so that a solid's number is the one its key is made from; and
+    ``location`` is a turn and a move. Each group id stands for one group, with
+    one name under one parent wherever it appears. Anything else refuses the
+    whole layout, as :func:`parts_record` refuses its list: a layout with a hole
+    in it places the parts after the hole wrongly.
+    """
+    from cadless.item_key import ItemKeyError, location_pose  # noqa: PLC0415 - only a kit needs it
+
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_PARTS:
+        return None
+    record: list[dict] = []
+    solids = 0
+    groups: dict[int, tuple[str, tuple[int, ...]]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            return None
+        name, path, ids, color, solid, location = (
+            entry.get(k) for k in ("name", "path", "group_ids", "color", "solid", "location")
+        )
+        if not _is_name(name) or (color is not None and not _is_colour(color)):
+            return None
+        if not isinstance(path, list) or len(path) > MAX_DEPTH or not all(map(_is_name, path)):
+            return None
+        if not isinstance(ids, list) or len(ids) != len(path) or not all(map(_is_count, ids)):
+            return None
+        for depth, (label, group) in enumerate(zip(path, ids, strict=True)):
+            if groups.setdefault(group, (label, tuple(ids[:depth]))) != (label, tuple(ids[:depth])):
+                return None
+        if not _is_count(solid) or solid > solids:
+            return None
+        solids += solid == solids
+        try:
+            location_pose(location)
+        except ItemKeyError:
+            return None
+        record.append(
+            {
+                "name": name,
+                "path": list(path),
+                "group_ids": list(ids),
+                "color": None if color is None else [float(c) for c in color],
+                "solid": solid,
+                "location": [float(v) for v in location],
+            }
+        )
+    return record
+
+
+def _is_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
 def parts_record(raw: Any) -> list[dict] | None:
     """``raw`` as a part list to keep, or ``None`` where it is not one.
 

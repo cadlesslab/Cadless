@@ -1200,6 +1200,115 @@ def test_a_build_of_several_parts_leaves_no_solid_and_clears_an_earlier_one(tmp_
     assert not (out / "solid.brep").exists()
 
 
+def _kit(out) -> list[dict]:
+    """The layout a build of several parts left in ``out``."""
+    return json.loads((out / "kit.json").read_text())["parts"]
+
+
+_AXLED = (
+    "from build123d import *\n"
+    "wheel = Cylinder(2, 1)\n"
+    "wheel.label = 'wheel'\n"
+    "axle = Compound(children=[Pos(0, 5, 0) * wheel, Pos(0, -5, 0) * wheel], label='axle')\n"
+    "body = Box(4, 8, 2)\n"
+    "body.label = 'body'\n"
+    "result = Compound(children=[body, axle], label='car')\n"
+)
+
+
+def test_a_build_of_several_parts_leaves_each_of_its_solids_once(tmp_path, capsys):
+    from cadless.solid_bytes import decode
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    assert _child(tmp_path, capsys, _AXLED, str(out))["ok"] is True
+
+    assert sorted(p.name for p in out.glob("solid*.brep")) == ["solid_0.brep", "solid_1.brep"]
+    assert [part["solid"] for part in _kit(out)] == [0, 1, 1]
+    assert decode((out / "solid_1.brep").read_bytes()).volume == pytest.approx(4 * math.pi)
+
+
+def test_a_build_of_several_parts_says_where_each_part_places_its_solid(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+
+    assert _child(tmp_path, capsys, _AXLED, str(out))["ok"] is True
+
+    kit = _kit(out)
+    assert [part["name"] for part in kit] == ["body", "wheel", "wheel"]
+    assert [part["path"] for part in kit] == [["car"], ["car", "axle"], ["car", "axle"]]
+    assert kit[1]["group_ids"] == kit[2]["group_ids"] != kit[0]["group_ids"]
+    assert [part["location"][7] for part in kit[1:]] == pytest.approx([5, -5])
+
+
+def test_a_build_of_several_parts_leaves_its_solids_and_their_places_unscaled(tmp_path, capsys):
+    from cadless.solid_bytes import decode
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    assert _child(tmp_path, capsys, _AXLED, str(out), "2.0")["ok"] is True
+
+    kit = _kit(out)
+    # As a build of one part leaves its solid: nothing in a key says what scale
+    # its exports were written at.
+    assert decode((out / "solid_0.brep").read_bytes()).volume == pytest.approx(64.0)
+    assert [part["location"][7] for part in kit[1:]] == pytest.approx([5, -5])
+
+
+def test_a_build_of_several_parts_clears_an_earlier_build_s_part_solids(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("solid_0.brep", "solid_2.brep", "solid_07.brep", "kit.json"):
+        (out / name).write_bytes(b"an earlier build's")
+
+    assert _child(tmp_path, capsys, _BOX, str(out))["ok"] is True
+
+    assert sorted(p.name for p in out.glob("solid*.brep")) == ["solid.brep"]
+    assert not (out / "kit.json").exists()
+
+
+def test_several_solids_beside_other_geometry_leave_no_part_solid(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    code = (
+        "from build123d import *\n"
+        "result = Compound([Box(1, 1, 1), Pos(3, 0, 0) * Box(1, 1, 1), Pos(0, 0, 5) * Rectangle(4, 4)])\n"
+    )
+
+    payload = _child(tmp_path, capsys, code, str(out))
+
+    assert payload["ok"] is True and len(payload["parts"]) == 2
+    assert list(out.glob("solid*.brep")) == []
+    assert not (out / "kit.json").exists()
+
+
+def test_part_solids_past_what_the_run_s_cap_leaves_are_none_written_and_the_build_stands(
+    tmp_path,
+):
+    whole = tmp_path / "whole"
+    assert run_code(_AXLED, export_dir=str(whole), kinds=["step"]).ok
+    solids = sum(p.stat().st_size for p in [*whole.glob("solid_*.brep"), whole / "kit.json"])
+    files = sum(p.stat().st_size for p in whole.iterdir()) - solids
+    cut = tmp_path / "cut"
+    cfg = Settings(worker_url="", worker_run_max_bytes=files + solids - 1)
+
+    res = run_code(_AXLED, export_dir=str(cut), config=cfg, kinds=["step"])
+
+    assert res.ok and (cut / "assembly.step").exists()
+    assert list(cut.glob("solid_*.brep")) == []
+    assert not (cut / "kit.json").exists()
+
+
+def test_a_build_of_several_parts_reaches_its_run_with_its_layout(tmp_path):
+    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["step"])
+
+    assert res.ok
+    assert [part["solid"] for part in _kit(tmp_path)] == [0, 1, 1]
+    assert sorted(p.name for p in tmp_path.glob("solid_*.brep")) == ["solid_0.brep", "solid_1.brep"]
+
+
 def test_a_build_of_one_solid_beside_other_geometry_leaves_no_solid(tmp_path, capsys):
     # Its one part is the solid, but the build is more than it: kept, the solid
     # would stand for a build whose box it does not fill.
@@ -1892,6 +2001,11 @@ _ONE_BOX = "from build123d import *\nresult = Box(8, 8, 8)\n"
 _REFUSED_KINDS = "the run's export kinds cannot be used: "
 
 
+#: What a build of the four-part car leaves for the store whatever is asked:
+#: each of its four solids, and its layout.
+_CAR_KEPT = ["kit.json", *(f"solid_{n}.brep" for n in range(4))]
+
+
 def _written(tmp_path, capsys, code: str, kinds: str | None) -> tuple[dict, list[str]]:
     """The child's result for ``code`` asked for ``kinds``, and the files then in its folder.
 
@@ -1910,7 +2024,7 @@ def test_a_build_of_several_parts_writes_the_kinds_asked_and_their_whole_files(t
     assert payload["ok"] is True
     assert files == sorted(
         [f"model_p{part}.{kind}" for part in range(4) for kind in ("glb", "step")]
-        + ["assembly.glb", "assembly.step"]
+        + ["assembly.glb", "assembly.step", *_CAR_KEPT]
     )
     assert payload["glb_path"].endswith("model_p0.glb")
     assert "stl_path" not in payload
@@ -1920,7 +2034,7 @@ def test_a_build_of_several_parts_writes_the_kinds_asked_and_their_whole_files(t
 def test_no_whole_file_is_written_where_neither_of_its_kinds_is_asked(tmp_path, capsys):
     payload, files = _written(tmp_path, capsys, _CAR, '["stl"]')
 
-    assert files == [f"model_p{part}.stl" for part in range(4)]
+    assert files == sorted([f"model_p{part}.stl" for part in range(4)] + _CAR_KEPT)
     assert "assembly_glb_path" not in payload
     assert "assembly_step_path" not in payload
 
@@ -1933,7 +2047,7 @@ def test_a_kind_not_asked_for_leaves_nothing_of_an_earlier_build_behind(tmp_path
     payload, files = _written(tmp_path, capsys, _CAR, '["glb"]')
 
     assert files == sorted(
-        [f"model_p{part}.glb" for part in range(4)] + ["assembly.glb", "assembly.json"]
+        [f"model_p{part}.glb" for part in range(4)] + ["assembly.glb", "assembly.json", *_CAR_KEPT]
     )
     assert payload["assembly_glb_path"].endswith("assembly.glb")
     assert "assembly_step_path" not in payload
@@ -2069,8 +2183,11 @@ def test_run_code_writes_the_kind_asked_for_a_build_whose_order_it_confirms(tmp_
     assert res.assembly.declared == {"binds": True, "outcome": "confirmed"}
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "assembly.glb",
+        "kit.json",
         "model_p0.glb",
         "model_p1.glb",
+        "solid_0.brep",
+        "solid_1.brep",
     ]
     assert res.glb_path == str(tmp_path / "model_p0.glb")
     assert res.assembly_glb_path == str(tmp_path / "assembly.glb")

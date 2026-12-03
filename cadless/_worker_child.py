@@ -223,7 +223,21 @@ def _part_count(result) -> int:
 
 def _one_solid_alone(result) -> bool:
     """Whether ``result``, every compound in it opened, is one solid and nothing else."""
-    from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_SOLID  # noqa: PLC0415 - lazy, as the tree is
+    from OCP.TopAbs import TopAbs_SOLID  # noqa: PLC0415 - lazy, as the tree is
+
+    return _held_inside(result) == [TopAbs_SOLID]
+
+
+def _solids_alone(result, count: int) -> bool:
+    """Whether ``result``, every compound in it opened, is ``count`` solids and nothing else."""
+    from OCP.TopAbs import TopAbs_SOLID  # noqa: PLC0415 - lazy, as the tree is
+
+    return _held_inside(result) == [TopAbs_SOLID] * count
+
+
+def _held_inside(result) -> list:
+    """The kind of each shape ``result`` holds once every compound in it is opened."""
+    from OCP.TopAbs import TopAbs_COMPOUND  # noqa: PLC0415 - lazy, as the tree is
     from OCP.TopoDS import TopoDS_Iterator  # noqa: PLC0415 - lazy, as the tree is
 
     found, ahead = [], [result.wrapped]
@@ -236,7 +250,7 @@ def _one_solid_alone(result) -> bool:
         while inside.More():
             ahead.append(inside.Value())
             inside.Next()
-    return found == [TopAbs_SOLID]
+    return found
 
 
 def _read_tree(result, scale: float):
@@ -394,8 +408,12 @@ class _Budget:
 
     def fits(self, size: int) -> bool:
         """Whether a file of ``size`` bytes fits both caps as they stand."""
-        within_file = self.file is None or size <= self.file
-        return within_file and (self.left is None or size <= self.left)
+        return self.all_fit([size])
+
+    def all_fit(self, sizes: list[int]) -> bool:
+        """Whether files of ``sizes`` bytes, each within the cap on one file, fit the run's in all."""
+        within_file = self.file is None or all(size <= self.file for size in sizes)
+        return within_file and (self.left is None or sum(sizes) <= self.left)
 
 
 def _is_sound(result) -> bool | None:
@@ -498,7 +516,13 @@ def _finish(
             from pathlib import Path  # noqa: PLC0415 - lazy, as below
 
             from cadless import exporters  # lazy: only when export requested
-            from cadless.artifact_kinds import LEVEL_FILES, SOLID_FILE  # noqa: PLC0415 - lazy
+            from cadless.artifact_kinds import (  # noqa: PLC0415 - lazy
+                KIT_FILE,
+                LEVEL_FILES,
+                SOLID_FILE,
+                earlier_part_solid,
+                part_solid_file,
+            )
 
             # The solid a build of one part made, for the solid store, which
             # files it under the script's key: so it is the shape as the build
@@ -516,12 +540,29 @@ def _finish(
             solid_file = Path(export_dir) / SOLID_FILE
             if solid_file.is_symlink() or solid_file.exists():
                 solid_file.unlink()
+            for earlier in Path(export_dir).glob("solid_*.brep"):
+                if earlier_part_solid(earlier.name):
+                    earlier.unlink()
+            kit_file = Path(export_dir) / KIT_FILE
+            if kit_file.is_symlink() or kit_file.exists():
+                kit_file.unlink()
             solid = None
             if keeps_solid and len(tree.parts) == 1 and _one_solid_alone(result):
                 from cadless.assembly_tree import bake  # noqa: PLC0415 - lazy, as above
                 from cadless.solid_bytes import encode  # noqa: PLC0415 - lazy, as above
 
                 solid = encode(bake(tree.parts[0].placed, 1.0))
+            # A build of several parts leaves each solid it places once, at no
+            # location and not scaled, and its layout -- where each part places
+            # which -- for the solid store to keep part by part. Under the same terms as the
+            # build of one part: the build must be its solids and nothing else,
+            # and they are written last, all or none. From a tree read at no
+            # scale where the export's is scaled: its parts are in millimetres.
+            kit = None
+            if keeps_solid and len(tree.parts) > 1 and _solids_alone(result, len(tree.parts)):
+                from cadless.solid_bytes import encode_kit  # noqa: PLC0415 - lazy, as above
+
+                kit = encode_kit(tree if export_scale == 1.0 else _read_tree(result, 1.0))
             budget = _Budget()
             registry = exporters.EXPORTERS
             writers = registry if kinds is None else {kind: registry[kind] for kind in kinds}
@@ -587,6 +628,15 @@ def _finish(
                 solid_file.parent.mkdir(parents=True, exist_ok=True)
                 with budget.writing(solid_file):
                     solid_file.write_bytes(solid)
+            if kit is not None:
+                # The layout last of them: a reader that finds it finds every
+                # solid it places already written.
+                written = [Path(export_dir) / part_solid_file(n) for n in range(len(kit["solids"]))]
+                contents = [*kit["solids"], json.dumps({"parts": kit["parts"]}).encode()]
+                if budget.all_fit([len(data) for data in contents]):
+                    with budget.writing(*written, kit_file):
+                        for path, data in zip([*written, kit_file], contents, strict=True):
+                            path.write_bytes(data)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1
