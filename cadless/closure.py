@@ -377,11 +377,13 @@ async def build_closure(
     not built or not stored -- and :attr:`~cadless.worker.ExecResult.instances`
     each place one is put. Each leaf the worker built is stored with
     :func:`~cadless.solid_store.store_solid`; one that is not is named, and the
-    build stands. ``timeout`` is the clock for the whole closure: keying its
-    leaves, reading the store and the build are all on it, and the build is
-    given what is left of it. Past it, the closure is timed out with nothing
-    sent. Storing what was built has a clock as long again; a leaf whose
-    storing has not begun by then is named, and the next build of it stores it.
+    build stands. ``timeout`` is the closure's clock: keying its leaves,
+    reading the store and the build are all on it, and the build is given what
+    is left of it. Past it, the closure is timed out with nothing sent. Waiting
+    for a free worker is not on it: as for any build, that wait is bounded by
+    what is left of the clock but not taken from it. Storing what was built has
+    a clock as long again; a leaf whose storing has not begun by then is named,
+    and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, the closure
     is unavailable; with more bytes of stored solids to send than a measurement

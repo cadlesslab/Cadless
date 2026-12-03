@@ -34,11 +34,11 @@ from one tree. It never stores over a sound entry it holds; one whose files are
 not as its record states is replaced by the next store of its leaf, unless a
 stored item is keyed by it, when the store is refused and the item has to be
 retired first, as for a retirement. A record that is gone, a directory, a link,
-unparsable or recording no measurement is damage; one that fails to be read
-otherwise fails the store and replaces nothing. It takes files as rule 1 takes
-them out of staging, but only from the API's own copy: a source whose path,
-followed link by link, passes through staging is refused, as is one it cannot
-follow. It refuses a root that overlaps staging. Whether the solid is the
+too large, unparsable or recording no measurement is damage; one that fails to
+be read otherwise fails the store and replaces nothing. It takes files as rule 1
+takes them out of staging, but only from the API's own copy: a source whose
+path, followed link by link, passes through staging is refused, as is one it
+cannot follow. It refuses a root that overlaps staging. Whether the solid is the
 recipe's is the caller's word. Before an entry is put in place, one that
 replaces a damaged entry included, the store's own copy of its solid is sent
 alone to the worker and measured there; what the worker measured is the entry's
@@ -81,12 +81,12 @@ and every other leaf's recipe with its typed params; no label in a closure is
 taken for a key, and no name, colour or placement the worker would refuse is
 sent. The worker, which mounts only staging, gates each recipe by the
 closed-recipe rules (what they refuse, and what they cannot, is in
-`docs/extending/core-modules.md`), builds it in a child of its own, keeps it only as one solid
-read once that child is stopped, and puts the whole together as it measures a
-kit, so a closure whose leaves are all stored runs no recipe. Each leaf it built
-comes back through staging and is stored as the worker measured it; one that is
-not stored is named, and the build stands. A closure of members is not keyed or
-stored: its item document has no format yet.
+`docs/extending/core-modules.md`), builds it in a child of its own, keeps it
+only as one solid read once that child is stopped, and puts the whole together
+as it measures a kit, so a closure whose leaves are all stored runs no recipe.
+Each leaf it built comes back through staging and is stored as the worker
+measured it; one that is not stored is named, and the build stands. A closure of
+members is not keyed or stored: its item document has no format yet.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

@@ -80,8 +80,8 @@ SOLID = "solid.brep"
 #: The files an entry holds beside its record, each with the kind its blob row names.
 _KINDS = {SOLID: "brep", "model.step": "step", "model.glb": "glb"}
 _META = "meta.json"
-#: The most of an entry's record read. A put writes a few hundred bytes; a
-#: record past this is none it wrote, and is damage rather than parsed whole.
+#: The most of an entry's record read. A record a put writes is far smaller; one
+#: past this is none it wrote, and is damage rather than parsed whole.
 _META_MOST_BYTES = 64 * 1024
 _INCOMING = ".incoming"
 _RETIRED = ".retired"
