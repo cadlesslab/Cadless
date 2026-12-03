@@ -409,17 +409,20 @@ def test_a_solid_past_the_solid_cap_is_refused_where_its_key_is_already_stored(t
 
 
 def test_a_solid_cap_past_the_store_s_own_cap_holds_the_solid_to_the_lower(tmp_path):
+    measured = []
     data = tmp_path / "data"
     solids = SolidStore(
         data / "solids",
         staging_root=data / "worker-staging",
         cap=4,
         solid_cap=_CAP,
-        measure=_measure,
+        measure=lambda solid, into: measured.append(solid),
     )
 
-    with pytest.raises(SolidRefused, match="past the cap of 4"):
+    with pytest.raises(SolidRefused, match="solid.brep is 5 bytes, past the cap of 4"):
         _put(solids, _source(tmp_path / "src", {"solid.brep": b"12345"}))
+
+    assert measured == []
 
 
 def test_meshes_past_the_solid_cap_are_held_to_the_store_s_own_cap(tmp_path):

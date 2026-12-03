@@ -5,7 +5,9 @@ runs headless in containers with no GL context guarantee. These tests exercise
 mesh parsing (binary/ascii STL, OBJ), the PNG output, and the renderer chain.
 """
 
+import os
 import re
+import signal
 import struct
 import tracemalloc
 from pathlib import Path
@@ -126,11 +128,27 @@ def test_load_mesh_reads_no_more_than_a_byte_past_its_bound(tmp_path):
     assert peak < 1 << 20
 
 
-def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path):
-    (tmp_path / "mesh.stl").mkdir()
+@pytest.mark.parametrize("make", ["directory", "fifo"])
+def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path, make):
+    path = tmp_path / "mesh.stl"
+    if make == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
 
-    with pytest.raises(ValueError, match="not a plain file"):
-        thumb.load_mesh(tmp_path / "mesh.stl")
+    def waited(*_):
+        raise TimeoutError("the mesh was waited on")
+
+    # A pipe with no writer is waited on for ever where it is opened to read
+    # it: the alarm turns that into a failure here rather than a stalled run.
+    earlier = signal.signal(signal.SIGALRM, waited)
+    signal.alarm(5)
+    try:
+        with pytest.raises(ValueError, match="not a plain file"):
+            thumb.load_mesh(path)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, earlier)
 
 
 def test_load_mesh_unknown_format_raises(tmp_path):

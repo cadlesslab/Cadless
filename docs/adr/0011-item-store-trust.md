@@ -334,8 +334,9 @@ Every change that writes, imports into or serves the store keeps all four.
 - Importing runs each received recipe in the sandbox on arrival, where before
   only the static gate read it. It gets slower, by one sandboxed build per part
   (per step, in the package format that exists today), and a package whose
-  recipe no longer builds, or builds a solid that could not be measured again,
-  or that is past the import's caps, is refused rather than stored. This reaches the import that exists today.
+  recipe no longer builds, or builds a solid that could not be measured again
+  where the worker reports it, or that is past the import's caps, is refused
+  rather than stored. This reaches the import that exists today.
 - A package's solids, meshes, motion files and drawings are no longer stored
   unless a trusted signer signed them; until the engine rebuilds them or a
   trusted signer signs them, they are at most an unverified preview kept outside

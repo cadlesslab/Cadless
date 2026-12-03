@@ -178,8 +178,9 @@ the four artifact paths, and a `repair_context` the loop feeds back to the model
 `valid` says whether every solid of the result would be read back to be measured
 again -- valid to the kernel's checker and enclosing a volume, the test
 `solid_bytes.decode` holds a solid to -- and is `None` where the result holds no
-solid or the worker did not say. A build keeps its own verdict; a catalog import
-refuses a step that is `False`.
+solid or the worker did not say. A build's only: a measurement, whose solids
+were read back already, reports `None`. A build keeps its own verdict; a catalog
+import refuses a step that is `False`.
 `volume` is every part's own, summed however deep its groups nest, and read
 from the same list of solids as the parts and the kit: parts that overlap count
 in each, not the space they fill together, and a solid put in twice counts
