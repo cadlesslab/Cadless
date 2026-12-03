@@ -420,9 +420,11 @@ catalog content read-only.
 - `TestClient` never closes a stream from the client's side: a test that stops
   reading lets the turn run to its end. What a closed page does is tested on a
   real server with a closed socket (`tests/live_server.py`).
-- The startup sweep that settles replies left `pending` assumes a single process
-  writes the store. Turn it off (`settle_interrupted_on_start`) where more than
-  one process writes the store.
+- Settling replies left `pending` at startup assumes one process writes the
+  store; turn it off (`settle_interrupted_on_start`) wherever more do.
+- The database in the data directory is the record of the solids beside it:
+  stored entries it has no rows for are collected. Started on a database
+  elsewhere, the API collects none of those; each test has its own directory.
 - A copy of a catalog item counts its last authored step's prompt among the
   user's words since the current model was built: the catalog writes a step's
   messages after that step's model. Its figures can only back sides a build
@@ -482,11 +484,9 @@ catalog content read-only.
   does not hand on the order or the trapped parts that worker's search found.
   A worker that takes no export kinds writes every kind; `run_code` removes
   none of them, and the paths in the result say what was written.
-- SSE must remain unbuffered through the proxy or progress appears only after a
-  generation has finished.
-- Catalog items contain executable source. Third-party catalog content crosses
-  the same trust boundary as generated source even though it can rebuild without
-  an API key.
+- SSE must stay unbuffered through the proxy, or progress arrives all at once.
+- Catalog items are executable source: third-party content crosses the trust
+  boundary generated source does, though it rebuilds without an API key.
 - The gate runs where a script runs, not only where it enters: re-running a
   version and rebuilding with new numbers run stored code without validating it
   first, and the child holds each to the gate all the same. Stored code that a
