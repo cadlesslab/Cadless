@@ -43,6 +43,8 @@ __all__ = [
     "item_key",
     "jcs",
     "leaf_key",
+    "location_pose",
+    "part_key",
     "toolchain_identity",
     "typed_params",
 ]
@@ -88,7 +90,7 @@ def _cut(text: str) -> str:
 #: The version of the definitions this module implements, which the vector file
 #: beside it records too. A change to any canonical form or key ships as a new
 #: version with new vectors.
-DEFINITIONS_VERSION = 1
+DEFINITIONS_VERSION = 2
 
 
 # JSON numbers are IEEE 754 doubles: an integer past this magnitude cannot be
@@ -235,25 +237,7 @@ def canonical_pose(pose: Sequence[float]) -> tuple[float, ...]:
     Raises ``ItemKeyError`` unless the pose is a sequence of seven finite numbers
     whose quaternion lies within 1e-6 of unit length (or is kept as above).
     """
-    if not isinstance(pose, Sequence) or isinstance(pose, (str, bytes)) or len(pose) != 7:
-        raise ItemKeyError(f"a pose is seven numbers (x, y, z, qx, qy, qz, qw), not {_shown(pose)}")
-    numbers = []
-    for number in pose:
-        if isinstance(number, bool) or not isinstance(number, (int, float)):
-            raise ItemKeyError(
-                f"pose {_shown(pose)} holds {_shown(number)}, which is not an int or float"
-            )
-        try:
-            value = float(_plain_number(number))
-        except OverflowError as error:
-            raise ItemKeyError(
-                f"pose {_shown(pose)} holds {_shown(number)}, too large for a float"
-            ) from error
-        if not math.isfinite(value):
-            raise ItemKeyError(
-                f"pose {_shown(pose)} holds {_shown(number)}, which is not a finite number"
-            )
-        numbers.append(value)
+    numbers = _finite_numbers(pose, 7, "pose", "a pose is seven numbers (x, y, z, qx, qy, qz, qw)")
     translation, quaternion = numbers[:3], numbers[3:]
     # fsum is exactly rounded, so the length is the same on every interpreter.
     length = math.sqrt(math.fsum(v * v for v in quaternion))
@@ -272,6 +256,30 @@ def canonical_pose(pose: Sequence[float]) -> tuple[float, ...]:
     if leading < 0:
         quaternion = [-v + 0.0 for v in quaternion]
     return tuple(translation + quaternion)
+
+
+def _finite_numbers(values: object, count: int, what: str, form: str) -> list[float]:
+    # ``values`` as ``count`` floats, each an int or float that is finite as one.
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or len(values) != count:
+        raise ItemKeyError(f"{form}, not {_shown(values)}")
+    numbers = []
+    for number in values:
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            raise ItemKeyError(
+                f"{what} {_shown(values)} holds {_shown(number)}, which is not an int or float"
+            )
+        try:
+            value = float(_plain_number(number))
+        except OverflowError as error:
+            raise ItemKeyError(
+                f"{what} {_shown(values)} holds {_shown(number)}, too large for a float"
+            ) from error
+        if not math.isfinite(value):
+            raise ItemKeyError(
+                f"{what} {_shown(values)} holds {_shown(number)}, which is not a finite number"
+            )
+        numbers.append(value)
+    return numbers
 
 
 def _rounded(value: float) -> float:
@@ -761,6 +769,84 @@ def item_key(document: Mapping[str, object]) -> str:
         raise ItemKeyError(f"an item document is a mapping, not {_shown(document)}")
     content = {name: value for name, value in document.items() if name != "key"}
     return hashlib.sha256(jcs(content)).hexdigest()
+
+
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+@_refused_when_too_deep
+def part_key(leaf: str, solid: int) -> str:
+    """The key of one solid of a build that places several: its build's leaf key and its place.
+
+    The sha256, as lowercase hex, of ``leaf`` (the build's leaf key, as
+    ``leaf_key`` gives it), a 0x00 byte and ``solid`` in decimal. ``solid`` is the
+    solid's place among the build's distinct solids, each once, in the order its
+    parts first place them, so a solid several parts place has one key. The
+    preimage holds one 0x00 byte, a leaf key's two and canonical JSON none, so no
+    two kinds of key share a preimage; and it holds no recipe, so a part's key is
+    the same on every interpreter that gives its leaf the same key.
+
+    Raises ``ItemKeyError`` when ``leaf`` is not 64 lowercase hex digits, or
+    ``solid`` is not an int from 0 to 2**53 - 1.
+    """
+    if not isinstance(leaf, str) or len(leaf) != 64 or not set(leaf) <= _HEX_DIGITS:
+        raise ItemKeyError(f"a part is of a leaf key, 64 lowercase hex digits, not {_shown(leaf)}")
+    if isinstance(solid, bool) or not isinstance(solid, int) or not 0 <= solid <= _SAFE_INTEGER:
+        raise ItemKeyError(
+            f"a part's solid is its place among its build's solids, not {_shown(solid)}"
+        )
+    place = str(int.__int__(solid)).encode("ascii")
+    return hashlib.sha256(leaf.encode("ascii") + b"\x00" + place).hexdigest()
+
+
+@_refused_when_too_deep
+def location_pose(location: Sequence[float]) -> tuple[float, ...]:
+    """A kit's ``location`` -- three rows of a turn and a move -- as the pose ``canonical_pose`` gives.
+
+    ``location`` is twelve numbers, row by row, each row three of the turn and
+    then one of the move. The turn is read as the quaternion it is, made unit
+    length, so a turn worked out in doubles and a little off one reads as the
+    turn it is near.
+
+    Raises ``ItemKeyError`` unless ``location`` is twelve finite numbers whose
+    turn's rows are each within 1e-6 of unit length and of right angles to the
+    others, and do not mirror: anything else scales, shears or mirrors what it
+    places, which no pose can.
+    """
+    numbers = _finite_numbers(location, 12, "location", "a location is twelve numbers")
+    rows = [numbers[0:3], numbers[4:7], numbers[8:11]]
+    move = (numbers[3], numbers[7], numbers[11])
+    for i in range(3):
+        for j in range(i, 3):
+            product = math.fsum(rows[i][k] * rows[j][k] for k in range(3))
+            if abs(product - (1.0 if i == j else 0.0)) > _UNIT_TOLERANCE:
+                raise ItemKeyError(
+                    f"location {_shown(location)} does more than turn and move what it places"
+                )
+    (a, b, c), (d, e, f), (g, h, i) = rows
+    if math.fsum((a * (e * i - f * h), -b * (d * i - f * g), c * (d * h - e * g))) < 0:
+        raise ItemKeyError(f"location {_shown(location)} mirrors what it places")
+    turn = _turn_of(rows)
+    length = math.sqrt(math.fsum(v * v for v in turn))
+    return canonical_pose((*move, *(v / length for v in turn)))
+
+
+def _turn_of(rows: list[list[float]]) -> tuple[float, float, float, float]:
+    # The quaternion (x, y, z, w) of a turn's rows, taken from its largest
+    # diagonal term so that nothing is divided by a number near zero.
+    (a, b, c), (d, e, f), (g, h, i) = rows
+    trace = a + e + i
+    if trace > 0:
+        s = math.sqrt(trace + 1.0) * 2
+        return ((h - f) / s, (c - g) / s, (d - b) / s, s / 4)
+    if a > e and a > i:
+        s = math.sqrt(1.0 + a - e - i) * 2
+        return (s / 4, (b + d) / s, (c + g) / s, (h - f) / s)
+    if e > i:
+        s = math.sqrt(1.0 + e - a - i) * 2
+        return ((b + d) / s, s / 4, (f + h) / s, (c - g) / s)
+    s = math.sqrt(1.0 + i - a - e) * 2
+    return ((c + g) / s, (f + h) / s, s / 4, (d - b) / s)
 
 
 @_refused_when_too_deep

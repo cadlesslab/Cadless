@@ -38,6 +38,8 @@ from cadless.item_key import (
     item_key,
     jcs,
     leaf_key,
+    location_pose,
+    part_key,
     toolchain_identity,
     typed_params,
 )
@@ -1453,6 +1455,113 @@ def test_a_document_that_is_not_a_mapping_is_refused(document: object) -> None:
         item_key(document)
 
 
+# --- part keys --------------------------------------------------------------
+
+LEAF = "0123456789abcdef" * 4
+
+
+def test_a_part_key_is_the_sha256_of_its_leaf_key_and_its_solid() -> None:
+    # Written out here rather than through the module, so a drift in either is seen.
+    assert part_key(LEAF, 12) == hashlib.sha256(LEAF.encode() + b"\x00" + b"12").hexdigest()
+
+
+def test_each_solid_of_a_leaf_has_its_own_key() -> None:
+    assert len({part_key(LEAF, 0), part_key(LEAF, 1), part_key("f" * 64, 0)}) == 3
+
+
+@pytest.mark.parametrize("leaf", [LEAF.upper(), LEAF[:-1], LEAF + "0", b"0" * 64, None], ids=repr)
+def test_a_part_of_what_is_not_a_leaf_key_is_refused(leaf: object) -> None:
+    with pytest.raises(ItemKeyError, match="leaf key"):
+        part_key(leaf, 0)
+
+
+@pytest.mark.parametrize("solid", [-1, True, 1.0, "1", 2**53], ids=repr)
+def test_a_part_whose_solid_is_no_place_in_a_kit_is_refused(solid: object) -> None:
+    with pytest.raises(ItemKeyError, match="solid"):
+        part_key(LEAF, solid)
+
+
+# --- location poses ----------------------------------------------------------
+
+_HALF = math.sqrt(0.5)
+
+
+def _rows(move, turn):
+    """A kit's twelve numbers for ``turn`` (x, y, z, w) and ``move``, as the worker writes them."""
+    x, y, z, w = turn
+    rows = (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+    return [value for row, at in zip(rows, move, strict=True) for value in (*row, at)]
+
+
+def test_an_unmoved_location_is_the_identity_pose() -> None:
+    assert location_pose([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]) == (0, 0, 0, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        (0, 0, _HALF, _HALF),
+        (1, 0, 0, 0),
+        (0, 1, 0, 0),
+        (0, 0, 1, 0),
+        (0.5, -0.5, 0.5, 0.5),
+        (0.1, 0.7, -0.1, 0.7),
+        (0.7, 0.1, 0.1, -0.1),
+    ],
+    ids=[
+        "quarter about z",
+        "half about x",
+        "half about y",
+        "half about z",
+        "a third about a diagonal",
+        "an odd turn",
+        "most of a half about x",
+    ],
+)
+def test_a_location_reads_back_as_the_pose_it_was_written_from(turn) -> None:
+    length = math.sqrt(sum(v * v for v in turn))
+    unit = tuple(v / length for v in turn)
+    move = (12.5, -3.0, 1e-7)
+
+    assert location_pose(_rows(move, unit)) == canonical_pose((*move, *unit))
+
+
+def test_a_location_a_turn_and_its_negation_wrote_reads_as_one_pose() -> None:
+    turn = (0.5, -0.5, 0.5, 0.5)
+    negated = tuple(-v for v in turn)
+
+    assert location_pose(_rows((1, 2, 3), negated)) == location_pose(_rows((1, 2, 3), turn))
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        [1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        [1, 0, 0, math.inf, 0, 1, 0, 0, 0, 0, 1, 0],
+        [True, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        "1,0,0,0,0,1,0,0,0,0,1,0",
+    ],
+    ids=["a scale", "a mirror", "a shear", "eleven numbers", "no finite move", "a flag", "text"],
+)
+def test_a_location_that_is_not_a_turn_and_a_move_is_refused(location) -> None:
+    with pytest.raises(ItemKeyError, match="location"):
+        location_pose(location)
+
+
+def test_a_turn_a_little_off_unit_rows_is_still_a_turn() -> None:
+    # A turn worked out in doubles is near a turn, not exactly one.
+    off = [1 + 1e-9, 0, 0, 0, 0, 1, 1e-9, 0, 0, 0, 1, 0]
+
+    assert location_pose(off) == (0, 0, 0, 0, 0, 0, 1)
+
+
 # --- shared vectors ---------------------------------------------------------
 
 VECTORS = json.loads(
@@ -1467,6 +1576,8 @@ _OUTCOME = {
     "recipe": "output",
     "leaf": "key",
     "item": "key",
+    "part": "key",
+    "location": "output",
 }
 
 
@@ -1535,3 +1646,13 @@ def test_leaf_vectors(case: dict) -> None:
 @pytest.mark.parametrize("case", _vectors("item"))
 def test_item_vectors(case: dict) -> None:
     _expect(case, "key", lambda: item_key(case["document"]))
+
+
+@pytest.mark.parametrize("case", _vectors("part"))
+def test_part_vectors(case: dict) -> None:
+    _expect(case, "key", lambda: part_key(case["leaf"], case["solid"]))
+
+
+@pytest.mark.parametrize("case", _vectors("location"))
+def test_location_vectors(case: dict) -> None:
+    _expect(case, "output", lambda: jcs(location_pose(case["location"])).decode("utf-8"))
