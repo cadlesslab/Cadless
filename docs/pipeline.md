@@ -147,7 +147,7 @@ offline runs). A fresh child is spawned per run:
 
 ```
 subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
-               timeout=wall, preexec_fn=_limit_resources(cpu))
+               timeout=wall, preexec_fn=_limit_resources(cpu, file_bytes))
 ```
 
 - `_limit_resources` sets POSIX `RLIMIT_CPU`, and `RLIMIT_FSIZE` one byte past
@@ -204,7 +204,7 @@ relative to it, only the names a build writes, only plain files with one link
 and at most `worker_file_max_bytes`. Anything else under such a name fails the
 build. The reply's paths are moved onto the copy and any that was not taken is
 dropped, then staging is removed; a worker that gave no result has nothing
-taken. The worker service in turn refuses, with 503 since the build never
+taken, and a result that failed has nothing taken but a closure's leaves. The worker service in turn refuses, with 503 since the build never
 started, an export directory that is not a run's own directory directly in its
 staging root once links are resolved, or that already holds anything; holds the clock it is sent to the longest of its
 own plain, assembly and bake clocks; runs one build at a time, answering another

@@ -320,13 +320,15 @@ class PastTheCap(Exception):
 class _Budget:
     """What the parent's caps leave for the files a run has still to write, held as each is.
 
-    The parent sets the hard limit on a file's size one byte past its cap on one
-    file, and names its cap on the run's files in :data:`RUN_BYTES`; either may
-    be absent. Before each write the soft limit is lowered to one byte past what
-    the run's cap leaves, so no write passes it by more than that byte. A file
-    that reaches a limit was cut there, so it fails the build, and is named as
-    cut, whatever the writer made of the failed write: some writers report it
-    only as a file they could not write, and some not at all.
+    The hard limit on a file's size is read as one byte past the cap on one
+    file, and the cap on the run's files from :data:`RUN_BYTES`; either may be
+    absent. Before each block of writes the soft limit is lowered to one byte
+    past what the run's cap leaves, so no file passes it by more than that byte;
+    a block of several files can each reach it, and the run then fails as the
+    block ends. A file that reaches a limit was cut there, so it fails the
+    build, naming the cap it passed, whatever the writer made of the failed
+    write: some writers report it only as a file they could not write, and some
+    not at all.
     """
 
     def __init__(self) -> None:
@@ -338,8 +340,8 @@ class _Budget:
         named = os.environ.get(RUN_BYTES)
         self.run = int(named) if named else None
         self.left = self.run
-        hard = resource.RLIM_INFINITY if resource is None else self._hard()
-        self.file = None if resource is None or hard == resource.RLIM_INFINITY else hard - 1
+        hard = None if resource is None else self._hard()
+        self.file = None if hard is None or hard == resource.RLIM_INFINITY else hard - 1
 
     def _hard(self) -> int:
         return self._resource.getrlimit(self._resource.RLIMIT_FSIZE)[1]
@@ -479,16 +481,16 @@ def _finish(
             # The solid a build of one part made, for the solid store, which
             # files it under the script's key: so it is the shape as the build
             # placed it, its placement baked in, and not scaled, since nothing
-            # in the key says what scale its exports were written at. Written
+            # in the key says what scale its exports were written at. Encoded
             # before any export, since meshing a shape keeps the mesh on it and
-            # it would be written with it, so its bytes would follow the kinds
+            # it would be encoded with it, so its bytes would follow the kinds
             # asked. Cleared first, as every file here is, so a build that
             # leaves none never leaves an earlier one's. Only a build that is
             # its one solid and nothing else: its part is the solid alone, so
             # one beside a face or an edge would stand for a build it is not.
-            # Encoded here and written last, only where it fits what the files
-            # before it leave of the caps, as staging takes it: the solid is the
-            # store's alone, and a build that fits without it is not failed for it.
+            # Written last, only where it fits what the files before it leave
+            # of the caps, as staging takes it: the solid is the store's alone,
+            # and a build that fits without it is not failed for it.
             solid_file = Path(export_dir) / SOLID_FILE
             if solid_file.is_symlink() or solid_file.exists():
                 solid_file.unlink()

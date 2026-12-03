@@ -210,17 +210,22 @@ class Settings(BaseSettings):
     # Where a delegated build writes its files. For each build the api makes a
     # directory of its own here, sends it to the worker, and once the worker has
     # answered copies the build's files out of it once, into the run directory it
-    # keeps under the data directory, and removes it. The worker is given this
+    # keeps under the data directory, and removes it; from a build that failed
+    # it copies nothing but a closure's leaves. The worker is given this
     # and nothing else of storage, so what it runs cannot reach the database, the
     # stored artifacts or the settings. The api and the worker name the same
     # directory. Unset, it sits under the data directory.
     worker_staging_dir: Path | None = None
-    # The largest file the api takes out of staging. A build that leaves a larger
+    # The largest file a build may write. Each process holds the children it runs
+    # to it while they write, one byte past it being where a write fails, and
+    # the api takes no larger file out of staging. A build that writes a larger
     # one under a name a build writes is refused rather than cut short.
     worker_file_max_bytes: int = 256 * 1024 * 1024
-    # The most the api takes out of staging for one build, all its files
-    # together. Each file taken is kept, and a build can name as many parts as
-    # it likes, so without a bound one build could fill the data directory.
+    # The most one build's files may hold, all together: held while the child
+    # writes them, by each process for the children it runs, and again when the
+    # api takes them out of staging. Each file taken is kept, and a build can
+    # name as many parts as it likes, so without a bound one build could fill
+    # the data directory.
     worker_run_max_bytes: int = 1024 * 1024 * 1024
 
     # The most solid bytes one measurement may send the worker. It bounds the

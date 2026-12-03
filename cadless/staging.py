@@ -263,7 +263,7 @@ def take_run(
 
     ``leaves_only`` takes a closure's leaves and nothing else, and clears only
     ``dest``'s earlier leaves: what a build that failed wrote is no build's
-    files, a step its kill cut short among them, while each leaf a failed
+    files, a STEP file a kill cut short among them, while each leaf a failed
     closure built is whole, and is stored for itself.
     """
     held = hold(run_dir)
@@ -358,8 +358,8 @@ def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
 def remove_written_since(directory: str | None, before: dict[str, tuple[int, int, int]]) -> None:
     """Remove each build file in ``directory`` that is new or changed since ``before`` was read.
 
-    For a build that failed: what it wrote is no build's files, a step its kill
-    cut short among them, and whoever lists the directory would take them as
+    For a build that failed: what it wrote is no build's files, a STEP file a
+    kill cut short among them, and whoever lists the directory would take them as
     one. Only what it wrote: a directory is reused across runs, and what an
     earlier one left that this one did not touch is that run's, not this one's.
     """

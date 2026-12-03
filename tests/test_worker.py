@@ -627,7 +627,7 @@ def test_a_result_that_is_not_an_object_is_a_failed_build(monkeypatch, line):
 @pytest.mark.parametrize(
     ("returncode", "timed_out"),
     [(1, False), (-9, True), (-11, False)],
-    ids=["an error", "the clock's kill", "a crash"],
+    ids=["an error", "the CPU limit's kill", "a crash"],
 )
 def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
     monkeypatch, returncode, timed_out
@@ -642,16 +642,19 @@ def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
     assert (res.ok, res.timed_out) == (False, timed_out)
 
 
-def _dying(monkeypatch, returncode: int, *, writes=(), line: str = "", at: int = 4) -> None:
+def _dying(monkeypatch, returncode: int | None, *, writes=(), line: str = "", at: int = 4) -> None:
     """Have the next child write ``writes`` into its export directory, then end with ``returncode``.
 
-    ``at`` is where the child's arguments name that directory: a build's is the
-    fifth, after the script; a measurement's the sixth, after its mode and kit.
+    ``None`` has the clock end it instead. ``at`` is where the command line
+    names that directory: a build's after the interpreter's three words and the
+    script, a measurement's after its mode and kit as well.
     """
 
     def run(cmd, **kwargs):
         for name in writes:
             (Path(cmd[at]) / name).write_bytes(b"half written")
+        if returncode is None:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
         return subprocess.CompletedProcess(cmd, returncode, stdout=line, stderr="")
 
     stand_in = types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
@@ -671,8 +674,8 @@ def _dying(monkeypatch, returncode: int, *, writes=(), line: str = "", at: int =
 def test_a_build_that_died_on_a_signal_is_read_by_the_signal(
     monkeypatch, returncode, said, timed_out
 ):
-    # Only the signals a limit sends are a limit: the clock's own kill, or the
-    # CPU limit. A crash is not a timeout, or a step that crashed is refused as
+    # Only the signals a limit sends are a limit: the CPU limit's kill, or its
+    # warning. A crash is not a timeout, or a step that crashed is refused as
     # one too large to rebuild and a repair is told it ran out of time.
     _dying(monkeypatch, returncode)
 
@@ -705,7 +708,9 @@ _FAILED = f"{SENTINEL} " + json.dumps({"ok": False, "error": "post-process: the 
 
 
 @pytest.mark.parametrize(
-    ("returncode", "line"), [(1, _FAILED), (-11, "")], ids=["a failure", "a crash"]
+    ("returncode", "line"),
+    [(1, _FAILED), (-11, ""), (None, "")],
+    ids=["a failure", "a crash", "the clock"],
 )
 def test_a_build_that_failed_leaves_none_of_the_files_it_wrote(
     monkeypatch, tmp_path, returncode, line
@@ -756,8 +761,22 @@ def test_a_file_past_the_cap_on_one_file_fails_the_build_and_is_left_nowhere(tmp
 
     res = run_code(_BOX, export_dir=str(tmp_path), config=cfg, kinds=["step"])
 
-    assert not res.ok
+    assert not res.ok and "cap of 2048 bytes on one file" in res.error
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_file_exactly_the_cap_on_one_file_is_written(tmp_path):
+    # The limit sits a byte past the cap, so a file that fits it exactly is
+    # told from one cut there; staging takes a file of the cap, so must the child.
+    whole = tmp_path / "whole"
+    assert run_code(_BOX, export_dir=str(whole), kinds=["step"]).ok
+    step = (whole / "model.step").stat().st_size
+    exact = tmp_path / "exact"
+    cfg = Settings(worker_url="", worker_file_max_bytes=step)
+
+    res = run_code(_BOX, export_dir=str(exact), config=cfg, kinds=["step"])
+
+    assert res.ok and (exact / "model.step").stat().st_size == step
 
 
 def test_a_child_s_write_stops_a_byte_past_what_the_run_s_cap_leaves(tmp_path):

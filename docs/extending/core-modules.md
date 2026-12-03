@@ -11,7 +11,7 @@ drives them is in [pipeline.md](../pipeline.md).
 | --- | --- | --- |
 | Static gate | `cadless/validation.py` | Rejects disallowed code **without executing anything** |
 | Script runtime | `cadless/script_runtime.py` | Runs a script only after the gate passes it, with allow-listed builtins and views of the allowed modules |
-| Execution | `cadless/worker.py` | Runs code in a separate process under a CPU rlimit and a wall-clock timeout |
+| Execution | `cadless/worker.py` | Runs code in a separate process under a CPU rlimit, a cap on each file it writes and a wall-clock timeout |
 | Export | `cadless/exporters.py` | Turns a built shape into artifact files |
 
 One layering rule spans all of them and is worth stating plainly: **build123d is
@@ -188,12 +188,13 @@ distinct leaf by key, and `instances`, each place one is put; both are `None`
 for any other build. A measurement asked for levels fills `levels`, `None`
 otherwise.
 
-`timed_out` is set only where a limit ended the run: the clock, or the CPU
-limit's kill. A child that ended on any other signal crashed, and its error
-names the signal; a measurement holds itself to a memory limit, past which the
-kernel can end on a crash's signal, so there the error says it may have been
-that limit. A run that failed leaves none of the files it wrote, save the
-leaves of a closure, each of which is whole and stored for itself.
+`timed_out` is set only where a limit ended the run: the clock, or a kill --
+the CPU limit's, or the container's memory limit's, which cannot be told
+apart. A child that ended on any other signal crashed, and its error names the
+signal; a measurement holds itself to a memory limit, past which the kernel
+can end on a crash's signal, so there the error says it may have been that
+limit. A run that failed leaves none of the files it wrote, save the leaves of
+a closure, each of which is whole and stored for itself.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:

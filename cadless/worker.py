@@ -269,16 +269,15 @@ def _text(value: object) -> str | None:
 def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
     """preexec_fn: cap CPU seconds in the child (POSIX), and the size of any one file it writes.
 
-    ``file_bytes`` is the hard limit on a file's size, which the child may only
-    lower: it lowers it before each file it writes to what the run's own cap
-    leaves. Python ignores the signal a write past it sends, so the write fails
-    instead, and the child with it.
+    ``file_bytes`` is set as the hard limit too, so the child can lower it but
+    never raise it. Python ignores the signal a write past it sends, so the
+    write fails instead, and the child with it.
 
     Note: we deliberately do NOT set RLIMIT_AS. OCCT reserves a very large
     virtual address space, so an AS cap makes it thrash rather than fail cleanly.
-    Real *memory* limiting is enforced at the container level (cgroup mem_limit)
-    in the deployment epic; at the process level we rely on the CPU
-    rlimit plus the wall-clock timeout below.
+    Real *memory* limiting is enforced at the container level (cgroup mem_limit);
+    at the process level we rely on the CPU rlimit plus the caller's wall-clock
+    timeout.
     """
 
     def _apply():
@@ -293,6 +292,8 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
 
 #: The signals a limit ends a child with. The CPU limit's soft limit is its hard
 #: one, at which the kernel kills; a soft limit below the hard one sends SIGXCPU.
+#: SIGKILL is also how a container's memory limit ends a process, which cannot
+#: be told from the CPU limit's kill, so it too reads as running out of time.
 #: Off POSIX there are neither, nor the limits that send them.
 _LIMIT_SIGNALS = frozenset(
     getattr(signal, name) for name in ("SIGKILL", "SIGXCPU") if hasattr(signal, name)
@@ -304,10 +305,11 @@ def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[s
 
     Only a limit's signal is a limit: read as one, a crash is repaired as a
     script that took too long and refused as an import too large to rebuild.
-    A memory limit is not among them. Past it an allocation fails, and the
-    kernel does not always survive that: it ends on the signal of a crash, as
-    it does on bytes it cannot read. Where ``memory_limited``, which of the two
-    it was cannot be told, and the report says so.
+    A memory limit a process holds itself to is not among them. Past it an
+    allocation fails, and the kernel does not always survive that: it ends on
+    the signal of a crash, as it does on bytes it cannot read. Where
+    ``memory_limited``, which of the two it was cannot be told, and the report
+    says so.
     """
     number = -returncode
     if number in _LIMIT_SIGNALS:
@@ -732,7 +734,8 @@ def _build_leaf(
     a script is in a child of its own on the clock ``wall``, into a directory of
     its own that goes with it. The solid is the one the child leaves for the
     store: the part as the recipe placed it, unscaled, and only where the recipe
-    left exactly one. It is read as a build's files are taken -- without
+    left exactly one and it fit the caps on a build's files. It is read as a
+    build's files are taken -- without
     following a link, a plain file within ``room`` bytes -- and only once
     ``settle`` has stopped whatever the child left running, which could
     otherwise change it as it is read.
@@ -768,7 +771,13 @@ def _build_leaf(
             return ran.error or "the leaf did not build", ran.timed_out
         try:
             if SOLID_FILE not in os.listdir(out):
-                return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+                if ran.part_count != 1:
+                    return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+                return (
+                    "a leaf leaves exactly one solid, within the caps on a build's files; "
+                    "this one left none it could keep",
+                    False,
+                )
             held = hold(Path(out))
             try:
                 return read_file(held, SOLID_FILE, max(room, 0)), False
