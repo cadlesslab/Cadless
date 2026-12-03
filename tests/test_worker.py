@@ -826,6 +826,32 @@ def test_a_build_of_several_parts_leaves_no_solid_and_clears_an_earlier_one(tmp_
     assert not (out / "solid.brep").exists()
 
 
+def test_a_build_of_one_solid_beside_other_geometry_leaves_no_solid(tmp_path, capsys):
+    # Its one part is the solid, but the build is more than it: kept, the solid
+    # would stand for a build whose box it does not fill.
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "solid.brep").write_bytes(b"an earlier build's")
+    code = "from build123d import *\nresult = Compound([Box(1, 1, 1), Pos(0, 0, 5) * Rectangle(4, 4)])\n"
+
+    payload = _child(tmp_path, capsys, code, str(out))
+
+    assert payload["ok"] is True and len(payload["parts"]) == 1
+    assert not (out / "solid.brep").exists()
+
+
+def test_a_compound_of_one_solid_and_nothing_else_leaves_it(tmp_path, capsys):
+    from cadless.solid_bytes import decode
+
+    out = tmp_path / "out"
+    out.mkdir()
+    code = "from build123d import *\nresult = Compound([Compound([Box(1, 2, 3)])])\n"
+
+    assert _child(tmp_path, capsys, code, str(out))["ok"] is True
+
+    assert decode((out / "solid.brep").read_bytes()).volume == pytest.approx(6.0)
+
+
 def test_a_build_s_solid_is_the_same_whichever_kinds_it_exports(tmp_path, capsys):
     code = "from build123d import *\nresult = fillet(Box(10, 10, 10).edges(), radius=1)\n"
     left = []

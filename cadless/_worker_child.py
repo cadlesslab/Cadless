@@ -216,6 +216,24 @@ def _part_count(result) -> int:
     return len(result.solids())
 
 
+def _one_solid_alone(result) -> bool:
+    """Whether ``result``, every compound in it opened, is one solid and nothing else."""
+    from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_SOLID  # noqa: PLC0415 - lazy, as the tree is
+    from OCP.TopoDS import TopoDS_Iterator  # noqa: PLC0415 - lazy, as the tree is
+
+    found, ahead = [], [result.wrapped]
+    while ahead:
+        shape = ahead.pop()
+        if shape.ShapeType() != TopAbs_COMPOUND:
+            found.append(shape.ShapeType())
+            continue
+        inside = TopoDS_Iterator(shape)
+        while inside.More():
+            ahead.append(inside.Value())
+            inside.Next()
+    return found == [TopAbs_SOLID]
+
+
 def _read_tree(result, scale: float):
     """The build read as a tree of named parts.
 
@@ -379,11 +397,13 @@ def _finish(
             # before any export, since meshing a shape keeps the mesh on it and
             # it would be written with it, so its bytes would follow the kinds
             # asked. Cleared first, as every file here is, so a build that
-            # leaves none never leaves an earlier one's.
+            # leaves none never leaves an earlier one's. Only a build that is
+            # its one solid and nothing else: its part is the solid alone, so
+            # one beside a face or an edge would stand for a build it is not.
             solid_file = Path(export_dir) / SOLID_FILE
             if solid_file.is_symlink() or solid_file.exists():
                 solid_file.unlink()
-            if keeps_solid and len(tree.parts) == 1:
+            if keeps_solid and len(tree.parts) == 1 and _one_solid_alone(result):
                 from cadless.assembly_tree import bake  # noqa: PLC0415 - lazy, as above
                 from cadless.solid_bytes import encode  # noqa: PLC0415 - lazy, as above
 
