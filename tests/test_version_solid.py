@@ -542,11 +542,17 @@ def _gone(store, solids) -> bool:
     return asyncio.run(store.get_node(key)) is None and made.entry(key) is None
 
 
+def _kept(store, solids) -> bool:
+    made, _ = solids
+    key = _key(solids)
+    return asyncio.run(store.get_node(key)) is not None and made.entry(key) is not None
+
+
 def test_deleting_a_project_retires_the_node_its_version_held(client, store, solids, tmp_path):
     pid = client.post("/projects", json={"name": "P"}).json()["id"]
     version = asyncio.run(store.add_version(pid, "a bar", CODE, True))
     _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}), owner=LOCAL.key)
-    assert not _gone(store, solids)
+    assert _kept(store, solids)
 
     assert client.delete(f"/projects/{pid}").status_code == 204
     _drained(client)
@@ -581,7 +587,7 @@ def test_a_node_another_project_s_version_holds_is_kept(store, solids, tmp_path)
     assert _delete(store, gone.project_id)
 
     assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{kept.id}"]
-    assert not _gone(store, solids)
+    assert _kept(store, solids)
 
 
 async def _member_of(store, parent, child):
@@ -605,7 +611,7 @@ def test_a_node_an_item_is_keyed_by_is_kept(store, solids, tmp_path):
 
     assert _delete(store, version.project_id)
 
-    assert not _gone(store, solids)
+    assert _kept(store, solids)
 
 
 def test_a_solid_stored_once_its_project_was_deleted_is_let_go(store, solids, held, tmp_path):
