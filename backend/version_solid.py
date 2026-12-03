@@ -17,7 +17,8 @@ from pathlib import Path
 
 from cadless.artifact_kinds import SOLID_FILE
 from cadless.config import settings
-from cadless.item_key import ItemKeyError, literal_types
+from cadless.item_key import ItemKeyError
+from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
 from cadless.solid_store import SolidRefused, SolidStore

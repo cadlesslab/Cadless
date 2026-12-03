@@ -27,13 +27,8 @@ from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
-from cadless.item_key import (
-    ItemKeyError,
-    helpers_called,
-    leaf_key,
-    literal_types,
-    toolchain_identity,
-)
+from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
+from cadless.param_types import literal_types
 from cadless.params import extract_params
 
 logger = logging.getLogger(__name__)
