@@ -13,13 +13,14 @@ not write; plus, for a build of several parts, the whole as one GLB and one
 STEP where those kinds are written, clearing an earlier build's pair by exact
 name.
 
-Given ``--measure`` first, it runs no script: it decodes the solids a parts file
-holds and puts them through the same summary, measurement and export.
+Given ``--measure`` first, it runs no script: it decodes the kit a file holds,
+puts its parts together as their build had them, and puts that through the same
+summary, measurement and export.
 
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
-     python -m cadless._worker_child --measure <parts_file> [<export_dir>] [<scale>]
-     [<wall_secs>] [<check_file>] [<kinds>]
+     python -m cadless._worker_child --measure <kit_file> [<export_dir>] [<scale>]
+     <memory_bytes> [<wall_secs>] [<check_file>] [<kinds>]
 """
 
 from __future__ import annotations
@@ -177,11 +178,29 @@ def _degenerate(summary: dict) -> str | None:
     return None
 
 
+def _volume(result) -> float:
+    """The volume of the solids in ``result``, read from the list its parts are.
+
+    Solids alone: a part is a solid, and the kit a measurement is made again
+    from carries nothing else, so a shell's volume, closed or not, is one no
+    measurement could give back, and a result with no solid has no volume and
+    is refused as no solid. Read from ``solids()``, as the parts, their count and
+    the kit are, rather than from build123d's volume of a compound, which reads
+    no deeper than the compounds directly in it -- and its ``Part`` is a compound
+    around its solid, so one group of them was already too deep. A build then
+    reports the volume its measurement made again gives back, however its parts
+    are grouped, and a solid put in twice counts once, as its kit carries it.
+    A sum, not the space the parts fill together: parts that overlap count in
+    each, as parts side by side under no group always have.
+    """
+    return float(sum(solid.volume for solid in result.solids()))
+
+
 def _summarise(result) -> dict:
     bbox = result.bounding_box()
     size = bbox.size
     return {
-        "volume": float(result.volume),
+        "volume": _volume(result),
         "bbox": [float(size.X), float(size.Y), float(size.Z)],
         # Cheap, deterministic metrics for post-condition assertions.
         # min_wall_thickness is deliberately omitted: a robust OCCT thickness probe
@@ -192,29 +211,21 @@ def _summarise(result) -> dict:
     }
 
 
-def _part_count(result) -> int | None:
-    """Number of disjoint solids in the result, or None if it can't be counted."""
-    try:
-        return len(result.solids())
-    except Exception:  # noqa: BLE001 - metric is best-effort; None -> skipped
-        return None
+def _part_count(result) -> int:
+    """Number of disjoint solids in the result."""
+    return len(result.solids())
 
 
 def _read_tree(result, scale: float):
-    """The build read as a tree of named parts, or ``None`` if its solids cannot be read.
+    """The build read as a tree of named parts.
 
-    A shape whose solids cannot be read is exported whole for the same reason
-    ``_part_count`` returns ``None`` there: the fallback is the old behaviour,
-    not a failure. Nothing after that is caught here: a part that cannot be
-    baked or scaled fails the build as a post-process error, as a result that
-    cannot be scaled does.
+    A shape whose solids cannot be read never reaches here: its volume, read
+    from them first, fails the build as a post-process error. Nothing is caught
+    here either: a part that cannot be baked or scaled fails the build the same
+    way, as a result that cannot be scaled does.
     """
     from cadless.assembly_tree import build_tree  # noqa: PLC0415 - lazy, as the exporters are
 
-    try:
-        result.solids()
-    except Exception:  # noqa: BLE001 - unsplittable shapes export whole, as before
-        return None
     return build_tree(result, scale)
 
 
@@ -238,7 +249,7 @@ def _parts_to_export(result, tree, scale: float) -> list:
     written from the same parts as the export meshed them, a list beside this
     one in the same order.
     """
-    if tree is None or len(tree.parts) < 2:
+    if len(tree.parts) < 2:
         return [result if scale == 1.0 else result.scale(scale, about=(0, 0, 0))]
     return [part.solid for part in tree.parts]
 
@@ -321,7 +332,7 @@ def _finish(
         # world origin after its placement is baked in, as is a whole exported
         # as it stands.
         tree = _read_tree(result, export_scale)
-        summary["parts"] = tree.as_payload()["parts"] if tree is not None else None
+        summary["parts"] = tree.as_payload()["parts"]
         parts = _parts_to_export(result, tree, export_scale)
         # A request asks for the measurement, whatever the flag says. A build of
         # one part has no relation to measure and is left alone, unless an order
@@ -348,7 +359,7 @@ def _finish(
                 asked["probe_budget"] = request.probe_budget
             # The names the tree gave, so what the measurement could not
             # establish is worded as everything else a reader is shown.
-            names = [part.name for part in tree.parts] if tree is not None else None
+            names = [part.name for part in tree.parts]
             summary["assembly"] = asdict(
                 measure_assembly(
                     parts, time_budget=budget, names=names, scale=measure_scale, **asked
@@ -374,7 +385,7 @@ def _finish(
             # run writes, and a solid that cannot be meshed fails the build with
             # no file of it written. The tree's own parts are left bare: they are
             # what was measured, and what every other kind is written from.
-            several = tree is not None and len(tree.parts) > 1
+            several = len(tree.parts) > 1
             prepared = None
             if several:
                 reads_a_mesh = any(kind in exporters.MESHED_KINDS for kind in writers)
@@ -448,49 +459,142 @@ def _asked(check_file: str, kinds_text: str):
     return request, kinds
 
 
-def measure(argv: list[str]) -> int:
-    """Measure and export the solids a caller sends: ``--measure parts export_dir scale wall check kinds``.
+def _processors(quota_file: str = "/sys/fs/cgroup/cpu.max") -> int:
+    """The processors this process is given: those it may run on, held to its cgroup's quota.
 
-    The verdict that enters the store is measured again here, from the solids
-    the caller sends rather than the process that built them (ADR-0011 rule 3).
-    Nothing in this mode runs code: each part is decoded, named as sent, and put
-    through the measurement and export a build's result goes through. The
-    solids arrive in millimetres; ``scale`` is the build's, so what is reported
-    in its units is reported in them again.
+    The quota rather than the processors alone: a container held to two of a
+    machine's sixty-four may run on any of them, two at a time. Where the quota
+    cannot be read, or there is none, the processors it may run on. Only Linux
+    names those; elsewhere the machine's are counted, or one where they cannot
+    be.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count() or 1
+    try:
+        with open(quota_file, encoding="ascii") as fh:
+            quota, period = fh.read().split()
+        held = count if quota == "max" else math.ceil(int(quota) / int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        return count  # no quota of its own to read, as outside a container
+    return min(count, max(1, held))
+
+
+def _limit_memory(budget: int) -> None:
+    """Hold this process to the data it has now and ``budget`` more, writing no core.
+
+    Set once everything measuring loads is loaded and the kernel's threads are
+    started, so ``budget`` is what the work itself may take whatever those
+    reserve, which differs from machine to machine with its processors. Past it
+    an allocation fails, which the kernel does not always survive: the process
+    may end on a signal instead, read by the parent as a measurement that
+    failed. The data limit rather than the address space: the kernel reserves
+    far more address space than it touches, so a limit on that refuses work
+    that would fit. A lower limit already set stays: this only ever narrows.
+
+    Raises ``OSError`` where the memory held cannot be read: measuring without
+    the limit is not the fallback.
+    """
+    import resource  # noqa: PLC0415 - POSIX, and only for a measurement
+
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            held = next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
+    except (OSError, StopIteration, ValueError, IndexError) as unread:
+        raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
+    limit = held + budget
+    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    for already in (soft, hard):
+        if already != resource.RLIM_INFINITY:
+            limit = min(limit, already)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+
+
+def measure(argv: list[str]) -> int:
+    """Measure and export the kit a caller sends.
+
+    ``--measure kit export_dir scale memory wall check kinds``. The verdict that
+    enters the store is measured again here, from the solids the caller sends
+    rather than the process that built them (ADR-0011 rule 3). Nothing in this
+    mode runs code: the kit is decoded and put together as its build had it,
+    then put through the measurement and export a build's result goes through.
+    The solids arrive in millimetres; ``scale`` is the build's, so what is
+    reported in its units is reported in them again. ``memory`` is the data the
+    work may take past what is loaded before it starts, and nothing sent -- the
+    kit, the check asked -- is read before the process is held to it.
     """
     parts_file = argv[2]
     export_dir = argv[3] if len(argv) > 3 and argv[3] else None
     scale = float(argv[4]) if len(argv) > 4 and argv[4] else 1.0
-    wall_secs = float(argv[5]) if len(argv) > 5 and argv[5] else 0.0
+    memory = int(argv[5]) if len(argv) > 5 and argv[5] else 0
+    wall_secs = float(argv[6]) if len(argv) > 6 and argv[6] else 0.0
     if not math.isfinite(scale) or scale <= 0:
         _emit({"ok": False, "error": f"scale {argv[4]!r} is not a positive finite number"})
         return 1
-    asked = _asked(argv[6] if len(argv) > 6 else "", argv[7] if len(argv) > 7 else "")
+    if memory <= 0:
+        _emit({"ok": False, "error": "a measurement needs a limit on its memory, and none was set"})
+        return 1
+    # The linear algebra numpy and scipy load (OpenBLAS) starts a pool of
+    # threads as it loads, as many as the machine has processors whatever this
+    # process is given, each holding data of its own. A measurement asks little
+    # of it, so it is held to one thread.
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    # Everything measuring loads, loaded before the limit: the budget is for the
+    # work, not for the modules it runs.
+    import base64  # noqa: PLC0415 - lazy, as below
+
+    import build123d  # noqa: PLC0415 - the kernel, loaded before the limit
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
+    from OCP.OSD import OSD_ThreadPool  # noqa: PLC0415 - as above
+
+    import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
+    from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
+
+    # The kernel keeps a pool of threads, one for each processor of the
+    # machine unless told otherwise, and each runs work that takes memory of
+    # its own: on a machine of many processors a measurement would need more
+    # than on one of few. So the pool is made only as large as the processors
+    # this process is given. The kernel starts its threads as its parallel work
+    # first asks for them, no more than a job has items; started under the
+    # limit, their stacks would come out of the budget. So all of them are
+    # started here, by a mesh of more boxes than the pool has threads.
+    threads = OSD_ThreadPool.DefaultPool_s(_processors()).NbThreads()
+    boxes = [build123d.Pos(2 * at, 0, 0) * build123d.Box(1, 1, 1) for at in range(threads + 1)]
+    BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
+    try:
+        _limit_memory(memory)
+    except (OSError, ValueError) as unset:
+        _emit({"ok": False, "error": f"a measurement's memory cannot be limited: {unset}"})
+        return 1
+    try:
+        asked = _asked(argv[7] if len(argv) > 7 else "", argv[8] if len(argv) > 8 else "")
+    except MemoryError:
+        _emit({"ok": False, "error": "the check asked needs more memory than a measurement has"})
+        return 1
     if asked is None:
         return 1
     request, kinds = asked
     try:
-        import base64  # noqa: PLC0415 - lazy, as below
-
-        from cadless.solid_bytes import decode  # noqa: PLC0415 - lazy: the kernel
-
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
-            sent = json.load(fh)["parts"]
-        solids = []
-        for part in sent:
-            if not isinstance(part["name"], str):
-                raise ValueError(f"part {len(solids)} has no name")
-            solid = decode(base64.b64decode(part["brep"], validate=True))
-            solid.label = part["name"]
-            solids.append(solid)
-        if not solids:
-            raise ValueError("no parts were sent")
+            kit = json.load(fh)
+        solids = kit["solids"]
+        if not isinstance(solids, list) or not all(isinstance(data, str) for data in solids):
+            raise ValueError("the solids are not each a solid's bytes in base64")
+        kit["solids"] = [base64.b64decode(data, validate=True) for data in solids]
+        result = decode_kit(kit)
+        # The bytes, twice over, are done with once decoded: what the budget
+        # holds is for the measurement.
+        del kit, solids
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as refused:
         _emit({"ok": False, "error": f"the parts sent cannot be measured: {refused}"})
         return 1
-    from build123d import Compound  # noqa: PLC0415 - lazy, as above
-
-    result = solids[0] if len(solids) == 1 else Compound(children=solids)
+    except MemoryError:
+        _emit({"ok": False, "error": "the parts sent need more memory than a measurement has"})
+        return 1
     return _finish(
         result,
         code="",

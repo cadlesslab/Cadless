@@ -24,13 +24,15 @@ import sys
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import cadless
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
 from cadless.worker import measure_locally, run_code
 from worker import reaper
@@ -57,14 +59,17 @@ class RunRequest(BaseModel):
     # What the caller asks of that measurement, and the export kinds it asks for.
     # Typed as anything, so that run_code reads both and answers for what it
     # cannot use. Typed as what each should be, a wrong shape was answered here
-    # before run_code saw it, with all of what was sent repeated back.
+    # before run_code saw it.
     check: Any = None
     kinds: Any = None
 
 
 #: What a measurement request may carry beside the solids' bytes: their base64
-#: is a third larger, and the names, the request and the kinds come with it.
-_MEASURE_OVERHEAD = 1024 * 1024
+#: is a third larger, and each part's names, groups, colour and placement come
+#: with it, with the request and the kinds. A kilobyte a part, for as many parts
+#: as a build may have: a kit of that many whose parts take more on average,
+#: written out, is refused.
+_MEASURE_OVERHEAD = MAX_PARTS * 1024
 
 
 class _Bounded:
@@ -117,6 +122,20 @@ class _Bounded:
 
 
 app.add_middleware(_Bounded)
+
+
+@app.exception_handler(RequestValidationError)
+async def _refused_unread(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Refuse a request that does not read, saying where and why but not what it held.
+
+    The framework's own refusal repeats each field's value, and a field can be
+    a request's worth of bytes: refused, it would be sent back whole.
+    """
+    told = [
+        {key: error[key] for key in ("type", "loc", "msg") if key in error}
+        for error in exc.errors()
+    ]
+    return JSONResponse({"detail": told}, status_code=422)
 
 
 @app.get("/health")
@@ -337,15 +356,35 @@ def run(req: RunRequest, request: Request) -> dict:
     )
 
 
+#: A part's name or a group's, as long as a build's may be.
+_Name = Annotated[str, Field(min_length=1, max_length=NAME_MAX)]
+
+
 class MeasuredPart(BaseModel):
-    name: str
-    brep: str  # the solid's bytes in base64, as cadless.solid_bytes writes them
+    """One part of a kit, as cadless.solid_bytes.encode_kit writes it.
+
+    Every list held to the length a build's has, checked before its entries
+    are: a request of one long list is refused in one error, rather than read
+    into one error an entry, all held in this process with no limit but the
+    container's.
+    """
+
+    name: _Name
+    path: Annotated[list[_Name], Field(max_length=MAX_DEPTH)] = []
+    group_ids: Annotated[list[int], Field(max_length=MAX_DEPTH)] = []
+    color: Annotated[list[float], Field(min_length=4, max_length=4)] | None = None
+    solid: int  # the solid it places, by its place in the kit's solids
+    # Where it places it: a transformation's three rows.
+    location: Annotated[list[float], Field(min_length=12, max_length=12)]
 
 
 class MeasureRequest(BaseModel):
-    """Solids to measure again, with no code: there is nothing here to run."""
+    """A build's parts to measure again, with no code: there is nothing here to run."""
 
-    parts: list[MeasuredPart]
+    name: Annotated[str, Field(max_length=NAME_MAX)] = ""
+    # Each solid's bytes in base64, as cadless.solid_bytes writes them.
+    solids: Annotated[list[str], Field(max_length=MAX_PARTS)]
+    parts: Annotated[list[MeasuredPart], Field(min_length=1, max_length=MAX_PARTS)]
     export_dir: str | None = None
     scale: float = 1.0
     timeout: float | None = None
@@ -365,7 +404,11 @@ def measure(req: MeasureRequest, request: Request) -> dict:
         req.timeout,
         request,
         lambda export_dir, cfg: measure_locally(
-            [part.model_dump() for part in req.parts],
+            {
+                "name": req.name,
+                "solids": req.solids,
+                "parts": [part.model_dump() for part in req.parts],
+            },
             export_dir=export_dir,
             scale=req.scale,
             check=req.check,

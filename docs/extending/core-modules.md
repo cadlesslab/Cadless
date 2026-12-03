@@ -175,6 +175,15 @@ is what it gives up.
 `ExecResult` carries `ok` / `error` / `timed_out`, the geometry summary
 (`volume`, `bbox`, `part_count`, `manifold`, `min_wall_thickness`), the four
 artifact paths, and a `repair_context` the loop feeds back to the model.
+`volume` is every part's own, summed however deep its groups nest, and read
+from the same list of solids as the parts and the kit: parts that overlap count
+in each, not the space they fill together, and a solid put in twice counts
+once, as the kit carries it. A part is a solid, so a shell counts nothing -- a
+measurement made again from the build's kit has none to count -- and a build of
+shells alone is refused as no solid. build123d's own volume of a compound reads
+no deeper than the compounds directly in it, so it left out parts under groups,
+and a build and its measurement made again, which nest the same parts
+otherwise, disagreed.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
@@ -204,9 +213,14 @@ crosses a process boundary as JSON. Three constraints follow from that:
    its field holds reads as not measured, and a success without a volume and box
    it can read is a failed build — as is a success from a child that did not
    exit cleanly.
-2. **Only `RLIMIT_CPU` is set, and the absent address-space cap is deliberate**
-   — see [ADR-0003](../adr/0003-three-layer-sandbox.md). Do not "fix" it by
-   adding `RLIMIT_AS`; memory is bounded at the container level instead.
+2. **A build runs under `RLIMIT_CPU` alone, and the absent address-space cap is
+   deliberate** — see [ADR-0003](../adr/0003-three-layer-sandbox.md). Do not
+   "fix" it by adding `RLIMIT_AS`; a build's memory is bounded at the container
+   level instead. A measurement (below) also holds itself to a data limit, set
+   in the child once the kernel is loaded and its threads started; keep that
+   in measure mode, and start anything else the kernel keeps before it. The
+   limit is set from the memory the child holds, read from `/proc`, so off
+   Linux a measurement refuses rather than run without it.
 3. **The worker service must never delegate to itself.** `worker/service.py`
    constructs `Settings(worker_url="")` explicitly before calling `run_code`, so
    a worker container that happens to inherit a `worker_url` from its
@@ -215,6 +229,27 @@ crosses a process boundary as JSON. Three constraints follow from that:
 `export_scale` applies to exported artifacts only. The returned `volume` and
 `bbox` always stay in the item's authoring units — keep that split if you touch
 the summary, because the catalog goldens depend on it.
+
+```python
+measure_solids(kit, *, export_dir=None, scale=1.0, check=None, kinds=None,
+               config=None) -> ExecResult
+```
+
+**The child's second mode measures a build again with no script**
+([ADR-0011](../adr/0011-item-store-trust.md) rule 3), only ever on a worker.
+`kit` is what `cadless.solid_bytes.encode_kit` writes from a build's tree:
+each solid once, in millimetres and at no location, and per part its name,
+groups, colour and placement. The child decodes the solids and refuses one that
+is not closed and valid, or a placement that does more than turn and move. It
+puts the parts together as the build's result held them -- the solid itself, a
+leaf of several, or the parts under their groups as the whole assembly file
+does (`assembly_compound`) -- so parts that place one solid share it again, and
+refuses a kit whose tree does not read back as the one sent. The result then
+goes through the same `_finish` a build's does. `scale` divides
+what is reported back into the build's units, so it comes from the engine's own
+record of the build, never from a package. Builds and measurements share
+`_finish`: a check that belongs to measuring alone goes in `measure` or in the
+decode, not there.
 
 ## Adding an export format
 

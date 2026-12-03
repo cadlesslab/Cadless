@@ -910,7 +910,7 @@ def prepare(tree, *, mesh: bool) -> Prepared:
     return Prepared(tree, definitions, owner, where, meshed)
 
 
-def _assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):
+def assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):
     """The tree's parts as one Compound: each named and coloured, under its groups.
 
     Built from the parts rather than from the build's own ``result``, because
@@ -1049,12 +1049,12 @@ def export_assembly(
                     f"{part.name}: a face of it carries no mesh to write {whole} from"
                 )
         _write_glb(
-            _assembly_compound(tree, prepared, meshed=True),
+            assembly_compound(tree, prepared, meshed=True),
             paths["assembly_glb"],
             settings.gltf_deflection,
             instanced=True,
             meshed=True,
         )
     if "assembly_step" in paths:
-        _write_step(_assembly_compound(tree, prepared), paths["assembly_step"], instanced=True)
+        _write_step(assembly_compound(tree, prepared), paths["assembly_step"], instanced=True)
     return paths

@@ -218,8 +218,17 @@ Every change that writes, imports into or serves the store keeps all four.
        one-job guard as a build and runs no code to do it; with no worker
        configured, nothing is measured again.
      - The API sends it the solid's bytes from the API's own copy, in the
-       request, so the measuring side never mounts that copy. The solid travels
-       as OCCT's binary BREP. The child returns the verdict and the meshes it
+       request, so the measuring side never mounts that copy. The solids travel
+       as OCCT's binary BREP, in a kit: each solid once with each part's
+       groups, colour and placement, so the build's tree, and which of its
+       parts share a solid, is measured again whole, and a kit that does not
+       read back as that tree is refused. A solid that is not closed and valid
+       is refused, though its build kept it: measured, it gives a volume of
+       space it does not enclose. The scale what is measured is reported at is
+       the engine's own record of the build's, never what a package says of
+       itself, since a wrong one reports a solid of another size; for the same
+       reason a placement may only turn and move a part. The child returns the
+       verdict and the meshes it
        wrote from that same solid through a fresh staging directory, which the
        API takes by rule 1's single copy, and the API writes the motion file
        from that verdict, as it does for every build. The verdict and what is
@@ -238,7 +247,8 @@ Every change that writes, imports into or serves the store keeps all four.
      verdict is true of it; matching the recipe rests on the sandbox. Nor is the
      reading of the solid: OCCT's reader runs on bytes that a build past the
      first layer may have written. It runs in the sandboxed child under a
-     build's limits, so a fault in the reader costs that measurement.
+     build's limits and a memory limit of its own, so a fault in the reader
+     costs that measurement.
 4. **No mesh, hull or declared envelope decides that two parts are free.**
    - *Threat:* a bound says two parts miss when their solids touch, and a kit
      passes its check but prints fused or cannot be put together.

@@ -453,12 +453,12 @@ catalog content read-only.
   `unix:<path>` address. The worker image still listens on port 9000 by default,
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
-- The worker also takes `POST /measure`: solids sent as OCCT binary BREP
-  (`cadless.solid_bytes`) are measured and exported by the build child running
-  no code, behind `/run`'s guards; a body past `CADLESS_WORKER_MEASURE_MAX_BYTES`
-  is refused without reading the rest. `cadless.worker.measure_solids` sends
-  them, only to a worker, to measure again a verdict that is to be stored
-  (ADR-0011 rule 3); the caller writes the motion file from it and its meshes.
+- The worker also takes `POST /measure`: a build's kit (`cadless.solid_bytes`:
+  each solid once as OCCT binary BREP, each part's groups, colour and placement)
+  is put together, measured and exported by the build child running no code,
+  under a memory limit of its own and behind `/run`'s guards; a body past
+  `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused, read no further. `measure_solids`
+  sends it, only to a worker, when a verdict is to be stored (ADR-0011 rule 3).
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
