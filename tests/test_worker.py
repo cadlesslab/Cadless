@@ -858,6 +858,18 @@ def test_a_budget_with_no_size_limit_to_lower_still_counts_the_run_s_cap(monkeyp
         second.write_bytes(b"x" * 60)
 
 
+def test_files_each_within_the_cap_on_one_file_fit_it_together(monkeypatch):
+    # A build's part solids are written as a set: each is held to the cap on
+    # one file, and only the run's cap to what they come to in all.
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.delenv(RUN_BYTES, raising=False)
+    budget = _Budget()
+    budget.file = 100
+
+    assert budget.all_fit([60, 60])
+    assert not budget.all_fit([60, 101])
+
+
 def test_a_file_exactly_the_cap_on_one_file_is_written(tmp_path):
     # The limit sits a byte past the cap, so a file that fits it exactly is
     # told from one cut there; staging takes a file of the cap, so must the child.

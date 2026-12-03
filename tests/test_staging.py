@@ -380,6 +380,17 @@ def test_a_closure_takes_no_part_solid(run):
     assert _take(run_dir, dest, leaves_only=True) == {"leaf_0.brep"}
 
 
+def test_a_closure_takes_its_leaves_however_many_part_solids_lie_beside_them(run, monkeypatch):
+    # Part solids are no closure's to take, so none of them counts against it.
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_PARTS", 2)
+    _write(run_dir / "leaf_0.brep", b"leaf 0")
+    for n in (0, 1, 2):
+        _write(run_dir / f"solid_{n}.brep", b"a part solid")
+
+    assert _take(run_dir, dest, leaves_only=True) == {"leaf_0.brep"}
+
+
 def test_a_closure_s_leaves_are_taken_outside_the_count_of_its_files(run):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
