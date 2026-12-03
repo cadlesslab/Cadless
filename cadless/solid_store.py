@@ -949,6 +949,10 @@ async def _files_and_rows(
 ) -> Stored:
     rows = {
         "doc": {"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+        # TECH-DEBT: the first writer's script is kept as it was written, with the comments
+        # and docstrings no key covers, so a node another version still holds keeps a
+        # deleted project's comments / record the canonical text the key is taken from,
+        # once the key library can key that text, which it refuses as a recipe today
         "recipe": recipe,
         "params": {"values": dict(params), "types": dict(types)},
     }

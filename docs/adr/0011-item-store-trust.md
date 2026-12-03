@@ -58,9 +58,16 @@ version whose solid is not stored keeps no root and is otherwise as before. A
 deleted project's versions let go of the nodes they held, and deleting it from
 its route retires each of those nodes that nothing holds or is keyed by any
 longer; so is a solid stored for a version whose project was deleted while it
-was being stored. So a one-part build is under rule 2, with the import's caveat
-on the toolchain its key names, and under rule 3's scale; meshes written from
-the solid measured rather than the build's are still to come.
+was being stored. A node another version still holds keeps the script of the
+build that stored it first as that build wrote it, so the comments and
+docstrings no key covers stay after that build's project is deleted, though no
+route reads a node's rows. Recording the canonical text the key is taken from
+would end that, but the key library refuses that text as a recipe, its params
+written as `...`, so a key taken from it could not be shown to be the same; it
+is left as it is until that text can be keyed. So a one-part build is under
+rule 2, with the import's caveat on the toolchain its key names, and under rule
+3's scale; meshes written from the solid measured rather than the build's are
+still to come.
 
 These writers are ordinary user builds, so they fill the store every build
 shares, and the first writer of a key wins. A script that gets past the first
