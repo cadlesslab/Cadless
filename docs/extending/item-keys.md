@@ -27,7 +27,7 @@ keys, locations and the members document; every key version 1 gave is unchanged.
 | Key | The sha256, as lowercase hex, of |
 | --- | --- |
 | Leaf | the canonical recipe, a 0x00 byte, the canonical params, a 0x00 byte, the toolchain |
-| Part | the leaf key, a 0x00 byte, the solid's place in decimal |
+| Part | the leaf key as its 64 hex digits, a 0x00 byte, the solid's place in decimal |
 | Item | the canonical JSON of the item document, its own top-level `key` field left out |
 
 None of the three parts of a leaf key holds a 0x00 byte (a recipe or toolchain
@@ -110,14 +110,30 @@ A build places each of its parts by a **location**: twelve numbers, the three ro
 of a turn, each followed by one number of the move. `location_pose` gives the pose
 a location is:
 
-1. A location is refused unless each row of its turn is within 1e-6 of unit
-   length and of right angles to the others, and the turn does not mirror (its
-   determinant is positive). Anything else scales, shears or mirrors what it
-   places, which no pose can.
-2. The turn is read as its quaternion, taken from the largest of the trace and
-   the three diagonal terms so that nothing is divided by a number near zero, and
-   made unit length.
+1. A location is refused unless the product of each row of its turn with itself
+   is within 1e-6 of one, and with each other row within 1e-6 of nought, and
+   the turn does not mirror (its determinant is positive). Anything else scales,
+   shears or mirrors what it places, which no pose can. A location with any
+   number of its turn past two is refused before anything is multiplied.
+2. The turn, rows `(a b c)`, `(d e f)` and `(g h i)`, with trace `t = a + e + i`,
+   is read as its quaternion `(x, y, z, w)` from the largest of `a`, `e`, `i`
+   and `t`, the earlier of them in that order on a tie:
+
+   | Largest | `(x, y, z, w)` |
+   | --- | --- |
+   | `a` | `(1 - t + 2a, d + b, g + c, h - f)` |
+   | `e` | `(b + d, 1 - t + 2e, h + f, c - g)` |
+   | `i` | `(c + g, f + h, 1 - t + 2i, d - b)` |
+   | `t` | `(h - f, c - g, d - b, 1 + t)` |
+
+   Then it is divided by its length, taken with `math.fsum`. So the largest part
+   of the quaternion is never the difference of two numbers near each other.
 3. The move and that quaternion are put through `canonical_pose`.
+
+Two readings of a turn that is a little off one can round to different poses,
+so a reader keying locations follows this rule exactly. It is the rule
+`scipy.spatial.transform.Rotation.from_matrix` follows, and every location vector
+is checked against it.
 
 A turn worked out in doubles is near a turn rather than exactly one, so a location
 the engine writes reads back as the pose it was written from.
@@ -295,8 +311,9 @@ The engine stores a build of several parts as one item with members, written as 
 ```
 
 - `members` follow the build's own order.
-- A member is a part, keyed by its part key, or a named group of the build, keyed
-  by a members document of its own. A group is placed at the identity pose, and each part
+- A member is a part, keyed by its part key, or a named group of the build,
+  keyed by a members document of its own. A group stands where its first part
+  stands in the build's order, and is placed at the identity pose; each part
   carries its whole location as a pose.
 - `name` is the part's or group's name in the build. Names can repeat, so a
   member is told apart by its place in `members`.
@@ -340,8 +357,8 @@ enforced yet. Keys assume what they will require:
 
 `cadless/item_key_vectors.json` ships inside the package, so it arrives with the
 wheel. It records `definitions`, then cases in eight sections (`jcs`, `params`,
-`pose`, `recipe`, `leaf`, `item`, and from version 2 `part` and `location`). Each case gives its input and either its
-outcome or `"refused": true`; numbers given as `bits` are IEEE 754 doubles in hex.
+`pose`, `recipe`, `leaf`, `item`, and from version 2 `part` and `location`).
+Each case gives its input and either its outcome or `"refused": true`; numbers given as `bits` are IEEE 754 doubles in hex.
 Leaf cases name their toolchain as text, so their keys do not depend on the rest
 of the machine; a leaf case with a `python` field applies on that Python minor
 version only, and every supported version has its own. `tests/test_item_key.py`
@@ -377,7 +394,9 @@ so it ships as a new definitions version, never inside the current one:
 
 A version that only adds a kind of key, leaving every preimage the old one had as
 it was, is still a new version, so that a reader can tell which kinds it can
-check; its release notes say that every old key stays as it was. Version 2 is one.
+check. Its release notes say that each old kind is computed as it was: a key
+still moves where its toolchain text does, as with any change to a hashed file.
+Version 2 is one.
 
 Adding a helper is not a definitions change, and neither is an engine module that
 a helper's source starts to import: each needs its place in `HELPER_SOURCES`, and
