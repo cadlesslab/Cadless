@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import cadless
+from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
 from cadless.config import settings
 from cadless.identity import has_principal_resolver
@@ -260,6 +261,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         await _autoload_catalog(store)
         yield
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
+        # After the turns: a turn that ends while they drain can still save a
+        # version, and start keeping its solid.
+        await app.state.solid_tasks.close()
 
     app = FastAPI(
         title="Cadless",
@@ -282,6 +286,9 @@ def create_app(store: Store | None = None) -> FastAPI:
     # response that started each one, so a client that goes away cannot end a turn;
     # per app for the same reason as the gates above, since a task belongs to a loop.
     app.state.turns = TurnRegistry()
+    # The solid store's work done once a route has answered: per app, as the
+    # turns are, and held by the app for the same reason.
+    app.state.solid_tasks = SolidTasks()
 
     app.add_middleware(
         CORSMiddleware,

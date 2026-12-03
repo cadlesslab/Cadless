@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +17,7 @@ import backend.routers.generation as gen
 from backend import version_solid
 from backend.app import create_app
 from backend.routers import chat, versions
+from backend.solid_tasks import SolidTasks
 from backend.version_solid import keep_solid
 from cadless import solid_store
 from cadless.config import settings
@@ -23,12 +26,31 @@ from cadless.pipeline import GenerationResult
 from cadless.scoped_store import ScopedStore
 from cadless.solid_store import Measured, SolidRefused, SolidStore
 from cadless.store import Store
+from tests.chat_api_helpers import (
+    ScriptedProvider,
+    StubPipeline,
+    _install,
+    _messages,
+    _stream_chat,
+    _text_turn,
+    _tool_turn,
+)
 
 A, B = "user-a", "user-b"
 CODE = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 PARAMS = {"w": 10.0, "n": 2}
 TYPES = {"w": "float", "n": "int"}
 _FACTS = Measured(6.0, (1.0, 2.0, 3.0), True)
+#: How long a held measurement waits to be let go before it answers anyway: so
+#: a route that waits on it answers late, with its root kept, rather than never.
+_HELD_S = 5.0
+
+
+@pytest.fixture(autouse=True)
+def _no_catalog(monkeypatch, tmp_path):
+    # An app started here loads no catalog: no test here reads one, and loading
+    # the bundled one is most of what starting an app costs.
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
 
 
 @pytest.fixture
@@ -59,6 +81,22 @@ def solids(tmp_path, monkeypatch):
         version_solid, "settings", settings.model_copy(update={"worker_url": "http://w.invalid"})
     )
     return made, measured
+
+
+@pytest.fixture
+def held(solids, monkeypatch):
+    """A measurement that waits to be let go: set when it starts, and the event that lets it go."""
+    made, _ = solids
+    measuring, release = threading.Event(), threading.Event()
+
+    def measure(solid):
+        measuring.set()
+        release.wait(_HELD_S)
+        return _FACTS
+
+    monkeypatch.setattr(made, "measure", measure)
+    yield measuring, release
+    release.set()
 
 
 def _run(path: Path, files: dict[str, bytes]) -> Path:
@@ -165,8 +203,16 @@ def test_a_node_retired_before_it_is_recorded_is_no_root(store, solids, tmp_path
 
 
 def _keep(store, version, run_dir, code=CODE, owner=A):
-    scoped = ScopedStore(store, Principal(owner))
-    return asyncio.run(keep_solid(scoped, version.id, run_dir, code))
+    """Keep the solid in ``run_dir`` for ``version``, wait until it is stored, and return its root."""
+
+    async def go():
+        tasks = SolidTasks()
+        scoped = ScopedStore(store, Principal(owner))
+        await keep_solid(tasks, scoped, version.id, run_dir, code)
+        await tasks.drain()
+
+    asyncio.run(go())
+    return _read(store, version.id).root_key
 
 
 def test_two_versions_of_one_script_store_its_solid_once_held_by_both(store, solids, tmp_path):
@@ -197,6 +243,12 @@ def test_the_solid_is_stored_alone_and_the_build_s_exports_are_left(store, solid
 
     assert {b.kind for b in asyncio.run(store.get_node(key)).blobs} == {"brep"}
     assert sorted(p.name for p in run_dir.iterdir()) == ["model.glb", "model.step"]
+
+
+def test_nothing_set_apart_is_left_once_a_solid_is_stored(store, solids, tmp_path):
+    _keep(store, _version(store, A), _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert list((tmp_path / "artifacts" / "_staging").iterdir()) == []
 
 
 def test_a_build_that_left_no_solid_records_no_root(store, solids, tmp_path):
@@ -281,16 +333,21 @@ def client(store):
         yield c
 
 
+def _drained(client):
+    """Wait until every solid the app is still storing is stored, or given up."""
+    client.portal.call(client.app.state.solid_tasks.drain)
+
+
 def _current_when_kept(store, monkeypatch, module):
     """Whether each version was current already when its solid was kept: a list, one per call."""
     seen = []
     real = module.keep_solid
 
-    async def spy(scoped, version_id, run_dir, code):
+    async def spy(tasks, scoped, version_id, run_dir, code):
         version = await store.get_version(version_id)
         project = await store.get_project(version.project_id)
         seen.append(project.current_version_id == version_id)
-        return await real(scoped, version_id, run_dir, code)
+        return await real(tasks, scoped, version_id, run_dir, code)
 
     monkeypatch.setattr(module, "keep_solid", spy)
     return seen
@@ -301,20 +358,40 @@ def _holds(store, version_id):
     return root is not None and asyncio.run(store.node_holders(root)) == [f"version:{version_id}"]
 
 
-def test_a_generated_version_records_its_solid(client, store, solids, monkeypatch):
-    def built(intent, export_dir, on_progress=None, prior_code=None):
-        (Path(export_dir) / "model.glb").write_bytes(b"glTF")
-        (Path(export_dir) / "solid.brep").write_bytes(b"brep")
-        return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
+def _built(intent, export_dir, on_progress=None, prior_code=None):
+    (Path(export_dir) / "model.glb").write_bytes(b"glTF")
+    (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+    return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
 
-    monkeypatch.setattr(gen, "generate_cad", built)
+
+def test_a_generated_version_records_its_solid(client, store, solids, monkeypatch):
+    monkeypatch.setattr(gen, "generate_cad", _built)
     current = _current_when_kept(store, monkeypatch, gen)
     pid = client.post("/projects", json={"name": "P"}).json()["id"]
 
     version = client.post(f"/projects/{pid}/generate", json={"prompt": "a bar"}).json()["version"]
+    _drained(client)
 
     assert _holds(store, version["id"])
     assert current == [True]
+
+
+def test_a_generation_is_done_while_its_solid_is_still_being_stored(
+    client, store, solids, held, monkeypatch
+):
+    _, release = held
+    monkeypatch.setattr(gen, "generate_cad", _built)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with client.stream("GET", f"/projects/{pid}/generate/stream", params={"prompt": "a"}) as r:
+        events = [json.loads(line[5:]) for line in r.iter_lines() if line.startswith("data:")]
+    [done] = [event for event in events if event["event"] == "done"]
+
+    assert done["ok"] is True
+    assert _read(store, done["version_id"]).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, done["version_id"])
 
 
 def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
@@ -327,7 +404,7 @@ def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
     monkeypatch.setattr(gen, "generate_cad", built)
     settled = []
 
-    async def spy(scoped, version_id, run_dir, code):
+    async def spy(tasks, scoped, version_id, run_dir, code):
         version = await store.get_version(version_id)
         session = await store.get_or_create_session(version.project_id)
         replies = [m for m in await store.list_messages(session.id) if m.version_id == version_id]
@@ -341,21 +418,43 @@ def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
     assert settled == [["ok"]]
 
 
-def test_a_reparametrized_version_records_its_solid(client, store, solids, monkeypatch):
-    code = 'from build123d import *\nparams = {"size": 10}\nresult = Box(params["size"], 2, 3)\n'
+_BOX = 'from build123d import *\nparams = {"size": 10}\nresult = Box(params["size"], 2, 3)\n'
 
+
+def _a_box(store):
     async def seed():
         project = await store.create_project("P")
-        return await store.add_version(project.id, "a box", code, True, parameters={"size": 10})
+        return await store.add_version(project.id, "a box", _BOX, True, parameters={"size": 10})
 
-    version = asyncio.run(seed())
+    return asyncio.run(seed())
+
+
+def test_a_reparametrized_version_records_its_solid(client, store, solids, monkeypatch):
+    version = _a_box(store)
     current = _current_when_kept(store, monkeypatch, versions)
 
     reply = client.post(f"/versions/{version.id}/reparametrize", json={"params": {"size": 12}})
+    _drained(client)
 
     assert reply.status_code == 200, reply.text
     assert _holds(store, reply.json()["version"]["id"])
     assert current == [True]
+
+
+def test_a_change_of_params_answers_while_its_solid_is_still_being_stored(
+    client, store, solids, held
+):
+    _, release = held
+    version = _a_box(store)
+
+    reply = client.post(f"/versions/{version.id}/reparametrize", json={"params": {"size": 12}})
+
+    assert reply.status_code == 200, reply.text
+    made = reply.json()["version"]["id"]
+    assert _read(store, made).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, made)
 
 
 def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeypatch):
@@ -365,13 +464,75 @@ def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeyp
     payload = {"ok": True, "code": CODE, "thumbnail": str(built / "model.glb")}
 
     async def go():
+        tasks = SolidTasks()
         project = await store.create_project("P")
-        return await chat._persist_tool_version(
-            store, project.id, "a bar", payload, staging=staging
+        made = await chat._persist_tool_version(
+            store, project.id, "a bar", payload, staging=staging, solid_tasks=tasks
         )
+        await tasks.drain()
+        return made
 
     assert _holds(store, asyncio.run(go()))
     assert current == [True]
+
+
+class _SolidPipeline(StubPipeline):
+    """The stand-in build, leaving a solid beside its exports as a build of one part does."""
+
+    def run(self, intent, export_dir=None, *args, **kwargs):
+        result = super().run(intent, export_dir, *args, **kwargs)
+        (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+        return result
+
+
+def test_a_chat_turn_settles_ok_while_its_solid_is_still_being_stored(
+    client, store, solids, held, monkeypatch
+):
+    """The turn's thread waits only so long for a write, and its settle takes the
+    write lock the write holds: a turn that settles, and settles ok, while the solid
+    is still being stored waited on neither."""
+    _, release = held
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("Done."),
+        ]
+    )
+    _install(monkeypatch, provider, _SolidPipeline())
+    monkeypatch.setattr(chat, "_BRIDGE_TIMEOUT_S", 2.0)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    events = _stream_chat(client, pid)
+
+    assert not [event for event in events if event.get("event") == "error"]
+    [reply] = [m for m in _messages(store, pid) if m.role == "assistant"]
+    assert (reply.status, reply.version_id is not None) == ("ok", True)
+    assert _read(store, reply.version_id).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, reply.version_id)
+
+
+# ---- shutdown ----------------------------------------------------------------
+
+
+def test_closing_cancels_every_task_and_waits_for_it_to_end(store):
+    ended = []
+
+    async def stores():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append("ended")
+
+    async def go():
+        tasks = SolidTasks()
+        tasks.start(stores())
+        await asyncio.sleep(0)
+        await asyncio.wait_for(tasks.close(), 5)
+        return list(ended)
+
+    assert asyncio.run(go()) == ["ended"]
 
 
 # ---- startup -----------------------------------------------------------------

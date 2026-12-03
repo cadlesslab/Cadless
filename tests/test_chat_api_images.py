@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 import backend.routers.chat as chat
 from backend.app import create_app
+from backend.solid_tasks import SolidTasks
 from cadless.llm.types import ContentBlock
 from cadless.store import Store
 from tests.chat_api_helpers import (
@@ -636,7 +637,9 @@ def test_a_tool_result_s_files_are_taken_only_from_the_turn_s_staging(store, tmp
         await store.init()
         p = await store.create_project("P")
         payload = {"ok": True, "code": "result = 1", "thumbnail": str(elsewhere / "model.glb")}
-        vid = await chat._persist_tool_version(store, p.id, "x", payload, staging=staging)
+        vid = await chat._persist_tool_version(
+            store, p.id, "x", payload, staging=staging, solid_tasks=SolidTasks()
+        )
         return await store.list_artifacts(vid)
 
     assert asyncio.run(go()) == []

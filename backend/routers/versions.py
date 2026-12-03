@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -179,7 +179,10 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
 
 @router.post("/versions/{version_id}/reparametrize", response_model=ReparametrizeResponse)
 async def reparametrize_version(
-    version_id: int, body: ReparametrizeRequest, store: ScopedStore = Depends(get_store)
+    version_id: int,
+    body: ReparametrizeRequest,
+    request: Request,
+    store: ScopedStore = Depends(get_store),
 ):
     """Re-run a version with overridden dimensions — deterministic, no LLM call.
 
@@ -234,7 +237,9 @@ async def reparametrize_version(
         if rb.ok:
             await artifact_io.copy_and_register(store, new_version.id, staging)
             await store.set_current_version(version.project_id, new_version.id)
-            await keep_solid(store, new_version.id, staging, new_code)
+            await keep_solid(
+                request.app.state.solid_tasks, store, new_version.id, staging, new_code
+            )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return ReparametrizeResponse(
