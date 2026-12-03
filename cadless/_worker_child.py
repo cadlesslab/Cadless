@@ -383,7 +383,7 @@ def _finish(
             solid_file = Path(export_dir) / SOLID_FILE
             if solid_file.is_symlink() or solid_file.exists():
                 solid_file.unlink()
-            if keeps_solid and tree is not None and len(tree.parts) == 1:
+            if keeps_solid and len(tree.parts) == 1:
                 from cadless.assembly_tree import bake  # noqa: PLC0415 - lazy, as above
                 from cadless.solid_bytes import encode  # noqa: PLC0415 - lazy, as above
 
