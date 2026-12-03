@@ -698,6 +698,29 @@ def test_leaves_left_in_the_export_directory_are_removed_off_the_loop(
     assert not list((tmp_path / "out").glob("leaf_*"))
 
 
+def test_a_built_leaf_is_looked_at_off_the_loop(data, store, tmp_path, monkeypatch):
+    _worker_reports(monkeypatch, _built)
+
+    async def refused(*args, **kwargs):
+        raise closure.SolidRefused("the store was busy")
+
+    monkeypatch.setattr(closure, "store_solid", refused)
+    on_the_loop = []
+    for name in ("is_file", "is_symlink"):
+
+        def looking(path, *args, _looked=getattr(closure.Path, name), **kwargs):
+            if path.name.startswith("leaf_"):
+                on_the_loop.append(threading.current_thread() is threading.main_thread())
+            return _looked(path, *args, **kwargs)
+
+        monkeypatch.setattr(closure.Path, name, looking)
+
+    result = _one_box(data, store, tmp_path)
+
+    assert result.solids[0]["error"] == "built, but not stored: the store was busy"
+    assert on_the_loop and not any(on_the_loop)
+
+
 def test_a_report_that_says_a_leaf_sent_as_a_recipe_was_held_is_not_taken_as_said(
     data, store, tmp_path, monkeypatch
 ):

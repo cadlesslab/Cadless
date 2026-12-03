@@ -502,13 +502,13 @@ async def _stored(
     store: Store, solids: SolidStore, built: Path, leaf: ResolvedLeaf
 ) -> tuple[Measured | None, str | None]:
     """Store the leaf the worker built at ``built``: what was measured of it, or why it was not."""
-    if not built.is_file() or built.is_symlink():
-        return None, "built, but not taken out of staging"
     try:
         alone = await asyncio.to_thread(_set_apart, built)
     except OSError as failed:
         logger.warning("the leaf %s could not be set apart to store: %s", leaf.key, failed)
         return None, f"built, but not stored: {failed}"
+    if alone is None:
+        return None, "built, but not taken out of staging"
     try:
         kept = await store_solid(
             store, solids, alone, recipe=leaf.recipe, params=leaf.params, types=leaf.types
@@ -527,8 +527,14 @@ async def _stored(
     return kept.measured, None
 
 
-def _set_apart(built: Path) -> Path:
-    """A new directory beside ``built`` holding it alone, as the store takes a solid."""
+def _set_apart(built: Path) -> Path | None:
+    """A new directory beside ``built`` holding it alone, as the store takes a solid.
+
+    ``None``, with nothing made, where ``built`` is not a plain file: a leaf the
+    worker said it built but that was not taken out of staging.
+    """
+    if not built.is_file() or built.is_symlink():
+        return None
     alone = Path(tempfile.mkdtemp(prefix="leaf-", dir=built.parent))
     built.rename(alone / SOLID_FILE)
     return alone
