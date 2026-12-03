@@ -579,9 +579,10 @@ class SolidStore:
         where it did; :class:`EntryDamaged`, one of those, where the entry
         already stored under the key is damaged -- its record gone, a directory,
         a link, too large, unparsable, naming another key, a file an entry does
-        not hold or no solid, or no solid's facts, or a file it names not a plain
-        file of the size and digest it records; and ``OSError`` where a file cannot be read
-        or the store cannot be written. Nothing is stored then.
+        not hold or no solid, no solid's facts, or meshes that are not a level's
+        or not its files, or a file it names not a plain file of the size and
+        digest it records; and ``OSError`` where a file cannot be read or the
+        store cannot be written. Nothing is stored then.
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
@@ -1437,9 +1438,10 @@ def _kept(entry: Path, key: str) -> _Recorded:
 
     Raises :class:`EntryDamaged` where its record is gone, a directory, a link,
     too large or unparsable, names another key, a file an entry does not hold or
-    no solid, or records no solid's facts or meshes that are not a level's, or
-    where a file it names is not a plain file of the size and digest it records;
-    and ``OSError`` where reading fails otherwise, which says nothing of the entry.
+    no solid, or records no solid's facts or meshes that are not a level's or not
+    its files, or where a file it names is not a plain file of the size and
+    digest it records; and ``OSError`` where reading fails otherwise, which says
+    nothing of the entry.
     """
     files, measured, meshes = _read_meta(entry, key)
     for recorded in files:
