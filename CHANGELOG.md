@@ -1,5 +1,31 @@
 # Changelog
 
+## [2.0.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.9.1...backend-v2.0.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* rebuild every step of an imported package and keep what it built ([#137](https://github.com/cadlesslab/Cadless/issues/137))
+
+### Features
+
+* bound the worker's measure mode and measure a build as it was built ([#141](https://github.com/cadlesslab/Cadless/issues/141)) ([749eb4f](https://github.com/cadlesslab/Cadless/commit/749eb4f3d8adff2b62f17b7bffcb19c3e084f8e0))
+* build a closure of items by key ([#144](https://github.com/cadlesslab/Cadless/issues/144)) ([106d1ed](https://github.com/cadlesslab/Cadless/commit/106d1edea6e55b7f7dd94a200881a1edb5d7c1b0))
+* keep a one-part build's solid as its version's root ([#143](https://github.com/cadlesslab/Cadless/issues/143)) ([f3e92b9](https://github.com/cadlesslab/Cadless/commit/f3e92b9298e0d79cb267a9b4c03866a0563106e6))
+* keep each built solid once, in a store keyed by its leaf key ([#140](https://github.com/cadlesslab/Cadless/issues/140)) ([0780128](https://github.com/cadlesslab/Cadless/commit/0780128b1cf7621516fdd5245d321fcd652642d8))
+* keep the worker to a staging directory of its own ([#134](https://github.com/cadlesslab/Cadless/issues/134)) ([0c8671d](https://github.com/cadlesslab/Cadless/commit/0c8671dda13cf21223aebd4939205eafa99d1d62))
+* measure a solid on the worker before the store keeps it ([#142](https://github.com/cadlesslab/Cadless/issues/142)) ([c8e9405](https://github.com/cadlesslab/Cadless/commit/c8e94051aec315f43e4b5de91f1bf66c6d8ee89f))
+* measure a stored solid again where no script runs ([#136](https://github.com/cadlesslab/Cadless/issues/136)) ([202688f](https://github.com/cadlesslab/Cadless/commit/202688ff772a896e2db7531ab569878a1880662f))
+* put the compose worker on no network, behind a socket ([#135](https://github.com/cadlesslab/Cadless/issues/135)) ([c029085](https://github.com/cadlesslab/Cadless/commit/c0290850ed84fc73f8532118bbf113a9edda195c))
+* rebuild every step of an imported package and keep what it built ([#137](https://github.com/cadlesslab/Cadless/issues/137)) ([ae3f084](https://github.com/cadlesslab/Cadless/commit/ae3f084a3301a7104c4433d303b993ea6591d276))
+* serve an item imported before rebuilds only as an unverified preview ([#139](https://github.com/cadlesslab/Cadless/issues/139)) ([e11f11e](https://github.com/cadlesslab/Cadless/commit/e11f11ee7649158901db0202ac8a1653074fe671))
+
+
+### Fixes
+
+* plate parts that fit with one turned, and make print refusals read true ([#132](https://github.com/cadlesslab/Cadless/issues/132)) ([763a28c](https://github.com/cadlesslab/Cadless/commit/763a28c4a41e7b3d36dcb19b217ebcec86c4ff50))
+* refuse the plain download of a model short of part files ([#133](https://github.com/cadlesslab/Cadless/issues/133)) ([9f43148](https://github.com/cadlesslab/Cadless/commit/9f431482cc11407e7d8a2a3c78e02e3e7f6a20cf))
+
 ## [1.9.1](https://github.com/cadlesslab/Cadless/compare/backend-v1.9.0...backend-v1.9.1) (2026-12-01)
 
 
