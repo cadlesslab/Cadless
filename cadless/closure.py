@@ -32,13 +32,8 @@ from pathlib import Path
 from cadless.artifact_kinds import SOLID_FILE, earlier_leaf, leaf_file
 from cadless.assembly_tree import FARTHEST, MAX_DEPTH, MAX_PARTS, NAME_MAX, readable
 from cadless.config import Settings, settings
-from cadless.item_key import (
-    ItemKeyError,
-    canonical_params,
-    canonical_pose,
-    literal_types,
-    typed_params,
-)
+from cadless.item_key import ItemKeyError, canonical_params, canonical_pose, typed_params
+from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.solid_store import Measured, SolidRefused, SolidStore, store_solid
 from cadless.store import Store
