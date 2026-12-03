@@ -1539,7 +1539,7 @@ def test_a_location_no_vector_can_hold_is_refused(location) -> None:
 def test_a_pose_whose_quaternion_is_too_large_to_square_and_sum_is_refused() -> None:
     # Each part squares to a double, and their sum to none.
     with pytest.raises(ItemKeyError, match="far from unit length"):
-        canonical_pose([0, 0, 0, 1.5e154, 1.5e154, 0, 0])
+        canonical_pose([0, 0, 0, 1e154, 1e154, 0, 0])
 
 
 # --- shared vectors ---------------------------------------------------------

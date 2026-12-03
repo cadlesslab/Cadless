@@ -7,7 +7,14 @@ import json
 
 import pytest
 
-from cadless.assembly_tree import MAX_DEPTH, MAX_LAYOUT_BYTES, MAX_PARTS, NAME_MAX, layout_bytes
+from cadless.assembly_tree import (
+    MAX_DEPTH,
+    MAX_LAYOUT_BYTES,
+    MAX_PARTS,
+    NAME_MAX,
+    layout_bytes,
+    parts_record,
+)
 from cadless.item_key import ItemKeyError
 from cadless.members import build_nodes, kit_record
 from tests.kit_helpers import UNTURNED, placing
@@ -220,24 +227,48 @@ def test_two_groups_may_share_a_name():
     assert kit_record(raw) is not None
 
 
-def test_the_largest_layout_a_build_may_leave_is_one_that_is_read():
-    # Every name as long as a name may be, of a character UTF-8 writes in four
-    # bytes, and every number as long as a double or a group id runs.
-    name = "\U0001f527" * NAME_MAX
+def test_the_layout_of_a_build_whose_part_list_is_kept_is_read():
+    # As many parts as a build may have, as deep as a kept part list lets them
+    # be, each named as long as it then lets, and every group id and number as
+    # long as it runs: what a layout adds to a part list, at its largest.
     far = -987654.3210987654
-    raw = [
-        {
-            "name": name,
-            "path": [name] * MAX_DEPTH,
-            "group_ids": [10**9 + part * MAX_DEPTH + depth for depth in range(MAX_DEPTH)],
-            "color": [0.12345678901234567] * 4,
-            "solid": part,
-            "location": [*UNTURNED[:3], far, *UNTURNED[4:7], far, *UNTURNED[8:11], far],
-        }
-        for part in range(MAX_PARTS)
-    ]
 
-    written = layout_bytes(raw)
+    def parts(depth, length):
+        return [
+            {
+                "name": "n" * length,
+                "path": ["g"] * depth,
+                "group_ids": [10**9 + level for level in range(depth)],
+                "color": None,
+                "solid": part,
+                "location": [*UNTURNED[:3], far, *UNTURNED[4:7], far, *UNTURNED[8:11], far],
+            }
+            for part in range(MAX_PARTS)
+        ]
+
+    def kept(raw):
+        listed = [
+            {"index": n, **{k: part[k] for k in ("name", "path", "color")}}
+            for n, part in enumerate(raw)
+        ]
+        return parts_record(listed) is not None
+
+    depth = next(d for d in range(MAX_DEPTH, -1, -1) if kept(parts(d, 1)))
+    # The longest name still kept, halving the range: a longer name only adds.
+    shortest, longest = 1, NAME_MAX
+    while shortest < longest:
+        middle = (shortest + longest + 1) // 2
+        shortest, longest = (
+            (middle, longest) if kept(parts(depth, middle)) else (shortest, middle - 1)
+        )
+    written = layout_bytes(parts(depth, shortest))
 
     assert len(written) <= MAX_LAYOUT_BYTES
     assert kit_record(json.loads(written)["parts"]) is not None
+
+
+def test_a_layout_of_names_too_long_for_a_kept_part_list_is_past_the_cap():
+    name = "n" * NAME_MAX
+    raw = [placing(name, n, [name] * MAX_DEPTH, list(range(MAX_DEPTH))) for n in range(MAX_PARTS)]
+
+    assert len(layout_bytes(raw)) > MAX_LAYOUT_BYTES
