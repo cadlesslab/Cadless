@@ -698,6 +698,25 @@ def test_closing_while_a_solid_is_measured_leaves_it_held_by_its_version(
     assert _read(store, version.id).root_key == _key(solids)
 
 
+def test_a_let_go_the_store_refuses_is_logged_as_a_warning(store, solids, monkeypatch, caplog):
+    async def refused(*args, **kwargs):
+        raise SolidRefused("the store could not take it apart")
+
+    monkeypatch.setattr(solid_tasks, "retire_solid", refused)
+
+    async def go():
+        tasks = SolidTasks(store)
+        tasks.let_go(["d" * 64])
+        await tasks.drain()
+
+    with caplog.at_level(logging.INFO, logger=solid_tasks.__name__):
+        asyncio.run(go())
+
+    [said] = [r for r in caplog.records if r.name == solid_tasks.__name__]
+    assert said.levelno == logging.WARNING
+    assert "the store could not take it apart" in said.getMessage()
+
+
 def test_a_task_that_fails_is_logged_as_an_error(store, caplog):
     async def fails():
         raise RuntimeError("the disk went away")
