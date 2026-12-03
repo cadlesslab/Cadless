@@ -151,9 +151,9 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
 ```
 
 - `_limit_resources` sets POSIX `RLIMIT_CPU`, and `RLIMIT_FSIZE` one byte past
-  `CADLESS_WORKER_FILE_MAX_BYTES`; the child lowers the latter before each file
-  to what `CADLESS_WORKER_RUN_MAX_BYTES` leaves, so a build that writes too much
-  fails as it writes rather than once it has. The wall-clock timeout is
+  `CADLESS_WORKER_FILE_MAX_BYTES`; the child lowers the latter before each
+  export to what `CADLESS_WORKER_RUN_MAX_BYTES` leaves, so a build that writes
+  too much fails as it writes rather than once it has. The wall-clock timeout is
   `settings.exec_timeout_secs` (default 30 s) and also drives the CPU limit. A
   build on a turn that asked for an assembly (`run_code(assembly_turn=True)`,
   which the pipeline sets whenever it builds against an assembly spec) runs on
@@ -204,7 +204,8 @@ relative to it, only the names a build writes, only plain files with one link
 and at most `worker_file_max_bytes`. Anything else under such a name fails the
 build. The reply's paths are moved onto the copy and any that was not taken is
 dropped, then staging is removed; a worker that gave no result has nothing
-taken, and a result that failed has nothing taken but a closure's leaves. The worker service in turn refuses, with 503 since the build never
+taken, and a result that failed has nothing taken but a closure's leaves. The
+worker service in turn refuses, with 503 since the build never
 started, an export directory that is not a run's own directory directly in its
 staging root once links are resolved, or that already holds anything; holds the clock it is sent to the longest of its
 own plain, assembly and bake clocks; runs one build at a time, answering another

@@ -342,9 +342,10 @@ def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
 def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
     """Each file of a build's in ``directory``, with its inode, size and modification time.
 
-    Empty where there is no directory, or none that can be listed: a child
-    cannot write into one either, and fails for it. A closure's leaves are left
-    out, as the process that ran the child writes them, after it.
+    Empty where there is no directory yet, or a file in its place, which a
+    child cannot write into and fails for. Raises :class:`OSError` where a
+    directory cannot be listed. A closure's leaves are left out, as the process
+    that ran the child writes them, after it.
     """
     if not directory:
         return {}
@@ -358,7 +359,7 @@ def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
                     seen = entry.stat(follow_symlinks=False)
                     if not stat.S_ISDIR(seen.st_mode):
                         found[entry.name] = (seen.st_ino, seen.st_size, seen.st_mtime_ns)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
     return found
 
@@ -371,7 +372,12 @@ def remove_written_since(directory: str | None, before: dict[str, tuple[int, int
     one. Only what it wrote: a directory is reused across runs, and what an
     earlier one left that this one did not touch is that run's, not this one's.
     """
-    for name, mark in build_files_in(directory).items():
+    try:
+        after = build_files_in(directory)
+    except OSError as unread:
+        logger.warning("what a build that failed wrote in %s was left: %s", directory, unread)
+        return
+    for name, mark in after.items():
         if before.get(name) != mark:
             try:
                 Path(directory, name).unlink(missing_ok=True)

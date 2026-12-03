@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from cadless import worker
-from cadless._worker_child import RUN_BYTES, SENTINEL
+from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
 from cadless.worker import run_code
 
@@ -773,7 +773,7 @@ def test_a_glb_cut_at_the_cap_names_the_cap_and_leaves_nothing(tmp_path):
 
     res = run_code(_BOX, export_dir=str(tmp_path), config=cfg, kinds=["glb"])
 
-    assert not res.ok and "cap of 256 bytes on one file" in res.error
+    assert not res.ok and "model.glb passed the cap of 256 bytes on one file" in res.error
     assert list(tmp_path.iterdir()) == []
 
 
@@ -785,19 +785,50 @@ def test_a_child_held_to_the_caps_leaves_no_bytecode_cut_short(monkeypatch, tmp_
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     cfg = Settings(worker_url="", worker_file_max_bytes=2048)
 
-    run_code(_BOX, export_dir=str(tmp_path / "out"), config=cfg, kinds=["step"])
+    res = run_code(_BOX, export_dir=str(tmp_path / "out"), config=cfg, kinds=["step"])
 
+    assert "cap of 2048 bytes on one file" in res.error
     for cached in (tmp_path / "cache").rglob("*.pyc"):
         marshal.loads(cached.read_bytes()[16:])
 
 
-def test_an_export_directory_that_cannot_be_listed_fails_the_build(tmp_path):
+def test_an_export_directory_that_is_a_file_fails_the_build(tmp_path):
     taken = tmp_path / "a file"
     taken.write_bytes(b"not a directory")
 
     res = run_code(_BOX, export_dir=str(taken), kinds=["step"])
 
     assert not res.ok and taken.read_bytes() == b"not a directory"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory whatever its mode")
+def test_an_export_directory_that_cannot_be_listed_fails_before_the_build_runs(tmp_path):
+    # What a build wrote there could not be told from what it did not, so
+    # none of it could be removed were the build to fail.
+    shut = tmp_path / "out"
+    shut.mkdir()
+    shut.chmod(0o300)
+    try:
+        res = run_code(_BOX, export_dir=str(shut), kinds=["step"])
+    finally:
+        shut.chmod(0o700)
+
+    assert not res.ok and "cannot be listed" in res.error
+    assert list(shut.iterdir()) == []
+
+
+def test_a_budget_with_no_size_limit_to_lower_still_counts_the_run_s_cap(monkeypatch, tmp_path):
+    # Off POSIX there is no limit to read or lower; the run's cap still holds
+    # once each block is written.
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setenv(RUN_BYTES, "100")
+    budget = _Budget()
+    first, second = tmp_path / "model.stl", tmp_path / "model.obj"
+    with budget.writing(first):
+        first.write_bytes(b"x" * 60)
+
+    with pytest.raises(PastTheCap, match="run's cap of 100 bytes"), budget.writing(second):
+        second.write_bytes(b"x" * 60)
 
 
 def test_a_file_exactly_the_cap_on_one_file_is_written(tmp_path):

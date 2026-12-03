@@ -383,9 +383,9 @@ class _Budget:
             except FileNotFoundError:
                 continue
             if self.file is not None and size > self.file:
-                raise PastTheCap(
-                    f"{os.path.basename(path)} passed the cap of {self.file} bytes on one file"
-                )
+                # The glTF writer's data is cut first, and is named for its glb.
+                shown = os.path.basename(path).replace(".bin.tmp", ".glb")
+                raise PastTheCap(f"{shown} passed the cap of {self.file} bytes on one file")
             if self.left is not None:
                 self.left -= size
                 if self.left < 0:

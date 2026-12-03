@@ -292,8 +292,8 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
 
 #: The signals a limit ends a child with. The CPU limit's soft limit is its hard
 #: one, at which the kernel kills; a soft limit below the hard one sends SIGXCPU.
-#: SIGKILL is also how a container's memory limit ends a process, which cannot
-#: be told from the CPU limit's kill, so it too reads as running out of time.
+#: SIGKILL is also how a container's memory limit ends a process, which is not
+#: told from the CPU limit's kill here, so it too reads as running out of time.
 #: Off POSIX there are neither, nor the limits that send them.
 _LIMIT_SIGNALS = frozenset(
     getattr(signal, name) for name in ("SIGKILL", "SIGXCPU") if hasattr(signal, name)
@@ -430,7 +430,12 @@ def run_code(
         with open(code_file, "w", encoding="utf-8") as fh:
             fh.write(code)
 
-        before = build_files_in(export_dir)
+        try:
+            before = build_files_in(export_dir)
+        except OSError as unread:
+            # What the child wrote there could not be told from what it did
+            # not, so none of it could be removed were the build to fail.
+            return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
         ran = _run_child(
             [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
             wall=wall,
@@ -580,7 +585,12 @@ def measure_locally(
         parts_file = os.path.join(tmp, "kit.json")
         with open(parts_file, "w", encoding="utf-8") as fh:
             json.dump(kit, fh)
-        before = build_files_in(export_dir)
+        try:
+            before = build_files_in(export_dir)
+        except OSError as unread:
+            # What the child wrote there could not be told from what it did
+            # not, so none of it could be removed were the build to fail.
+            return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
         ran = _run_child(
             [
                 MEASURE,

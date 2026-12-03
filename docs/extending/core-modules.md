@@ -189,8 +189,8 @@ for any other build. A measurement asked for levels fills `levels`, `None`
 otherwise.
 
 `timed_out` is set only where a limit ended the run: the clock, or a kill --
-the CPU limit's, or the container's memory limit's, which cannot be told
-apart. A child that ended on any other signal crashed, and its error names the
+the CPU limit's, or the container's memory limit's, which are not told apart
+here. A child that ended on any other signal crashed, and its error names the
 signal; a measurement holds itself to a memory limit, past which the kernel
 can end on a crash's signal, so there the error says it may have been that
 limit. A run that failed leaves none of the files it wrote, save the leaves of
