@@ -621,7 +621,11 @@ def test_a_failed_build_s_files_are_not_taken_and_the_run_directory_is_left(monk
     (run_dir / "model.stl").write_bytes(b"an earlier build's")
     _worker_writing(
         monkeypatch,
-        {"step_path": ("model.step", b"half"), "stl_path": ("model.stl", b"half")},
+        {
+            "step_path": ("model.step", b"half"),
+            "stl_path": ("model.stl", b"half"),
+            "solid": ("solid.brep", b"an older worker's"),
+        },
         reply={"ok": False, "error": "post-process: the disk is full"},
     )
 

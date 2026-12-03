@@ -351,8 +351,12 @@ class _Budget:
         """Hold what is written inside the block to the caps, ``paths`` being every file it may write.
 
         Raises :class:`PastTheCap` where one of them reached a limit, whether
-        the block failed for it or finished as if nothing was wrong.
+        the block failed for it or finished as if nothing was wrong. A glb's
+        writer writes its data beside it first, so that is the file a cap cuts,
+        and it is held with the glb.
         """
+        glbs = [os.fspath(path) for path in paths if os.fspath(path).endswith(".glb")]
+        paths = [*paths, *(os.path.splitext(glb)[0] + ".bin.tmp" for glb in glbs)]
         self._ahead()
         try:
             yield

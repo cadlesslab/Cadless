@@ -2,6 +2,7 @@
 import the OCCT kernel."""
 
 import json
+import marshal
 import math
 import os
 import subprocess
@@ -765,6 +766,40 @@ def test_a_file_past_the_cap_on_one_file_fails_the_build_and_is_left_nowhere(tmp
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_glb_cut_at_the_cap_names_the_cap_and_leaves_nothing(tmp_path):
+    # The glTF writer writes its data beside the file first, so that is the
+    # file a cap cuts: it is counted, and removed, as one of the build's own.
+    cfg = Settings(worker_url="", worker_file_max_bytes=256)
+
+    res = run_code(_BOX, export_dir=str(tmp_path), config=cfg, kinds=["glb"])
+
+    assert not res.ok and "cap of 256 bytes on one file" in res.error
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_child_held_to_the_caps_leaves_no_bytecode_cut_short(monkeypatch, tmp_path):
+    # The limit holds every file the child writes. Python writes its bytecode
+    # cache in one write it does not check, and keeps what was cut as the
+    # module, so every later import of it fails.
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "cache"))
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    cfg = Settings(worker_url="", worker_file_max_bytes=2048)
+
+    run_code(_BOX, export_dir=str(tmp_path / "out"), config=cfg, kinds=["step"])
+
+    for cached in (tmp_path / "cache").rglob("*.pyc"):
+        marshal.loads(cached.read_bytes()[16:])
+
+
+def test_an_export_directory_that_cannot_be_listed_fails_the_build(tmp_path):
+    taken = tmp_path / "a file"
+    taken.write_bytes(b"not a directory")
+
+    res = run_code(_BOX, export_dir=str(taken), kinds=["step"])
+
+    assert not res.ok and taken.read_bytes() == b"not a directory"
+
+
 def test_a_file_exactly_the_cap_on_one_file_is_written(tmp_path):
     # The limit sits a byte past the cap, so a file that fits it exactly is
     # told from one cut there; staging takes a file of the cap, so must the child.
@@ -1334,7 +1369,6 @@ def test_a_script_that_is_not_utf8_text_is_refused_rather_than_raised():
         "PYTHONHOME",
         "PYTHONUSERBASE",
         "PYTHONNOUSERSITE",
-        "PYTHONDONTWRITEBYTECODE",
         "PYTHONPYCACHEPREFIX",
         "PYTHONSAFEPATH",
     ],
@@ -1348,9 +1382,11 @@ def test_the_child_gets_no_other_python_setting_and_fixed_ones_in_their_place(mo
     monkeypatch.setenv("PYTHONINSPECT", "1")
     monkeypatch.setenv("PYTHONHASHSEED", "7")
     monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "")
     env = worker._child_environment()
     assert "PYTHONINSPECT" not in env
     assert (env["PYTHONHASHSEED"], env["PYTHONUTF8"]) == ("0", "1")
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 # --- what a caller asks of the assembly check ---------------------------------

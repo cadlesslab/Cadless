@@ -335,7 +335,6 @@ _KEPT_PYTHON_SETTINGS = frozenset(
         "PYTHONHOME",
         "PYTHONUSERBASE",
         "PYTHONNOUSERSITE",
-        "PYTHONDONTWRITEBYTECODE",
         "PYTHONPYCACHEPREFIX",
         "PYTHONSAFEPATH",
     }
@@ -356,6 +355,11 @@ def _child_environment(run_bytes: int | None = None) -> dict[str, str]:
     }
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONUTF8"] = "1"
+    # The size limit holds every file the child writes, and Python writes its
+    # bytecode cache in one write it does not check, keeping a cut one as the
+    # module for every later import of it. What the child imports is already
+    # cached, or is compiled again.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop(RUN_BYTES, None)
     if run_bytes is not None:
         env[RUN_BYTES] = str(run_bytes)

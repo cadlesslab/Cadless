@@ -67,13 +67,20 @@ def build_file(name: str) -> bool:
     return number != stem and number.isascii() and number.isdigit() and number == str(int(number))
 
 
+#: What the glTF writer names the data it writes beside a file before the file.
+_GLTF_DATA = ".bin.tmp"
+
+
 def _earlier_build_file(name: str) -> bool:
     """Whether ``name`` is a file an earlier build left in a run directory.
 
     Wider than :func:`build_file` on purpose, matching what a build clears before
     it writes: any ``model_p*`` of a part kind, however it is numbered, so that
-    nothing an earlier run left can be read as this one's.
+    nothing an earlier run left can be read as this one's. The data the glTF
+    writer leaves beside a glb it did not finish is one, though never taken.
     """
+    if name.endswith(_GLTF_DATA):
+        return _earlier_build_file(name.removesuffix(_GLTF_DATA) + ".glb")
     if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, *LEVEL_FILES):
         return True
     if earlier_leaf(name):
@@ -335,7 +342,8 @@ def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
 def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
     """Each file of a build's in ``directory``, with its inode, size and modification time.
 
-    Empty where there is no directory, or none yet. A closure's leaves are left
+    Empty where there is no directory, or none that can be listed: a child
+    cannot write into one either, and fails for it. A closure's leaves are left
     out, as the process that ran the child writes them, after it.
     """
     if not directory:
@@ -350,7 +358,7 @@ def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
                     seen = entry.stat(follow_symlinks=False)
                     if not stat.S_ISDIR(seen.st_mode):
                         found[entry.name] = (seen.st_ino, seen.st_size, seen.st_mtime_ns)
-    except FileNotFoundError:
+    except OSError:
         return {}
     return found
 
