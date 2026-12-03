@@ -133,7 +133,9 @@ def _repair_context_from_payload(
     )
 
 
-def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecResult:
+def _read_result(
+    payload: dict, repair_context: RepairContext | None, *, leaves: bool = False
+) -> ExecResult:
     """The result a child printed or the worker service sent, every field checked.
 
     A worker on another engine build sends shapes this one never wrote, and a
@@ -145,6 +147,9 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
     Except the volume and the box, which every success the child reports
     carries: one without them is no success. Read as not measured, a lone part
     on a turn held to the bed was handed over without being held to it.
+
+    ``leaves`` reads what a closure's build says of its leaves, for the reply
+    to a closure alone: a ``solids`` list any other build sends is not read.
     """
     if payload.get("ok") is not True:
         return ExecResult(
@@ -152,7 +157,7 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
             error=_text(payload.get("error")) or "unknown error",
             timed_out=payload.get("timed_out") is True,
             repair_context=repair_context,
-            solids=_leaves_reported(payload.get("solids")),
+            solids=_leaves_reported(payload.get("solids")) if leaves else None,
         )
     volume, bbox = _amount(payload.get("volume")), _dimensions(payload.get("bbox"))
     if volume is None or bbox is None:
@@ -174,7 +179,7 @@ def _read_result(payload: dict, repair_context: RepairContext | None) -> ExecRes
         parts=parts_record(payload.get("parts")),
         assembly_glb_path=_text(payload.get("assembly_glb_path")),
         assembly_step_path=_text(payload.get("assembly_step_path")),
-        solids=_leaves_reported(payload.get("solids")),
+        solids=_leaves_reported(payload.get("solids")) if leaves else None,
     )
 
 
@@ -1169,6 +1174,7 @@ def _exchanged(
     result = _read_result(
         data,
         _repair_context_from_payload(rc, "last_traceback") if isinstance(rc, dict) else None,
+        leaves=route == "/items",
     )
     return result, True
 

@@ -583,6 +583,16 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
     assert res.parts == parts
 
 
+def _closure(tmp_path):
+    """A closure's kit of one stored solid, sent to the worker's items route."""
+    build = {
+        "name": "",
+        "solids": [{"key": "c" * 64, "brep": "YnJlcA=="}],
+        "parts": [{"name": "a", "solid": 0, "location": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}],
+    }
+    return worker.run_items(build, export_dir=str(tmp_path / "run"), config=_remote())
+
+
 @pytest.mark.parametrize("ok", [True, False], ids=["built", "failed"])
 def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
     monkeypatch, tmp_path, ok
@@ -593,7 +603,7 @@ def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
     ]
     _worker_writing(monkeypatch, {}, reply={"ok": ok, "solids": leaves})
 
-    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+    res = _closure(tmp_path)
 
     assert res.solids == leaves
 
@@ -602,9 +612,25 @@ def test_what_a_worker_says_of_a_leaf_is_cut_short(monkeypatch, tmp_path):
     said = {"key": "a" * 64, "hit": False, "error": "x" * 100_000}
     _worker_writing(monkeypatch, {}, reply={"ok": False, "solids": [said]})
 
-    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+    res = _closure(tmp_path)
 
     assert 0 < len(res.solids[0]["error"]) <= 1000
+
+
+@pytest.mark.parametrize("route", ["run", "measure"])
+def test_leaves_any_other_build_reports_are_not_read(monkeypatch, tmp_path, route):
+    # Only a closure's build has leaves; any other's result says it has none.
+    leaves = [{"key": "a" * 64, "hit": True, "error": None}]
+    _worker_writing(monkeypatch, {}, reply={"solids": leaves})
+    out = str(tmp_path / "run")
+
+    if route == "run":
+        res = run_code("result = 1", export_dir=out, config=_remote())
+    else:
+        kit = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+        res = measure_solids(kit, export_dir=out, config=_remote())
+
+    assert res.ok and res.solids is None
 
 
 @pytest.mark.parametrize(
@@ -623,7 +649,7 @@ def test_one_leaf_reported_as_anything_else_drops_them_all(monkeypatch, tmp_path
     good = {"key": "c" * 64, "hit": True, "error": None}
     _worker_writing(monkeypatch, {}, reply={"solids": [good, entry]})
 
-    res = run_code("result = 1", export_dir=str(tmp_path / "run"), config=_remote())
+    res = _closure(tmp_path)
 
     assert res.ok and res.solids is None
 
