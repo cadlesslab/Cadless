@@ -348,15 +348,30 @@ class SolidStore:
         return self.root / key[:2] / key
 
     def key_of(
-        self, recipe: str, params: Mapping[str, object], types: Mapping[str, str]
+        self,
+        recipe: str,
+        params: Mapping[str, object],
+        types: Mapping[str, str],
+        *,
+        toolchains: dict[frozenset[str], str] | None = None,
     ) -> tuple[str, str]:
         """The key ``recipe`` built with ``params`` is stored under, and the toolchain it names.
 
+        ``toolchains``, where given, holds the toolchain already read for each
+        set of helpers, and one read for a set it lacks is kept in it. Reading
+        one hashes the engine's files, so a caller keying many leaves together
+        passes one, for no longer than it may take those files to stand still.
+
         Raises ``ItemKeyError`` where the recipe cannot be keyed.
         """
-        # TECH-DEBT: the key names this process's toolchain, not the worker's the
-        # solid was built on / key with a toolchain the worker reports and the API verifies
-        toolchain = toolchain_identity(helpers_called(recipe))
+        helpers = helpers_called(recipe)
+        toolchain = None if toolchains is None else toolchains.get(helpers)
+        if toolchain is None:
+            # TECH-DEBT: the key names this process's toolchain, not the worker's the
+            # solid was built on / key with a toolchain the worker reports and the API verifies
+            toolchain = toolchain_identity(helpers)
+            if toolchains is not None:
+                toolchains[helpers] = toolchain
         return leaf_key(recipe, params, types, toolchain), toolchain
 
     def entry(self, key: str) -> Path | None:

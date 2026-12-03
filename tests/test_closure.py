@@ -2,13 +2,14 @@
 
 import asyncio
 import math
+import time
 
 import pytest
 from build123d import Box, Location, Pos
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from cadless import closure, worker
+from cadless import closure, solid_store, worker
 from cadless.assembly_tree import bake
 from cadless.closure import ClosureRefused, Leaf, Members, Placement, build_closure, resolve
 from cadless.config import Settings
@@ -303,6 +304,33 @@ def test_members_deeper_than_a_build_may_nest_are_refused(monkeypatch):
         _resolve(items)
 
 
+def test_labels_of_one_leaf_are_keyed_once():
+    keyed = []
+
+    def key_of(recipe, params, types):
+        keyed.append(params)
+        return _key_of(recipe, params, types)
+
+    # Its literal's value, the same as an int and as a float: one leaf each time.
+    labels = {"a": Leaf(BOX), "b": Leaf(BOX, {"w": 3}), "c": Leaf(BOX, {"w": 3.0})}
+    items = {"root": _placed(*(Placement(name, name) for name in labels)), **labels}
+
+    resolved = resolve(items, "root", key_of)
+
+    assert keyed == [{"w": 3.0}]
+    assert len(resolved.leaves) == 1
+
+
+def test_a_closure_still_being_keyed_past_its_clock_is_given_up():
+    with pytest.raises(TimeoutError):
+        resolve(
+            {"root": _placed(Placement("a", "box")), "box": Leaf(BOX)},
+            "root",
+            _key_of,
+            deadline=time.monotonic() - 1,
+        )
+
+
 # --- built, against the worker service ---------------------------------------
 
 
@@ -521,6 +549,34 @@ def test_a_closure_whose_request_is_past_what_the_worker_reads_is_refused_unsent
     assert result.solids[0]["error"] == result.error
 
 
+def test_a_closure_reads_the_toolchain_once_for_its_leaves(data, store, tmp_path, monkeypatch):
+    read = []
+    toolchain = solid_store.toolchain_identity
+
+    def reading(helpers=()):
+        read.append(frozenset(helpers))
+        return toolchain(helpers)
+
+    monkeypatch.setattr(solid_store, "toolchain_identity", reading)
+    widths = {f"w{n}": Leaf(BOX, {"w": float(n + 1)}) for n in range(4)}
+    items = {"root": _placed(*(Placement(name, name) for name in widths)), **widths}
+    cfg = Settings(worker_url="", data_dir=data)
+
+    result = asyncio.run(
+        build_closure(
+            items,
+            "root",
+            store=store,
+            solids=SolidStore.for_settings(cfg),
+            export_dir=str(tmp_path),
+            config=cfg,
+        )
+    )
+
+    assert result.unavailable
+    assert read == [frozenset()]
+
+
 # --- what the worker reports, and what the store does with it ---------------------
 
 
@@ -559,6 +615,51 @@ def _one_box(data, store, tmp_path, items=None, timeout=None):
 
 def _built(build):
     return [{"key": solid["key"], "hit": False, "error": None} for solid in build["solids"]]
+
+
+def _sends_nothing(*args, **kwargs):
+    raise AssertionError("a closure past its clock was sent")
+
+
+def test_a_closure_keyed_past_its_clock_is_timed_out_with_nothing_read(
+    data, store, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(closure, "run_items", _sends_nothing)
+    monkeypatch.setattr(SolidStore, "held", _sends_nothing)
+
+    result = _one_box(data, store, tmp_path, timeout=0)
+
+    assert result.timed_out and not result.ok
+    assert result.error == "the closure's clock ran out before its leaves were keyed"
+
+
+def test_a_closure_whose_store_reads_pass_its_clock_is_timed_out_with_nothing_sent(
+    data, store, tmp_path, monkeypatch
+):
+    def slow(self, key, cap):
+        time.sleep(0.6)
+
+    monkeypatch.setattr(closure, "run_items", _sends_nothing)
+    monkeypatch.setattr(SolidStore, "held", slow)
+
+    result = _one_box(data, store, tmp_path, timeout=0.5)
+
+    assert result.timed_out and not result.ok
+    assert result.error == "the closure's clock ran out before it was sent"
+
+
+def test_the_build_is_given_what_is_left_of_the_closure_s_clock(data, store, tmp_path, monkeypatch):
+    given = []
+
+    def run_items(build, *, wall, **_):
+        given.append(wall)
+        return worker.ExecResult(ok=False, error="not built")
+
+    monkeypatch.setattr(closure, "run_items", run_items)
+
+    _one_box(data, store, tmp_path, timeout=60)
+
+    assert 0 < given[0] < 60
 
 
 def test_a_report_that_says_a_leaf_sent_as_a_recipe_was_held_is_not_taken_as_said(

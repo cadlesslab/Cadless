@@ -26,12 +26,19 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
 from cadless.artifact_kinds import SOLID_FILE, earlier_leaf, leaf_file
 from cadless.assembly_tree import FARTHEST, MAX_DEPTH, MAX_PARTS, NAME_MAX, readable
 from cadless.config import Settings, settings
-from cadless.item_key import ItemKeyError, canonical_pose, literal_types, typed_params
+from cadless.item_key import (
+    ItemKeyError,
+    canonical_params,
+    canonical_pose,
+    literal_types,
+    typed_params,
+)
 from cadless.params import extract_params
 from cadless.solid_store import Measured, SolidRefused, SolidStore, store_solid
 from cadless.store import Store
@@ -111,8 +118,20 @@ class Resolved:
 KeyOf = Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]
 
 
-def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Resolved:
+def resolve(
+    items: Mapping[str, Leaf | Members],
+    root: str,
+    key_of: KeyOf,
+    *,
+    deadline: float | None = None,
+) -> Resolved:
     """Key every leaf ``root`` reaches in ``items``, and flatten it into a kit's parts.
+
+    Each leaf is keyed once, by its recipe and typed params, however many
+    labels name it: labels are the closure's own, and keying is the costly part.
+    ``deadline``, a :func:`time.monotonic` reading, is the clock the keying
+    runs on: it is looked at before each label's leaf is keyed, so a leaf
+    already being keyed is finished, and past it ``TimeoutError`` is raised.
 
     Raises :class:`ClosureRefused`, naming what cannot be used: a root or a
     placement naming no item; a members item reaching itself, placing nothing,
@@ -128,7 +147,7 @@ def resolve(items: Mapping[str, Leaf | Members], root: str, key_of: KeyOf) -> Re
     """
     if root not in items:
         raise ClosureRefused(f"the root {root!r} is no item of the closure")
-    walk = _Walk(items, key_of)
+    walk = _Walk(items, key_of, deadline)
     walk.reached.add(root)
     item = items[root]
     if isinstance(item, Members):
@@ -155,10 +174,14 @@ _HERE: _World = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
 class _Walk:
     """One depth-first walk of a closure from its root, gathering what it places."""
 
-    def __init__(self, items: Mapping[str, Leaf | Members], key_of: KeyOf):
-        self.items, self.key_of = items, key_of
+    def __init__(self, items: Mapping[str, Leaf | Members], key_of: KeyOf, deadline: float | None):
+        self.items, self.key_of, self.deadline = items, key_of, deadline
         self.reached: set[str] = set()
         self.keyed: dict[str, ResolvedLeaf] = {}
+        #: Each recipe's params literal, and each key by the recipe and the
+        #: canonical params it was taken with.
+        self.literals: dict[str, dict] = {}
+        self.keys: dict[tuple[str, bytes], str] = {}
         self.index: dict[str, int] = {}
         self.leaves: list[ResolvedLeaf] = []
         self.parts: list[dict] = []
@@ -255,13 +278,22 @@ class _Walk:
         )
 
     def _key(self, label: str, item: Leaf) -> ResolvedLeaf:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError("the closure's clock ran out before its leaves were keyed")
         if not isinstance(item.recipe, str):
             raise ClosureRefused(f"the leaf {label!r} has no recipe")
         try:
-            literal = extract_params(item.recipe)
+            literal = self.literals.get(item.recipe)
+            if literal is None:
+                literal = self.literals[item.recipe] = extract_params(item.recipe)
             types = dict(item.types) if item.types is not None else literal_types(literal)
             params = typed_params({**literal, **item.params}, types)
-            key, _ = self.key_of(item.recipe, params, types)
+            # The params as the key takes them, each beside its type, not as
+            # Python compares them, where 1, 1.0 and True are one value.
+            keyed_by = (item.recipe, canonical_params(params, types))
+            key = self.keys.get(keyed_by)
+            if key is None:
+                key = self.keys[keyed_by] = self.key_of(item.recipe, params, types)[0]
         # A params literal a recipe cannot hold -- a list for a name -- raises
         # outside the key's own refusals, as do params or types of no mapping.
         except (ItemKeyError, ValueError, TypeError) as refused:
@@ -350,9 +382,11 @@ async def build_closure(
     not built or not stored -- and :attr:`~cadless.worker.ExecResult.instances`
     each place one is put. Each leaf the worker built is stored with
     :func:`~cadless.solid_store.store_solid`; one that is not is named, and the
-    build stands. ``timeout`` is the clock for the whole closure's build, and
-    storing what it built has a clock as long again; a leaf whose storing has
-    not begun by then is named, and the next build of it stores it.
+    build stands. ``timeout`` is the clock for the whole closure: keying its
+    leaves, reading the store and the build are all on it, and the build is
+    given what is left of it. Past it, the closure is timed out with nothing
+    sent. Storing what was built has a clock as long again; a leaf whose
+    storing has not begun by then is named, and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, the closure
     is unavailable; with more bytes of stored solids to send than a measurement
@@ -363,7 +397,15 @@ async def build_closure(
     before anything is read or sent.
     """
     cfg = config or settings
-    resolved = await asyncio.to_thread(resolve, items, root, solids.key_of)
+    wall = cfg.exec_timeout_secs if timeout is None else timeout
+    deadline = time.monotonic() + wall
+    # A toolchain is read once for each set of helpers, and only for this
+    # closure: reading one hashes the engine's files.
+    key_of = partial(solids.key_of, toolchains={})
+    try:
+        resolved = await asyncio.to_thread(resolve, items, root, key_of, deadline=deadline)
+    except TimeoutError as ran_out:
+        return ExecResult(ok=False, timed_out=True, error=str(ran_out))
     if not cfg.worker_url:
         return ExecResult(
             ok=False,
@@ -393,9 +435,13 @@ async def build_closure(
         ],
         "parts": list(resolved.parts),
     }
-    wall = cfg.exec_timeout_secs if timeout is None else timeout
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return ExecResult(
+            ok=False, timed_out=True, error="the closure's clock ran out before it was sent"
+        )
     result = await asyncio.to_thread(
-        run_items, build, export_dir=export_dir, check=check, kinds=kinds, config=cfg, wall=wall
+        run_items, build, export_dir=export_dir, check=check, kinds=kinds, config=cfg, wall=left
     )
     # Storing what was built is measured on the worker, a request a leaf, so it
     # has a clock of its own, as long as the build's.
