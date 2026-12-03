@@ -617,6 +617,16 @@ def test_what_a_worker_says_of_a_leaf_is_cut_short(monkeypatch, tmp_path):
     assert 0 < len(res.solids[0]["error"]) <= 1000
 
 
+def test_more_leaves_reported_than_a_build_has_parts_are_not_read(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "MAX_PARTS", 2)
+    leaves = [{"key": key * 64, "hit": True, "error": None} for key in "abc"]
+    _worker_writing(monkeypatch, {}, reply={"solids": leaves})
+
+    res = _closure(tmp_path)
+
+    assert res.ok and res.solids is None
+
+
 @pytest.mark.parametrize("route", ["run", "measure"])
 def test_leaves_any_other_build_reports_are_not_read(monkeypatch, tmp_path, route):
     # Only a closure's build has leaves; any other's result says it has none.
