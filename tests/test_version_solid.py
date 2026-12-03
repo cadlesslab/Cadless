@@ -225,7 +225,9 @@ def test_a_solid_that_is_refused_leaves_the_version_as_it_was(
     with caplog.at_level(logging.INFO, logger=version_solid.__name__):
         assert _keep(store, version, run_dir) is None
 
-    assert "no worker measured the solid" in caplog.text
+    # At info: a refusal is the store answering as it should.
+    [said] = [r for r in caplog.records if "no worker measured the solid" in r.getMessage()]
+    assert said.levelno == logging.INFO
     assert _read(store, version.id) == version
     assert sorted(p.name for p in run_dir.iterdir()) == ["model.glb"]
 
@@ -262,10 +264,12 @@ def test_a_fault_while_storing_never_fails_the_version(
     monkeypatch.setattr(ScopedStore, "keep_version_solid", broken)
     version = _version(store, A)
 
-    with caplog.at_level(logging.WARNING, logger=version_solid.__name__):
+    with caplog.at_level(logging.INFO, logger=version_solid.__name__):
         assert _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"b"})) is None
 
-    assert "could not be stored" in caplog.text
+    # At warning: a fault is something gone wrong.
+    [said] = [r for r in caplog.records if "could not be stored" in r.getMessage()]
+    assert said.levelno == logging.WARNING
 
 
 # ---- the routes that save a version ------------------------------------------
