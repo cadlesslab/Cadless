@@ -2031,7 +2031,7 @@ class Store:
 
         ``sources`` holds each distinct solid of the build, by its number, as
         :func:`cadless.solid_store.store_solid` takes one, and ``parts`` its
-        layout, as :func:`cadless.assembly_tree.kit_record` reads it. Each solid
+        layout, as :func:`cadless.members.kit_record` reads it. Each solid
         is stored as a part of ``recipe``, and the build's members nodes are
         written over them as :func:`cadless.members.build_nodes` gives them,
         with a row for each member. Every node is held for the version, as
@@ -2085,7 +2085,8 @@ class Store:
                     then=hold,
                     part=number,
                 )
-            built = build_nodes(parts, held)
+            # Off the event loop: a layout may hold thousands of groups.
+            built = await asyncio.to_thread(build_nodes, parts, held)
             async with self._connect() as db:
                 await db.execute("BEGIN IMMEDIATE")
                 if not await _version_and_nodes_there(db, version_id, held):

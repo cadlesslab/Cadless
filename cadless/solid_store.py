@@ -1171,7 +1171,7 @@ async def store_solid(
     caller behind it.
 
     The recipe is recorded without its comments (:func:`_recorded_recipe`); one
-    no such text of which keys to its key is refused, :class:`SolidRefused`,
+    no such text of which keys to its leaf key is refused, :class:`SolidRefused`,
     with nothing stored.
 
     ``then`` is awaited with what was stored once its rows are written, as part

@@ -7,31 +7,19 @@ import json
 
 import pytest
 
+from cadless.assembly_tree import MAX_DEPTH, MAX_LAYOUT_BYTES, MAX_PARTS, NAME_MAX, layout_bytes
 from cadless.item_key import ItemKeyError
-from cadless.members import IDENTITY, build_nodes
+from cadless.members import build_nodes, kit_record
+from tests.kit_helpers import UNTURNED, placing
 
 BODY, WHEEL = "b" * 64, "w" * 64
-_UNTURNED = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-
-
-def _placing(name, solid, path=(), ids=(), color=None, at=(0.0, 0.0, 0.0)):
-    location = list(_UNTURNED)
-    location[3], location[7], location[11] = at
-    return {
-        "name": name,
-        "path": list(path),
-        "group_ids": list(ids),
-        "color": color,
-        "solid": solid,
-        "location": location,
-    }
 
 
 #: A car: its body, and an axle holding a wheel twice, all under the car's own name.
 _CAR = [
-    _placing("body", 0, ("car",), (0,), color=[0.5, 0.5, 0.5, 1.0]),
-    _placing("wheel", 1, ("car", "axle"), (0, 1), at=(0.0, 5.0, -0.5)),
-    _placing("wheel", 1, ("car", "axle"), (0, 1), at=(0.0, -5.0, -0.5)),
+    placing("body", 0, ("car",), (0,), color=[0.5, 0.5, 0.5, 1.0]),
+    placing("wheel", 1, ("car", "axle"), (0, 1), at=(0.0, 5.0, -0.5)),
+    placing("wheel", 1, ("car", "axle"), (0, 1), at=(0.0, -5.0, -0.5)),
 ]
 
 
@@ -87,11 +75,11 @@ def test_a_group_is_placed_where_its_parent_is():
     built = build_nodes(_CAR, [BODY, WHEEL])
 
     car = built.nodes[1].key
-    assert [row.pose for row in built.rows if row.parent == car][1] == IDENTITY
+    assert [row.pose for row in built.rows if row.parent == car][1] == (0, 0, 0, 0, 0, 0, 1)
 
 
 def test_a_build_with_no_groups_holds_its_parts_itself():
-    parts = [_placing("top", 0), _placing("leg", 1, at=(5.0, 0.0, 0.0))]
+    parts = [placing("top", 0), placing("leg", 1, at=(5.0, 0.0, 0.0))]
 
     built = build_nodes(parts, [BODY, WHEEL])
 
@@ -101,8 +89,8 @@ def test_a_build_with_no_groups_holds_its_parts_itself():
 
 def test_two_groups_alike_are_one_node_placed_twice():
     parts = [
-        _placing("wheel", 0, ("axle",), (0,)),
-        _placing("wheel", 0, ("axle",), (1,)),
+        placing("wheel", 0, ("axle",), (0,)),
+        placing("wheel", 0, ("axle",), (1,)),
     ]
 
     built = build_nodes(parts, [WHEEL])
@@ -113,9 +101,9 @@ def test_two_groups_alike_are_one_node_placed_twice():
 
 def test_a_group_s_place_is_where_its_first_part_is():
     parts = [
-        _placing("front", 0, ("wheels",), (0,)),
-        _placing("body", 1),
-        _placing("back", 0, ("wheels",), (0,), at=(-5.0, 0.0, 0.0)),
+        placing("front", 0, ("wheels",), (0,)),
+        placing("body", 1),
+        placing("back", 0, ("wheels",), (0,), at=(-5.0, 0.0, 0.0)),
     ]
 
     built = build_nodes(parts, [WHEEL, BODY])
@@ -135,7 +123,121 @@ def test_a_part_s_name_or_colour_moves_the_root():
 
 
 def test_a_location_that_scales_has_no_node():
-    parts = [_placing("top", 0), {**_placing("leg", 1), "location": [2.0, *_UNTURNED[1:]]}]
+    parts = [placing("top", 0), {**placing("leg", 1), "location": [2.0, *UNTURNED[1:]]}]
 
     with pytest.raises(ItemKeyError, match="location"):
         build_nodes(parts, [BODY, WHEEL])
+
+
+# --- a build's layout, as its worker leaves it -------------------------------
+
+_KIT = [
+    placing("top", 0, color=[1, 0, 0, 1]),
+    placing("leg", 1, ("legs",), (0,), at=(5, 0, 0)),
+    placing("leg", 1, ("legs",), (0,), at=(-5, 0, 0)),
+]
+
+
+def test_a_kit_record_keeps_each_part_s_place_in_the_build():
+    record = kit_record([{**_KIT[0], "extra": 1}, *_KIT[1:]])
+
+    assert record == [
+        {**part, "color": None if part["color"] is None else [float(c) for c in part["color"]]}
+        for part in _KIT
+    ]
+
+
+def _with(index, **changed):
+    return [*_KIT[:index], {**_KIT[index], **changed}, *_KIT[index + 1 :]]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        {"parts": _KIT},
+        _KIT[:1],
+        [*_KIT[:2], "a part"],
+        _with(1, name=""),
+        _with(1, path=["legs"] * 17, group_ids=list(range(17))),
+        _with(1, group_ids=[]),
+        _with(1, group_ids=[True]),
+        _with(1, group_ids=[-1]),
+        _with(0, color=[1, 0, 0]),
+        _with(1, solid=True),
+        _with(1, solid=-1),
+        _with(1, solid=2),
+        [_KIT[1], _KIT[0]],
+        _with(1, location=[2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]),
+        _with(1, location=UNTURNED[:11]),
+        _with(1, location=placing("leg", 1, at=(0.0, 1.0e6 + 1, 0.0))["location"]),
+        _with(1, location=placing("leg", 1, at=(1e300, 0.0, 0.0))["location"]),
+        _with(2, path=["arms"]),
+        [*_KIT, placing("foot", 2, ("legs", "feet"), (1, 0))],
+        [*_KIT, placing("foot", 2, ("legs", "legs"), (0, 0))],
+    ],
+    ids=[
+        "nothing",
+        "not a list",
+        "one part",
+        "a part that is not a record",
+        "an empty name",
+        "a path past the depth",
+        "fewer ids than names",
+        "a flag for an id",
+        "an id below zero",
+        "a colour of three numbers",
+        "a flag for a solid",
+        "a solid below zero",
+        "a solid skipped ahead",
+        "solids out of the order they are first placed in",
+        "a location that scales",
+        "a location of eleven numbers",
+        "a move past the farthest a part is placed",
+        "a move no build makes",
+        "one group under two names",
+        "one group under two parents",
+        "a group inside itself",
+    ],
+)
+def test_a_kit_record_refuses_what_is_not_one(raw):
+    assert kit_record(raw) is None
+
+
+def test_a_kit_record_takes_as_many_parts_as_a_build_may_have():
+    raw = [placing(f"p{n}", n) for n in range(MAX_PARTS)]
+
+    assert len(kit_record(raw)) == MAX_PARTS
+    assert kit_record([*raw, placing("more", 0)]) is None
+
+
+def test_two_groups_may_share_a_name():
+    raw = [
+        placing("wheel", 0, ("axle",), (0,)),
+        placing("wheel", 0, ("axle",), (1,), at=(0, 10, 0)),
+    ]
+
+    assert kit_record(raw) is not None
+
+
+def test_the_largest_layout_a_build_may_leave_is_one_that_is_read():
+    # Every name as long as a name may be, of a character UTF-8 writes in four
+    # bytes, and every number as long as a double or a group id runs.
+    name = "\U0001f527" * NAME_MAX
+    far = -987654.3210987654
+    raw = [
+        {
+            "name": name,
+            "path": [name] * MAX_DEPTH,
+            "group_ids": [10**9 + part * MAX_DEPTH + depth for depth in range(MAX_DEPTH)],
+            "color": [0.12345678901234567] * 4,
+            "solid": part,
+            "location": [*UNTURNED[:3], far, *UNTURNED[4:7], far, *UNTURNED[8:11], far],
+        }
+        for part in range(MAX_PARTS)
+    ]
+
+    written = layout_bytes(raw)
+
+    assert len(written) <= MAX_LAYOUT_BYTES
+    assert kit_record(json.loads(written)["parts"]) is not None

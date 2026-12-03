@@ -558,8 +558,19 @@ def _finish(
             # build of one part: the build must be its solids and nothing else,
             # and they are written last, all or none. From a tree read at no
             # scale where the export's is scaled: its parts are in millimetres.
+            # Past the most parts a layout may hold, nothing is left: these
+            # files are for the store alone, and must never fail a build.
+            from cadless.assembly_tree import (  # noqa: PLC0415 - lazy, as above
+                MAX_PARTS,
+                layout_bytes,
+            )
+
             kit = None
-            if keeps_solid and len(tree.parts) > 1 and _solids_alone(result, len(tree.parts)):
+            if (
+                keeps_solid
+                and 1 < len(tree.parts) <= MAX_PARTS
+                and _solids_alone(result, len(tree.parts))
+            ):
                 from cadless.solid_bytes import encode_kit  # noqa: PLC0415 - lazy, as above
 
                 kit = encode_kit(tree if export_scale == 1.0 else _read_tree(result, 1.0))
@@ -632,7 +643,7 @@ def _finish(
                 # The layout last of them: a reader that finds it finds every
                 # solid it places already written.
                 written = [Path(export_dir) / part_solid_file(n) for n in range(len(kit["solids"]))]
-                contents = [*kit["solids"], json.dumps({"parts": kit["parts"]}).encode()]
+                contents = [*kit["solids"], layout_bytes(kit["parts"])]
                 if budget.all_fit([len(data) for data in contents]):
                     with budget.writing(*written, kit_file):
                         for path, data in zip([*written, kit_file], contents, strict=True):
