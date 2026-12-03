@@ -21,7 +21,7 @@ import pytest
 
 import cadless.store
 from cadless import solid_store
-from cadless.config import settings
+from cadless.config import Settings, settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import (
     LEVELS,
@@ -30,6 +30,7 @@ from cadless.solid_store import (
     Mesh,
     SolidRefused,
     SolidStore,
+    collect,
     on_the_worker,
     retire_solid,
     store_solid,
@@ -2729,3 +2730,222 @@ def test_a_worker_s_levels_that_are_missing_or_unread_are_refused(
 
     with pytest.raises(SolidRefused, match=match):
         on_the_worker(_no_worker())(solid, tmp_path)
+
+
+# ---- collecting what no one holds --------------------------------------------
+
+_LONG_AGO = "2000-01-01T00:00:00+00:00"
+_GRACE = 3600.0
+
+
+def _leaf(n):
+    """A recipe of its own, so a key of its own."""
+    return BOX.replace('Box(params["w"], 1, 1)', f'Box(params["w"], {n}, 1)')
+
+
+async def _used_at(store, key, when):
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute("UPDATE nodes SET used_at = ? WHERE key = ?", (when, key))
+        await db.commit()
+
+
+def _collect(store, solids, keep_bytes=0):
+    return asyncio.run(collect(store, solids, grace=_GRACE, keep_bytes=keep_bytes))
+
+
+def _unused_for_long(store, solids, tmp_path, count):
+    """``count`` solids no one holds, last used long ago: the oldest-used first."""
+    keys = [
+        _store_solid(store, solids, _source(tmp_path / str(n), {"solid.brep": b"b"}), _leaf(n)).key
+        for n in range(1, count + 1)
+    ]
+    # Used in the reverse of key order, so an order by key is not mistaken for one by use.
+    keys.sort(reverse=True)
+    for day, key in enumerate(keys, start=1):
+        asyncio.run(_used_at(store, key, f"2000-01-{day:02d}T00:00:00+00:00"))
+        os.utime(solids.entry(key), (1.0, 1.0))
+    return keys
+
+
+def test_a_database_made_before_use_was_recorded_reads_each_node_as_used_when_made(tmp_path):
+    db = tmp_path / "data" / "db.sqlite"
+    asyncio.run(Store(db_path=db, artifacts_dir=tmp_path / "a").init())
+    with sqlite3.connect(db) as legacy:
+        legacy.execute("ALTER TABLE nodes DROP COLUMN used_at")
+        legacy.execute(
+            "INSERT INTO nodes (key, kind, doc_json, created_at) VALUES (?, 'members', '{}', ?)",
+            (KEY, "2001-02-03T04:05:06+00:00"),
+        )
+    migrated = Store(db_path=db, artifacts_dir=tmp_path / "a")
+    asyncio.run(migrated.init())
+
+    assert asyncio.run(migrated.get_node(KEY)).used_at == "2001-02-03T04:05:06+00:00"
+
+
+def test_a_put_that_finds_its_solid_stored_marks_it_used(store, solids, tmp_path):
+    stored = _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    asyncio.run(_used_at(store, stored.key, _LONG_AGO))
+
+    _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"b"}))
+
+    assert asyncio.run(store.get_node(stored.key)).used_at > _LONG_AGO
+
+
+def test_the_unheld_nodes_are_those_no_one_holds_and_no_node_places(store, solids, tmp_path):
+    loose, held, placed = _unused_for_long(store, solids, tmp_path, 3)
+    asyncio.run(store.hold_node(held, "version:1"))
+    asyncio.run(_member_of(store, "c" * 64, placed))
+
+    assert [node.key for node in asyncio.run(store.unheld_nodes())] == ["c" * 64, loose]
+
+
+def test_a_node_used_since_the_cutoff_is_not_forgotten(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert not asyncio.run(store.forget_node(KEY, unless_held=True, unused_since=_LONG_AGO))
+    assert asyncio.run(store.get_node(KEY)) is not None
+
+
+def test_unheld_solids_are_collected_least_recently_used_first_down_to_the_bound(
+    store, solids, tmp_path
+):
+    keys = _unused_for_long(store, solids, tmp_path, 3)
+    newest = {node.key: node.bytes for node in asyncio.run(store.unheld_nodes())}[keys[2]]
+
+    assert _collect(store, solids, keep_bytes=newest) == keys[:2]
+    assert [solids.entry(key) is None for key in keys] == [True, True, False]
+    assert [node.key for node in asyncio.run(store.unheld_nodes())] == [keys[2]]
+
+
+def test_a_held_solid_is_never_collected(store, solids, tmp_path):
+    (key,) = _unused_for_long(store, solids, tmp_path, 1)
+    asyncio.run(store.hold_node(key, "catalog:bracket"))
+
+    assert _collect(store, solids) == []
+    assert solids.entry(key) is not None
+
+
+def test_a_solid_used_within_the_grace_period_is_kept(store, solids, tmp_path):
+    stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert _collect(store, solids) == []
+    assert solids.entry(stored.key) is not None
+
+
+def test_a_node_with_no_files_is_collected_and_its_part_kept_under_the_bound(
+    store, solids, tmp_path
+):
+    (part,) = _unused_for_long(store, solids, tmp_path, 1)
+    asyncio.run(_member_of(store, "c" * 64, part))
+
+    assert _collect(store, solids, keep_bytes=1 << 30) == ["c" * 64]
+    assert asyncio.run(store.get_node("c" * 64)) is None
+    assert solids.entry(part) is not None
+
+
+def test_a_part_left_unplaced_by_a_collection_follows_its_node_past_the_bound(
+    store, solids, tmp_path
+):
+    (part,) = _unused_for_long(store, solids, tmp_path, 1)
+    asyncio.run(_member_of(store, "c" * 64, part))
+
+    assert _collect(store, solids) == ["c" * 64, part]
+    assert solids.entry(part) is None
+
+
+def test_a_solid_a_put_finds_while_it_is_collected_is_kept(store, solids, tmp_path, monkeypatch):
+    (key,) = _unused_for_long(store, solids, tmp_path, 1)
+    listed = store.unheld_nodes
+
+    async def listed_then_found():
+        found = await listed()
+        await store_solid(
+            store,
+            solids,
+            _source(tmp_path / "again", {"solid.brep": b"b"}),
+            recipe=_leaf(1),
+            params=PARAMS,
+            types=TYPES,
+        )
+        return found
+
+    monkeypatch.setattr(store, "unheld_nodes", listed_then_found)
+
+    assert _collect(store, solids) == []
+    assert solids.entry(key) is not None
+
+
+def test_a_node_held_once_it_was_listed_is_kept(store, solids, tmp_path, monkeypatch):
+    # As a version keeping a build holds a members node already stored, which
+    # marks no use of it.
+    (key,) = _unused_for_long(store, solids, tmp_path, 1)
+    listed = store.unheld_nodes
+
+    async def listed_then_held():
+        found = await listed()
+        await store.hold_node(key, "version:1")
+        return found
+
+    monkeypatch.setattr(store, "unheld_nodes", listed_then_held)
+
+    assert _collect(store, solids) == []
+    assert solids.entry(key) is not None
+
+
+def test_an_entry_with_no_rows_is_left_where_the_database_is_elsewhere(solids, tmp_path):
+    elsewhere = Store(db_path=tmp_path / "elsewhere" / "db.sqlite", artifacts_dir=tmp_path / "a")
+    asyncio.run(elsewhere.init())
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    os.utime(solids.entry(KEY), (1.0, 1.0))
+
+    assert _collect(elsewhere, solids) == []
+    assert solids.entry(KEY) is not None
+
+
+def test_an_entry_with_no_rows_is_collected_once_old(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    os.utime(solids.entry(KEY), (1.0, 1.0))
+
+    assert _collect(store, solids) == [KEY]
+    assert solids.entry(KEY) is None
+
+
+def test_an_entry_with_no_rows_is_kept_within_the_grace_period(store, solids, tmp_path):
+    first, second = (
+        _put(solids, _source(tmp_path / str(n), {"solid.brep": b"b"}), recipe=_leaf(n)).key
+        for n in (1, 2)
+    )
+    # The newer of the two sorts first by key, so an order by key stops at it.
+    fresh, old = sorted((first, second))
+    os.utime(solids.entry(old), (1.0, 1.0))
+
+    assert _collect(store, solids) == [old]
+    assert solids.entry(fresh) is not None
+
+
+def test_a_node_that_cannot_be_collected_is_logged_and_the_rest_are(
+    store, solids, tmp_path, monkeypatch, caplog
+):
+    failing, kept = _unused_for_long(store, solids, tmp_path, 2)
+    real = solid_store.retire_solid
+
+    async def retire(store, solids, key, **asked):
+        if key == failing:
+            raise OSError("the disk said no")
+        return await real(store, solids, key, **asked)
+
+    monkeypatch.setattr(solid_store, "retire_solid", retire)
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        assert _collect(store, solids) == [kept]
+    assert f"could not collect the node {failing}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [{"solid_store_grace_secs": 59.0}, {"solid_store_unheld_max_bytes": -1}],
+    ids=["a-grace-shorter-than-a-minute", "a-bound-below-nothing"],
+)
+def test_a_collection_setting_out_of_its_range_is_refused(asked):
+    with pytest.raises(ValueError):
+        Settings(**asked)

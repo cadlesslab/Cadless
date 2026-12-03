@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import sqlite3
 import threading
 import time
 
@@ -438,6 +439,42 @@ def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
     assert second.ok, second.error
     assert second.solids == [{**built, "hit": True}]
     assert second.volume == pytest.approx(first.volume)
+
+
+def test_a_leaf_a_closure_reads_from_the_store_is_marked_used(
+    worker_up, store, tmp_path, monkeypatch
+):
+    # The store keeps the solids no one holds by when they were last used, and
+    # a closure holds none of them: reading one is its use.
+    key = _build(_TWO_BOXES, worker_up, store, tmp_path).solids[0]["key"]
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE nodes SET used_at = '2000-01-01T00:00:00+00:00' WHERE key = ?", (key,))
+    monkeypatch.setattr(closure, "run_items", lambda *a, **k: worker.ExecResult(False, "unsent"))
+
+    _build(_TWO_BOXES, worker_up, store, tmp_path)
+
+    assert asyncio.run(store.get_node(key)).used_at > "2000-01-01T00:00:00+00:00"
+
+
+def test_a_closure_whose_use_cannot_be_recorded_is_still_sent(
+    worker_up, store, tmp_path, monkeypatch
+):
+    _build(_TWO_BOXES, worker_up, store, tmp_path)
+
+    async def locked(keys):
+        raise sqlite3.OperationalError("database is locked")
+
+    sent = []
+
+    def run_items(*args, **kwargs):
+        sent.append(args)
+        return worker.ExecResult(False, "unsent")
+
+    monkeypatch.setattr(store, "touch_nodes", locked)
+    monkeypatch.setattr(closure, "run_items", run_items)
+
+    assert _build(_TWO_BOXES, worker_up, store, tmp_path).error == "unsent"
+    assert sent
 
 
 def test_a_leaf_stored_over_the_worker_holds_a_mesh_at_every_level(worker_up, store, tmp_path):
