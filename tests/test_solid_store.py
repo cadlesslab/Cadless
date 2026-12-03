@@ -1321,7 +1321,9 @@ class _OneWorker(concurrent.futures.ThreadPoolExecutor):
     """A loop's executor with one worker, as a busy one is.
 
     Told to, it holds the next job back behind one that waits for :attr:`gate`,
-    and sets :attr:`held_back` once that job waits in the queue.
+    and sets :attr:`held_back` once that job waits in the queue. The wait is
+    bounded, so a store that awaits a job queued behind it fails a test rather
+    than hanging it.
     """
 
     def __init__(self):
@@ -1336,7 +1338,7 @@ class _OneWorker(concurrent.futures.ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         if self._hold_next:
             self._hold_next = False
-            super().submit(self.gate.wait)
+            super().submit(self.gate.wait, 5)
             self.held_back.set()
         return super().submit(fn, *args, **kwargs)
 
@@ -1378,37 +1380,91 @@ def test_a_retirement_cancelled_at_every_turn_still_removes_what_it_set_aside(
     assert list((solids.root / ".retired").iterdir()) == []
 
 
-def test_a_copy_whose_removal_is_still_waiting_is_already_let_go(
-    store, solids, tmp_path, monkeypatch
+def _stored_with_every_task_cancelled(
+    store, solids, monkeypatch, source, *, held_back_after, while_it_waits=lambda: None
 ):
-    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
-    second = _source(tmp_path / "b", {"solid.brep": b"second"})
+    """Store ``source``, cancelling every task while the job after ``held_back_after`` waits.
+
+    The job waits in a one-worker executor's queue, and every task is cancelled,
+    as a loop shutting down does. Returns what ``while_it_waits`` returns, called
+    once the store has ended and before that job is let run.
+    """
 
     async def go():
         pool = _OneWorker()
         asyncio.get_running_loop().set_default_executor(pool)
-        # The next job after the copy is refused is its removal.
-        _then_hold_back(solids, monkeypatch, "_put", pool)
+        _then_hold_back(solids, monkeypatch, held_back_after, pool)
         writer = asyncio.create_task(
-            store_solid(store, solids, second, recipe=BOX, params=PARAMS, types=TYPES)
+            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
         )
         try:
             await asyncio.wait_for(pool.held_back.wait(), 5)
-            for task in asyncio.all_tasks():  # as a loop shutting down does
+            for task in asyncio.all_tasks():
                 if task is not asyncio.current_task():
                     task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await writer
-            # Where the process ends here, with the removal still waiting, the
-            # sweep finds the copy claimed by no one.
-            return solids.sweep(grace=0)
+            return while_it_waits()
         finally:
             pool.gate.set()
 
-    swept = asyncio.run(go())
+    return asyncio.run(go())
+
+
+def test_a_copy_whose_removal_is_still_waiting_is_already_let_go(
+    store, solids, tmp_path, monkeypatch
+):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+
+    # The job after the copy is refused is its removal. Where the process ends
+    # with it still waiting, the sweep finds the copy claimed by no one.
+    swept = _stored_with_every_task_cancelled(
+        store,
+        solids,
+        monkeypatch,
+        _source(tmp_path / "b", {"solid.brep": b"second"}),
+        held_back_after="_put",
+        while_it_waits=lambda: solids.sweep(grace=0),
+    )
 
     assert [left.parent.name for left in swept] == [".incoming"]
     assert _left_incoming(solids) == []
+
+
+def test_a_refused_copy_is_removed_though_every_task_is_cancelled_while_its_removal_waits(
+    store, solids, tmp_path, monkeypatch
+):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+
+    # The job after the copy is refused is its removal.
+    _stored_with_every_task_cancelled(
+        store,
+        solids,
+        monkeypatch,
+        _source(tmp_path / "b", {"solid.brep": b"second"}),
+        held_back_after="_put",
+    )
+
+    assert _left_incoming(solids) == []
+
+
+def test_a_replaced_entry_is_removed_though_every_task_is_cancelled_while_its_removal_waits(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+
+    # The job after the swap is the removal of the entry it set aside.
+    _stored_with_every_task_cancelled(
+        store,
+        solids,
+        monkeypatch,
+        _source(tmp_path / "b", {"solid.brep": b"second"}),
+        held_back_after="_swap",
+    )
+
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"second"
+    assert list((solids.root / ".retired").iterdir()) == []
 
 
 def test_a_damaged_entry_an_item_is_keyed_by_is_logged(store, solids, tmp_path, caplog):
