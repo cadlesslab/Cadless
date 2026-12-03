@@ -322,6 +322,22 @@ def test_labels_of_one_leaf_are_keyed_once():
     assert len(resolved.leaves) == 1
 
 
+def test_one_value_declared_as_two_types_is_two_leaves():
+    # As Python compares them, 1 and 1.0 are one value; a key takes each beside its type.
+    items = {
+        "root": _placed(Placement("i", "as_int"), Placement("f", "as_float")),
+        "as_int": Leaf(BOX, {"w": 1}, {"w": "int"}),
+        "as_float": Leaf(BOX, {"w": 1}, {"w": "float"}),
+    }
+
+    resolved = _resolve(items)
+
+    assert [leaf.key for leaf in resolved.leaves] == [
+        _key_of(BOX, {"w": 1}, {"w": "int"})[0],
+        _key_of(BOX, {"w": 1.0}, {"w": "float"})[0],
+    ]
+
+
 def test_a_closure_still_being_keyed_past_its_clock_is_given_up():
     with pytest.raises(TimeoutError):
         resolve(
