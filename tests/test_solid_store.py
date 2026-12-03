@@ -408,6 +408,29 @@ def test_a_solid_past_the_solid_cap_is_refused_where_its_key_is_already_stored(t
         _put(solids, _source(tmp_path / "second", {"solid.brep": b"12345"}))
 
 
+def test_a_solid_that_grows_past_the_solid_cap_once_checked_is_refused(tmp_path, monkeypatch):
+    # Held to the cap where it is copied as well as where it is looked at, so a
+    # solid written to between the two is still held to it.
+    measured = []
+    solids = _held_to(4, tmp_path, lambda solid, into: measured.append(solid))
+    source = _source(tmp_path / "src", {"solid.brep": b"1234"})
+    checked = solid_store.staging.check_held
+
+    def checked_then_grown(held, names, cap):
+        size = checked(held, names, cap)
+        if list(names) == ["solid.brep"]:
+            with open(source / "solid.brep", "ab") as solid:
+                solid.write(b"56")
+        return size
+
+    monkeypatch.setattr(solid_store.staging, "check_held", checked_then_grown)
+
+    with pytest.raises(SolidRefused, match="past the cap of 4"):
+        _put(solids, source)
+
+    assert measured == []
+
+
 def test_a_solid_cap_past_the_store_s_own_cap_holds_the_solid_to_the_lower(tmp_path):
     measured = []
     data = tmp_path / "data"
