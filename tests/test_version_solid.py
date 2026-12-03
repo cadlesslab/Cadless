@@ -15,10 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.routers.generation as gen
-from backend import version_solid
+from backend import solid_tasks, version_solid
 from backend.app import create_app
 from backend.routers import chat, versions
 from backend.solid_tasks import SolidTasks
+from backend.turns import TurnRegistry
 from backend.version_solid import keep_solid
 from cadless import solid_store
 from cadless.config import settings
@@ -695,6 +696,47 @@ def test_closing_while_a_solid_is_measured_leaves_it_held_by_its_version(
 
     assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{version.id}"]
     assert _read(store, version.id).root_key == _key(solids)
+
+
+def test_a_task_that_fails_is_logged_as_an_error(store, caplog):
+    async def fails():
+        raise RuntimeError("the disk went away")
+
+    async def go():
+        tasks = SolidTasks(store)
+        tasks.start(fails())
+        await tasks.drain()
+
+    with caplog.at_level(logging.ERROR, logger=solid_tasks.__name__):
+        asyncio.run(go())
+
+    [said] = [r for r in caplog.records if r.name == solid_tasks.__name__]
+    assert said.levelno == logging.ERROR
+    assert str(said.exc_info[1]) == "the disk went away"
+
+
+def test_a_stopping_app_closes_its_solid_tasks_once_its_turns_have_drained(store, monkeypatch):
+    # What closing does is told apart from what a stopping loop does anyway --
+    # cancel and await every task left -- only by when it happens, so it is
+    # the calls and their order that are held here.
+    calls = []
+    drain, close = TurnRegistry.drain, SolidTasks.close
+
+    async def drained(self, grace_s):
+        await drain(self, grace_s)
+        calls.append("turns drained")
+
+    async def closed(self):
+        await close(self)
+        calls.append("solid tasks closed")
+
+    monkeypatch.setattr(TurnRegistry, "drain", drained)
+    monkeypatch.setattr(SolidTasks, "close", closed)
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert calls == ["turns drained", "solid tasks closed"]
 
 
 def test_closing_cancels_every_task_and_waits_for_it_to_end(store):
