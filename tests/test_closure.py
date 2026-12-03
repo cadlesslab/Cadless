@@ -485,27 +485,40 @@ def test_stored_solids_past_the_cap_are_refused_with_nothing_sent(
     assert "past the cap" in result.error
 
 
-def test_recipes_that_take_a_closure_past_the_cap_are_refused_with_nothing_sent(
-    worker_up, store, tmp_path, monkeypatch
+#: A leaf with a param of text, which a closure can send any length of.
+NOTED = (
+    "from build123d import Box\nparams = {'w': 3.0, 'note': ''}\nresult = Box(params['w'], 1, 1)\n"
+)
+
+
+def test_a_closure_whose_request_is_past_what_the_worker_reads_is_refused_unsent(
+    data, store, tmp_path, monkeypatch
 ):
-    first = _build(_TWO_BOXES, worker_up, store, tmp_path)
-    stored = SolidStore.for_settings(worker_up).entry(first.solids[0]["key"]) / "solid.brep"
+    # No stored solid at all: what takes it past is a param.
+    def sent(*args, **kwargs):
+        raise AssertionError("a request past the cap was sent")
+
+    monkeypatch.setattr(worker, "_send", sent)
+    cfg = Settings(worker_url="http://worker:9000", data_dir=data, worker_measure_max_bytes=1000)
     items = {
-        "root": _placed(Placement("old", "box"), Placement("new", "wider")),
-        "box": Leaf(BOX, {"w": 2.0}),
-        "wider": Leaf(BOX, {"w": 5.0}),
+        "root": _placed(Placement("a", "noted")),
+        "noted": Leaf(NOTED, {"note": "x" * 3_000_000}),
     }
 
-    def sent(*args, **kwargs):
-        raise AssertionError("a closure past the cap was sent")
-
-    monkeypatch.setattr(closure, "run_items", sent)
-    room = stored.stat().st_size + len(BOX.encode()) - 1
-    result = _build(
-        items, worker_up.model_copy(update={"worker_measure_max_bytes": room}), store, tmp_path
+    result = asyncio.run(
+        build_closure(
+            items,
+            "root",
+            store=store,
+            solids=SolidStore.for_settings(cfg),
+            export_dir=str(tmp_path / "out"),
+            config=cfg,
+        )
     )
 
-    assert not result.ok and "past the cap" in result.error
+    assert not result.ok and not result.unavailable
+    assert result.error.startswith("the request is ") and "past the" in result.error
+    assert result.solids[0]["error"] == result.error
 
 
 # --- what the worker reports, and what the store does with it ---------------------

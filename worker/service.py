@@ -34,7 +34,13 @@ from pydantic import BaseModel, Field, model_validator
 import cadless
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
-from cadless.worker import build_items_locally, measure_locally, run_code
+from cadless.worker import (
+    SOLIDS_ROUTES,
+    build_items_locally,
+    measure_locally,
+    run_code,
+    solids_request_cap,
+)
 from worker import reaper
 
 app = FastAPI(title="Cadless Worker", version=cadless.__version__)
@@ -64,14 +70,6 @@ class RunRequest(BaseModel):
     kinds: Any = None
 
 
-#: What a measurement request may carry beside the solids' bytes: their base64
-#: is a third larger, and each part's names, groups, colour and placement come
-#: with it, with the request and the kinds. A kilobyte a part, for as many parts
-#: as a build may have: a kit of that many whose parts take more on average,
-#: written out, is refused.
-_MEASURE_OVERHEAD = MAX_PARTS * 1024
-
-
 class _Bounded:
     """Refuse a request that can carry solids past the cap, reading no more of it than the cap.
 
@@ -89,10 +87,10 @@ class _Bounded:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in ("/measure", "/items"):
+        if scope["type"] != "http" or scope["path"] not in SOLIDS_ROUTES:
             await self.app(scope, receive, send)
             return
-        cap = Settings().worker_measure_max_bytes * 4 // 3 + _MEASURE_OVERHEAD
+        cap = solids_request_cap(Settings())
         refused = JSONResponse(
             {"detail": f"a request carrying solids is at most {cap} bytes"}, status_code=413
         )

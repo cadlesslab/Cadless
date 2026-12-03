@@ -321,7 +321,7 @@ def test_a_closure_request_that_does_not_read_is_refused_before_it_starts(stagin
 
 def test_a_closure_request_past_the_cap_on_solids_is_refused(staging, monkeypatch):
     monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "3")
-    cap = 3 * 4 // 3 + service._MEASURE_OVERHEAD
+    cap = worker.solids_request_cap(Settings(worker_measure_max_bytes=3))
     with TestClient(service.app) as client:
         reply = client.post("/items", json={"name": "x" * cap})
     assert reply.status_code == 413

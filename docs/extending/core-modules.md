@@ -269,7 +269,9 @@ take the kit past what a measurement may send. With every leaf had, it puts the
 kit together as a measurement does, at scale 1, and writes each leaf it built
 into the run as `leaf_<n>.brep`, which staging takes outside the file count.
 Like `measure_solids` it answers unavailable with no worker, and so does a
-worker of a release without the route. What it reports of a leaf is cut short.
+worker of a release without the route. Both refuse a request larger than the
+worker reads (`solids_request_cap`) before sending it: sent, the worker would
+cut it off, which reads as no worker. What it reports of a leaf is cut short.
 
 ## Adding an export format
 

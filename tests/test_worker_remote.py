@@ -643,6 +643,22 @@ def test_leaves_any_other_build_reports_are_not_read(monkeypatch, tmp_path, rout
     assert res.ok and res.solids is None
 
 
+def test_a_measurement_past_what_the_worker_reads_is_refused_with_nothing_sent(
+    monkeypatch, tmp_path
+):
+    # Its solid is within the cap; what is past it is the request around it.
+    sent = {}
+    _worker_writing(monkeypatch, {}, sent=sent)
+    kit = {"name": "x" * 3_000_000, "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000})
+
+    res = measure_solids(kit, export_dir=str(tmp_path / "run"), config=cfg)
+
+    assert not res.ok and not res.unavailable
+    assert res.error.startswith("the request is ")
+    assert not sent
+
+
 @pytest.mark.parametrize(
     "entry",
     [

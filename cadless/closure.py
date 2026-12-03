@@ -355,9 +355,9 @@ async def build_closure(
     not begun by then is named, and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, the closure
-    is unavailable; with more bytes of stored solids and recipes to send than a
-    worker takes in a measurement's, it is refused; either before anything is
-    sent.
+    is unavailable; with more bytes of stored solids to send than a measurement
+    may, or a request larger than the worker reads, it is refused; either
+    before anything is sent.
 
     Raises :class:`ClosureRefused` where the closure cannot be built as given,
     before anything is read or sent.
@@ -370,6 +370,8 @@ async def build_closure(
             unavailable=True,
             error="building a closure needs a worker: it never runs beside the API",
         )
+    # Only the stored solids count here, as the bytes a measurement may send;
+    # the request as a whole is held to what the worker reads as it is sent.
     cap = cfg.worker_measure_max_bytes
     held: dict[int, tuple[bytes, Measured]] = {}
     size = 0
@@ -378,16 +380,9 @@ async def build_closure(
             found = await asyncio.to_thread(solids.held, leaf.key, max(cap - size, 0))
         except SolidRefused as refused:
             return ExecResult(ok=False, error=f"the closure cannot be sent: {refused}")
-        if found is None:
-            size += len(leaf.recipe.encode("utf-8"))
-        else:
+        if found is not None:
             held[n] = found
             size += len(found[0])
-        if size > cap:
-            return ExecResult(
-                ok=False,
-                error=f"the closure's solids and recipes are past the cap of {cap} bytes",
-            )
     build = {
         "name": "",
         "solids": [

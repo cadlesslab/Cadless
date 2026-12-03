@@ -809,6 +809,23 @@ _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
 #: no worker here to do it. Every worker has ``/run``, so a build is not one.
 _LATER_ROUTES = frozenset({"/measure", "/items"})
 
+#: The routes whose requests carry solids, a measurement's and a closure's: the
+#: worker reads no more of one than :func:`solids_request_cap`.
+SOLIDS_ROUTES = frozenset({"/measure", "/items"})
+
+
+def solids_request_cap(cfg: Settings) -> int:
+    """The most bytes of a request carrying solids the worker reads, and the api sends.
+
+    The cap's solid bytes in base64, a third larger, and a kilobyte a part, for
+    as many parts as a build may have, for each part's names, groups, colour and
+    placement and for the request's other fields. A kit of that many whose
+    parts take more on average, written out, is refused, and so is one whose
+    recipes or params take what its solids leave.
+    """
+    return cfg.worker_measure_max_bytes * 4 // 3 + MAX_PARTS * 1024
+
+
 #: One gate per cap, shared by every build in this process, so the cap holds
 #: across threads, turns and requests rather than per settings snapshot.
 _SLOTS: dict[int, threading.BoundedSemaphore] = {}
@@ -898,6 +915,10 @@ def _run_remote(
     there, sent so the worker keeps the api's choice. A worker busy with another
     job is asked again until ``waits_until``; it refused before touching the
     directory, so the same one is sent each time.
+
+    A request to a route in :data:`SOLIDS_ROUTES` larger than the worker reads
+    of one, :func:`solids_request_cap`, is refused with nothing sent: sent, the
+    worker would cut it off unread, which reads as no worker at all.
     """
     run_dir = None
     if export_dir:
@@ -908,9 +929,16 @@ def _run_remote(
                 ok=False, unavailable=True, error=f"no staging directory could be made: {exc}"
             )
     try:
+        payload = _request(body, run_dir, wall)
+        cap = solids_request_cap(cfg)
+        if route in SOLIDS_ROUTES and len(payload) > cap:
+            return ExecResult(
+                ok=False,
+                error=f"the request is {len(payload)} bytes, past the {cap} the worker reads",
+            )
         while True:
             try:
-                result, answered = _ask_the_worker(route, body, run_dir, cfg, wall)
+                result, answered = _ask_the_worker(route, payload, cfg, wall)
                 break
             except _Busy:
                 left = waits_until - time.monotonic()
@@ -1091,16 +1119,20 @@ def _read_bounded(resp, deadline: float, most: int) -> bytes:
     return b"".join(chunks)
 
 
-def _ask_the_worker(
-    route: str, body: dict, run_dir: Path | None, cfg: Settings, wall: float
-) -> tuple[ExecResult, bool]:
-    """The worker's result for the build, and whether the worker answered with one."""
+def _request(body: dict, run_dir: Path | None, wall: float) -> bytes:
+    """``body`` as the worker is sent it: with the build's directory and clock, as JSON."""
     body = {
         **body,
         "export_dir": str(run_dir) if run_dir is not None else None,
         "timeout": wall,
     }
-    payload = json.dumps(body).encode()
+    return json.dumps(body).encode()
+
+
+def _ask_the_worker(
+    route: str, payload: bytes, cfg: Settings, wall: float
+) -> tuple[ExecResult, bool]:
+    """The worker's result for the build sent as ``payload``, and whether it answered with one."""
     deadline = time.monotonic() + wall + _REPLY_GRACE_SECS
     # Over a socket the host is a placeholder the request needs, never looked up.
     base = "http://worker" if cfg.worker_url.startswith(_SOCKET) else cfg.worker_url.rstrip("/")
