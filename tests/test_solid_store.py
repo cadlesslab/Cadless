@@ -624,11 +624,20 @@ def test_a_record_that_fails_to_be_read_fails_the_store_and_keeps_the_entry(
         return opened(path, *args, **kwargs)
 
     monkeypatch.setattr(solid_store.os, "open", failing_on_the_record)
+    measure, measured = solids.measure, []
+
+    def recorded(solid):
+        measured.append(solid)
+        return measure(solid)
+
+    solids.measure = recorded
 
     with pytest.raises(OSError, match="Input/output error"):
         _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"first build"
+    # Failed on finding the entry, before this build's copy was measured.
+    assert measured == []
 
 
 def test_an_entry_another_put_placed_while_the_damaged_one_was_set_aside_stands(
@@ -658,23 +667,44 @@ def test_an_entry_another_put_placed_after_the_damage_was_found_is_not_set_aside
 ):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     _cut_short(solids.entry(KEY))
-    kept, met = solid_store._kept, []
+    settle, met = solids._settle, []
 
-    def then_retired_and_put_again(entry, key):
+    def then_retired_and_put_again(incoming):
         try:
-            return kept(entry, key)
+            return settle(incoming)
         except solid_store.EntryDamaged:
             if not met:  # a direct retirement and put, which take no lock
-                met.append(key)
-                solids.retire(key)
+                met.append(incoming.key)
+                solids.retire(incoming.key)
                 _put(solids, _source(tmp_path / "c", {"solid.brep": b"placed meanwhile"}))
             raise
 
-    monkeypatch.setattr(solid_store, "_kept", then_retired_and_put_again)
+    monkeypatch.setattr(solids, "_settle", then_retired_and_put_again)
 
     _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
+    assert met == [KEY]
     assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"placed meanwhile"
+
+
+def test_an_entry_found_sound_and_retired_before_the_put_is_done_is_not_replaced_unmeasured(
+    solids, tmp_path, monkeypatch
+):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    settle, retired = solids._settle, []
+
+    def retired_first(incoming):
+        retired.append(solids.retire(incoming.key))
+        return settle(incoming)
+
+    monkeypatch.setattr(solids, "_settle", retired_first)
+
+    with pytest.raises(SolidRefused):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert retired == [True]
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
 
 
 def test_other_writers_are_not_kept_waiting_while_a_replacement_copies(
