@@ -638,12 +638,12 @@ def test_a_closure_whose_store_reads_pass_its_clock_is_timed_out_with_nothing_se
     data, store, tmp_path, monkeypatch
 ):
     def slow(self, key, cap):
-        time.sleep(0.6)
+        time.sleep(1.1)
 
     monkeypatch.setattr(closure, "run_items", _sends_nothing)
     monkeypatch.setattr(SolidStore, "held", slow)
 
-    result = _one_box(data, store, tmp_path, timeout=0.5)
+    result = _one_box(data, store, tmp_path, timeout=1.0)
 
     assert result.timed_out and not result.ok
     assert result.error == "the closure's clock ran out before it was sent"
@@ -700,7 +700,7 @@ def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
     stored = []
 
     async def slow(store, solids, alone, *, recipe, params, types):
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.2)
         stored.append(params["w"])
         return Stored(_key_of(recipe, params, types)[0], True, (), Measured(1.0, (1, 1, 1), True))
 
@@ -711,7 +711,9 @@ def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
         "wider": Leaf(BOX, {"w": 4.0}),
     }
 
-    result = _one_box(data, store, tmp_path, items, timeout=0.2)
+    # The clock covers keying and reading the store too: room enough for them,
+    # and less than one store takes.
+    result = _one_box(data, store, tmp_path, items, timeout=1.0)
 
     assert stored == [3.0]
     assert [entry["error"] for entry in result.solids] == [
