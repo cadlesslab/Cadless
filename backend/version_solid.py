@@ -26,9 +26,10 @@ from cadless.artifact_kinds import (
     part_solid_file,
     part_solid_number,
 )
-from cadless.assembly_tree import kit_record
+from cadless.assembly_tree import MAX_LAYOUT_BYTES
 from cadless.config import settings
 from cadless.item_key import ItemKeyError
+from cadless.members import kit_record
 from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
@@ -40,10 +41,6 @@ logger = logging.getLogger(__name__)
 #: stored: in no run's own directory, so it outlives the run it came from, and
 #: where the routes make those directories, so it is moved there, not copied.
 _SET_APART_IN = "_staging"
-
-#: The most a build's layout is read of: well past one of as many parts as a
-#: build may have, each named and under groups as deep as a tree may hold.
-_KIT_MOST_BYTES = 8 * 1024 * 1024
 
 
 async def keep_solid(
@@ -127,7 +124,10 @@ def _set_apart(run_dir: Path, into: Path) -> Path | None:
     if _plain(solid):
         names = [SOLID_FILE]
     elif _plain(run_dir / KIT_FILE):
-        names = [KIT_FILE, *(p.name for p in run_dir.iterdir() if earlier_part_solid(p.name))]
+        names = [
+            KIT_FILE,
+            *(p.name for p in run_dir.iterdir() if earlier_part_solid(p.name) and _plain(p)),
+        ]
     else:
         return None
     into.mkdir(parents=True, exist_ok=True)
@@ -153,13 +153,16 @@ def _laid_out(alone: Path) -> tuple[list[dict], list[Path]]:
     stored with a part missing, or with one nothing places, is not the build.
     """
     with (alone / KIT_FILE).open("rb") as fh:
-        data = fh.read(_KIT_MOST_BYTES + 1)
-    if len(data) > _KIT_MOST_BYTES:
-        raise SolidRefused(f"the build's layout is past {_KIT_MOST_BYTES} bytes")
+        data = fh.read(MAX_LAYOUT_BYTES + 1)
+    if len(data) > MAX_LAYOUT_BYTES:
+        raise SolidRefused(f"the build's layout is past {MAX_LAYOUT_BYTES} bytes")
     try:
         sent = json.loads(data)
     except ValueError as error:
         raise SolidRefused(f"the build's layout is not JSON: {error}") from None
+    except RecursionError:
+        # Nested deeper than the parser goes, which no layout a build writes is.
+        raise SolidRefused("the build's layout is nested past what can be read") from None
     parts = kit_record(sent.get("parts") if isinstance(sent, dict) else None)
     if parts is None:
         raise SolidRefused("the build's layout is not one of a build of several parts")

@@ -9,7 +9,10 @@ task nothing refers to may be collected while it is still running, and at
 shutdown it cancels and awaits them. A keep still waiting at the store's gate
 ends at once; one whose solid is being stored is waited for until the solid and
 its version's root are both recorded, which the worker's own limits bound, since
-cut short between the two it would leave a stored node that nothing holds.
+cut short between the two it would leave a stored node that nothing holds. A
+build of several parts is held part by part instead: cut short between two, it
+records no root, and the parts stored so far are held for the version, so they
+go when it does.
 """
 
 from __future__ import annotations
@@ -72,7 +75,8 @@ class SolidTasks:
             return
         # A member is kept while the node it is a member of is there, and the
         # keys come in no order of parents and members: so what one pass kept is
-        # tried again, for as long as the pass before let go of any.
+        # tried again, for as long as a pass leaves fewer than it was given. A
+        # key that raised is not tried again.
         left = keys
         while left:
             kept = []

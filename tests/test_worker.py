@@ -1207,6 +1207,24 @@ def test_part_solids_past_what_the_run_s_cap_leaves_are_none_written_and_the_bui
     assert not (cut / "kit.json").exists()
 
 
+def test_a_build_of_more_parts_than_a_layout_may_hold_leaves_none_and_stands(tmp_path):
+    from cadless.assembly_tree import MAX_PARTS
+
+    code = (
+        "from build123d import *\nbox = Box(2, 2, 1)\n"
+        "result = Compound(children=[Pos((i % 50) * 3, (i // 50) * 3, 0) * box"
+        f" for i in range({MAX_PARTS + 1})])\n"
+    )
+    # Its parts are written one by one, which takes most of the usual clock.
+    cfg = Settings(worker_url="", exec_timeout_secs=120.0)
+
+    res = run_code(code, export_dir=str(tmp_path), kinds=["stl"], config=cfg)
+
+    assert res.ok
+    assert list(tmp_path.glob("solid_*.brep")) == []
+    assert not (tmp_path / "kit.json").exists()
+
+
 def test_a_build_of_several_parts_reaches_its_run_with_its_layout(tmp_path):
     res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["step"])
 

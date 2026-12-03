@@ -37,6 +37,7 @@ from tests.chat_api_helpers import (
     _text_turn,
     _tool_turn,
 )
+from tests.kit_helpers import placing
 
 A, B = "user-a", "user-b"
 CODE = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
@@ -807,27 +808,11 @@ def test_a_start_sweeps_what_a_put_left_once_it_is_old_enough(store, solids):
 
 # ---- a build of several parts -------------------------------------------------
 
-_UNTURNED = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-
-
-def _placing(name, solid, path=(), ids=(), at=(0.0, 0.0, 0.0)):
-    location = list(_UNTURNED)
-    location[3], location[7], location[11] = at
-    return {
-        "name": name,
-        "path": list(path),
-        "group_ids": list(ids),
-        "color": None,
-        "solid": solid,
-        "location": location,
-    }
-
-
 #: A body, and an axle holding one wheel twice.
 _CAR = [
-    _placing("body", 0),
-    _placing("wheel", 1, ("axle",), (0,), at=(0.0, 5.0, 0.0)),
-    _placing("wheel", 1, ("axle",), (0,), at=(0.0, -5.0, 0.0)),
+    placing("body", 0),
+    placing("wheel", 1, ("axle",), (0,), at=(0.0, 5.0, 0.0)),
+    placing("wheel", 1, ("axle",), (0,), at=(0.0, -5.0, 0.0)),
 ]
 _SOLIDS = (b"body", b"wheel")
 
@@ -978,6 +963,54 @@ def test_a_part_another_version_holds_is_kept_when_a_build_fails(
         assert made.entry(key) is not None
 
 
+def test_a_part_another_keep_holds_is_kept_when_a_build_fails(store, solids, tmp_path, monkeypatch):
+    # Held, and a member of nothing yet: as a part is while the build holding
+    # it is still being stored.
+    made, _ = solids
+    other, failed = _version(store, A), _version(store, A)
+    first = _part_keys(solids)[0]
+    asyncio.run(
+        solid_store.store_solid(
+            store,
+            made,
+            _sources(tmp_path / "other")[0],
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            part=0,
+        )
+    )
+    asyncio.run(store.hold_node(first, f"version:{other.id}"))
+    _refusing(solids, monkeypatch, b"wheel")
+
+    with pytest.raises(SolidRefused):
+        _tree_kept(store, solids, failed, _sources(tmp_path / "failed"))
+
+    assert asyncio.run(store.node_holders(first)) == [f"version:{other.id}"]
+    assert made.entry(first) is not None
+
+
+def test_a_build_whose_version_goes_before_its_first_part_is_held_measures_no_more(
+    store, solids, tmp_path, monkeypatch
+):
+    _, measured = solids
+    version = _version(store, A)
+    stored = solid_store.store_solid
+
+    async def deleting_before_the_first(*args, part=None, **kwargs):
+        if part == 0:
+            await store.delete_project(version.project_id)
+        return await stored(*args, part=part, **kwargs)
+
+    monkeypatch.setattr(solid_store, "store_solid", deleting_before_the_first)
+
+    with pytest.raises(LookupError):
+        _tree_kept(store, solids, version, _sources(tmp_path))
+
+    assert measured == [_SOLIDS[0]]
+    assert _nothing_left(store, solids)
+
+
 def test_a_build_whose_version_goes_while_it_is_stored_records_nothing(
     store, solids, tmp_path, monkeypatch
 ):
@@ -1044,6 +1077,49 @@ def test_a_run_whose_layout_and_solids_disagree_keeps_nothing(
 
     assert measured == []
     assert asyncio.run(_rows(store, "SELECT key FROM nodes")) == []
+
+
+def test_a_run_whose_layout_is_nested_past_reading_is_refused(store, solids, tmp_path, caplog):
+    _, measured = solids
+    files = {f"solid_{n}.brep": data for n, data in enumerate(_SOLIDS)}
+    files["kit.json"] = b"[" * 100_000 + b"]" * 100_000
+    caplog.set_level(logging.INFO, logger=version_solid.__name__)
+
+    assert _keep(store, _version(store, A), _run(tmp_path / "r", files)) is None
+
+    assert measured == []
+    assert "nested past what can be read" in caplog.text
+
+
+def test_a_part_solid_that_is_a_link_is_not_set_apart(tmp_path):
+    run = _built_run(tmp_path / "r")
+    (tmp_path / "elsewhere").write_bytes(b"not the run's")
+    (run / "solid_0.brep").unlink()
+    (run / "solid_0.brep").symlink_to(tmp_path / "elsewhere")
+
+    alone = version_solid._set_apart(run, tmp_path / "apart")
+
+    assert sorted(p.name for p in alone.iterdir()) == ["kit.json", "solid_1.brep"]
+    assert (run / "solid_0.brep").is_symlink()
+
+
+def test_letting_go_of_a_build_s_parts_before_its_groups_retires_them_all(store, solids, tmp_path):
+    from cadless.members import build_nodes
+
+    version = _version(store, A)
+    _tree_kept(store, solids, version, _sources(tmp_path))
+    built = build_nodes(_CAR, _part_keys(solids))
+    assert asyncio.run(store.delete_project(version.project_id))
+
+    async def go():
+        tasks = SolidTasks(store)
+        # Members first, then each node holding them: a single pass keeps all but the root.
+        tasks.let_go([*_part_keys(solids), *(node.key for node in built.nodes)])
+        await tasks.drain()
+
+    asyncio.run(go())
+
+    assert _nothing_left(store, solids)
 
 
 def test_deleting_a_project_retires_every_node_of_its_build(store, solids, tmp_path):

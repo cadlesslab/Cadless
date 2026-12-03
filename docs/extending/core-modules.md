@@ -276,9 +276,9 @@ write, the measurement is refused.
 The solid store holds a solid to `worker_measure_max_bytes` as it takes it,
 before copying it, so it keeps none it could not send to be measured again; its
 meshes are held to `worker_file_max_bytes`.
-The solid store names each mesh of a solid by the leaf's key, its level, its
-linear deflection (relative to each edge's size) and angular deflection (in
-radians), and `exporters.mesher()`: the kernel parts of the toolchain and the
+The solid store names each mesh of a solid by its key, a leaf's or a part's,
+its level, its linear deflection (relative to each edge's size) and angular
+deflection (in radians), and `exporters.mesher()`: the kernel parts of the toolchain and the
 digest of the exporters' own file. Two meshes of one key cut differently are two
 meshes, and a mesher's name never holds the semicolon that parts a stored mesh's
 name. The key itself names the solid alone (a leaf's or a part's, `item-keys.md`),

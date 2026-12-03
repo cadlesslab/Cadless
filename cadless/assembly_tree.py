@@ -38,6 +38,14 @@ MAX_PARTS = 2000
 MAX_DEPTH = 16
 MAX_RECORD_BYTES = 256 * 1024
 
+#: The most the layout a build leaves for the solid store may hold, as
+#: :func:`layout_bytes` writes it: as many parts as a build may have, each
+#: name, its own and every group's above it, as long as a name may be and of
+#: characters UTF-8 writes in four bytes, with room for each part's numbers.
+#: Derived rather than chosen, so that no build within the bounds above leaves
+#: a layout too large to be read.
+MAX_LAYOUT_BYTES = MAX_PARTS * ((MAX_DEPTH + 1) * (4 * NAME_MAX + 4) + 1024)
+
 #: How far from the origin a part may be placed, in millimetres: a kilometre.
 #: Far past any build's size, and well inside where a placed solid's
 #: coordinates would lose the precision its volume and box are measured to --
@@ -351,6 +359,16 @@ def build_tree(result, scale: float = 1.0) -> BuildTree:
     )
 
 
+def layout_bytes(parts: list[dict]) -> bytes:
+    """A kit's ``parts`` as the layout file a build of several parts leaves, in UTF-8.
+
+    Each name is written as its own characters rather than escaped, so that a
+    character past ASCII costs no more than UTF-8's four bytes and
+    :data:`MAX_LAYOUT_BYTES` holds the largest layout a build may leave.
+    """
+    return json.dumps({"parts": parts}, ensure_ascii=False).encode("utf-8")
+
+
 def _is_name(value: Any) -> bool:
     # Checked again here, on a list that arrives from a worker or a stored row
     # rather than from ``_label``: either may come from another build.
@@ -367,65 +385,6 @@ def _is_component(value: Any) -> bool:
 
 def _is_colour(value: Any) -> bool:
     return isinstance(value, list) and len(value) == 4 and all(map(_is_component, value))
-
-
-def kit_record(raw: Any) -> list[dict] | None:
-    """``raw`` as the layout of a build of several parts, or ``None`` where it is not one.
-
-    One entry per part, in the tree's order, with exactly ``name``, ``path``,
-    ``group_ids``, ``color``, ``solid`` and ``location``, as a kit's parts carry
-    them; keys it does not know are dropped. ``solid`` is the place of the
-    distinct solid the part places, the solids numbered as the parts first place
-    them, so that a solid's number is the one its key is made from; and
-    ``location`` is a turn and a move. Each group id stands for one group, with
-    one name under one parent wherever it appears. Anything else refuses the
-    whole layout, as :func:`parts_record` refuses its list: a layout with a hole
-    in it places the parts after the hole wrongly.
-    """
-    from cadless.item_key import ItemKeyError, location_pose  # noqa: PLC0415 - only a kit needs it
-
-    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_PARTS:
-        return None
-    record: list[dict] = []
-    solids = 0
-    groups: dict[int, tuple[str, tuple[int, ...]]] = {}
-    for entry in raw:
-        if not isinstance(entry, dict):
-            return None
-        name, path, ids, color, solid, location = (
-            entry.get(k) for k in ("name", "path", "group_ids", "color", "solid", "location")
-        )
-        if not _is_name(name) or (color is not None and not _is_colour(color)):
-            return None
-        if not isinstance(path, list) or len(path) > MAX_DEPTH or not all(map(_is_name, path)):
-            return None
-        if not isinstance(ids, list) or len(ids) != len(path) or not all(map(_is_count, ids)):
-            return None
-        for depth, (label, group) in enumerate(zip(path, ids, strict=True)):
-            if groups.setdefault(group, (label, tuple(ids[:depth]))) != (label, tuple(ids[:depth])):
-                return None
-        if not _is_count(solid) or solid > solids:
-            return None
-        solids += solid == solids
-        try:
-            location_pose(location)
-        except ItemKeyError:
-            return None
-        record.append(
-            {
-                "name": name,
-                "path": list(path),
-                "group_ids": list(ids),
-                "color": None if color is None else [float(c) for c in color],
-                "solid": solid,
-                "location": [float(v) for v in location],
-            }
-        )
-    return record
-
-
-def _is_count(value: Any) -> bool:
-    return type(value) is int and value >= 0
 
 
 def parts_record(raw: Any) -> list[dict] | None:
