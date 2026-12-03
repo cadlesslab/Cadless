@@ -37,6 +37,7 @@ exported from it and its record; the database's rows index it.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import errno
@@ -53,13 +54,20 @@ import stat
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from cadless import staging
 from cadless.config import Settings, settings
-from cadless.item_key import DEFINITIONS_VERSION, helpers_called, leaf_key, toolchain_identity
+from cadless.item_key import (
+    DEFINITIONS_VERSION,
+    ItemKeyError,
+    helpers_called,
+    leaf_key,
+    toolchain_identity,
+)
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import Blob, NodeInUse, Store
@@ -899,6 +907,10 @@ async def store_solid(
     one slow measurement, or a queue of ordinary ones, would otherwise hold every
     caller behind it.
 
+    The recipe is recorded without its comments (:func:`_recorded_recipe`); one
+    no such text of which keys to its key is refused, :class:`SolidRefused`,
+    with nothing stored.
+
     ``then`` is awaited with what was stored once its rows are written, as part
     of the put: a caller cancelled once the put has begun waits for both, so
     whatever ``then`` records of the solid is recorded wherever the solid is.
@@ -947,13 +959,10 @@ async def _files_and_rows(
     params: Mapping[str, object],
     types: Mapping[str, str],
 ) -> Stored:
+    recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, key)
     rows = {
         "doc": {"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
-        # TECH-DEBT: the first writer's script is kept as it was written, with the comments
-        # and docstrings no key covers, so a node another version still holds keeps a
-        # deleted project's comments / record the canonical text the key is taken from,
-        # once the key library can key that text, which it refuses as a recipe today
-        "recipe": recipe,
+        "recipe": recorded,
         "params": {"values": dict(params), "types": dict(types)},
     }
     # A copy made here and then given up by a loop shutting down is left under
@@ -982,6 +991,58 @@ async def _files_and_rows(
         left = prepared.unclaim()
         if left is not None:
             await _removed(left)
+
+
+#: The nodes whose body may open with a docstring.
+_DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _recorded_recipe(
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+    toolchain: str,
+    key: str,
+) -> str:
+    """The text a node records of ``recipe``: what it builds, with no comment in it.
+
+    A node is shared by every build of its key, which no comment or docstring is
+    part of, so it records neither of any one writer's. ``recipe`` is written back
+    by ``ast.unparse``, which leaves out its comments and layout, and without its
+    docstrings where that text keys to ``key`` too: a body that opens with two
+    strings keys its second as its docstring once the first is dropped, so there
+    every docstring is kept. The text recorded always keys to ``key``, and raises
+    :class:`SolidRefused` where neither does, rather than record what the script
+    says beside what it builds.
+    """
+    with warnings.catch_warnings():
+        # As the key library parses it: a syntax warning changes nothing built.
+        warnings.simplefilter("ignore")
+        written = ast.unparse(ast.parse(recipe))
+        undocumented = ast.unparse(_without_docstrings(ast.parse(recipe)))
+    for text in (undocumented, written):
+        try:
+            if leaf_key(text, params, types, toolchain) == key:
+                return text
+        except ItemKeyError:
+            continue
+    raise SolidRefused(f"no text of the recipe without its comments keys to {key}")
+
+
+def _without_docstrings(tree: ast.Module) -> ast.Module:
+    for node in ast.walk(tree):
+        if not isinstance(node, _DOCUMENTED) or not node.body:
+            continue
+        first = node.body[0]
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            del node.body[0]
+            if not node.body and not isinstance(node, ast.Module):
+                node.body.append(ast.Pass())
+    return tree
 
 
 async def _replaced(

@@ -579,8 +579,10 @@ def test_an_entry_not_as_its_record_states_is_refused_not_trusted(solids, tmp_pa
 # ---- with the database --------------------------------------------------
 
 
-def _store_solid(store, solids, source):
-    return asyncio.run(store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES))
+def _store_solid(store, solids, source, recipe=BOX):
+    return asyncio.run(
+        store_solid(store, solids, source, recipe=recipe, params=PARAMS, types=TYPES)
+    )
 
 
 def test_a_stored_solid_is_recorded_with_its_files(store, solids, tmp_path):
@@ -588,12 +590,66 @@ def test_a_stored_solid_is_recorded_with_its_files(store, solids, tmp_path):
 
     node = asyncio.run(store.get_node(stored.key))
 
-    assert (node.kind, node.recipe, node.doc["toolchain"]) == ("solid", BOX, TOOLCHAIN)
+    assert (node.kind, node.doc["toolchain"]) == ("solid", TOOLCHAIN)
+    assert leaf_key(node.recipe, PARAMS, TYPES, TOOLCHAIN) == stored.key
     assert node.params == {"values": PARAMS, "types": TYPES}
     (blob,) = node.blobs
     assert (blob.kind, blob.bytes) == ("brep", 4)
     assert (solids.root / blob.path).read_bytes() == b"brep"
     assert blob.sha256 == hashlib.sha256(b"brep").hexdigest() == stored.files[0].sha256
+
+
+#: BOX as two people might write it, with notes of their own beside what it builds.
+_NOTED = (
+    '"""Who asked for this bar, and why."""\n# a private note\n'
+    'params = {"w": 10.0, "n": 2}  # the width\nresult = Box(params["w"], 1, 1)\n',
+    '# another private note\nparams = {"w": 10.0, "n": 2}\n'
+    'result = Box(params["w"], 1, 1)  # a bar\n',
+)
+
+
+def test_scripts_that_differ_only_in_notes_share_a_node_that_records_none_of_them(
+    store, solids, tmp_path
+):
+    keys = {
+        _store_solid(store, solids, _source(tmp_path / str(i), {"solid.brep": b"b"}), code).key
+        for i, code in enumerate(_NOTED)
+    }
+
+    assert keys == {KEY}
+    recorded = asyncio.run(store.get_node(KEY)).recipe
+    assert "#" not in recorded
+    assert "note" not in recorded
+    assert "Who asked" not in recorded
+    assert leaf_key(recorded, PARAMS, TYPES, TOOLCHAIN) == KEY
+
+
+def test_a_recipe_whose_docstring_keys_its_next_string_records_a_text_of_its_key(
+    store, solids, tmp_path
+):
+    # Without the first string, the second would be the body's docstring, and
+    # the key leaves a docstring out.
+    two = (
+        'params = {"w": 10.0, "n": 2}\n\ndef f(x):\n    """doc"""\n    "a second string"\n'
+        '    return x  # unchanged\n\nresult = Box(f(params["w"]), 1, 1)\n'
+    )
+    stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}), two)
+
+    recorded = asyncio.run(store.get_node(stored.key)).recipe
+
+    assert leaf_key(recorded, PARAMS, TYPES, toolchain_identity(helpers_called(two))) == stored.key
+    assert "#" not in recorded
+
+
+def test_a_recipe_no_text_of_which_keys_to_its_key_is_refused(store, solids, tmp_path, monkeypatch):
+    other = "e" * 64
+    monkeypatch.setattr(solids, "key_of", lambda recipe, params, types: (other, TOOLCHAIN))
+
+    with pytest.raises(SolidRefused):
+        _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+
+    assert solids.entry(other) is None
+    assert asyncio.run(store.get_node(other)) is None
 
 
 def test_files_whose_rows_were_never_written_are_recorded_by_the_next_put(store, solids, tmp_path):
