@@ -50,6 +50,17 @@ UNSCOPED_BY_DESIGN = {
     # replies pending for good; reachable from a route, it could settle a turn
     # another request is still running.
     "settle_interrupted_turns",
+    # The solid store's rows. A node is content under the key the engine
+    # computed for it, so it is the installation's rather than anyone's: two
+    # owners who build the same leaf hold the one node. Scoped, a retirement
+    # would leave every other owner's rows naming files that are gone.
+    "record_solid_node",
+    "get_node",
+    "hold_node",
+    "release_node",
+    "node_holders",
+    "forget_node",
+    "replace_solid_node",
 }
 
 # On the scoped view but taking no owner, because they read no rows.

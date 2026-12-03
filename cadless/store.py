@@ -23,7 +23,7 @@ import logging
 import math
 import shutil
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     plan_step INTEGER,
     built_as_assembly INTEGER,
     parts_json TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    root_key TEXT
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +133,39 @@ CREATE TABLE IF NOT EXISTS kb_entries (
     embedding_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     owner TEXT
+);
+CREATE TABLE IF NOT EXISTS nodes (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('solid', 'members', 'opaque')),
+    doc_json TEXT NOT NULL,
+    recipe TEXT,
+    params_json TEXT,
+    interface_json TEXT,
+    volume REAL,
+    bbox_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS node_members (
+    parent_key TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    child_key TEXT NOT NULL REFERENCES nodes(key),
+    placement_json TEXT NOT NULL,
+    PRIMARY KEY (parent_key, name)
+);
+CREATE INDEX IF NOT EXISTS idx_node_members_child ON node_members(child_key);
+CREATE TABLE IF NOT EXISTS blobs (
+    key TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    lod TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (key, kind, lod)
+);
+CREATE TABLE IF NOT EXISTS node_owners (
+    key TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    PRIMARY KEY (key, owner)
 );
 """
 
@@ -293,6 +327,43 @@ class KBEntry:
     geometry_signature: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
     owner: str = LOCAL.key
+
+
+class NodeInUse(ValueError):
+    """A node is a member of other nodes, which are keyed by it, so it is kept."""
+
+    def __init__(self, key: str, parents: list[str]):
+        super().__init__(f"{key} is a member of {', '.join(parents)}")
+        self.parents = parents
+
+
+@dataclass(frozen=True)
+class Blob:
+    """One file of a stored node: what it is, where under the solid store it sits, and its digest."""
+
+    kind: str
+    path: str
+    bytes: int
+    sha256: str
+    lod: str = ""
+
+
+@dataclass(frozen=True)
+class StoredNode:
+    """A node of the solid store as its rows record it.
+
+    Installation-wide rather than anyone's: a key names content, so two owners
+    who build the same leaf hold the one node. Who holds it is in
+    :meth:`Store.node_holders`.
+    """
+
+    key: str
+    kind: str
+    doc: dict
+    recipe: str | None
+    params: dict
+    created_at: str
+    blobs: tuple[Blob, ...]
 
 
 def _blocks_to_json(blocks: list[ContentBlock] | None) -> str | None:
@@ -588,6 +659,11 @@ class Store:
         if "parts_json" not in cols:
             # Left NULL rather than backfilled: the names are the build's to give.
             await db.execute("ALTER TABLE script_versions ADD COLUMN parts_json TEXT")
+        if "root_key" not in cols:
+            # The key of the item a version is, once versions are composed of
+            # stored solids. NULL on every earlier row: those versions are their
+            # code and their files, and nothing of them was stored by key.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN root_key TEXT")
         msg_rows = await (await db.execute("PRAGMA table_info(chat_messages)")).fetchall()
         msg_cols = {r["name"] for r in msg_rows}
         if msg_cols and "blocks_json" not in msg_cols:
@@ -1832,6 +1908,143 @@ class Store:
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return scored[:top_k]
 
+    # ---- the solid store's rows ----------------------------
+    # Installation-wide: a node is content under the key the engine computed for
+    # it, never a person's, and no route reaches these. The files themselves are
+    # cadless.solid_store's; these rows only index them.
+    async def record_solid_node(
+        self,
+        key: str,
+        *,
+        doc: Mapping[str, Any],
+        recipe: str,
+        params: Mapping[str, Any],
+        blobs: Sequence[Blob],
+    ) -> None:
+        """Record the solid stored under ``key`` and its files.
+
+        A node already recorded keeps its row, as its files keep their bytes: the
+        first sound write wins. Its blob rows are made to match ``blobs``, which
+        are the files the store holds now, so rows left from before a retirement
+        or a replacement do not describe files that are gone.
+        """
+        async with self._connect() as db:
+            await _write_solid_rows(db, key, doc=doc, recipe=recipe, params=params, blobs=blobs)
+            await db.commit()
+
+    async def get_node(self, key: str) -> StoredNode | None:
+        async with self._connect() as db:
+            row = await (await db.execute("SELECT * FROM nodes WHERE key = ?", (key,))).fetchone()
+            if row is None:
+                return None
+            files = await (
+                await db.execute(
+                    "SELECT kind, path, bytes, sha256, lod FROM blobs WHERE key = ?"
+                    " ORDER BY kind, lod",
+                    (key,),
+                )
+            ).fetchall()
+        return StoredNode(
+            key=row["key"],
+            kind=row["kind"],
+            doc=json.loads(row["doc_json"]),
+            recipe=row["recipe"],
+            params=json.loads(row["params_json"]) if row["params_json"] else {},
+            created_at=row["created_at"],
+            blobs=tuple(
+                Blob(r["kind"], r["path"], r["bytes"], r["sha256"], r["lod"]) for r in files
+            ),
+        )
+
+    async def hold_node(self, key: str, owner: str) -> None:
+        """Record that ``owner`` holds ``key``. A recall removes a held node all the same.
+
+        Raises ``ValueError`` for an empty owner and ``LookupError`` where no
+        node is recorded under ``key``.
+        """
+        if not owner:
+            raise ValueError("a node is held by someone: the owner is empty")
+        async with self._connect() as db:
+            found = await (await db.execute("SELECT 1 FROM nodes WHERE key = ?", (key,))).fetchone()
+            if found is None:
+                raise LookupError(f"no node is stored under {key}")
+            await db.execute(
+                "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)", (key, owner)
+            )
+            await db.commit()
+
+    async def release_node(self, key: str, owner: str) -> None:
+        async with self._connect() as db:
+            await db.execute("DELETE FROM node_owners WHERE key = ? AND owner = ?", (key, owner))
+            await db.commit()
+
+    async def node_holders(self, key: str) -> list[str]:
+        async with self._connect() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT owner FROM node_owners WHERE key = ? ORDER BY owner", (key,)
+                )
+            ).fetchall()
+        return [r["owner"] for r in rows]
+
+    async def forget_node(
+        self, key: str, *, then: Callable[[], Awaitable[object]] | None = None
+    ) -> bool:
+        """Remove the rows of ``key``: the node, its files, its holders and its members.
+
+        ``then`` is awaited once the rows are removed and before that is
+        committed, in the one write transaction, so where it raises nothing is
+        removed. Returns whether there was a node. Raises :class:`NodeInUse`,
+        with nothing removed and ``then`` not run, where ``key`` is a member of
+        another node: an item cannot lose a member it is keyed by. Checked in
+        that same transaction, so no member is added between the check and the
+        removal.
+
+        The connection, and with it the write lock, is held until ``then``
+        returns, cancelled or not; ``then`` therefore returns only once it no
+        longer acts, waiting out any thread it runs.
+        """
+        # Uncommitted when the connection closes on a raise, so rolled back.
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await _refuse_a_member(db, key)
+            cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
+            if then is not None:
+                await then()
+            await db.commit()
+        return cursor.rowcount > 0
+
+    async def replace_solid_node(
+        self,
+        key: str,
+        *,
+        doc: Mapping[str, Any],
+        recipe: str,
+        params: Mapping[str, Any],
+        then: Callable[[], Awaitable[Sequence[Blob]]],
+    ) -> None:
+        """Replace the files of the solid ``key`` by awaiting ``then``, and record them.
+
+        In one write transaction: ``key`` is first found a member of no other
+        node, then ``then`` replaces the files and returns their blob rows, which
+        are recorded as :meth:`record_solid_node` records them, and only then is
+        it committed. So no member is added between the check and the
+        replacement, and the rows change with the files. Raises
+        :class:`NodeInUse`, with ``then`` not run, where ``key`` is a member: an
+        item is keyed by its members' solids, so one is never changed under it.
+
+        The transaction holds the database's write lock, so ``then`` is to do no
+        more than the swap itself. The connection, and the lock, is held until
+        ``then`` returns, cancelled or not; ``then`` therefore returns only once
+        it no longer acts, waiting out any thread it runs.
+        """
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await _refuse_a_member(db, key)
+            blobs = await then()
+            await _write_solid_rows(db, key, doc=doc, recipe=recipe, params=params, blobs=blobs)
+            await db.commit()
+
     # ---- housekeeping ---------------------------------------
     async def sweep_orphans(
         self,
@@ -1916,6 +2129,40 @@ class _ConfiguredConnection:
 
     async def __aexit__(self, *exc):
         await self._db.close()
+
+
+async def _write_solid_rows(
+    db: aiosqlite.Connection,
+    key: str,
+    *,
+    doc: Mapping[str, Any],
+    recipe: str,
+    params: Mapping[str, Any],
+    blobs: Sequence[Blob],
+) -> None:
+    """Write the node of the solid ``key``, unless it is there, and make its blob rows ``blobs``."""
+    await db.execute(
+        "INSERT OR IGNORE INTO nodes (key, kind, doc_json, recipe, params_json, created_at)"
+        " VALUES (?, 'solid', ?, ?, ?, ?)",
+        (key, json.dumps(doc, sort_keys=True), recipe, json.dumps(params), _now()),
+    )
+    await db.execute("DELETE FROM blobs WHERE key = ?", (key,))
+    await db.executemany(
+        "INSERT INTO blobs (key, kind, lod, path, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)",
+        [(key, b.kind, b.lod, b.path, b.bytes, b.sha256) for b in blobs],
+    )
+
+
+async def _refuse_a_member(db: aiosqlite.Connection, key: str) -> None:
+    """Raise :class:`NodeInUse` where ``key`` is a member of another node."""
+    rows = await (
+        await db.execute(
+            "SELECT DISTINCT parent_key FROM node_members WHERE child_key = ? ORDER BY parent_key",
+            (key,),
+        )
+    ).fetchall()
+    if rows:
+        raise NodeInUse(key, [r["parent_key"] for r in rows])
 
 
 def _project(r) -> Project:
