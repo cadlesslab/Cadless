@@ -160,7 +160,6 @@ describe("REST client", () => {
 
   it("builds artifact URLs for every format", () => {
     expect(api.stepUrl(5)).toMatch(/\/versions\/5\/artifacts\/step$/);
-    expect(api.glbUrl(5)).toMatch(/\/versions\/5\/artifacts\/glb$/);
     expect(api.artifactUrl(5, "stl")).toMatch(/\/versions\/5\/artifacts\/stl$/);
     expect(api.artifactUrl(5, "obj")).toMatch(/\/versions\/5\/artifacts\/obj$/);
   });
@@ -174,10 +173,41 @@ describe("REST client", () => {
     };
     const fetchFn = mockFetch(200, payload);
 
-    const out = await api.getAssemblyMotion(7);
+    const out = await api.getAssemblyMotion({ id: 7 });
 
     expect(fetchFn.mock.calls[0][0]).toBe(`${api.BASE}/versions/7/artifacts/assembly`);
     expect(out).toEqual(payload);
+  });
+
+  it("getAssemblyMotion asks an unverified preview's own route", async () => {
+    const fetchFn = mockFetch(200, {});
+
+    await api.getAssemblyMotion({ id: 7, unverified: true });
+
+    expect(fetchFn.mock.calls[0][0]).toBe(`${api.BASE}/versions/7/preview/assembly`);
+  });
+
+  describe("drawnUrl", () => {
+    it("draws an unverified preview from its own route, and only that", () => {
+      // The artifact routes refuse a preview's files, and the preview route
+      // serves nothing else, so one address is right for each.
+      const preview = { id: 5, unverified: true };
+      expect(api.drawnUrl(preview, "glb")).toBe(`${api.BASE}/versions/5/preview/glb`);
+      expect(api.drawnUrl(preview, "glb", 2)).toBe(`${api.BASE}/versions/5/preview/glb/2`);
+      expect(api.drawnUrl(preview, "assembly_glb")).toBe(
+        `${api.BASE}/versions/5/preview/assembly_glb`,
+      );
+    });
+
+    it("draws every other version from where its files have always been", () => {
+      for (const version of [{ id: 5 }, { id: 5, unverified: false }]) {
+        expect(api.drawnUrl(version, "glb")).toBe(`${api.BASE}/versions/5/artifacts/glb`);
+        expect(api.drawnUrl(version, "glb", 2)).toBe(`${api.BASE}/versions/5/artifacts/glb/2`);
+        expect(api.drawnUrl(version, "assembly_glb")).toBe(
+          `${api.BASE}/versions/5/artifacts/assembly_glb`,
+        );
+      }
+    });
   });
 
   describe("hasAssemblyMotion", () => {
@@ -208,12 +238,6 @@ describe("REST client", () => {
       ({
         artifacts: kinds.map((kind) => ({ kind, bytes: 1, part: 0 })),
       }) as unknown as api.Version;
-
-    it("are addressed by their kind under the API base", () => {
-      expect(api.wholeAssemblyUrl(5, "assembly_glb")).toBe(
-        `${api.BASE}/versions/5/artifacts/assembly_glb`,
-      );
-    });
 
     it("are found on the version's own rows", () => {
       expect(api.hasWholeAssembly(withRows(["glb", "assembly_glb"]), "assembly_glb")).toBe(true);

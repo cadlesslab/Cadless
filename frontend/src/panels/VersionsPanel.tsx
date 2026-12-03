@@ -79,7 +79,11 @@ function VersionCard({
           />
         </Tooltip>
         <IconButton label={`Use v${v.id} prompt`} onClick={onRecall}>↩</IconButton>
-        <IconButton label={`Branch from v${v.id}`} onClick={onBranch}>⑂</IconButton>
+        {/* A branch of an unverified preview would be an ordinary project made of
+            files this engine did not build, and the backend refuses it. */}
+        {!v.unverified && (
+          <IconButton label={`Branch from v${v.id}`} onClick={onBranch}>⑂</IconButton>
+        )}
         <IconButton label={`Rename v${v.id}`} onClick={onRename}>✎</IconButton>
         {/* Catalog items are read-only: re-running would overwrite baked
             artifacts at the wrong scale (#31), and the backend refuses it. */}

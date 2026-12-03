@@ -20,7 +20,7 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
-from backend.catalog_state import reject_if_catalog
+from backend.catalog_state import is_preview, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.sse import SSE_HEADERS
@@ -161,7 +161,11 @@ async def generate(project_id: int, body: GenerateRequest, store: ScopedStore = 
     )
     artifacts = await store.list_artifacts(version.id)
     return GenerateResponse(
-        ok=version.ok, attempt_count=attempts, version=VersionOut.of(version, artifacts)
+        ok=version.ok,
+        attempt_count=attempts,
+        version=VersionOut.of(
+            version, artifacts, unverified=await is_preview(store, version.project_id)
+        ),
     )
 
 

@@ -34,6 +34,7 @@ from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
 from cadless.catalog.importer import (
     RootScan,
     discard_item_dir,
+    preview_items,
     received_origins,
     scan_startup_catalog,
     unclaimed_places_of,
@@ -149,6 +150,9 @@ class CatalogItem(BaseModel):
     # joined back onto these items by anything that later wants it, without a
     # field going out on a public response ahead of a reader for it.
     source: str | None = None
+    # Imported before imports were rebuilt: shown only as an unverified preview,
+    # and its thumbnail is served from the preview route.
+    unverified: bool = False
 
 
 class CatalogGroup(BaseModel):
@@ -291,6 +295,7 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     # items that are sitting right there.
     disk = await asyncio.to_thread(_disk_view)
     origins = disk.arrived
+    previews = await asyncio.to_thread(preview_items, loaded.values())
     items: list[CatalogItem] = []
     for pid, house_id in loaded.items():
         entry = entries.get(house_id) or {}
@@ -304,8 +309,10 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
         arrived = house_id in origins
         files_missing = disk.nowhere(house_id)
         thumbnail_vid = thumbnail_versions.get(pid) if entry.get("thumbnail") else None
+        unverified = house_id in previews
+        route = "preview" if unverified else "artifacts"
         thumbnail_url = (
-            f"/versions/{thumbnail_vid}/artifacts/thumbnail" if thumbnail_vid is not None else None
+            f"/versions/{thumbnail_vid}/{route}/thumbnail" if thumbnail_vid is not None else None
         )
         items.append(
             CatalogItem(
@@ -322,6 +329,7 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
                 removable=arrived or files_missing,
                 files_missing=files_missing,
                 source=_source_of(origins.get(house_id), on_disk=not files_missing),
+                unverified=unverified,
             )
         )
     # Registry-driven domain order, then name — a deterministic global order so

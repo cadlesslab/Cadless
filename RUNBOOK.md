@@ -133,9 +133,12 @@ one at a time, and keeps only what that rebuild writes and measures.
 An import runs every step of a package again on the build worker and keeps only
 what that rebuild writes and measures ([Importing packages](#importing-packages)).
 An engine with no `CADLESS_WORKER_URL` refuses imports, and a package past the
-import's limits is refused where it used to be imported. Items imported by an
-earlier release keep their package's files and sizes until they are imported
-again.
+import's limits is refused where it used to be imported. An item imported by an
+earlier release is an unverified preview until it is removed and its package
+imported again: the catalog marks it, the viewer draws it from
+`/versions/{id}/preview` after a format check, and nothing downloads, prints,
+copies or branches it, or reports its size. A copy made of one by an earlier
+release keeps the package's files until each of its versions is run again.
 
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:

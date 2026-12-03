@@ -66,6 +66,9 @@ function CatalogCard({
               every other card would put a label on the ordinary case and leave
               the ones worth noticing no easier to pick out. */}
           {arrivedLabel && <span className="catalog-card-origin"> · {arrivedLabel}</span>}
+          {/* Its files are the package's own, so it is shown as a preview and
+              cannot be copied: the server refuses, so no button offers it. */}
+          {item.unverified && <span className="catalog-card-unverified"> · Unverified</span>}
         </>
       }
       description={item.description}
@@ -75,7 +78,7 @@ function CatalogCard({
       actions={
         (item.current_version_id != null || item.removable) && (
           <>
-            {item.current_version_id != null && (
+            {item.current_version_id != null && !item.unverified && (
               <Tooltip label="Clone into an editable copy and start modifying it">
                 <button
                   className="catalog-customize"

@@ -23,12 +23,15 @@ export function useAssemblyMotion(
   // Keyed on the id rather than the object, so a fresh copy of the same
   // version does not ask again.
   const id = version && !previewing && hasAssemblyMotion(version) ? version.id : null;
+  // Which route the motion comes from goes with the id: a version's answer
+  // does not change while it is open.
+  const unverified = version?.unverified ?? false;
   const [fetched, setFetched] = useState<{ id: number; raw: unknown } | null>(null);
 
   useEffect(() => {
     if (id == null) return;
     let alive = true;
-    getAssemblyMotion(id).then(
+    getAssemblyMotion({ id, unverified }).then(
       (raw) => alive && setFetched({ id, raw }),
       // Recorded as an answer of nothing rather than left unset, so the
       // rejection is handled here and says what it means: no control.
@@ -37,7 +40,7 @@ export function useAssemblyMotion(
     return () => {
       alive = false;
     };
-  }, [id]);
+  }, [id, unverified]);
 
   // The parts arrive as a new list on every render, so they are compared by
   // what they hold. Compared as a list, the motion would be rebuilt on every

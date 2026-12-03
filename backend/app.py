@@ -333,6 +333,7 @@ ROUTER_MODULES = (
     "generation",
     "versions",
     "artifacts",
+    "previews",
     "messages",
     "chat",
     "revert",

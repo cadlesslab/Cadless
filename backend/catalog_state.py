@@ -26,6 +26,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from cadless.catalog.domains import find_domain
+from cadless.catalog.importer import preview_items
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.scoped_store import ScopedStore
 from cadless.store import Project
@@ -126,3 +127,36 @@ async def reject_if_catalog(
             status_code=403,
             detail=f"Catalog items are read-only. {advice}",
         )
+
+
+#: What a preview is refused, and what ends it. One sentence wherever a person
+#: meets one, so the remedy reads the same on every route.
+PREVIEW_REFUSAL = (
+    "This item's files could not be shown to be ones this engine rebuilt, so it is "
+    "shown only as an unverified preview and cannot be {action}. An item imported "
+    "by an earlier release is rebuilt by removing it and importing its package again."
+)
+
+
+async def is_preview(store: ScopedStore, project_id: int) -> bool:
+    """Whether ``project_id`` is a catalog item shown only as an unverified preview.
+
+    A project with no catalog mark is the person's own and never one: its files
+    are what the engine built for them.
+    """
+    project = await store.get_project(project_id)
+    if project is None or project.catalog_item_id is None:
+        return False
+    return bool(await asyncio.to_thread(preview_items, [project.catalog_item_id]))
+
+
+async def is_preview_version(store: ScopedStore, version_id: int) -> bool:
+    """Whether ``version_id`` belongs to a preview. An unknown version is not one."""
+    version = await store.get_version(version_id)
+    return version is not None and await is_preview(store, version.project_id)
+
+
+async def reject_if_preview(store: ScopedStore, project_id: int, action: str) -> None:
+    """Refuse ``action`` on a preview with the shared 409."""
+    if await is_preview(store, project_id):
+        raise HTTPException(status_code=409, detail=PREVIEW_REFUSAL.format(action=action))

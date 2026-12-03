@@ -32,14 +32,22 @@ export function ParametersPanel() {
     return (
       <Panel title="Parameters">
         <div className="params-readonly-note">
-          <p>Catalog items are read-only. Customize this item to edit its parameters.</p>
-          <Button
-            onClick={() =>
-              project && void app.cloneCatalogItem(project.id, `${project.name} (copy)`)
-            }
-          >
-            Customize
-          </Button>
+          {/* An unverified preview is not copied: the backend refuses it, so the
+              way out offered to every other catalog item is not offered here. */}
+          {version.unverified ? (
+            <p>This catalog item is an unverified preview, so it cannot be customized.</p>
+          ) : (
+            <>
+              <p>Catalog items are read-only. Customize this item to edit its parameters.</p>
+              <Button
+                onClick={() =>
+                  project && void app.cloneCatalogItem(project.id, `${project.name} (copy)`)
+                }
+              >
+                Customize
+              </Button>
+            </>
+          )}
         </div>
         <ParameterInspector readOnly />
       </Panel>

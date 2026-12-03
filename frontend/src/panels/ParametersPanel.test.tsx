@@ -54,4 +54,13 @@ describe("ParametersPanel", () => {
       expect(api.cloneProject).toHaveBeenCalledWith(1, "Bracket (copy)"),
     );
   });
+
+  it("offers no Customize on an unverified preview, and says why", () => {
+    renderWithProviders(<ParametersPanel />, {
+      ...seed(true),
+      versions: [{ ...version({ length: 40 }), unverified: true }],
+    });
+    expect(screen.queryByRole("button", { name: /customize/i })).toBeNull();
+    expect(screen.getByText(/unverified preview, so it cannot be customized/)).toBeInTheDocument();
+  });
 });

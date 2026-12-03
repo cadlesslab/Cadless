@@ -1,6 +1,7 @@
 """Project CRUD API tests."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,6 +148,10 @@ def test_a_clone_runs_to_its_end_when_the_request_goes_away():
         began, release, outcome = asyncio.Event(), asyncio.Event(), []
 
         class Copying:
+            async def get_project(self, project_id):
+                # The person's own project, so the copy is not refused as a preview.
+                return SimpleNamespace(catalog_item_id=None)
+
             async def clone_project(self, project_id, *, name=None):
                 began.set()
                 try:

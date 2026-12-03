@@ -264,6 +264,20 @@ describe("CatalogPanel", () => {
     expect(screen.getByRole("button", { name: "House One" })).toBeInTheDocument();
   });
 
+  it("marks an unverified preview and offers no copy of it, while still offering its removal", async () => {
+    const OLD = { ...RECEIVED, house_id: "old-1", name: "Old Kit", unverified: true };
+    fetchCatalog.mockResolvedValue({ ...RESPONSE, items: [ITEMS[0], OLD] });
+    renderWithProviders(<CatalogPanel />);
+
+    const card = (await screen.findByRole("button", { name: "Old Kit" })).closest(".item-card");
+    expect(card).toHaveTextContent("Unverified");
+    expect(screen.queryByRole("button", { name: "Customize Old Kit" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove Old Kit" })).toBeInTheDocument();
+    const verified = screen.getByRole("button", { name: "House One" }).closest(".item-card");
+    expect(verified).not.toHaveTextContent("Unverified");
+    expect(screen.getByRole("button", { name: "Customize House One" })).toBeInTheDocument();
+  });
+
   it("offers Remove only on an item that arrived here", async () => {
     // A bundled item ships with the app on a read-only mount — the server would
     // refuse it, so the control is not offered in the first place.
