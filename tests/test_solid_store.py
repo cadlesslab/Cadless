@@ -641,6 +641,19 @@ def test_a_recipe_whose_docstring_keys_its_next_string_records_a_text_of_its_key
     assert "#" not in recorded
 
 
+def test_a_body_that_was_only_a_docstring_records_none_of_it(store, solids, tmp_path):
+    code = (
+        'params = {"w": 10.0, "n": 2}\n\ndef unused():\n    """A note of mine alone."""\n\n'
+        'result = Box(params["w"], 1, 1)\n'
+    )
+    stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}), code)
+
+    recorded = asyncio.run(store.get_node(stored.key)).recipe
+
+    assert "note of mine" not in recorded
+    assert leaf_key(recorded, PARAMS, TYPES, toolchain_identity(helpers_called(code))) == stored.key
+
+
 def test_a_recipe_no_text_of_which_keys_to_its_key_is_refused(store, solids, tmp_path, monkeypatch):
     other = "e" * 64
     monkeypatch.setattr(solids, "key_of", lambda recipe, params, types: (other, TOOLCHAIN))

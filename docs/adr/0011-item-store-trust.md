@@ -59,11 +59,11 @@ deleted project's versions let go of the nodes they held, and deleting it from
 its route retires each of those nodes that nothing holds or is keyed by any
 longer; so is a solid stored for a version whose project was deleted while it
 was being stored. A node records its recipe without the script's comments, and
-without its docstrings where that text keys the same, so no writer's notes stay
-in a node another version still holds. So a one-part build is under rule 2,
-with the import's caveat on the toolchain its key names, and under rule 3's
-scale; meshes written from the solid measured rather than the build's are still
-to come.
+without its docstrings unless a body opens with two strings, as dropping the
+first would leave the second out of the key; so no writer's comments stay in a
+node another version still holds. So a one-part build is under rule 2, with the
+import's caveat on the toolchain its key names, and under rule 3's scale; meshes
+written from the solid measured rather than the build's are still to come.
 
 These writers are ordinary user builds, so they fill the store every build
 shares, and the first writer of a key wins. A script that gets past the first
