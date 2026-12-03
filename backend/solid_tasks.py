@@ -6,8 +6,10 @@ whether its solid is kept or not. So it runs as a task, after the route that
 saved the version has answered, and so does letting go of the nodes a deleted
 project's versions held. The app holds every such task until it ends, since a
 task nothing refers to may be collected while it is still running, and at
-shutdown it cancels and awaits them: what the store does is cancel-safe, and
-none of it is worth holding a stopping process open for.
+shutdown it cancels and awaits them. A keep still waiting at the store's gate
+ends at once; one whose solid is being stored is waited for until the solid and
+its version's root are both recorded, which the worker's own limits bound, since
+cut short between the two it would leave a stored node that nothing holds.
 """
 
 from __future__ import annotations
@@ -71,9 +73,9 @@ class SolidTasks:
         for key in keys:
             try:
                 if await retire_solid(self._store, solids, key, unless_held=True):
-                    logger.info("retired the node %s, which nothing holds any longer", key)
-            except SolidRefused as kept:
-                logger.info("kept the node %s: %s", key, kept)
+                    logger.info("retired the node %s, which nothing needs any longer", key)
+            except SolidRefused as refused:
+                logger.warning("could not let go of the node %s: %s", key, refused)
             except Exception:
                 logger.warning("could not let go of the node %s", key, exc_info=True)
 

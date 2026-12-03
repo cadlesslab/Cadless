@@ -46,7 +46,7 @@ from cadless.identity import (
 from cadless.llm.types import ContentBlock
 
 if TYPE_CHECKING:
-    from cadless.solid_store import SolidStore
+    from cadless.solid_store import SolidStore, Stored
 
 logger = logging.getLogger(__name__)
 
@@ -1971,12 +1971,17 @@ class Store:
         for a version its owner may write, which is asked before anything is
         stored or measured. The node itself is still the installation's.
 
+        The root and the hold are recorded as part of the put, so a caller
+        cancelled once the solid is being stored -- a shutdown, say -- waits for
+        them as it waits for the solid, and no node is left stored with nothing
+        holding it.
+
         Raises :class:`LookupError` when this owner has no such version, or
         where the version or the node is gone by the time it is recorded; and
         whatever storing the solid raises. A node stored for a version that is
-        gone by then -- its project deleted meanwhile -- is retired unless
-        another holds it or an item is keyed by it, since nothing else would
-        ever let go of it.
+        gone by then -- its project deleted meanwhile -- is retired as it is
+        raised, unless another version holds it or an item is keyed by it, when
+        it is kept: nothing else would ever let go of it.
         """
         # Imported here: the solid store's module imports this one.
         from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
@@ -1990,26 +1995,32 @@ class Store:
             found = await (await db.execute(mine, (version_id, *owner_params))).fetchone()
         if found is None:
             raise LookupError(f"no version {version_id} for this owner")
-        stored = await store_solid(self, solids, source, recipe=recipe, params=params, types=types)
-        async with self._connect() as db:
-            # The node is asked for again in the write: it can be retired between
-            # the store and here, and a root naming a node that is gone would be
-            # recorded for good. A version gone since updates no row either.
-            cur = await db.execute(
-                "UPDATE script_versions SET root_key = ? WHERE id = ?"
-                " AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
-                (stored.key, version_id, stored.key),
-            )
-            recorded = cur.rowcount > 0
-            if recorded:
-                await db.execute(
-                    "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
-                    (stored.key, f"{_VERSION_HOLDER}{version_id}"),
+
+        async def record(stored: Stored) -> None:
+            async with self._connect() as db:
+                # The node is asked for again in the write: it can be retired
+                # between the store and here, and a root naming a node that is
+                # gone would be recorded for good. A version gone since updates
+                # no row either.
+                cur = await db.execute(
+                    "UPDATE script_versions SET root_key = ? WHERE id = ?"
+                    " AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
+                    (stored.key, version_id, stored.key),
                 )
-                await db.commit()
-        if not recorded:
-            await retire_solid(self, solids, stored.key, unless_held=True)
-            raise LookupError(f"version {version_id} or the node {stored.key} is gone")
+                recorded = cur.rowcount > 0
+                if recorded:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                        (stored.key, f"{_VERSION_HOLDER}{version_id}"),
+                    )
+                    await db.commit()
+            if not recorded:
+                await retire_solid(self, solids, stored.key, unless_held=True)
+                raise LookupError(f"version {version_id} or the node {stored.key} is gone")
+
+        stored = await store_solid(
+            self, solids, source, recipe=recipe, params=params, types=types, then=record
+        )
         return stored.key
 
     # ---- the solid store's rows ----------------------------
@@ -2106,9 +2117,11 @@ class Store:
         with nothing removed and ``then`` not run, where ``key`` is a member of
         another node: an item cannot lose a member it is keyed by. Checked in
         that same transaction, so no member is added between the check and the
-        removal. ``unless_held`` keeps a node anyone holds, removing nothing,
-        not running ``then`` and returning ``False``; asked in that transaction
-        too, so no holder is added between.
+        removal. ``unless_held`` lets go of a node nothing needs rather than
+        recalling one: a node anyone holds, or another node is keyed by, is
+        kept, nothing removed, ``then`` not run and ``False`` returned, with no
+        :class:`NodeInUse`; asked in that transaction too, so no holder or
+        member is added between.
 
         The connection, and with it the write lock, is held until ``then``
         returns, cancelled or not; ``then`` therefore returns only once it no
@@ -2118,8 +2131,11 @@ class Store:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             if unless_held:
-                holder = "SELECT 1 FROM node_owners WHERE key = ? LIMIT 1"
-                if await (await db.execute(holder, (key,))).fetchone() is not None:
+                needed = (
+                    "SELECT 1 FROM node_owners WHERE key = ?"
+                    " UNION ALL SELECT 1 FROM node_members WHERE child_key = ? LIMIT 1"
+                )
+                if await (await db.execute(needed, (key, key))).fetchone() is not None:
                     return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))

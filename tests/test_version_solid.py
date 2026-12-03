@@ -172,32 +172,67 @@ def test_a_version_its_owner_may_read_but_not_write_is_refused(store, solids, tm
     assert _read(store, shipped.id).root_key is None
 
 
-def test_a_node_retired_before_it_is_recorded_is_no_root(store, solids, tmp_path, monkeypatch):
-    made, _ = solids
-    version = _version(store, A)
+def _before_it_is_recorded(monkeypatch, step):
+    """Await ``step`` with what a put stored once its rows are written, before its root is."""
     stored = solid_store.store_solid
 
-    async def then_retired(*args, **kwargs):
-        done = await stored(*args, **kwargs)
-        await store.forget_node(done.key)
-        return done
+    async def step_first(*args, then, **kwargs):
+        async def stepped(done):
+            await step(done)
+            await then(done)
 
-    monkeypatch.setattr(solid_store, "store_solid", then_retired)
+        return await stored(*args, then=stepped, **kwargs)
+
+    monkeypatch.setattr(solid_store, "store_solid", step_first)
+
+
+def _kept_late(store, solids, version, source):
+    made, _ = solids
+    return store.keep_version_solid(
+        version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+    )
+
+
+def test_a_node_retired_before_it_is_recorded_is_no_root(store, solids, tmp_path, monkeypatch):
+    version = _version(store, A)
+    _before_it_is_recorded(monkeypatch, lambda done: store.forget_node(done.key))
 
     with pytest.raises(LookupError):
-        asyncio.run(
-            store.keep_version_solid(
-                version.id,
-                made,
-                _run(tmp_path / "s", {"solid.brep": b"brep"}),
-                recipe=CODE,
-                params=PARAMS,
-                types=TYPES,
-                owner=A,
-            )
-        )
+        asyncio.run(_kept_late(store, solids, version, _run(tmp_path / "s", {"solid.brep": b"b"})))
 
     assert _read(store, version.id).root_key is None
+
+
+def test_a_keep_its_project_outlived_leaves_a_node_another_version_holds(
+    store, solids, tmp_path, monkeypatch
+):
+    other, late = _version(store, A), _version(store, A)
+    _keep(store, other, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    _before_it_is_recorded(monkeypatch, lambda done: store.delete_project(late.project_id))
+
+    with pytest.raises(LookupError):
+        asyncio.run(_kept_late(store, solids, late, _run(tmp_path / "s", {"solid.brep": b"b"})))
+
+    assert _kept(store, solids)
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{other.id}"]
+
+
+def test_a_keep_its_project_outlived_keeps_a_node_an_item_is_keyed_by(
+    store, solids, tmp_path, monkeypatch
+):
+    late = _version(store, A)
+
+    async def keyed_then_deleted(done):
+        await _member_of(store, "c" * 64, done.key)
+        await store.delete_project(late.project_id)
+
+    _before_it_is_recorded(monkeypatch, keyed_then_deleted)
+
+    # A lookup error, as for any version gone by then: the item keeps the node.
+    with pytest.raises(LookupError):
+        asyncio.run(_kept_late(store, solids, late, _run(tmp_path / "s", {"solid.brep": b"b"})))
+
+    assert _kept(store, solids)
 
 
 # ---- the writer --------------------------------------------------------------
@@ -635,6 +670,31 @@ def test_a_solid_stored_once_its_project_was_deleted_is_let_go(store, solids, he
 
 
 # ---- shutdown ----------------------------------------------------------------
+
+
+def test_closing_while_a_solid_is_measured_leaves_it_held_by_its_version(
+    store, solids, held, tmp_path
+):
+    measuring, release = held
+    version = _version(store, A)
+
+    async def go():
+        tasks = SolidTasks(store)
+        scoped = ScopedStore(store, Principal(A))
+        await keep_solid(
+            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+        )
+        assert await asyncio.to_thread(measuring.wait, _HELD_S)
+        closing = asyncio.ensure_future(tasks.close())
+        # Long enough for the keep to be cancelled while it is still measured.
+        await asyncio.sleep(0.1)
+        release.set()
+        await closing
+
+    asyncio.run(go())
+
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{version.id}"]
+    assert _read(store, version.id).root_key == _key(solids)
 
 
 def test_closing_cancels_every_task_and_waits_for_it_to_end(store):

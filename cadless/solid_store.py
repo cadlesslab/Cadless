@@ -53,7 +53,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -874,6 +874,7 @@ async def store_solid(
     recipe: str,
     params: Mapping[str, object],
     types: Mapping[str, str],
+    then: Callable[[Stored], Awaitable[object]] | None = None,
 ) -> Stored:
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
@@ -897,6 +898,11 @@ async def store_solid(
     :class:`SolidRefused`, with nothing stored: the gate is every caller's, so
     one slow measurement, or a queue of ordinary ones, would otherwise hold every
     caller behind it.
+
+    ``then`` is awaited with what was stored once its rows are written, as part
+    of the put: a caller cancelled once the put has begun waits for both, so
+    whatever ``then`` records of the solid is recorded wherever the solid is.
+    What it raises is raised here, the solid stored all the same.
     """
     key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
     gate = _one_at_a_time()
@@ -908,10 +914,27 @@ async def store_solid(
         ) from None
     try:
         return await _to_its_end(
-            _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
+            _stored_then(store, solids, source, key, toolchain, recipe, params, types, then)
         )
     finally:
         gate.release()
+
+
+async def _stored_then(
+    store: Store,
+    solids: SolidStore,
+    source: Path,
+    key: str,
+    toolchain: str,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+    then: Callable[[Stored], Awaitable[object]] | None,
+) -> Stored:
+    stored = await _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
+    if then is not None:
+        await then(stored)
+    return stored
 
 
 async def _files_and_rows(
@@ -1035,7 +1058,8 @@ async def retire_solid(
     stored item, which is keyed by it and must be retired first.
 
     ``unless_held`` lets go of a solid nothing needs rather than recalling one:
-    a solid anyone holds is kept, nothing is removed, and ``False`` is returned.
+    a solid anyone holds, or a stored item is keyed by, is kept, nothing is
+    removed, and ``False`` is returned rather than anything raised.
     """
     taken: list[Path | None] = [None]
 
