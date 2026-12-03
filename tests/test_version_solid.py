@@ -94,11 +94,12 @@ def held(solids, monkeypatch):
     """A measurement that waits to be let go: set when it starts, and the event that lets it go."""
     made, _ = solids
     measuring, release = threading.Event(), threading.Event()
+    original = made.measure
 
-    def measure(solid):
+    def measure(solid, into):
         measuring.set()
         release.wait(_HELD_S)
-        return _FACTS
+        return original(solid, into)
 
     monkeypatch.setattr(made, "measure", measure)
     yield measuring, release
