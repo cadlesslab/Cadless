@@ -399,6 +399,8 @@ class MeasureRequest(BaseModel):
     timeout: float | None = None
     check: Any = None
     kinds: Any = None
+    # A stored solid's coarser meshes, written beside its glb.
+    levels: bool = False
 
 
 class ItemSolid(BaseModel):
@@ -453,6 +455,7 @@ def measure(req: MeasureRequest, request: Request) -> dict:
             check=req.check,
             kinds=req.kinds,
             config=cfg,
+            levels=req.levels,
         ),
     )
 

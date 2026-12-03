@@ -26,14 +26,19 @@ once.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import os
 import re
+import shutil
+import struct
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
+from cadless.artifact_kinds import LEVEL_FILES
 from cadless.config import settings
 
 #: How one part of a build is named, and how that name is read back.
@@ -102,7 +107,7 @@ def exported_parts(src_dir: Path, kind: str) -> list[Path]:
 _METRES_PER_UNIT = 0.001
 
 #: The angle a tessellated curve may turn between segments, in radians: the
-#: value every GLB has been meshed at, so a file's mesh stays as fine as it was.
+#: value every build's GLB has been meshed at, so its mesh stays as fine as it was.
 _ANGULAR_DEFLECTION = 0.1
 
 #: STEP settings the files have always been written with: each edge's curves on
@@ -398,7 +403,13 @@ def _mesh_of(result) -> tuple[list[tuple[float, float, float]], list[tuple[int, 
 
 
 def _write_glb(
-    shape, path: str, deflection: float, *, instanced: bool = False, meshed: bool = False
+    shape,
+    path: str,
+    deflection: float,
+    *,
+    angular: float = _ANGULAR_DEFLECTION,
+    instanced: bool = False,
+    meshed: bool = False,
 ) -> None:
     """Write ``shape`` to ``path`` as a binary glTF, from ``_xcaf_document``, which
     is handed ``instanced``.
@@ -439,7 +450,7 @@ def _write_glb(
         while stack:
             node = stack.pop()
             if node.wrapped is not None:
-                node.mesh(deflection, _ANGULAR_DEFLECTION)
+                node.mesh(deflection, angular)
             stack.extend(getattr(node, "children", ()) or ())
         doc = _xcaf_document(shape, auto_naming=False, instanced=instanced)
         writer = RWGltf_CafWriter(TCollection_AsciiString(path), True)
@@ -532,31 +543,147 @@ def export_glb(
     name: str = "model",
     *,
     deflection: float | None = None,
+    angular: float | None = None,
 ) -> str:
     """Tessellate `result` to a binary glTF (.glb) and return the path.
 
     `deflection` is the OCCT linear deflection (smaller = finer mesh); defaults to
-    ``settings.gltf_deflection``. A part ``prepare`` meshed, handed as
-    ``prepare`` made it, is written from the mesh it carries. Asked for a
-    deflection it is meshed for that on a copy (``_to_cut_anew``): the mesh it
-    carries was cut at the default. Given a location of its own it is written
-    as any located shape is, from the copy ``_location_as_a_child`` makes,
-    which carries no mesh.
+    ``settings.gltf_deflection``. ``angular`` is the angle a curve may turn
+    between segments, in radians, defaulting to the one every build's GLB has
+    been meshed at. A part ``prepare`` meshed, handed as ``prepare`` made it, is
+    written from the mesh it carries. Asked for either fineness it is meshed for
+    that on a copy (``_to_cut_anew``): the mesh it carries was cut at the
+    default. Given a location of its own it is written as any located shape is,
+    from the copy ``_location_as_a_child`` makes, which carries no mesh.
     """
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.glb")
     shape = _location_as_a_child(result)
     # Only as it was handed: put under a compound, it is a copy without the mesh.
-    as_it_is = deflection is None and shape is result and _carries_its_mesh(result)
+    as_it_is = (
+        deflection is None and angular is None and shape is result and _carries_its_mesh(result)
+    )
     if shape is result and not as_it_is:
         shape = _to_cut_anew(result)
     _write_glb(
         shape,
         path,
         deflection if deflection is not None else settings.gltf_deflection,
+        angular=angular if angular is not None else _ANGULAR_DEFLECTION,
         meshed=as_it_is,
     )
     return path
+
+
+#: A stored solid's coarser meshes, as (linear, angular) deflections, coarsest
+#: last, each written beside the fine ``model.glb`` under ``LEVEL_FILES``. The
+#: angle coarsens with the length: the linear deflection is relative to each
+#: edge's size, so a curve is held to the angle first, and a coarser length
+#: alone leaves a curved part as fine as before.
+COARSE_LEVELS = ((0.8, 0.5), (2.0, 1.0))
+
+#: How a stored mesh was cut and written, before the versions that name it.
+_MESHER = "BRepMesh_IncrementalMesh/relative+RWGltf_CafWriter"
+
+#: A binary glTF's header and the header of its first chunk, which holds its JSON.
+_GLB_HEADER = struct.Struct("<4sII")
+_GLB_CHUNK = struct.Struct("<I4s")
+_TRIANGLES = 4
+
+
+def glb_triangles(path: str | os.PathLike) -> int:
+    """How many triangles the binary glTF at ``path`` holds, read from its own accessors.
+
+    Each mesh counted once, however many nodes draw it: what the file holds,
+    not what a viewer draws. Raises ``ValueError`` where the file is no binary
+    glTF, or one of its meshes draws something other than triangles, which no
+    count of triangles describes; ``OSError`` where it cannot be read.
+    """
+    with open(path, "rb") as fh:
+        head = fh.read(_GLB_HEADER.size + _GLB_CHUNK.size)
+        if len(head) < _GLB_HEADER.size + _GLB_CHUNK.size:
+            raise ValueError(f"{path} is too short to be a binary glTF")
+        magic, _version, _length = _GLB_HEADER.unpack_from(head)
+        size, kind = _GLB_CHUNK.unpack_from(head, _GLB_HEADER.size)
+        if magic != b"glTF" or kind != b"JSON":
+            raise ValueError(f"{path} is no binary glTF")
+        text = fh.read(size)
+    if len(text) != size:
+        raise ValueError(f"{path} ends inside its own JSON")
+    try:
+        document = json.loads(text)
+        accessors = document.get("accessors", [])
+        total = 0
+        for mesh in document.get("meshes", []):
+            for primitive in mesh["primitives"]:
+                if primitive.get("mode", _TRIANGLES) != _TRIANGLES:
+                    raise ValueError(f"{path} draws something other than triangles")
+                at = primitive.get("indices", primitive["attributes"]["POSITION"])
+                total += accessors[at]["count"] // 3
+    except (KeyError, IndexError, TypeError, AttributeError) as unread:
+        raise ValueError(f"{path} does not read as a glTF's meshes: {unread!r}") from None
+    return total
+
+
+def mesher() -> str:
+    """What cuts and writes a stored mesh, as the text a mesh is named by beside its deflections.
+
+    The kernel parts of :func:`cadless.item_key.toolchain_identity`, and the
+    digest of this file, which writes the mesh: a leaf's key leaves the
+    exporters out, so whoever stores a file they wrote names them. Fields are
+    joined with commas, never semicolons, which part a stored mesh's name.
+    """
+    from cadless.item_key import toolchain_identity  # noqa: PLC0415 - lazy, as the kernel is
+
+    kernel = [
+        part for part in toolchain_identity().split(";") if part.startswith(("build123d=", "ocp="))
+    ]
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    return ",".join([_MESHER, *kernel, f"exporters={digest}"])
+
+
+def export_levels(result, out_dir: str) -> list[dict]:
+    """Write ``result``'s coarser meshes beside its ``model.glb``, and describe all three.
+
+    ``model.glb`` is read as level 0: it must already be in ``out_dir``, written
+    by :func:`export_glb` at the default fineness. Each level of
+    ``COARSE_LEVELS`` is then cut from a deep copy of ``result``, which carries
+    no mesh: the mesher keeps a mesh at least as fine as the one asked for, so
+    a shape still carrying a finer one would be written fine again. A level that comes
+    out with more triangles or bytes than the level finer than it is written as
+    that finer level, and described as it, so no coarser file is ever the larger.
+
+    Returns ``[{level, file, linear, angular, triangles, mesher}]`` for levels 0,
+    1 and 2, each file by its name in ``out_dir``. Raises ``FileNotFoundError``
+    where there is no ``model.glb`` to read.
+    """
+    out = Path(out_dir)
+    named = mesher()
+
+    def level(number: int, file: str, linear: float, angular: float) -> dict:
+        return {
+            "level": number,
+            "file": file,
+            "linear": linear,
+            "angular": angular,
+            "triangles": glb_triangles(out / file),
+            "mesher": named,
+        }
+
+    levels = [level(0, "model.glb", settings.gltf_deflection, _ANGULAR_DEFLECTION)]
+    for number, ((linear, angular), file) in enumerate(
+        zip(COARSE_LEVELS, LEVEL_FILES, strict=True), 1
+    ):
+        finer = levels[-1]
+        bare = copy.deepcopy(result)
+        export_glb(bare, out_dir, Path(file).stem, deflection=linear, angular=angular)
+        cut = level(number, file, linear, angular)
+        larger = (out / file).stat().st_size > (out / finer["file"]).stat().st_size
+        if larger or cut["triangles"] > finer["triangles"]:
+            shutil.copyfile(out / finer["file"], out / file)
+            cut = finer | {"level": number, "file": file}
+        levels.append(cut)
+    return levels
 
 
 def export_stl(

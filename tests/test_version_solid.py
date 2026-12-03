@@ -26,7 +26,7 @@ from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY, Principal
 from cadless.pipeline import GenerationResult
 from cadless.scoped_store import ScopedStore
-from cadless.solid_store import Measured, SolidRefused, SolidStore
+from cadless.solid_store import LEVELS, Measured, Measurement, Mesh, SolidRefused, SolidStore
 from cadless.store import Store
 from tests.chat_api_helpers import (
     ScriptedProvider,
@@ -67,9 +67,13 @@ def solids(tmp_path, monkeypatch):
     """The store every writer is handed, measuring by a stand-in, and what it measured."""
     measured = []
 
-    def measure(solid):
+    def measure(solid, into):
         measured.append(solid.read_bytes())
-        return _FACTS
+        meshes = []
+        for level, file in enumerate(LEVELS):
+            (into / file).write_bytes(b"#" * (len(LEVELS) - level))
+            meshes.append(Mesh(level, file, 0.1 * (level + 1), 0.1, 1, "stand-in"))
+        return Measurement(_FACTS, tuple(meshes))
 
     made = SolidStore(
         tmp_path / "data" / "solids",
@@ -90,11 +94,12 @@ def held(solids, monkeypatch):
     """A measurement that waits to be let go: set when it starts, and the event that lets it go."""
     made, _ = solids
     measuring, release = threading.Event(), threading.Event()
+    original = made.measure
 
-    def measure(solid):
+    def measure(solid, into):
         measuring.set()
         release.wait(_HELD_S)
-        return _FACTS
+        return original(solid, into)
 
     monkeypatch.setattr(made, "measure", measure)
     yield measuring, release
@@ -269,7 +274,9 @@ def test_two_versions_of_one_script_store_its_solid_once_held_by_both(store, sol
     assert [_read(store, v.id).root_key for v in (first, second)] == keys
 
 
-def test_the_solid_is_stored_alone_and_the_build_s_exports_are_left(store, solids, tmp_path):
+def test_the_solid_is_stored_with_its_meshes_and_the_build_s_exports_are_left(
+    store, solids, tmp_path
+):
     made, _ = solids
     version = _version(store, A)
     run_dir = _run(
@@ -278,7 +285,9 @@ def test_the_solid_is_stored_alone_and_the_build_s_exports_are_left(store, solid
 
     key = _keep(store, version, run_dir)
 
-    assert {b.kind for b in asyncio.run(store.get_node(key)).blobs} == {"brep"}
+    blobs = asyncio.run(store.get_node(key)).blobs
+    assert sorted(b.kind for b in blobs) == ["brep", "glb", "glb", "glb"]
+    assert (made.entry(key) / "model.glb").read_bytes() == b"###"
     assert sorted(p.name for p in run_dir.iterdir()) == ["model.glb", "model.step"]
 
 
@@ -304,7 +313,7 @@ def test_a_solid_that_is_refused_leaves_the_version_as_it_was(
 ):
     made, _ = solids
 
-    def refused(solid):
+    def refused(solid, into):
         raise SolidRefused("no worker measured the solid")
 
     monkeypatch.setattr(made, "measure", refused)

@@ -24,7 +24,10 @@ from cadless import solid_store
 from cadless.config import settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import (
+    LEVELS,
     Measured,
+    Measurement,
+    Mesh,
     SolidRefused,
     SolidStore,
     on_the_worker,
@@ -45,8 +48,31 @@ _CAP = 1024
 _FACTS = Measured(6.0, (1.0, 2.0, 3.0), True)
 
 
-def _measure(solid):
-    return _FACTS
+#: The deflections each stand-in level is described with.
+_CUTS = ((0.1, 0.1), (0.8, 0.5), (2.0, 1.0))
+
+
+def _meshes(solid, into):
+    """Meshes as a measurement leaves them: every level, each a byte shorter than the one
+    before, and each of its own solid, so an entry's meshes are seen to be its solid's."""
+    made = []
+    for level, (file, (linear, angular)) in enumerate(zip(LEVELS, _CUTS, strict=True)):
+        (into / file).write_bytes(solid.read_bytes() + b"#" * (len(LEVELS) - level))
+        made.append(Mesh(level, file, linear, angular, len(LEVELS) - level, "stand-in"))
+    return tuple(made)
+
+
+def _meshing(measure):
+    """``measure``, which says what was measured of a solid, as a measurement meshing it too."""
+
+    def measured(solid, into):
+        facts = measure(solid)
+        return Measurement(facts, _meshes(solid, into)) if isinstance(facts, Measured) else facts
+
+    return measured
+
+
+_measure = _meshing(lambda solid: _FACTS)
 
 
 @pytest.fixture
@@ -87,15 +113,42 @@ def _left_incoming(solids):
 
 
 def test_a_solid_is_stored_under_the_key_the_engine_computes(solids, tmp_path):
-    source = _source(tmp_path / "src", {"solid.brep": b"brep", "model.step": b"step"})
+    source = _source(tmp_path / "src", {"solid.brep": b"brep"})
 
     stored = _put(solids, source)
 
     assert stored.key == KEY
     assert stored.created
+    assert _held(solids)["solid.brep"] == b"brep"
+
+
+def test_an_entry_holds_its_solid_and_the_meshes_measured_of_it(solids, tmp_path):
+    stored = _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+
     held = _held(solids)
-    assert (held["solid.brep"], held["model.step"]) == (b"brep", b"step")
-    assert {f.name: f.bytes for f in stored.files} == {"solid.brep": 4, "model.step": 4}
+    assert {f.name: f.bytes for f in stored.files} == {
+        "solid.brep": 4,
+        "model.glb": 7,
+        "lod1.glb": 6,
+        "lod2.glb": 5,
+    }
+    assert held["lod1.glb"] == b"brep##"
+    assert [(mesh.level, mesh.file) for mesh in stored.meshes] == list(enumerate(LEVELS))
+
+
+def test_a_build_s_own_meshes_beside_its_solid_are_left(solids, tmp_path):
+    # At the export scale of the build, which no key names: the entry's are the
+    # measurement's, of the store's own copy.
+    source = _source(
+        tmp_path / "src",
+        {"solid.brep": b"brep", "model.glb": b"the build's", "model.step": b"the build's"},
+    )
+
+    _put(solids, source)
+
+    held = _held(solids)
+    assert held["model.glb"] == b"brep###"
+    assert "model.step" not in held
 
 
 def test_another_param_value_is_another_entry(solids, tmp_path):
@@ -181,7 +234,7 @@ def test_a_second_put_of_the_same_leaf_keeps_the_first(solids, tmp_path):
 
     assert not again.created
     assert _held(solids)["solid.brep"] == b"first"
-    assert {f.name for f in again.files} == {"solid.brep", "model.glb"}
+    assert {f.name for f in again.files} == {"solid.brep", *LEVELS}
     assert _left_incoming(solids) == []
 
 
@@ -207,7 +260,7 @@ def test_a_put_of_a_key_already_stored_copies_and_measures_nothing(solids, tmp_p
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
     measured, copied = [], []
     copy = solid_store.staging.copy_file
-    monkeypatch.setattr(solids, "measure", lambda solid: measured.append(solid) or _FACTS)
+    monkeypatch.setattr(solids, "measure", _meshing(lambda solid: measured.append(solid) or _FACTS))
     monkeypatch.setattr(
         solid_store.staging, "copy_file", lambda *args: copied.append(args[1]) or copy(*args)
     )
@@ -228,10 +281,7 @@ def test_a_put_of_a_key_already_stored_still_needs_a_solid(solids, tmp_path):
 
 def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_path):
     writers = 8
-    sources = [
-        _source(tmp_path / f"s{i}", {"solid.brep": b"brep%d" % i, "model.step": b"step%d" % i})
-        for i in range(writers)
-    ]
+    sources = [_source(tmp_path / f"s{i}", {"solid.brep": b"brep%d" % i}) for i in range(writers)]
     start = threading.Barrier(writers)
     results = [None] * writers
 
@@ -240,7 +290,7 @@ def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_pa
         # and answered with its own facts rather than the winner's is seen.
         return Measured(1.0 + int(solid.read_bytes().removeprefix(b"brep")), (9.0, 9.0, 9.0), True)
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
 
     def write(i):
         start.wait()
@@ -255,7 +305,7 @@ def test_of_concurrent_puts_of_one_leaf_exactly_one_is_kept_whole(solids, tmp_pa
     assert sum(result.created for result in results) == 1
     held = _held(solids)
     winner = held["solid.brep"].removeprefix(b"brep")
-    assert held["model.step"] == b"step" + winner
+    assert held["model.glb"] == b"brep" + winner + b"###"
     assert {result.files for result in results} == {results[0].files}
     assert {result.measured.volume for result in results} == {1.0 + int(winner)}
     assert _left_incoming(solids) == []
@@ -267,11 +317,11 @@ def test_a_writer_that_loses_the_rename_answers_with_the_winner_s_facts(solids, 
     def measure(_solid):
         # Another writer puts the key while this one is still measuring, so
         # this one finds the entry in place only when it renames.
-        solids.measure = lambda _other: won
+        solids.measure = _meshing(lambda _other: won)
         _put(solids, _source(tmp_path / "winner", {"solid.brep": b"winner"}))
         return lost
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
     stored = _put(solids, _source(tmp_path / "loser", {"solid.brep": b"loser"}))
 
     assert not stored.created
@@ -292,7 +342,7 @@ def test_names_the_store_does_not_hold_are_left(solids, tmp_path):
 
     _put(solids, source)
 
-    assert set(_held(solids)) == {"solid.brep", "meta.json"}
+    assert set(_held(solids)) == {"solid.brep", "meta.json", *LEVELS}
 
 
 def test_a_link_under_a_fixed_name_is_refused_not_followed(solids, tmp_path):
@@ -318,7 +368,7 @@ def test_a_file_with_a_second_link_is_refused(solids, tmp_path):
 
 
 def test_a_file_past_the_cap_is_refused(solids, tmp_path):
-    source = _source(tmp_path / "src", {"solid.brep": b"b", "model.glb": b"x" * (_CAP + 1)})
+    source = _source(tmp_path / "src", {"solid.brep": b"x" * (_CAP + 1)})
 
     with pytest.raises(SolidRefused, match="past the cap"):
         _put(solids, source)
@@ -630,6 +680,10 @@ _DAMAGE = {
     "record of another key": lambda e: _recorded(e, lambda m: m.update(key="c" * 64)),
     "record naming a file no entry holds": lambda e: _named_beside(e, "notes.txt", b"n"),
     "record with no solid": lambda e: _recorded(e, lambda m: m["files"].pop("solid.brep")),
+    "a coarser mesh changed in place": lambda e: (e / "lod2.glb").write_bytes(b"other"),
+    "record of a mesh that is not a level's": lambda e: _recorded(
+        e, lambda m: m["meshes"][1].update(mesher="a;b")
+    ),
 }
 
 
@@ -652,6 +706,11 @@ def _store_solid(store, solids, source, recipe=BOX):
     )
 
 
+def _solid_row(node):
+    (blob,) = [b for b in node.blobs if b.kind == "brep"]
+    return blob
+
+
 def test_a_stored_solid_is_recorded_with_its_files(store, solids, tmp_path):
     stored = _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
 
@@ -660,10 +719,24 @@ def test_a_stored_solid_is_recorded_with_its_files(store, solids, tmp_path):
     assert (node.kind, node.doc["toolchain"]) == ("solid", TOOLCHAIN)
     assert leaf_key(node.recipe, PARAMS, TYPES, TOOLCHAIN) == stored.key
     assert node.params == {"values": PARAMS, "types": TYPES}
-    (blob,) = node.blobs
-    assert (blob.kind, blob.bytes) == ("brep", 4)
+    blob = _solid_row(node)
+    assert (blob.kind, blob.bytes, blob.lod) == ("brep", 4, "")
     assert (solids.root / blob.path).read_bytes() == b"brep"
-    assert blob.sha256 == hashlib.sha256(b"brep").hexdigest() == stored.files[0].sha256
+    (solid,) = [f for f in stored.files if f.name == "solid.brep"]
+    assert blob.sha256 == hashlib.sha256(b"brep").hexdigest() == solid.sha256
+
+
+def test_each_mesh_is_recorded_under_its_level_deflections_and_mesher(store, solids, tmp_path):
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
+
+    node = asyncio.run(store.get_node(KEY))
+
+    meshes = sorted((b.lod, b.path.rsplit("/", 1)[1]) for b in node.blobs if b.kind == "glb")
+    assert meshes == [
+        ("lod=0;linear=0.1;angular=0.1;mesher=stand-in", "model.glb"),
+        ("lod=1;linear=0.8;angular=0.5;mesher=stand-in", "lod1.glb"),
+        ("lod=2;linear=2.0;angular=1.0;mesher=stand-in", "lod2.glb"),
+    ]
 
 
 #: BOX as two people might write it, with notes of their own beside what it builds.
@@ -738,7 +811,7 @@ def test_files_whose_rows_were_never_written_are_recorded_by_the_next_put(store,
 
     _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
-    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    blob = _solid_row(asyncio.run(store.get_node(KEY)))
     assert (solids.root / blob.path).read_bytes() == b"first"
 
 
@@ -748,7 +821,7 @@ def test_rows_left_by_a_retirement_cut_short_follow_the_files_stored_again(store
 
     _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"bb"}))
 
-    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    blob = _solid_row(asyncio.run(store.get_node(KEY)))
     assert (blob.kind, blob.bytes) == ("brep", 2)
 
 
@@ -768,13 +841,21 @@ def _damaged_then_stored_again(store, solids, tmp_path, damage=_cut_short):
         _cut_short,
         _DAMAGE["record gone"],
         lambda e: _recorded(e, lambda m: m.pop("measured")),
+        _DAMAGE["a coarser mesh changed in place"],
+        lambda e: _recorded(e, lambda m: m.pop("meshes")),
     ],
-    ids=["solid cut short", "record gone", "record of no facts"],
+    ids=[
+        "solid cut short",
+        "record gone",
+        "record of no facts",
+        "a coarser mesh changed",
+        "record of meshes that are not its files",
+    ],
 )
 def test_a_damaged_entry_is_replaced_by_the_next_store_of_its_leaf(store, solids, tmp_path, damage):
     _damaged_then_stored_again(store, solids, tmp_path, damage)
 
-    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    blob = _solid_row(asyncio.run(store.get_node(KEY)))
     assert (solids.root / blob.path).read_bytes() == b"second"
     assert (blob.bytes, blob.sha256) == (6, hashlib.sha256(b"second").hexdigest())
     assert list((solids.root / ".retired").iterdir()) == []
@@ -801,9 +882,9 @@ def test_a_record_that_fails_to_be_read_fails_the_store_and_keeps_the_entry(
     monkeypatch.setattr(solid_store.os, "open", failing_on_the_record)
     measure, measured = solids.measure, []
 
-    def recorded(solid):
+    def recorded(solid, into):
         measured.append(solid)
-        return measure(solid)
+        return measure(solid, into)
 
     solids.measure = recorded
 
@@ -831,7 +912,7 @@ def test_an_entry_another_put_placed_while_the_damaged_one_was_set_aside_stands(
 
     stored = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
-    (blob,) = asyncio.run(store.get_node(KEY)).blobs
+    blob = _solid_row(asyncio.run(store.get_node(KEY)))
     assert (solids.root / blob.path).read_bytes() == b"placed meanwhile"
     assert blob.sha256 == hashlib.sha256(b"placed meanwhile").hexdigest()
     assert not stored.created
@@ -937,7 +1018,7 @@ def test_a_damaged_entry_is_replaced_by_a_copy_measured_as_a_first_put_is(store,
         handed.append((solid.parent.parent, solid.read_bytes(), standing))
         return replacing
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
 
     stored = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
@@ -945,6 +1026,12 @@ def test_a_damaged_entry_is_replaced_by_a_copy_measured_as_a_first_put_is(store,
     assert stored.created and stored.measured == replacing
     meta = json.loads((solids.entry(KEY) / "meta.json").read_text(encoding="utf-8"))
     assert meta["measured"] == replacing.written()
+    assert [mesh.file for mesh in stored.meshes] == list(LEVELS)
+    assert _held(solids)["lod1.glb"] == b"second##"
+    rows = asyncio.run(store.get_node(KEY)).blobs
+    assert sorted(b.lod for b in rows if b.kind == "glb") == sorted(
+        mesh.named() for mesh in stored.meshes
+    )
 
 
 def test_other_writers_are_not_kept_waiting_while_a_replacement_is_measured(
@@ -962,7 +1049,7 @@ def test_other_writers_are_not_kept_waiting_while_a_replacement_is_measured(
             written.append(False)
         return _FACTS
 
-    solids.measure = another_write_meanwhile
+    solids.measure = _meshing(another_write_meanwhile)
 
     assert _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"})).created
     assert written == [True]
@@ -973,7 +1060,7 @@ def test_a_put_made_ready_where_a_sound_entry_stood_never_replaces_it(
 ):
     _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     place, measured = solids._place, []
-    monkeypatch.setattr(solids, "measure", lambda solid: measured.append(solid) or _FACTS)
+    monkeypatch.setattr(solids, "measure", _meshing(lambda solid: measured.append(solid) or _FACTS))
 
     def damaged_meanwhile(prepared):
         _cut_short(solids.entry(KEY))  # sound when the put was made ready, so not copied
@@ -1242,7 +1329,7 @@ def test_a_store_measures_with_no_key_s_lock_held(store, solids, tmp_path, monke
         free.append(_lock_is_free(solids))
         return _FACTS
 
-    monkeypatch.setattr(solids, "measure", measuring)
+    monkeypatch.setattr(solids, "measure", _meshing(measuring))
 
     assert _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"})).created
     assert free == [True]
@@ -1260,7 +1347,7 @@ def test_stores_of_different_keys_measure_one_at_a_time(store, solids, tmp_path,
             at_once[0] -= 1
         return _FACTS
 
-    monkeypatch.setattr(solids, "measure", measuring)
+    monkeypatch.setattr(solids, "measure", _meshing(measuring))
 
     async def go():
         return await asyncio.gather(
@@ -1294,7 +1381,7 @@ def test_a_put_kept_waiting_past_the_gate_s_wait_is_refused(store, solids, tmp_p
         time.sleep(1.0)
         return _FACTS
 
-    monkeypatch.setattr(solids, "measure", slow)
+    monkeypatch.setattr(solids, "measure", _meshing(slow))
 
     def put(n):
         source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
@@ -1329,7 +1416,7 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
             at_once[0] -= 1
         return _FACTS
 
-    monkeypatch.setattr(solids, "measure", slow)
+    monkeypatch.setattr(solids, "measure", _meshing(slow))
 
     def put(n):
         source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
@@ -1610,12 +1697,11 @@ def _around_the_rename_into_place(events):
 def test_an_entry_is_flushed_before_it_is_renamed_into_place(solids, tmp_path, monkeypatch):
     events = _flushes(monkeypatch)
 
-    _put(solids, _source(tmp_path / "s", {"solid.brep": b"b", "model.step": b"s"}))
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
 
     incoming, before, after = _around_the_rename_into_place(events)
-    assert {incoming, *(f"{incoming}/{n}" for n in ("solid.brep", "model.step", "meta.json"))} <= (
-        before
-    )
+    names = ("solid.brep", *LEVELS, "meta.json")
+    assert {incoming, *(f"{incoming}/{n}" for n in names)} <= before
     # The entry's new prefix directory is itself an entry of the root.
     assert str(solids.root) in before
     assert str(solids.entry(KEY).parent) in after
@@ -1848,7 +1934,8 @@ def test_a_copy_let_go_is_removed_off_the_event_loop(store, solids, tmp_path, mo
     with pytest.raises(SolidRefused, match="retire that first"):
         _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
-    assert on_the_loop == [False]
+    # The meshes' own directory is removed too, in the thread that measured.
+    assert on_the_loop == [False, False]
     assert _left_incoming(solids) == []
 
 
@@ -2159,7 +2246,7 @@ def test_the_store_measures_its_own_copy_before_putting_it_in_place(solids, tmp_
         handed.append((solid, solid.read_bytes(), solids.entry(KEY)))
         return _FACTS
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
     _put(solids, source)
 
     ((path, data, entry_then),) = handed
@@ -2205,7 +2292,7 @@ def test_a_solid_that_does_not_measure_as_one_is_not_stored(solids, tmp_path, me
             raise measured
         return measured
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
 
     with pytest.raises(SolidRefused):
         _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
@@ -2220,7 +2307,7 @@ def test_a_key_already_stored_is_not_measured_again(solids, tmp_path):
         calls.append(solid)
         return _FACTS
 
-    solids.measure = measure
+    solids.measure = _meshing(measure)
     first = _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
     again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"other"}))
 
@@ -2279,7 +2366,7 @@ def test_a_solid_past_what_a_measurement_may_send_is_refused_unread(monkeypatch,
     solid.chmod(0)
 
     with pytest.raises(SolidRefused, match="past the 4"):
-        on_the_worker(_no_worker(worker_measure_max_bytes=4))(solid)
+        on_the_worker(_no_worker(worker_measure_max_bytes=4))(solid, tmp_path)
     assert sent == []
 
 
@@ -2290,6 +2377,267 @@ def test_a_refusal_repeats_only_the_start_of_what_the_worker_said(monkeypatch, t
     solid.write_bytes(b"b")
 
     with pytest.raises(SolidRefused) as refused:
-        on_the_worker(_no_worker())(solid)
+        on_the_worker(_no_worker())(solid, tmp_path)
     assert said[:300] in str(refused.value)
     assert len(str(refused.value)) < 400
+
+
+def _measured_as(meshes):
+    """A measurement whose solid measures and whose meshes are ``meshes(solid, into)``."""
+    return lambda solid, into: Measurement(_FACTS, tuple(meshes(solid, into)))
+
+
+def _refused_unstored(solids, tmp_path, match):
+    with pytest.raises(SolidRefused, match=match):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
+
+
+@pytest.mark.parametrize(
+    "made",
+    [lambda m: m[:2], lambda m: (), lambda m: (m[0], m[2], m[1]), lambda m: (*m, m[2])],
+    ids=["a-level-short", "none", "out-of-order", "a-level-twice"],
+)
+def test_meshes_that_are_not_every_level_finest_first_store_nothing(solids, tmp_path, made):
+    solids.measure = _measured_as(lambda solid, into: made(_meshes(solid, into)))
+
+    _refused_unstored(solids, tmp_path, "not every level")
+
+
+def _rewritten(level, change):
+    """Stand-in meshes with ``level``'s file and record changed by ``change(path, mesh)``."""
+
+    def meshes(solid, into):
+        made = list(_meshes(solid, into))
+        made[level] = change(into / LEVELS[level], made[level])
+        return made
+
+    return meshes
+
+
+def _grown(path, mesh):
+    path.write_bytes(path.read_bytes() + b"#" * 10)
+    return mesh
+
+
+def _denser(_path, mesh):
+    return Mesh(mesh.level, mesh.file, mesh.linear, mesh.angular, 100, mesh.mesher)
+
+
+@pytest.mark.parametrize("change", [_grown, _denser], ids=["more-bytes", "more-triangles"])
+@pytest.mark.parametrize("level", [1, 2])
+def test_a_mesh_larger_than_the_one_finer_than_it_stores_nothing(solids, tmp_path, level, change):
+    solids.measure = _measured_as(_rewritten(level, change))
+
+    _refused_unstored(solids, tmp_path, "is larger than")
+
+
+def test_a_mesh_no_smaller_than_the_one_finer_than_it_is_stored(solids, tmp_path):
+    # The worker gives a level the finer one's file where cutting it coarser
+    # made it no smaller, so equal is a level, not a refusal.
+    def same(path, mesh):
+        path.write_bytes((path.parent / "model.glb").read_bytes())
+        return Mesh(mesh.level, mesh.file, mesh.linear, mesh.angular, 3, mesh.mesher)
+
+    solids.measure = _measured_as(_rewritten(1, same))
+
+    assert _put(solids, _source(tmp_path / "s", {"solid.brep": b"brep"})).created
+
+
+def _unlinked(path, mesh):
+    path.unlink()
+    return mesh
+
+
+def _linked(path, mesh):
+    elsewhere = path.parent.parent / "elsewhere"  # in the copy, discarded with it
+    elsewhere.write_bytes(path.read_bytes())
+    path.unlink()
+    path.symlink_to(elsewhere)
+    return mesh
+
+
+def _swollen(path, mesh):
+    path.write_bytes(b"#" * (_CAP + 1))
+    return mesh
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [(_unlinked, "removed"), (_linked, "not a plain file"), (_swollen, "past the cap")],
+    ids=["named-but-not-written", "a-link", "past-the-cap"],
+)
+def test_a_mesh_file_that_is_not_one_a_build_writes_stores_nothing(solids, tmp_path, change, match):
+    solids.measure = _measured_as(_rewritten(0, change))
+
+    _refused_unstored(solids, tmp_path, match)
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"linear": True},
+        {"linear": 0.0},
+        {"angular": float("nan")},
+        {"angular": "0.5"},
+        {"triangles": -1},
+        {"triangles": 2.0},
+        {"mesher": "a;lod=0"},
+        {"mesher": ""},
+        {"mesher": "x" * 401},
+        {"mesher": "line\nbreak"},
+        {"file": "lod2.glb"},
+        {"level": 3},
+        {"level": True},
+        {"extra": 1},
+    ],
+    ids=lambda facts: "-".join(f"{k}={v!r}"[:24] for k, v in facts.items()),
+)
+def test_a_mesh_whose_facts_are_not_a_level_s_is_refused(facts):
+    written = Mesh(1, "lod1.glb", 0.8, 0.5, 10, "stand-in").written() | facts
+
+    with pytest.raises(ValueError):
+        Mesh.read(written)
+
+
+def test_a_mesh_s_facts_are_read_back_as_written():
+    mesh = Mesh(2, "lod2.glb", 2.0, 1.0, 48, "a+b,ocp=7.8")
+
+    assert Mesh.read(json.loads(json.dumps(mesh.written()))) == mesh
+
+
+def test_an_entry_records_its_meshes_and_a_later_put_answers_with_them(solids, tmp_path):
+    first = _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+
+    again = _put(solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
+
+    meta = json.loads((solids.entry(KEY) / "meta.json").read_text(encoding="utf-8"))
+    assert [m["file"] for m in meta["meshes"]] == list(LEVELS)
+    assert again.meshes == first.meshes and len(first.meshes) == len(LEVELS)
+
+
+def _as_recorded_before_meshes(solids):
+    """The entry under ``KEY`` as one stored before meshes were made with it: its
+    solid and the build's own glb, and a record naming no meshes."""
+    entry = solids.entry(KEY)
+    for name in LEVELS[1:]:
+        (entry / name).unlink()
+    (entry / "model.glb").write_bytes(b"the build's")
+    meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+    del meta["meshes"]
+    meta["files"] = {
+        "solid.brep": meta["files"]["solid.brep"],
+        "model.glb": {"bytes": 11, "sha256": hashlib.sha256(b"the build's").hexdigest()},
+    }
+    (entry / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_an_entry_recorded_before_meshes_were_made_with_it_has_none(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+    _as_recorded_before_meshes(solids)
+
+    again = _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
+
+    assert again.meshes == ()
+    assert solids.held(KEY, 100) == (b"brep", _FACTS)
+    rows = asyncio.run(store.get_node(KEY)).blobs
+    assert sorted((b.kind, b.lod) for b in rows) == [("brep", ""), ("glb", "")]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda meta: meta.pop("meshes"),
+        lambda meta: meta["files"].pop("lod2.glb"),
+    ],
+    ids=["a-level-s-file-with-no-mesh", "a-mesh-with-no-file"],
+)
+def test_an_entry_whose_meshes_are_not_its_files_cannot_be_read(solids, tmp_path, damage):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+    meta_file = solids.entry(KEY) / "meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    damage(meta)
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    with pytest.raises(SolidRefused, match="cannot be read"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
+
+
+def test_an_entry_recording_meshes_that_are_not_a_level_s_cannot_be_read(solids, tmp_path):
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"brep"}))
+    meta_file = solids.entry(KEY) / "meta.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta["meshes"][1]["mesher"] = "a;b"
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    with pytest.raises(SolidRefused, match="cannot be read"):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"brep"}))
+
+
+def test_the_meshes_are_written_apart_from_the_copy_measured(solids, tmp_path):
+    handed = []
+
+    def measure(solid, into):
+        handed.append((solid.parent, into, sorted(p.name for p in into.iterdir())))
+        return Measurement(_FACTS, _meshes(solid, into))
+
+    solids.measure = measure
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"brep"}))
+
+    ((copy, into, there),) = handed
+    assert into.parent == copy and into.name not in ("solid.brep", *LEVELS)
+    assert there == []
+    assert not (solids.entry(KEY) / into.name).exists()
+
+
+def _measured_on(monkeypatch, result):
+    sent = []
+
+    def measure_solids(kit, **asked):
+        sent.append(asked)
+        return result
+
+    monkeypatch.setattr(solid_store, "measure_solids", measure_solids)
+    return sent
+
+
+_LEVELS_SAID = [
+    Mesh(n, file, linear, angular, 3 - n, "a mesher").written()
+    for n, (file, (linear, angular)) in enumerate(zip(LEVELS, _CUTS, strict=True))
+]
+
+
+def test_the_worker_is_asked_to_write_every_level_as_a_glb_where_it_is_told(monkeypatch, tmp_path):
+    sent = _measured_on(
+        monkeypatch,
+        ExecResult(True, volume=6.0, bbox=(1.0, 2.0, 3.0), manifold=True, levels=_LEVELS_SAID),
+    )
+    solid = tmp_path / "solid.brep"
+    solid.write_bytes(b"b")
+
+    got = on_the_worker(_no_worker())(solid, tmp_path / "into")
+
+    ((asked),) = [{k: v for k, v in a.items() if k != "config"} for a in sent]
+    assert asked == {"export_dir": str(tmp_path / "into"), "kinds": ["glb"], "levels": True}
+    assert got.measured == _FACTS
+    assert [mesh.written() for mesh in got.meshes] == _LEVELS_SAID
+
+
+@pytest.mark.parametrize(
+    ("levels", "match"),
+    [(None, "made no meshes"), ([{"level": 0}], "not a solid's")],
+    ids=["none", "a-level-without-its-facts"],
+)
+def test_a_worker_s_levels_that_are_missing_or_unread_are_refused(
+    monkeypatch, tmp_path, levels, match
+):
+    _measured_on(
+        monkeypatch,
+        ExecResult(True, volume=6.0, bbox=(1.0, 2.0, 3.0), manifold=True, levels=levels),
+    )
+    solid = tmp_path / "solid.brep"
+    solid.write_bytes(b"b")
+
+    with pytest.raises(SolidRefused, match=match):
+        on_the_worker(_no_worker())(solid, tmp_path)

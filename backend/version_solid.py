@@ -92,9 +92,8 @@ async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> s
 def _set_apart(run_dir: Path, into: Path) -> Path | None:
     """A new directory in ``into`` holding the build's solid alone, or ``None`` where it left none.
 
-    Moved rather than copied: the store takes whatever of its kinds a source
-    holds, and the build's own exports beside the solid are written at its
-    export scale, which no key names.
+    Moved rather than copied, so what the run keeps is the build's own exports,
+    at its export scale, and the solid goes to the store alone.
     """
     solid = run_dir / SOLID_FILE
     if not solid.is_file() or solid.is_symlink():

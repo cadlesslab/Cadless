@@ -17,6 +17,10 @@ ASSEMBLY_FILES = {"assembly_glb": "assembly.glb", "assembly_step": "assembly.ste
 #: kind: no version registers it, so nothing a reader is shown changes for it.
 SOLID_FILE = "solid.brep"
 
+#: A stored solid's coarser meshes, coarsest last, beside its ``model.glb``. Not
+#: artifact kinds either: the store keeps them with the solid, no version does.
+LEVEL_FILES = ("lod1.glb", "lod2.glb")
+
 _LEAF_PREFIX, _LEAF_SUFFIX = "leaf_", ".brep"
 
 

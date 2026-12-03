@@ -16,13 +16,22 @@ import pytest
 from build123d import Box, Cone, Pos, Solid, Sphere
 from OCP.TopLoc import TopLoc_Location
 
-from cadless import solid_store
+from cadless import exporters, solid_store
 from cadless._worker_child import _summarise
 from cadless.assembly_tree import build_tree
 from cadless.config import settings
 from cadless.script_runtime import run_script
 from cadless.solid_bytes import decode, decode_kit, encode
-from cadless.solid_store import Measured, SolidRefused, SolidStore, kit_of, on_the_worker
+from cadless.solid_store import (
+    LEVELS,
+    Measured,
+    Measurement,
+    Mesh,
+    SolidRefused,
+    SolidStore,
+    kit_of,
+    on_the_worker,
+)
 from cadless.worker import measure_locally
 
 pytestmark = pytest.mark.build123d
@@ -69,8 +78,18 @@ def _facts(solid) -> Measured:
     return Measured(summary["volume"], tuple(summary["bbox"]), summary["manifold"])
 
 
-def _in_this_process(solid: Path) -> Measured:
-    return _facts(decode_kit(kit_of(solid.read_bytes())))
+def _in_this_process(solid: Path, into: Path) -> Measurement:
+    """Measured and meshed as the worker's measure child does both, with no child."""
+    shape = decode_kit(kit_of(solid.read_bytes()))
+    exporters.export_glb(shape, str(into))
+    levels = exporters.export_levels(shape, str(into))
+    return Measurement(_facts(shape), tuple(Mesh.read(level) for level in levels))
+
+
+def _meshes_held(store: SolidStore, stored) -> list[int]:
+    """The triangles each of an entry's mesh files holds, finest first, counted from the files."""
+    entry = store.entry(stored.key)
+    return [exporters.glb_triangles(entry / name) for name in LEVELS]
 
 
 def _differs(measured: Measured, built: Measured) -> bool:
@@ -123,19 +142,29 @@ def test_a_bundled_solid_read_back_from_the_store_measures_as_the_one_built(step
         for how, measured in (("recorded", stored.measured), ("read back", _facts(back))):
             if _differs(measured, expected):
                 differences.append(f"{name} {how}: {measured}, built {expected}")
+        if _meshes_held(store, stored) != [mesh.triangles for mesh in stored.meshes]:
+            differences.append(f"{name}'s meshes are not the ones recorded: {stored.meshes}")
 
     assert built
     assert differences == []
 
 
-def _on_a_local_worker(kit, *, config):
+def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, levels=False):
     """``measure_solids`` as a worker answers it.
 
     With the HTTP, the worker's request model and its one-job guard between them
     left out.
     """
     sent = kit | {"solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]]}
-    return measure_locally(sent, export_dir=None, scale=1.0, check=None, kinds=None, config=config)
+    return measure_locally(
+        sent,
+        export_dir=export_dir,
+        scale=1.0,
+        check=None,
+        kinds=kinds,
+        config=config,
+        levels=levels,
+    )
 
 
 @pytest.mark.parametrize(
@@ -151,6 +180,20 @@ def test_the_worker_records_what_the_stored_solid_measures(shape, monkeypatch, t
     stored = _put(store, solid, tmp_path, 0)
 
     assert not _differs(stored.measured, _facts(solid))
+
+
+def test_a_solid_stored_through_the_worker_holds_its_meshes_coarser_each_level(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(solid_store, "measure_solids", _on_a_local_worker)
+    store = _store(tmp_path, on_the_worker(settings.model_copy(update={"worker_url": ""})))
+
+    stored = _put(store, _unplaced(Sphere(5).solids()[0]), tmp_path, 0)
+
+    held = _meshes_held(store, stored)
+    assert held == [mesh.triangles for mesh in stored.meshes]
+    fine, lod1, lod2 = held
+    assert lod2 <= lod1 and lod1 * 4 <= fine
 
 
 def test_a_solid_stored_placed_is_refused_rather_than_measured_elsewhere(monkeypatch, tmp_path):

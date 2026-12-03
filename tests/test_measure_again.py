@@ -489,7 +489,7 @@ def test_the_measuring_child_runs_no_script(tmp_path):
     probe = (
         "import sys\n"
         "from cadless import _worker_child as child\n"
-        f"code = child.main(['child', child.MEASURE, {str(parts)!r}, '', '1.0', '{2**29}', '60'])\n"
+        f"code = child.main(['child', child.MEASURE, {str(parts)!r}, '', '1.0', '{2**29}', '', '60'])\n"
         "print('RAN-SCRIPTS', 'cadless.script_runtime' in sys.modules, code)\n"
     )
     run = subprocess.run(
@@ -584,7 +584,7 @@ def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memo
         "limit = child._limit_memory\n"
         "child._limit_memory = lambda budget: (seen.append(threads()), limit(budget))\n"
         f"child.main(['child', child.MEASURE, {str(kit)!r}, {str(tmp_path / 'out')!r}, '1.0',\n"
-        "            str(2**29), '120'])\n"
+        "            str(2**29), '', '120'])\n"
         "print('THREADS', seen[0], threads())\n"
     )
     (tmp_path / "out").mkdir()
@@ -624,7 +624,7 @@ def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_pa
         "from OCP.OSD import OSD_ThreadPool\n"
         "from cadless import _worker_child as child\n"
         "child._processors = lambda: 3\n"
-        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(2**29), '120'])\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(2**29), '', '120'])\n"
         "print('POOL', OSD_ThreadPool.DefaultPool_s().NbThreads())\n"
     )
 
@@ -702,7 +702,7 @@ def test_a_check_that_needs_more_memory_than_measuring_has_is_refused_saying_so(
     check.write_text("[" + "0," * 20_000_000 + "0]")
     probe = (
         "from cadless import _worker_child as child\n"
-        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(64 * 2**20), '120',\n"
+        f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(64 * 2**20), '', '120',\n"
         f"            {str(check)!r}, ''])\n"
     )
 
@@ -815,3 +815,72 @@ def test_with_no_worker_a_stored_solid_is_not_measured_beside_the_api():
     res = measure_solids(encode_kit(build_tree(Box(1, 1, 1))), config=Settings(worker_url=""))
 
     assert not res.ok and res.unavailable
+
+
+# --- a stored solid's meshes, at three levels ----------------------------------
+
+
+def _one_curved():
+    return _sent(("solid", Cylinder(5, 20).solids()[0]))
+
+
+def test_a_solid_measured_for_the_store_is_written_at_three_levels(staging):
+    result = _measure(staging, **_one_curved(), kinds=["glb"], levels=True).json()
+
+    assert result["ok"], result["error"]
+    run = Path(result["glb_path"]).parent
+    assert [level["file"] for level in result["levels"]] == ["model.glb", "lod1.glb", "lod2.glb"]
+    assert all((run / level["file"]).is_file() for level in result["levels"])
+    assert result["levels"][1]["triangles"] < result["levels"][0]["triangles"]
+
+
+def test_a_measurement_not_asked_for_levels_writes_none(staging):
+    result = _measure(staging, **_one_curved(), kinds=["glb"]).json()
+
+    assert result["ok"], result["error"]
+    assert result["levels"] is None
+    assert not list(Path(result["glb_path"]).parent.glob("lod*.glb"))
+
+
+def test_a_level_an_earlier_run_left_is_cleared(tmp_path):
+    # The worker's service takes only an empty directory; the runner beneath it
+    # writes wherever it is pointed, as a build run beside its caller does.
+    from cadless.worker import measure_locally
+
+    (tmp_path / "lod1.glb").write_bytes(b"an earlier run's")
+
+    result = measure_locally(
+        _one_curved(),
+        export_dir=str(tmp_path),
+        scale=1.0,
+        check=None,
+        kinds=["glb"],
+        config=Settings(worker_url="", exec_timeout_secs=120),
+    )
+
+    assert result.ok, result.error
+    assert not (tmp_path / "lod1.glb").exists()
+
+
+_NOT_ONE_PART = "levels are made of one part's solid, not of a build"
+_NO_GLB = "levels are written beside a glb, and none is written"
+
+
+@pytest.mark.parametrize(
+    ("asked", "refused"),
+    [
+        ({**_overlapping(), "kinds": ["glb"]}, _NOT_ONE_PART),
+        ({**_sent(("solid", _BASE)), "kinds": ["stl"]}, _NO_GLB),
+        ({**_sent(("solid", _BASE)), "kinds": ["glb"], "export_dir": None}, _NO_GLB),
+    ],
+    ids=["two-parts", "no-glb", "no-export-dir"],
+)
+def test_levels_are_made_only_of_one_solid_written_as_a_glb(staging, asked, refused):
+    # Refused as asked, before anything is decoded or written: not left to fail
+    # later for want of the one glb the levels are cut beside.
+    run = open_run(staging)
+
+    result = _measure(staging, **{"export_dir": str(run), **asked}, levels=True).json()
+
+    assert (result["ok"], result["error"]) == (False, refused)
+    assert list(run.iterdir()) == []

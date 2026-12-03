@@ -250,7 +250,8 @@ def test_a_stored_solid_goes_to_the_worker_s_measure_route_as_its_bytes_and_no_c
 
     assert res.ok and res.stl_path == str(tmp_path / "run" / "model.stl")
     assert sent["url"] == "http://worker:9000/measure"
-    assert "code" not in sent
+    # Nothing asked of an older worker that it was never asked before.
+    assert "code" not in sent and "levels" not in sent
     assert [base64.b64decode(data) for data in sent["solids"]] == kit["solids"]
     assert sent["parts"] == kit["parts"] and sent["name"] == "base"
     assert sent["scale"] == 10.0
@@ -1501,3 +1502,69 @@ def test_an_exchange_over_a_socket_leaves_no_cut_off_waiting_once_it_ends(socket
     while _cutoffs_waiting() and time.monotonic() < gone_by:
         time.sleep(0.05)
     assert _cutoffs_waiting() == []
+
+
+def test_a_stored_solid_s_levels_are_asked_for_and_taken_out_of_staging(monkeypatch, tmp_path):
+    from build123d import Box
+
+    from cadless.assembly_tree import build_tree
+
+    sent = {}
+    written = {"glb_path": ("model.glb", b"0"), "a": ("lod1.glb", b"1"), "b": ("lod2.glb", b"2")}
+    _worker_writing(monkeypatch, written, sent=sent, reply={"levels": [{"level": 0}]})
+
+    res = measure_solids(
+        encode_kit(build_tree(Box(1, 1, 1))),
+        export_dir=str(tmp_path / "run"),
+        kinds=["glb"],
+        config=_remote(),
+        levels=True,
+    )
+
+    assert res.ok and sent["levels"] is True
+    assert {p.name: p.read_bytes() for p in (tmp_path / "run").iterdir()} == {
+        "model.glb": b"0",
+        "lod1.glb": b"1",
+        "lod2.glb": b"2",
+    }
+
+
+_ONE_SOLID = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+
+
+def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tmp_path):
+    levels = [{"level": n, "file": name} for n, name in enumerate(("model.glb", "lod1.glb"))]
+    _worker_writing(monkeypatch, {}, reply={"levels": levels})
+
+    res = measure_solids(
+        _ONE_SOLID, export_dir=str(tmp_path / "run"), config=_remote(), levels=True
+    )
+
+    assert res.levels == levels
+
+
+@pytest.mark.parametrize("route", ["run", "measure-not-asked"])
+def test_levels_any_other_reply_reports_are_not_read(monkeypatch, tmp_path, route):
+    # Only a measurement asked for its levels writes them; any other reply has none.
+    _worker_writing(monkeypatch, {}, reply={"levels": [{"level": 0, "file": "model.glb"}]})
+    out = str(tmp_path / "run")
+
+    if route == "run":
+        res = run_code("result = 1", export_dir=out, config=_remote())
+    else:
+        res = measure_solids(_ONE_SOLID, export_dir=out, config=_remote())
+
+    assert res.ok and res.levels is None
+
+
+@pytest.mark.parametrize(
+    "said", ["lod1.glb", [1, 2], {"level": 0}], ids=["text", "numbers", "a-record"]
+)
+def test_levels_that_are_not_a_list_of_records_are_read_as_none(monkeypatch, tmp_path, said):
+    _worker_writing(monkeypatch, {}, reply={"levels": said})
+
+    res = measure_solids(
+        _ONE_SOLID, export_dir=str(tmp_path / "run"), config=_remote(), levels=True
+    )
+
+    assert res.levels is None

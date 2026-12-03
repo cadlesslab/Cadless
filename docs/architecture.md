@@ -580,18 +580,18 @@ catalog content read-only.
   the engine stores and never reads. An item recorded by a build that is not
   installed reads as `unknown` rather than being assigned one of the arrivals
   this build does implement.
-- Every GLB is in metres, glTF's unit: it is written from a build in
-  millimetres, a domain authored in metres being scaled to them at export. The
-  measure tool therefore converts a length measured in the scene before it
-  labels it in millimetres; read as millimetres, it is a thousand times short.
-  A version's recorded size and volume are filed in millimetres too: a catalog
-  item records them in its domain's authoring units, the loader converts them as
-  it files each step, and an item filed unconverted by an earlier engine is
-  converted where it is. A copy made of such an item before then, and an item
-  whose ledger entry predates content hashing, keep the unit they were filed in.
-  A build that writes a version's back into an item has to convert them to
-  authoring units again (`StepGeometry.in_authoring_units`). The grid and axes
-  are sized from the model in view.
+- A build's GLB is in metres, glTF's unit, written from millimetres, a domain
+  authored in metres being scaled to them at export; a stored solid's meshes are
+  cut at its own units, so one authored in metres is a thousand times short
+  until whatever serves it scales it. The measure tool converts a length
+  measured in the scene before labelling it in millimetres. A version's size and
+  volume are filed in millimetres too: a catalog item records them in its
+  domain's authoring units, the loader converts them as it files each step, and
+  an item filed unconverted by an earlier engine is converted where it is. A
+  copy made of one before then, or an item whose ledger entry predates content
+  hashing, keeps the unit it was filed in. A build that writes a version's back
+  into an item converts them to authoring units again
+  (`StepGeometry.in_authoring_units`). The grid and axes size from the model.
 - `docs/pipeline.md` is the detailed source for repair, progress, thread, and
   process sequencing; this document intentionally does not duplicate it.
 
