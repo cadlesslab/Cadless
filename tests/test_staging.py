@@ -61,6 +61,13 @@ def test_names_a_build_does_not_write_are_left(run):
         ("model_p12.obj", True),
         ("assembly.step", True),
         ("solid.brep", True),
+        ("leaf_0.brep", True),
+        ("leaf_12.brep", True),
+        ("leaf_01.brep", False),
+        ("leaf_.brep", False),
+        ("leaf_x.brep", False),
+        ("leaf_1.stl", False),
+        ("leaf_1", False),
         ("model.brep", False),
         ("model_p.stl", False),
         ("model_p007.stl", False),
@@ -193,7 +200,7 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
     run_dir, dest = run
     dest.mkdir()
     earlier = ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step")
-    for name in (*earlier, "solid.brep"):
+    for name in (*earlier, "solid.brep", "leaf_0.brep", "leaf_07.brep"):
         _write(dest / name, b"earlier")
     for name in ("assembly.json", "guide_f0.png"):
         _write(dest / name, b"the api's own")
@@ -235,14 +242,15 @@ def test_a_solid_past_what_the_caps_leave_is_left_and_the_build_taken(run, caps)
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
-def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypatch):
+@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep"])
+def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypatch, extra):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
-    _write(run_dir / "solid.brep", b"its solid")
+    _write(run_dir / extra, b"its solid")
     copy = staging.copy_file
 
     def disk_full(held, name, into, cap):
-        if name == "solid.brep":
+        if name == extra:
             raise OSError(28, "No space left on device")
         return copy(held, name, into, cap)
 
@@ -252,13 +260,57 @@ def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypa
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
-def test_a_solid_that_is_a_link_is_left_and_the_build_taken(run):
+@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep"])
+def test_a_solid_that_is_a_link_is_left_and_the_build_taken(run, extra):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
-    (run_dir / "solid.brep").symlink_to(run_dir / "model.stl")
+    (run_dir / extra).symlink_to(run_dir / "model.stl")
 
     assert _take(run_dir, dest) == {"model.stl"}
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
+
+
+def test_a_closure_s_leaves_are_taken_outside_the_count_of_its_files(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    for n in (0, 1, 2):
+        _write(run_dir / f"leaf_{n}.brep", f"leaf {n}".encode())
+
+    assert _take(run_dir, dest, max_files=1) == {
+        "model.stl",
+        "leaf_0.brep",
+        "leaf_1.brep",
+        "leaf_2.brep",
+    }
+    assert (dest / "leaf_2.brep").read_bytes() == b"leaf 2"
+
+
+def test_each_leaf_is_taken_within_the_bytes_the_files_before_it_leave(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "leaf_0.brep", b"fits")
+    _write(run_dir / "leaf_1.brep", b"does not fit")
+    _write(run_dir / "leaf_2.brep", b"fits")
+    _write(run_dir / "leaf_3.brep", b"left")
+
+    taken = _take(run_dir, dest, max_bytes=len(b"this build") + 2 * len(b"fits"))
+
+    assert taken == {"model.stl", "leaf_0.brep", "leaf_2.brep"}
+    assert sorted(path.name for path in dest.iterdir()) == sorted(taken)
+
+
+def test_more_leaves_than_a_closure_can_have_refuse_the_run(run, monkeypatch):
+    # No closure sends more solids than a build has parts, so more leaves than
+    # that were written by something else.
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_PARTS", 2)
+    _write(run_dir / "model.stl", b"this build")
+    for n in (0, 1, 2):
+        _write(run_dir / f"leaf_{n}.brep")
+
+    with pytest.raises(StagingRefused, match="leaves past the cap of 2"):
+        _take(run_dir, dest)
+    assert not dest.exists()
 
 
 def test_open_run_makes_a_fresh_directory_at_its_real_path(tmp_path):

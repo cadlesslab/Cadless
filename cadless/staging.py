@@ -20,7 +20,14 @@ import uuid
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE
+from cadless.artifact_kinds import (
+    ASSEMBLY_FILES,
+    PART_KINDS,
+    SOLID_FILE,
+    earlier_leaf,
+    leaf_number,
+)
+from cadless.assembly_tree import MAX_PARTS
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +48,10 @@ def build_file(name: str) -> bool:
     same part as the writer's own spelling, and two files claiming one part is
     the filing mistake the names exist to prevent, so such a name is not taken.
     The whole-assembly files, and the solid a build leaves for the solid
-    store, are taken by their exact names.
+    store, are taken by their exact names, and a closure's leaves by the
+    writer's own spelling of their number, as part files are.
     """
-    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE or leaf_number(name) is not None:
         return True
     stem, dot, kind = name.rpartition(".")
     if not dot or kind not in PART_KINDS:
@@ -61,7 +69,7 @@ def _earlier_build_file(name: str) -> bool:
     it writes: any ``model_p*`` of a part kind, however it is numbered, so that
     nothing an earlier run left can be read as this one's.
     """
-    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE or earlier_leaf(name):
         return True
     stem, dot, kind = name.rpartition(".")
     return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))
@@ -173,6 +181,17 @@ def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def read_file(held: int, name: str, cap: int) -> bytes:
+    """``name`` in the held directory, read whole as :func:`copy_file` reads it.
+
+    Raises :class:`StagingRefused` as :func:`copy_file` does.
+    """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        return b"".join(_chunks(reader, name, cap))
+
+
 def _open_taken(held: int, name: str) -> int:
     """``name`` in the held directory, opened for reading without following a link."""
     try:
@@ -221,20 +240,27 @@ def take_run(
     two looks -- which takes something still writing staging -- is refused, and
     the files copied before it are removed again.
 
-    The solid a build leaves for the solid store is taken last, on a best-effort
-    basis: only where it fits what the build's own files leave of those caps, and
-    neither a refusal of it nor a failure to copy it fails a build that would
-    have passed without it. One that is not taken is left.
+    The solid a build leaves for the solid store, and the leaves a closure
+    built, are taken last, on a best-effort basis: each only where it fits what
+    the files taken before it leave of the byte caps, and neither a refusal of
+    one nor a failure to copy it fails a build that would have passed without
+    it. One that is not taken is left. The solid counts against ``max_files``;
+    the leaves do not, since a closure has one for each solid it built, but more
+    of them than a build may have parts refuse the run, as more files do.
     """
     held = hold(run_dir)
     try:
-        names, solid = [], False
+        names, solid, leaves = [], False, []
         # Counted as listed, so a directory of a million entries is refused
         # without first being held whole.
         with os.scandir(held) as entries:
             for entry in entries:
                 if entry.name == SOLID_FILE:
                     solid = True
+                elif leaf_number(entry.name) is not None:
+                    leaves.append(entry.name)
+                    if len(leaves) > MAX_PARTS:
+                        raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
                 elif build_file(entry.name):
                     names.append(entry.name)
                     if len(names) > max_files:
@@ -257,12 +283,12 @@ def take_run(
                     raise StagingRefused(
                         f"the build's files grew past the cap of {max_bytes} in all"
                     )
-            if (
-                solid
-                and len(names) < max_files
-                and _take_solid(held, dest, min(cap, max_bytes - copied))
-            ):
-                kept.append(SOLID_FILE)
+            extras = [SOLID_FILE] if solid and len(names) < max_files else []
+            for name in [*extras, *sorted(leaves, key=leaf_number)]:
+                size = _take_if_it_fits(held, name, dest, min(cap, max_bytes - copied))
+                if size is not None:
+                    copied += size
+                    kept.append(name)
         except BaseException:
             for name in kept:
                 (dest / name).unlink(missing_ok=True)
@@ -272,20 +298,20 @@ def take_run(
     return frozenset(kept)
 
 
-def _take_solid(held: int, dest: Path, room: int) -> bool:
-    """Copy the build's solid into ``dest`` where it is within ``room``; say why where it is left."""
+def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
+    """Copy ``name`` into ``dest`` where it is within ``room`` and return its size; say why where it is left."""
     try:
-        check_held(held, [SOLID_FILE], room)
-        copy_file(held, SOLID_FILE, dest, room)
+        check_held(held, [name], room)
+        size, _ = copy_file(held, name, dest, room)
     except StagingRefused as left:
-        logger.info("the build's solid was left in staging: %s", left)
-        return False
+        logger.info("%s was left in staging: %s", name, left)
+        return None
     except OSError as failed:
         # Said louder than a refusal: a copy that fails is the disk's doing,
         # not the build's. What was copied of it is already removed.
-        logger.warning("the build's solid could not be copied out of staging: %s", failed)
-        return False
-    return True
+        logger.warning("%s could not be copied out of staging: %s", name, failed)
+        return None
+    return size
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

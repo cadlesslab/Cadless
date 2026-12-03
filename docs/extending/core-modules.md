@@ -183,7 +183,9 @@ measurement made again from the build's kit has none to count -- and a build of
 shells alone is refused as no solid. build123d's own volume of a compound reads
 no deeper than the compounds directly in it, so it left out parts under groups,
 and a build and its measurement made again, which nest the same parts
-otherwise, disagreed.
+otherwise, disagreed. A closure's build (below) also fills `solids`, each
+distinct leaf by key, and `instances`, each place one is put; both are `None`
+for any other build.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
@@ -250,6 +252,44 @@ what is reported back into the build's units, so it comes from the engine's own
 record of the build, never from a package. Builds and measurements share
 `_finish`: a check that belongs to measuring alone goes in `measure` or in the
 decode, not there.
+
+```python
+run_items(build, *, export_dir, check=None, kinds=None, config=None,
+          wall=None) -> ExecResult
+```
+
+**A closure's kit is built on the worker, leaf by leaf**, at `/items`.
+`build` is a kit whose solids are each either a stored leaf's bytes or a leaf's
+recipe and typed params, named by key; `cadless/closure.py` writes it and is
+what a caller uses. The worker gates each recipe with `validate_recipe`, builds
+each in a child of its own, one at a time on `wall` for the whole closure,
+stopping whatever each left running before its solid is read or the next
+starts, and refuses a leaf that is not exactly one solid, or whose solid would
+take the kit past what a measurement may send. With every leaf had, it puts the
+kit together as a measurement does, at scale 1, and writes each leaf it built
+into the run as `leaf_<n>.brep`, which staging takes outside the file count.
+Like `measure_solids` it answers unavailable with no worker, and so does a
+worker of a release without the route. Both refuse a request larger than the
+worker reads (`solids_request_cap`) before sending it: sent, the worker would
+cut it off, which reads as no worker. What it reports of a leaf is cut short.
+
+**The closed-recipe rules a leaf is held to.** The worker applies
+`validate_recipe` (`cadless/validation.py`) to the code a leaf's child runs, with
+its params written in, before the child starts: the code gate, one canonical
+params literal, no `global` or `nonlocal`, and nothing that depends on object
+identity -- no `repr`, no `!r` or `!a` conversion, no `%r` or `%a` in any text or
+bytes a recipe writes, and no set by name, display or comprehension. It does not
+refuse text made from an object by `str`, `format`, `%s` or a plain f-string
+field, a format a recipe puts together as it runs, a set made by an operator on
+a dict's keys or items, or a `%r` or `%a` flagged with a space, which it cannot
+tell from prose such as "50% and"; a leaf built from such text can still build
+differently under one key, and the store logs a second build of a key that gives
+another solid, and keeps the first. A leaf also has to leave exactly one solid,
+which the worker checks once it has run. A closure hands the worker each leaf's
+params as `typed_params` returns them, which `apply_param_overrides` writes into
+the literal exactly. These are what the engine enforces of the closed recipes
+that definitions v1 (`item-keys.md`) assume; the definitions themselves are
+unchanged.
 
 ## Adding an export format
 

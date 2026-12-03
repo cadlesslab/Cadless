@@ -182,11 +182,8 @@ API's own `data` volume.
 Decisions on the provider seam, sandbox layers, local-first posture, embeddings,
 candidate judging, identity and images are in `docs/adr/`, guarded by tests. The
 item store's trust rules (ADR-0011) bind every change that writes, imports into
-or serves the store, and today's clearance shortcuts. The import keeps only what
-a rebuild on the worker wrote and measured, but sets no limit on starving other
-builds and keys with the API's toolchain; an earlier import is served only as an
-unverified preview (`/versions/{id}/preview`). The solid store keeps solids by key,
-measured on a worker; one-part builds root versions in it, first writer winning.
+or serves the store, and today's clearance shortcuts; how far each is held (the
+import, its preview, the solid store, a closure built by key) is the ADR's status.
 
 ## Data & Execution Flow
 
@@ -453,12 +450,15 @@ catalog content read-only.
   `unix:<path>` address. The worker image still listens on port 9000 by default,
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
-- The worker also takes `POST /measure`: a build's kit (`cadless.solid_bytes`:
-  each solid once as OCCT binary BREP, each part's groups, colour and placement)
-  is put together, measured and exported by the build child running no code,
-  under a memory limit of its own and behind `/run`'s guards; a body past
-  `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused, read no further. `measure_solids`
-  sends it, only to a worker, when a verdict is to be stored (ADR-0011 rule 3).
+- The worker also takes `POST /measure` and `POST /items`, sent by
+  `measure_solids` (ADR-0011 rule 3) and `cadless/closure.py`. A kit
+  (`cadless.solid_bytes`: each solid once as OCCT binary BREP, each part's groups,
+  colour and placement) is put together, measured and exported by the build child
+  running no code, under a memory limit of its own and behind `/run`'s guards; a
+  body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused, read no further. A
+  closure's leaf the store lacks is sent as a recipe, gated by `validate_recipe`,
+  built alone one child at a time on the closure's clock, and handed back through
+  staging as `leaf_<n>.brep`. A worker's 404 for either reads as no worker.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so

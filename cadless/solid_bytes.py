@@ -26,7 +26,7 @@ from OCP.BinTools import BinTools
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopoDS import TopoDS_Shape
 
-from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX, unnamed
+from cadless.assembly_tree import FARTHEST, MAX_DEPTH, MAX_PARTS, NAME_MAX, unnamed
 from cadless.print_fit import _finite
 
 # Each section of the format opens with its name and the number of entries that
@@ -148,12 +148,6 @@ def encode_kit(tree) -> dict:
     return {"name": tree.name, "solids": solids, "parts": parts}
 
 
-#: How far from the origin a part may be placed, in millimetres: a kilometre.
-#: Far past any build's size, and well inside where a placed solid's
-#: coordinates would lose the precision its volume and box are measured to --
-#: past which a placement could report a solid of another size.
-_FARTHEST = 1.0e6
-
 #: How far the product of two of a placement's rows may be from a turn's -- one
 #: for a row with itself, nought for two rows -- as near as a turn a build
 #: worked out in doubles is, and far short of any scale or shear.
@@ -179,8 +173,8 @@ def _transformation(values):
             dot = sum(a * b for a, b in zip(row[:3], other[:3], strict=True))
             if abs(dot - (i == j)) > _TURN_PRECISION:
                 raise ValueError("its location does more than turn and move what it places")
-    if any(abs(row[3]) > _FARTHEST for row in rows):
-        raise ValueError(f"its location is past {_FARTHEST:g} mm from the origin")
+    if any(abs(row[3]) > FARTHEST for row in rows):
+        raise ValueError(f"its location is past {FARTHEST:g} mm from the origin")
     transformation = gp_Trsf()
     # Rows checked as a turn's cannot be the singular matrix the kernel refuses.
     transformation.SetValues(*(value for row in rows for value in row))

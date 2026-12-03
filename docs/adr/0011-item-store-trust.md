@@ -22,10 +22,10 @@ holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
 wait for the store. An item imported before the import rebuilt is served only as
 an unverified preview until it is removed and imported again: from a route of
-its own, for viewing only, after a format check and under size caps, never
-printed, copied or branched, and with no size reported as measured. A copy made
-of one by an earlier release keeps its package's files, as any project keeps its
-own, until each of its versions is run again.
+its own (`/versions/{id}/preview`), for viewing only, after a format check and
+under size caps, never printed, copied or branched, and with no size reported as
+measured. A copy made of one by an earlier release keeps its package's files, as
+any project keeps its own, until each of its versions is run again.
 
 The solid store exists (`cadless/solid_store.py`), keyed by leaf key. It files
 a solid only under the key it computes from the recipe and params it is given
@@ -34,11 +34,11 @@ from one tree. It never stores over a sound entry it holds; one whose files are
 not as its record states is replaced by the next store of its leaf, unless a
 stored item is keyed by it, when the store is refused and the item has to be
 retired first, as for a retirement. A record that is gone, a directory, a link,
-unparsable or recording no measurement is damage; one that fails to be read
-otherwise fails the store and replaces nothing. It takes files as rule 1 takes
-them out of staging, but only from the API's own copy: a source whose path,
-followed link by link, passes through staging is refused, as is one it cannot
-follow. It refuses a root that overlaps staging. Whether the solid is the
+too large, unparsable or recording no measurement is damage; one that fails to
+be read otherwise fails the store and replaces nothing. It takes files as rule 1
+takes them out of staging, but only from the API's own copy: a source whose
+path, followed link by link, passes through staging is refused, as is one it
+cannot follow. It refuses a root that overlaps staging. Whether the solid is the
 recipe's is the caller's word. Before an entry is put in place, one that
 replaces a damaged entry included, the store's own copy of its solid is sent
 alone to the worker and measured there; what the worker measured is the entry's
@@ -46,8 +46,9 @@ record, and a solid that does not measure, or with no worker to measure it, is
 not stored. A test holds every solid the bundled catalog builds at its default
 params to measuring as it was built, both as the worker measures the kit the
 store sends, run in the test's process, and as read back from the store. Its
-first writer is a version saved from a build of one part, by generation, a chat
-tool or a change of params, once the route that saved it has answered: the
+first writer (`backend/version_solid.py`) is a version saved from a build of one
+part, by generation, a chat tool or a change of params, once the route that
+saved it has answered: the
 solid that build wrote on the worker is stored alone, unscaled and measured in
 its own units, under the key of the version's script with its params typed as
 their literals are written, and the version holds the node and records its key
@@ -72,6 +73,20 @@ recipe resolves to, the catalog's code included, and it is kept for as long as
 any version holds it, the planting one among them. That is not covered yet.
 Scoping roots to their owner, or letting only trusted builds write shared
 entries, would close it.
+
+A closure of items is built by key (`cadless/closure.py`), though nothing calls
+it yet. The API keys every leaf it reaches, with the import's caveat on the
+toolchain, reads each the store holds, and sends the worker that solid's bytes
+and every other leaf's recipe with its typed params; no label in a closure is
+taken for a key, and no name, colour or placement the worker would refuse is
+sent. The worker, which mounts only staging, gates each recipe by the
+closed-recipe rules (what they refuse, and what they cannot, is in
+`docs/extending/core-modules.md`), builds it in a child of its own, keeps it
+only as one solid read once that child is stopped, and puts the whole together
+as it measures a kit, so a closure whose leaves are all stored runs no recipe.
+Each leaf it built comes back through staging and is stored as the worker
+measured it; one that is not stored is named, and the build stands. A closure of
+members is not keyed or stored: its item document has no format yet.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a

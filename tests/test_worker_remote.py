@@ -583,6 +583,140 @@ def test_run_code_remote_carries_the_part_names(monkeypatch):
     assert res.parts == parts
 
 
+def _closure_named(length):
+    """A closure's kit of one stored solid, named by ``length`` characters."""
+    return {
+        "name": "x" * length,
+        "solids": [{"key": "c" * 64, "brep": "YnJlcA=="}],
+        "parts": [{"name": "a", "solid": 0, "location": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}],
+    }
+
+
+def _closure(tmp_path):
+    """A closure's kit of one stored solid, sent to the worker's items route."""
+    return worker.run_items(_closure_named(0), export_dir=str(tmp_path / "run"), config=_remote())
+
+
+@pytest.mark.parametrize("ok", [True, False], ids=["built", "failed"])
+def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
+    monkeypatch, tmp_path, ok
+):
+    leaves = [
+        {"key": "a" * 64, "hit": True, "error": None},
+        {"key": "b" * 64, "hit": False, "error": "the recipe is refused"},
+    ]
+    _worker_writing(monkeypatch, {}, reply={"ok": ok, "solids": leaves})
+
+    res = _closure(tmp_path)
+
+    assert res.solids == leaves
+
+
+def test_what_a_worker_says_of_a_leaf_is_cut_short(monkeypatch, tmp_path):
+    said = {"key": "a" * 64, "hit": False, "error": "x" * 100_000}
+    _worker_writing(monkeypatch, {}, reply={"ok": False, "solids": [said]})
+
+    res = _closure(tmp_path)
+
+    assert 0 < len(res.solids[0]["error"]) <= 1000
+
+
+def test_more_leaves_reported_than_a_build_has_parts_are_not_read(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "MAX_PARTS", 2)
+    leaves = [{"key": key * 64, "hit": True, "error": None} for key in "abc"]
+    _worker_writing(monkeypatch, {}, reply={"solids": leaves})
+
+    res = _closure(tmp_path)
+
+    assert res.ok and res.solids is None
+
+
+@pytest.mark.parametrize("route", ["run", "measure"])
+def test_leaves_any_other_build_reports_are_not_read(monkeypatch, tmp_path, route):
+    # Only a closure's build has leaves; any other's result says it has none.
+    leaves = [{"key": "a" * 64, "hit": True, "error": None}]
+    _worker_writing(monkeypatch, {}, reply={"solids": leaves})
+    out = str(tmp_path / "run")
+
+    if route == "run":
+        res = run_code("result = 1", export_dir=out, config=_remote())
+    else:
+        kit = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+        res = measure_solids(kit, export_dir=out, config=_remote())
+
+    assert res.ok and res.solids is None
+
+
+def test_a_measurement_past_what_the_worker_reads_is_refused_with_nothing_sent(
+    monkeypatch, tmp_path
+):
+    # Its solid is within the cap; what is past it is the request around it.
+    sent = {}
+    _worker_writing(monkeypatch, {}, sent=sent)
+    kit = {"name": "x" * 3_000_000, "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000})
+
+    res = measure_solids(kit, export_dir=str(tmp_path / "run"), config=cfg)
+
+    assert not res.ok and not res.unavailable
+    assert res.error.startswith("the request is ")
+    assert not sent
+
+
+def test_a_request_past_what_the_worker_reads_waits_for_no_slot(monkeypatch, tmp_path):
+    # Refused however long it waited: waiting out the slot, it read as a busy worker.
+    monkeypatch.setattr(worker, "_SLOTS", {})
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000, "worker_max_builds": 1})
+    taken = worker._slots(1)
+    taken.acquire()
+    try:
+        res = worker.run_items(
+            _closure_named(3_000_000), export_dir=str(tmp_path / "run"), config=cfg, wall=0.5
+        )
+    finally:
+        taken.release()
+
+    assert not res.ok and not res.unavailable and not res.busy
+    assert res.error.startswith("the request is ")
+
+
+def test_a_request_its_directory_takes_past_what_the_worker_reads_is_refused_unsent(
+    monkeypatch, tmp_path
+):
+    sent = {}
+    _worker_writing(monkeypatch, {}, sent=sent)
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 1000})
+    # Exactly at the cap with no directory named, so past it once one is.
+    bare = len(worker._request(_closure_named(0), None, 30.0))
+    build = _closure_named(worker.solids_request_cap(cfg) - bare)
+
+    res = worker.run_items(build, export_dir=str(tmp_path / "run"), config=cfg, wall=30.0)
+
+    assert not res.ok and res.error.startswith("the request is ")
+    assert not sent
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"key": "A" * 64, "hit": False, "error": None},
+        {"key": "a" * 63, "hit": False, "error": None},
+        {"key": "a" * 64, "hit": 1, "error": None},
+        {"key": "a" * 64, "hit": False, "error": 7},
+        "a" * 64,
+    ],
+    ids=["key-not-lowercase", "key-short", "hit-not-a-flag", "error-not-text", "not-an-entry"],
+)
+def test_one_leaf_reported_as_anything_else_drops_them_all(monkeypatch, tmp_path, entry):
+    # Read past, it would put the next leaf's outcome under another's key.
+    good = {"key": "c" * 64, "hit": True, "error": None}
+    _worker_writing(monkeypatch, {}, reply={"solids": [good, entry]})
+
+    res = _closure(tmp_path)
+
+    assert res.ok and res.solids is None
+
+
 def test_run_code_remote_carries_the_whole_assembly_paths(monkeypatch, tmp_path):
     run_dir = tmp_path / "run"
     _worker_writing(

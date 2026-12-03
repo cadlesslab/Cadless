@@ -38,6 +38,12 @@ MAX_PARTS = 2000
 MAX_DEPTH = 16
 MAX_RECORD_BYTES = 256 * 1024
 
+#: How far from the origin a part may be placed, in millimetres: a kilometre.
+#: Far past any build's size, and well inside where a placed solid's
+#: coordinates would lose the precision its volume and box are measured to --
+#: past which a placement could report a solid of another size.
+FARTHEST = 1.0e6
+
 
 #: What a name may not hold. A lone surrogate cannot be encoded, so a record
 #: holding one fails every reader it is sent to; a control character or a line

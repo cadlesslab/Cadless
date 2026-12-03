@@ -107,6 +107,73 @@ def test_another_param_value_is_another_entry(solids, tmp_path):
     assert solids.entry(KEY) is None and solids.entry(other.key) is not None
 
 
+def test_held_reads_an_entry_s_solid_and_what_was_measured_of_it(solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+
+    assert solids.held(KEY, 100) == (b"brep", _FACTS)
+
+
+def test_held_reads_no_entry_as_none(solids):
+    assert solids.held(KEY, 100) is None
+
+
+def test_a_solid_held_past_the_cap_is_refused_unread(solids, tmp_path, monkeypatch):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+
+    def read(*args):
+        raise AssertionError("a solid past the cap was read")
+
+    monkeypatch.setattr(solid_store.staging, "read_file", read)
+    with pytest.raises(SolidRefused, match="is 4 bytes, past the cap of 3"):
+        solids.held(KEY, 3)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "other-bytes",
+        "a-link",
+        "no-record",
+        "a-record-failing-to-be-read",
+        "a-record-nested-past-the-parser-s-depth",
+        "a-record-past-its-cap",
+    ],
+)
+def test_an_entry_that_cannot_be_read_is_held_as_none(
+    solids, tmp_path, damage, caplog, monkeypatch
+):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    entry = solids.entry(KEY)
+    if damage == "other-bytes":
+        (entry / "solid.brep").write_bytes(b"BREP")
+    elif damage == "a-link":
+        (tmp_path / "elsewhere").write_bytes(b"brep")
+        (entry / "solid.brep").unlink()
+        (entry / "solid.brep").symlink_to(tmp_path / "elsewhere")
+    elif damage == "no-record":
+        (entry / "meta.json").unlink()
+    elif damage == "a-record-nested-past-the-parser-s-depth":
+        (entry / "meta.json").write_text("[" * 50_000, encoding="utf-8")
+    elif damage == "a-record-past-its-cap":
+        # Sound but for its size, which no put writes: cut short where the read
+        # stops, it would still parse.
+        with (entry / "meta.json").open("a", encoding="utf-8") as record:
+            record.write(" " * 70_000)
+    else:
+        opened = os.open
+
+        def failing_on_the_record(path, *args, **kwargs):
+            if Path(path).name == "meta.json":
+                raise OSError(errno.EIO, "Input/output error")
+            return opened(path, *args, **kwargs)
+
+        monkeypatch.setattr(solid_store.os, "open", failing_on_the_record)
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        assert solids.held(KEY, 100) is None
+    assert KEY in caplog.text
+
+
 def test_a_second_put_of_the_same_leaf_keeps_the_first(solids, tmp_path):
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"first", "model.glb": b"glb"}))
 

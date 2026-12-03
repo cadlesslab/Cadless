@@ -80,6 +80,9 @@ SOLID = "solid.brep"
 #: The files an entry holds beside its record, each with the kind its blob row names.
 _KINDS = {SOLID: "brep", "model.step": "step", "model.glb": "glb"}
 _META = "meta.json"
+#: The most of an entry's record read. A record a put writes is far smaller; one
+#: past this is none it wrote, and is damage rather than parsed whole.
+_META_MOST_BYTES = 64 * 1024
 _INCOMING = ".incoming"
 _RETIRED = ".retired"
 _KEY = re.compile(r"[0-9a-f]{64}")
@@ -345,15 +348,30 @@ class SolidStore:
         return self.root / key[:2] / key
 
     def key_of(
-        self, recipe: str, params: Mapping[str, object], types: Mapping[str, str]
+        self,
+        recipe: str,
+        params: Mapping[str, object],
+        types: Mapping[str, str],
+        *,
+        toolchains: dict[frozenset[str], str] | None = None,
     ) -> tuple[str, str]:
         """The key ``recipe`` built with ``params`` is stored under, and the toolchain it names.
 
+        ``toolchains``, where given, holds the toolchain already read for each
+        set of helpers, and one read for a set it lacks is kept in it. Reading
+        one hashes the engine's files, so a caller keying many leaves together
+        passes one, for no longer than it may take those files to stand still.
+
         Raises ``ItemKeyError`` where the recipe cannot be keyed.
         """
-        # TECH-DEBT: the key names this process's toolchain, not the worker's the
-        # solid was built on / key with a toolchain the worker reports and the API verifies
-        toolchain = toolchain_identity(helpers_called(recipe))
+        helpers = helpers_called(recipe)
+        toolchain = None if toolchains is None else toolchains.get(helpers)
+        if toolchain is None:
+            # TECH-DEBT: the key names this process's toolchain, not the worker's the
+            # solid was built on / key with a toolchain the worker reports and the API verifies
+            toolchain = toolchain_identity(helpers)
+            if toolchains is not None:
+                toolchains[helpers] = toolchain
         return leaf_key(recipe, params, types, toolchain), toolchain
 
     def entry(self, key: str) -> Path | None:
@@ -375,6 +393,46 @@ class SolidStore:
             return False
         return True
 
+    def held(self, key: str, cap: int) -> tuple[bytes, Measured] | None:
+        """The solid stored under ``key`` and what was measured of it, to build with.
+
+        ``None`` where no entry stands under ``key``, or where it cannot be read:
+        its record damaged or failing to be read, or a solid that is not the one
+        its record names. Either is built again rather than failing a build, so
+        it is logged. Raises :class:`SolidRefused` where the solid is past
+        ``cap`` bytes, before it is read.
+        """
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            files, measured = _read_meta(found, key)
+            directory = staging.hold(found)
+        except (SolidRefused, StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            try:
+                size = staging.check_held(directory, [SOLID], self.cap)
+            except StagingRefused as unread:
+                logger.warning("the solid stored under %s cannot be read: %s", key, unread)
+                return None
+            if size > cap:
+                raise SolidRefused(
+                    f"the solid stored under {key} is {size} bytes, past the cap of {cap}"
+                )
+            try:
+                data = staging.read_file(directory, SOLID, cap)
+            except (StagingRefused, OSError) as unread:
+                logger.warning("the solid stored under %s cannot be read: %s", key, unread)
+                return None
+        finally:
+            os.close(directory)
+        if hashlib.sha256(data).hexdigest() != _digest(files, SOLID):
+            logger.warning("the solid stored under %s is not the one its record names", key)
+            return None
+        return data, measured
+
     def put(
         self,
         source: Path,
@@ -395,11 +453,11 @@ class SolidStore:
         measure, where the sound entry it found under the key is retired before
         it is done, or where the store's root no longer resolves where it did;
         :class:`EntryDamaged`, one of those, where the entry already stored under
-        the key is damaged -- its record gone, a directory, a link, unparsable,
-        naming another key, a file an entry does not hold or no solid, or no
-        solid's facts, or a file it names not a plain file of the size and
-        digest it records; and ``OSError`` where a file cannot be read or the
-        store cannot be written. Nothing is stored then.
+        the key is damaged -- its record gone, a directory, a link, too large,
+        unparsable, naming another key, a file an entry does not hold or no
+        solid, or no solid's facts, or a file it names not a plain file of the
+        size and digest it records; and ``OSError`` where a file cannot be read
+        or the store cannot be written. Nothing is stored then.
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
@@ -1182,11 +1240,11 @@ def _write_meta(
 def _kept(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]:
     """The entry's files and its solid's facts, once each file is found as its record states.
 
-    Raises :class:`EntryDamaged` where its record is gone, a directory, a link or
-    unparsable, names another key, a file an entry does not hold or no solid, or
-    records no solid's facts, or where a file it names is not a plain file of the
-    size and digest it records; and ``OSError`` where reading fails otherwise,
-    which says nothing of the entry.
+    Raises :class:`EntryDamaged` where its record is gone, a directory, a link,
+    too large or unparsable, names another key, a file an entry does not hold or
+    no solid, or records no solid's facts, or where a file it names is not a
+    plain file of the size and digest it records; and ``OSError`` where reading
+    fails otherwise, which says nothing of the entry.
     """
     files, measured = _read_meta(entry, key)
     for recorded in files:
@@ -1205,13 +1263,15 @@ def _read_meta(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]
         held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             with open(held, "rb", closefd=False) as reader:
-                raw = reader.read()
+                raw = reader.read(_META_MOST_BYTES + 1)
         finally:
             os.close(held)
     except OSError as error:
         if error.errno not in _RECORD_DAMAGED:
             raise
         raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
+    if len(raw) > _META_MOST_BYTES:
+        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
     try:
         meta = json.loads(raw.decode("utf-8"))
         named = meta["key"]
@@ -1220,7 +1280,9 @@ def _read_meta(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]
             for name, found in sorted(meta["files"].items())
         )
         measured = Measured.read(meta["measured"])
-    except (ValueError, KeyError, TypeError, AttributeError) as damaged:
+    # RecursionError for a record nested past the parser's depth, which no
+    # put writes either.
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as damaged:
         raise EntryDamaged(
             f"the record of the entry under {key} cannot be read: {damaged}"
         ) from None
