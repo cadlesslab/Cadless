@@ -882,9 +882,9 @@ def test_a_record_that_fails_to_be_read_fails_the_store_and_keeps_the_entry(
     monkeypatch.setattr(solid_store.os, "open", failing_on_the_record)
     measure, measured = solids.measure, []
 
-    def recorded(solid):
+    def recorded(solid, into):
         measured.append(solid)
-        return measure(solid)
+        return measure(solid, into)
 
     solids.measure = recorded
 
