@@ -1986,15 +1986,7 @@ class Store:
         # Imported here: the solid store's module imports this one.
         from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
 
-        pred, owner_params = _owner_sql(owner, write=True)
-        mine = (
-            "SELECT 1 FROM script_versions JOIN projects ON projects.id ="
-            f" script_versions.project_id WHERE script_versions.id = ? AND {pred}"
-        )
-        async with self._connect() as db:
-            found = await (await db.execute(mine, (version_id, *owner_params))).fetchone()
-        if found is None:
-            raise LookupError(f"no version {version_id} for this owner")
+        await self._writable_version(version_id, owner)
 
         async def record(stored: Stored) -> None:
             async with self._connect() as db:
@@ -2022,6 +2014,135 @@ class Store:
             self, solids, source, recipe=recipe, params=params, types=types, then=record
         )
         return stored.key
+
+    async def keep_version_tree(
+        self,
+        version_id: int,
+        solids: SolidStore,
+        sources: Sequence[Path],
+        parts: Sequence[Mapping[str, Any]],
+        *,
+        recipe: str,
+        params: Mapping[str, Any],
+        types: Mapping[str, str],
+        owner: Owner = UNSCOPED,
+    ) -> str:
+        """Store the build of several parts ``version_id`` was built as, and make it the version's root.
+
+        ``sources`` holds each distinct solid of the build, by its number, as
+        :func:`cadless.solid_store.store_solid` takes one, and ``parts`` its
+        layout, as :func:`cadless.assembly_tree.kit_record` reads it. Each solid
+        is stored as a part of ``recipe``, and the build's members nodes are
+        written over them as :func:`cadless.members.build_nodes` gives them,
+        with a row for each member. Every node is held for the version, as
+        ``version:<id>``, and the root's key recorded as its ``root_key``; the
+        key is returned.
+
+        Scoped as :meth:`keep_version_solid` is. The members nodes, their rows,
+        their holds and the root are written in one transaction that finds the
+        version and every part still there, so a version records a root only
+        with everything under it.
+
+        Raises :class:`LookupError` when this owner has no such version, or
+        where the version or a part is gone by the time it is recorded; and
+        whatever storing a solid raises. Where anything raises, the version
+        lets go of what it held, and each part it stored is retired unless
+        another holds it or an item is keyed by it. A caller cancelled between
+        two parts leaves those stored so far held for the version, so they go
+        with it.
+        """
+        # Imported here: the solid store's module imports this one.
+        from cadless.members import build_nodes  # noqa: PLC0415
+        from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
+
+        await self._writable_version(version_id, owner)
+        holder = f"{_VERSION_HOLDER}{version_id}"
+        # Each part as it is stored, before it is held: one stored for a version
+        # gone by then is let go of with the rest.
+        held: list[str] = []
+
+        async def hold(stored: Stored) -> None:
+            held.append(stored.key)
+            async with self._connect() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                if not await _version_and_nodes_there(db, version_id, [stored.key]):
+                    raise LookupError(f"version {version_id} or the node {stored.key} is gone")
+                await db.execute(
+                    "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                    (stored.key, holder),
+                )
+                await db.commit()
+
+        try:
+            for number, source in enumerate(sources):
+                await store_solid(
+                    self,
+                    solids,
+                    source,
+                    recipe=recipe,
+                    params=params,
+                    types=types,
+                    then=hold,
+                    part=number,
+                )
+            built = build_nodes(parts, held)
+            async with self._connect() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                if not await _version_and_nodes_there(db, version_id, held):
+                    raise LookupError(f"version {version_id} or one of its parts is gone")
+                now = _now()
+                await db.executemany(
+                    "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at)"
+                    " VALUES (?, 'members', ?, ?)",
+                    [
+                        (node.key, json.dumps(node.document, sort_keys=True), now)
+                        for node in built.nodes
+                    ],
+                )
+                await db.executemany(
+                    "INSERT OR IGNORE INTO node_members (parent_key, name, child_key, placement_json)"
+                    " VALUES (?, ?, ?, ?)",
+                    [
+                        (row.parent, row.name, row.child, json.dumps(list(row.pose)))
+                        for row in built.rows
+                    ],
+                )
+                await db.executemany(
+                    "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                    [(node.key, holder) for node in built.nodes],
+                )
+                await db.execute(
+                    "UPDATE script_versions SET root_key = ? WHERE id = ?", (built.root, version_id)
+                )
+                await db.commit()
+        except Exception:
+            async with self._connect() as db:
+                await db.executemany(
+                    "DELETE FROM node_owners WHERE key = ? AND owner = ?",
+                    [(key, holder) for key in held],
+                )
+                await db.commit()
+            for key in held:
+                # Each tried whatever became of the one before: a part left with
+                # no holder is one nothing would ever let go of.
+                try:
+                    await retire_solid(self, solids, key, unless_held=True)
+                except Exception:
+                    logger.warning("could not let go of the part %s", key, exc_info=True)
+            raise
+        return built.root
+
+    async def _writable_version(self, version_id: int, owner: Owner) -> None:
+        """Raise :class:`LookupError` unless ``owner`` may write the version ``version_id``."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        mine = (
+            "SELECT 1 FROM script_versions JOIN projects ON projects.id ="
+            f" script_versions.project_id WHERE script_versions.id = ? AND {pred}"
+        )
+        async with self._connect() as db:
+            found = await (await db.execute(mine, (version_id, *owner_params))).fetchone()
+        if found is None:
+            raise LookupError(f"no version {version_id} for this owner")
 
     # ---- the solid store's rows ----------------------------
     # Installation-wide: a node is content under the key the engine computed for
@@ -2281,6 +2402,21 @@ async def _write_solid_rows(
         "INSERT INTO blobs (key, kind, lod, path, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)",
         [(key, b.kind, b.lod, b.path, b.bytes, b.sha256) for b in blobs],
     )
+
+
+async def _version_and_nodes_there(
+    db: aiosqlite.Connection, version_id: int, keys: Sequence[str]
+) -> bool:
+    """Whether the version ``version_id`` and a node under each of ``keys`` are all there."""
+    version = await (
+        await db.execute("SELECT 1 FROM script_versions WHERE id = ?", (version_id,))
+    ).fetchone()
+    if version is None:
+        return False
+    for key in dict.fromkeys(keys):
+        if await (await db.execute("SELECT 1 FROM nodes WHERE key = ?", (key,))).fetchone() is None:
+            return False
+    return True
 
 
 async def _refuse_a_member(db: aiosqlite.Connection, key: str) -> None:

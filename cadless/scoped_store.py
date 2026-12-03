@@ -201,6 +201,28 @@ class ScopedStore:
             owner=self._owner,
         )
 
+    async def keep_version_tree(
+        self,
+        version_id: int,
+        solids: SolidStore,
+        sources: Sequence[Path],
+        parts: Sequence[Mapping[str, Any]],
+        *,
+        recipe: str,
+        params: Mapping[str, Any],
+        types: Mapping[str, str],
+    ) -> str:
+        return await self._store.keep_version_tree(
+            version_id,
+            solids,
+            sources,
+            parts,
+            recipe=recipe,
+            params=params,
+            types=types,
+            owner=self._owner,
+        )
+
     # ---- artifacts ------------------------------------------------------
     async def add_artifact(self, version_id: int, kind: str, path: str) -> Artifact:
         return await self._store.add_artifact(version_id, kind, path, owner=self._owner)

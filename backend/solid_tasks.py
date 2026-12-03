@@ -70,14 +70,25 @@ class SolidTasks:
         except SolidRefused as refused:
             logger.warning("no node was let go: %s", refused)
             return
-        for key in keys:
-            try:
-                if await retire_solid(self._store, solids, key, unless_held=True):
-                    logger.info("retired the node %s, which nothing needs any longer", key)
-            except SolidRefused as refused:
-                logger.warning("could not let go of the node %s: %s", key, refused)
-            except Exception:
-                logger.warning("could not let go of the node %s", key, exc_info=True)
+        # A member is kept while the node it is a member of is there, and the
+        # keys come in no order of parents and members: so what one pass kept is
+        # tried again, for as long as the pass before let go of any.
+        left = keys
+        while left:
+            kept = []
+            for key in left:
+                try:
+                    if await retire_solid(self._store, solids, key, unless_held=True):
+                        logger.info("retired the node %s, which nothing needs any longer", key)
+                    else:
+                        kept.append(key)
+                except SolidRefused as refused:
+                    logger.warning("could not let go of the node %s: %s", key, refused)
+                except Exception:
+                    logger.warning("could not let go of the node %s", key, exc_info=True)
+            if len(kept) == len(left):
+                return
+            left = kept
 
     def _forget(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)
