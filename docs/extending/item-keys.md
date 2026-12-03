@@ -132,8 +132,8 @@ a location is:
 
 Two readings of a turn that is a little off one can round to different poses,
 so a reader keying locations follows this rule exactly. It is the rule
-`scipy.spatial.transform.Rotation.from_matrix` follows, and every location vector
-is checked against it.
+`scipy.spatial.transform.Rotation.from_matrix` follows, and each location vector
+was checked against it when it was written.
 
 A turn worked out in doubles is near a turn rather than exactly one, so a location
 the engine writes reads back as the pose it was written from.
@@ -358,12 +358,12 @@ enforced yet. Keys assume what they will require:
 `cadless/item_key_vectors.json` ships inside the package, so it arrives with the
 wheel. It records `definitions`, then cases in eight sections (`jcs`, `params`,
 `pose`, `recipe`, `leaf`, `item`, and from version 2 `part` and `location`).
-Each case gives its input and either its outcome or `"refused": true`; numbers given as `bits` are IEEE 754 doubles in hex.
-Leaf cases name their toolchain as text, so their keys do not depend on the rest
-of the machine; a leaf case with a `python` field applies on that Python minor
-version only, and every supported version has its own. `tests/test_item_key.py`
-runs every case for the Python running it; code that calls this module can run
-them too:
+Each case gives its input and either its outcome or `"refused": true`; numbers
+given as `bits` are IEEE 754 doubles in hex. Leaf cases name their toolchain as
+text, so their keys do not depend on the rest of the machine; a leaf case with a
+`python` field applies on that Python minor version only, and every supported
+version has its own. `tests/test_item_key.py` runs every case for the Python
+running it; code that calls this module can run them too:
 
 ```python
 import json, sys

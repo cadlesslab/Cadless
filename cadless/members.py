@@ -119,8 +119,8 @@ def kit_record(raw: Any) -> list[dict] | None:
     ``location`` is a turn and a move, no farther than :data:`FARTHEST` from the
     origin, as the engine places a part. Each group id stands for one group, with
     one name under one parent wherever it appears. Anything else refuses the
-    whole layout, as :func:`~cadless.assembly_tree.parts_record` refuses its list: a layout with a hole
-    in it places the parts after the hole wrongly.
+    whole layout, as :func:`~cadless.assembly_tree.parts_record` refuses its
+    list: a layout with a hole in it places the parts after the hole wrongly.
     """
     if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_PARTS:
         return None
