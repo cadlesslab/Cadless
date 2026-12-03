@@ -70,6 +70,7 @@ from cadless.item_key import (
     ItemKeyError,
     helpers_called,
     leaf_key,
+    part_key,
     toolchain_identity,
 )
 from cadless.print_fit import _dimensions, _finite
@@ -1144,6 +1145,7 @@ async def store_solid(
     params: Mapping[str, object],
     types: Mapping[str, str],
     then: Callable[[Stored], Awaitable[object]] | None = None,
+    part: int | None = None,
 ) -> Stored:
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
@@ -1169,15 +1171,20 @@ async def store_solid(
     caller behind it.
 
     The recipe is recorded without its comments (:func:`_recorded_recipe`); one
-    no such text of which keys to its key is refused, :class:`SolidRefused`,
+    no such text of which keys to its leaf key is refused, :class:`SolidRefused`,
     with nothing stored.
 
     ``then`` is awaited with what was stored once its rows are written, as part
     of the put: a caller cancelled once the put has begun waits for both, so
     whatever ``then`` records of the solid is recorded wherever the solid is.
     What it raises is raised here, the solid stored all the same.
+
+    ``part`` stores one solid of a recipe that builds several: the ``part``-th
+    of its distinct solids, under :func:`~cadless.item_key.part_key` of the
+    recipe's leaf key, its node recording which it is.
     """
-    key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    leaf, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    key = leaf if part is None else part_key(leaf, part)
     gate = _one_at_a_time()
     try:
         await asyncio.wait_for(gate.acquire(), _GATE_WAIT_SECS)
@@ -1187,7 +1194,9 @@ async def store_solid(
         ) from None
     try:
         return await _to_its_end(
-            _stored_then(store, solids, source, key, toolchain, recipe, params, types, then)
+            _stored_then(
+                store, solids, source, key, toolchain, recipe, params, types, then, leaf, part
+            )
         )
     finally:
         gate.release()
@@ -1203,8 +1212,12 @@ async def _stored_then(
     params: Mapping[str, object],
     types: Mapping[str, str],
     then: Callable[[Stored], Awaitable[object]] | None,
+    leaf: str,
+    part: int | None,
 ) -> Stored:
-    stored = await _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
+    stored = await _files_and_rows(
+        store, solids, source, key, toolchain, recipe, params, types, leaf, part
+    )
     if then is not None:
         await then(stored)
     return stored
@@ -1219,10 +1232,19 @@ async def _files_and_rows(
     recipe: str,
     params: Mapping[str, object],
     types: Mapping[str, str],
+    leaf: str,
+    part: int | None,
 ) -> Stored:
-    recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, key)
+    recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, leaf)
+    doc: dict[str, object] = {
+        "definitions": DEFINITIONS_VERSION,
+        "kind": "solid",
+        "toolchain": toolchain,
+    }
+    if part is not None:
+        doc["part"] = part
     rows = {
-        "doc": {"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+        "doc": doc,
         "recipe": recorded,
         "params": {"values": dict(params), "types": dict(types)},
     }
@@ -1265,16 +1287,17 @@ def _recorded_recipe(
     params: Mapping[str, object],
     types: Mapping[str, str],
     toolchain: str,
-    key: str,
+    leaf: str,
 ) -> str:
     """The text a node records of ``recipe``: what it builds, with no comment in it.
 
     A node is shared by every build of its key, which no comment or docstring is
     part of, so it records neither of any one writer's. ``recipe`` is written back
     by ``ast.unparse``, which leaves out its comments and layout, and without its
-    docstrings where that text keys to ``key`` too: a body that opens with two
+    docstrings where that text keys to ``leaf`` too: a body that opens with two
     strings keys its second as its docstring once the first is dropped, so there
-    every docstring is kept. The text recorded always keys to ``key``, and raises
+    every docstring is kept. The text recorded always keys to ``leaf``, the
+    recipe's leaf key, which a part's key is made from; and raises
     :class:`SolidRefused` where neither does, rather than record what the script
     says beside what it builds.
     """
@@ -1285,11 +1308,11 @@ def _recorded_recipe(
         undocumented = ast.unparse(_without_docstrings(ast.parse(recipe)))
     for text in (undocumented, written):
         try:
-            if leaf_key(text, params, types, toolchain) == key:
+            if leaf_key(text, params, types, toolchain) == leaf:
                 return text
         except ItemKeyError:
             continue
-    raise SolidRefused(f"no text of the recipe without its comments keys to {key}")
+    raise SolidRefused(f"no text of the recipe without its comments keys to {leaf}")
 
 
 def _without_docstrings(tree: ast.Module) -> ast.Module:

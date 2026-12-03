@@ -12,15 +12,24 @@ wrong.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shutil
 import tempfile
 from pathlib import Path
 
 from backend.solid_tasks import SolidTasks
-from cadless.artifact_kinds import SOLID_FILE
+from cadless.artifact_kinds import (
+    KIT_FILE,
+    SOLID_FILE,
+    earlier_part_solid,
+    part_solid_file,
+    part_solid_number,
+)
+from cadless.assembly_tree import MAX_LAYOUT_BYTES
 from cadless.config import settings
 from cadless.item_key import ItemKeyError
+from cadless.members import kit_record
 from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
@@ -37,7 +46,10 @@ _SET_APART_IN = "_staging"
 async def keep_solid(
     tasks: SolidTasks, store: AnyStore, version_id: int, run_dir: Path, code: str | None
 ) -> None:
-    """Set apart the solid the build in ``run_dir`` left, and store it as ``version_id``'s root in a task.
+    """Set apart what the build in ``run_dir`` left for the store, and store it as ``version_id``'s root in a task.
+
+    A build of one part left its solid; one of several left each distinct solid
+    and its layout, stored part by part under one members node.
 
     Returns once the solid is set apart, before anything is stored: ``run_dir``
     may then be removed, and the caller answers without waiting on the store.
@@ -66,13 +78,24 @@ async def keep_solid(
 
 
 async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> str | None:
-    """Store the solid set apart in ``alone`` as ``version_id``'s root; its key, or ``None``."""
+    """Store the solid or solids set apart in ``alone`` as ``version_id``'s root; its key, or ``None``."""
     try:
         params = extract_params(code)
-        return await store.keep_version_solid(
+        if (alone / SOLID_FILE).is_file():
+            return await store.keep_version_solid(
+                version_id,
+                SolidStore.for_settings(),
+                alone,
+                recipe=code,
+                params=params,
+                types=literal_types(params),
+            )
+        parts, sources = await asyncio.to_thread(_laid_out, alone)
+        return await store.keep_version_tree(
             version_id,
             SolidStore.for_settings(),
-            alone,
+            sources,
+            parts,
             recipe=code,
             params=params,
             types=literal_types(params),
@@ -90,19 +113,70 @@ async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> s
 
 
 def _set_apart(run_dir: Path, into: Path) -> Path | None:
-    """A new directory in ``into`` holding the build's solid alone, or ``None`` where it left none.
+    """A new directory in ``into`` holding the build's solids alone, or ``None`` where it left none.
 
-    Moved rather than copied, so what the run keeps is the build's own exports,
-    at its export scale, and the solid goes to the store alone.
+    The solid of a build of one part, or the distinct solids of a build of
+    several and its layout. Moved rather than copied, so what the run keeps is
+    the build's own exports, at its export scale, and the solids go to the store
+    alone.
     """
     solid = run_dir / SOLID_FILE
-    if not solid.is_file() or solid.is_symlink():
+    if _plain(solid):
+        names = [SOLID_FILE]
+    elif _plain(run_dir / KIT_FILE):
+        names = [
+            KIT_FILE,
+            *(p.name for p in run_dir.iterdir() if earlier_part_solid(p.name) and _plain(p)),
+        ]
+    else:
         return None
     into.mkdir(parents=True, exist_ok=True)
     alone = Path(tempfile.mkdtemp(prefix="solid-", dir=into))
     try:
-        solid.rename(alone / SOLID_FILE)
+        for name in names:
+            (run_dir / name).rename(alone / name)
     except OSError:
-        alone.rmdir()
+        shutil.rmtree(alone, ignore_errors=True)
         raise
     return alone
+
+
+def _plain(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _laid_out(alone: Path) -> tuple[list[dict], list[Path]]:
+    """The layout set apart in ``alone``, and a directory holding each solid it places, by number.
+
+    Raises :class:`SolidRefused` where the layout cannot be read or is not one,
+    or where the solids set apart are not each solid it places, once: a build
+    stored with a part missing, or with one nothing places, is not the build.
+    """
+    with (alone / KIT_FILE).open("rb") as fh:
+        data = fh.read(MAX_LAYOUT_BYTES + 1)
+    if len(data) > MAX_LAYOUT_BYTES:
+        raise SolidRefused(f"the build's layout is past {MAX_LAYOUT_BYTES} bytes")
+    try:
+        sent = json.loads(data)
+    except ValueError as error:
+        raise SolidRefused(f"the build's layout is not JSON: {error}") from None
+    except RecursionError:
+        # Nested deeper than the parser goes, which no layout a build writes is.
+        raise SolidRefused("the build's layout is nested past what can be read") from None
+    parts = kit_record(sent.get("parts") if isinstance(sent, dict) else None)
+    if parts is None:
+        raise SolidRefused("the build's layout is not one of a build of several parts")
+    count = max(part["solid"] for part in parts) + 1
+    numbers = [part_solid_number(p.name) for p in alone.iterdir() if p.name != KIT_FILE]
+    left = sorted(n for n in numbers if n is not None)
+    if None in numbers or left != list(range(count)):
+        raise SolidRefused(
+            f"the build left solids {left}, where its layout places solids 0 to {count - 1}"
+        )
+    sources = []
+    for number in range(count):
+        source = alone / str(number)
+        source.mkdir()
+        (alone / part_solid_file(number)).rename(source / SOLID_FILE)
+        sources.append(source)
+    return parts, sources

@@ -30,7 +30,8 @@ under size caps, never printed, copied or branched, and with no size reported as
 measured. A copy made of one by an earlier release keeps its package's files, as
 any project keeps its own, until each of its versions is run again.
 
-The solid store exists (`cadless/solid_store.py`), keyed by leaf key. It files
+The solid store exists (`cadless/solid_store.py`), keyed by leaf key, or by
+part key for one solid of a build of several. It files
 a solid only under the key it computes from the recipe and params it is given
 and this engine's toolchain, which is the worker's only where both are built
 from one tree. It never stores over a sound entry it holds; one whose files are
@@ -55,23 +56,32 @@ taken from a build. A worker that writes no levels stores nothing. A test holds
 every solid the bundled catalog builds at its default params to measuring as it
 was built, both as the worker measures the kit the store sends, run in the
 test's process, and as read back from the store. Its first writer
-(`backend/version_solid.py`) is a version saved from a build of one part, by
-generation, a chat tool or a change of params, once the route that saved it has
-answered: the solid that build wrote on the worker is stored without the build's
+(`backend/version_solid.py`) is a version saved from a build, by generation, a
+chat tool or a change of params, once the route that saved it has answered: the
+solid that a build of one part wrote on the worker is stored without the build's
 own files, unscaled and measured in its own units, under the key of the
 version's script with its params typed as their literals are written, and the
-version holds the node and records its key as its root. A build that is not one
-solid alone is not stored: one of several parts has no key for each part, and a
-solid beside other geometry is not the build. Nor is a script no key names; with
-no worker nothing is stored, and a version whose solid is not stored keeps no
-root and is otherwise as before. A deleted project's versions let go of the
-nodes they held, and deleting it from its route retires each of those nodes that
-nothing holds or is keyed by any longer; so is a solid stored for a version
-whose project was deleted while it was being stored. A node records its recipe
+version holds the node and records its key as its root. A build of several parts
+is stored part by part: each distinct solid it places, once and unscaled, under
+its part key -- the script's key and the solid's number among them -- measured
+as any solid is; then its members nodes over them, the build as the root and
+each named group as a node of its own, with a row for each member. The version
+holds every one of those nodes, and records the root as its own in the
+transaction that writes them, which finds every part still there; a build whose
+parts are not all stored records no root and lets go of those it stored; one
+cut short between two parts records no root either, and the parts stored so
+far stay held for the version, so they go when it does. A build
+that is more than its solids is not stored, as a solid beside other geometry is
+not the build. Nor is a script no key names; with no worker nothing is stored,
+and a version whose solid is not stored keeps no root and is otherwise as
+before. A deleted project's versions let go of the nodes they held, and deleting
+it from its route retires each of those nodes that nothing holds or is keyed by
+any longer, a node before its members; so is a solid stored for a version whose
+project was deleted while it was being stored. A node records its recipe
 without the script's comments, and without its docstrings unless a body opens
 with two strings, as dropping the first would leave the second out of the key;
 so no writer's comments stay in a node another version still holds. So a
-one-part build is under rule 2, with the import's caveat on the toolchain its
+build is under rule 2, with the import's caveat on the toolchain its
 key names, and under rule 3's scale, its meshes included.
 
 These writers are ordinary user builds, so they fill the store every build
@@ -94,7 +104,8 @@ only as one solid read once that child is stopped, and puts the whole together
 as it measures a kit, so a closure whose leaves are all stored runs no recipe.
 Each leaf it built comes back through staging and is stored as the worker
 measured it; one that is not stored is named, and the build stands. A closure of
-members is not keyed or stored: its item document has no format yet.
+members is not keyed or stored: the members document is a build's parts, and
+no document yet names a closure's leaves.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a
