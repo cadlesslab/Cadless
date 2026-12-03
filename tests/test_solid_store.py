@@ -129,7 +129,15 @@ def test_a_solid_held_past_the_cap_is_refused_unread(solids, tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "damage", ["other-bytes", "a-link", "no-record", "a-record-failing-to-be-read"]
+    "damage",
+    [
+        "other-bytes",
+        "a-link",
+        "no-record",
+        "a-record-failing-to-be-read",
+        "a-record-nested-past-the-parser-s-depth",
+        "a-record-past-its-cap",
+    ],
 )
 def test_an_entry_that_cannot_be_read_is_held_as_none(
     solids, tmp_path, damage, caplog, monkeypatch
@@ -144,6 +152,13 @@ def test_an_entry_that_cannot_be_read_is_held_as_none(
         (entry / "solid.brep").symlink_to(tmp_path / "elsewhere")
     elif damage == "no-record":
         (entry / "meta.json").unlink()
+    elif damage == "a-record-nested-past-the-parser-s-depth":
+        (entry / "meta.json").write_text("[" * 50_000, encoding="utf-8")
+    elif damage == "a-record-past-its-cap":
+        # Sound but for its size, which no put writes: cut short where the read
+        # stops, it would still parse.
+        with (entry / "meta.json").open("a", encoding="utf-8") as record:
+            record.write(" " * 70_000)
     else:
         opened = os.open
 

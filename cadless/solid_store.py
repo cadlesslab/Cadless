@@ -80,6 +80,9 @@ SOLID = "solid.brep"
 #: The files an entry holds beside its record, each with the kind its blob row names.
 _KINDS = {SOLID: "brep", "model.step": "step", "model.glb": "glb"}
 _META = "meta.json"
+#: The most of an entry's record read. A put writes a few hundred bytes; a
+#: record past this is none it wrote, and is damage rather than parsed whole.
+_META_MOST_BYTES = 64 * 1024
 _INCOMING = ".incoming"
 _RETIRED = ".retired"
 _KEY = re.compile(r"[0-9a-f]{64}")
@@ -435,11 +438,11 @@ class SolidStore:
         measure, where the sound entry it found under the key is retired before
         it is done, or where the store's root no longer resolves where it did;
         :class:`EntryDamaged`, one of those, where the entry already stored under
-        the key is damaged -- its record gone, a directory, a link, unparsable,
-        naming another key, a file an entry does not hold or no solid, or no
-        solid's facts, or a file it names not a plain file of the size and
-        digest it records; and ``OSError`` where a file cannot be read or the
-        store cannot be written. Nothing is stored then.
+        the key is damaged -- its record gone, a directory, a link, too large,
+        unparsable, naming another key, a file an entry does not hold or no
+        solid, or no solid's facts, or a file it names not a plain file of the
+        size and digest it records; and ``OSError`` where a file cannot be read
+        or the store cannot be written. Nothing is stored then.
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
@@ -1222,11 +1225,11 @@ def _write_meta(
 def _kept(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]:
     """The entry's files and its solid's facts, once each file is found as its record states.
 
-    Raises :class:`EntryDamaged` where its record is gone, a directory, a link or
-    unparsable, names another key, a file an entry does not hold or no solid, or
-    records no solid's facts, or where a file it names is not a plain file of the
-    size and digest it records; and ``OSError`` where reading fails otherwise,
-    which says nothing of the entry.
+    Raises :class:`EntryDamaged` where its record is gone, a directory, a link,
+    too large or unparsable, names another key, a file an entry does not hold or
+    no solid, or records no solid's facts, or where a file it names is not a
+    plain file of the size and digest it records; and ``OSError`` where reading
+    fails otherwise, which says nothing of the entry.
     """
     files, measured = _read_meta(entry, key)
     for recorded in files:
@@ -1245,13 +1248,15 @@ def _read_meta(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]
         held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             with open(held, "rb", closefd=False) as reader:
-                raw = reader.read()
+                raw = reader.read(_META_MOST_BYTES + 1)
         finally:
             os.close(held)
     except OSError as error:
         if error.errno not in _RECORD_DAMAGED:
             raise
         raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
+    if len(raw) > _META_MOST_BYTES:
+        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
     try:
         meta = json.loads(raw.decode("utf-8"))
         named = meta["key"]
@@ -1260,7 +1265,9 @@ def _read_meta(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]
             for name, found in sorted(meta["files"].items())
         )
         measured = Measured.read(meta["measured"])
-    except (ValueError, KeyError, TypeError, AttributeError) as damaged:
+    # RecursionError for a record nested past the parser's depth, which no
+    # put writes either.
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as damaged:
         raise EntryDamaged(
             f"the record of the entry under {key} cannot be read: {damaged}"
         ) from None
