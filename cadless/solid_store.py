@@ -23,6 +23,13 @@ exported from it and its record; the database's rows index it.
   refused where its way, followed link by link, passes through staging, which a
   build can still write, so only the API's own copy is taken. The store refuses
   a root that overlaps the worker's staging, asked again before every write.
+- **Measured before it is kept** (ADR-0011 rule 3). The store's own copy of the
+  solid, not the build's, is measured before the entry is renamed into place,
+  one that replaces a damaged entry included, and what was measured is its
+  record's: the volume, box and manifold reading the store holds of a solid
+  were taken from the bytes it keeps. A solid that does not measure is not
+  stored. :meth:`SolidStore.for_settings` measures on the worker, and only
+  there.
 - **Files and rows change together.** :func:`store_solid` and
   :func:`retire_solid` hold the key's lock across a key's files and its rows, so
   neither meets the other half done.
@@ -38,6 +45,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -52,8 +60,10 @@ from pathlib import Path
 from cadless import staging
 from cadless.config import Settings, settings
 from cadless.item_key import DEFINITIONS_VERSION, helpers_called, leaf_key, toolchain_identity
+from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import Blob, NodeInUse, Store
+from cadless.worker import measure_solids
 
 logger = logging.getLogger(__name__)
 
@@ -98,23 +108,130 @@ class StoredFile:
 
 
 @dataclass(frozen=True)
+class Measured:
+    """What was measured of an entry's solid, as the store keeps it.
+
+    ``bbox`` is the size of its box along x, y and z, in the stored solid's own
+    units; ``manifold`` is read as a build's is, ``None`` where it could not be.
+    """
+
+    volume: float
+    bbox: tuple[float, float, float]
+    manifold: bool | None
+
+    @classmethod
+    def read(cls, facts: object) -> Measured:
+        """``facts`` as a record holds them, ``{"volume", "bbox", "manifold"}``.
+
+        Raises ``ValueError`` where they are not a solid's: a volume that is not
+        a finite number above nought, a box that is not three finite numbers of
+        nought or more, a volume more than its box holds past what :data:`_HELD`
+        allows, or a manifold that is neither true, false nor unknown. The last
+        but one is no proof the facts are the solid's, only that no solid could
+        have them all.
+        """
+        if not isinstance(facts, dict) or set(facts) != {"volume", "bbox", "manifold"}:
+            raise ValueError(f"the facts measured are not volume, bbox and manifold: {facts!r}")
+        volume, bbox, manifold = _finite(facts["volume"]), facts["bbox"], facts["manifold"]
+        if volume is None or volume <= 0:
+            raise ValueError(f"the volume measured is not above nought: {facts['volume']!r}")
+        sides = _dimensions(bbox) if isinstance(bbox, list | tuple) else None
+        if sides is None:
+            raise ValueError(f"the box measured is not three sizes: {bbox!r}")
+        if volume > math.prod(sides) * (1 + _HELD):
+            raise ValueError(f"a volume of {volume!r} is more than a box of {bbox!r} holds")
+        if manifold is not None and not isinstance(manifold, bool):
+            raise ValueError(f"manifold is neither true, false nor unknown: {manifold!r}")
+        return cls(volume, sides, manifold)
+
+    def written(self) -> dict:
+        """As a record holds it, the form :meth:`read` reads."""
+        return {"volume": self.volume, "bbox": list(self.bbox), "manifold": self.manifold}
+
+
+#: How far past its box's volume a solid's may be measured, as a fraction of it:
+#: the two are worked out apart, each to its own precision, and a box is
+#: never measured smaller than its solid.
+_HELD = 1e-6
+
+
+#: Measures the solid at a path, the store's own copy, and returns what it
+#: measured; raises :class:`SolidRefused` where it will not, or cannot.
+Measure = Callable[[Path], Measured]
+
+
+@dataclass(frozen=True)
 class Stored:
     """The entry under ``key`` after a put.
 
     ``created`` is whether this put wrote it; ``files`` are the files of the
-    entry that stands under ``key``, whichever put returns them.
+    entry that stands under ``key``, and ``measured`` what was measured of its
+    solid before it was put in place, whichever put returns them.
     """
 
     key: str
     created: bool
     files: tuple[StoredFile, ...]
+    measured: Measured
+
+
+#: Where a measurement of a stored solid places it: where it stands, as stored.
+_UNMOVED = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+#: How much of the worker's own words a refusal repeats.
+_SAID = 300
+
+
+def kit_of(solid: bytes) -> dict:
+    """The kit a stored solid is measured as: one part, placing it where it stands."""
+    part = {"name": "solid", "path": [], "group_ids": [], "color": None, "solid": 0}
+    return {"name": "", "solids": [solid], "parts": [part | {"location": list(_UNMOVED)}]}
+
+
+def on_the_worker(config: Settings | None = None) -> Measure:
+    """A :data:`Measure` that sends the stored solid to the worker alone and reads what it measured.
+
+    The solid goes as a kit of one part placing it where it stands: a solid is
+    stored unplaced, its parts place it, so one stored placed is refused there
+    rather than measured somewhere else. Its size is asked before it is read,
+    so a solid past what a measurement may send is refused unread. The kit is
+    written here rather than by the kernel's encoder, so the API never loads the
+    kernel to send it.
+
+    Raises :class:`SolidRefused` where no worker answers -- with no worker
+    address there is none, and nothing is stored -- and where the worker refuses
+    the solid or cannot measure it.
+    """
+    cfg = config or settings
+
+    def measure(solid: Path) -> Measured:
+        size = solid.stat().st_size
+        if size > cfg.worker_measure_max_bytes:
+            raise SolidRefused(
+                f"the solid is {size} bytes, past the {cfg.worker_measure_max_bytes} "
+                "a measurement may send"
+            )
+        got = measure_solids(kit_of(solid.read_bytes()), config=cfg)
+        if not got.ok:
+            said = (
+                "no worker measured the solid" if got.unavailable else "the solid did not measure"
+            )
+            # Cut short: what the worker says is the worker's, and the refusal
+            # may be passed on to whoever asked for the solid to be stored.
+            raise SolidRefused(f"{said}: {str(got.error)[:_SAID]}")
+        try:
+            return Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold})
+        except ValueError as unread:
+            raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
+
+    return measure
 
 
 class _Incoming:
     """The entry one put writes under ``.incoming/``, claimed until it is let go.
 
     Kept across a put that finds the entry under its key damaged and the swap
-    that replaces it, so the copy is made once, before the swap's transaction.
+    that replaces it, so the copy is made and measured once, before the swap's
+    transaction.
     """
 
     def __init__(self, key: str):
@@ -122,7 +239,11 @@ class _Incoming:
         self.path: Path | None = None
         self.claim: int | None = None
         self.files: tuple[StoredFile, ...] = ()
-        #: The damaged entry found under the key, as it stood when found.
+        #: What was measured of the copy; ``None`` where it was not measured, as
+        #: where a sound entry stood when it was made, so it is never put in place.
+        self.measured: Measured | None = None
+        #: The damaged entry found under the key, as it stood when found; ``None``
+        #: where nothing stood there by then.
         self.damaged: os.stat_result | None = None
         #: Where the swap set the damaged entry aside, recorded by the thread that
         #: did it, so it is removed even where the swap's awaiter was cancelled.
@@ -162,15 +283,23 @@ class SolidStore:
     their links are resolved: whatever a build runs can write staging, and a
     store inside it, or holding it, would be the build's to write.
 
+    ``measure`` is handed the store's own copy of each solid before its entry is
+    put in place; what it returns is the entry's record of the solid, and where
+    it raises, nothing is stored. It runs with the key's lock held where
+    :func:`store_solid` took it, so a second writer of the key waits for it
+    rather than measuring the same solid again -- and so does every writer of a
+    key sharing its prefix, for as long as the worker takes, not briefly.
+
     Only :func:`store_solid` and :func:`retire_solid` are kept apart from each
     other, by the key's lock; :meth:`put` and :meth:`retire` called directly
     take none.
     """
 
-    def __init__(self, root: Path, *, staging_root: Path, cap: int):
+    def __init__(self, root: Path, *, staging_root: Path, cap: int, measure: Measure):
         self._asked, self._staging = Path(root), Path(staging_root)
         self.root = self._outside_staging()
         self.cap = cap
+        self.measure = measure
 
     @classmethod
     def for_settings(cls, config: Settings | None = None) -> SolidStore:
@@ -179,6 +308,7 @@ class SolidStore:
             cfg.data_dir / "solids",
             staging_root=cfg.worker_staging_root,
             cap=cfg.worker_file_max_bytes,
+            measure=on_the_worker(cfg),
         )
 
     def _outside_staging(self) -> Path:
@@ -221,6 +351,20 @@ class SolidStore:
         found = self._dir(key)
         return found if found.is_dir() and not found.is_symlink() else None
 
+    def _sound(self, key: str) -> bool:
+        """Whether an entry stands under ``key`` and is found as its record states.
+
+        Raises ``OSError`` where reading it fails otherwise than its damage does.
+        """
+        found = self.entry(key)
+        if found is None:
+            return False
+        try:
+            _kept(found, key)
+        except EntryDamaged:
+            return False
+        return True
+
     def put(
         self,
         source: Path,
@@ -237,14 +381,14 @@ class SolidStore:
         Raises ``ItemKeyError`` where the recipe cannot be keyed;
         :class:`SolidRefused` where ``source`` holds no solid, where its way
         passes through the worker's staging or cannot be resolved, where it or a
-        file in it is anything but what a build writes, or where the store's root
-        no longer resolves where it did;
+        file in it is anything but what a build writes, where the solid does not
+        measure, or where the store's root no longer resolves where it did;
         :class:`EntryDamaged`, one of those, where the entry already stored under
         the key is damaged -- its record gone, a directory, a link, unparsable,
-        naming another key, a file an entry does not hold or no solid, or a file
-        it names not a plain file of the size and digest it records; and
-        ``OSError`` where a file cannot be read or the store cannot be written.
-        Nothing is stored then.
+        naming another key, a file an entry does not hold or no solid, or no
+        solid's facts, or a file it names not a plain file of the size and
+        digest it records; and ``OSError`` where a file cannot be read or the
+        store cannot be written. Nothing is stored then.
         """
         return self._put(source, *self.key_of(recipe, params, types))
 
@@ -271,11 +415,19 @@ class SolidStore:
                 incoming.release()
 
     def _write_incoming(self, incoming: _Incoming, source: Path, toolchain: str) -> None:
-        """Write the entry for ``source`` under ``.incoming/``, claimed and flushed, into ``incoming``."""
+        """Write the entry for ``source`` under ``.incoming/``, claimed and flushed, into ``incoming``.
+
+        Measured only where it may be put in place: a sound entry already under
+        the key is kept whatever this copy measures, with what was measured of
+        it, while a damaged one, or a directory with no record, is replaced by a
+        copy measured as a first put's is.
+        """
         self._writable()
         incoming.path, incoming.claim = self._claim_incoming()
         incoming.files = self._take(source, incoming.path)
-        _write_meta(incoming.path, incoming.key, toolchain, incoming.files)
+        if not self._sound(incoming.key):
+            incoming.measured = self._measured(incoming.path / SOLID)
+            _write_meta(incoming.path, incoming.key, toolchain, incoming.files, incoming.measured)
         self._prefix(incoming.key)
 
     def _claim_incoming(self) -> tuple[Path, int]:
@@ -317,15 +469,19 @@ class SolidStore:
     def _settle(self, incoming: _Incoming) -> Stored:
         """Rename the entry in ``incoming`` into place, or return the sound one already there.
 
-        Raises :class:`EntryDamaged` where the one there is damaged, recording in
+        A copy that was not measured is never renamed into place. Raises
+        :class:`EntryDamaged` where the one there is damaged, recording in
         ``incoming`` the entry found, for :meth:`_swap`.
         """
         key, final = incoming.key, self._dir(incoming.key)
-        if incoming.place(final):
-            return Stored(key, True, incoming.files)
-        found = os.lstat(final)
+        if incoming.measured is not None and incoming.place(final):
+            return Stored(key, True, incoming.files, incoming.measured)
         try:
-            kept = _kept(final, key)
+            found = os.lstat(final)
+        except FileNotFoundError:
+            found = None
+        try:
+            kept, measured = _kept(final, key)
         except EntryDamaged:
             incoming.damaged = found
             raise
@@ -333,7 +489,21 @@ class SolidStore:
             logger.warning(
                 "a second build of %s gave a different solid; the one stored first is kept", key
             )
-        return Stored(key, False, kept)
+        return Stored(key, False, kept, measured)
+
+    def _measured(self, solid: Path) -> Measured:
+        """What :attr:`measure` measured of ``solid``, refused unless it reads as a solid's facts.
+
+        Read as a record is read, so an entry is never put in place with facts
+        it would itself refuse to read back.
+        """
+        facts = self.measure(solid)
+        if not isinstance(facts, Measured):
+            raise SolidRefused(f"the measurement returned {type(facts).__name__}, not facts")
+        try:
+            return Measured.read(facts.written())
+        except ValueError as unread:
+            raise SolidRefused(f"the solid did not measure as a solid: {unread}") from None
 
     def _swap(self, incoming: _Incoming) -> Stored:
         """Put the entry in ``incoming`` in place of the damaged one it found.
@@ -355,11 +525,12 @@ class SolidStore:
             there = os.lstat(final)
         except FileNotFoundError:
             there = None
-        if there is not None and os.path.samestat(there, incoming.damaged):
+        damaged = incoming.damaged
+        if there is not None and damaged is not None and os.path.samestat(there, damaged):
             incoming.set_aside = self._take_away(key)
         if incoming.place(final):
-            return Stored(key, True, incoming.files)
-        return Stored(key, False, _kept(final, key))
+            return Stored(key, True, incoming.files, incoming.measured)
+        return Stored(key, False, *_kept(final, key))
 
     def _prefix(self, key: str) -> Path:
         """The directory the entry under ``key`` sits in, made and flushed where it was not there."""
@@ -533,9 +704,9 @@ async def _locked(solids: SolidStore, key: str) -> AsyncIterator[int]:
     """Hold ``key``'s lock, which every process using the store shares.
 
     The lock is the entry's prefix directory, so keys that share a prefix wait
-    for one another, briefly, rather than leaving a lock file behind per key. A
-    holder therefore never takes a second key's lock: where the two keys share a
-    prefix it would wait on itself.
+    for one another rather than leaving a lock file behind per key -- for as long
+    as a put's measurement takes on the worker. A holder therefore never takes a
+    second key's lock: where the two keys share a prefix it would wait on itself.
     """
     prefix = await asyncio.to_thread(solids._prefix, key)
     held = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -676,13 +847,13 @@ async def store_solid(
     Files first: an entry whose rows a crash left unwritten is recorded by the
     next put of the same leaf, which finds its files already stored.
 
-    An entry found damaged is replaced by this one. The copy is made and checked
-    first, outside any transaction; only the swap and the rows then run in the
-    one write transaction that finds no stored item keyed by the solid, as a
-    retirement does, so no other writer waits on a copy. Raises
-    :class:`SolidRefused`, with the damaged entry left as it is, where a stored
-    item is keyed by it: such a solid is recalled by retiring the item first,
-    never changed under it.
+    An entry found damaged is replaced by this one. The copy is made, measured
+    and checked first, outside any transaction; only the swap and the rows then
+    run in the one write transaction that finds no stored item keyed by the
+    solid, as a retirement does, so no other writer waits on a copy or on the
+    worker. Raises :class:`SolidRefused`, with the damaged entry left as it is,
+    where a stored item is keyed by it: such a solid is recalled by retiring the
+    item first, never changed under it.
     """
     key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
     rows = {
@@ -731,6 +902,11 @@ async def store_solid(
             try:
                 stored = await _in_thread(lock, solids._put, source, key, toolchain, incoming)
             except EntryDamaged as damaged:
+                if incoming.measured is None:
+                    # Found sound when this copy was made, so it was not
+                    # measured, and damaged since: nothing measured can take its
+                    # place.
+                    raise
                 return await replaced(lock, incoming, damaged)
             await store.record_solid_node(key, **rows, blobs=blobs(key, stored.files))
             return stored
@@ -782,7 +958,9 @@ def _digest(files: tuple[StoredFile, ...], name: str) -> str | None:
     return next((f.sha256 for f in files if f.name == name), None)
 
 
-def _write_meta(entry: Path, key: str, toolchain: str, files: tuple[StoredFile, ...]) -> None:
+def _write_meta(
+    entry: Path, key: str, toolchain: str, files: tuple[StoredFile, ...], measured: Measured
+) -> None:
     """Write the entry's record, and flush it and its files before it is renamed into place.
 
     Flushed because the rename is what makes the entry the one kept for good: an
@@ -794,6 +972,7 @@ def _write_meta(entry: Path, key: str, toolchain: str, files: tuple[StoredFile, 
         "key": key,
         "toolchain": toolchain,
         "files": {f.name: {"bytes": f.bytes, "sha256": f.sha256} for f in files},
+        "measured": measured.written(),
     }
     (entry / _META).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
     for name in (*(f.name for f in files), _META):
@@ -802,23 +981,28 @@ def _write_meta(entry: Path, key: str, toolchain: str, files: tuple[StoredFile, 
     _sync(entry)
 
 
-def _kept(entry: Path, key: str) -> tuple[StoredFile, ...]:
-    """The files of the entry under ``key``, once each is found as its record states.
+def _kept(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]:
+    """The entry's files and its solid's facts, once each file is found as its record states.
 
     Raises :class:`EntryDamaged` where its record is gone, a directory, a link or
     unparsable, names another key, a file an entry does not hold or no solid, or
-    where a file it names is not a plain file of the size and digest it records;
-    and ``OSError`` where reading fails otherwise, which says nothing of the
-    entry.
+    records no solid's facts, or where a file it names is not a plain file of the
+    size and digest it records; and ``OSError`` where reading fails otherwise,
+    which says nothing of the entry.
     """
-    files = _read_meta(entry, key)
+    files, measured = _read_meta(entry, key)
     for recorded in files:
         if not _as_recorded(entry, recorded):
             raise EntryDamaged(f"{recorded.name} under {key} is not what its record states")
-    return files
+    return files, measured
 
 
-def _read_meta(entry: Path, key: str) -> tuple[StoredFile, ...]:
+def _read_meta(entry: Path, key: str) -> tuple[tuple[StoredFile, ...], Measured]:
+    """The entry's files and what was measured of its solid, as its record holds them.
+
+    A record of no facts, or of facts that are not a solid's, is damage: nothing
+    is put in place unmeasured, so the entry was not put there as it stands.
+    """
     try:
         held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -837,6 +1021,7 @@ def _read_meta(entry: Path, key: str) -> tuple[StoredFile, ...]:
             StoredFile(name, int(found["bytes"]), str(found["sha256"]))
             for name, found in sorted(meta["files"].items())
         )
+        measured = Measured.read(meta["measured"])
     except (ValueError, KeyError, TypeError, AttributeError) as damaged:
         raise EntryDamaged(
             f"the record of the entry under {key} cannot be read: {damaged}"
@@ -849,7 +1034,7 @@ def _read_meta(entry: Path, key: str) -> tuple[StoredFile, ...]:
             f"the entry stored under {key} records {sorted(names)}, "
             f"not {SOLID} and the files exported from it"
         )
-    return files
+    return files, measured
 
 
 def _as_recorded(entry: Path, recorded: StoredFile) -> bool:
