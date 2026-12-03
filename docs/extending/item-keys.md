@@ -195,12 +195,7 @@ but does not hash, so a release that changes only them keeps every key; the code
 gate, which refuses a recipe or lets it run but never shapes it; and the
 exporters. A key names the solid, so a file exported from it in some format
 depends on that format's exporter as well, and is keyed with it by whatever stores
-it. The solid store names each mesh of a solid by the leaf's key, its level, its
-linear deflection (relative to each edge's size) and angular deflection (in
-radians), and `exporters.mesher()`: the kernel parts of the toolchain and the
-digest of the exporters' own file. Two meshes of one key cut differently are two
-meshes, and a mesher's name never holds the semicolon that parts a stored
-mesh's name.
+it.
 
 ## Leaf keys
 

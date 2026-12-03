@@ -258,6 +258,13 @@ the same solid by `exporters.export_levels`, and `levels` describes all three by
 file name rather than path: a coarser level that came out larger is written as
 the finer one. Asked of more than one part, or with no glb or no directory to
 write, the measurement is refused.
+The solid store names each mesh of a solid by the leaf's key, its level, its
+linear deflection (relative to each edge's size) and angular deflection (in
+radians), and `exporters.mesher()`: the kernel parts of the toolchain and the
+digest of the exporters' own file. Two meshes of one key cut differently are two
+meshes, and a mesher's name never holds the semicolon that parts a stored mesh's
+name. The key itself names the solid alone (definitions v1, `item-keys.md`), so a
+mesh depends on its mesher as well, and is named with it.
 
 ```python
 run_items(build, *, export_dir, check=None, kinds=None, config=None,
