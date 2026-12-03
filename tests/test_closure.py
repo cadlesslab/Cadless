@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import threading
 import time
 
 import pytest
@@ -660,6 +661,25 @@ def test_the_build_is_given_what_is_left_of_the_closure_s_clock(data, store, tmp
     _one_box(data, store, tmp_path, timeout=60)
 
     assert 0 < given[0] < 60
+
+
+def test_leaves_left_in_the_export_directory_are_removed_off_the_loop(
+    data, store, tmp_path, monkeypatch
+):
+    _worker_reports(monkeypatch, lambda build: None)
+    on_the_loop = []
+    looked = closure.earlier_leaf
+
+    def looking(name):
+        on_the_loop.append(threading.current_thread() is threading.main_thread())
+        return looked(name)
+
+    monkeypatch.setattr(closure, "earlier_leaf", looking)
+
+    _one_box(data, store, tmp_path)
+
+    assert on_the_loop and not any(on_the_loop)
+    assert not list((tmp_path / "out").glob("leaf_*"))
 
 
 def test_a_report_that_says_a_leaf_sent_as_a_recipe_was_held_is_not_taken_as_said(

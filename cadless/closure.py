@@ -465,12 +465,19 @@ async def build_closure(
                 measured, error = await _stored(store, solids, out / leaf_file(n), leaf)
                 entries.append(_entry(leaf.key, False, measured, error))
     finally:
-        # Not the build's files: each leaf is stored, or named as not stored, and
-        # one numbered past the closure's leaves is none of them.
-        for name in os.listdir(out) if out.is_dir() else ():
-            if earlier_leaf(name):
-                (out / name).unlink(missing_ok=True)
+        await asyncio.to_thread(_remove_leaves, out)
     return replace(result, solids=entries, instances=list(resolved.instances))
+
+
+def _remove_leaves(out: Path) -> None:
+    """Remove every leaf file in ``out``; run off the loop, as there is one for each leaf built.
+
+    Not the build's files: each leaf is stored, or named as not stored, and one
+    numbered past the closure's leaves is none of them.
+    """
+    for name in os.listdir(out) if out.is_dir() else ():
+        if earlier_leaf(name):
+            (out / name).unlink(missing_ok=True)
 
 
 def _reported(
