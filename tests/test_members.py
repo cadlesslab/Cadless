@@ -78,11 +78,19 @@ def test_each_member_is_a_row_named_by_its_place():
     assert {row.parent for row in built.rows} == {node.key for node in built.nodes}
 
 
-def test_a_group_is_placed_where_its_parent_is():
-    built = build_nodes(_CAR, [BODY, WHEEL])
+def test_a_group_is_placed_at_no_pose_wherever_the_build_s_first_part_is():
+    parts = [
+        placing("body", 0, at=(-2.0, -4.0, -1.0)),
+        placing("wheel", 1, ("axle",), (0,), at=(0.0, 5.0, 0.0)),
+    ]
 
-    car = built.nodes[1].key
-    assert [row.pose for row in built.rows if row.parent == car][1] == (0, 0, 0, 0, 0, 0, 1)
+    built = build_nodes(parts, [BODY, WHEEL])
+
+    root = built.nodes[-1].key
+    assert [row.pose for row in built.rows if row.parent == root] == [
+        (-2.0, -4.0, -1.0, 0.0, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+    ]
 
 
 def test_a_build_with_no_groups_holds_its_parts_itself():
