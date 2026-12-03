@@ -803,3 +803,253 @@ def test_a_start_sweeps_what_a_put_left_once_it_is_old_enough(store, solids):
 
     assert not old.exists()
     assert fresh.exists()
+
+
+# ---- a build of several parts -------------------------------------------------
+
+_UNTURNED = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _placing(name, solid, path=(), ids=(), at=(0.0, 0.0, 0.0)):
+    location = list(_UNTURNED)
+    location[3], location[7], location[11] = at
+    return {
+        "name": name,
+        "path": list(path),
+        "group_ids": list(ids),
+        "color": None,
+        "solid": solid,
+        "location": location,
+    }
+
+
+#: A body, and an axle holding one wheel twice.
+_CAR = [
+    _placing("body", 0),
+    _placing("wheel", 1, ("axle",), (0,), at=(0.0, 5.0, 0.0)),
+    _placing("wheel", 1, ("axle",), (0,), at=(0.0, -5.0, 0.0)),
+]
+_SOLIDS = (b"body", b"wheel")
+
+
+def _sources(tmp_path, solids=_SOLIDS) -> list[Path]:
+    return [_run(tmp_path / f"part{n}", {"solid.brep": data}) for n, data in enumerate(solids)]
+
+
+def _part_keys(solids) -> list[str]:
+    from cadless.item_key import part_key
+
+    return [part_key(_key(solids), n) for n in range(len(_SOLIDS))]
+
+
+def _tree_kept(store, solids, version, sources, owner=A):
+    made, _ = solids
+    return asyncio.run(
+        store.keep_version_tree(
+            version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=owner
+        )
+    )
+
+
+async def _rows(store, sql, *args):
+    async with aiosqlite.connect(store.db_path) as db:
+        return [tuple(row) for row in await (await db.execute(sql, args)).fetchall()]
+
+
+def test_a_kept_build_of_several_parts_is_its_version_s_root(store, solids, tmp_path):
+    from cadless.members import build_nodes
+
+    version = _version(store, A)
+
+    root = _tree_kept(store, solids, version, _sources(tmp_path))
+
+    assert root == build_nodes(_CAR, _part_keys(solids)).root
+    assert _read(store, version.id).root_key == root
+
+
+def test_each_distinct_solid_of_a_build_is_a_solid_node_of_its_own(store, solids, tmp_path):
+    made, measured = solids
+    version = _version(store, A)
+
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    for number, key in enumerate(_part_keys(solids)):
+        node = asyncio.run(store.get_node(key))
+        assert (node.kind, node.doc["part"]) == ("solid", number)
+        assert made.entry(key) is not None
+    assert sorted(measured) == sorted(_SOLIDS)
+
+
+def test_every_node_of_a_kept_build_is_held_by_its_version(store, solids, tmp_path):
+    from cadless.members import build_nodes
+
+    version = _version(store, A)
+
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    built = build_nodes(_CAR, _part_keys(solids))
+    every = [*_part_keys(solids), *(node.key for node in built.nodes)]
+    held = asyncio.run(
+        _rows(store, "SELECT key FROM node_owners WHERE owner = ?", f"version:{version.id}")
+    )
+    assert sorted(key for (key,) in held) == sorted(every)
+
+
+def test_a_kept_build_s_members_are_its_rows(store, solids, tmp_path):
+    from cadless.members import build_nodes
+
+    version = _version(store, A)
+
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    built = build_nodes(_CAR, _part_keys(solids))
+    rows = asyncio.run(
+        _rows(store, "SELECT parent_key, name, child_key, placement_json FROM node_members")
+    )
+    assert sorted(rows) == sorted(
+        (row.parent, row.name, row.child, json.dumps(list(row.pose))) for row in built.rows
+    )
+    kinds = asyncio.run(_rows(store, "SELECT kind, COUNT(*) FROM nodes GROUP BY kind"))
+    assert sorted(kinds) == [("members", 2), ("solid", 2)]
+
+
+def test_another_owner_s_build_is_refused_before_anything_is_stored(store, solids, tmp_path):
+    made, measured = solids
+    version = _version(store, A)
+
+    with pytest.raises(LookupError):
+        _tree_kept(store, solids, version, _sources(tmp_path), owner=B)
+
+    assert measured == []
+    assert _read(store, version.id).root_key is None
+
+
+def _refusing(solids, monkeypatch, refused: bytes):
+    """Have the store refuse to measure ``refused``, as a solid that cannot be measured is."""
+    made, _ = solids
+    original = made.measure
+
+    def measure(solid, into):
+        if solid.read_bytes() == refused:
+            raise SolidRefused("cannot measure it")
+        return original(solid, into)
+
+    monkeypatch.setattr(made, "measure", measure)
+
+
+def _nothing_left(store, solids) -> bool:
+    made, _ = solids
+    nodes = asyncio.run(_rows(store, "SELECT key FROM nodes"))
+    return nodes == [] and all(made.entry(key) is None for key in _part_keys(solids))
+
+
+def test_a_part_refused_lets_go_of_the_parts_stored_before_it(store, solids, tmp_path, monkeypatch):
+    _refusing(solids, monkeypatch, b"wheel")
+    version = _version(store, A)
+
+    with pytest.raises(SolidRefused):
+        _tree_kept(store, solids, version, _sources(tmp_path))
+
+    assert _read(store, version.id).root_key is None
+    assert _nothing_left(store, solids)
+
+
+def test_a_part_another_version_holds_is_kept_when_a_build_fails(
+    store, solids, tmp_path, monkeypatch
+):
+    made, _ = solids
+    kept, failed = _version(store, A), _version(store, A)
+    _tree_kept(store, solids, kept, _sources(tmp_path / "kept"))
+    stored = solid_store.store_solid
+
+    async def deleting_after_the_last(*args, part=None, **kwargs):
+        done = await stored(*args, part=part, **kwargs)
+        if part == len(_SOLIDS) - 1:
+            await store.delete_project(failed.project_id)
+        return done
+
+    monkeypatch.setattr(solid_store, "store_solid", deleting_after_the_last)
+
+    with pytest.raises(LookupError):
+        _tree_kept(store, solids, failed, _sources(tmp_path / "failed"))
+
+    for key in _part_keys(solids):
+        assert asyncio.run(store.node_holders(key)) == [f"version:{kept.id}"]
+        assert made.entry(key) is not None
+
+
+def test_a_build_whose_version_goes_while_it_is_stored_records_nothing(
+    store, solids, tmp_path, monkeypatch
+):
+    version = _version(store, A)
+    stored = solid_store.store_solid
+
+    async def deleting_before_the_last(*args, part=None, **kwargs):
+        if part == len(_SOLIDS) - 1:
+            await store.delete_project(version.project_id)
+        return await stored(*args, part=part, **kwargs)
+
+    monkeypatch.setattr(solid_store, "store_solid", deleting_before_the_last)
+
+    with pytest.raises(LookupError):
+        _tree_kept(store, solids, version, _sources(tmp_path))
+
+    assert _nothing_left(store, solids)
+
+
+def _built_run(path: Path, kit=None, solids=_SOLIDS) -> Path:
+    files = {f"solid_{n}.brep": data for n, data in enumerate(solids)}
+    files["kit.json"] = json.dumps({"parts": _CAR if kit is None else kit}).encode()
+    return _run(path, files)
+
+
+def test_a_build_of_several_parts_is_kept_from_its_run(store, solids, tmp_path):
+    from cadless.members import build_nodes
+
+    version = _version(store, A)
+
+    root = _keep(store, version, _built_run(tmp_path / "r"))
+
+    assert root == build_nodes(_CAR, _part_keys(solids)).root
+
+
+def test_a_run_s_part_solids_are_moved_out_of_it(store, solids, tmp_path):
+    run = _built_run(tmp_path / "r")
+
+    _keep(store, _version(store, A), run)
+
+    assert sorted(p.name for p in run.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("kit", "solids_left"),
+    [
+        ([{"name": "body"}], _SOLIDS),
+        (_CAR, _SOLIDS[:1]),
+        (_CAR, (*_SOLIDS, b"one more")),
+    ],
+    ids=[
+        "a layout that is not one",
+        "a solid it places that was not left",
+        "a solid it places none of",
+    ],
+)
+def test_a_run_whose_layout_and_solids_disagree_keeps_nothing(
+    store, solids, tmp_path, kit, solids_left
+):
+    made, measured = solids
+    version = _version(store, A)
+
+    assert _keep(store, version, _built_run(tmp_path / "r", kit, solids_left)) is None
+
+    assert measured == []
+    assert asyncio.run(_rows(store, "SELECT key FROM nodes")) == []
+
+
+def test_deleting_a_project_retires_every_node_of_its_build(store, solids, tmp_path):
+    version = _version(store, A)
+    _keep(store, version, _built_run(tmp_path / "r"))
+
+    assert _delete(store, version.project_id)
+
+    assert _nothing_left(store, solids)
