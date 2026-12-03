@@ -25,6 +25,7 @@ Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -37,6 +38,9 @@ SENTINEL = "__VTRESULT__"
 
 #: The first argument that runs the child as a measurement of solids it is sent.
 MEASURE = "--measure"
+
+#: Where the parent names the most this run's files may hold in all, in bytes.
+RUN_BYTES = "CADLESS_CHILD_RUN_BYTES"
 
 # Where the result line goes: stdout, unless the program's entry point below has
 # kept stdout for it alone.
@@ -309,6 +313,90 @@ def _is_manifold(result) -> bool | None:
         return None
 
 
+class PastTheCap(Exception):
+    """A file, or a run's files in all, passed the cap its parent set."""
+
+
+class _Budget:
+    """What the parent's caps leave for the files a run has still to write, held as each is.
+
+    The hard limit on a file's size is read as one byte past the cap on one
+    file, and the cap on the run's files from :data:`RUN_BYTES`; either may be
+    absent. Before each block of writes the soft limit is lowered to one byte
+    past what the run's cap leaves, so no file passes it by more than that byte;
+    a block of several files can each reach it, and the run then fails as the
+    block ends. A file that reaches a limit was cut there, so it fails the
+    build, naming the cap it passed, whatever the writer made of the failed
+    write: some writers report it only as a file they could not write, and some
+    not at all.
+    """
+
+    def __init__(self) -> None:
+        try:
+            import resource  # noqa: PLC0415 - POSIX, as the limit is
+        except ImportError:
+            resource = None
+        self._resource = resource
+        named = os.environ.get(RUN_BYTES)
+        self.run = int(named) if named else None
+        self.left = self.run
+        hard = None if resource is None else self._hard()
+        self.file = None if hard is None or hard == resource.RLIM_INFINITY else hard - 1
+
+    def _hard(self) -> int:
+        return self._resource.getrlimit(self._resource.RLIMIT_FSIZE)[1]
+
+    @contextlib.contextmanager
+    def writing(self, *paths):
+        """Hold what is written inside the block to the caps, ``paths`` being every file it may write.
+
+        Raises :class:`PastTheCap` where one of them reached a limit, whether
+        the block failed for it or finished as if nothing was wrong. A glb's
+        writer writes its data beside it first, so that is the file a cap cuts,
+        and it is held with the glb.
+        """
+        glbs = [os.fspath(path) for path in paths if os.fspath(path).endswith(".glb")]
+        paths = [*paths, *(os.path.splitext(glb)[0] + ".bin.tmp" for glb in glbs)]
+        self._ahead()
+        try:
+            yield
+        except Exception:
+            self._spend(paths)
+            raise
+        self._spend(paths)
+
+    def _ahead(self) -> None:
+        """Lower the limit on the next file to what the run's cap leaves of it."""
+        if self.left is None or self._resource is None:
+            return
+        hard = self._hard()
+        soft = self.left + 1
+        if hard != self._resource.RLIM_INFINITY:
+            soft = min(soft, hard)
+        self._resource.setrlimit(self._resource.RLIMIT_FSIZE, (soft, hard))
+
+    def _spend(self, paths) -> None:
+        """Count those of ``paths`` that were written, raising :class:`PastTheCap` where one passed a cap."""
+        for path in paths:
+            try:
+                size = os.path.getsize(path)
+            except FileNotFoundError:
+                continue
+            if self.file is not None and size > self.file:
+                # The glTF writer's data is cut first, and is named for its glb.
+                shown = os.path.basename(path).replace(".bin.tmp", ".glb")
+                raise PastTheCap(f"{shown} passed the cap of {self.file} bytes on one file")
+            if self.left is not None:
+                self.left -= size
+                if self.left < 0:
+                    raise PastTheCap(f"the build's files passed the run's cap of {self.run} bytes")
+
+    def fits(self, size: int) -> bool:
+        """Whether a file of ``size`` bytes fits both caps as they stand."""
+        within_file = self.file is None or size <= self.file
+        return within_file and (self.left is None or size <= self.left)
+
+
 def _finish(
     result,
     *,
@@ -397,22 +485,26 @@ def _finish(
             # The solid a build of one part made, for the solid store, which
             # files it under the script's key: so it is the shape as the build
             # placed it, its placement baked in, and not scaled, since nothing
-            # in the key says what scale its exports were written at. Written
+            # in the key says what scale its exports were written at. Encoded
             # before any export, since meshing a shape keeps the mesh on it and
-            # it would be written with it, so its bytes would follow the kinds
+            # it would be encoded with it, so its bytes would follow the kinds
             # asked. Cleared first, as every file here is, so a build that
             # leaves none never leaves an earlier one's. Only a build that is
             # its one solid and nothing else: its part is the solid alone, so
             # one beside a face or an edge would stand for a build it is not.
+            # Written last, only where it fits what the files before it leave
+            # of the caps, as staging takes it: the solid is the store's alone,
+            # and a build that fits without it is not failed for it.
             solid_file = Path(export_dir) / SOLID_FILE
             if solid_file.is_symlink() or solid_file.exists():
                 solid_file.unlink()
+            solid = None
             if keeps_solid and len(tree.parts) == 1 and _one_solid_alone(result):
                 from cadless.assembly_tree import bake  # noqa: PLC0415 - lazy, as above
                 from cadless.solid_bytes import encode  # noqa: PLC0415 - lazy, as above
 
-                solid_file.parent.mkdir(parents=True, exist_ok=True)
-                solid_file.write_bytes(encode(bake(tree.parts[0].placed, 1.0)))
+                solid = encode(bake(tree.parts[0].placed, 1.0))
+            budget = _Budget()
             registry = exporters.EXPORTERS
             writers = registry if kinds is None else {kind: registry[kind] for kind in kinds}
             # A kind the caller did not ask for is cleared all the same: the
@@ -438,10 +530,11 @@ def _finish(
                 handed = parts
                 if prepared is not None and kind in exporters.MESHED_KINDS:
                     handed = prepared.meshed
-                paths = [
-                    export(part, export_dir, exporters.part_name(i, len(parts)))
-                    for i, part in enumerate(handed)
-                ]
+                paths = []
+                for i, part in enumerate(handed):
+                    name = exporters.part_name(i, len(parts))
+                    with budget.writing(Path(export_dir) / f"{name}.{kind}"):
+                        paths.append(export(part, export_dir, name))
                 # The scalar stays the first part. For a one-solid build that is
                 # the whole model, which is what every reader of it was written
                 # against; for an assembly it is a *fragment*, so anything that
@@ -462,13 +555,20 @@ def _finish(
             # would, rather than reporting a build of several parts with its
             # whole files missing and nothing said.
             if several:
-                whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
+                every = [Path(export_dir) / name for name in exporters.ASSEMBLY_FILES.values()]
+                with budget.writing(*every):
+                    whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
             # From the very part just measured and written as the glb, so the
             # meshes stored with a solid are of the solid its verdict is of.
             if levels:
-                summary["levels"] = exporters.export_levels(parts[0], export_dir)
+                with budget.writing(*(Path(export_dir) / name for name in LEVEL_FILES)):
+                    summary["levels"] = exporters.export_levels(parts[0], export_dir)
+            if solid is not None and budget.fits(len(solid)):
+                solid_file.parent.mkdir(parents=True, exist_ok=True)
+                with budget.writing(solid_file):
+                    solid_file.write_bytes(solid)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1

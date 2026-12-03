@@ -18,6 +18,7 @@ import os
 import stat
 import uuid
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from pathlib import Path
 
 from cadless.artifact_kinds import (
@@ -66,13 +67,20 @@ def build_file(name: str) -> bool:
     return number != stem and number.isascii() and number.isdigit() and number == str(int(number))
 
 
+#: What the glTF writer names the data it writes beside a file before the file.
+_GLTF_DATA = ".bin.tmp"
+
+
 def _earlier_build_file(name: str) -> bool:
     """Whether ``name`` is a file an earlier build left in a run directory.
 
     Wider than :func:`build_file` on purpose, matching what a build clears before
     it writes: any ``model_p*`` of a part kind, however it is numbered, so that
-    nothing an earlier run left can be read as this one's.
+    nothing an earlier run left can be read as this one's. The data the glTF
+    writer leaves beside a glb it did not finish is one, though never taken.
     """
+    if name.endswith(_GLTF_DATA):
+        return _earlier_build_file(name.removesuffix(_GLTF_DATA) + ".glb")
     if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, *LEVEL_FILES):
         return True
     if earlier_leaf(name):
@@ -226,7 +234,13 @@ def _chunks(reader, name: str, cap: int) -> Iterator[bytes]:
 
 
 def take_run(
-    run_dir: Path, dest: Path, *, cap: int, max_files: int, max_bytes: int
+    run_dir: Path,
+    dest: Path,
+    *,
+    cap: int,
+    max_files: int,
+    max_bytes: int,
+    leaves_only: bool = False,
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
 
@@ -253,6 +267,11 @@ def take_run(
     it. One that is not taken is left. The solid counts against ``max_files``;
     the leaves do not, since a closure has one for each solid it built, but more
     of them than a build may have parts refuse the run, as more files do.
+
+    ``leaves_only`` takes a closure's leaves and nothing else, and clears only
+    ``dest``'s earlier leaves: what a build that failed wrote is no build's
+    files, a STEP file a kill cut short among them, while each leaf a failed
+    closure built is whole, and is stored for itself.
     """
     held = hold(run_dir)
     try:
@@ -262,12 +281,12 @@ def take_run(
         with os.scandir(held) as entries:
             for entry in entries:
                 if entry.name == SOLID_FILE:
-                    solid = True
+                    solid = not leaves_only
                 elif leaf_number(entry.name) is not None:
                     leaves.append(entry.name)
                     if len(leaves) > MAX_PARTS:
                         raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
-                elif build_file(entry.name):
+                elif build_file(entry.name) and not leaves_only:
                     names.append(entry.name)
                     if len(names) > max_files:
                         raise StagingRefused(f"the build left files past the cap of {max_files}")
@@ -277,7 +296,7 @@ def take_run(
             raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
         dest.mkdir(parents=True, exist_ok=True)
         for earlier in os.listdir(dest):
-            if _earlier_build_file(earlier):
+            if earlier_leaf(earlier) if leaves_only else _earlier_build_file(earlier):
                 (dest / earlier).unlink()
         copied, kept = 0, []
         try:
@@ -318,6 +337,52 @@ def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
         logger.warning("%s could not be copied out of staging: %s", name, failed)
         return None
     return size
+
+
+def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
+    """Each file of a build's in ``directory``, with its inode, size and modification time.
+
+    Empty where there is no directory yet, or a file in its place, which a
+    child cannot write into and fails for. Raises :class:`OSError` where a
+    directory cannot be listed. A closure's leaves are left out, as the process
+    that ran the child writes them, after it.
+    """
+    if not directory:
+        return {}
+    found = {}
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not _earlier_build_file(entry.name) or earlier_leaf(entry.name):
+                    continue
+                with suppress(FileNotFoundError):
+                    seen = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(seen.st_mode):
+                        found[entry.name] = (seen.st_ino, seen.st_size, seen.st_mtime_ns)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    return found
+
+
+def remove_written_since(directory: str | None, before: dict[str, tuple[int, int, int]]) -> None:
+    """Remove each build file in ``directory`` that is new or changed since ``before`` was read.
+
+    For a build that failed: what it wrote is no build's files, a STEP file a
+    kill cut short among them, and whoever lists the directory would take them as
+    one. Only what it wrote: a directory is reused across runs, and what an
+    earlier one left that this one did not touch is that run's, not this one's.
+    """
+    try:
+        after = build_files_in(directory)
+    except OSError as unread:
+        logger.warning("what a build that failed wrote in %s was left: %s", directory, unread)
+        return
+    for name, mark in after.items():
+        if before.get(name) != mark:
+            try:
+                Path(directory, name).unlink(missing_ok=True)
+            except OSError as left:
+                logger.warning("%s, written by a build that failed, was left: %s", name, left)
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

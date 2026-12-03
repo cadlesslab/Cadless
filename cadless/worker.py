@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from cadless._worker_child import MEASURE, SENTINEL
+from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
@@ -36,7 +37,16 @@ from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.print_fit import _dimensions, _finite
-from cadless.staging import StagingRefused, hold, open_run, read_file, remove_run, take_run
+from cadless.staging import (
+    StagingRefused,
+    build_files_in,
+    hold,
+    open_run,
+    read_file,
+    remove_run,
+    remove_written_since,
+    take_run,
+)
 
 
 @dataclass
@@ -256,22 +266,61 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _limit_resources(cpu_secs: int):
-    """preexec_fn: cap CPU seconds in the child (POSIX).
+def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
+    """preexec_fn: cap CPU seconds in the child (POSIX), and the size of any one file it writes.
+
+    ``file_bytes`` is set as the hard limit too, so the child can lower it but
+    never raise it. Python ignores the signal a write past it sends, so the
+    write fails instead, and the child with it.
 
     Note: we deliberately do NOT set RLIMIT_AS. OCCT reserves a very large
     virtual address space, so an AS cap makes it thrash rather than fail cleanly.
-    Real *memory* limiting is enforced at the container level (cgroup mem_limit)
-    in the deployment epic; at the process level we rely on the CPU
-    rlimit plus the wall-clock timeout below.
+    Real *memory* limiting is enforced at the container level (cgroup mem_limit);
+    at the process level we rely on the CPU rlimit plus the caller's wall-clock
+    timeout.
     """
 
     def _apply():
         import resource
 
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs))
+        if file_bytes is not None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
 
     return _apply
+
+
+#: The signals a limit ends a child with. The CPU limit's soft limit is its hard
+#: one, at which the kernel kills; a soft limit below the hard one sends SIGXCPU.
+#: SIGKILL is also how a container's memory limit ends a process, which is not
+#: told from the CPU limit's kill here, so it too reads as running out of time.
+#: Off POSIX there are neither, nor the limits that send them.
+_LIMIT_SIGNALS = frozenset(
+    getattr(signal, name) for name in ("SIGKILL", "SIGXCPU") if hasattr(signal, name)
+)
+
+
+def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[str, bool]:
+    """What a child a signal ended, ``-returncode``, is reported as, and whether it ran out of time.
+
+    Only a limit's signal is a limit: read as one, a crash is repaired as a
+    script that took too long and refused as an import too large to rebuild.
+    A memory limit a process holds itself to is not among them. Past it an
+    allocation fails, and the kernel does not always survive that: it ends on
+    the signal of a crash, as it does on bytes it cannot read. Where
+    ``memory_limited``, which of the two it was cannot be told, and the report
+    says so.
+    """
+    number = -returncode
+    if number in _LIMIT_SIGNALS:
+        return "killed (resource limit)", True
+    try:
+        name = signal.Signals(number).name
+    except ValueError:
+        name = f"signal {number}"
+    if memory_limited:
+        return f"ended on {name}: a crash, or past its memory limit", False
+    return f"crashed ({name})", False
 
 
 # The interpreter settings a build's child keeps from this process's environment:
@@ -286,18 +335,19 @@ _KEPT_PYTHON_SETTINGS = frozenset(
         "PYTHONHOME",
         "PYTHONUSERBASE",
         "PYTHONNOUSERSITE",
-        "PYTHONDONTWRITEBYTECODE",
         "PYTHONPYCACHEPREFIX",
         "PYTHONSAFEPATH",
     }
 )
 
 
-def _child_environment() -> dict[str, str]:
+def _child_environment(run_bytes: int | None = None) -> dict[str, str]:
     """The environment a build's child runs in: this process's, less the settings
     that could change what a script does, with the string hash seed fixed at 0 and
     UTF-8 mode on, so the child reads the script and writes its report in UTF-8,
-    as this process writes and reads them, whatever the locale."""
+    as this process writes and reads them, whatever the locale. ``run_bytes`` is
+    the most the child's files may hold in all, named to it here rather than in
+    an argument, whose places the child's modes read by position."""
     env = {
         name: value
         for name, value in os.environ.items()
@@ -305,6 +355,14 @@ def _child_environment() -> dict[str, str]:
     }
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONUTF8"] = "1"
+    # The size limit holds every file the child writes, and Python writes its
+    # bytecode cache in one write it does not check, keeping a cut one as the
+    # module for every later import of it. What the child imports is already
+    # cached, or is compiled again.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop(RUN_BYTES, None)
+    if run_bytes is not None:
+        env[RUN_BYTES] = str(run_bytes)
     return env
 
 
@@ -372,16 +430,23 @@ def run_code(
         with open(code_file, "w", encoding="utf-8") as fh:
             fh.write(code)
 
-        return _held_to_its_order(
-            _run_child(
-                [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
-                wall=wall,
-                check=check,
-                kinds=kinds,
-                tmp=tmp,
-            ),
-            check,
+        try:
+            before = build_files_in(export_dir)
+        except OSError as unread:
+            # What the child wrote there could not be told from what it did
+            # not, so none of it could be removed were the build to fail.
+            return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
+        ran = _run_child(
+            [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
+            wall=wall,
+            check=check,
+            kinds=kinds,
+            tmp=tmp,
+            config=cfg,
         )
+        if not ran.ok:
+            remove_written_since(export_dir, before)
+        return _held_to_its_order(ran, check)
 
 
 def measure_solids(
@@ -520,23 +585,31 @@ def measure_locally(
         parts_file = os.path.join(tmp, "kit.json")
         with open(parts_file, "w", encoding="utf-8") as fh:
             json.dump(kit, fh)
-        return _held_to_its_order(
-            _run_child(
-                [
-                    MEASURE,
-                    parts_file,
-                    export_dir or "",
-                    str(scale),
-                    str(config.worker_measure_memory_bytes),
-                    "levels" if levels else "",
-                ],
-                wall=wall,
-                check=check,
-                kinds=kinds,
-                tmp=tmp,
-            ),
-            check,
+        try:
+            before = build_files_in(export_dir)
+        except OSError as unread:
+            # What the child wrote there could not be told from what it did
+            # not, so none of it could be removed were the build to fail.
+            return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
+        ran = _run_child(
+            [
+                MEASURE,
+                parts_file,
+                export_dir or "",
+                str(scale),
+                str(config.worker_measure_memory_bytes),
+                "levels" if levels else "",
+            ],
+            wall=wall,
+            check=check,
+            kinds=kinds,
+            tmp=tmp,
+            config=config,
+            memory_limited=True,
         )
+        if not ran.ok:
+            remove_written_since(export_dir, before)
+        return _held_to_its_order(ran, check)
 
 
 def build_items_locally(
@@ -599,7 +672,12 @@ def build_items_locally(
             made, ran_out = "the build's clock ran out before this leaf was reached", True
         else:
             made, timed_out = _build_leaf(
-                solid["recipe"], solid["params"], wall=left, room=room, settle=settle
+                solid["recipe"],
+                solid["params"],
+                wall=left,
+                room=room,
+                settle=settle,
+                config=config,
             )
             ran_out = ran_out or timed_out
         if isinstance(made, bytes):
@@ -661,6 +739,7 @@ def _build_leaf(
     wall: float,
     room: int,
     settle: Callable[[], None] | None = None,
+    config: Settings | None = None,
 ) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
 
@@ -669,7 +748,8 @@ def _build_leaf(
     a script is in a child of its own on the clock ``wall``, into a directory of
     its own that goes with it. The solid is the one the child leaves for the
     store: the part as the recipe placed it, unscaled, and only where the recipe
-    left exactly one. It is read as a build's files are taken -- without
+    left exactly one and it fit the caps on a build's files. It is read as a
+    build's files are taken -- without
     following a link, a plain file within ``room`` bytes -- and only once
     ``settle`` has stopped whatever the child left running, which could
     otherwise change it as it is read.
@@ -691,7 +771,12 @@ def _build_leaf(
         os.mkdir(out)
         try:
             ran = _run_child(
-                [code_file, out, "1.0", ""], wall=wall, check=None, kinds=_LEAF_KIND, tmp=tmp
+                [code_file, out, "1.0", ""],
+                wall=wall,
+                check=None,
+                kinds=_LEAF_KIND,
+                tmp=tmp,
+                config=config,
             )
         finally:
             if settle is not None:
@@ -700,7 +785,13 @@ def _build_leaf(
             return ran.error or "the leaf did not build", ran.timed_out
         try:
             if SOLID_FILE not in os.listdir(out):
-                return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+                if ran.part_count != 1:
+                    return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+                return (
+                    "a leaf leaves exactly one solid, within the caps on a build's files; "
+                    "this one left none it could keep",
+                    False,
+                )
             held = hold(Path(out))
             try:
                 return read_file(held, SOLID_FILE, max(room, 0)), False
@@ -713,12 +804,23 @@ def _build_leaf(
 
 
 def _run_child(
-    args: list[str], *, wall: float, check: CheckRequest | None, kinds, tmp: str
+    args: list[str],
+    *,
+    wall: float,
+    check: CheckRequest | None,
+    kinds,
+    tmp: str,
+    config: Settings | None = None,
+    memory_limited: bool = False,
 ) -> ExecResult:
     """Run the child with ``args`` on the clock ``wall``, under the limits every run has.
 
     The check request and the kinds asked for follow ``args`` wherever the
     child's mode reads them, and the request's file is written into ``tmp``.
+    Where there is a ``config``, its caps on one file and on a run's files hold
+    the child while it writes, rather than only once it has: what is checked
+    after is already on the disk. ``memory_limited`` says the child holds itself
+    to a memory limit, which changes what a signal that ended it says.
     """
     cpu = max(1, int(wall) + 1)  # CPU limit slightly above wall-clock
     cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
@@ -738,7 +840,10 @@ def _run_child(
         if check is None:
             cmd.append("")
         cmd.append(json.dumps(list(kinds)))
-    preexec = _limit_resources(cpu) if os.name == "posix" else None
+    # One byte past the cap, so that a file cut at the limit is told from one
+    # that fits it exactly.
+    file_bytes = None if config is None else config.worker_file_max_bytes + 1
+    preexec = _limit_resources(cpu, file_bytes) if os.name == "posix" else None
     try:
         proc = subprocess.run(
             cmd,
@@ -749,7 +854,7 @@ def _run_child(
             errors="replace",
             timeout=wall,
             preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
-            env=_child_environment(),
+            env=_child_environment(None if config is None else config.worker_run_max_bytes),
         )
     except subprocess.TimeoutExpired:
         return ExecResult(
@@ -757,19 +862,24 @@ def _run_child(
         )
 
     payload = _parse_payload(proc.stdout)
+    ended = (
+        ended_on_signal(proc.returncode, memory_limited=memory_limited)
+        if proc.returncode < 0
+        else None
+    )
     if payload is None:
+        if ended is not None:
+            return ExecResult(ok=False, error=ended[0], timed_out=ended[1])
         stderr = (proc.stderr or "").strip()[-500:]
-        killed = proc.returncode and proc.returncode < 0
-        msg = "killed (resource limit)" if killed else (stderr or "no result emitted")
-        return ExecResult(ok=False, error=msg, timed_out=killed)
+        return ExecResult(ok=False, error=stderr or "no result emitted")
     if payload.get("ok") is True and proc.returncode != 0:
         # The child exits 0 after reporting a success. One that did not end
         # cleanly after its line is no success, whatever the line says.
-        return ExecResult(
-            ok=False,
-            error=f"the build's process ended with code {proc.returncode} after reporting success",
-            timed_out=proc.returncode < 0,
-        )
+        if ended is None:
+            said = f"the build's process ended with code {proc.returncode} after reporting success"
+        else:
+            said = f"the build's process reported success, then ended: {ended[0]}"
+        return ExecResult(ok=False, error=said, timed_out=ended is not None and ended[1])
     return _read_result(payload, _repair_context_from_payload(payload))
 
 
@@ -1281,7 +1391,8 @@ def _taken(
     A reported path is kept only where it names a file in the build's own staging
     directory that was taken; it then names the copy. Every other path is
     dropped, a run with no directory keeping none, since whatever it names was
-    not copied and is not the api's to read.
+    not copied and is not the api's to read. A build that failed has only a
+    closure's leaves taken.
     """
     if run_dir is None:
         return replace(result, **dict.fromkeys(_FILE_FIELDS))
@@ -1293,6 +1404,7 @@ def _taken(
             cap=cfg.worker_file_max_bytes,
             max_files=_MOST_FILES,
             max_bytes=cfg.worker_run_max_bytes,
+            leaves_only=not result.ok,
         )
     except StagingRefused as refused:
         return ExecResult(ok=False, error=f"the build's files were refused: {refused}")

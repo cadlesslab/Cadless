@@ -178,6 +178,26 @@ class TestSlicing:
         assert not outcome.ok
         assert "nothing to slice" in outcome.detail
 
+    @pytest.mark.parametrize(
+        ("returncode", "said"),
+        [(-11, "crashed (SIGSEGV)"), (-9, "killed (resource limit)")],
+        ids=["a crash", "the CPU limit"],
+    )
+    def test_a_slicer_a_signal_ended_is_not_said_to_have_refused_the_model(
+        self, installed, monkeypatch, mesh, out, returncode, said
+    ):
+        # A slicer that crashed, or ran into the CPU limit it runs under, did
+        # not refuse the model: saying so sends the user to fix a model that
+        # may be fine.
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(argv, returncode, "", ""),
+        )
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert said in outcome.detail and "refused" not in outcome.detail
+
     def test_a_saved_profile_reaches_the_command(self, installed, monkeypatch, mesh, out):
         # The profile is a parameter, so the route can hand it the user's own
         # printer. Asserted on the argv rather than on the outcome, because the

@@ -43,7 +43,10 @@ Defense in depth, three layers, each catching what the previous one cannot:
    script reaches by attribute, and the gate cannot know which of a module's
    names hold other modules.
 2. **Process limits** — execution happens in a fresh subprocess
-   (`cadless/worker.py`) with a POSIX CPU rlimit and a wall-clock timeout.
+   (`cadless/worker.py`) with a POSIX CPU rlimit and a wall-clock timeout,
+   and a file-size limit one byte past `CADLESS_WORKER_FILE_MAX_BYTES`, which
+   the child lowers before each export to what `CADLESS_WORKER_RUN_MAX_BYTES`
+   leaves, so a build that writes too much fails as it writes.
    `RLIMIT_AS` is deliberately **not** set: OCCT reserves a very large
    virtual address range up front, so an address-space cap produces
    thrashing, not safety. A measurement of solids a caller sends
