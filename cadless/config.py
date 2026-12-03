@@ -222,6 +222,12 @@ class Settings(BaseSettings):
     # it likes, so without a bound one build could fill the data directory.
     worker_run_max_bytes: int = 1024 * 1024 * 1024
 
+    # The most solid bytes one measurement may send the worker. A request holds
+    # them several times over while it is read -- as base64, parsed, decoded --
+    # so this stays well inside the worker's memory: past it the worker would
+    # be killed for memory rather than refuse.
+    worker_measure_max_bytes: int = 64 * 1024 * 1024
+
     @property
     def worker_staging_root(self) -> Path:
         return self.worker_staging_dir or self.data_dir / "worker-staging"

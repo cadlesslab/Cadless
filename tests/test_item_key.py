@@ -1009,6 +1009,7 @@ _NOT_HASHED = {
     "print_fit": "reads the sizes a build reports",
     "staging": "moves the files a build wrote, or refuses them; a key names the solid",
     "artifact_kinds": "names the files a build writes; a key names the solid",
+    "solid_bytes": "decodes a stored solid to measure it again; a key names the solid",
 }
 
 

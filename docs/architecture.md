@@ -440,10 +440,6 @@ catalog content read-only.
   and no more files or bytes in all than the caps allow; anything else fails the
   build, and a path the reply names that was not taken is dropped. The catalog
   mount is separate and read-only at runtime.
-- The in-process path (`CADLESS_WORKER_URL` empty) runs the child as a
-  subprocess of the API, in the API's own container, with the whole data directory and the API's
-  environment, so it does not hold ADR-0011 rule 1. It is for local development
-  and tests.
 - The worker service runs one build at a time and, as a child subreaper, kills
   every process a build started before it answers, so nothing a build left
   running writes staging after its files are taken. Runs are kept apart by that
@@ -455,8 +451,16 @@ catalog content read-only.
   `unix:<path>` address. The worker image still listens on port 9000 by default,
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
+- The worker also takes `POST /measure`: solids sent as OCCT binary BREP
+  (`cadless.solid_bytes`) are measured and exported by the build child running
+  no code, behind `/run`'s guards; a body past `CADLESS_WORKER_MEASURE_MAX_BYTES`
+  is refused without reading the rest. `cadless.worker.measure_solids` sends
+  them, only to a worker, to measure again a verdict that is to be stored
+  (ADR-0011 rule 3); the caller writes the motion file from it and its meshes.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
-  An empty value intentionally selects the subprocess path used by tests.
+  Empty, it selects the path tests use: the child runs as a subprocess of the
+  API, in its container, with the whole data directory and its environment, so
+  it holds no part of ADR-0011 rule 1.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
   worker at once (one unless set, `0` for no cap). A `unix:` address is held to
   one whatever it says, in the one API process compose runs, and a second longer

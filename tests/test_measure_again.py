@@ -1,0 +1,301 @@
+"""A stored solid's verdict, measured again where no item script runs (ADR-0011 rule 3)."""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from build123d import Box, Pos
+from fastapi.testclient import TestClient
+
+import worker.service as service
+from cadless.config import Settings
+from cadless.solid_bytes import encode
+from cadless.staging import open_run
+from cadless.worker import measure_solids
+
+
+@pytest.fixture
+def staging(monkeypatch, tmp_path):
+    """The worker's staging root, with a clock long enough for the kernel to load."""
+    root = tmp_path / "staging"
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(root))
+    monkeypatch.setenv("CADLESS_EXEC_TIMEOUT_SECS", "120")
+    monkeypatch.setattr(service, "_stopped", None)
+    return root
+
+
+def _sent(*named):
+    return [
+        {"name": name, "brep": base64.b64encode(encode(solid)).decode("ascii")}
+        for name, solid in named
+    ]
+
+
+_BASE = Box(2, 2, 2).solids()[0]
+_LID = (Pos(1, 0, 0) * Box(2, 3, 4)).solids()[0]
+
+
+def _overlapping():
+    return _sent(("base", _BASE), ("lid", _LID))
+
+
+def _measure(staging, **body):
+    with TestClient(service.app) as client:
+        return client.post("/measure", json={"export_dir": str(open_run(staging)), **body})
+
+
+def _stl_bounds(path: Path) -> list[float]:
+    """The corners of a binary STL's mesh, as ``[x0, y0, z0, x1, y1, z1]``."""
+    data = path.read_bytes()
+    (count,) = np.frombuffer(data, dtype="<u4", count=1, offset=80)
+    triangles = np.frombuffer(
+        data,
+        dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]),
+        count=count,
+        offset=84,
+    )
+    points = triangles["v"].reshape(-1, 3)
+    return [*points.min(axis=0).tolist(), *points.max(axis=0).tolist()]
+
+
+def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
+    # The order is the certificate's: it says what is checked, never what holds.
+    reply = _measure(staging, parts=_overlapping(), check={"order": [0, 1]})
+
+    assert reply.status_code == 200
+    result = reply.json()
+    assert result["ok"], result["error"]
+    assert result["assembly"]["overlaps"], "the overlap the solids have is not in the verdict"
+    assert result["assembly"]["declared"]["outcome"] == "blocked"
+
+
+def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging):
+    # The solids arrive in millimetres; a build authored at ten to the
+    # millimetre reports its overlaps in its own units, and so does this.
+    mm = _measure(staging, parts=_overlapping(), scale=1.0).json()
+    its = _measure(staging, parts=_overlapping(), scale=10.0).json()
+    in_mm, in_its_units = mm["assembly"], its["assembly"]
+
+    assert its["bbox"] == pytest.approx([side / 10 for side in mm["bbox"]])
+    assert its["volume"] == pytest.approx(mm["volume"] / 1000)
+    assert in_mm["overlap_boxes"]
+    # Each is ``[i, j, x0, y0, z0, x1, y1, z1]``: the pair, then the corners.
+    assert [box[:2] for box in in_its_units["overlap_boxes"]] == [
+        box[:2] for box in in_mm["overlap_boxes"]
+    ]
+    assert [c for box in in_its_units["overlap_boxes"] for c in box[2:]] == pytest.approx(
+        [c / 10 for box in in_mm["overlap_boxes"] for c in box[2:]]
+    )
+
+
+def test_the_files_written_are_of_the_solids_measured(staging):
+    reply = _measure(staging, parts=_overlapping(), kinds=["stl"])
+
+    result = reply.json()
+    assert result["ok"], result["error"]
+    assert result["glb_path"] is None, "a kind not asked for was written"
+    written = sorted(Path(result["stl_path"]).parent.glob("model_p*.stl"))
+    assert [path.name for path in written] == ["model_p0.stl", "model_p1.stl"]
+    measured = result["assembly"]["part_bboxes"]
+    for path, solid, size in zip(written, (_BASE, _LID), measured, strict=True):
+        bounds = _stl_bounds(path)
+        box = solid.bounding_box()
+        # The mesh is of the solid sent, where it was sent, and of the size the
+        # verdict gives that part.
+        assert bounds == pytest.approx([*box.min, *box.max], abs=1e-3)
+        assert [
+            bounds[3] - bounds[0],
+            bounds[4] - bounds[1],
+            bounds[5] - bounds[2],
+        ] == pytest.approx(size, abs=1e-3)
+
+
+def test_each_part_keeps_the_name_it_was_sent_with(staging):
+    result = _measure(staging, parts=_overlapping(), kinds=["stl"]).json()
+
+    assert [part["name"] for part in result["parts"]] == ["base", "lid"]
+
+
+def test_bytes_that_are_no_solid_are_refused(staging):
+    sent = [{"name": "base", "brep": base64.b64encode(b"not a solid").decode("ascii")}]
+
+    result = _measure(staging, parts=sent).json()
+
+    assert not result["ok"] and "cannot be measured" in result["error"]
+
+
+def test_bytes_of_no_shape_at_all_are_refused(staging):
+    # The kernel reads them without complaint, and would crash on the shape it
+    # gives back: through the route, so a crash is a failed answer, not this run.
+    import io
+
+    from OCP.BinTools import BinTools
+    from OCP.TopoDS import TopoDS_Shape
+
+    stream = io.BytesIO()
+    BinTools.Write_s(TopoDS_Shape(), stream)
+    sent = [{"name": "base", "brep": base64.b64encode(stream.getvalue()).decode("ascii")}]
+
+    result = _measure(staging, parts=sent).json()
+
+    assert not result["ok"] and "nothing was read" in result["error"]
+
+
+def test_a_worker_named_in_the_worker_s_own_settings_does_not_stop_a_measurement(
+    staging, monkeypatch
+):
+    # The worker runs every job locally whatever its settings name, as a
+    # shared environment file may name one.
+    import cadless.worker as worker
+
+    monkeypatch.setattr(worker.settings, "worker_url", "unix:/run/cadless-worker/worker.sock")
+
+    result = _measure(staging, parts=_overlapping()).json()
+
+    assert result["ok"], result["error"]
+
+
+def test_a_measurement_is_not_made_while_a_build_is_running(staging):
+    assert service._ONE_BUILD.acquire(blocking=False)
+    try:
+        reply = _measure(staging, parts=_overlapping())
+    finally:
+        service._ONE_BUILD.release()
+
+    assert reply.status_code == 503
+    assert "another build" in reply.json()["detail"]
+
+
+def test_the_measuring_child_runs_no_script(tmp_path):
+    parts = tmp_path / "parts.json"
+    parts.write_text(json.dumps({"parts": _overlapping()}))
+    probe = (
+        "import sys\n"
+        "from cadless import _worker_child as child\n"
+        f"code = child.main(['child', child.MEASURE, {str(parts)!r}, '', '1.0', '60'])\n"
+        "print('RAN-SCRIPTS', 'cadless.script_runtime' in sys.modules, code)\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        cwd=Path(__file__).resolve().parents[1],
+    )
+
+    assert "RAN-SCRIPTS False 0" in run.stdout, run.stdout + run.stderr
+
+
+def test_solids_past_the_cap_are_refused_before_anything_is_sent(monkeypatch):
+    import urllib.request
+
+    asked = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: asked.append(a))
+    cfg = Settings(worker_url="http://worker:9000", worker_measure_max_bytes=100)
+
+    res = measure_solids([("base", encode(Box(1, 1, 1).solids()[0]))], config=cfg)
+
+    assert not res.ok and "past the cap of 100" in res.error
+    assert asked == []
+
+
+def _served(body: bytes, *, declared: int, piece: int) -> tuple[list[dict], int]:
+    """The app's reply to ``body`` arriving ``piece`` bytes at a time, as a server hands it on.
+
+    With how many pieces were read: ``declared`` is the length the request
+    states, whatever the body holds.
+    """
+    import asyncio
+
+    pieces = [body[at : at + piece] for at in range(0, len(body), piece)] or [b""]
+    read, replies = [], []
+
+    async def receive():
+        if len(read) == len(pieces):
+            return {"type": "http.disconnect"}
+        read.append(1)
+        return {
+            "type": "http.request",
+            "body": pieces[len(read) - 1],
+            "more_body": len(read) < len(pieces),
+        }
+
+    async def send(message):
+        replies.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/measure",
+        "raw_path": b"/measure",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"content-length", str(declared).encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("worker", 0),
+        "server": ("worker", 9000),
+    }
+    asyncio.run(service.app(scope, receive, send))
+    return replies, len(read)
+
+
+def test_a_body_past_the_cap_is_refused_whatever_length_it_declares(monkeypatch):
+    # A server may read a chunked body however short a length is declared
+    # beside it, so what counts is what is read.
+    monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "100")
+
+    replies, read = _served(b"A" * (2 * 1024 * 1024), declared=12, piece=65536)
+
+    assert replies[0]["status"] == 413
+    assert read < 32, "the body was read past the cap"
+
+
+def test_a_length_declared_past_the_cap_is_refused_with_nothing_read(monkeypatch):
+    monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "100")
+
+    replies, read = _served(b"A" * 4096, declared=4 * 1024 * 1024, piece=4096)
+
+    assert replies[0]["status"] == 413
+    assert read == 0
+
+
+def test_a_body_that_arrives_in_pieces_is_measured_whole(staging):
+    # A server hands a body of any size on in pieces; the route must see them
+    # all, in order, as one.
+    body = json.dumps({"export_dir": str(open_run(staging)), "parts": _overlapping()}).encode()
+
+    replies, read = _served(body, declared=len(body), piece=1024)
+
+    assert read > 1
+    assert replies[0]["status"] == 200
+    answer = json.loads(b"".join(m.get("body", b"") for m in replies[1:]))
+    assert answer["ok"], answer["error"]
+
+
+def test_the_worker_s_runner_will_not_measure_where_a_worker_is_named(monkeypatch):
+    # Where a worker is named this is the API, which never measures (rule 3).
+    import cadless.worker as worker
+
+    named = Settings(worker_url="unix:/run/cadless-worker/worker.sock")
+
+    with pytest.raises(RuntimeError, match="measure_solids"):
+        worker.measure_locally([], export_dir=None, scale=1.0, check=None, kinds=None, config=named)
+
+
+def test_with_no_worker_a_stored_solid_is_not_measured_beside_the_api():
+    res = measure_solids(
+        [("base", encode(Box(1, 1, 1).solids()[0]))], config=Settings(worker_url="")
+    )
+
+    assert not res.ok and res.unavailable
