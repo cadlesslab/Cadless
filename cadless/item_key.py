@@ -1,7 +1,8 @@
 """Item keys: one name for a part or an assembly, computed from what it is.
 
-A leaf (one solid built by a recipe) and an item with members are each named by
-a key computed from their content. Whatever builds or checks keys is meant to call
+A leaf (one solid built by a recipe), one of the distinct solids of a recipe that
+builds several, and an item with members are each named by a key computed from
+their content. Whatever builds or checks keys is meant to call
 this module rather than a copy of its rules, so the same input gives the same key
 everywhere; the vectors shipped beside this file pin the rules.
 
@@ -239,6 +240,10 @@ def canonical_pose(pose: Sequence[float]) -> tuple[float, ...]:
     """
     numbers = _finite_numbers(pose, 7, "pose", "a pose is seven numbers (x, y, z, qx, qy, qz, qw)")
     translation, quaternion = numbers[:3], numbers[3:]
+    # A part past two is of no quaternion near unit length, and squared and
+    # summed it could pass what a double holds.
+    if any(abs(v) > 2.0 for v in quaternion):
+        raise ItemKeyError(f"pose {_shown(pose)} has a quaternion far from unit length")
     # fsum is exactly rounded, so the length is the same on every interpreter.
     length = math.sqrt(math.fsum(v * v for v in quaternion))
     on_grid = all(v == round(v, _POSE_DECIMALS) for v in quaternion)
@@ -809,13 +814,18 @@ def location_pose(location: Sequence[float]) -> tuple[float, ...]:
     turn it is near.
 
     Raises ``ItemKeyError`` unless ``location`` is twelve finite numbers whose
-    turn's rows are each within 1e-6 of unit length and of right angles to the
-    others, and do not mirror: anything else scales, shears or mirrors what it
-    places, which no pose can.
+    turn's rows each have a product with itself within 1e-6 of one and with each
+    other row within 1e-6 of nought, and do not mirror: anything else scales,
+    shears or mirrors what it places, which no pose can.
     """
     numbers = _finite_numbers(location, 12, "location", "a location is twelve numbers")
     rows = [numbers[0:3], numbers[4:7], numbers[8:11]]
     move = (numbers[3], numbers[7], numbers[11])
+    # Past two, a row is of no turn, and its products could pass what a double holds.
+    if any(abs(v) > 2.0 for row in rows for v in row):
+        raise ItemKeyError(
+            f"location {_shown(location)} does more than turn and move what it places"
+        )
     for i in range(3):
         for j in range(i, 3):
             product = math.fsum(rows[i][k] * rows[j][k] for k in range(3))
@@ -832,21 +842,20 @@ def location_pose(location: Sequence[float]) -> tuple[float, ...]:
 
 
 def _turn_of(rows: list[list[float]]) -> tuple[float, float, float, float]:
-    # The quaternion (x, y, z, w) of a turn's rows, taken from its largest
-    # diagonal term so that nothing is divided by a number near zero.
+    # The quaternion (x, y, z, w) of a turn's rows, not yet unit length: read off
+    # the largest of the three diagonal terms and the trace, the earlier of them
+    # in that order on a tie, so that its largest part is never the difference
+    # of two numbers near each other.
     (a, b, c), (d, e, f), (g, h, i) = rows
     trace = a + e + i
-    if trace > 0:
-        s = math.sqrt(trace + 1.0) * 2
-        return ((h - f) / s, (c - g) / s, (d - b) / s, s / 4)
-    if a > e and a > i:
-        s = math.sqrt(1.0 + a - e - i) * 2
-        return (s / 4, (b + d) / s, (c + g) / s, (h - f) / s)
-    if e > i:
-        s = math.sqrt(1.0 + e - a - i) * 2
-        return ((b + d) / s, s / 4, (f + h) / s, (c - g) / s)
-    s = math.sqrt(1.0 + i - a - e) * 2
-    return ((c + g) / s, (f + h) / s, s / 4, (d - b) / s)
+    largest = max(a, e, i, trace)
+    if a == largest:
+        return (1.0 - trace + 2 * a, d + b, g + c, h - f)
+    if e == largest:
+        return (b + d, 1.0 - trace + 2 * e, h + f, c - g)
+    if i == largest:
+        return (c + g, f + h, 1.0 - trace + 2 * i, d - b)
+    return (h - f, c - g, d - b, 1.0 + trace)
 
 
 @_refused_when_too_deep
