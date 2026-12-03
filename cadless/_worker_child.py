@@ -211,29 +211,21 @@ def _summarise(result) -> dict:
     }
 
 
-def _part_count(result) -> int | None:
-    """Number of disjoint solids in the result, or None if it can't be counted."""
-    try:
-        return len(result.solids())
-    except Exception:  # noqa: BLE001 - metric is best-effort; None -> skipped
-        return None
+def _part_count(result) -> int:
+    """Number of disjoint solids in the result."""
+    return len(result.solids())
 
 
 def _read_tree(result, scale: float):
-    """The build read as a tree of named parts, or ``None`` if its solids cannot be read.
+    """The build read as a tree of named parts.
 
-    A shape whose solids cannot be read is exported whole for the same reason
-    ``_part_count`` returns ``None`` there: the fallback is the old behaviour,
-    not a failure. Nothing after that is caught here: a part that cannot be
-    baked or scaled fails the build as a post-process error, as a result that
-    cannot be scaled does.
+    A shape whose solids cannot be read never reaches here: its volume, read
+    from them first, fails the build as a post-process error. Nothing is caught
+    here either: a part that cannot be baked or scaled fails the build the same
+    way, as a result that cannot be scaled does.
     """
     from cadless.assembly_tree import build_tree  # noqa: PLC0415 - lazy, as the exporters are
 
-    try:
-        result.solids()
-    except Exception:  # noqa: BLE001 - unsplittable shapes export whole, as before
-        return None
     return build_tree(result, scale)
 
 
@@ -257,7 +249,7 @@ def _parts_to_export(result, tree, scale: float) -> list:
     written from the same parts as the export meshed them, a list beside this
     one in the same order.
     """
-    if tree is None or len(tree.parts) < 2:
+    if len(tree.parts) < 2:
         return [result if scale == 1.0 else result.scale(scale, about=(0, 0, 0))]
     return [part.solid for part in tree.parts]
 
@@ -340,7 +332,7 @@ def _finish(
         # world origin after its placement is baked in, as is a whole exported
         # as it stands.
         tree = _read_tree(result, export_scale)
-        summary["parts"] = tree.as_payload()["parts"] if tree is not None else None
+        summary["parts"] = tree.as_payload()["parts"]
         parts = _parts_to_export(result, tree, export_scale)
         # A request asks for the measurement, whatever the flag says. A build of
         # one part has no relation to measure and is left alone, unless an order
@@ -367,7 +359,7 @@ def _finish(
                 asked["probe_budget"] = request.probe_budget
             # The names the tree gave, so what the measurement could not
             # establish is worded as everything else a reader is shown.
-            names = [part.name for part in tree.parts] if tree is not None else None
+            names = [part.name for part in tree.parts]
             summary["assembly"] = asdict(
                 measure_assembly(
                     parts, time_budget=budget, names=names, scale=measure_scale, **asked
@@ -393,7 +385,7 @@ def _finish(
             # run writes, and a solid that cannot be meshed fails the build with
             # no file of it written. The tree's own parts are left bare: they are
             # what was measured, and what every other kind is written from.
-            several = tree is not None and len(tree.parts) > 1
+            several = len(tree.parts) > 1
             prepared = None
             if several:
                 reads_a_mesh = any(kind in exporters.MESHED_KINDS for kind in writers)
