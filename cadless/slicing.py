@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
-from cadless.worker import _limit_resources
+from cadless.worker import _limit_resources, ended_on_signal
 
 #: Names the binary goes by. Debian ships ``prusa-slicer``; the upstream builds
 #: and the macOS bundle use the capitalised form.
@@ -378,6 +378,14 @@ def slice_mesh(
 
     if done.returncode != 0:
         _discard(part_path)
+        if done.returncode < 0:
+            # A slicer a signal ended did not refuse the model: it crashed, or
+            # ran into the CPU limit it runs under, and the model may be fine.
+            said, _ = ended_on_signal(done.returncode)
+            words = _what_it_said(done)
+            return SliceOutcome(
+                False, f"The slicer stopped: {said}" + (f": {words}" if words else "")
+            )
         # The slicer's own words are the useful part -- it is the thing that
         # knows the model is too tall or the mesh is not manifold.
         tail = _what_it_said(done) or f"exit code {done.returncode}"

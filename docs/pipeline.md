@@ -150,7 +150,10 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
                timeout=wall, preexec_fn=_limit_resources(cpu))
 ```
 
-- `_limit_resources` sets POSIX `RLIMIT_CPU`; the wall-clock timeout is
+- `_limit_resources` sets POSIX `RLIMIT_CPU`, and `RLIMIT_FSIZE` one byte past
+  `CADLESS_WORKER_FILE_MAX_BYTES`; the child lowers the latter before each file
+  to what `CADLESS_WORKER_RUN_MAX_BYTES` leaves, so a build that writes too much
+  fails as it writes rather than once it has. The wall-clock timeout is
   `settings.exec_timeout_secs` (default 30 s) and also drives the CPU limit. A
   build on a turn that asked for an assembly (`run_code(assembly_turn=True)`,
   which the pipeline sets whenever it builds against an assembly spec) runs on

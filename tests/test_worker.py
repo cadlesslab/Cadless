@@ -3,6 +3,7 @@ import the OCCT kernel."""
 
 import json
 import math
+import os
 import subprocess
 import sys
 import types
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from cadless import worker
-from cadless._worker_child import SENTINEL
+from cadless._worker_child import RUN_BYTES, SENTINEL
 from cadless.config import Settings
 from cadless.worker import run_code
 
@@ -623,9 +624,13 @@ def test_a_result_that_is_not_an_object_is_a_failed_build(monkeypatch, line):
     assert res.error
 
 
-@pytest.mark.parametrize("returncode", [1, -9], ids=["an error", "a signal"])
+@pytest.mark.parametrize(
+    ("returncode", "timed_out"),
+    [(1, False), (-9, True), (-11, False)],
+    ids=["an error", "the clock's kill", "a crash"],
+)
 def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
-    monkeypatch, returncode
+    monkeypatch, returncode, timed_out
 ):
     # A child that reported success exits 0. One that did not finish cleanly
     # after its line is no success, whatever the line says; one a signal ended
@@ -634,7 +639,168 @@ def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
 
     res = run_code("result = 1\n")
 
-    assert (res.ok, res.timed_out) == (False, returncode < 0)
+    assert (res.ok, res.timed_out) == (False, timed_out)
+
+
+def _dying(monkeypatch, returncode: int, *, writes=(), line: str = "", at: int = 4) -> None:
+    """Have the next child write ``writes`` into its export directory, then end with ``returncode``.
+
+    ``at`` is where the child's arguments name that directory: a build's is the
+    fifth, after the script; a measurement's the sixth, after its mode and kit.
+    """
+
+    def run(cmd, **kwargs):
+        for name in writes:
+            (Path(cmd[at]) / name).write_bytes(b"half written")
+        return subprocess.CompletedProcess(cmd, returncode, stdout=line, stderr="")
+
+    stand_in = types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+    monkeypatch.setattr(worker, "subprocess", stand_in)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "said", "timed_out"),
+    [
+        (-9, "killed (resource limit)", True),
+        (-24, "killed (resource limit)", True),
+        (-11, "crashed (SIGSEGV)", False),
+        (-6, "crashed (SIGABRT)", False),
+    ],
+    ids=["SIGKILL", "SIGXCPU", "SIGSEGV", "SIGABRT"],
+)
+def test_a_build_that_died_on_a_signal_is_read_by_the_signal(
+    monkeypatch, returncode, said, timed_out
+):
+    # Only the signals a limit sends are a limit: the clock's own kill, or the
+    # CPU limit. A crash is not a timeout, or a step that crashed is refused as
+    # one too large to rebuild and a repair is told it ran out of time.
+    _dying(monkeypatch, returncode)
+
+    res = run_code("result = 1\n")
+
+    assert (res.ok, res.error, res.timed_out) == (False, said, timed_out)
+
+
+def test_a_measurement_that_died_on_a_crash_s_signal_says_it_may_be_its_memory_limit(
+    monkeypatch, tmp_path
+):
+    # Past its memory limit a measurement's kernel ends on SIGSEGV, as it does
+    # on bytes it cannot read: which of the two it was cannot be told apart.
+    _dying(monkeypatch, -11, at=5)
+
+    res = worker.measure_locally(
+        {"name": "", "solids": [], "parts": []},
+        export_dir=str(tmp_path),
+        scale=1.0,
+        check=None,
+        kinds=None,
+        config=Settings(worker_url=""),
+    )
+
+    assert (res.ok, res.timed_out) == (False, False)
+    assert "SIGSEGV" in res.error and "memory limit" in res.error
+
+
+_FAILED = f"{SENTINEL} " + json.dumps({"ok": False, "error": "post-process: the disk is full"})
+
+
+@pytest.mark.parametrize(
+    ("returncode", "line"), [(1, _FAILED), (-11, "")], ids=["a failure", "a crash"]
+)
+def test_a_build_that_failed_leaves_none_of_the_files_it_wrote(
+    monkeypatch, tmp_path, returncode, line
+):
+    # A file the build wrote before it failed is no file of a build: one that
+    # lists the directory would take a truncated step as the build's. What an
+    # earlier build left that this one did not touch is not this one's to clear.
+    (tmp_path / "model.stl").write_bytes(b"an earlier build's")
+    (tmp_path / "model.glb").write_bytes(b"an earlier build's")
+    _dying(monkeypatch, returncode, writes=["model.step", "model.glb"], line=line)
+
+    res = run_code("result = 1\n", export_dir=str(tmp_path))
+
+    assert not res.ok
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["model.stl"]
+    assert (tmp_path / "model.stl").read_bytes() == b"an earlier build's"
+
+
+def test_a_measurement_that_failed_leaves_none_of_the_files_it_wrote(monkeypatch, tmp_path):
+    _dying(monkeypatch, -11, writes=["model.glb", "assembly.step"], at=5)
+
+    res = worker.measure_locally(
+        {"name": "", "solids": [], "parts": []},
+        export_dir=str(tmp_path),
+        scale=1.0,
+        check=None,
+        kinds=None,
+        config=Settings(worker_url=""),
+    )
+
+    assert not res.ok and list(tmp_path.iterdir()) == []
+
+
+_BOX = "from build123d import *\nresult = Box(10, 20, 30)\n"
+
+
+def test_a_build_whose_files_pass_the_run_s_cap_fails_and_leaves_none(tmp_path):
+    cfg = Settings(worker_url="", worker_run_max_bytes=2048)
+
+    res = run_code(_BOX, export_dir=str(tmp_path), config=cfg, kinds=["step", "stl"])
+
+    assert not res.ok and "2048" in res.error
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_file_past_the_cap_on_one_file_fails_the_build_and_is_left_nowhere(tmp_path):
+    cfg = Settings(worker_url="", worker_file_max_bytes=2048)
+
+    res = run_code(_BOX, export_dir=str(tmp_path), config=cfg, kinds=["step"])
+
+    assert not res.ok
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_child_s_write_stops_a_byte_past_what_the_run_s_cap_leaves(tmp_path):
+    # Checked once written, a file past the cap is already on the disk: the
+    # limit holds the write itself, so no more than a byte past it is written.
+    probe = (
+        "import sys\n"
+        "from cadless._worker_child import PastTheCap, _Budget\n"
+        "budget = _Budget()\n"
+        "try:\n"
+        "    with budget.writing(sys.argv[1]), open(sys.argv[1], 'wb') as out:\n"
+        "        out.write(b'x' * 1_000_000)\n"
+        "except PastTheCap as cut:\n"
+        "    print(cut)\n"
+    )
+    out = tmp_path / "model.step"
+
+    ran = subprocess.run(
+        [sys.executable, "-c", probe, str(out)],
+        env={**os.environ, RUN_BYTES: "100"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "cap of 100 bytes" in ran.stdout
+    assert out.stat().st_size == 101
+
+
+def test_a_solid_past_what_the_run_s_cap_leaves_is_not_written_and_the_build_stands(tmp_path):
+    whole = tmp_path / "whole"
+    assert run_code(_BOX, export_dir=str(whole), kinds=["step"]).ok
+    files = sum(p.stat().st_size for p in whole.iterdir() if p.name != "solid.brep")
+    solid = (whole / "solid.brep").stat().st_size
+    cut = tmp_path / "cut"
+    cfg = Settings(worker_url="", worker_run_max_bytes=files + solid - 1)
+
+    res = run_code(_BOX, export_dir=str(cut), config=cfg, kinds=["step"])
+
+    # As staging takes it: the solid is for the store alone, and a build that
+    # fits without it is not failed for it.
+    assert res.ok and (cut / "model.step").exists()
+    assert not (cut / "solid.brep").exists()
 
 
 @pytest.mark.parametrize(

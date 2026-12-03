@@ -188,6 +188,13 @@ distinct leaf by key, and `instances`, each place one is put; both are `None`
 for any other build. A measurement asked for levels fills `levels`, `None`
 otherwise.
 
+`timed_out` is set only where a limit ended the run: the clock, or the CPU
+limit's kill. A child that ended on any other signal crashed, and its error
+names the signal; a measurement holds itself to a memory limit, past which the
+kernel can end on a crash's signal, so there the error says it may have been
+that limit. A run that failed leaves none of the files it wrote, save the
+leaves of a closure, each of which is whole and stored for itself.
+
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
 
@@ -216,8 +223,9 @@ crosses a process boundary as JSON. Three constraints follow from that:
    its field holds reads as not measured, and a success without a volume and box
    it can read is a failed build — as is a success from a child that did not
    exit cleanly.
-2. **A build runs under `RLIMIT_CPU` alone, and the absent address-space cap is
-   deliberate** — see [ADR-0003](../adr/0003-three-layer-sandbox.md). Do not
+2. **A build runs under `RLIMIT_CPU` and a cap on each file it writes, and the
+   absent address-space cap is deliberate** — see
+   [ADR-0003](../adr/0003-three-layer-sandbox.md). Do not
    "fix" it by adding `RLIMIT_AS`; a build's memory is bounded at the container
    level instead. A measurement (below) also holds itself to a data limit, set
    in the child once the kernel is loaded and its threads started; keep that

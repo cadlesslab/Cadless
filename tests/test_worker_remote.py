@@ -613,6 +613,42 @@ def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
     assert res.solids == leaves
 
 
+def test_a_failed_build_s_files_are_not_taken_and_the_run_directory_is_left(monkeypatch, tmp_path):
+    # What a build wrote before it failed -- a step cut short by a kill -- is
+    # no file of a build, and an earlier build's files are not cleared for it.
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "model.stl").write_bytes(b"an earlier build's")
+    _worker_writing(
+        monkeypatch,
+        {"step_path": ("model.step", b"half"), "stl_path": ("model.stl", b"half")},
+        reply={"ok": False, "error": "post-process: the disk is full"},
+    )
+
+    res = run_code("result = 1", export_dir=str(run_dir), config=_remote())
+
+    assert not res.ok
+    assert sorted(p.name for p in run_dir.iterdir()) == ["model.stl"]
+    assert (run_dir / "model.stl").read_bytes() == b"an earlier build's"
+
+
+def test_a_failed_closure_s_built_leaves_are_still_taken(monkeypatch, tmp_path):
+    # A closure fails where one leaf fails, and every leaf it did build is
+    # still stored: those leaves are what the failed reply is for. An earlier
+    # run's leaf is cleared all the same, or it would be read as this one's.
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "leaf_1.brep").write_bytes(b"an earlier run's")
+    _worker_writing(
+        monkeypatch,
+        {"leaf": ("leaf_0.brep", b"brep"), "glb_path": ("model.glb", b"half")},
+        reply={"ok": False, "solids": [{"key": "a" * 64, "hit": False, "error": None}]},
+    )
+
+    _closure(tmp_path)
+
+    assert sorted(p.name for p in (tmp_path / "run").iterdir()) == ["leaf_0.brep"]
+
+
 def test_what_a_worker_says_of_a_leaf_is_cut_short(monkeypatch, tmp_path):
     said = {"key": "a" * 64, "hit": False, "error": "x" * 100_000}
     _worker_writing(monkeypatch, {}, reply={"ok": False, "solids": [said]})

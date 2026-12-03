@@ -538,7 +538,9 @@ def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_w
 
     peak_kib, error = _run_python(probe).split("PEAK ")[1].split(maxsplit=1)
 
-    assert "resource limit" in error or "more memory" in error, error
+    # Past its limit the kernel either says it wants more memory or ends on a
+    # crash's signal, which is then read as possibly the limit.
+    assert "memory limit" in error or "more memory" in error, error
     assert int(peak_kib) * 1024 < 2**26 * 24 * 3 // 4, "the kernel took what the bytes asked"
 
 
