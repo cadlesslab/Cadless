@@ -182,9 +182,9 @@ class _Prepared:
     ``digest`` is of this build's solid, copied or not. ``incoming`` and
     ``claim`` are the copy, under ``.incoming/``, and the lock that keeps a
     sweep from it, until :meth:`unclaim` or :meth:`release` lets both go;
-    ``None`` where nothing was copied. Kept across a put that finds the entry under its key damaged and
-    the swap that replaces it, so the copy is made and measured once, before the
-    swap's transaction.
+    ``None`` where nothing was copied. Kept across a put that finds the entry
+    under its key damaged and the swap that replaces it, so the copy is made and
+    measured once, before the swap's transaction.
     """
 
     key: str
@@ -384,7 +384,8 @@ class SolidStore:
         :class:`SolidRefused` where ``source`` holds no solid, where its way
         passes through the worker's staging or cannot be resolved, where it or a
         file in it is anything but what a build writes, where the solid does not
-        measure, or where the store's root no longer resolves where it did;
+        measure, where the sound entry it found under the key is retired before
+        it is done, or where the store's root no longer resolves where it did;
         :class:`EntryDamaged`, one of those, where the entry already stored under
         the key is damaged -- its record gone, a directory, a link, unparsable,
         naming another key, a file an entry does not hold or no solid, or no
@@ -411,7 +412,8 @@ class SolidStore:
         the store's own copy is made under ``.incoming``, measured, and its
         record written, all under the copy's own claim, so the key's lock --
         which every key sharing its prefix waits on -- is never held while the
-        worker measures. The caller lets the copy go, with :meth:`_Prepared.release`.
+        worker measures. The caller lets the copy go: with :meth:`_Prepared.release`,
+        or with :meth:`_Prepared.unclaim` and then by removing what it returns.
         """
         self._writable()
         if self._sound(key):
@@ -435,7 +437,9 @@ class SolidStore:
         entry that stood all along, gives way to it, and its record is what is
         returned, whichever put returns it. Raises :class:`EntryDamaged` where
         the one there is damaged, recording in ``prepared`` the entry found, for
-        :meth:`_swap`.
+        :meth:`_swap`; and :class:`SolidRefused` where the sound entry the put
+        was made ready against has been retired since, as nothing was copied to
+        take its place.
         """
         key, final = prepared.key, self._dir(prepared.key)
         if prepared.incoming is not None:
@@ -446,6 +450,11 @@ class SolidStore:
             found = os.lstat(final)
         except FileNotFoundError:
             found = None
+        if found is None and prepared.incoming is None:
+            # Retired, not damaged: it stood, sound, when the put was made ready.
+            raise SolidRefused(
+                f"the entry stored under {key} was retired while this put was made ready"
+            )
         try:
             kept, measured = _kept(final, key)
         except EntryDamaged:

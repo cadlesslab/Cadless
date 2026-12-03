@@ -738,9 +738,10 @@ def test_an_entry_found_sound_and_retired_before_the_put_is_done_is_not_replaced
 
     monkeypatch.setattr(solids, "_place", retired_first)
 
-    with pytest.raises(SolidRefused):
+    with pytest.raises(SolidRefused, match="retired while this put was made ready") as refused:
         _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
+    assert not isinstance(refused.value, solid_store.EntryDamaged)
     assert retired == [True]
     assert solids.entry(KEY) is None
     assert _left_incoming(solids) == []
