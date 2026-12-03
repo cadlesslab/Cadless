@@ -80,7 +80,8 @@ toolchain, reads each the store holds, and sends the worker that solid's bytes
 and every other leaf's recipe with its typed params; no label in a closure is
 taken for a key, and no name, colour or placement the worker would refuse is
 sent. The worker, which mounts only staging, gates each recipe by the
-closed-recipe rules, builds it in a child of its own, keeps it only as one solid
+closed-recipe rules (what they refuse, and what they cannot, is in
+`docs/extending/core-modules.md`), builds it in a child of its own, keeps it only as one solid
 read once that child is stopped, and puts the whole together as it measures a
 kit, so a closure whose leaves are all stored runs no recipe. Each leaf it built
 comes back through staging and is stored as the worker measured it; one that is

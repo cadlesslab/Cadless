@@ -227,29 +227,21 @@ sound only if nothing else reaches the solid. Whatever runs a leaf must:
   large integer (the digit limit decides whether that raises), or hold a syntax
   warning (a warning filter can make it an error).
 
-The engine provides the means for both: `apply_param_overrides` writes the
-values it is handed exactly into the literal, finding it by the lines and columns
-Python itself counts, and a closure (`cadless/closure.py`) hands the worker the
-values `typed_params` returns for each leaf it keys; and the worker starts every
+The engine provides the means for both, and no engine code keys leaves yet:
+`apply_param_overrides` writes the values it is handed exactly into the literal,
+finding it by the lines and columns Python itself counts, so handing it the
+values `typed_params` returns is the caller's part; and the worker starts every
 build's child with `PYTHONHASHSEED=0`, in UTF-8 mode, and with no other
 `PYTHON*` setting from its environment beyond where Python, its packages and its
 bytecode live.
-Both files -- `cadless/params.py`, which writes the literal, and
-`cadless/worker.py`, which starts the child -- are among `RUN_AND_BAKE_FILES`,
-so a change to either changes every key.
+Both files are among `RUN_AND_BAKE_FILES`, so a change to either changes every
+key.
 
 A recipe must also not depend on object identity, which differs from one run to
 the next whatever the hash seed: `repr()` of a function shows its address, and a
 set of shapes, which hash by identity, orders them differently each time. The
-closed-recipe rules refuse `repr`, an `!r` or `!a` conversion, a `%r` or `%a`
-in any text or bytes a recipe writes, and a set by name, display or comprehension. They
-do not refuse text made from an object by `str`, `format`, `%s` or a plain
-f-string field, a format a recipe puts together as it runs, or a set made by an
-operator on a dict's keys or items, since a gate cannot tell an object from a
-number there, nor a `%r` or `%a` flagged with a space, which it cannot tell
-from prose such as "50% and"; such a recipe is still a way for a leaf to build differently under
-one key. The store logs a second build of a key that gives another solid, and
-keeps the first.
+closed-recipe rules are to refuse that; until they do, such a recipe is a way
+for a leaf to build differently under one key.
 
 ## Item keys
 
@@ -260,13 +252,9 @@ whenever a member's does, to any depth, while a member's own `key` field stays i
 
 ## Closed recipes
 
-The closed-recipe rules are what a recipe has to pass to be built as a leaf.
-`leaf_key` applies the text rule, and `cadless.validation.validate_recipe` the
-rest a gate can check, on the worker before a leaf is built and with its params
-written in, as the child runs it: the code gate, one canonical params literal, no
-`global` or `nonlocal`, and no repr or set as above.
-A leaf has to leave exactly one solid, which the worker checks once it has run.
-Keys assume what they require:
+The closed-recipe rules are the allow-list a recipe will have to pass before it
+is keyed; apart from the text rule, which `leaf_key` applies now, they are not
+enforced yet. Keys assume what they will require:
 
 - leaves are in millimetres; an item from a metre domain is converted where it
   enters;

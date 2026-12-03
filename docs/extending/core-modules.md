@@ -273,6 +273,24 @@ worker of a release without the route. Both refuse a request larger than the
 worker reads (`solids_request_cap`) before sending it: sent, the worker would
 cut it off, which reads as no worker. What it reports of a leaf is cut short.
 
+**The closed-recipe rules a leaf is held to.** The worker applies
+`validate_recipe` (`cadless/validation.py`) to the code a leaf's child runs, with
+its params written in, before the child starts: the code gate, one canonical
+params literal, no `global` or `nonlocal`, and nothing that depends on object
+identity -- no `repr`, no `!r` or `!a` conversion, no `%r` or `%a` in any text or
+bytes a recipe writes, and no set by name, display or comprehension. It does not
+refuse text made from an object by `str`, `format`, `%s` or a plain f-string
+field, a format a recipe puts together as it runs, a set made by an operator on
+a dict's keys or items, or a `%r` or `%a` flagged with a space, which it cannot
+tell from prose such as "50% and"; a leaf built from such text can still build
+differently under one key, and the store logs a second build of a key that gives
+another solid, and keeps the first. A leaf also has to leave exactly one solid,
+which the worker checks once it has run. A closure hands the worker each leaf's
+params as `typed_params` returns them, which `apply_param_overrides` writes into
+the literal exactly. These are what the engine enforces of the closed recipes
+that definitions v1 (`item-keys.md`) assume; the definitions themselves are
+unchanged.
+
 ## Adding an export format
 
 This is the smallest seam in the engine. An exporter is one function with a
