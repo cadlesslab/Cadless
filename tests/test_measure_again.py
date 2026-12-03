@@ -105,6 +105,16 @@ def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
 
 
 @_measures
+def test_a_measurement_leaves_its_solids_soundness_unread(staging):
+    # Its solids were read back already, held to that test: the kernel's
+    # checker is not run on them again for a reading no measurement uses.
+    result = _measure(staging, **_overlapping()).json()
+
+    assert result["ok"], result["error"]
+    assert result["valid"] is None
+
+
+@_measures
 def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging):
     # The solids arrive in millimetres; a build authored at ten to the
     # millimetre reports its overlaps in its own units, and so does this.

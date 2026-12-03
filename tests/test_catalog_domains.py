@@ -236,9 +236,9 @@ def _run_child(tmp_path, monkeypatch, capsys, extra_argv):
 
     summarise = _worker_child._summarise
 
-    def summarise_and_record(result):
+    def summarise_and_record(result, **asked):
         seen["result"] = result
-        return summarise(result)
+        return summarise(result, **asked)
 
     monkeypatch.setattr(exporters, "EXPORTERS", {"fake": fake_export})
     monkeypatch.setattr(_worker_child, "_summarise", summarise_and_record)

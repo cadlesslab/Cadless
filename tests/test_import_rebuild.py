@@ -977,3 +977,17 @@ def test_a_real_rebuild_keeps_a_real_build_s_files_and_size(tmp_path):
     assert int.from_bytes(stl[80:84], "little") == 12
     assert step.geometry.volume == pytest.approx(1000.0)
     assert step.geometry.bbox == pytest.approx((10.0, 10.0, 10.0))
+
+
+@pytest.mark.build123d
+def test_a_real_rebuild_of_a_solid_with_a_face_missing_refuses_the_package(tmp_path):
+    """A measurement refuses such a solid, so the import keeps nothing of it."""
+    from cadless.pipeline import rebuild  # noqa: PLC0415 - the real one, on purpose
+
+    open_box = "from build123d import *\n\nresult = Solid(Shell(Box(10, 10, 10).faces()[:5]))\n"
+
+    with pytest.raises(CatalogImportError, match="step 1 builds a solid that is not"):
+        import_package(read_cls(carried(codes={1: open_box})), origin="a file", rebuild=rebuild)
+
+    assert nothing_imported()
+    assert nothing_staged()

@@ -16,6 +16,8 @@ path wherever a GL context is unavailable.
 from __future__ import annotations
 
 import io
+import os
+import stat
 import struct
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -95,19 +97,38 @@ _STL_FACET = np.dtype(
 # --------------------------------------------------------------------------- #
 
 
-def load_mesh(path: Path) -> np.ndarray:
-    """Triangles of an STL or OBJ file as an ``(n, 3, 3)`` float array."""
+def load_mesh(path: Path, *, most_bytes: int | None = None) -> np.ndarray:
+    """Triangles of an STL or OBJ file as an ``(n, 3, 3)`` float array.
+
+    Raises ``ValueError`` for a file past ``most_bytes``, having read at most a
+    byte past it: the bound is held on what is read rather than on the size
+    the file lists, which a file can hold more than. Raises it too for anything
+    but a plain file, before reading any of it.
+    """
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".stl":
-        return _load_stl(path)
+        return _load_stl(path, _read(path, most_bytes))
     if suffix == ".obj":
-        return _load_obj(path)
+        return _load_obj(_read(path, most_bytes))
     raise ValueError(f"unsupported mesh format for thumbnails: {path.name}")
 
 
-def _load_stl(path: Path) -> np.ndarray:
-    data = path.read_bytes()
+def _read(path: Path, most_bytes: int | None) -> bytes:
+    # Opened without waiting, so a pipe or a device is refused rather than read
+    # or waited on: only a plain file holds a mesh.
+    held = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(held).st_mode):
+        os.close(held)
+        raise ValueError(f"{path.name} is not a plain file")
+    with os.fdopen(held, "rb") as mesh:
+        data = mesh.read() if most_bytes is None else mesh.read(most_bytes + 1)
+    if most_bytes is not None and len(data) > most_bytes:
+        raise ValueError(f"{path.name} is past {most_bytes} bytes, too large to draw")
+    return data
+
+
+def _load_stl(path: Path, data: bytes) -> np.ndarray:
     # ASCII STLs start with "solid" and actually contain facet syntax; binary
     # headers may also start with "solid", so require the keyword too.
     if data[:5].lower() == b"solid" and b"facet" in data:
@@ -124,10 +145,10 @@ def _load_stl(path: Path) -> np.ndarray:
     return facets["verts"].astype(np.float64)
 
 
-def _load_obj(path: Path) -> np.ndarray:
+def _load_obj(data: bytes) -> np.ndarray:
     verts: list[list[float]] = []
     tris: list[tuple[int, int, int]] = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in data.decode(errors="replace").splitlines():
         parts = line.split()
         if not parts:
             continue
@@ -410,13 +431,11 @@ def render_thumbnail(
     Tries each renderer in :data:`RENDERERS` in order and returns on the first
     success; raises ``RuntimeError`` when every renderer fails (with each
     failure noted) and ``ValueError`` for unloadable/empty meshes, and for a
-    file past ``most_bytes`` before any of it is read. Drawing takes time and
+    file past ``most_bytes``, having read at most a byte past it. Drawing takes time and
     memory in proportion to the triangles, so a caller drawing a mesh somebody
     else's code wrote bounds it.
     """
-    if most_bytes is not None and Path(mesh_path).stat().st_size > most_bytes:
-        raise ValueError(f"{Path(mesh_path).name} is past {most_bytes} bytes, too large to draw")
-    tris = load_mesh(Path(mesh_path))
+    tris = load_mesh(Path(mesh_path), most_bytes=most_bytes)
     if tris.size == 0:
         raise ValueError(f"mesh has no triangles: {mesh_path}")
     out_path = Path(out_path)

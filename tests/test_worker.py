@@ -30,6 +30,33 @@ def test_executes_valid_code_and_reports_geometry():
     assert res.manifold is True
 
 
+def test_a_build_of_a_solid_with_a_face_missing_reports_it_not_sound():
+    # A measurement refuses such a solid, so a step that builds it is refused at import.
+    res = run_code("from build123d import *\nresult = Solid(Shell(Box(2, 2, 2).faces()[:5]))\n")
+
+    assert res.ok, res.error
+    assert res.valid is False
+
+
+def test_a_build_with_one_solid_that_is_not_sound_reports_it_not_sound():
+    res = run_code(
+        "from build123d import *\n"
+        "result = Compound([Box(2, 2, 2), Pos(10, 0, 0) * Solid(Shell(Box(2, 2, 2).faces()[:5]))])\n"
+    )
+
+    assert res.ok, res.error
+    assert res.valid is False
+
+
+def test_a_build_whose_every_solid_is_sound_reports_them_sound():
+    res = run_code(
+        "from build123d import *\nresult = Box(10, 10, 10) + Pos(30, 0, 0) * Box(5, 5, 5)\n"
+    )
+
+    assert res.ok, res.error
+    assert res.valid is True
+
+
 def test_reports_part_count_for_multiple_solids():
     res = run_code(
         "from build123d import *\nresult = Box(10, 10, 10) + Pos(30, 0, 0) * Box(5, 5, 5)\n"
@@ -895,6 +922,7 @@ def test_a_solid_past_what_the_run_s_cap_leaves_is_not_written_and_the_build_sta
         ("part_count", True),
         ("part_count", -1),
         ("manifold", "no"),
+        ("valid", "yes"),
         ("min_wall_thickness", math.inf),
         ("min_wall_thickness", -1.0),
         ("step_path", 5),
@@ -904,6 +932,7 @@ def test_a_solid_past_what_the_run_s_cap_leaves_is_not_written_and_the_build_sta
         "a flag for a count",
         "a count below zero",
         "text for a flag",
+        "text for the solids' soundness",
         "a thickness that is no number",
         "a thickness below zero",
         "a number for a path",

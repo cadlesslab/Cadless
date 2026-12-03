@@ -19,7 +19,7 @@ exported from it and its record; the database's rows index it.
   item is keyed by it: that solid is recalled by retiring the item first.
 - **Only the API writes it** (ADR-0011 rule 1). Files are taken as a build's are
   taken out of staging: from a directory opened without following a link, each
-  a plain file with one link under a fixed name and the size cap. A source is
+  a plain file with one link under a fixed name and the store's caps. A source is
   refused where its way, followed link by link, passes through staging, which a
   build can still write, so only the API's own copy is taken. The store refuses
   a root that overlaps the worker's staging, asked again before every write.
@@ -416,6 +416,11 @@ class SolidStore:
     their links are resolved: whatever a build runs can write staging, and a
     store inside it, or holding it, would be the build's to write.
 
+    ``cap`` bounds every file the store takes, and ``solid_cap``, where given
+    and lower, the solid alone: a store whose solids are measured again on a worker holds
+    them to what a measurement may send, so it keeps none it could not measure
+    again, while its meshes keep the larger bound.
+
     ``measure`` is handed the store's own copy of each solid before its entry is
     put in place, with a directory for its meshes; what it returns is the
     entry's record of the solid and of the meshes it wrote, and where it raises,
@@ -429,10 +434,19 @@ class SolidStore:
     take none.
     """
 
-    def __init__(self, root: Path, *, staging_root: Path, cap: int, measure: Measure):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        staging_root: Path,
+        cap: int,
+        measure: Measure,
+        solid_cap: int | None = None,
+    ):
         self._asked, self._staging = Path(root), Path(staging_root)
         self.root = self._outside_staging()
         self.cap = cap
+        self.solid_cap = cap if solid_cap is None else min(cap, solid_cap)
         self.measure = measure
 
     @classmethod
@@ -443,6 +457,7 @@ class SolidStore:
             staging_root=cfg.worker_staging_root,
             cap=cfg.worker_file_max_bytes,
             measure=on_the_worker(cfg),
+            solid_cap=cfg.worker_measure_max_bytes,
         )
 
     def _outside_staging(self) -> Path:
@@ -572,7 +587,8 @@ class SolidStore:
         Raises ``ItemKeyError`` where the recipe cannot be keyed;
         :class:`SolidRefused` where ``source`` holds no solid, where its way
         passes through the worker's staging or cannot be resolved, where it or
-        the solid is anything but what a build writes, where the solid does not
+        the solid is anything but what a build writes or past the store's cap on
+        a solid, where the solid does not
         measure, where its meshes are not every level, each no larger than the
         one finer than it, where the sound entry it found under the key is
         retired before it is done, or where the store's root no longer resolves
@@ -667,7 +683,7 @@ class SolidStore:
             try:
                 if SOLID not in os.listdir(held):
                     raise SolidRefused(f"there is no {SOLID} to store")
-                return staging.digest_file(held, SOLID, self.cap)[1]
+                return staging.digest_file(held, SOLID, self.solid_cap)[1]
             finally:
                 os.close(held)
         except StagingRefused as refused:
@@ -882,8 +898,10 @@ class SolidStore:
             try:
                 if SOLID not in os.listdir(held):
                     raise SolidRefused(f"there is no {SOLID} to store")
-                staging.check_held(held, [SOLID], self.cap)
-                return (StoredFile(SOLID, *staging.copy_file(held, SOLID, incoming, self.cap)),)
+                staging.check_held(held, [SOLID], self.solid_cap)
+                return (
+                    StoredFile(SOLID, *staging.copy_file(held, SOLID, incoming, self.solid_cap)),
+                )
             finally:
                 os.close(held)
         except StagingRefused as refused:

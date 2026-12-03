@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -182,6 +183,27 @@ def test_a_step_that_no_longer_builds_is_named(tmp_path):
 
     assert not refused.value.too_large
     assert len(builder.calls) == 2
+
+
+def test_a_step_whose_solid_is_not_sound_is_refused(tmp_path):
+    built = ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), valid=True)
+    builder = _Builder(results=[built, replace(built, valid=False)])
+
+    with pytest.raises(RebuildRefused, match="step 2 builds a solid that is not") as refused:
+        rebuild_steps([BOX, BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert not refused.value.too_large
+    assert len(builder.calls) == 2
+
+
+def test_a_step_whose_solid_was_not_read_for_soundness_is_kept(tmp_path):
+    # A worker of an earlier release reports nothing of it: read as not
+    # measured, every import it rebuilt would otherwise be refused.
+    builder = _Builder(results=[ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))])
+
+    rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert len(builder.calls) == 1
 
 
 def test_a_step_past_its_clock_is_refused(tmp_path):

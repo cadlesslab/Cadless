@@ -91,6 +91,10 @@ class ExecResult:
     part_count: int | None = None
     manifold: bool | None = None
     min_wall_thickness: float | None = None
+    # A build's only: whether every solid of the result would be read back to be
+    # measured again; ``None`` where none was read, as from a worker that does
+    # not say.
+    valid: bool | None = None
     step_path: str | None = None
     glb_path: str | None = None
     stl_path: str | None = None
@@ -193,6 +197,7 @@ def _read_result(
         part_count=_count(payload.get("part_count")),
         manifold=_flag(payload.get("manifold")),
         min_wall_thickness=_amount(payload.get("min_wall_thickness")),
+        valid=_flag(payload.get("valid")),
         step_path=_text(payload.get("step_path")),
         glb_path=_text(payload.get("glb_path")),
         stl_path=_text(payload.get("stl_path")),

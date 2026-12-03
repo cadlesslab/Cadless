@@ -200,7 +200,7 @@ def _volume(result) -> float:
     return float(sum(solid.volume for solid in result.solids()))
 
 
-def _summarise(result) -> dict:
+def _summarise(result, *, soundness: bool = False) -> dict:
     bbox = result.bounding_box()
     size = bbox.size
     return {
@@ -212,6 +212,7 @@ def _summarise(result) -> dict:
         # against it are skipped (never spuriously failed) downstream.
         "part_count": _part_count(result),
         "manifold": _is_manifold(result),
+        "valid": _is_sound(result) if soundness else None,
     }
 
 
@@ -397,6 +398,19 @@ class _Budget:
         return within_file and (self.left is None or size <= self.left)
 
 
+def _is_sound(result) -> bool | None:
+    """Whether every solid of the result would be read back to be measured again.
+
+    ``None`` where the result holds no solid: there is nothing to measure again.
+    The test is the one a solid read back is held to, so a build says whether
+    what it made could be measured again; its own verdict stands either way.
+    """
+    from cadless.solid_bytes import sound  # noqa: PLC0415 - lazy: the kernel's, once built
+
+    solids = result.solids()
+    return all(sound(solid) for solid in solids) if solids else None
+
+
 def _finish(
     result,
     *,
@@ -410,11 +424,15 @@ def _finish(
     wall_secs: float,
     keeps_solid: bool,
     levels: bool = False,
+    soundness: bool = False,
 ) -> int:
     """Measure, export and report ``result``: what every run does once it has a shape.
 
     ``levels`` writes the coarser meshes of the one part beside its glb once
-    every other file is written, and reports them as ``levels``.
+    every other file is written, and reports them as ``levels``. ``soundness``
+    reports whether every solid would be read back to be measured again: a
+    build's question, which a measurement, having read its solids back already,
+    does not pay the kernel's checker again to answer.
 
     One function for a build and for a measurement made again, so a verdict made
     again is made exactly as the build's was. ``export_scale`` scales the parts
@@ -425,7 +443,7 @@ def _finish(
     a verdict made again reads as the build's did.
     """
     try:
-        summary = _summarise(result)
+        summary = _summarise(result, soundness=soundness)
         # What ``result`` already carries of the scale: nothing for a build, all
         # of it for solids that arrive in millimetres.
         arrived = measure_scale / export_scale
@@ -842,6 +860,7 @@ def main(argv: list[str]) -> int:
         kinds=kinds,
         wall_secs=wall_secs,
         keeps_solid=True,
+        soundness=True,
     )
 
 
