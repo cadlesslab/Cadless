@@ -26,7 +26,7 @@ file answers is "is anything missing".
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -103,8 +103,10 @@ class ScopedStore:
     async def rename_project(self, project_id: int, name: str) -> Project | None:
         return await self._store.rename_project(project_id, name, owner=self._owner)
 
-    async def delete_project(self, project_id: int) -> bool:
-        return await self._store.delete_project(project_id, owner=self._owner)
+    async def delete_project(
+        self, project_id: int, *, released: Callable[[list[str]], object] | None = None
+    ) -> bool:
+        return await self._store.delete_project(project_id, released=released, owner=self._owner)
 
     async def clone_project(self, project_id: int, *, name: str | None = None) -> Project | None:
         return await self._store.clone_project(project_id, name=name, owner=self._owner)

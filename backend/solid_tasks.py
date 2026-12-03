@@ -3,9 +3,10 @@
 Keeping a version's solid waits at the store's gate and for a worker, then
 measures, and none of it is anything the version waits on: the version is saved
 whether its solid is kept or not. So it runs as a task, after the route that
-saved the version has answered. The app holds every such task until it ends,
-since a task nothing refers to may be collected while it is still running, and
-at shutdown it cancels and awaits them: what the store does is cancel-safe, and
+saved the version has answered, and so does letting go of the nodes a deleted
+project's versions held. The app holds every such task until it ends, since a
+task nothing refers to may be collected while it is still running, and at
+shutdown it cancels and awaits them: what the store does is cancel-safe, and
 none of it is worth holding a stopping process open for.
 """
 
@@ -13,8 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
 from typing import Any
+
+from cadless.solid_store import SolidRefused, SolidStore, retire_solid
+from cadless.store import Store
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +28,14 @@ class SolidTasks:
 
     Per app rather than per process, since a task belongs to a loop and a
     process can build more than one app.
+
+    ``store`` is the installation's, unscoped, and is used for :meth:`let_go`
+    alone: a node is the installation's rather than anyone's, and what is asked
+    of it there is to retire the nodes nothing holds or is keyed by any longer.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, store: Store) -> None:
+        self._store = store
         self._tasks: set[asyncio.Task] = set()
 
     def start(self, work: Coroutine[Any, Any, object]) -> None:
@@ -34,6 +43,10 @@ class SolidTasks:
         task = asyncio.create_task(work)
         self._tasks.add(task)
         task.add_done_callback(self._forget)
+
+    def let_go(self, keys: Iterable[str]) -> None:
+        """Retire, in a task, each node of ``keys`` that nothing holds or is keyed by any longer."""
+        self.start(self._let_go(list(keys)))
 
     async def drain(self) -> None:
         """Wait until no task runs, those started while waiting included."""
@@ -47,6 +60,22 @@ class SolidTasks:
             for task in running:
                 task.cancel()
             await asyncio.wait(running)
+
+    async def _let_go(self, keys: list[str]) -> None:
+        # Best effort and logged: a node left behind costs space, never a request.
+        try:
+            solids = SolidStore.for_settings()
+        except SolidRefused as refused:
+            logger.warning("no node was let go: %s", refused)
+            return
+        for key in keys:
+            try:
+                if await retire_solid(self._store, solids, key, unless_held=True):
+                    logger.info("retired the node %s, which nothing holds any longer", key)
+            except SolidRefused as kept:
+                logger.info("kept the node %s: %s", key, kept)
+            except Exception:
+                logger.warning("could not let go of the node %s", key, exc_info=True)
 
     def _forget(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)

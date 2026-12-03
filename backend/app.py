@@ -288,7 +288,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     app.state.turns = TurnRegistry()
     # The solid store's work done once a route has answered: per app, as the
     # turns are, and held by the app for the same reason.
-    app.state.solid_tasks = SolidTasks()
+    app.state.solid_tasks = SolidTasks(store)
 
     app.add_middleware(
         CORSMiddleware,

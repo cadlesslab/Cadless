@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from fastapi.testclient import TestClient
 
@@ -21,7 +22,7 @@ from backend.solid_tasks import SolidTasks
 from backend.version_solid import keep_solid
 from cadless import solid_store
 from cadless.config import settings
-from cadless.identity import SYSTEM_KEY, Principal
+from cadless.identity import LOCAL, SYSTEM_KEY, Principal
 from cadless.pipeline import GenerationResult
 from cadless.scoped_store import ScopedStore
 from cadless.solid_store import Measured, SolidRefused, SolidStore
@@ -206,7 +207,7 @@ def _keep(store, version, run_dir, code=CODE, owner=A):
     """Keep the solid in ``run_dir`` for ``version``, wait until it is stored, and return its root."""
 
     async def go():
-        tasks = SolidTasks()
+        tasks = SolidTasks(store)
         scoped = ScopedStore(store, Principal(owner))
         await keep_solid(tasks, scoped, version.id, run_dir, code)
         await tasks.drain()
@@ -464,7 +465,7 @@ def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeyp
     payload = {"ok": True, "code": CODE, "thumbnail": str(built / "model.glb")}
 
     async def go():
-        tasks = SolidTasks()
+        tasks = SolidTasks(store)
         project = await store.create_project("P")
         made = await chat._persist_tool_version(
             store, project.id, "a bar", payload, staging=staging, solid_tasks=tasks
@@ -513,6 +514,120 @@ def test_a_chat_turn_settles_ok_while_its_solid_is_still_being_stored(
     assert _holds(store, reply.version_id)
 
 
+# ---- a deleted project lets go ----------------------------------------------
+
+
+def _key(solids) -> str:
+    made, _ = solids
+    return made.key_of(CODE, PARAMS, TYPES)[0]
+
+
+def _delete(store, project_id: int, owner: str = A) -> bool:
+    """Delete the project as ``owner``, and wait until what it let go of is retired."""
+
+    async def go():
+        tasks = SolidTasks(store)
+        deleted = await ScopedStore(store, Principal(owner)).delete_project(
+            project_id, released=tasks.let_go
+        )
+        await tasks.drain()
+        return deleted
+
+    return asyncio.run(go())
+
+
+def _gone(store, solids) -> bool:
+    made, _ = solids
+    key = _key(solids)
+    return asyncio.run(store.get_node(key)) is None and made.entry(key) is None
+
+
+def test_deleting_a_project_retires_the_node_its_version_held(client, store, solids, tmp_path):
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    version = asyncio.run(store.add_version(pid, "a bar", CODE, True))
+    _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}), owner=LOCAL.key)
+    assert not _gone(store, solids)
+
+    assert client.delete(f"/projects/{pid}").status_code == 204
+    _drained(client)
+
+    # Its rows, the script's text among them, and its files.
+    assert _gone(store, solids)
+
+
+def test_a_deleted_project_s_versions_let_go_of_what_they_held(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert asyncio.run(store.delete_project(version.project_id))
+
+    assert asyncio.run(store.node_holders(key)) == []
+
+
+def test_a_project_its_owner_may_not_delete_keeps_what_its_versions_hold(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert _delete(store, version.project_id, owner=B) is False
+
+    assert asyncio.run(store.node_holders(key)) == [f"version:{version.id}"]
+
+
+def test_a_node_another_project_s_version_holds_is_kept(store, solids, tmp_path):
+    gone, kept = _version(store, A), _version(store, A)
+    for n, version in enumerate((gone, kept)):
+        _keep(store, version, _run(tmp_path / f"r{n}", {"solid.brep": b"brep"}))
+
+    assert _delete(store, gone.project_id)
+
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{kept.id}"]
+    assert not _gone(store, solids)
+
+
+async def _member_of(store, parent, child):
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO nodes (key, kind, doc_json, created_at) VALUES (?, 'members', '{}', 't')",
+            (parent,),
+        )
+        await db.execute(
+            "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
+            " VALUES (?, 'leg', ?, '[]')",
+            (parent, child),
+        )
+        await db.commit()
+
+
+def test_a_node_an_item_is_keyed_by_is_kept(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    asyncio.run(_member_of(store, "c" * 64, key))
+
+    assert _delete(store, version.project_id)
+
+    assert not _gone(store, solids)
+
+
+def test_a_solid_stored_once_its_project_was_deleted_is_let_go(store, solids, held, tmp_path):
+    measuring, release = held
+    version = _version(store, A)
+
+    async def go():
+        tasks = SolidTasks(store)
+        scoped = ScopedStore(store, Principal(A))
+        await keep_solid(
+            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+        )
+        assert await asyncio.to_thread(measuring.wait, _HELD_S)
+        assert await scoped.delete_project(version.project_id, released=tasks.let_go)
+        release.set()
+        await tasks.drain()
+
+    asyncio.run(go())
+
+    assert _gone(store, solids)
+
+
 # ---- shutdown ----------------------------------------------------------------
 
 
@@ -526,7 +641,7 @@ def test_closing_cancels_every_task_and_waits_for_it_to_end(store):
             ended.append("ended")
 
     async def go():
-        tasks = SolidTasks()
+        tasks = SolidTasks(store)
         tasks.start(stores())
         await asyncio.sleep(0)
         await asyncio.wait_for(tasks.close(), 5)

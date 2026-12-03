@@ -53,6 +53,9 @@ logger = logging.getLogger(__name__)
 # Host parameters per statement stay well under the lowest SQLite build cap (999).
 _SQL_IN_CHUNK = 500
 
+#: How a version is named as the holder of the node its build is: this, then its id.
+_VERSION_HOLDER = "version:"
+
 # Publishing a project somewhere used to be this engine's own business, and its
 # two columns sat on `projects`. The capability belongs to whichever build
 # implements it, and this is the key the old values are carried forward under so
@@ -1015,16 +1018,45 @@ class Store:
             return None
         return _plugin_record(row["data_json"])
 
-    async def delete_project(self, project_id: int, *, owner: Owner = UNSCOPED) -> bool:
+    async def delete_project(
+        self,
+        project_id: int,
+        *,
+        released: Callable[[list[str]], object] | None = None,
+        owner: Owner = UNSCOPED,
+    ) -> bool:
         """Delete a project and its artifact blobs; ``False`` if this owner has none.
 
         The version ids are collected under the same scope as the delete, so a
         refused delete cannot take anybody's files with it — the list is empty
         for a project this owner cannot see, and the ``DELETE`` matches nothing.
+
+        Its versions let go of the nodes they held in the delete's own
+        transaction, under the same scope, so no node is held for a version that
+        is gone. Once that is committed, ``released`` is handed the keys of those
+        nodes, for whoever retires one nothing holds any longer: the rows are
+        this store's, but a node's files are the solid store's.
         """
         pred, owner_params = _owner_sql(owner, write=True)
         version_ids = [v.id for v in await self.list_versions(project_id, owner=owner)]
+        holders = (
+            "SELECT ? || script_versions.id FROM script_versions JOIN projects ON projects.id ="
+            f" script_versions.project_id WHERE projects.id = ? AND {pred}"
+        )
+        held = (_VERSION_HOLDER, project_id, *owner_params)
         async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            keys = [
+                r["key"]
+                for r in await (
+                    await db.execute(
+                        f"SELECT DISTINCT key FROM node_owners WHERE owner IN ({holders})"
+                        " ORDER BY key",
+                        held,
+                    )
+                ).fetchall()
+            ]
+            await db.execute(f"DELETE FROM node_owners WHERE owner IN ({holders})", held)
             cur = await db.execute(
                 f"DELETE FROM projects WHERE id=? AND {pred}", (project_id, *owner_params)
             )
@@ -1034,6 +1066,8 @@ class Store:
             return False
         for vid in version_ids:  # remove blob dirs too
             shutil.rmtree(self.artifacts_dir / str(vid), ignore_errors=True)
+        if keys and released is not None:
+            released(keys)
         return True
 
     async def branch_project(
@@ -1939,10 +1973,13 @@ class Store:
 
         Raises :class:`LookupError` when this owner has no such version, or
         where the version or the node is gone by the time it is recorded; and
-        whatever storing the solid raises.
+        whatever storing the solid raises. A node stored for a version that is
+        gone by then -- its project deleted meanwhile -- is retired unless
+        another holds it or an item is keyed by it, since nothing else would
+        ever let go of it.
         """
         # Imported here: the solid store's module imports this one.
-        from cadless.solid_store import store_solid  # noqa: PLC0415
+        from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
 
         pred, owner_params = _owner_sql(owner, write=True)
         mine = (
@@ -1963,13 +2000,16 @@ class Store:
                 " AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
                 (stored.key, version_id, stored.key),
             )
-            if cur.rowcount == 0:
-                raise LookupError(f"version {version_id} or the node {stored.key} is gone")
-            await db.execute(
-                "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
-                (stored.key, f"version:{version_id}"),
-            )
-            await db.commit()
+            recorded = cur.rowcount > 0
+            if recorded:
+                await db.execute(
+                    "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                    (stored.key, f"{_VERSION_HOLDER}{version_id}"),
+                )
+                await db.commit()
+        if not recorded:
+            await retire_solid(self, solids, stored.key, unless_held=True)
+            raise LookupError(f"version {version_id} or the node {stored.key} is gone")
         return stored.key
 
     # ---- the solid store's rows ----------------------------
@@ -2052,7 +2092,11 @@ class Store:
         return [r["owner"] for r in rows]
 
     async def forget_node(
-        self, key: str, *, then: Callable[[], Awaitable[object]] | None = None
+        self,
+        key: str,
+        *,
+        then: Callable[[], Awaitable[object]] | None = None,
+        unless_held: bool = False,
     ) -> bool:
         """Remove the rows of ``key``: the node, its files, its holders and its members.
 
@@ -2062,7 +2106,9 @@ class Store:
         with nothing removed and ``then`` not run, where ``key`` is a member of
         another node: an item cannot lose a member it is keyed by. Checked in
         that same transaction, so no member is added between the check and the
-        removal.
+        removal. ``unless_held`` keeps a node anyone holds, removing nothing,
+        not running ``then`` and returning ``False``; asked in that transaction
+        too, so no holder is added between.
 
         The connection, and with it the write lock, is held until ``then``
         returns, cancelled or not; ``then`` therefore returns only once it no
@@ -2071,6 +2117,10 @@ class Store:
         # Uncommitted when the connection closes on a raise, so rolled back.
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
+            if unless_held:
+                holder = "SELECT 1 FROM node_owners WHERE key = ? LIMIT 1"
+                if await (await db.execute(holder, (key,))).fetchone() is not None:
+                    return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
             if then is not None:

@@ -638,7 +638,7 @@ def test_a_tool_result_s_files_are_taken_only_from_the_turn_s_staging(store, tmp
         p = await store.create_project("P")
         payload = {"ok": True, "code": "result = 1", "thumbnail": str(elsewhere / "model.glb")}
         vid = await chat._persist_tool_version(
-            store, p.id, "x", payload, staging=staging, solid_tasks=SolidTasks()
+            store, p.id, "x", payload, staging=staging, solid_tasks=SolidTasks(store)
         )
         return await store.list_artifacts(vid)
 

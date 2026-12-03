@@ -1023,7 +1023,9 @@ def _one_at_a_time() -> asyncio.Semaphore:
     return gate
 
 
-async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
+async def retire_solid(
+    store: Store, solids: SolidStore, key: str, *, unless_held: bool = False
+) -> bool:
     """Recall the solid under ``key``: its files and its rows. Returns whether there was one.
 
     The files are taken away inside the transaction that removes the rows, before
@@ -1031,6 +1033,9 @@ async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
     rather than files a later put would record again. Raises
     :class:`SolidRefused`, with nothing removed, where the solid is a member of a
     stored item, which is keyed by it and must be retired first.
+
+    ``unless_held`` lets go of a solid nothing needs rather than recalling one:
+    a solid anyone holds is kept, nothing is removed, and ``False`` is returned.
     """
     taken: list[Path | None] = [None]
 
@@ -1038,7 +1043,11 @@ async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
         taken[0] = solids._take_away(key)
 
     async def rows_and_files(lock: int) -> bool:
-        return await store.forget_node(key, then=functools.partial(_in_thread, lock, take_away))
+        return await store.forget_node(
+            key,
+            then=functools.partial(_in_thread, lock, take_away),
+            unless_held=unless_held,
+        )
 
     try:
         async with _locked(solids, key) as lock:
