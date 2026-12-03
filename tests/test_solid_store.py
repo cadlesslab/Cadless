@@ -1,6 +1,7 @@
 """The solid store: each built solid kept once, under the key the engine computes."""
 
 import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import fcntl
@@ -1313,6 +1314,100 @@ def test_a_copy_let_go_is_removed_off_the_event_loop(store, solids, tmp_path, mo
         _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
 
     assert on_the_loop == [False]
+    assert _left_incoming(solids) == []
+
+
+class _OneWorker(concurrent.futures.ThreadPoolExecutor):
+    """A loop's executor with one worker, as a busy one is.
+
+    Told to, it holds the next job back behind one that waits for :attr:`gate`,
+    and sets :attr:`held_back` once that job waits in the queue.
+    """
+
+    def __init__(self):
+        super().__init__(max_workers=1)
+        self.gate = threading.Event()
+        self.held_back = asyncio.Event()
+        self._hold_next = False
+
+    def hold_the_next_job_back(self):
+        self._hold_next = True
+
+    def submit(self, fn, /, *args, **kwargs):
+        if self._hold_next:
+            self._hold_next = False
+            super().submit(self.gate.wait)
+            self.held_back.set()
+        return super().submit(fn, *args, **kwargs)
+
+
+def _then_hold_back(solids, monkeypatch, name, pool):
+    call = getattr(solids, name)
+
+    def held_back_after(*args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        finally:
+            pool.hold_the_next_job_back()
+
+    monkeypatch.setattr(solids, name, held_back_after)
+
+
+def test_a_retirement_cancelled_at_every_turn_still_removes_what_it_set_aside(
+    store, solids, tmp_path, monkeypatch
+):
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+
+    async def go():
+        pool = _OneWorker()
+        asyncio.get_running_loop().set_default_executor(pool)
+        # The next job after the files are set aside is their removal.
+        _then_hold_back(solids, monkeypatch, "_take_away", pool)
+        retiring = asyncio.create_task(retire_solid(store, solids, KEY))
+        try:
+            await asyncio.wait_for(pool.held_back.wait(), 5)
+            while not retiring.done():  # cancelled again at every turn of the loop
+                retiring.cancel()
+                await asyncio.sleep(0)
+        finally:
+            pool.gate.set()
+
+    asyncio.run(go())
+
+    assert solids.entry(KEY) is None
+    assert list((solids.root / ".retired").iterdir()) == []
+
+
+def test_a_copy_whose_removal_is_still_waiting_is_already_let_go(
+    store, solids, tmp_path, monkeypatch
+):
+    _damaged_and_keyed_by_an_item(store, solids, tmp_path)
+    second = _source(tmp_path / "b", {"solid.brep": b"second"})
+
+    async def go():
+        pool = _OneWorker()
+        asyncio.get_running_loop().set_default_executor(pool)
+        # The next job after the copy is refused is its removal.
+        _then_hold_back(solids, monkeypatch, "_put", pool)
+        writer = asyncio.create_task(
+            store_solid(store, solids, second, recipe=BOX, params=PARAMS, types=TYPES)
+        )
+        try:
+            await asyncio.wait_for(pool.held_back.wait(), 5)
+            for task in asyncio.all_tasks():  # as a loop shutting down does
+                if task is not asyncio.current_task():
+                    task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer
+            # Where the process ends here, with the removal still waiting, the
+            # sweep finds the copy claimed by no one.
+            return solids.sweep(grace=0)
+        finally:
+            pool.gate.set()
+
+    swept = asyncio.run(go())
+
+    assert [left.parent.name for left in swept] == [".incoming"]
     assert _left_incoming(solids) == []
 
 

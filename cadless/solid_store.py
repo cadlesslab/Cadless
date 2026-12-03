@@ -647,6 +647,21 @@ async def _to_its_end[T](work: Coroutine[object, object, T]) -> T:
         raise
 
 
+async def _removed(path: Path) -> None:
+    """Remove ``path`` in a thread; cancelling the awaiter ends the waiting, never the removal.
+
+    The job is handed to the loop's executor and the future it answers with is
+    shielded, so neither a cancellation of the awaiter, however often it comes,
+    nor a loop shutting down, which cancels every task, reaches the job, and
+    :func:`asyncio.run` shuts the executor down only once its jobs have run.
+    Awaited unshielded, as :func:`asyncio.to_thread` is, a cancellation that
+    lands before the executor starts the job cancels the job with it, and the
+    path is left. Where the process ends before the job runs, the sweep removes
+    what it left.
+    """
+    await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, _discard, path))
+
+
 async def store_solid(
     store: Store,
     solids: SolidStore,
@@ -702,7 +717,7 @@ async def store_solid(
             # thread recorded where it set the damaged entry aside, so it is
             # found here even where the awaiter never heard the swap's answer.
             if incoming.set_aside is not None:
-                await asyncio.to_thread(_discard, incoming.set_aside)
+                await _removed(incoming.set_aside)
         stored = swapped[0]
         if stored.created:
             logger.warning(
@@ -720,12 +735,13 @@ async def store_solid(
             await store.record_solid_node(key, **rows, blobs=blobs(key, stored.files))
             return stored
         finally:
-            # The claim is let go here rather than in a thread, which a
-            # cancellation could keep from ever starting, leaving the entry
-            # claimed for good; the entry itself is removed off the event loop.
+            # The claim is let go here, before any await, rather than in a
+            # thread, which a cancellation could keep from ever starting,
+            # leaving the entry claimed for good; the entry itself is removed off
+            # the event loop.
             left = incoming.unclaim()
             if left is not None:
-                await asyncio.to_thread(_discard, left)
+                await _removed(left)
 
     async with _locked(solids, key) as lock:
         return await _to_its_end(files_and_rows(lock))
@@ -755,10 +771,10 @@ async def retire_solid(store: Store, solids: SolidStore, key: str) -> bool:
             except NodeInUse as held:
                 raise SolidRefused(f"{held}, which is keyed by it: retire that first") from None
     finally:
-        # Removed whatever came of the rows, cancelled or not: the thread recorded
-        # where it set the files aside, and they are never put back.
+        # Removed whatever came of the rows: the thread recorded where it set the
+        # files aside, and they are never put back.
         if taken[0] is not None:
-            await asyncio.to_thread(_discard, taken[0])
+            await _removed(taken[0])
     return forgotten or taken[0] is not None
 
 
