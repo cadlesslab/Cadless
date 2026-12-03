@@ -46,6 +46,7 @@ ENGINE_PROVENANCE_KEYS = frozenset(
         "author",
         "author_handle",
         "derived_from",
+        "rebuilt",
     }
 )
 

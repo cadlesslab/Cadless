@@ -1,0 +1,428 @@
+"""Rebuilding a received package's steps: the caps, the refusals, the files kept and the keys."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cadless.catalog import rebuild as rebuilding
+from cadless.catalog.rebuild import RebuildRefused, RebuildUnavailable, rebuild_steps
+from cadless.config import Settings
+from cadless.item_key import helpers_called, leaf_key, toolchain_identity
+from cadless.pipeline import Rebuild
+from cadless.worker import ExecResult
+
+BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
+
+
+def _settings(**changes) -> Settings:
+    return Settings(worker_url="http://worker:9000", **changes)
+
+
+class _Builder:
+    """A rebuild that writes the files a build would, and records how it was asked."""
+
+    def __init__(self, *, writes=("model.stl", "model.glb", "assembly.json"), results=None):
+        self.writes = writes
+        self.results = list(results or [])
+        self.calls: list[dict] = []
+
+    def __call__(self, code, *, export_dir, describe, config, export_scale, motion_most_bytes):
+        self.calls.append(
+            {
+                "code": code,
+                "dir": Path(export_dir),
+                "config": config,
+                "scale": export_scale,
+                "motion_most_bytes": motion_most_bytes,
+            }
+        )
+        for name in self.writes:
+            (Path(export_dir) / name).write_bytes(name.encode())
+        res = (
+            self.results.pop(0)
+            if self.results
+            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))
+        )
+        return Rebuild(res, res.ok, res.error, None, None)
+
+
+def test_a_package_past_the_step_cap_is_refused_before_anything_is_built(tmp_path):
+    builder = _Builder()
+
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps([BOX] * 33, tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert refused.value.too_large
+    assert builder.calls == []
+
+
+def test_a_step_whose_code_is_past_the_cap_is_refused_before_it_is_built(tmp_path):
+    """Every step may name one file, and its code is held here while it builds."""
+    builder = _Builder()
+
+    with pytest.raises(RebuildRefused, match="step 2's code") as refused:
+        rebuild_steps(
+            [BOX, BOX + "#" * (rebuilding.MOST_CODE_BYTES - len(BOX.encode()) + 1)],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=builder,
+        )
+
+    assert refused.value.too_large
+    assert [call["code"] for call in builder.calls] == [BOX]
+
+
+def test_a_step_whose_code_is_at_the_cap_is_built(tmp_path):
+    at_the_cap = BOX + "#" * (rebuilding.MOST_CODE_BYTES - len(BOX.encode()))
+
+    steps = rebuild_steps(
+        [at_the_cap], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder()
+    )
+
+    assert len(steps) == 1
+
+
+def _parts(count: int, kinds=("stl",)) -> tuple[str, ...]:
+    return tuple(f"model_p{part}.{kind}" for part in range(count) for kind in kinds)
+
+
+def test_a_step_that_builds_more_parts_than_an_import_keeps_is_refused(tmp_path):
+    """A few lines of code can build hundreds of parts, each a file of every kind."""
+    builder = _Builder(writes=_parts(65))
+
+    with pytest.raises(RebuildRefused, match="step 1 built 65 parts") as refused:
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert refused.value.too_large
+
+
+def test_a_step_of_as_many_parts_as_an_import_keeps_is_kept(tmp_path):
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(writes=_parts(64))
+    )
+
+    assert len(step.files) == 64
+
+
+def test_an_import_past_the_files_it_keeps_is_refused_at_the_step_that_crossed(tmp_path):
+    """Counted over the whole import, after each step: 256 files a step is 2,048 by the eighth."""
+    builder = _Builder(writes=_parts(64, kinds=("step", "glb", "stl", "obj")))
+
+    with pytest.raises(RebuildRefused, match="by step 8") as refused:
+        rebuild_steps([BOX] * 8, tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert refused.value.too_large
+
+
+def test_an_import_past_the_bytes_it_keeps_is_refused_at_the_step_that_crossed(tmp_path):
+    """Two steps of 70 MiB each: the second takes the import past 128 MiB."""
+    builder = _Builder(writes=("model.stl",))
+
+    def large(code, **kwargs):
+        result = builder(code, **kwargs)
+        # Sparse: the size is what is counted, and the disk need not hold it.
+        with (Path(kwargs["export_dir"]) / "model.stl").open("r+b") as mesh:
+            mesh.truncate(70 * 1024 * 1024)
+        return result
+
+    with pytest.raises(RebuildRefused, match="by step 2") as refused:
+        rebuild_steps([BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=large)
+
+    assert refused.value.too_large
+
+
+def test_identical_code_is_keyed_once(tmp_path, monkeypatch):
+    """Keying parses the code, and every step of a package may be the same code."""
+    parsed = []
+    real = rebuilding.extract_params
+    monkeypatch.setattr(
+        rebuilding, "extract_params", lambda code: parsed.append(code) or real(code)
+    )
+
+    rebuild_steps([BOX, BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
+
+    assert parsed == [BOX]
+
+
+def test_each_step_is_rebuilt_with_a_bound_on_the_meshes_its_motion_reads(tmp_path):
+    """The motion's travel is measured from the step's meshes in this process,
+    and the step's code is a stranger's."""
+    builder = _Builder()
+
+    rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert builder.calls[0]["motion_most_bytes"] == 84 + 50 * 200_000
+
+
+def test_with_no_worker_nothing_is_built_and_it_is_unavailable(tmp_path):
+    with pytest.raises(RebuildUnavailable):
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=Settings(worker_url=""))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_each_step_runs_on_the_bake_clock_at_the_scale_given(tmp_path):
+    builder = _Builder()
+
+    rebuild_steps([BOX, BOX], tmp_path, scale=25.4, settings=_settings(), rebuild=builder)
+
+    assert [call["scale"] for call in builder.calls] == [25.4, 25.4]
+    assert [call["config"].exec_timeout_secs for call in builder.calls] == [300.0, 300.0]
+
+
+def test_a_step_that_no_longer_builds_is_named(tmp_path):
+    builder = _Builder(results=[ExecResult(ok=True), ExecResult(ok=False, error="NameError: x")])
+
+    with pytest.raises(RebuildRefused, match="step 2 no longer builds: NameError: x") as refused:
+        rebuild_steps([BOX, BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert not refused.value.too_large
+    assert len(builder.calls) == 2
+
+
+def test_a_step_past_its_clock_is_refused(tmp_path):
+    builder = _Builder(results=[ExecResult(ok=False, timed_out=True, error="timed out")])
+
+    with pytest.raises(RebuildRefused, match="step 1 did not rebuild within 300 s"):
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+
+def test_a_step_past_its_own_full_clock_is_not_refused_as_too_large(tmp_path):
+    builder = _Builder(results=[ExecResult(ok=False, timed_out=True, error="timed out")])
+
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert not refused.value.too_large
+
+
+def test_a_step_past_a_clock_the_budget_cut_short_is_refused_as_too_large(tmp_path):
+    """What ran out is the import's time, not the step's."""
+    now = iter([0.0, 700.0])
+    builder = _Builder(results=[ExecResult(ok=False, timed_out=True, error="timed out")])
+
+    with pytest.raises(RebuildRefused, match="within 200 s") as refused:
+        rebuild_steps(
+            [BOX],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=builder,
+            clock=lambda: next(now),
+        )
+
+    assert refused.value.too_large
+
+
+def test_a_step_s_build_error_is_passed_on_without_where_this_machine_keeps_its_files(
+    tmp_path,
+):
+    """The build's error is the sender's to fix their code by, and goes to them."""
+    data = tmp_path / "srv-data"
+    staged = data / "worker-staging" / "run-1" / "model.stl"
+    error = f"OSError: [Errno 28] No space left on device: '{staged}'"
+    builder = _Builder(results=[ExecResult(ok=False, error=error)])
+
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps(
+            [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
+        )
+
+    assert str(data) not in str(refused.value)
+    assert "No space left on device" in str(refused.value)
+
+
+@pytest.mark.parametrize("spelled", ["relative", "symlinked"])
+def test_a_build_error_naming_a_resolved_data_directory_is_passed_on_without_it(
+    tmp_path, monkeypatch, spelled
+):
+    """The worker names the directory it resolved, which is not the one the
+    settings spell when that one is relative or reached through a link."""
+    real = tmp_path / "real-data"
+    real.mkdir()
+    if spelled == "relative":
+        monkeypatch.chdir(tmp_path)
+        data = Path("real-data")
+    else:
+        data = tmp_path / "linked-data"
+        data.symlink_to(real)
+    staged = real.resolve() / "worker-staging" / "run-1" / "model.stl"
+    error = f"OSError: [Errno 28] No space left on device: '{staged}'"
+    builder = _Builder(results=[ExecResult(ok=False, error=error)])
+
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps(
+            [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
+        )
+
+    assert str(tmp_path) not in str(refused.value)
+
+
+def test_a_worker_that_cannot_take_the_build_is_unavailable_not_a_refusal(tmp_path):
+    builder = _Builder(results=[ExecResult(ok=False, unavailable=True, error="busy")])
+
+    with pytest.raises(RebuildUnavailable):
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+
+def test_the_worker_s_reason_for_not_taking_a_build_is_not_passed_on(tmp_path):
+    """It can name where this machine keeps its files, and the refusal goes to
+    whoever sent the package."""
+    reason = "could not copy /srv/data/.importing/run-1/model.stl: [Errno 28]"
+    builder = _Builder(results=[ExecResult(ok=False, unavailable=True, error=reason)])
+
+    with pytest.raises(RebuildUnavailable) as refused:
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert "/srv/data" not in str(refused.value)
+
+
+def test_the_budget_shortens_the_last_clock_and_stops_the_next_step(tmp_path):
+    now = [0.0]
+    builder = _Builder()
+
+    def build(code, **kwargs):
+        result = builder(code, **kwargs)
+        now[0] += 850.0
+        return result
+
+    with pytest.raises(RebuildRefused, match="before step 3") as refused:
+        rebuild_steps(
+            [BOX, BOX, BOX],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=build,
+            clock=lambda: now[0],
+        )
+
+    assert refused.value.too_large
+    assert [call["config"].exec_timeout_secs for call in builder.calls] == [300.0, 50.0]
+
+
+def test_only_files_under_a_manifest_s_names_are_kept_each_under_its_key(tmp_path):
+    builder = _Builder(
+        writes=("model_p0.stl", "model_p1.stl", "assembly.glb", "assembly.json", "guide_0.png")
+    )
+
+    (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+    assert {key: path.name for key, path in step.files.items()} == {
+        "stl": "model_p0.stl",
+        "stl:1": "model_p1.stl",
+        "assembly_glb": "assembly.glb",
+        "assembly": "assembly.json",
+    }
+    assert not (tmp_path / "step-1" / "guide_0.png").exists()
+
+
+def test_volume_box_and_part_names_are_the_rebuild_s(tmp_path):
+    measured = ExecResult(
+        ok=True,
+        volume=7.5,
+        bbox=(4.0, 5.0, 6.0),
+        parts=[{"index": 0, "name": "base"}, {"index": 1, "name": "lid"}],
+    )
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=[measured])
+    )
+
+    assert (step.volume, step.bbox, step.parts) == (7.5, (4.0, 5.0, 6.0), ["base", "lid"])
+
+
+def test_a_step_is_keyed_with_each_param_typed_as_its_literal_is_written(tmp_path):
+    (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
+
+    toolchain = toolchain_identity(helpers_called(BOX))
+    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, toolchain)
+    assert (step.key, step.unkeyed) == (expected, None)
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ('params = {"holes": [1, 2]}\nresult = Box(1, 1, 1)\n', "not a number, string or bool"),
+        ('params = {"w": 1.0}\nresult = Text("hi", 5)\n', "text"),
+    ],
+)
+def test_a_step_the_key_library_refuses_is_rebuilt_unkeyed_with_the_reason(tmp_path, code, reason):
+    (step,) = rebuild_steps([code], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
+
+    assert step.key is None
+    assert reason in step.unkeyed
+    assert step.files
+
+
+def test_every_bundled_item_would_import_under_the_step_cap():
+    """An item the product ships, packed and handed to another installation, has
+    to be one that installation will take."""
+    steps = [
+        len(json.loads(manifest.read_text())["steps"])
+        for manifest in (Path(__file__).parents[1] / "catalog").glob("*/*/manifest.json")
+    ]
+
+    assert steps
+    assert max(steps) <= rebuilding.MOST_STEPS
+
+
+def _bundled_items() -> list[Path]:
+    return [
+        manifest.parent
+        for manifest in (Path(__file__).parents[1] / "catalog").glob("*/*/manifest.json")
+    ]
+
+
+def test_every_bundled_step_s_code_is_under_the_code_cap():
+    sizes = [
+        (item / step["code"]).stat().st_size
+        for item in _bundled_items()
+        for step in json.loads((item / "manifest.json").read_text())["steps"]
+    ]
+
+    assert sizes
+    assert max(sizes) <= rebuilding.MOST_CODE_BYTES
+
+
+def test_every_bundled_item_s_code_is_under_the_package_code_cap():
+    totals = [
+        sum(
+            (item / step["code"]).stat().st_size
+            for step in json.loads((item / "manifest.json").read_text())["steps"]
+        )
+        for item in _bundled_items()
+    ]
+
+    assert totals
+    assert max(totals) <= rebuilding.MOST_PACKAGE_CODE_BYTES
+
+
+def test_every_bundled_item_s_files_are_within_what_an_import_keeps():
+    """The files a bundled item was baked with stand in for what its rebuild writes."""
+    baked = [
+        [path for path in (item / "artifacts").rglob("*") if path.is_file()]
+        for item in _bundled_items()
+    ]
+
+    assert baked
+    assert max(len(files) for files in baked) <= rebuilding.MOST_KEPT_FILES
+    assert max(sum(path.stat().st_size for path in files) for files in baked) <= (
+        rebuilding.MOST_KEPT_BYTES
+    )
+
+
+def test_the_step_cap_is_the_one_decided():
+    """A change to it is a decision about what an import may cost the worker."""
+    assert rebuilding.MOST_STEPS == 32
+
+
+def test_the_code_caps_are_the_ones_decided():
+    """A step's cap bounds what checking or building its code holds, and the
+    package's how much of that an import does: a change to either is a decision
+    about what an import may cost this process."""
+    assert rebuilding.MOST_CODE_BYTES == 256 * 1024
+    assert rebuilding.MOST_PACKAGE_CODE_BYTES == 1024 * 1024

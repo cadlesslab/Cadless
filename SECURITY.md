@@ -125,3 +125,15 @@ neither the API's port, whose routes take no credentials, nor anything outside.
 A build still runs as the worker's own user, so it can make the worker
 unavailable, by stopping it or filling staging; a worker whose socket a build
 took ends itself and is started afresh.
+
+Package import (`POST /packages/import`) must be reachable only by callers you
+trust. It takes no credentials, and each import rebuilds every step of the
+package on the build worker: for as long as that takes — up to its 900-second
+budget, and past it by about one step's clock — it holds the catalog's import
+gate, one of the route's admission places and, on a worker that takes one build
+at a time, the only build slot. Anyone who can reach the route can keep every
+other import and build waiting for minutes at a time. The loopback-only stack
+keeps it to this machine; anything that exposes the API further must put the
+route behind authentication, and a deployment whose proxy times requests out
+sooner than an import can take should run imports off the request path rather
+than shorten them.

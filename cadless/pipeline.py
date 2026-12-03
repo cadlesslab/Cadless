@@ -942,7 +942,7 @@ class Pipeline:
         )
 
     @staticmethod
-    def _write_motion(export_dir, order, releases) -> None:
+    def _write_motion(export_dir, order, releases, most_bytes: int | None = None) -> None:
         """Write the order and headings the viewport plays beside the exports.
 
         Nowhere to write to is an ordinary answer, as it is for the frames. A
@@ -959,13 +959,24 @@ class Pipeline:
         whether or not anything is drawn. Parts that cannot be read cost the
         travel and not the motion: the file is written without it, and the
         viewport spaces the parts the way it did before travel was measured.
+        So do parts past ``most_bytes``, given: see :func:`_exported_meshes`.
+        Given one, an order of more than :data:`BOUNDED_MOTION_MOST_PARTS` parts
+        is written as no motion at all: spacing them takes time in the square of
+        their number, meshes or none.
         """
         if not export_dir:
+            return
+        if most_bytes is not None and len(order) > BOUNDED_MOTION_MOST_PARTS:
+            logger.warning(
+                "assembly motion: %d parts, past %d, writing none",
+                len(order),
+                BOUNDED_MOTION_MOST_PARTS,
+            )
             return
         try:
             from cadless.assembly_guide import MOTION_FILE, motion_payload  # noqa: PLC0415
 
-            meshes = _exported_meshes(Path(export_dir))
+            meshes = _exported_meshes(Path(export_dir), most_bytes)
             text = json.dumps(motion_payload(order, releases, meshes), allow_nan=False)
             (Path(export_dir) / MOTION_FILE).write_text(text, encoding="utf-8")
         except Exception as exc:  # noqa: BLE001 — the motion, never the build
@@ -1103,13 +1114,15 @@ def _write_guide(
     writer=None,
     names=None,
     describe: bool = True,
+    motion_most_bytes: int | None = None,
 ):
     """How the accepted parts go together, or ``None`` where there is no assembly.
 
     The parts are called what their build named them. ``writer`` names the parts
     its build left unnamed with a model; without one they are numbered, and the
     sentences are the engine's either way. ``describe=False`` stops after the
-    motion, returning ``None``.
+    motion, returning ``None``. ``motion_most_bytes``, given, bounds the motion
+    as :meth:`Pipeline._write_motion` says.
 
     Never fatal, and for a sharper reason than the critique's: by this point the
     parts are built, measured and accepted, so a build that failed here would
@@ -1137,7 +1150,9 @@ def _write_guide(
     if len(order) < 2:
         return None
 
-    Pipeline._write_motion(export_dir, order, verdict.get("releases") or [])
+    Pipeline._write_motion(
+        export_dir, order, verdict.get("releases") or [], most_bytes=motion_most_bytes
+    )
     if not describe:
         return None
     try:
@@ -1186,6 +1201,9 @@ def rebuild(
     export_dir: str | None = None,
     assembly: AssemblySpec | None = None,
     describe: bool = True,
+    config: Settings | None = None,
+    export_scale: float = 1.0,
+    motion_most_bytes: int | None = None,
 ) -> Rebuild:
     """Run ``code`` once and judge its parts as :meth:`Pipeline.run` judges a build.
 
@@ -1199,9 +1217,19 @@ def rebuild(
 
     ``describe=False`` writes the motion alone, for a caller with nowhere to show
     a guide: its drawings are rendered on the CPU and would be made for nobody.
+    ``config`` and ``export_scale`` reach the run unchanged: a caller rebuilding
+    code it received sets its own clock and the units it was authored in, and
+    sets ``motion_most_bytes`` too, which bounds the motion as
+    :meth:`Pipeline._write_motion` says: it is measured here, from what that
+    code built.
     """
     res = run_code(
-        code, export_dir=export_dir, check_assembly=True, assembly_turn=assembly is not None
+        code,
+        export_dir=export_dir,
+        check_assembly=True,
+        assembly_turn=assembly is not None,
+        config=config,
+        export_scale=export_scale,
     )
     if not res.ok:
         return Rebuild(res, False, res.error, None, None)
@@ -1213,7 +1241,17 @@ def rebuild(
         _write_guide(None, "", code, None, export_dir, 1)
         return Rebuild(res, False, "assembly: " + signal, verdict, None)
     names = _part_names(res.parts, len(res.assembly.part_bboxes)) if res.assembly else None
-    guide = _write_guide(None, "", code, verdict, export_dir, 1, names=names, describe=describe)
+    guide = _write_guide(
+        None,
+        "",
+        code,
+        verdict,
+        export_dir,
+        1,
+        names=names,
+        describe=describe,
+        motion_most_bytes=motion_most_bytes,
+    )
     return Rebuild(res, True, None, verdict, guide)
 
 
@@ -1271,18 +1309,46 @@ def _clear_assembly_motion(export_dir) -> None:
         logger.warning("assembly motion: could not clear %s: %s", MOTION_FILE, exc)
 
 
-def _exported_meshes(directory: Path) -> list | None:
+# The most parts a bounded rebuild writes a motion for, and the most part files it
+# reads to measure their travel. Spacing them takes time in the square of their
+# number, in the process serving everyone, and where a bound is given the build
+# that decides how many there are is a stranger's.
+BOUNDED_MOTION_MOST_PARTS = 64
+
+
+def _exported_meshes(directory: Path, most_bytes: int | None = None) -> list | None:
     """The exported parts as triangle arrays, or ``None`` where one cannot be read.
 
     Through the shared reader, for the reason the guide's drawing gives: a
     second spelling of the part names drifts from the writer's quietly. One part
     that cannot be read is logged and costs the whole travel, since a travel
     measured without a part would clear everything but that part.
+
+    ``most_bytes``, given, is weighed before anything is read: parts holding
+    more than that between them, or more than :data:`BOUNDED_MOTION_MOST_PARTS`
+    of them, are read as none, at the same cost. Reading takes memory in proportion to
+    the triangles, in the process serving everyone, and a caller rebuilding a
+    stranger's code cannot trust that code to have built something small.
     """
     try:
         from cadless.catalog.thumbnail import load_mesh  # noqa: PLC0415
 
-        return [load_mesh(part) for part in exported_parts(directory, "stl")]
+        parts = exported_parts(directory, "stl")
+        # TECH-DEBT: a chat or edit build passes no bound, so its meshes are read
+        # whole / pass a bound from those routes as the import does
+        if most_bytes is not None:
+            held = sum(part.stat().st_size for part in parts)
+            if len(parts) > BOUNDED_MOTION_MOST_PARTS or held > most_bytes:
+                logger.warning(
+                    "assembly motion: %d parts of %d bytes, past %d parts or %d bytes, "
+                    "writing no travel",
+                    len(parts),
+                    held,
+                    BOUNDED_MOTION_MOST_PARTS,
+                    most_bytes,
+                )
+                return None
+        return [load_mesh(part) for part in parts]
     except Exception as exc:  # noqa: BLE001 — the travel, never the motion
         logger.warning("assembly motion: parts unreadable, writing no travel: %s", exc)
         return None

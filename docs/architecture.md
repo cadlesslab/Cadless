@@ -20,7 +20,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it) |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
-| `cadless/catalog/` | Catalog loading and the item manifest; reading a `.cls` package (`pack`). This build does not assemble one — core import depends only on reading, and a build that publishes takes its definitions from `pack` |
+| `cadless/catalog/` | Catalog loading and the item manifest; reading a `.cls` package (`pack`) and importing it, every step rebuilt on the build worker (`rebuild`). This build does not assemble one — core import depends only on reading, and a build that publishes takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 and puts the worker on no network: the API reaches it through a Unix socket on
@@ -182,9 +182,10 @@ API's own `data` volume.
 The provider seam, sandbox layers, local-first posture, embeddings behavior,
 candidate judging, the identity seam and the image decisions are recorded under
 `docs/adr/` and guarded by the corresponding tests. The trust rules for the item
-store (ADR-0011) are not yet held by code. They bind every change that writes,
-imports into or serves the store, and also the package import and the clearance
-shortcuts that exist today.
+store (ADR-0011) bind every change that writes, imports into or serves the store,
+and the clearance shortcuts that exist today; the package import holds rule 2
+but for its limit on starving other builds and the toolchain its keys name,
+keeping only what a rebuild of every step on the build worker wrote and measured.
 
 ## Data & Execution Flow
 
@@ -460,7 +461,7 @@ catalog content read-only.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
-  it holds no part of ADR-0011 rule 1.
+  it holds no part of ADR-0011 rule 1, and a package import refuses to run there.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
   worker at once (one unless set, `0` for no cap). A `unix:` address is held to
   one whatever it says, in the one API process compose runs, and a second longer

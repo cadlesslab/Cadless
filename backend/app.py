@@ -113,6 +113,24 @@ async def _report_orphans(store: Store) -> None:
     )
 
 
+async def _remove_import_leftovers() -> None:
+    """Delete what imports cut short by an earlier process left in their staging.
+
+    Nothing else would: staging is outside every root anything scans, and what an
+    import leaves there is a rebuild of a whole package. Never raises, so a data
+    directory it cannot sweep does not keep the server from starting.
+    """
+    from cadless.catalog.importer import remove_import_leftovers
+
+    try:
+        removed = await asyncio.to_thread(remove_import_leftovers)
+    except Exception:  # a sweep that fails must never block startup
+        logger.exception("could not remove what interrupted catalog imports left")
+        return
+    if removed:
+        logger.info("removed %d leftover(s) of interrupted catalog imports", len(removed))
+
+
 async def _autoload_catalog(store: Store) -> None:
     """Load every registered domain's catalog into the store.
 
@@ -213,6 +231,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if settings.settle_interrupted_on_start:
             await _settle_interrupted(store, before=started)
         await _report_orphans(store)
+        await _remove_import_leftovers()
         await _autoload_catalog(store)
         yield
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)

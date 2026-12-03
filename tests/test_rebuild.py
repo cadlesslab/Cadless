@@ -5,9 +5,13 @@ asks of the worker and what it does with the verdict.
 """
 
 import json
+import struct
 
+from cadless import pipeline
 from cadless.assembly_check import AssemblyMeasurements
 from cadless.assembly_guide import MOTION_FILE
+from cadless.catalog import thumbnail
+from cadless.config import Settings
 from cadless.pipeline import rebuild
 from cadless.printer_profile import AssemblySpec, BuildVolume
 from cadless.worker import ExecResult
@@ -79,6 +83,24 @@ def test_a_rebuild_asks_the_worker_to_measure_and_to_export_where_it_is_told(mon
         "check_assembly": True,
         "assembly_turn": False,
     }
+
+
+def test_a_rebuild_runs_on_the_clock_and_at_the_scale_its_caller_gives(monkeypatch, tmp_path):
+    """A caller rebuilding code it received, a package import, sets its own clock
+    and the units the code was authored in; dropped, a house would be written a
+    thousand times too small and a long step cut off at the chat clock."""
+    seen: dict = {}
+
+    def fake(code, *, export_scale=1.0, config=None, **_kwargs):
+        seen.update(export_scale=export_scale, config=config)
+        return _built()
+
+    monkeypatch.setattr("cadless.pipeline.run_code", fake)
+    clock = Settings(exec_timeout_secs=300.0)
+
+    rebuild("code", export_dir=str(tmp_path), config=clock, export_scale=1000.0)
+
+    assert seen == {"export_scale": 1000.0, "config": clock}
 
 
 def test_a_rebuild_of_an_assembly_runs_on_the_assembly_clock(monkeypatch):
@@ -176,6 +198,75 @@ def test_a_rebuild_told_not_to_describe_writes_its_motion_alone(monkeypatch, tmp
     assert (tmp_path / MOTION_FILE).exists()
     assert rb.guide is None
     assert not list(tmp_path.glob("guide_f*.png"))
+
+
+def _export_two_parts(directory) -> int:
+    """Write two one-triangle binary STLs where a build of two parts leaves them,
+    and return how many bytes they hold together."""
+    triangle = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
+    blob = b"\0" * 80 + struct.pack("<I", 1) + triangle
+    for index in range(2):
+        (directory / f"model_p{index}.stl").write_bytes(blob)
+    return 2 * len(blob)
+
+
+def _motion_read_with(monkeypatch, tmp_path, most_bytes) -> tuple[dict, list]:
+    _stub_run_code(monkeypatch, _built(_sound()))
+    held = _export_two_parts(tmp_path)
+    read: list = []
+    real = thumbnail.load_mesh
+    monkeypatch.setattr(thumbnail, "load_mesh", lambda path: read.append(path) or real(path))
+
+    rebuild("code", export_dir=str(tmp_path), describe=False, motion_most_bytes=most_bytes(held))
+
+    return json.loads((tmp_path / MOTION_FILE).read_text()), read
+
+
+def test_a_rebuild_bounded_below_its_parts_meshes_reads_none_and_writes_no_travel(
+    monkeypatch, tmp_path
+):
+    """The meshes are a stranger's code's output where the caller sets a bound,
+    read in this process, so they are weighed before any is read."""
+    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: held - 1)
+
+    assert read == []
+    assert motion["order"] == [0, 1]
+    assert "travel" not in motion
+
+
+def test_a_rebuild_within_the_bound_on_its_parts_meshes_measures_their_travel(
+    monkeypatch, tmp_path
+):
+    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: held)
+
+    assert len(read) == 2
+    assert "travel" in motion
+
+
+def test_a_bounded_rebuild_of_more_parts_than_it_measures_writes_no_motion(monkeypatch, tmp_path):
+    """Spacing the parts takes time in the square of their number, with or
+    without their meshes."""
+    monkeypatch.setattr(pipeline, "BOUNDED_MOTION_MOST_PARTS", 1)
+    _stub_run_code(monkeypatch, _built(_sound()))
+    _export_two_parts(tmp_path)
+
+    rebuild("code", export_dir=str(tmp_path), describe=False, motion_most_bytes=10_000)
+
+    assert not (tmp_path / MOTION_FILE).exists()
+
+
+def test_a_bounded_rebuild_reads_no_mesh_past_the_most_part_files_it_measures(
+    monkeypatch, tmp_path
+):
+    """A build can leave more part files than the parts its order names."""
+    monkeypatch.setattr(pipeline, "BOUNDED_MOTION_MOST_PARTS", 2)
+    _export_two_parts(tmp_path)
+    (tmp_path / "model_p2.stl").write_bytes((tmp_path / "model_p0.stl").read_bytes())
+
+    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: 10_000)
+
+    assert read == []
+    assert "travel" not in motion
 
 
 def test_a_refused_rebuild_leaves_no_motion_from_an_earlier_build(monkeypatch, tmp_path):

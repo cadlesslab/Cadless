@@ -1,0 +1,358 @@
+"""Rebuilding a received package's steps, so what an import keeps is what the engine built.
+
+A package carries each step's code and the files its author says that code
+builds. Those files are the author's word: a different solid, a shape made to
+look clear of its neighbour, or a file made to trip a viewer would read the same.
+So an import runs every step's code again, on the build worker, and keeps only
+what that run wrote and measured (ADR-0011 rule 2). The step's code is the recipe
+the files are rebuilt from, and the engine computes its key.
+
+Rejected: keeping the package's files beside the rebuild. Anything that later
+reads a version's files -- the viewer, the slicer, a key -- would have two
+answers, and the one from the package is the one this exists to keep out.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from cadless import exporters
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
+from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
+from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
+from cadless.config import Settings
+from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
+from cadless.params import extract_params
+
+logger = logging.getLogger(__name__)
+
+#: The most steps one import rebuilds, chosen with room for a kit larger than any
+#: the product shipped when it was set. Checked before the first build, so a
+#: package past it costs no build to refuse.
+MOST_STEPS = 32
+
+#: The most bytes of code one step may hold, far past any recipe a person writes.
+#: A step's code is held in this process while the step builds and is parsed to
+#: key it, and a parse holds far more than the code weighs, so this is what bounds
+#: what one step's code costs to hold and parse.
+MOST_CODE_BYTES = 256 * 1024
+
+#: The most bytes of code a package's steps may hold together, a step's counted
+#: again for every step that names it, since each step reads and builds its own.
+#: The cap above bounds what one step's code costs; this bounds how many times an
+#: import pays it, which a package could otherwise make the cap above times its
+#: steps.
+MOST_PACKAGE_CODE_BYTES = 1024 * 1024
+
+#: The most parts one step's rebuild may build. Each part is a file of every part
+#: kind kept in the item, and the number of parts is what lets a few lines of code
+#: leave thousands of files.
+MOST_PARTS = 64
+
+#: The most bytes, and the most files, an import keeps of what its rebuilds wrote,
+#: counted after each step. They are the ceilings a package is read under, so an
+#: import keeps no more of what its rebuilds wrote than a package of this format
+#: could have brought.
+MOST_KEPT_BYTES = MAX_UNCOMPRESSED_BYTES
+MOST_KEPT_FILES = MAX_ENTRIES
+
+#: Seconds of rebuilding after which an import starts no further step; each
+#: step's clock is also cut to what is left of them. Each step otherwise has the
+#: bake clock, the one items are authored under, so a kit that took minutes to
+#: author is not refused for taking them again; this bounds how long one import
+#: can hold the worker however many steps it brings. It is checked between
+#: steps, and a step's clock bounds the step's run rather than all the time the
+#: step takes, so an import can end past this by about one step's clock.
+IMPORT_BUDGET_SECS = 900.0
+#: The most bytes of part meshes read to measure one step's motion: as many as a
+#: binary STL of 200,000 triangles. The reading happens in this process, which
+#: serves everyone, and the meshes are what a stranger's code built; past this
+#: the step's motion is kept without its travel.
+MOTION_MOST_BYTES = 84 + 50 * 200_000
+
+#: The literal's Python types, as the key library names the types it keys.
+_LITERAL_TYPES = {bool: "bool", int: "int", float: "float", str: "str"}
+
+
+class RebuildRefused(Exception):
+    """A step did not rebuild, or the package is past a cap: the package is not imported.
+
+    ``too_large`` is set where the package asked for more than an import is
+    given, as opposed to code that no longer builds.
+    """
+
+    def __init__(self, reason: str, *, too_large: bool = False) -> None:
+        super().__init__(reason)
+        self.too_large = too_large
+
+
+class RebuildUnavailable(Exception):
+    """Nothing could rebuild the package now: no worker, or none that could take the build.
+
+    Not the package's fault, so it is reported as unavailable, never as a
+    package that does not build. ``transient`` is set where the worker was busy
+    with other builds for all the step could wait: asking again later can work,
+    where with no worker, or one whose answer was final, it cannot.
+    """
+
+    def __init__(self, reason: str, *, transient: bool = False) -> None:
+        super().__init__(reason)
+        self.transient = transient
+
+
+@dataclass(frozen=True)
+class RebuiltStep:
+    """What one step's rebuild left: its files, its measurements and its key.
+
+    ``files`` maps each artifact key a manifest uses (``stl``, ``stl:1``,
+    ``assembly``, ``assembly_glb``) to the file the rebuild wrote. ``volume`` and
+    ``bbox`` are in the units the step is authored in, as a manifest records
+    them. ``key`` is the step's leaf key, or ``None`` with ``unkeyed`` saying why.
+    """
+
+    index: int
+    files: dict[str, Path]
+    volume: float | None
+    bbox: tuple[float, float, float] | None
+    parts: list[str] | None
+    key: str | None
+    unkeyed: str | None
+
+
+Rebuilder = Callable[..., object]
+
+
+def refuse_past_step_cap(steps: int) -> None:
+    """Raise :class:`RebuildRefused`, as too large, for more steps than :data:`MOST_STEPS`."""
+    if steps > MOST_STEPS:
+        raise RebuildRefused(
+            f"this package has {steps} steps, and an import rebuilds at most {MOST_STEPS}",
+            too_large=True,
+        )
+
+
+def refuse_past_code_cap(index: int, size: int) -> None:
+    """Raise :class:`RebuildRefused`, as too large, for step ``index``'s code of
+    ``size`` bytes past :data:`MOST_CODE_BYTES`."""
+    if size > MOST_CODE_BYTES:
+        raise RebuildRefused(
+            f"step {index}'s code is {size} bytes, and an import rebuilds at most "
+            f"{MOST_CODE_BYTES} bytes of code a step",
+            too_large=True,
+        )
+
+
+def refuse_past_package_code_cap(size: int) -> None:
+    """Raise :class:`RebuildRefused`, as too large, for steps whose code comes to
+    ``size`` bytes together, past :data:`MOST_PACKAGE_CODE_BYTES`."""
+    if size > MOST_PACKAGE_CODE_BYTES:
+        raise RebuildRefused(
+            f"this package's steps hold {size} bytes of code together, and an import "
+            f"rebuilds at most {MOST_PACKAGE_CODE_BYTES} bytes of code together",
+            too_large=True,
+        )
+
+
+def rebuild_steps(
+    codes: Sequence[str],
+    out_dir: Path,
+    *,
+    scale: float,
+    settings: Settings,
+    rebuild: Rebuilder | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[RebuiltStep]:
+    """Rebuild each step's code in order into ``out_dir``, or refuse the package.
+
+    ``codes`` are the steps' code in step order, ``scale`` the millimetres in one
+    authoring unit. Each step's code is taken from ``codes`` when its turn comes
+    and not kept past it, so a sequence that reads it then holds one step's code
+    at a time. Each step is built into ``out_dir / "step-<n>"`` on the bake
+    clock, or on what is left of the import's budget where that is less, one at
+    a time, so an import holds one build slot at once.
+
+    ``rebuild`` is :func:`cadless.pipeline.rebuild` unless given. Unless given,
+    the build must go to the worker: a package's code is somebody else's, and
+    run beside the API it would hold none of the worker's confinement. A caller
+    that passes its own answers for where it runs.
+
+    Raises :class:`RebuildRefused` past :data:`MOST_STEPS`, for a step's code
+    past :data:`MOST_CODE_BYTES` before it is built, when a step's code does not
+    build or runs past its clock, for a step of more than :data:`MOST_PARTS`
+    parts, when what the steps rebuilt so far comes to more than
+    :data:`MOST_KEPT_BYTES` or :data:`MOST_KEPT_FILES`, and when the budget runs
+    out; and :class:`RebuildUnavailable` when nothing could run it.
+    """
+    refuse_past_step_cap(len(codes))
+    if rebuild is None:
+        if not settings.worker_url:
+            raise RebuildUnavailable(
+                "importing a package rebuilds its steps on the build worker, and this engine "
+                "has none configured"
+            )
+        from cadless.pipeline import rebuild  # noqa: PLC0415 - the pipeline imports the catalog
+
+    started = clock()
+    rebuilt: list[RebuiltStep] = []
+    # By a digest of the code rather than the code, which would keep every
+    # step's code held to the end.
+    keys: dict[str, tuple[str | None, str | None]] = {}
+    kept_bytes = kept_files = 0
+    for index, code in enumerate(codes, start=1):
+        encoded = code.encode("utf-8")
+        refuse_past_code_cap(index, len(encoded))
+        left = IMPORT_BUDGET_SECS - (clock() - started)
+        if left <= 0:
+            raise RebuildRefused(
+                f"rebuilding this package took longer than the {IMPORT_BUDGET_SECS:g} s an "
+                f"import is given, before step {index}",
+                too_large=True,
+            )
+        step_dir = out_dir / f"step-{index}"
+        step_dir.mkdir(parents=True)
+        wall = min(settings.bake_exec_timeout_secs, left)
+        config = settings.model_copy(update={"exec_timeout_secs": wall})
+        outcome = rebuild(
+            code,
+            export_dir=str(step_dir),
+            describe=False,
+            config=config,
+            export_scale=scale,
+            motion_most_bytes=MOTION_MOST_BYTES,
+        )
+        res = outcome.result
+        if res.unavailable:
+            # The worker's reason can name where this machine keeps its files,
+            # and the refusal goes to whoever sent the package: logged, not sent.
+            logger.warning("step %d of an import could not be rebuilt: %s", index, res.error)
+            raise RebuildUnavailable(
+                f"step {index} could not be rebuilt now: the build worker was busy with other "
+                "builds"
+                if res.busy
+                else f"step {index} could not be rebuilt: the build worker gave no result for it",
+                transient=res.busy,
+            )
+        if not outcome.ok:
+            if res.timed_out:
+                # On a clock the budget cut short, running out of it is the
+                # import being too large, not the step failing to build.
+                raise RebuildRefused(
+                    f"step {index} did not rebuild within {wall:g} s",
+                    too_large=wall < settings.bake_exec_timeout_secs,
+                )
+            raise RebuildRefused(f"step {index} no longer builds: {_told(outcome.error, settings)}")
+        files = _written(step_dir)
+        names = [part["name"] for part in res.parts] if res.parts else None
+        parts = parts_held(names, [key.split(":", 1)[0] for key in files])
+        if parts > MOST_PARTS:
+            raise RebuildRefused(
+                f"step {index} built {parts} parts, and an import keeps at most {MOST_PARTS} a step",
+                too_large=True,
+            )
+        kept_files += len(files)
+        kept_bytes += sum(path.stat().st_size for path in files.values())
+        if kept_files > MOST_KEPT_FILES or kept_bytes > MOST_KEPT_BYTES:
+            raise RebuildRefused(
+                f"by step {index} this package's rebuild came to {kept_files} files of "
+                f"{kept_bytes} bytes, and an import keeps at most {MOST_KEPT_FILES} files of "
+                f"{MOST_KEPT_BYTES} bytes",
+                too_large=True,
+            )
+        digest = hashlib.sha256(encoded).hexdigest()
+        if digest not in keys:
+            keys[digest] = _key(code)
+        key, unkeyed = keys[digest]
+        rebuilt.append(
+            RebuiltStep(
+                index=index,
+                files=files,
+                volume=res.volume,
+                bbox=res.bbox,
+                parts=names,
+                key=key,
+                unkeyed=unkeyed,
+            )
+        )
+    return rebuilt
+
+
+def _written(step_dir: Path) -> dict[str, Path]:
+    """The files a rebuild wrote, under the artifact keys a manifest gives them.
+
+    Read off the names the build gives its files, so this agrees with whatever
+    the build wrote rather than with what the build's reply says it wrote. A
+    file under any other name -- a guide's drawing, a scratch file -- is not one
+    the manifest records, and is removed so nothing else picks it up.
+    """
+    files: dict[str, Path] = {}
+    for kind in PART_KINDS:
+        for part, path in enumerate(exporters.exported_parts(step_dir, kind)):
+            files[kind if part == 0 else f"{kind}:{part}"] = path
+    whole = {name: kind for kind, name in ASSEMBLY_FILES.items()}
+    for path in step_dir.iterdir():
+        if path.name == MOTION_FILE:
+            files[MOTION_KIND] = path
+        elif path.name in whole:
+            files[whole[path.name]] = path
+    kept = set(files.values())
+    for path in step_dir.iterdir():
+        if path in kept:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    return files
+
+
+def _told(error: str | None, settings: Settings) -> str:
+    """A build's error as its sender may read it.
+
+    The sender fixes their code by it, so it is passed on, but a build that
+    failed writing its files names where they were going: under this machine's
+    data and staging directories, which are nobody else's business.
+    """
+    text = error or "the build failed"
+    # Every absolute spelling, since the run directory is named as resolved:
+    # through any link, and from the working directory when configured relative.
+    roots = {
+        str(spelling)
+        for root in (settings.worker_staging_root, settings.data_dir)
+        for spelling in (Path(root).absolute(), Path(root).resolve())
+    }
+    # Longest first: a shorter root can appear inside a longer one, and replaced
+    # first it would leave the rest of the longer one in the text.
+    for root in sorted(roots, key=len, reverse=True):
+        text = text.replace(root, "…")
+    return text
+
+
+def _key(code: str) -> tuple[str | None, str | None]:
+    """The step's leaf key, or ``None`` and the reason the key library gives.
+
+    A package of this format declares no param types, so each is typed as its
+    literal is written. That is what the code runs with, since nothing here
+    overrides a value, so the key names the solid that was rebuilt. A value of
+    another type is left untyped and the library refuses the recipe for it.
+
+    The toolchain named is this process's, where the key wants the one the leaf
+    was built on, the worker's.
+    """
+    try:
+        params = extract_params(code)
+        types = {
+            name: _LITERAL_TYPES[type(value)]
+            for name, value in params.items()
+            if type(value) in _LITERAL_TYPES
+        }
+        # TECH-DEBT: the key names this process's toolchain, not the worker's the
+        # leaf was built on / key with the toolchain the worker reports with its build
+        return leaf_key(code, params, types, toolchain_identity(helpers_called(code))), None
+    except ItemKeyError as error:
+        return None, str(error)

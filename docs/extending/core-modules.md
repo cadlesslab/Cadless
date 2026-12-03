@@ -98,10 +98,10 @@ loop in `Pipeline.run` checks code this tool is about to run from a model that
 just wrote it, so the reasons reach the model's next attempt.
 `catalog.pack.verify_steps` checks code that arrived from somewhere else, inside
 a `.cls` package, before an import writes it where the catalog loader would find
-it — an upload gate elsewhere may have run the same check once, and a package
-delivered any other way was never seen by anyone. All three call it as the
-one-argument pure function it is; a change to that signature has to be carried
-into the server's vendored copy as well.
+it and rebuilds it — an upload gate elsewhere may have run the same check once,
+and a package delivered any other way was never seen by anyone. All three call
+it as the one-argument pure function it is; a change to that signature has to
+be carried into the server's vendored copy as well.
 
 ## Changing the worker
 

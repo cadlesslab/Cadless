@@ -188,6 +188,10 @@ class ClsPackage:
         """Every step source. Decoding already succeeded when this was opened."""
         return _decode_steps(self.entries)
 
+    def step_names(self) -> frozenset[str]:
+        """The name of every step source :meth:`steps` gives, without reading any."""
+        return frozenset(_step_names(self.entries))
+
 
 @dataclass(frozen=True)
 class StepRefusal:
@@ -554,14 +558,17 @@ def _decode_steps(entries: Mapping[str, bytes]) -> dict[str, str]:
     finds it — so everything under the prefix is taken.
     """
     sources = {}
-    for name, blob in entries.items():
-        if not name.startswith(STEPS_PREFIX):
-            continue
+    for name in _step_names(entries):
         try:
-            sources[name] = blob.decode("utf-8")
+            sources[name] = entries[name].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ClsError(f"{name!r} is not valid utf-8, so it cannot be checked") from exc
     return sources
+
+
+def _step_names(entries: Mapping[str, bytes]) -> list[str]:
+    """Which entries are step sources, read off their names alone."""
+    return [name for name in entries if name.startswith(STEPS_PREFIX)]
 
 
 def _budget_for(fp: BinaryIO) -> int:

@@ -39,7 +39,14 @@ from cadless.catalog.manifest import load_manifest
 from cadless.catalog.pack import read_cls
 from cadless.config import settings
 from cadless.store import Store
-from tests.cls_fixtures import packed
+from tests.cls_fixtures import FakeRebuild, packed, rebuild_without_a_worker
+
+
+@pytest.fixture(autouse=True)
+def _rebuilt_by_a_stand_in(monkeypatch):
+    """Every import here rebuilds its steps through a stand-in for the build worker."""
+    return rebuild_without_a_worker(monkeypatch)
+
 
 ALLOWED_STEP = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
 BANNED_STEP = "import os\n\nresult = os.getcwd()\n"
@@ -92,7 +99,8 @@ def test_an_imported_item_is_one_the_existing_loader_can_read(tmp_path):
     assert manifest.id == "l-bracket"
     assert manifest.steps[0].code == "steps/01.py"
     assert (result.item_dir / "steps" / "01.py").read_text() == ALLOWED_STEP
-    assert (result.item_dir / "artifacts" / "01" / "model.stl").read_bytes() == b"solid\n"
+    stl = result.item_dir / manifest.steps[0].artifacts["stl"]
+    assert stl.read_bytes() == FakeRebuild.bytes_for(ALLOWED_STEP, "stl")
 
 
 def test_imported_items_land_beside_the_user_s_data_not_in_the_bundled_catalog(tmp_path):
@@ -757,11 +765,12 @@ def test_a_manifest_the_loader_could_not_read_is_refused_before_anything_is_writ
     assert nothing_imported()
 
 
-def test_a_package_naming_a_later_part_by_number_is_imported(tmp_path):
+def test_a_package_naming_a_later_part_by_number_is_imported_with_the_rebuild_s_files(tmp_path):
     """`glb:1` is the second glb part — the form a package names it in.
 
     It is not a kind with a colon in it, so the kind check reads the part of the
-    key before the number.
+    key before the number, and the package passes it. What is filed for each part
+    is what the rebuild wrote, never the package's file.
     """
     package = carried(
         a_manifest(
@@ -781,7 +790,9 @@ def test_a_package_naming_a_later_part_by_number_is_imported(tmp_path):
         },
     )
 
-    result = import_package(package, origin="a file")
+    rebuild = FakeRebuild(files={"model_p0.glb": b"rebuilt a", "model_p1.glb": b"rebuilt b"})
+
+    result = import_package(package, origin="a file", rebuild=rebuild)
 
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
 
@@ -794,7 +805,7 @@ def test_a_package_naming_a_later_part_by_number_is_imported(tmp_path):
             for a in await store.list_artifacts(version.id)
         )
 
-    assert asyncio.run(go()) == [("glb", 0, b"first"), ("glb", 1, b"second")]
+    assert asyncio.run(go()) == [("glb", 0, b"rebuilt a"), ("glb", 1, b"rebuilt b")]
 
 
 def test_an_artifact_kind_that_is_not_a_name_is_refused(tmp_path):
@@ -1013,8 +1024,10 @@ def test_a_derivation_naming_no_catalogue_is_dropped_rather_than_written_empty(t
     assert "derived_from" not in json.loads((result.item_dir / "source.json").read_text())
 
 
-def test_a_package_s_part_names_and_whole_assembly_survive_the_import(tmp_path):
-    """The manifest is written back out on import; names it dropped would be gone."""
+def test_the_rebuild_s_part_names_and_whole_assembly_replace_the_package_s(tmp_path):
+    """The package's names are its author's labels and its whole-assembly file its
+    author's file; the version gets the names the code gives its parts and the
+    file the rebuild wrote."""
     package = carried(
         a_manifest(
             steps=[
@@ -1039,7 +1052,12 @@ def test_a_package_s_part_names_and_whole_assembly_survive_the_import(tmp_path):
         },
     )
 
-    result = import_package(package, origin="a file")
+    rebuild = FakeRebuild(
+        files={"model_p0.glb": b"a", "model_p1.glb": b"b", "assembly.glb": b"rebuilt whole"},
+        parts=["frame", "cover"],
+    )
+
+    result = import_package(package, origin="a file", rebuild=rebuild)
 
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
 
@@ -1051,9 +1069,9 @@ def test_a_package_s_part_names_and_whole_assembly_survive_the_import(tmp_path):
         return version, whole
 
     version, whole = asyncio.run(go())
-    assert [part["name"] for part in version.parts] == ["base", "lid"]
+    assert [part["name"] for part in version.parts] == ["frame", "cover"]
     assert [(a.part, Path(a.path).name, Path(a.path).read_bytes()) for a in whole] == [
-        (0, "assembly.glb", b"whole")
+        (0, "assembly.glb", b"rebuilt whole")
     ]
 
 
@@ -1090,8 +1108,8 @@ def _kit(motion: bytes):
 
 
 def test_a_package_whose_motion_would_not_play_is_refused_before_anything_is_written(tmp_path):
-    """Found after the write instead, the item would hold its id on disk while
-    `load_manifest` refused it at every load."""
+    """Refused whole, before anything is built, though the item would have kept
+    the rebuild's motion rather than this one."""
     for_three = json.dumps({**json.loads(_LID_MOTION), "order": [0, 1, 2]}).encode()
 
     with pytest.raises(CatalogImportError, match="step 1.*order lists 3 parts, but 2 are drawn"):
@@ -1102,8 +1120,15 @@ def test_a_package_whose_motion_would_not_play_is_refused_before_anything_is_wri
     assert import_package(_kit(_LID_MOTION), origin="a file").item_dir.exists()
 
 
-def test_a_package_s_motion_reaches_the_version_it_loads_as(tmp_path):
-    result = import_package(_kit(_LID_MOTION), origin="a file")
+def test_the_rebuild_s_motion_reaches_the_version_in_place_of_the_package_s(tmp_path):
+    rebuilt = json.dumps(
+        {"order": [0, 1], "releases": [[], [0, 0, 1]], "stretch": [1, 1], "explode_fraction": 0.6}
+    ).encode()
+    rebuild = FakeRebuild(
+        files={"model_p0.glb": b"a", "model_p1.glb": b"b", "assembly.json": rebuilt}
+    )
+
+    result = import_package(_kit(_LID_MOTION), origin="a file", rebuild=rebuild)
 
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
 
@@ -1115,5 +1140,5 @@ def test_a_package_s_motion_reaches_the_version_it_loads_as(tmp_path):
 
     motions = asyncio.run(go())
     assert [(a.part, Path(a.path).name, Path(a.path).read_bytes()) for a in motions] == [
-        (0, "assembly.json", _LID_MOTION)
+        (0, "assembly.json", rebuilt)
     ]

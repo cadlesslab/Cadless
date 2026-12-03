@@ -402,13 +402,20 @@ def render_views(
 RENDERERS: list[Renderer] = [render_software]
 
 
-def render_thumbnail(mesh_path: Path, out_path: Path, size: int = DEFAULT_SIZE) -> Path:
+def render_thumbnail(
+    mesh_path: Path, out_path: Path, size: int = DEFAULT_SIZE, *, most_bytes: int | None = None
+) -> Path:
     """Render ``mesh_path`` to a ``size``x``size`` PNG at ``out_path``.
 
     Tries each renderer in :data:`RENDERERS` in order and returns on the first
     success; raises ``RuntimeError`` when every renderer fails (with each
-    failure noted) and ``ValueError`` for unloadable/empty meshes.
+    failure noted) and ``ValueError`` for unloadable/empty meshes, and for a
+    file past ``most_bytes`` before any of it is read. Drawing takes time and
+    memory in proportion to the triangles, so a caller drawing a mesh somebody
+    else's code wrote bounds it.
     """
+    if most_bytes is not None and Path(mesh_path).stat().st_size > most_bytes:
+        raise ValueError(f"{Path(mesh_path).name} is past {most_bytes} bytes, too large to draw")
     tris = load_mesh(Path(mesh_path))
     if tris.size == 0:
         raise ValueError(f"mesh has no triangles: {mesh_path}")
@@ -424,25 +431,22 @@ def render_thumbnail(mesh_path: Path, out_path: Path, size: int = DEFAULT_SIZE) 
     raise RuntimeError(f"every thumbnail renderer failed for {mesh_path}: {'; '.join(failures)}")
 
 
-def render_item_thumbnail(item_dir: Path, manifest: CatalogManifest) -> str | None:
+def render_item_thumbnail(
+    item_dir: Path, manifest: CatalogManifest, *, most_bytes: int | None = None
+) -> str | None:
     """Render an item's thumbnail from its final step's mesh artifact (#21).
 
-    Reads what a baked item already has rather than producing it: a project
-    being written out comes through here with its meshes in hand and never
-    executes anything. That is why this survived the move of the authoring
-    stack to the private pipeline — it belongs to the reading side.
-
-    **Kept for a build that publishes, and called by nothing here.** Its one
-    caller left with the publish path, exactly as the write-side vocabulary in
-    `catalog/pack.py` did; both are held for the same reason, and both are
-    unreferenced in this tree on purpose rather than by oversight.
+    Reads what an item already has rather than producing it: it is handed an
+    item whose meshes are written, and never executes anything. That is why
+    this survived the move of the authoring stack to the private pipeline — it
+    belongs to the reading side.
 
     **It draws one part.** A step built as several parts holds several meshes
     of a kind, and the picture is of the first of them: the part the kind's
     bare key names. A picture of one part still shows a reader something true
     about the model, where a size or a volume taken from one part would be wrong
     for the whole -- so a picture can answer where a measurement has to decline.
-    A listing needs one, and blocking a publish over its preview would be the
+    A listing needs one, and refusing an item over its preview would be the
     worse failure.
 
     The renderer chain is headless-safe (software rasterizer primary), so this
@@ -451,7 +455,7 @@ def render_item_thumbnail(item_dir: Path, manifest: CatalogManifest) -> str | No
     first part's file present. Raises ``ValueError`` before reading anything
     when the mesh path the manifest names does not stay inside the item, and
     whatever :func:`render_thumbnail` raises when a file that is present cannot
-    be drawn.
+    be drawn. ``most_bytes`` reaches :func:`render_thumbnail`.
     """
     if not manifest.steps:
         return None
@@ -464,6 +468,6 @@ def render_item_thumbnail(item_dir: Path, manifest: CatalogManifest) -> str | No
             continue
         mesh = step_artifact_path(item, final, keys[0])
         if mesh.exists():
-            render_thumbnail(mesh, item_dir / _THUMBNAIL_REL)
+            render_thumbnail(mesh, item_dir / _THUMBNAIL_REL, most_bytes=most_bytes)
             return _THUMBNAIL_REL
     return None
