@@ -377,6 +377,94 @@ def test_a_file_past_the_cap_is_refused(solids, tmp_path):
     assert _left_incoming(solids) == []
 
 
+def _held_to(solid_cap, tmp_path, measure=_measure):
+    data = tmp_path / "data"
+    return SolidStore(
+        data / "solids",
+        staging_root=data / "worker-staging",
+        cap=_CAP,
+        solid_cap=solid_cap,
+        measure=measure,
+    )
+
+
+def test_a_solid_past_the_solid_cap_is_refused_before_it_is_measured(tmp_path):
+    measured = []
+    solids = _held_to(4, tmp_path, lambda solid, into: measured.append(solid))
+
+    with pytest.raises(SolidRefused, match="past the cap of 4"):
+        _put(solids, _source(tmp_path / "src", {"solid.brep": b"12345"}))
+
+    assert measured == []
+    assert solids.entry(KEY) is None
+    assert _left_incoming(solids) == []
+
+
+def test_a_solid_past_the_solid_cap_is_refused_where_its_key_is_already_stored(tmp_path):
+    solids = _held_to(4, tmp_path)
+    _put(solids, _source(tmp_path / "first", {"solid.brep": b"1234"}))
+
+    with pytest.raises(SolidRefused, match="past the cap of 4"):
+        _put(solids, _source(tmp_path / "second", {"solid.brep": b"12345"}))
+
+
+def test_a_solid_that_grows_past_the_solid_cap_once_checked_is_refused(tmp_path, monkeypatch):
+    # Held to the cap where it is copied as well as where it is looked at, so a
+    # solid written to between the two is still held to it.
+    measured = []
+    solids = _held_to(4, tmp_path, lambda solid, into: measured.append(solid))
+    source = _source(tmp_path / "src", {"solid.brep": b"1234"})
+    checked = solid_store.staging.check_held
+
+    def checked_then_grown(held, names, cap):
+        size = checked(held, names, cap)
+        if list(names) == ["solid.brep"]:
+            with open(source / "solid.brep", "ab") as solid:
+                solid.write(b"56")
+        return size
+
+    monkeypatch.setattr(solid_store.staging, "check_held", checked_then_grown)
+
+    with pytest.raises(SolidRefused, match="past the cap of 4"):
+        _put(solids, source)
+
+    assert measured == []
+
+
+def test_a_solid_cap_past_the_store_s_own_cap_holds_the_solid_to_the_lower(tmp_path):
+    measured = []
+    data = tmp_path / "data"
+    solids = SolidStore(
+        data / "solids",
+        staging_root=data / "worker-staging",
+        cap=4,
+        solid_cap=_CAP,
+        measure=lambda solid, into: measured.append(solid),
+    )
+
+    with pytest.raises(SolidRefused, match="solid.brep is 5 bytes, past the cap of 4"):
+        _put(solids, _source(tmp_path / "src", {"solid.brep": b"12345"}))
+
+    assert measured == []
+
+
+def test_meshes_past_the_solid_cap_are_held_to_the_store_s_own_cap(tmp_path):
+    # The stand-in meshes are each a few bytes longer than the solid they are of.
+    solids = _held_to(4, tmp_path)
+
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"1234"}))
+
+    held = _held(solids)
+    assert all(len(held[file]) > 4 for file in LEVELS)
+
+
+def test_the_store_for_the_settings_holds_a_solid_to_what_a_measurement_may_send(tmp_path):
+    cfg = _no_worker(data_dir=tmp_path / "data", worker_measure_max_bytes=4)
+
+    with pytest.raises(SolidRefused, match="past the cap of 4"):
+        _put(SolidStore.for_settings(cfg), _source(tmp_path / "src", {"solid.brep": b"12345"}))
+
+
 def test_a_source_directory_that_is_a_link_is_refused(solids, tmp_path):
     real = _source(tmp_path / "real", {"solid.brep": b"b"})
     (tmp_path / "src").symlink_to(real)

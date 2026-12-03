@@ -87,7 +87,8 @@ def decode(data: bytes):
     than build123d's test of an edge between exactly two faces, which counts a
     pole or an apex as an edge of one and so refuses every sphere and pointed
     cone. A build keeps such a solid and its own verdict on it; only what is
-    measured again is held to this.
+    measured again is held to this, and :func:`sound` says ahead of time
+    whether a solid would be.
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
@@ -105,9 +106,15 @@ def decode(data: bytes):
     if shape.ShapeType() != TopAbs_SOLID:
         raise ValueError(f"the bytes hold a {shape.ShapeType().name}, not one solid")
     solid = Solid(shape)
-    if not solid.is_valid or not solid.volume > 0:
+    if not sound(solid):
         raise ValueError("not a valid closed solid")
     return solid
+
+
+def sound(solid) -> bool:
+    """Whether :func:`decode` would read ``solid`` back: valid to the kernel's checker,
+    and enclosing more than nothing."""
+    return bool(solid.is_valid) and solid.volume > 0
 
 
 def encode_kit(tree) -> dict:

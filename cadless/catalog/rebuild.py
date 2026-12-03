@@ -79,10 +79,11 @@ MOTION_MOST_BYTES = 84 + 50 * 200_000
 
 
 class RebuildRefused(Exception):
-    """A step did not rebuild, or the package is past a cap: the package is not imported.
+    """A step did not rebuild as one to keep, or the package is past a cap: it is not imported.
 
     ``too_large`` is set where the package asked for more than an import is
-    given, as opposed to code that no longer builds.
+    given, as opposed to code that no longer builds or builds what could not be
+    measured again.
     """
 
     def __init__(self, reason: str, *, too_large: bool = False) -> None:
@@ -182,7 +183,9 @@ def rebuild_steps(
 
     Raises :class:`RebuildRefused` past :data:`MOST_STEPS`, for a step's code
     past :data:`MOST_CODE_BYTES` before it is built, when a step's code does not
-    build or runs past its clock, for a step of more than :data:`MOST_PARTS`
+    build or runs past its clock, when the worker reports that a step built a
+    solid that would not be read back to be measured again, for a step of more
+    than :data:`MOST_PARTS`
     parts, when what the steps rebuilt so far comes to more than
     :data:`MOST_KEPT_BYTES` or :data:`MOST_KEPT_FILES`, and when the budget runs
     out; and :class:`RebuildUnavailable` when nothing could run it.
@@ -245,6 +248,9 @@ def rebuild_steps(
                     too_large=wall < settings.bake_exec_timeout_secs,
                 )
             raise RebuildRefused(f"step {index} no longer builds: {_told(outcome.error, settings)}")
+        if res.valid is False:
+            # Kept, it would be refused the first time it is measured again.
+            raise RebuildRefused(f"step {index} builds a solid that is not a valid closed solid")
         files = _written(step_dir)
         names = [part["name"] for part in res.parts] if res.parts else None
         parts = parts_held(names, [key.split(":", 1)[0] for key in files])

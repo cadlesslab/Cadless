@@ -14,7 +14,10 @@ steps are whole scripts with no per-part recipe and no poses, all but its limit
 on starving other builds and the toolchain its keys name. It rebuilds every step
 on the worker, one at a time, under caps on its steps, their code, their parts
 and what it keeps, and a time budget for the whole import, keeps only what that
-rebuild wrote and measured, keys each step from its script with this engine's
+rebuild wrote and measured, refuses a step whose solid the kernel's checker
+finds not valid or that encloses no volume, as measuring it again would, where
+the worker reports it, keys
+each step from its script with this engine's
 toolchain, which is the worker's only where both are built from one tree, and
 refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
@@ -37,7 +40,8 @@ retired first, as for a retirement. A record that is gone, a directory, a link,
 too large, unparsable, recording no measurement, or recording meshes that are
 not a level's or not its files is damage; one that fails to be read otherwise
 fails the store and replaces nothing. It takes files as rule 1 takes them out of
-staging, but only from the API's own copy: a source whose path, followed link by
+staging, a solid held to what a measurement may send before it is copied, but
+only from the API's own copy: a source whose path, followed link by
 link, passes through staging is refused, as is one it cannot follow. It refuses
 a root that overlaps staging. Whether the solid is the recipe's is the caller's
 word. Before an entry is put in place, one that replaces a damaged entry
@@ -232,7 +236,8 @@ Every change that writes, imports into or serves the store keeps all four.
    - *Shown by:* tests that
      - an import whose files differ from its recipe's rebuild stores the
        rebuild;
-     - a package whose recipe no longer builds is refused;
+     - a package whose recipe no longer builds is refused, and so is one whose
+       rebuild makes a solid that measuring it again would refuse;
      - a package's stated key, where it differs, gives way to the computed one;
      - a package past the part cap or the time budget is refused;
      - a signed file whose bytes differ from the signed digest is refused, and a
@@ -329,8 +334,9 @@ Every change that writes, imports into or serves the store keeps all four.
 - Importing runs each received recipe in the sandbox on arrival, where before
   only the static gate read it. It gets slower, by one sandboxed build per part
   (per step, in the package format that exists today), and a package whose
-  recipe no longer builds, or that is past the import's caps, is refused rather
-  than stored. This reaches the import that exists today.
+  recipe no longer builds, or builds a solid that could not be measured again
+  where the worker reports it, or that is past the import's caps, is refused
+  rather than stored. This reaches the import that exists today.
 - A package's solids, meshes, motion files and drawings are no longer stored
   unless a trusted signer signed them; until the engine rebuilds them or a
   trusted signer signs them, they are at most an unverified preview kept outside

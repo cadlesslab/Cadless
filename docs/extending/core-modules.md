@@ -173,8 +173,14 @@ caller that asks for fewer is one that reads the files on its own, and
 is what it gives up.
 
 `ExecResult` carries `ok` / `error` / `timed_out`, the geometry summary
-(`volume`, `bbox`, `part_count`, `manifold`, `min_wall_thickness`), the four
-artifact paths, and a `repair_context` the loop feeds back to the model.
+(`volume`, `bbox`, `part_count`, `manifold`, `valid`, `min_wall_thickness`),
+the four artifact paths, and a `repair_context` the loop feeds back to the model.
+`valid` says whether every solid of the result would be read back to be measured
+again -- valid to the kernel's checker and enclosing a volume, the test
+`solid_bytes.decode` holds a solid to -- and is `None` where the result holds no
+solid or the worker did not say. A build's only: a measurement, whose solids
+were read back already, reports `None`. A build keeps its own verdict; a catalog
+import refuses a step that is `False`.
 `volume` is every part's own, summed however deep its groups nest, and read
 from the same list of solids as the parts and the kit: parts that overlap count
 in each, not the space they fill together, and a solid put in twice counts
@@ -267,6 +273,9 @@ the same solid by `exporters.export_levels`, and `levels` describes all three by
 file name rather than path: a coarser level that came out larger is written as
 the finer one. Asked of more than one part, or with no glb or no directory to
 write, the measurement is refused.
+The solid store holds a solid to `worker_measure_max_bytes` as it takes it,
+before copying it, so it keeps none it could not send to be measured again; its
+meshes are held to `worker_file_max_bytes`.
 The solid store names each mesh of a solid by the leaf's key, its level, its
 linear deflection (relative to each edge's size) and angular deflection (in
 radians), and `exporters.mesher()`: the kernel parts of the toolchain and the

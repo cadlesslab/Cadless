@@ -5,8 +5,11 @@ runs headless in containers with no GL context guarantee. These tests exercise
 mesh parsing (binary/ascii STL, OBJ), the PNG output, and the renderer chain.
 """
 
+import os
 import re
+import signal
 import struct
+import tracemalloc
 from pathlib import Path
 
 import numpy as np
@@ -84,6 +87,68 @@ def test_load_mesh_obj_triangulates_polygons(tmp_path):
     tris = thumb.load_mesh(_write_obj(tmp_path / "mesh.obj"))
     # 1 quad (2 tris) + 1 triangle = 3 triangles
     assert tris.shape == (3, 3, 3)
+
+
+@pytest.mark.parametrize("write", [_write_binary_stl, _write_obj], ids=["stl", "obj"])
+def test_load_mesh_refuses_a_mesh_a_byte_past_its_bound(tmp_path, write):
+    path = write(tmp_path / ("mesh.obj" if write is _write_obj else "mesh.stl"))
+    bound = path.stat().st_size - 1
+
+    with pytest.raises(ValueError, match=f"past {bound} bytes"):
+        thumb.load_mesh(path, most_bytes=bound)
+
+
+def test_load_mesh_reads_a_mesh_at_its_bound(tmp_path):
+    path = _write_binary_stl(tmp_path / "tet.stl")
+
+    assert thumb.load_mesh(path, most_bytes=path.stat().st_size).shape == (4, 3, 3)
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs /proc")
+def test_a_mesh_is_held_to_its_bound_by_what_is_read_not_by_its_listed_size(tmp_path):
+    # A file can hold more than its size says, as /proc's do: the bound is held
+    # on the read itself, so at most a byte past it is read whatever was listed.
+    (tmp_path / "mesh.stl").symlink_to("/proc/self/status")
+
+    with pytest.raises(ValueError, match="past 10 bytes"):
+        thumb.render_thumbnail(tmp_path / "mesh.stl", tmp_path / "out.png", most_bytes=10)
+
+
+def test_load_mesh_reads_no_more_than_a_byte_past_its_bound(tmp_path):
+    path = tmp_path / "big.stl"
+    path.write_bytes(b"\0" * (4 << 20))
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="past 10 bytes"):
+            thumb.load_mesh(path, most_bytes=10)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1 << 20
+
+
+@pytest.mark.parametrize("make", ["directory", "fifo"])
+def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path, make):
+    path = tmp_path / "mesh.stl"
+    if make == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+
+    def waited(*_):
+        raise TimeoutError("the mesh was waited on")
+
+    # A pipe with no writer is waited on for ever where it is opened to read
+    # it: the alarm turns that into a failure here rather than a stalled run.
+    earlier = signal.signal(signal.SIGALRM, waited)
+    signal.alarm(5)
+    try:
+        with pytest.raises(ValueError, match="not a plain file"):
+            thumb.load_mesh(path)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, earlier)
 
 
 def test_load_mesh_unknown_format_raises(tmp_path):

@@ -45,7 +45,10 @@ $CADLESS_DATA_DIR/
 
 What lands is the engine's own rebuild: every step's code is run again on the
 build worker, and the item keeps the files and sizes that run produced, never
-the ones the package carried (ADR-0011 rule 2). Its thumbnail is drawn by the
+the ones the package carried (ADR-0011 rule 2). A step whose rebuilt solid the
+kernel's checker finds not valid, or that encloses no volume, is refused where
+the worker reports it, since measuring it again would refuse it; a worker of an
+earlier release reports nothing of it, and the step is kept. Its thumbnail is drawn by the
 engine from the rebuild, or left out where there is nothing it can draw: no
 mesh, one too large to draw, or one the drawing fails on. The package's code
 and text are kept as they came. An engine with no build worker refuses imports,
