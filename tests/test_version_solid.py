@@ -1,0 +1,796 @@
+"""A built version's solid kept in the solid store, and the version's root key."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+import aiosqlite
+import pytest
+from fastapi.testclient import TestClient
+
+import backend.routers.generation as gen
+from backend import solid_tasks, version_solid
+from backend.app import create_app
+from backend.routers import chat, versions
+from backend.solid_tasks import SolidTasks
+from backend.turns import TurnRegistry
+from backend.version_solid import keep_solid
+from cadless import solid_store
+from cadless.config import settings
+from cadless.identity import LOCAL, SYSTEM_KEY, Principal
+from cadless.pipeline import GenerationResult
+from cadless.scoped_store import ScopedStore
+from cadless.solid_store import Measured, SolidRefused, SolidStore
+from cadless.store import Store
+from tests.chat_api_helpers import (
+    ScriptedProvider,
+    StubPipeline,
+    _install,
+    _messages,
+    _stream_chat,
+    _text_turn,
+    _tool_turn,
+)
+
+A, B = "user-a", "user-b"
+CODE = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
+PARAMS = {"w": 10.0, "n": 2}
+TYPES = {"w": "float", "n": "int"}
+_FACTS = Measured(6.0, (1.0, 2.0, 3.0), True)
+#: How long a held measurement waits to be let go before it answers anyway: so
+#: a route that waits on it answers late, with its root kept, rather than never.
+_HELD_S = 5.0
+
+
+@pytest.fixture(autouse=True)
+def _no_catalog(monkeypatch, tmp_path):
+    # An app started here loads no catalog: no test here reads one, and loading
+    # the bundled one is most of what starting an app costs.
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+
+
+@pytest.fixture
+def store(tmp_path):
+    made = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    asyncio.run(made.init())
+    return made
+
+
+@pytest.fixture
+def solids(tmp_path, monkeypatch):
+    """The store every writer is handed, measuring by a stand-in, and what it measured."""
+    measured = []
+
+    def measure(solid):
+        measured.append(solid.read_bytes())
+        return _FACTS
+
+    made = SolidStore(
+        tmp_path / "data" / "solids",
+        staging_root=tmp_path / "data" / "worker-staging",
+        cap=1 << 20,
+        measure=measure,
+    )
+    monkeypatch.setattr(SolidStore, "for_settings", classmethod(lambda cls, config=None: made))
+    # A worker for the writer alone: a build asked of one would go to it.
+    monkeypatch.setattr(
+        version_solid, "settings", settings.model_copy(update={"worker_url": "http://w.invalid"})
+    )
+    return made, measured
+
+
+@pytest.fixture
+def held(solids, monkeypatch):
+    """A measurement that waits to be let go: set when it starts, and the event that lets it go."""
+    made, _ = solids
+    measuring, release = threading.Event(), threading.Event()
+
+    def measure(solid):
+        measuring.set()
+        release.wait(_HELD_S)
+        return _FACTS
+
+    monkeypatch.setattr(made, "measure", measure)
+    yield measuring, release
+    release.set()
+
+
+def _run(path: Path, files: dict[str, bytes]) -> Path:
+    path.mkdir(parents=True)
+    for name, data in files.items():
+        (path / name).write_bytes(data)
+    return path
+
+
+def _version(store: Store, owner: str, code: str = CODE):
+    async def go():
+        project = await store.create_project("p", owner=owner)
+        return await store.add_version(project.id, "a bar", code, True, owner=owner)
+
+    return asyncio.run(go())
+
+
+def _read(store: Store, version_id: int):
+    return asyncio.run(store.get_version(version_id))
+
+
+# ---- the store's capability --------------------------------------------------
+
+
+def test_a_kept_solid_is_held_by_its_version_and_is_its_root(store, solids, tmp_path):
+    made, _ = solids
+    version = _version(store, A)
+    source = _run(tmp_path / "s", {"solid.brep": b"brep"})
+
+    key = asyncio.run(
+        store.keep_version_solid(
+            version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+        )
+    )
+
+    assert _read(store, version.id).root_key == key
+    assert asyncio.run(store.node_holders(key)) == [f"version:{version.id}"]
+    assert made.entry(key) is not None
+
+
+def test_another_owner_s_version_is_refused_before_anything_is_stored(store, solids, tmp_path):
+    made, measured = solids
+    version = _version(store, A)
+    source = _run(tmp_path / "s", {"solid.brep": b"brep"})
+
+    with pytest.raises(LookupError):
+        asyncio.run(
+            store.keep_version_solid(
+                version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=B
+            )
+        )
+
+    assert measured == []
+    assert not made.root.exists()
+    assert _read(store, version.id).root_key is None
+
+
+def test_a_version_its_owner_may_read_but_not_write_is_refused(store, solids, tmp_path):
+    made, measured = solids
+    shipped = _version(store, SYSTEM_KEY)
+    source = _run(tmp_path / "s", {"solid.brep": b"brep"})
+
+    assert asyncio.run(store.get_version(shipped.id, owner=A)) is not None
+    with pytest.raises(LookupError):
+        asyncio.run(
+            store.keep_version_solid(
+                shipped.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+            )
+        )
+
+    assert measured == []
+    assert _read(store, shipped.id).root_key is None
+
+
+def _before_it_is_recorded(monkeypatch, step):
+    """Await ``step`` with what a put stored once its rows are written, before its root is."""
+    stored = solid_store.store_solid
+
+    async def step_first(*args, then, **kwargs):
+        async def stepped(done):
+            await step(done)
+            await then(done)
+
+        return await stored(*args, then=stepped, **kwargs)
+
+    monkeypatch.setattr(solid_store, "store_solid", step_first)
+
+
+def _kept_late(store, solids, version, source):
+    made, _ = solids
+    return store.keep_version_solid(
+        version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+    )
+
+
+def test_a_node_retired_before_it_is_recorded_is_no_root(store, solids, tmp_path, monkeypatch):
+    version = _version(store, A)
+    _before_it_is_recorded(monkeypatch, lambda done: store.forget_node(done.key))
+
+    with pytest.raises(LookupError):
+        asyncio.run(_kept_late(store, solids, version, _run(tmp_path / "s", {"solid.brep": b"b"})))
+
+    assert _read(store, version.id).root_key is None
+
+
+def test_a_keep_its_project_outlived_leaves_a_node_another_version_holds(
+    store, solids, tmp_path, monkeypatch
+):
+    other, late = _version(store, A), _version(store, A)
+    _keep(store, other, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    _before_it_is_recorded(monkeypatch, lambda done: store.delete_project(late.project_id))
+
+    with pytest.raises(LookupError):
+        asyncio.run(_kept_late(store, solids, late, _run(tmp_path / "s", {"solid.brep": b"b"})))
+
+    assert _kept(store, solids)
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{other.id}"]
+
+
+def test_a_keep_its_project_outlived_keeps_a_node_an_item_is_keyed_by(
+    store, solids, tmp_path, monkeypatch
+):
+    late = _version(store, A)
+
+    async def keyed_then_deleted(done):
+        await _member_of(store, "c" * 64, done.key)
+        await store.delete_project(late.project_id)
+
+    _before_it_is_recorded(monkeypatch, keyed_then_deleted)
+
+    # A lookup error, as for any version gone by then: the item keeps the node.
+    with pytest.raises(LookupError):
+        asyncio.run(_kept_late(store, solids, late, _run(tmp_path / "s", {"solid.brep": b"b"})))
+
+    assert _kept(store, solids)
+
+
+# ---- the writer --------------------------------------------------------------
+
+
+def _keep(store, version, run_dir, code=CODE, owner=A):
+    """Keep the solid in ``run_dir`` for ``version``, wait until it is stored, and return its root."""
+
+    async def go():
+        tasks = SolidTasks(store)
+        scoped = ScopedStore(store, Principal(owner))
+        await keep_solid(tasks, scoped, version.id, run_dir, code)
+        await tasks.drain()
+
+    asyncio.run(go())
+    return _read(store, version.id).root_key
+
+
+def test_two_versions_of_one_script_store_its_solid_once_held_by_both(store, solids, tmp_path):
+    made, measured = solids
+    first, second = _version(store, A), _version(store, A)
+
+    keys = [
+        _keep(store, version, _run(tmp_path / f"r{n}", {"solid.brep": b"brep"}))
+        for n, version in enumerate((first, second))
+    ]
+
+    assert keys[0] is not None and keys[0] == keys[1]
+    assert len(measured) == 1
+    assert asyncio.run(store.node_holders(keys[0])) == sorted(
+        [f"version:{first.id}", f"version:{second.id}"]
+    )
+    assert [_read(store, v.id).root_key for v in (first, second)] == keys
+
+
+def test_the_solid_is_stored_alone_and_the_build_s_exports_are_left(store, solids, tmp_path):
+    made, _ = solids
+    version = _version(store, A)
+    run_dir = _run(
+        tmp_path / "r", {"solid.brep": b"brep", "model.glb": b"glb", "model.step": b"step"}
+    )
+
+    key = _keep(store, version, run_dir)
+
+    assert {b.kind for b in asyncio.run(store.get_node(key)).blobs} == {"brep"}
+    assert sorted(p.name for p in run_dir.iterdir()) == ["model.glb", "model.step"]
+
+
+def test_nothing_set_apart_is_left_once_a_solid_is_stored(store, solids, tmp_path):
+    _keep(store, _version(store, A), _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert list((tmp_path / "artifacts" / "_staging").iterdir()) == []
+
+
+def test_a_build_that_left_no_solid_records_no_root(store, solids, tmp_path):
+    made, measured = solids
+    version = _version(store, A)
+
+    assert _keep(store, version, _run(tmp_path / "r", {"model_p0.glb": b"glb"})) is None
+
+    assert measured == []
+    assert not made.root.exists()
+    assert _read(store, version.id).root_key is None
+
+
+def test_a_solid_that_is_refused_leaves_the_version_as_it_was(
+    store, solids, tmp_path, monkeypatch, caplog
+):
+    made, _ = solids
+
+    def refused(solid):
+        raise SolidRefused("no worker measured the solid")
+
+    monkeypatch.setattr(made, "measure", refused)
+    version = _version(store, A)
+    run_dir = _run(tmp_path / "r", {"solid.brep": b"brep", "model.glb": b"glb"})
+
+    with caplog.at_level(logging.INFO, logger=version_solid.__name__):
+        assert _keep(store, version, run_dir) is None
+
+    # At info: a refusal is the store answering as it should.
+    [said] = [r for r in caplog.records if "no worker measured the solid" in r.getMessage()]
+    assert said.levelno == logging.INFO
+    assert _read(store, version.id) == version
+    assert sorted(p.name for p in run_dir.iterdir()) == ["model.glb"]
+
+
+def test_with_no_worker_nothing_is_set_apart_or_stored(store, solids, tmp_path, monkeypatch):
+    made, _ = solids
+    monkeypatch.setattr(version_solid, "settings", settings.model_copy(update={"worker_url": ""}))
+    version = _version(store, A)
+    run_dir = _run(tmp_path / "r", {"solid.brep": b"brep"})
+
+    assert _keep(store, version, run_dir) is None
+
+    assert sorted(p.name for p in run_dir.iterdir()) == ["solid.brep"]
+    assert not made.root.exists()
+
+
+def test_a_script_no_key_names_records_no_root(store, solids, tmp_path):
+    _, measured = solids
+    drawn = 'result = Text("a", 5)\n'
+    version = _version(store, A, code=drawn)
+
+    assert _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"b"}), code=drawn) is None
+
+    assert measured == []
+    assert _read(store, version.id).root_key is None
+
+
+def test_a_fault_while_storing_never_fails_the_version(
+    store, solids, tmp_path, monkeypatch, caplog
+):
+    async def broken(self, *args, **kwargs):
+        raise RuntimeError("the disk went away")
+
+    monkeypatch.setattr(ScopedStore, "keep_version_solid", broken)
+    version = _version(store, A)
+
+    with caplog.at_level(logging.INFO, logger=version_solid.__name__):
+        assert _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"b"})) is None
+
+    # At warning: a fault is something gone wrong.
+    [said] = [r for r in caplog.records if "could not be stored" in r.getMessage()]
+    assert said.levelno == logging.WARNING
+
+
+# ---- the routes that save a version ------------------------------------------
+
+
+@pytest.fixture
+def client(store):
+    with TestClient(create_app(store=store)) as c:
+        yield c
+
+
+def _drained(client):
+    """Wait until every solid the app is still storing is stored, or given up."""
+    client.portal.call(client.app.state.solid_tasks.drain)
+
+
+def _current_when_kept(store, monkeypatch, module):
+    """Whether each version was current already when its solid was kept: a list, one per call."""
+    seen = []
+    real = module.keep_solid
+
+    async def spy(tasks, scoped, version_id, run_dir, code):
+        version = await store.get_version(version_id)
+        project = await store.get_project(version.project_id)
+        seen.append(project.current_version_id == version_id)
+        return await real(tasks, scoped, version_id, run_dir, code)
+
+    monkeypatch.setattr(module, "keep_solid", spy)
+    return seen
+
+
+def _holds(store, version_id):
+    root = _read(store, version_id).root_key
+    return root is not None and asyncio.run(store.node_holders(root)) == [f"version:{version_id}"]
+
+
+def _built(intent, export_dir, on_progress=None, prior_code=None):
+    (Path(export_dir) / "model.glb").write_bytes(b"glTF")
+    (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+    return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
+
+
+def test_a_generated_version_records_its_solid(client, store, solids, monkeypatch):
+    monkeypatch.setattr(gen, "generate_cad", _built)
+    current = _current_when_kept(store, monkeypatch, gen)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    version = client.post(f"/projects/{pid}/generate", json={"prompt": "a bar"}).json()["version"]
+    _drained(client)
+
+    assert _holds(store, version["id"])
+    assert current == [True]
+
+
+def test_a_generation_is_done_while_its_solid_is_still_being_stored(
+    client, store, solids, held, monkeypatch
+):
+    _, release = held
+    monkeypatch.setattr(gen, "generate_cad", _built)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with client.stream("GET", f"/projects/{pid}/generate/stream", params={"prompt": "a"}) as r:
+        events = [json.loads(line[5:]) for line in r.iter_lines() if line.startswith("data:")]
+    [done] = [event for event in events if event["event"] == "done"]
+
+    assert done["ok"] is True
+    assert _read(store, done["version_id"]).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, done["version_id"])
+
+
+def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
+    client, store, solids, monkeypatch
+):
+    def built(intent, export_dir, on_progress=None, prior_code=None):
+        (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+        return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
+
+    monkeypatch.setattr(gen, "generate_cad", built)
+    settled = []
+
+    async def spy(tasks, scoped, version_id, run_dir, code):
+        version = await store.get_version(version_id)
+        session = await store.get_or_create_session(version.project_id)
+        replies = [m for m in await store.list_messages(session.id) if m.version_id == version_id]
+        settled.append([m.status for m in replies])
+
+    monkeypatch.setattr(gen, "keep_solid", spy)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    client.post(f"/projects/{pid}/generate", json={"prompt": "a bar"})
+
+    assert settled == [["ok"]]
+
+
+_BOX = 'from build123d import *\nparams = {"size": 10}\nresult = Box(params["size"], 2, 3)\n'
+
+
+def _a_box(store):
+    async def seed():
+        project = await store.create_project("P")
+        return await store.add_version(project.id, "a box", _BOX, True, parameters={"size": 10})
+
+    return asyncio.run(seed())
+
+
+def test_a_reparametrized_version_records_its_solid(client, store, solids, monkeypatch):
+    version = _a_box(store)
+    current = _current_when_kept(store, monkeypatch, versions)
+
+    reply = client.post(f"/versions/{version.id}/reparametrize", json={"params": {"size": 12}})
+    _drained(client)
+
+    assert reply.status_code == 200, reply.text
+    assert _holds(store, reply.json()["version"]["id"])
+    assert current == [True]
+
+
+def test_a_change_of_params_answers_while_its_solid_is_still_being_stored(
+    client, store, solids, held
+):
+    _, release = held
+    version = _a_box(store)
+
+    reply = client.post(f"/versions/{version.id}/reparametrize", json={"params": {"size": 12}})
+
+    assert reply.status_code == 200, reply.text
+    made = reply.json()["version"]["id"]
+    assert _read(store, made).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, made)
+
+
+def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeypatch):
+    current = _current_when_kept(store, monkeypatch, chat)
+    staging = tmp_path / "staging"
+    built = _run(staging / "turn", {"model.glb": b"glTF", "solid.brep": b"brep"})
+    payload = {"ok": True, "code": CODE, "thumbnail": str(built / "model.glb")}
+
+    async def go():
+        tasks = SolidTasks(store)
+        project = await store.create_project("P")
+        made = await chat._persist_tool_version(
+            store, project.id, "a bar", payload, staging=staging, solid_tasks=tasks
+        )
+        await tasks.drain()
+        return made
+
+    assert _holds(store, asyncio.run(go()))
+    assert current == [True]
+
+
+class _SolidPipeline(StubPipeline):
+    """The stand-in build, leaving a solid beside its exports as a build of one part does."""
+
+    def run(self, intent, export_dir=None, *args, **kwargs):
+        result = super().run(intent, export_dir, *args, **kwargs)
+        (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+        return result
+
+
+def test_a_chat_turn_settles_ok_while_its_solid_is_still_being_stored(
+    client, store, solids, held, monkeypatch
+):
+    """The turn's thread waits only so long for a write, and its settle takes the
+    write lock the write holds: a turn that settles, and settles ok, while the solid
+    is still being stored waited on neither."""
+    _, release = held
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("Done."),
+        ]
+    )
+    _install(monkeypatch, provider, _SolidPipeline())
+    monkeypatch.setattr(chat, "_BRIDGE_TIMEOUT_S", 2.0)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    events = _stream_chat(client, pid)
+
+    assert not [event for event in events if event.get("event") == "error"]
+    [reply] = [m for m in _messages(store, pid) if m.role == "assistant"]
+    assert (reply.status, reply.version_id is not None) == ("ok", True)
+    assert _read(store, reply.version_id).root_key is None
+    release.set()
+    _drained(client)
+    assert _holds(store, reply.version_id)
+
+
+# ---- a deleted project lets go ----------------------------------------------
+
+
+def _key(solids) -> str:
+    made, _ = solids
+    return made.key_of(CODE, PARAMS, TYPES)[0]
+
+
+def _delete(store, project_id: int, owner: str = A) -> bool:
+    """Delete the project as ``owner``, and wait until what it let go of is retired."""
+
+    async def go():
+        tasks = SolidTasks(store)
+        deleted = await ScopedStore(store, Principal(owner)).delete_project(
+            project_id, released=tasks.let_go
+        )
+        await tasks.drain()
+        return deleted
+
+    return asyncio.run(go())
+
+
+def _gone(store, solids) -> bool:
+    made, _ = solids
+    key = _key(solids)
+    return asyncio.run(store.get_node(key)) is None and made.entry(key) is None
+
+
+def _kept(store, solids) -> bool:
+    made, _ = solids
+    key = _key(solids)
+    return asyncio.run(store.get_node(key)) is not None and made.entry(key) is not None
+
+
+def test_deleting_a_project_retires_the_node_its_version_held(client, store, solids, tmp_path):
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    version = asyncio.run(store.add_version(pid, "a bar", CODE, True))
+    _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}), owner=LOCAL.key)
+    assert _kept(store, solids)
+
+    assert client.delete(f"/projects/{pid}").status_code == 204
+    _drained(client)
+
+    # Its rows, the script's text among them, and its files.
+    assert _gone(store, solids)
+
+
+def test_a_deleted_project_s_versions_let_go_of_what_they_held(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert asyncio.run(store.delete_project(version.project_id))
+
+    assert asyncio.run(store.node_holders(key)) == []
+
+
+def test_a_project_its_owner_may_not_delete_keeps_what_its_versions_hold(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+
+    assert _delete(store, version.project_id, owner=B) is False
+
+    assert asyncio.run(store.node_holders(key)) == [f"version:{version.id}"]
+
+
+def test_a_node_another_project_s_version_holds_is_kept(store, solids, tmp_path):
+    gone, kept = _version(store, A), _version(store, A)
+    for n, version in enumerate((gone, kept)):
+        _keep(store, version, _run(tmp_path / f"r{n}", {"solid.brep": b"brep"}))
+
+    assert _delete(store, gone.project_id)
+
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{kept.id}"]
+    assert _kept(store, solids)
+
+
+async def _member_of(store, parent, child):
+    async with aiosqlite.connect(store.db_path) as db:
+        await db.execute(
+            "INSERT INTO nodes (key, kind, doc_json, created_at) VALUES (?, 'members', '{}', 't')",
+            (parent,),
+        )
+        await db.execute(
+            "INSERT INTO node_members (parent_key, name, child_key, placement_json)"
+            " VALUES (?, 'leg', ?, '[]')",
+            (parent, child),
+        )
+        await db.commit()
+
+
+def test_a_node_an_item_is_keyed_by_is_kept(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    asyncio.run(_member_of(store, "c" * 64, key))
+
+    assert _delete(store, version.project_id)
+
+    assert _kept(store, solids)
+
+
+def test_a_solid_stored_once_its_project_was_deleted_is_let_go(store, solids, held, tmp_path):
+    measuring, release = held
+    version = _version(store, A)
+
+    async def go():
+        tasks = SolidTasks(store)
+        scoped = ScopedStore(store, Principal(A))
+        await keep_solid(
+            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+        )
+        assert await asyncio.to_thread(measuring.wait, _HELD_S)
+        assert await scoped.delete_project(version.project_id, released=tasks.let_go)
+        release.set()
+        await tasks.drain()
+
+    asyncio.run(go())
+
+    assert _gone(store, solids)
+
+
+# ---- shutdown ----------------------------------------------------------------
+
+
+def test_closing_while_a_solid_is_measured_leaves_it_held_by_its_version(
+    store, solids, held, tmp_path
+):
+    measuring, release = held
+    version = _version(store, A)
+
+    async def go():
+        tasks = SolidTasks(store)
+        scoped = ScopedStore(store, Principal(A))
+        await keep_solid(
+            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+        )
+        assert await asyncio.to_thread(measuring.wait, _HELD_S)
+        closing = asyncio.ensure_future(tasks.close())
+        # Long enough for the keep to be cancelled while it is still measured.
+        await asyncio.sleep(0.1)
+        release.set()
+        await closing
+
+    asyncio.run(go())
+
+    assert asyncio.run(store.node_holders(_key(solids))) == [f"version:{version.id}"]
+    assert _read(store, version.id).root_key == _key(solids)
+
+
+def test_a_let_go_the_store_refuses_is_logged_as_a_warning(store, solids, monkeypatch, caplog):
+    async def refused(*args, **kwargs):
+        raise SolidRefused("the store could not take it apart")
+
+    monkeypatch.setattr(solid_tasks, "retire_solid", refused)
+
+    async def go():
+        tasks = SolidTasks(store)
+        tasks.let_go(["d" * 64])
+        await tasks.drain()
+
+    with caplog.at_level(logging.INFO, logger=solid_tasks.__name__):
+        asyncio.run(go())
+
+    [said] = [r for r in caplog.records if r.name == solid_tasks.__name__]
+    assert said.levelno == logging.WARNING
+    assert "the store could not take it apart" in said.getMessage()
+
+
+def test_a_task_that_fails_is_logged_as_an_error(store, caplog):
+    async def fails():
+        raise RuntimeError("the disk went away")
+
+    async def go():
+        tasks = SolidTasks(store)
+        tasks.start(fails())
+        await tasks.drain()
+
+    with caplog.at_level(logging.ERROR, logger=solid_tasks.__name__):
+        asyncio.run(go())
+
+    [said] = [r for r in caplog.records if r.name == solid_tasks.__name__]
+    assert said.levelno == logging.ERROR
+    assert str(said.exc_info[1]) == "the disk went away"
+
+
+def test_a_stopping_app_closes_its_solid_tasks_once_its_turns_have_drained(store, monkeypatch):
+    # What closing does is told apart from what a stopping loop does anyway --
+    # cancel and await every task left -- only by when it happens, so it is
+    # the calls and their order that are held here.
+    calls = []
+    drain, close = TurnRegistry.drain, SolidTasks.close
+
+    async def drained(self, grace_s):
+        await drain(self, grace_s)
+        calls.append("turns drained")
+
+    async def closed(self):
+        await close(self)
+        calls.append("solid tasks closed")
+
+    monkeypatch.setattr(TurnRegistry, "drain", drained)
+    monkeypatch.setattr(SolidTasks, "close", closed)
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert calls == ["turns drained", "solid tasks closed"]
+
+
+def test_closing_cancels_every_task_and_waits_for_it_to_end(store):
+    ended = []
+
+    async def stores():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append("ended")
+
+    async def go():
+        tasks = SolidTasks(store)
+        tasks.start(stores())
+        await asyncio.sleep(0)
+        await asyncio.wait_for(tasks.close(), 5)
+        return list(ended)
+
+    assert asyncio.run(go()) == ["ended"]
+
+
+# ---- startup -----------------------------------------------------------------
+
+
+def test_a_start_sweeps_what_a_put_left_once_it_is_old_enough(store, solids):
+    made, _ = solids
+    old, fresh = made.root / ".incoming" / "old", made.root / ".incoming" / "fresh"
+    for left in (old, fresh):
+        left.mkdir(parents=True)
+        (left / "solid.brep").write_bytes(b"part of a put")
+    hours_ago = time.time() - 2 * 3600
+    os.utime(old, (hours_ago, hours_ago))
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert not old.exists()
+    assert fresh.exists()

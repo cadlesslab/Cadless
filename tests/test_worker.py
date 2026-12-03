@@ -797,6 +797,98 @@ def test_a_build_of_several_parts_makes_no_scaled_copy_of_its_whole(tmp_path, ca
     assert points.max(axis=0) - points.min(axis=0) == pytest.approx([10, 20, 30], abs=1e-3)
 
 
+def test_a_build_of_one_part_leaves_its_solid_unscaled_and_in_place(tmp_path, capsys):
+    from cadless.solid_bytes import decode
+
+    out = tmp_path / "out"
+    out.mkdir()
+    code = "from build123d import *\nresult = Pos(5, 0, 0) * Box(10, 20, 30)\n"
+
+    assert _child(tmp_path, capsys, code, str(out), "2.0")["ok"] is True
+
+    solid = decode((out / "solid.brep").read_bytes())
+    # The build's own shape: neither scaled for its exports nor left placed.
+    assert solid.volume == pytest.approx(6000.0)
+    assert tuple(solid.bounding_box().min) == pytest.approx((0.0, -10.0, -15.0))
+    assert solid.wrapped.Location().IsIdentity()
+
+
+def test_a_build_of_several_parts_leaves_no_solid_and_clears_an_earlier_one(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "solid.brep").write_bytes(b"an earlier build's")
+    code = (
+        "from build123d import *\nresult = Compound([Box(1, 1, 1), Pos(3, 0, 0) * Box(1, 1, 1)])\n"
+    )
+
+    assert _child(tmp_path, capsys, code, str(out))["ok"] is True
+
+    assert not (out / "solid.brep").exists()
+
+
+def test_a_build_of_one_solid_beside_other_geometry_leaves_no_solid(tmp_path, capsys):
+    # Its one part is the solid, but the build is more than it: kept, the solid
+    # would stand for a build whose box it does not fill.
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "solid.brep").write_bytes(b"an earlier build's")
+    code = "from build123d import *\nresult = Compound([Box(1, 1, 1), Pos(0, 0, 5) * Rectangle(4, 4)])\n"
+
+    payload = _child(tmp_path, capsys, code, str(out))
+
+    assert payload["ok"] is True and len(payload["parts"]) == 1
+    assert not (out / "solid.brep").exists()
+
+
+def test_a_compound_of_one_solid_and_nothing_else_leaves_it(tmp_path, capsys):
+    from cadless.solid_bytes import decode
+
+    out = tmp_path / "out"
+    out.mkdir()
+    code = "from build123d import *\nresult = Compound([Compound([Box(1, 2, 3)])])\n"
+
+    assert _child(tmp_path, capsys, code, str(out))["ok"] is True
+
+    assert decode((out / "solid.brep").read_bytes()).volume == pytest.approx(6.0)
+
+
+def test_a_build_s_solid_is_the_same_whichever_kinds_it_exports(tmp_path, capsys):
+    code = "from build123d import *\nresult = fillet(Box(10, 10, 10).edges(), radius=1)\n"
+    left = []
+    for asked in ('["step"]', '["stl", "glb"]'):
+        here = tmp_path / asked.strip('[]"').replace('", "', "-")
+        here.mkdir()
+        payload, files = _written(here, capsys, code, asked)
+        assert payload["ok"] is True and "solid.brep" in files
+        left.append((here / "out" / "solid.brep").read_bytes())
+
+    assert left[0] == left[1]
+
+
+def test_a_measurement_leaves_no_solid(tmp_path):
+    import base64
+
+    from build123d import Box, Solid
+    from OCP.TopLoc import TopLoc_Location
+
+    from cadless.solid_bytes import encode
+    from cadless.solid_store import kit_of
+
+    out = tmp_path / "out"
+    out.mkdir()
+    box = Solid(Box(1, 2, 3).solids()[0].wrapped.Located(TopLoc_Location()))
+    kit = kit_of(encode(box))
+    kit["solids"] = [base64.b64encode(data).decode("ascii") for data in kit["solids"]]
+
+    measured = worker.measure_locally(
+        kit, export_dir=str(out), scale=1.0, check=None, kinds=["stl"], config=Settings()
+    )
+
+    assert measured.ok, measured.error
+    assert (out / "model.stl").is_file()
+    assert not (out / "solid.brep").exists()
+
+
 def test_a_script_calls_split_and_join_without_importing_it(tmp_path, capsys):
     code = (
         "from build123d import *\n"
@@ -1478,7 +1570,8 @@ def test_a_one_part_build_asked_for_one_kind_clears_a_build_of_several_parts(tmp
     payload, files = _written(tmp_path, capsys, _ONE_BOX, '["step"]')
 
     assert payload["ok"] is True
-    assert files == ["model.step"]
+    # The solid is no export kind: a build of one part leaves it whatever is asked.
+    assert files == ["model.step", "solid.brep"]
 
 
 def test_the_child_walks_the_registry_as_it_stands_for_what_it_writes_and_clears(
@@ -1502,7 +1595,7 @@ def test_the_child_walks_the_registry_as_it_stands_for_what_it_writes_and_clears
     payload, files = _written(tmp_path, capsys, _ONE_BOX, '["mesh"]')
 
     assert payload["ok"] is True
-    assert files == ["model.mesh"]
+    assert files == ["model.mesh", "solid.brep"]
     assert payload["mesh_path"].endswith("model.mesh")
     assert "brep_path" not in payload
 

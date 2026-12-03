@@ -22,9 +22,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import cadless
+from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
 from cadless.config import settings
 from cadless.identity import has_principal_resolver
+from cadless.solid_store import SolidStore
 from cadless.store import Store, get_store
 
 logger = logging.getLogger(__name__)
@@ -131,6 +133,29 @@ async def _remove_import_leftovers() -> None:
         logger.info("removed %d leftover(s) of interrupted catalog imports", len(removed))
 
 
+#: How old residue in the solid store is before a start removes it. A put still
+#: running holds a claim the sweep leaves alone, so this covers only the moment
+#: between a put making its directory and claiming it.
+_SOLID_SWEEP_GRACE_SECS = 3600.0
+
+
+async def _sweep_solid_store() -> None:
+    """Remove what a put or a retirement of the solid store left when it was cut short.
+
+    Logged and never raised: residue costs space, which is not a reason to
+    refuse to serve.
+    """
+    try:
+        removed = await asyncio.to_thread(
+            SolidStore.for_settings().sweep, grace=_SOLID_SWEEP_GRACE_SECS
+        )
+    except Exception:
+        logger.exception("solid store sweep: could not sweep")
+        return
+    if removed:
+        logger.info("solid store sweep: removed %d left-over entries", len(removed))
+
+
 async def _autoload_catalog(store: Store) -> None:
     """Load every registered domain's catalog into the store.
 
@@ -232,9 +257,13 @@ def create_app(store: Store | None = None) -> FastAPI:
             await _settle_interrupted(store, before=started)
         await _report_orphans(store)
         await _remove_import_leftovers()
+        await _sweep_solid_store()
         await _autoload_catalog(store)
         yield
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
+        # After the turns: a turn that ends while they drain can still save a
+        # version, and start keeping its solid.
+        await app.state.solid_tasks.close()
 
     app = FastAPI(
         title="Cadless",
@@ -257,6 +286,9 @@ def create_app(store: Store | None = None) -> FastAPI:
     # response that started each one, so a client that goes away cannot end a turn;
     # per app for the same reason as the gates above, since a task belongs to a loop.
     app.state.turns = TurnRegistry()
+    # The solid store's work done once a route has answered: per app, as the
+    # turns are, and held by the app for the same reason.
+    app.state.solid_tasks = SolidTasks(store)
 
     app.add_middleware(
         CORSMiddleware,

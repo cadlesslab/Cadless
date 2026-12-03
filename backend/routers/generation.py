@@ -14,7 +14,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
@@ -23,7 +23,9 @@ from backend import artifact_io
 from backend.catalog_state import is_preview, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
+from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
+from backend.version_solid import keep_solid
 from cadless.pipeline import generate_cad  # monkeypatched in tests
 from cadless.scoped_store import ScopedStore
 from cadless.store import ScriptVersion
@@ -64,6 +66,7 @@ async def persist_generation(
     intent: str,
     on_progress=None,
     *,
+    solid_tasks: SolidTasks,
     prior_code: str | None = None,
     parent_version_id: int | None = None,
     built_as_assembly: bool = False,
@@ -74,7 +77,8 @@ async def persist_generation(
     fresh generation, or the delta instruction for a refinement (``prior_code``
     set). Exports go to a run directory under the artifacts directory rather than
     a local tempdir: a delegated build's files are copied into it out of staging,
-    and the version's artifacts are filed from it.
+    and the version's artifacts are filed from it. The build's solid is kept in a
+    task of ``solid_tasks``, which this returns without waiting for.
     """
     # Persist the in-flight conversation turn up-front so a reload mid-generation
     # shows the pending turn (the assistant message settles to ok/error below).
@@ -107,6 +111,7 @@ async def persist_generation(
             await artifact_io.copy_and_register(store, version.id, staging)
             await store.set_current_version(project_id, version.id)
             await store.update_message(assistant.id, status="ok", version_id=version.id)
+            await keep_solid(solid_tasks, store, version.id, staging, result.code)
         else:
             await store.update_message(
                 assistant.id, status="error", error=result.error, version_id=version.id
@@ -140,7 +145,12 @@ async def _resolve_refinement(
 
 
 @router.post("/projects/{project_id}/generate", response_model=GenerateResponse)
-async def generate(project_id: int, body: GenerateRequest, store: ScopedStore = Depends(get_store)):
+async def generate(
+    project_id: int,
+    body: GenerateRequest,
+    request: Request,
+    store: ScopedStore = Depends(get_store),
+):
     if not await store.get_project(project_id):
         raise HTTPException(status_code=404, detail="project not found")
     await reject_if_catalog(store, project_id, "generate new versions")
@@ -155,6 +165,7 @@ async def generate(project_id: int, body: GenerateRequest, store: ScopedStore = 
         store,
         project_id,
         intent,
+        solid_tasks=request.app.state.solid_tasks,
         prior_code=prior_code,
         parent_version_id=parent_id,
         built_as_assembly=inherited_assembly,
@@ -172,6 +183,7 @@ async def generate(project_id: int, body: GenerateRequest, store: ScopedStore = 
 @router.get("/projects/{project_id}/generate/stream")
 async def generate_stream(
     project_id: int,
+    request: Request,
     prompt: str | None = None,
     prior_version_id: int | None = None,
     delta_prompt: str | None = None,
@@ -201,6 +213,7 @@ async def generate_stream(
 
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
+    solid_tasks: SolidTasks = request.app.state.solid_tasks
 
     def on_progress(event: dict) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -212,6 +225,7 @@ async def generate_stream(
                 project_id,
                 intent,
                 on_progress,
+                solid_tasks=solid_tasks,
                 prior_code=prior_code,
                 parent_version_id=parent_id,
                 built_as_assembly=inherited_assembly,

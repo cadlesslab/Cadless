@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 from pydantic import ValidationError
@@ -45,10 +45,16 @@ from cadless.identity import (
 )
 from cadless.llm.types import ContentBlock
 
+if TYPE_CHECKING:
+    from cadless.solid_store import SolidStore, Stored
+
 logger = logging.getLogger(__name__)
 
 # Host parameters per statement stay well under the lowest SQLite build cap (999).
 _SQL_IN_CHUNK = 500
+
+#: How a version is named as the holder of the node its build is: this, then its id.
+_VERSION_HOLDER = "version:"
 
 # Publishing a project somewhere used to be this engine's own business, and its
 # two columns sat on `projects`. The capability belongs to whichever build
@@ -269,6 +275,9 @@ class ScriptVersion:
     # The build's parts as its tree named them, one ``{"index", "name", "path",
     # "color"}`` per part in part order; ``None`` where none was recorded.
     parts: list[dict] | None = None
+    # The key of the stored solid this version's build is, held for it; ``None``
+    # where its build's solid was not stored.
+    root_key: str | None = None
 
 
 @dataclass
@@ -1009,16 +1018,45 @@ class Store:
             return None
         return _plugin_record(row["data_json"])
 
-    async def delete_project(self, project_id: int, *, owner: Owner = UNSCOPED) -> bool:
+    async def delete_project(
+        self,
+        project_id: int,
+        *,
+        released: Callable[[list[str]], object] | None = None,
+        owner: Owner = UNSCOPED,
+    ) -> bool:
         """Delete a project and its artifact blobs; ``False`` if this owner has none.
 
         The version ids are collected under the same scope as the delete, so a
         refused delete cannot take anybody's files with it — the list is empty
         for a project this owner cannot see, and the ``DELETE`` matches nothing.
+
+        Its versions let go of the nodes they held in the delete's own
+        transaction, under the same scope, so no node is held for a version that
+        is gone. Once that is committed, ``released`` is handed the keys of those
+        nodes, for whoever retires one nothing holds any longer: the rows are
+        this store's, but a node's files are the solid store's.
         """
         pred, owner_params = _owner_sql(owner, write=True)
         version_ids = [v.id for v in await self.list_versions(project_id, owner=owner)]
+        holders = (
+            "SELECT ? || script_versions.id FROM script_versions JOIN projects ON projects.id ="
+            f" script_versions.project_id WHERE projects.id = ? AND {pred}"
+        )
+        held = (_VERSION_HOLDER, project_id, *owner_params)
         async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            keys = [
+                r["key"]
+                for r in await (
+                    await db.execute(
+                        f"SELECT DISTINCT key FROM node_owners WHERE owner IN ({holders})"
+                        " ORDER BY key",
+                        held,
+                    )
+                ).fetchall()
+            ]
+            await db.execute(f"DELETE FROM node_owners WHERE owner IN ({holders})", held)
             cur = await db.execute(
                 f"DELETE FROM projects WHERE id=? AND {pred}", (project_id, *owner_params)
             )
@@ -1028,6 +1066,8 @@ class Store:
             return False
         for vid in version_ids:  # remove blob dirs too
             shutil.rmtree(self.artifacts_dir / str(vid), ignore_errors=True)
+        if keys and released is not None:
+            released(keys)
         return True
 
     async def branch_project(
@@ -1908,6 +1948,81 @@ class Store:
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return scored[:top_k]
 
+    # ---- a version's stored solid ----------------------------
+    async def keep_version_solid(
+        self,
+        version_id: int,
+        solids: SolidStore,
+        source: Path,
+        *,
+        recipe: str,
+        params: Mapping[str, Any],
+        types: Mapping[str, str],
+        owner: Owner = UNSCOPED,
+    ) -> str:
+        """Store the solid ``version_id`` was built as, and make it the version's root.
+
+        ``source`` holds that solid, built from ``recipe`` with ``params``, as
+        :func:`cadless.solid_store.store_solid` takes it. The node is held for
+        the version, as ``version:<id>``, and its key recorded as the version's
+        ``root_key``; the key is returned.
+
+        Scoped where the node rows are not: storing is open to a request only
+        for a version its owner may write, which is asked before anything is
+        stored or measured. The node itself is still the installation's.
+
+        The root and the hold are recorded as part of the put, so a caller
+        cancelled once the solid is being stored -- a shutdown, say -- waits for
+        them as it waits for the solid, and no node is left stored with nothing
+        holding it.
+
+        Raises :class:`LookupError` when this owner has no such version, or
+        where the version or the node is gone by the time it is recorded; and
+        whatever storing the solid raises. A node stored for a version that is
+        gone by then -- its project deleted meanwhile -- is retired as it is
+        raised, unless another version holds it or an item is keyed by it, when
+        it is kept: nothing else would ever let go of it.
+        """
+        # Imported here: the solid store's module imports this one.
+        from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
+
+        pred, owner_params = _owner_sql(owner, write=True)
+        mine = (
+            "SELECT 1 FROM script_versions JOIN projects ON projects.id ="
+            f" script_versions.project_id WHERE script_versions.id = ? AND {pred}"
+        )
+        async with self._connect() as db:
+            found = await (await db.execute(mine, (version_id, *owner_params))).fetchone()
+        if found is None:
+            raise LookupError(f"no version {version_id} for this owner")
+
+        async def record(stored: Stored) -> None:
+            async with self._connect() as db:
+                # The node is asked for again in the write: it can be retired
+                # between the store and here, and a root naming a node that is
+                # gone would be recorded for good. A version gone since updates
+                # no row either.
+                cur = await db.execute(
+                    "UPDATE script_versions SET root_key = ? WHERE id = ?"
+                    " AND EXISTS (SELECT 1 FROM nodes WHERE key = ?)",
+                    (stored.key, version_id, stored.key),
+                )
+                recorded = cur.rowcount > 0
+                if recorded:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+                        (stored.key, f"{_VERSION_HOLDER}{version_id}"),
+                    )
+                    await db.commit()
+            if not recorded:
+                await retire_solid(self, solids, stored.key, unless_held=True)
+                raise LookupError(f"version {version_id} or the node {stored.key} is gone")
+
+        stored = await store_solid(
+            self, solids, source, recipe=recipe, params=params, types=types, then=record
+        )
+        return stored.key
+
     # ---- the solid store's rows ----------------------------
     # Installation-wide: a node is content under the key the engine computed for
     # it, never a person's, and no route reaches these. The files themselves are
@@ -1988,7 +2103,11 @@ class Store:
         return [r["owner"] for r in rows]
 
     async def forget_node(
-        self, key: str, *, then: Callable[[], Awaitable[object]] | None = None
+        self,
+        key: str,
+        *,
+        then: Callable[[], Awaitable[object]] | None = None,
+        unless_held: bool = False,
     ) -> bool:
         """Remove the rows of ``key``: the node, its files, its holders and its members.
 
@@ -1998,7 +2117,11 @@ class Store:
         with nothing removed and ``then`` not run, where ``key`` is a member of
         another node: an item cannot lose a member it is keyed by. Checked in
         that same transaction, so no member is added between the check and the
-        removal.
+        removal. ``unless_held`` lets go of a node nothing needs rather than
+        recalling one: a node anyone holds, or another node is keyed by, is
+        kept, nothing removed, ``then`` not run and ``False`` returned, with no
+        :class:`NodeInUse`; asked in that transaction too, so no holder or
+        member is added between.
 
         The connection, and with it the write lock, is held until ``then``
         returns, cancelled or not; ``then`` therefore returns only once it no
@@ -2007,6 +2130,13 @@ class Store:
         # Uncommitted when the connection closes on a raise, so rolled back.
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
+            if unless_held:
+                needed = (
+                    "SELECT 1 FROM node_owners WHERE key = ?"
+                    " UNION ALL SELECT 1 FROM node_members WHERE child_key = ? LIMIT 1"
+                )
+                if await (await db.execute(needed, (key, key))).fetchone() is not None:
+                    return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
             if then is not None:
@@ -2260,6 +2390,7 @@ def _version(r) -> ScriptVersion:
         r["plan_step"],
         bool(r["built_as_assembly"]),
         parts_record(json.loads(r["parts_json"])) if r["parts_json"] else None,
+        r["root_key"],
     )
 
 

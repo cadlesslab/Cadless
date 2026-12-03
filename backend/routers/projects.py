@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from backend.catalog_state import reject_if_catalog, reject_if_preview
@@ -122,7 +122,9 @@ async def rename_project(
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_project(project_id: int, store: ScopedStore = Depends(get_store)):
+async def delete_project(
+    project_id: int, request: Request, store: ScopedStore = Depends(get_store)
+):
     # 404 ahead of 403, and both ahead of the delete. `store.delete_project` is
     # what reported a missing project before — by the time it could, it had
     # already cascaded the versions away and rmtree'd their artifacts.
@@ -134,7 +136,12 @@ async def delete_project(project_id: int, store: ScopedStore = Depends(get_store
     await reject_if_catalog(
         store, project_id, "delete it", remedy="Clear it from the catalog to remove it."
     )
-    if not await store.delete_project(project_id):  # deleted between the check and here
+    # The nodes its versions held are let go after this answers: retiring one
+    # takes its key's lock and the database's write lock, which nothing here
+    # needs to wait on.
+    released = request.app.state.solid_tasks.let_go
+    if not await store.delete_project(project_id, released=released):
+        # Deleted between the check and here.
         raise HTTPException(status_code=404, detail="project not found")
 
 

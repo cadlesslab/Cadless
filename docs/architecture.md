@@ -185,8 +185,8 @@ item store's trust rules (ADR-0011) bind every change that writes, imports into
 or serves the store, and today's clearance shortcuts. The import keeps only what
 a rebuild on the worker wrote and measured, but sets no limit on starving other
 builds and keys with the API's toolchain; an earlier import is served only as an
-unverified preview (`/versions/{id}/preview`). The solid store keeps solids once
-by its own key, measured on a worker; nothing writes it yet (`solid_store.py`).
+unverified preview (`/versions/{id}/preview`). The solid store keeps solids by key,
+measured on a worker; one-part builds root versions in it, first writer winning.
 
 ## Data & Execution Flow
 

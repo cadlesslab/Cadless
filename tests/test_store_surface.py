@@ -204,7 +204,11 @@ ROUTER_FILES = sorted((_ROOT / "backend" / "routers").glob("*.py"))
 # can, and moving code out of `backend/routers/` must not be a way to leave this
 # check behind. `artifact_io` is the single funnel for every artifact write,
 # which is where such a reach would be least visible of all.
-GUARDED_FILES = ROUTER_FILES + [_ROOT / "backend" / "artifact_io.py"]
+GUARDED_FILES = ROUTER_FILES + [
+    _ROOT / "backend" / "artifact_io.py",
+    # Handed the scoped view by every route that saves a built version.
+    _ROOT / "backend" / "version_solid.py",
+]
 
 
 def test_there_are_routers_to_check():

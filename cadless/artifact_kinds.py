@@ -13,6 +13,10 @@ PART_KINDS = ("step", "glb", "stl", "obj")
 #: describe it.
 ASSEMBLY_FILES = {"assembly_glb": "assembly.glb", "assembly_step": "assembly.step"}
 
+#: The solid a build leaves for the solid store. Not an artifact
+#: kind: no version registers it, so nothing a reader is shown changes for it.
+SOLID_FILE = "solid.brep"
+
 
 def parts_held(names: list | None, kinds: list[str]) -> int:
     """How many parts a version holds, given its build's part names and the kind

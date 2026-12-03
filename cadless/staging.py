@@ -17,10 +17,10 @@ import logging
 import os
 import stat
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +40,10 @@ def build_file(name: str) -> bool:
     zero. A number spelled any other way is one the reader would parse to the
     same part as the writer's own spelling, and two files claiming one part is
     the filing mistake the names exist to prevent, so such a name is not taken.
-    The whole-assembly files are taken by their exact names.
+    The whole-assembly files, and the solid a build leaves for the solid
+    store, are taken by their exact names.
     """
-    if name in ASSEMBLY_FILES.values():
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
         return True
     stem, dot, kind = name.rpartition(".")
     if not dot or kind not in PART_KINDS:
@@ -60,7 +61,7 @@ def _earlier_build_file(name: str) -> bool:
     it writes: any ``model_p*`` of a part kind, however it is numbered, so that
     nothing an earlier run left can be read as this one's.
     """
-    if name in ASSEMBLY_FILES.values():
+    if name in ASSEMBLY_FILES.values() or name == SOLID_FILE:
         return True
     stem, dot, kind = name.rpartition(".")
     return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))
@@ -137,8 +138,45 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
     it is read; nothing of it is left in ``dest`` then.
     """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        target = dest / name
+        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            with open(written, "wb") as writer:
+                copied = 0
+                digest = hashlib.sha256()
+                for chunk in _chunks(reader, name, cap):
+                    copied += len(chunk)
+                    writer.write(chunk)
+                    digest.update(chunk)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return copied, digest.hexdigest()
+
+
+def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
+    """The size and sha256 of ``name`` in the held directory, read as :func:`copy_file` reads it.
+
+    Nothing is written. Raises :class:`StagingRefused` as :func:`copy_file` does.
+    """
+    source = _open_taken(held, name)
+    with open(source, "rb") as reader:
+        _check(os.fstat(source), name, cap)
+        size = 0
+        digest = hashlib.sha256()
+        for chunk in _chunks(reader, name, cap):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _open_taken(held: int, name: str) -> int:
+    """``name`` in the held directory, opened for reading without following a link."""
     try:
-        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
     except OSError as refused:
         # Not followed: a file swapped for a link since the first look is no
         # longer the build's to take, nor is one that has gone, nor one the
@@ -150,24 +188,16 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
         if refused.errno in (errno.EACCES, errno.EPERM):
             raise StagingRefused(f"{name} could not be read") from None
         raise
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
-        target = dest / name
-        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-        try:
-            with open(written, "wb") as writer:
-                copied = 0
-                digest = hashlib.sha256()
-                while chunk := reader.read(_CHUNK):
-                    copied += len(chunk)
-                    if copied > cap:
-                        raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
-                    writer.write(chunk)
-                    digest.update(chunk)
-        except BaseException:
-            target.unlink(missing_ok=True)
-            raise
-    return copied, digest.hexdigest()
+
+
+def _chunks(reader, name: str, cap: int) -> Iterator[bytes]:
+    """What ``reader`` holds, a chunk at a time, refused once it grows past ``cap``."""
+    read = 0
+    while chunk := reader.read(_CHUNK):
+        read += len(chunk)
+        if read > cap:
+            raise StagingRefused(f"{name} grew past the cap of {cap} while it was read")
+        yield chunk
 
 
 def take_run(
@@ -175,8 +205,8 @@ def take_run(
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
 
-    Every name a build writes is checked before anything is copied, so a refused
-    run leaves ``dest`` as it was. Then the files an earlier build left in
+    Every other name a build writes is checked before anything is copied, so a
+    refused run leaves ``dest`` as it was. Then the files an earlier build left in
     ``dest`` are removed, as a build clears its own directory before it writes:
     left in place, an earlier run's extra parts would be read as this run's.
     Other files in ``dest`` -- the motion file and the guide frames the api writes
@@ -190,15 +220,22 @@ def take_run(
     file is checked again once it is open, and a file that changed between the
     two looks -- which takes something still writing staging -- is refused, and
     the files copied before it are removed again.
+
+    The solid a build leaves for the solid store is taken last, on a best-effort
+    basis: only where it fits what the build's own files leave of those caps, and
+    neither a refusal of it nor a failure to copy it fails a build that would
+    have passed without it. One that is not taken is left.
     """
     held = hold(run_dir)
     try:
-        names = []
+        names, solid = [], False
         # Counted as listed, so a directory of a million entries is refused
         # without first being held whole.
         with os.scandir(held) as entries:
             for entry in entries:
-                if build_file(entry.name):
+                if entry.name == SOLID_FILE:
+                    solid = True
+                elif build_file(entry.name):
                     names.append(entry.name)
                     if len(names) > max_files:
                         raise StagingRefused(f"the build left files past the cap of {max_files}")
@@ -220,13 +257,35 @@ def take_run(
                     raise StagingRefused(
                         f"the build's files grew past the cap of {max_bytes} in all"
                     )
+            if (
+                solid
+                and len(names) < max_files
+                and _take_solid(held, dest, min(cap, max_bytes - copied))
+            ):
+                kept.append(SOLID_FILE)
         except BaseException:
             for name in kept:
                 (dest / name).unlink(missing_ok=True)
             raise
     finally:
         os.close(held)
-    return frozenset(names)
+    return frozenset(kept)
+
+
+def _take_solid(held: int, dest: Path, room: int) -> bool:
+    """Copy the build's solid into ``dest`` where it is within ``room``; say why where it is left."""
+    try:
+        check_held(held, [SOLID_FILE], room)
+        copy_file(held, SOLID_FILE, dest, room)
+    except StagingRefused as left:
+        logger.info("the build's solid was left in staging: %s", left)
+        return False
+    except OSError as failed:
+        # Said louder than a refusal: a copy that fails is the disk's doing,
+        # not the build's. What was copied of it is already removed.
+        logger.warning("the build's solid could not be copied out of staging: %s", failed)
+        return False
+    return True
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

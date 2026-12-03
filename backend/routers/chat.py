@@ -48,9 +48,11 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import authoring_units, reject_if_catalog
 from backend.deps import get_store
+from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
 from backend.turns import INTERRUPTED_NOTE, RunningTurn, TurnRegistry
 from backend.unstoppable import to_completion
+from backend.version_solid import keep_solid
 from cadless import user_settings
 from cadless.agent import (
     GENERATE_MODEL,
@@ -480,6 +482,7 @@ async def _persist_tool_version(
     built_as_assembly: bool = False,
     *,
     staging: Path,
+    solid_tasks: SolidTasks,
 ) -> int | None:
     """Persist a ScriptVersion (+ artifacts) for a successful tool result.
 
@@ -499,6 +502,10 @@ async def _persist_tool_version(
     copied from the directory the payload's thumbnail is in only when that lies
     inside it: the path is the worker's report, and a directory taken from it on
     trust is any directory the report names, another owner's version included.
+
+    The build's solid is kept in a task of ``solid_tasks``, which this returns
+    without waiting for: it is called under the turn's write lock, and from a
+    thread that waits for it only so long.
     """
     if not payload.get("ok"):
         return None
@@ -520,9 +527,12 @@ async def _persist_tool_version(
     )
     thumb = payload.get("thumbnail")
     src_dir = Path(thumb).parent.resolve() if thumb else None
-    if src_dir and src_dir.is_relative_to(staging.resolve()) and src_dir.exists():
+    built = src_dir is not None and src_dir.is_relative_to(staging.resolve()) and src_dir.exists()
+    if built:
         await artifact_io.copy_and_register(store, version.id, src_dir)
     await store.set_current_version(project_id, version.id)
+    if built:
+        await keep_solid(solid_tasks, store, version.id, src_dir, payload.get("code"))
     return version.id
 
 
@@ -587,6 +597,7 @@ async def chat(
             readings.append(reading)
 
     turns: TurnRegistry = request.app.state.turns
+    solid_tasks: SolidTasks = request.app.state.solid_tasks
     assistant = await store.add_message(session.id, "assistant", None, status="pending")
     turn = RunningTurn(project_id=project_id, session_id=session.id, assistant_id=assistant.id)
     # Counted as running from here, ahead of a lead-up that can take a model call,
@@ -792,6 +803,7 @@ async def chat(
                                 plan_step,
                                 parent_version_id=chain_parent,
                                 staging=staging,
+                                solid_tasks=solid_tasks,
                                 # An assembly when this turn built it as one --
                                 # asked for, with the switch on to give it the
                                 # spec -- or when it derives from a current model
