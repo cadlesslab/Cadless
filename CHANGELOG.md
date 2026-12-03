@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.0.0...backend-v2.1.0) (2026-12-03)
+
+
+### Features
+
+* keep each stored solid's meshes at three levels, made from the store's own copy ([#145](https://github.com/cadlesslab/Cadless/issues/145)) ([1f43c64](https://github.com/cadlesslab/Cadless/commit/1f43c6465342b07a1519c84e3ec369d6103df209))
+
+
+### Fixes
+
+* hold stored solids, imports and thumbnails to what measuring keeps ([#148](https://github.com/cadlesslab/Cadless/issues/148)) ([cdd9e59](https://github.com/cadlesslab/Cadless/commit/cdd9e59c04256d3ad46732e27045538d5b560fd8))
+* take nothing from a failed worker child, read its signal, and hold its byte caps while it writes ([#147](https://github.com/cadlesslab/Cadless/issues/147)) ([9660d1c](https://github.com/cadlesslab/Cadless/commit/9660d1cc226ab0401004e95e9b5dff8362515db2))
+
 ## [2.0.0](https://github.com/cadlesslab/Cadless/compare/backend-v1.9.1...backend-v2.0.0) (2026-12-03)
 
 
