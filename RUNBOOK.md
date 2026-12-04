@@ -129,6 +129,18 @@ one at a time, and keeps only what that rebuild writes and measures.
 
 ## Upgrading
 
+### A stored solid carries its coarser meshes
+From backend 2.1.0:
+
+- Upgrade the worker with or before the API. The API stores a solid only with
+  the coarser meshes the worker writes beside it, and an older worker writes
+  none. Until the worker is upgraded, builds and versions are saved as before
+  but the store keeps no solid: no entry is added under
+  `$CADLESS_DATA_DIR/solids`.
+- From a release before 2.0.0, upgrade both together: 2.0.0 needs the API
+  first ([Builds delegated to a worker](#builds-delegated-to-a-worker-staging-one-build-at-a-time)),
+  and 2.1.0 the worker.
+
 ### Importing a package rebuilds it
 An import runs every step of a package again on the build worker and keeps only
 what that rebuild writes and measures ([Importing packages](#importing-packages)).
