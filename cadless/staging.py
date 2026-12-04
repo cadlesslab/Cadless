@@ -23,11 +23,14 @@ from pathlib import Path
 
 from cadless.artifact_kinds import (
     ASSEMBLY_FILES,
+    KIT_FILE,
     LEVEL_FILES,
     PART_KINDS,
     SOLID_FILE,
     earlier_leaf,
+    earlier_part_solid,
     leaf_number,
+    part_solid_number,
 )
 from cadless.assembly_tree import MAX_PARTS
 
@@ -54,9 +57,9 @@ def build_file(name: str) -> bool:
     exact names, and a closure's leaves by the writer's own spelling of their
     number, as part files are.
     """
-    if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, *LEVEL_FILES):
+    if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, KIT_FILE, *LEVEL_FILES):
         return True
-    if leaf_number(name) is not None:
+    if leaf_number(name) is not None or part_solid_number(name) is not None:
         return True
     stem, dot, kind = name.rpartition(".")
     if not dot or kind not in PART_KINDS:
@@ -81,9 +84,9 @@ def _earlier_build_file(name: str) -> bool:
     """
     if name.endswith(_GLTF_DATA):
         return _earlier_build_file(name.removesuffix(_GLTF_DATA) + ".glb")
-    if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, *LEVEL_FILES):
+    if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, KIT_FILE, *LEVEL_FILES):
         return True
-    if earlier_leaf(name):
+    if earlier_leaf(name) or earlier_part_solid(name):
         return True
     stem, dot, kind = name.rpartition(".")
     return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))
@@ -260,13 +263,16 @@ def take_run(
     two looks -- which takes something still writing staging -- is refused, and
     the files copied before it are removed again.
 
-    The solid a build leaves for the solid store, and the leaves a closure
-    built, are taken last, on a best-effort basis: each only where it fits what
-    the files taken before it leave of the byte caps, and neither a refusal of
-    one nor a failure to copy it fails a build that would have passed without
-    it. One that is not taken is left. The solid counts against ``max_files``;
-    the leaves do not, since a closure has one for each solid it built, but more
-    of them than a build may have parts refuse the run, as more files do.
+    The solid a build leaves for the solid store, the leaves a closure built
+    and the distinct solids a build of several parts leaves, are taken last, on
+    a best-effort basis: each only where it fits what the files taken before it
+    leave of the byte caps, and neither a refusal of one nor a failure to copy
+    it fails a build that would have passed without it. One that is not taken
+    is left; a build's part solids are taken with its layout, all or none, and
+    only numbered from nought with no gap. The solid counts
+    against ``max_files``; the leaves and part solids do not, since a build has
+    one for each solid it built, but more of them than a build may have parts
+    refuse the run, as more files do.
 
     ``leaves_only`` takes a closure's leaves and nothing else, and clears only
     ``dest``'s earlier leaves: what a build that failed wrote is no build's
@@ -275,17 +281,26 @@ def take_run(
     """
     held = hold(run_dir)
     try:
-        names, solid, leaves = [], False, []
+        names, solid, leaves, part_solids, kit = [], False, [], [], False
         # Counted as listed, so a directory of a million entries is refused
         # without first being held whole.
         with os.scandir(held) as entries:
             for entry in entries:
                 if entry.name == SOLID_FILE:
                     solid = not leaves_only
+                elif entry.name == KIT_FILE:
+                    kit = not leaves_only
                 elif leaf_number(entry.name) is not None:
                     leaves.append(entry.name)
                     if len(leaves) > MAX_PARTS:
                         raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
+                elif part_solid_number(entry.name) is not None:
+                    if not leaves_only:
+                        part_solids.append(entry.name)
+                    if len(part_solids) > MAX_PARTS:
+                        raise StagingRefused(
+                            f"the build left part solids past the cap of {MAX_PARTS}"
+                        )
                 elif build_file(entry.name) and not leaves_only:
                     names.append(entry.name)
                     if len(names) > max_files:
@@ -314,6 +329,13 @@ def take_run(
                 if size is not None:
                     copied += size
                     kept.append(name)
+            laid_out = sorted(part_solids, key=part_solid_number)
+            whole = [part_solid_number(name) for name in laid_out] == list(range(len(laid_out)))
+            if kit and laid_out and whole:
+                taking = [*laid_out, KIT_FILE]
+                copied += _take_all_or_none(held, taking, dest, cap, max_bytes - copied, kept)
+            elif kit or laid_out:
+                logger.info("the build's part solids were left in staging: not a whole set")
         except BaseException:
             for name in kept:
                 (dest / name).unlink(missing_ok=True)
@@ -321,6 +343,30 @@ def take_run(
     finally:
         os.close(held)
     return frozenset(kept)
+
+
+def _take_all_or_none(
+    held: int, names: list[str], dest: Path, cap: int, room: int, kept: list[str]
+) -> int:
+    """Copy every one of ``names`` into ``dest``, adding each to ``kept``, or none; return the bytes.
+
+    Where any is not taken -- past ``cap`` or what ``room`` leaves, not a plain
+    file, or a copy that fails -- those copied are removed again and nothing
+    is: a build stored part by part with a part missing would store a tree with
+    a hole in it.
+    """
+    copied = 0
+    for place, name in enumerate(names):
+        size = _take_if_it_fits(held, name, dest, min(cap, room - copied))
+        if size is None:
+            # Kept as each is taken, so a raise between them still has them removed.
+            for taken in names[:place]:
+                (dest / taken).unlink(missing_ok=True)
+                kept.remove(taken)
+            return 0
+        copied += size
+        kept.append(name)
+    return copied
 
 
 def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:

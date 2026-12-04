@@ -38,6 +38,16 @@ MAX_PARTS = 2000
 MAX_DEPTH = 16
 MAX_RECORD_BYTES = 256 * 1024
 
+#: The most the layout a build leaves for the solid store may hold, as
+#: :func:`layout_bytes` writes it: the part list a version keeps, whose names,
+#: paths and colours it repeats in no more bytes, with room for what each part
+#: adds -- its group ids, its solid and its location. So a build whose part
+#: list is kept leaves a layout that is read, and one whose list is too large
+#: to keep is not stored part by part either. Held to that rather than to the
+#: largest names a build may have: a layout is parsed whole, and a parser
+#: builds many times its bytes from a file of nothing but small values.
+MAX_LAYOUT_BYTES = MAX_RECORD_BYTES + MAX_PARTS * 1024
+
 #: How far from the origin a part may be placed, in millimetres: a kilometre.
 #: Far past any build's size, and well inside where a placed solid's
 #: coordinates would lose the precision its volume and box are measured to --
@@ -349,6 +359,16 @@ def build_tree(result, scale: float = 1.0) -> BuildTree:
         parts=parts,
         groups=_groups(result) if lined_up else [],
     )
+
+
+def layout_bytes(parts: list[dict]) -> bytes:
+    """A kit's ``parts`` as the layout file a build of several parts leaves, in UTF-8.
+
+    Written as :func:`parts_record` measures a part list, but with each name as
+    its own characters rather than escaped, so that no name takes more bytes
+    here than it does there.
+    """
+    return json.dumps({"parts": parts}, ensure_ascii=False).encode("utf-8")
 
 
 def _is_name(value: Any) -> bool:

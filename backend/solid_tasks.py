@@ -9,7 +9,13 @@ task nothing refers to may be collected while it is still running, and at
 shutdown it cancels and awaits them. A keep still waiting at the store's gate
 ends at once; one whose solid is being stored is waited for until the solid and
 its version's root are both recorded, which the worker's own limits bound, since
-cut short between the two it would leave a stored node that nothing holds.
+cut short between the two it would leave a stored node that nothing holds. A
+build of several parts is held part by part instead: cut short between two, it
+records no root, and the parts stored so far are held for the version, so they
+go when it does.
+
+Collecting the nodes no one holds runs here too, apart from those tasks: it
+never ends, so waiting for the store's work to be done does not wait for it.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ import logging
 from collections.abc import Coroutine, Iterable
 from typing import Any
 
-from cadless.solid_store import SolidRefused, SolidStore, retire_solid
+from cadless.solid_store import SolidRefused, SolidStore, collect, retire_solid
 from cadless.store import Store
 
 logger = logging.getLogger(__name__)
@@ -32,13 +38,15 @@ class SolidTasks:
     process can build more than one app.
 
     ``store`` is the installation's, unscoped, and is used for :meth:`let_go`
-    alone: a node is the installation's rather than anyone's, and what is asked
-    of it there is to retire the nodes nothing holds or is keyed by any longer.
+    and :meth:`collect_every` alone: a node is the installation's rather than
+    anyone's, and what is asked of it there is to retire the nodes nothing holds
+    or is keyed by any longer.
     """
 
     def __init__(self, store: Store) -> None:
         self._store = store
         self._tasks: set[asyncio.Task] = set()
+        self._collector: asyncio.Task | None = None
 
     def start(self, work: Coroutine[Any, Any, object]) -> None:
         """Run ``work`` as a task of its own, held here until it ends."""
@@ -50,13 +58,26 @@ class SolidTasks:
         """Retire, in a task, each node of ``keys`` that nothing holds or is keyed by any longer."""
         self.start(self._let_go(list(keys)))
 
+    def collect_every(self, grace: float, keep_bytes: int) -> None:
+        """Collect the nodes no one holds now and every ``grace`` seconds, until :meth:`close`.
+
+        Each collection is :func:`~cadless.solid_store.collect`'s, logged and
+        never raised: what it leaves costs space until the next one, never a
+        request.
+        """
+        if self._collector is None:
+            self._collector = asyncio.create_task(self._collect_every(grace, keep_bytes))
+
     async def drain(self) -> None:
         """Wait until no task runs, those started while waiting included."""
         while self._tasks:
             await asyncio.wait(set(self._tasks))
 
     async def close(self) -> None:
-        """Cancel every task, and wait until each has ended."""
+        """Cancel every task, the collection included, and wait until each has ended."""
+        if self._collector is not None:
+            self._collector.cancel()
+            await asyncio.wait({self._collector})
         while self._tasks:
             running = set(self._tasks)
             for task in running:
@@ -70,14 +91,39 @@ class SolidTasks:
         except SolidRefused as refused:
             logger.warning("no node was let go: %s", refused)
             return
-        for key in keys:
+        # A member is kept while the node it is a member of is there, and the
+        # keys come in no order of parents and members: so what one pass kept is
+        # tried again, for as long as a pass leaves fewer than it was given. A
+        # key that raised is not tried again.
+        left = keys
+        while left:
+            kept = []
+            for key in left:
+                try:
+                    if await retire_solid(self._store, solids, key, unless_held=True):
+                        logger.info("retired the node %s, which nothing needs any longer", key)
+                    else:
+                        kept.append(key)
+                except SolidRefused as refused:
+                    logger.warning("could not let go of the node %s: %s", key, refused)
+                except Exception:
+                    logger.warning("could not let go of the node %s", key, exc_info=True)
+            if len(kept) == len(left):
+                return
+            left = kept
+
+    async def _collect_every(self, grace: float, keep_bytes: int) -> None:
+        while True:
             try:
-                if await retire_solid(self._store, solids, key, unless_held=True):
-                    logger.info("retired the node %s, which nothing needs any longer", key)
-            except SolidRefused as refused:
-                logger.warning("could not let go of the node %s: %s", key, refused)
+                retired = await collect(
+                    self._store, SolidStore.for_settings(), grace=grace, keep_bytes=keep_bytes
+                )
             except Exception:
-                logger.warning("could not let go of the node %s", key, exc_info=True)
+                logger.warning("could not collect the nodes no one holds", exc_info=True)
+            else:
+                if retired:
+                    logger.info("collected %d nodes no one holds", len(retired))
+            await asyncio.sleep(grace)
 
     def _forget(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)

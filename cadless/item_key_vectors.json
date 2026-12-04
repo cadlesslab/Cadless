@@ -1,6 +1,6 @@
 {
-  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only.",
-  "definitions": 1,
+  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version.",
+  "definitions": 2,
   "jcs": [
     {
       "name": "rfc8785-number-0000000000000000",
@@ -1687,6 +1687,489 @@
         "members": [],
         "count": 9007199254740993
       },
+      "refused": true
+    },
+    {
+      "name": "members-document-a-group",
+      "document": {
+        "definitions": 2,
+        "kind": "members",
+        "members": [
+          {
+            "name": "wheel",
+            "key": "c7796762833e6c5b088464f219a2d0d0bfa3759541b59577fdba4aa0c3fe304c",
+            "pose": [
+              60.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.707107,
+              0.707107
+            ],
+            "color": [
+              0.2,
+              0.2,
+              0.2,
+              1.0
+            ]
+          },
+          {
+            "name": "wheel",
+            "key": "c7796762833e6c5b088464f219a2d0d0bfa3759541b59577fdba4aa0c3fe304c",
+            "pose": [
+              -60.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.707107,
+              0.707107
+            ],
+            "color": [
+              0.2,
+              0.2,
+              0.2,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "a7eb54ccf4151fc5df5c2499c28e084feff0a06d46b0378c8484fcb05e22ee37"
+    },
+    {
+      "name": "members-document-a-build",
+      "document": {
+        "definitions": 2,
+        "kind": "members",
+        "members": [
+          {
+            "name": "body",
+            "key": "4497026c45cb1abd4f38eda28c426ac7b20eab872668f8bd5341bb854ba256c4",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          {
+            "name": "axle",
+            "key": "a7eb54ccf4151fc5df5c2499c28e084feff0a06d46b0378c8484fcb05e22ee37",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "d4c1e7c8665a31d6803ba341d85a9b4e091f221af9e33bb6dcddec4db1d4acc9"
+    }
+  ],
+  "part": [
+    {
+      "name": "leaf0-solid-0",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 0,
+      "key": "4497026c45cb1abd4f38eda28c426ac7b20eab872668f8bd5341bb854ba256c4"
+    },
+    {
+      "name": "leaf0-solid-1",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 1,
+      "key": "c7796762833e6c5b088464f219a2d0d0bfa3759541b59577fdba4aa0c3fe304c"
+    },
+    {
+      "name": "leaf0-solid-7",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 7,
+      "key": "fc8b83215127aebaafa7cb7648ccbd58878cd86fefcbced1b8d34ec4696d8361"
+    },
+    {
+      "name": "leaf0-solid-9007199254740991",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 9007199254740991,
+      "key": "58c62b9933566e8a61208a2530f9f80b2ebcec8b1ae71b55fb8c13cbfcc7fe9d"
+    },
+    {
+      "name": "leaf1-solid-0",
+      "leaf": "448e88fb107025981dc0ffe2f69bca69ca8a8ad411c44243af6c186b937bf6fc",
+      "solid": 0,
+      "key": "a27db98309a6c42f7fd9e0e0e36547d33c745507d37eca8b6367c62ca2eeed4b"
+    },
+    {
+      "name": "leaf1-solid-1",
+      "leaf": "448e88fb107025981dc0ffe2f69bca69ca8a8ad411c44243af6c186b937bf6fc",
+      "solid": 1,
+      "key": "04091837ca06f95d267c50f54faccfd8cadc37d6d9357719ef5236aaec1b4765"
+    },
+    {
+      "name": "leaf1-solid-7",
+      "leaf": "448e88fb107025981dc0ffe2f69bca69ca8a8ad411c44243af6c186b937bf6fc",
+      "solid": 7,
+      "key": "1cf22231a77c8eb03e346598a32e7a25a99ff087e2d87fb6e9a8f73a7151e48f"
+    },
+    {
+      "name": "leaf1-solid-9007199254740991",
+      "leaf": "448e88fb107025981dc0ffe2f69bca69ca8a8ad411c44243af6c186b937bf6fc",
+      "solid": 9007199254740991,
+      "key": "e85f525f3bcdd7c70853bd71ff7ff9714de4c011fc7924e57c8b9924c2d35ade"
+    },
+    {
+      "name": "refused-upper-case-leaf",
+      "leaf": "F20E14F314BFB0E5DB7A5FFF5BDF701A8D7DF331D4DC419D0D5E26ECD3FB5459",
+      "solid": 0,
+      "refused": true
+    },
+    {
+      "name": "refused-short-leaf",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb545",
+      "solid": 0,
+      "refused": true
+    },
+    {
+      "name": "refused-negative-solid",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": -1,
+      "refused": true
+    },
+    {
+      "name": "refused-solid-past-2^53-minus-1",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 9007199254740992,
+      "refused": true
+    },
+    {
+      "name": "refused-solid-as-text",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": "0",
+      "refused": true
+    },
+    {
+      "name": "refused-solid-as-a-flag",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": true,
+      "refused": true
+    },
+    {
+      "name": "refused-solid-as-a-float",
+      "leaf": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459",
+      "solid": 1.0,
+      "refused": true
+    }
+  ],
+  "location": [
+    {
+      "name": "unmoved",
+      "location": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "output": "[0,0,0,0,0,0,1]"
+    },
+    {
+      "name": "moved-only",
+      "location": [
+        1,
+        0,
+        0,
+        60,
+        0,
+        1,
+        0,
+        -2.5,
+        0,
+        0,
+        1,
+        4e-07
+      ],
+      "output": "[60,-2.5,0,0,0,0,1]"
+    },
+    {
+      "name": "quarter-about-z",
+      "location": [
+        -2.220446049250313e-16,
+        -1.0000000000000002,
+        0.0,
+        60,
+        1.0000000000000002,
+        -2.220446049250313e-16,
+        0.0,
+        0,
+        0.0,
+        0.0,
+        1,
+        0
+      ],
+      "output": "[60,0,0,0,0,0.707107,0.707107]"
+    },
+    {
+      "name": "half-about-x",
+      "location": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        0
+      ],
+      "output": "[0,0,0,1,0,0,0]"
+    },
+    {
+      "name": "half-about-z-trace-minus-one",
+      "location": [
+        -1,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "output": "[0,0,0,0,0,1,0]"
+    },
+    {
+      "name": "third-about-a-diagonal",
+      "location": [
+        0.0,
+        0.0,
+        1.0,
+        1,
+        1.0,
+        0.0,
+        0.0,
+        2,
+        0.0,
+        1.0,
+        0.0,
+        3
+      ],
+      "output": "[1,2,3,0.5,0.5,0.5,0.5]"
+    },
+    {
+      "name": "near-a-turn",
+      "location": [
+        1.000000001,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1e-09,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "output": "[0,0,0,0,0,0,1]"
+    },
+    {
+      "name": "a-row-whose-product-with-itself-is-just-within",
+      "location": [
+        1.0000004,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "output": "[0,0,0,0,0,0,1]"
+    },
+    {
+      "name": "near-a-quarter-about-x-where-the-diagonal-is-largest",
+      "location": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        -1.051842049989443e-05,
+        -0.9999999999446814,
+        0,
+        0,
+        0.9999999999446814,
+        -1.051842049989443e-05,
+        0
+      ],
+      "output": "[0,0,0,0.707111,0,0,0.707103]"
+    },
+    {
+      "name": "near-a-turn-about-x-where-the-trace-is-positive",
+      "location": [
+        1.0000000158469793,
+        1.441159115682198e-07,
+        -1.0712954877479416e-07,
+        0,
+        5.508665275054814e-09,
+        -0.33104682474555913,
+        -0.9436142332907581,
+        0,
+        -1.6347307235732667e-08,
+        0.9436141721204722,
+        -0.3310469865339907,
+        0
+      ],
+      "output": "[0,0,0,0.815796,0,0,0.578339]"
+    },
+    {
+      "name": "refused-scale",
+      "location": [
+        2,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-mirror",
+      "location": [
+        -1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-shear",
+      "location": [
+        1,
+        0.5,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-eleven-numbers",
+      "location": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-off-a-turn-by-more-than-1e-6",
+      "location": [
+        1.000003,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-a-row-whose-product-with-itself-is-just-past",
+      "location": [
+        1.0000008,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-a-turn-too-large-to-multiply",
+      "location": [
+        0.6,
+        0.8,
+        0,
+        0,
+        1.7e+308,
+        1.7e+308,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
       "refused": true
     }
   ]

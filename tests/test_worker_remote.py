@@ -1202,7 +1202,14 @@ def test_worker_service_writes_only_the_kinds_asked(staging):
         reply = c.post("/run", json=asked).json()
 
     assert reply["ok"] is True
-    assert sorted(path.name for path in run_dir.iterdir()) == ["model_p0.stl", "model_p1.stl"]
+    # Beside the kind asked, only what the build leaves for the solid store.
+    assert sorted(path.name for path in run_dir.iterdir()) == [
+        "kit.json",
+        "model_p0.stl",
+        "model_p1.stl",
+        "solid_0.brep",
+        "solid_1.brep",
+    ]
     assert reply["stl_path"] == str(run_dir / "model_p0.stl")
     assert (reply["glb_path"], reply["assembly_glb_path"]) == (None, None)
 

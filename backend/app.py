@@ -133,12 +133,6 @@ async def _remove_import_leftovers() -> None:
         logger.info("removed %d leftover(s) of interrupted catalog imports", len(removed))
 
 
-#: How old residue in the solid store is before a start removes it. A put still
-#: running holds a claim the sweep leaves alone, so this covers only the moment
-#: between a put making its directory and claiming it.
-_SOLID_SWEEP_GRACE_SECS = 3600.0
-
-
 async def _sweep_solid_store() -> None:
     """Remove what a put or a retirement of the solid store left when it was cut short.
 
@@ -147,7 +141,7 @@ async def _sweep_solid_store() -> None:
     """
     try:
         removed = await asyncio.to_thread(
-            SolidStore.for_settings().sweep, grace=_SOLID_SWEEP_GRACE_SECS
+            SolidStore.for_settings().sweep, grace=settings.solid_store_grace_secs
         )
     except Exception:
         logger.exception("solid store sweep: could not sweep")
@@ -258,6 +252,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         await _report_orphans(store)
         await _remove_import_leftovers()
         await _sweep_solid_store()
+        app.state.solid_tasks.collect_every(
+            settings.solid_store_grace_secs, settings.solid_store_unheld_max_bytes
+        )
         await _autoload_catalog(store)
         yield
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)

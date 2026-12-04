@@ -21,7 +21,12 @@ SOLID_FILE = "solid.brep"
 #: artifact kinds either: the store keeps them with the solid, no version does.
 LEVEL_FILES = ("lod1.glb", "lod2.glb")
 
+#: Where a build of several parts says how its parts place the solids it left
+#: for the store, as a kit's parts say it. Not an artifact kind either.
+KIT_FILE = "kit.json"
+
 _LEAF_PREFIX, _LEAF_SUFFIX = "leaf_", ".brep"
+_PART_SOLID_PREFIX = "solid_"
 
 
 def leaf_file(n: int) -> str:
@@ -38,17 +43,42 @@ def leaf_number(name: str) -> int | None:
     Only as the writer spells it, plain ASCII digits with no leading zero:
     another spelling of the same number would name one solid twice.
     """
-    number = name.removeprefix(_LEAF_PREFIX).removesuffix(_LEAF_SUFFIX)
-    if len(number) + len(_LEAF_PREFIX) + len(_LEAF_SUFFIX) != len(name):
-        return None
-    if not (number.isascii() and number.isdigit()) or number != str(int(number)):
-        return None
-    return int(number)
+    return _number(name, _LEAF_PREFIX)
 
 
 def earlier_leaf(name: str) -> bool:
     """Whether ``name`` is a leaf's however its number is spelled, as an earlier run's is cleared."""
     return name.startswith(_LEAF_PREFIX) and name.endswith(_LEAF_SUFFIX)
+
+
+def part_solid_file(n: int) -> str:
+    """The name a build of several parts leaves its ``n``-th distinct solid under, for the store.
+
+    Not an artifact either: the api stores the solid and keeps no file of it.
+    """
+    return f"{_PART_SOLID_PREFIX}{n}{_LEAF_SUFFIX}"
+
+
+def part_solid_number(name: str) -> int | None:
+    """The ``n`` of a name :func:`part_solid_file` writes, or ``None``, as :func:`leaf_number` reads."""
+    return _number(name, _PART_SOLID_PREFIX)
+
+
+def earlier_part_solid(name: str) -> bool:
+    """Whether ``name`` is a part solid's however its number is spelled, as :func:`earlier_leaf`."""
+    return name.startswith(_PART_SOLID_PREFIX) and name.endswith(_LEAF_SUFFIX)
+
+
+def _number(name: str, prefix: str) -> int | None:
+    # ``n`` of ``<prefix><n>.brep``, spelled as the writer spells it: plain ASCII
+    # digits with no leading zero, since another spelling of the same number
+    # would name one solid twice.
+    number = name.removeprefix(prefix).removesuffix(_LEAF_SUFFIX)
+    if len(number) + len(prefix) + len(_LEAF_SUFFIX) != len(name):
+        return None
+    if not (number.isascii() and number.isdigit()) or number != str(int(number)):
+        return None
+    return int(number)
 
 
 def parts_held(names: list | None, kinds: list[str]) -> int:

@@ -61,6 +61,11 @@ UNSCOPED_BY_DESIGN = {
     "node_holders",
     "forget_node",
     "replace_solid_node",
+    # What the store may collect, and when a node was last used: the same
+    # installation-wide rows, for the same reason.
+    "unheld_nodes",
+    "touch_nodes",
+    "node_keys",
 }
 
 # On the scoped view but taking no owner, because they read no rows.
