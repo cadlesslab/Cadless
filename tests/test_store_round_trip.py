@@ -193,7 +193,7 @@ def test_a_solid_stored_through_the_worker_holds_its_meshes_coarser_each_level(
     held = _meshes_held(store, stored)
     assert held == [mesh.triangles for mesh in stored.meshes]
     fine, lod1, lod2 = held
-    assert lod2 <= lod1 and lod1 * 4 <= fine
+    assert lod2 < lod1 and lod1 * 4 <= fine
 
 
 def test_a_solid_stored_placed_is_refused_rather_than_measured_elsewhere(monkeypatch, tmp_path):
