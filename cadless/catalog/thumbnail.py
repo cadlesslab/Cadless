@@ -97,6 +97,27 @@ _STL_FACET = np.dtype(
 # --------------------------------------------------------------------------- #
 
 
+class MeshesTooLarge(ValueError):
+    """Meshes past a bound on what is read of them, refused before any is read."""
+
+
+def load_meshes(paths: Sequence[Path | str], *, most_bytes: int | None = None) -> list[np.ndarray]:
+    """The triangles of each of ``paths``, read as :func:`load_mesh` reads one.
+
+    ``most_bytes``, given, is weighed before any is read: paths that list more
+    than that between them raise :class:`MeshesTooLarge`. Each is then read to
+    no more than it lists, since a file can hold more than it lists, so what is
+    read is held to the bound weighed.
+    """
+    paths = [Path(path) for path in paths]
+    if most_bytes is None:
+        return [load_mesh(path) for path in paths]
+    listed = [path.stat().st_size for path in paths]
+    if sum(listed) > most_bytes:
+        raise MeshesTooLarge(f"{len(paths)} meshes of {sum(listed)} bytes, past {most_bytes}")
+    return [load_mesh(path, most_bytes=size) for path, size in zip(paths, listed, strict=True)]
+
+
 def load_mesh(path: Path, *, most_bytes: int | None = None) -> np.ndarray:
     """Triangles of an STL or OBJ file as an ``(n, 3, 3)`` float array.
 
@@ -375,6 +396,7 @@ def render_views(
     size: int = DEFAULT_SIZE,
     *,
     edges: bool = False,
+    most_bytes: int | None = None,
 ) -> list[tuple[str, bytes]]:
     """Render ``mesh`` once per named view, as ``(view, PNG bytes)``.
 
@@ -391,12 +413,17 @@ def render_views(
     of parts shares that extent as well, so none is sized against its own bounds
     rather than the model's. With ``edges`` every frame also carries the creases
     as lines, found across all the parts together.
-    Raises ``ValueError`` for an unknown view name, an unloadable mesh, or more
-    parts than :data:`MAX_COMPOSITE_PARTS`. A caller that reads a refusal as "not
-    drawn" rather than as a failure gets the right behaviour from all three.
+    ``most_bytes``, given, bounds what is read of the meshes, as
+    :func:`load_meshes` holds it: a caller drawing what a stranger's code built,
+    in a process that serves others, passes one.
+
+    Raises ``ValueError`` for an unknown view name, an unloadable mesh, more
+    parts than :data:`MAX_COMPOSITE_PARTS`, or meshes past ``most_bytes``. A
+    caller that reads a refusal as "not drawn" rather than as a failure gets the
+    right behaviour from every one of them.
     """
     if isinstance(mesh, str | Path):
-        tris = load_mesh(Path(mesh))
+        (tris,) = load_meshes([mesh], most_bytes=most_bytes)
     else:
         parts = list(mesh)
         if not parts:
@@ -406,7 +433,7 @@ def render_views(
             raise ValueError(
                 f"too many parts to draw together: {len(parts)} > {MAX_COMPOSITE_PARTS}"
             )
-        tris = np.concatenate([load_mesh(Path(part)) for part in parts])
+        tris = np.concatenate(load_meshes(parts, most_bytes=most_bytes))
     if tris.size == 0:
         raise ValueError(f"mesh has no triangles: {mesh}")
     bases = [(name, _view_basis(name)) for name in views]

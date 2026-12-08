@@ -71,7 +71,7 @@ from cadless.guide_writer import GuideWriter
 from cadless.llm.registry import build_provider  # monkeypatched in tests
 from cadless.llm.types import ContentBlock
 from cadless.params import extract_params
-from cadless.pipeline import Pipeline
+from cadless.pipeline import MESHES_MOST_BYTES, Pipeline
 from cadless.rag import retrieve_grounding
 from cadless.scoped_store import ScopedStore
 from cadless.store import ScriptVersion
@@ -201,11 +201,17 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
     colour, so without them a step between such faces is not in the picture the
     reviewer is asked about. The critic is told nothing about how a mesh becomes
     an image, so both travel with the renderer rather than through the critic's
-    settings.
+    settings. It reads the meshes in this process, which serves everyone, so it
+    is held to the pipeline's ``MESHES_MOST_BYTES`` rather than a bound of its own.
     """
     return Pipeline(
         critic=VlmCritic(
-            renderer=partial(render_views, size=settings.vlm_critique_view_size, edges=True)
+            renderer=partial(
+                render_views,
+                size=settings.vlm_critique_view_size,
+                edges=True,
+                most_bytes=MESHES_MOST_BYTES,
+            )
         ),
         guide_writer=GuideWriter(),
         should_stop=should_stop,

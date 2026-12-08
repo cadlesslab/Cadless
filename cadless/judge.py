@@ -99,6 +99,22 @@ def _parts_failed(candidate: GenerationResult) -> bool:
     return isinstance(verdict, dict) and verdict.get("ok") is False
 
 
+def _shown_to_match(critic, intent: str, candidate: GenerationResult) -> bool:
+    """Whether the critic, shown ``candidate``, finds that it matches.
+
+    A critique that could not be taken -- a candidate the renderer refuses to
+    draw, or a verdict that cannot be read -- is one candidate unjudged, not a
+    race that failed: it is not taken for a match, the others are still judged,
+    and the reason is logged so a critic that saw nothing does not read as one
+    that disagreed.
+    """
+    try:
+        return critic.critique(intent, critique_subject(candidate.stl_path)).matches
+    except ValueError as untaken:
+        logger.warning("forge critique: a candidate's critique could not be taken: %s", untaken)
+        return False
+
+
 def select_winner(
     candidates: list[GenerationResult],
     *,
@@ -158,11 +174,7 @@ def select_winner(
         # models. Resolved by the pipeline's own rule rather than a second copy
         # of it, and it hands back the scalar unchanged for a candidate whose
         # parts are not on disk.
-        matched = [
-            c
-            for c in contenders
-            if c.stl_path and critic.critique(intent, critique_subject(c.stl_path)).matches
-        ]
+        matched = [c for c in contenders if c.stl_path and _shown_to_match(critic, intent, c)]
         if len(matched) == 1:
             return JudgeResult(winner=matched[0], rung=Rung.VLM, ranking=contenders)
         if matched:  # narrow to the matching subset; a tie still falls through

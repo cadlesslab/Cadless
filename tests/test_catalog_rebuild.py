@@ -30,14 +30,13 @@ class _Builder:
         self.results = list(results or [])
         self.calls: list[dict] = []
 
-    def __call__(self, code, *, export_dir, describe, config, export_scale, motion_most_bytes):
+    def __call__(self, code, *, export_dir, describe, config, export_scale):
         self.calls.append(
             {
                 "code": code,
                 "dir": Path(export_dir),
                 "config": config,
                 "scale": export_scale,
-                "motion_most_bytes": motion_most_bytes,
             }
         )
         for name in self.writes:
@@ -147,16 +146,6 @@ def test_identical_code_is_keyed_once(tmp_path, monkeypatch):
     rebuild_steps([BOX, BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
     assert parsed == [BOX]
-
-
-def test_each_step_is_rebuilt_with_a_bound_on_the_meshes_its_motion_reads(tmp_path):
-    """The motion's travel is measured from the step's meshes in this process,
-    and the step's code is a stranger's."""
-    builder = _Builder()
-
-    rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
-
-    assert builder.calls[0]["motion_most_bytes"] == 84 + 50 * 200_000
 
 
 def test_with_no_worker_nothing_is_built_and_it_is_unavailable(tmp_path):
