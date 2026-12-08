@@ -20,7 +20,7 @@ anyway (the knowledge base starts empty on day one).
   (`cadless/llm/provider.py`).
 - Retrieval and auto-distillation treat that signal as "skip quietly":
   `retrieve_grounding` returns an empty grounding string (the prompt is
-  simply not augmented) and `auto_distill` logs at info level and stores
+  simply not augmented) and `auto_distill` logs at debug level and stores
   nothing. Explicitly requested distillation surfaces the error, because
   someone asking for it directly deserves to know why it cannot work.
 - Providers with native embeddings use them (Bedrock via Titan, OpenAI via
