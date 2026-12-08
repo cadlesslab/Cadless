@@ -125,3 +125,21 @@ describe("Stop on a running chat turn", () => {
     expect(api.stopChat).toHaveBeenCalledWith(1);
   });
 });
+
+describe("a chat turn refused before it streamed", () => {
+  afterEach(() => vi.clearAllMocks());
+
+  it("keeps the refusal's status beside its sentence", async () => {
+    // The status is what a build's remedy is registered under, so a turn that
+    // dropped it could show the sentence and never the way out.
+    vi.mocked(api.streamChat).mockRejectedValueOnce(new api.ApiError(402, "Add a model key."));
+    const store = new Store({ ...initialState, activeProjectId: 1 });
+    actions.chat(store, "a cube");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.get().chatEvents).toContainEqual({
+      event: "error",
+      detail: "Add a model key.",
+      status: 402,
+    });
+  });
+});

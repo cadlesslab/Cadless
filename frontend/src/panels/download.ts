@@ -4,12 +4,12 @@
  * happens to offer a download should not also be the place that knows how a
  * browser is made to save one.
  */
-import { printHeaders } from "../api";
+import { ApiError, errorDetail, printHeaders } from "../api";
 
-/** The status text as well as the number: this message is shown to someone, and
- * a toast body reading only "409" tells them nothing they can act on. */
-export function httpError(res: { status: number; statusText?: string }): Error {
-  return new Error(res.statusText ? `${res.status} ${res.statusText}` : `${res.status}`);
+/** A refused download, read for the server's own sentence: where it is shown,
+ * that sentence is something to act on, and "409 Conflict" is not. */
+async function refused(res: Response): Promise<ApiError> {
+  return new ApiError(res.status, await errorDetail(res));
 }
 
 /** Fetch a URL and hand the result to the browser's downloader.
@@ -26,7 +26,7 @@ export async function fetchAndSave(
   init?: RequestInit,
 ): Promise<void> {
   const res = await fetch(url, init);
-  if (!res.ok) throw httpError(res);
+  if (!res.ok) throw await refused(res);
   const blob = await res.blob();
   const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -46,6 +46,6 @@ export async function fetchAndSave(
  */
 export async function fetchGcode(url: string): Promise<string> {
   const res = await fetch(url, { headers: printHeaders() });
-  if (!res.ok) throw httpError(res);
+  if (!res.ok) throw await refused(res);
   return res.text();
 }

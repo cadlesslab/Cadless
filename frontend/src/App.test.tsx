@@ -10,6 +10,7 @@ import { act, fireEvent, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
+import { openPanel } from "./panels/openPanel";
 import { renderWithProviders } from "./test/utils";
 import { NARROW_QUERY } from "./useNarrow";
 
@@ -172,5 +173,26 @@ describe("App shell — crossing the breakpoint", () => {
     expect(chatOf(container)).toHaveAttribute("hidden");
     expect(screen.getByRole("button", { name: "Open chat" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Resize chat panel")).toBeNull();
+  });
+});
+
+describe("App shell — a panel asked for from outside the rail", () => {
+  const flyout = () => screen.queryByRole("complementary", { name: "projects panel" });
+
+  it("opens the panel", () => {
+    stubWidth(false);
+    renderWithProviders(<App />);
+    expect(flyout()).toBeNull();
+    act(() => openPanel("projects"));
+    expect(flyout()).toBeInTheDocument();
+  });
+
+  it("puts the drawer away on a narrow screen, so it does not cover the panel", () => {
+    stubWidth(true);
+    const { container } = renderWithProviders(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
+    act(() => openPanel("projects"));
+    expect(flyout()).toBeInTheDocument();
+    expect(chatOf(container)).toHaveAttribute("hidden");
   });
 });

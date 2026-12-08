@@ -15,13 +15,14 @@ procedures for each.
 | Add API routes from a package of your own | the `cadless.routers` entry-point group | [below](#adding-routes-and-panels-from-outside-this-tree) |
 | Add a panel to the left rail | `registerPanel`, plus `src/plugin.ts` and `src/plugins/` from outside this tree | [below](#adding-routes-and-panels-from-outside-this-tree) |
 | Put a control at the foot of the rail | `registerRailControl` | [below](#adding-a-control-to-the-foot-of-the-rail) |
+| Offer a way out of a chat turn your server refused | `registerChatRemedy` | [below](#offering-a-way-out-of-a-refused-chat-turn) |
 | Put a header on every API call the front end makes | `registerRequestHeaders` | [below](#adding-a-header-to-every-request) |
 | Say an item can arrive a new way | `register_origin` | [below](#recording-what-your-build-knows) |
 | Remember something about a project | `Store.record_plugin_data` | [below](#recording-what-your-build-knows) |
 | Host this for more than one person | `register_principal_resolver` | [below](#saying-who-is-asking) |
 | Name a part or an assembly by what it is, from code of your own | `cadless.item_key` (standard library only) and its shared test vectors | [item-keys.md](./item-keys.md) |
 
-Eight of these are registries you extend with a single entry, one is a protocol
+Nine of these are registries you extend with a single entry, one is a protocol
 you satisfy by writing a class, one is a place to keep your own record, one is a
 library you call rather than extend, one is the worker itself, and the rest are
 data or a directory on disk. None of them requires touching the pipeline.
@@ -227,6 +228,45 @@ Four things decide whether this seam fits what you want:
 Order is registration order, and for a composed build that is the alphabetical
 path order `import.meta.glob` walks. Registering under an id that is already
 taken replaces it, so a build can ship its own version of another's control.
+
+## Offering a way out of a refused chat turn
+
+A build that gates chat on its own server — a model key the person has not set,
+a limit they have reached — refuses the `POST /projects/{id}/chat` request
+before any stream opens. The chat shows that refusal as a stopped turn: the
+`detail` of the response's JSON body as its sentence, with Retry and Edit prompt
+under it. **Write the sentence for the person reading it** and put it in
+`detail`; the reason phrase is no substitute, because HTTP/2 carries none. A
+body with no usable `detail` is shown as the reason phrase, or as a sentence
+naming the status where there is none.
+
+`registerChatRemedy` adds one button ahead of Retry, for one status:
+
+```ts
+import { registerChatRemedy } from "../../plugin";
+
+registerChatRemedy(402, { label: "Add a model key", panel: "settings" });
+```
+
+Pressing it opens the panel registered under `panel` — the same flyout the rail
+opens — so the button can do nothing the rail could not already do. Four things
+to know:
+
+- **Pick a status only your server sends on that route.** A remedy is keyed by
+  status alone, so it shows for every refusal with that status — and the engine
+  refuses chat itself too, for a missing project, a read-only catalog item, a
+  malformed request or an identity it cannot establish. For the same reason the
+  button is a hint, never evidence of who refused.
+- **The panel has to be registered.** A remedy naming an id no panel answers to
+  draws no button, rather than one that opens an empty flyout.
+- **One remedy per status.** Registering for a status that already has one
+  replaces it, and the call returns a withdrawal that a later registration under
+  the same status outlives.
+- **Register at module load**, as panels do. A refused turn reads the registry
+  when it renders.
+
+Retry sends the same message again, so once the person has acted on the remedy,
+one press finishes what they started.
 
 ## Recording what your build knows
 

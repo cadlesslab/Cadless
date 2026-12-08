@@ -60,6 +60,12 @@ export {
   type RailControlId,
 } from "./panels/railControls";
 
+// What a chat turn the build's own server refused offers beside the refusal's
+// sentence: a button that opens a registered panel, keyed by the HTTP status it
+// refuses with. A panel id rather than a callback, so the button can do nothing
+// the rail could not already do.
+export { registerChatRemedy, unregisterChatRemedy, type ChatRemedy } from "./panels/chatRemedies";
+
 // The UI kit the built-in panels are made of, so a plugin's panel looks like
 // part of the app rather than a visitor.
 //

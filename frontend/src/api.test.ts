@@ -129,6 +129,19 @@ describe("REST client", () => {
     });
   });
 
+  it("never shows a structured detail as [object Object]", async () => {
+    // The framework's own 422 carries a list of objects under `detail`, and an
+    // `Error` built from one says "[object Object]".
+    mockFetch(422, { detail: [{ loc: ["body", "prompt"], msg: "field required" }] });
+    // Skipped for the reason phrase, which `mockFetch` sets to "x".
+    await expect(api.getProject(99)).rejects.toMatchObject({ status: 422, message: "x" });
+  });
+
+  it("skips a blank detail for the reason phrase", async () => {
+    mockFetch(409, { detail: "  " });
+    await expect(api.getProject(99)).rejects.toMatchObject({ status: 409, message: "x" });
+  });
+
   it("refine POSTs prior_version_id + delta_prompt", async () => {
     const fetchFn = mockFetch(200, { ok: true, attempt_count: 1, version: {} });
     await api.refine(7, 42, "make the hole 8 mm");
@@ -476,6 +489,73 @@ describe("chat SSE client", () => {
     controller.abort();
     await expect(promise).resolves.toBeUndefined();
     expect(fetchFn.mock.calls[0][1].signal).toBe(controller.signal);
+  });
+
+  it("carries the server's sentence when a turn is refused before it streams", async () => {
+    // HTTP/2 has no reason phrase, so `statusText` is empty on a hosted
+    // refusal: the sentence the server wrote is only in the body.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: "Add a model key to chat." }), {
+          status: 402,
+          statusText: "",
+        }),
+      ),
+    );
+    await expect(api.streamChat(7, "a cube", () => {})).rejects.toMatchObject({
+      name: "ApiError",
+      status: 402,
+      message: "Add a model key to chat.",
+    });
+  });
+
+  it("falls back to the reason phrase when the body is not JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("<html></html>", { status: 402, statusText: "Payment Required" })),
+    );
+    await expect(api.streamChat(7, "a cube", () => {})).rejects.toMatchObject({
+      status: 402,
+      message: "Payment Required",
+    });
+  });
+
+  it("names the status when the detail is empty and there is no reason phrase", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: "" }), { status: 402, statusText: "" }),
+      ),
+    );
+    const err = await api.streamChat(7, "a cube", () => {}).catch((e: unknown) => e);
+    expect((err as Error).message).toContain("402");
+  });
+
+  it("ends quietly when Stop lands while a refusal's body is being read", async () => {
+    // Reading the body awaits; a Stop pressed meanwhile is a stopped turn, not
+    // an error turn.
+    const controller = new AbortController();
+    const body = new ReadableStream({
+      start(c) {
+        controller.signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status: 402, statusText: "" })));
+    const turn = api.streamChat(7, "a cube", () => {}, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(turn).resolves.toBeUndefined();
+  });
+
+  it("names the status when a refusal carries no sentence", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("<html>bad gateway</html>", { status: 502, statusText: "" })),
+    );
+    const err = await api.streamChat(7, "a cube", () => {}).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: "ApiError", status: 502 });
+    expect((err as Error).message).toContain("502");
   });
 });
 

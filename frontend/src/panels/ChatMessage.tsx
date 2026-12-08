@@ -11,7 +11,9 @@ import { useStoreSelector } from "../state";
 import type { useApp } from "../useApp";
 import { AssemblyCheck } from "./AssemblyCheck";
 import type { CritiqueRound, LiveTurn, ChatMessage as Msg } from "./chatModel";
+import { remedyFor } from "./chatRemedies";
 import { Markdown } from "./markdown";
+import { openPanel } from "./openPanel";
 import { StagedProgress } from "./StagedProgress";
 import { useThumbnail } from "./thumbnails";
 
@@ -411,6 +413,9 @@ function LiveChat({
   const stageEvents = turn.error
     ? [...turn.stageEvents, { event: "error", detail: turn.error } as const]
     : turn.stageEvents;
+  // Read on every render rather than held: a build registers its remedies at
+  // module load, before any turn is refused.
+  const remedy = turn.error ? remedyFor(turn.errorStatus) : undefined;
   const streaming = !turn.done;
   // While the turn streams: one that has ended is no longer stopping, though the
   // read that brought its end may still be open.
@@ -448,7 +453,12 @@ function LiveChat({
       )}
       {turn.plan && turn.plan.length > 0 && <PlanList steps={turn.plan} />}
       {stageEvents.length > 0 && (
-        <StagedProgress events={stageEvents} onRetry={onRetry} onEdit={onEdit} />
+        <StagedProgress
+          events={stageEvents}
+          onRetry={onRetry}
+          onEdit={onEdit}
+          remedy={remedy && { label: remedy.label, onSelect: () => openPanel(remedy.panel) }}
+        />
       )}
       {turn.critique && <RenderCritique round={turn.critique} />}
       {turn.result && turn.result.versionId != null && (

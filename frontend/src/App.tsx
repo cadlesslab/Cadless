@@ -11,6 +11,7 @@ import { IconButton } from "./components";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { LeftRail, RailFlyout, type PanelId } from "./panels/LeftRail";
 import { ChatPanel } from "./panels/ChatPanel";
+import { onOpenPanel } from "./panels/openPanel";
 import { projectIdFromPath, syncProjectUrl } from "./routing";
 import { useStoreSelector } from "./state";
 import { useNarrow } from "./useNarrow";
@@ -45,6 +46,17 @@ export function App() {
     else void app.bootstrap();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A panel asked for from outside the rail. On a narrow screen the drawer
+  // would cover it, so the drawer gives way.
+  useEffect(
+    () =>
+      onOpenPanel((id) => {
+        setActive(id);
+        setDrawerOpen(false);
+      }),
+    [],
+  );
 
   // Reflect the active project in the address bar so it stays deep-linkable.
   useEffect(() => {
