@@ -27,16 +27,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from cadless.printer_profile import (
-    FIRST_LAYER_HEIGHT,
     FIRST_LAYER_WIDTH,
-    LAYER_HEIGHT,
     SKIRT_DISTANCE,
     SKIRT_LOOPS,
     BuildVolume,
     fmt,
 )
 
-#: How far past a model's edge the skirt reaches, in millimetres, on every side.
+#: The furthest past a model's edge the skirt reaches, in millimetres, on every
+#: side.
 #:
 #: The skirt is drawn beside the model, not on it, so a model laid to the bed's
 #: own size prints its skirt off the bed's edge, and the slicer says nothing.
@@ -154,16 +153,18 @@ def mm_against(value: float, limit: float, *, exact: bool = False) -> tuple[str,
     return _cut_to_places(said, places), _cut_to_places(limit, places)
 
 
-def last_layer_against(height: float, limit: float) -> tuple[str, str]:
-    """A model's height and where its last layer ends, for a refusal.
+def last_layer_against(height: float, volume: BuildVolume) -> tuple[str, str]:
+    """A model's height and where its last layer ends in ``volume``'s layers, for
+    a refusal.
 
-    Both to the places that show the last layer over the build height ``limit``,
-    which the refusal states as the printer's own size; the height itself, which
-    counts as within it, is said as no more than it.
+    Both to the places that show the last layer over the build height, which the
+    refusal states as the printer's own size; the height itself, which counts as
+    within it, is said as no more than it.
     """
+    limit = volume.height
     # Rounded to the last place first: the top is a sum of layer heights, and
     # the binary error in it would otherwise cut 195.1 to 195.099999.
-    ends = round(last_layer_top(height), 6)
+    ends = round(last_layer_top(height, volume.first_layer, volume.layer), 6)
     places = max(_places_apart(ends, limit), _given_places(limit))
     return _cut_to_places(_size_said(height, limit), places), _cut_to_places(ends, places)
 
@@ -293,26 +294,27 @@ class ScaleOffer:
     turned: bool = False
 
 
-def last_layer_top(height: float) -> float:
-    """Where the last layer the slicer prints of a model ``height`` tall ends.
+def last_layer_top(height: float, first_layer: float, layer: float) -> float:
+    """Where the last layer the slicer prints of a model ``height`` tall ends, in
+    layers of ``first_layer`` and then ``layer``.
 
     The slicer lays the first layer, then one more while the middle of the next
     lies below the model's top, adding each layer's height to the top before it.
     It is done the same way here, sum for sum, because whether a top that falls
-    on a layer's middle gets that layer is decided by rounding: an exact 195 mm
-    model ends at 195.1 mm, and an exact 100 mm one at 99.9. The height is taken
-    in single precision first, as the slicer reads a mesh whose base is on the
-    bed, because a height on a layer's middle rounds there to one side of it or
-    the other. A model above :data:`REPLAYED_MOST_MM` is taken to end at its own
+    on a layer's middle gets that layer is decided by rounding: in the default
+    layers (0.3 then 0.2), an exact 195 mm model ends at 195.1 mm, and an exact
+    100 mm one at 99.9. The height is taken in single precision first, as the
+    slicer reads a mesh whose base is on the bed, because a height on a layer's
+    middle rounds there to one side of it or the other. A model above :data:`REPLAYED_MOST_MM` is taken to end at its own
     height: no printer Settings accepts is that tall, and the replay's cost grows
     with the height.
     """
     if not height <= REPLAYED_MOST_MM:
         return height
     (seen,) = struct.unpack("<f", struct.pack("<f", height))
-    top = FIRST_LAYER_HEIGHT
-    while top + LAYER_HEIGHT / 2 < seen:
-        top += LAYER_HEIGHT
+    top = first_layer
+    while top + layer / 2 < seen:
+        top += layer
     return top
 
 
@@ -325,7 +327,7 @@ REPLAYED_MOST_MM = 10_000.0
 LAYER_MIDDLE_MARGIN_MM = 1e-3
 
 
-def highest_top(height: float) -> float:
+def highest_top(height: float, first_layer: float, layer: float) -> float:
     """The highest a whole number of layers reaches within ``height``, or 0 for none.
 
     Counted rather than walked, so its cost does not grow with the height, and a
@@ -333,13 +335,13 @@ def highest_top(height: float) -> float:
     """
     if not math.isfinite(height):
         return height
-    if FIRST_LAYER_HEIGHT > height + SLACK_MM:
+    if first_layer > height + SLACK_MM:
         return 0.0
-    layers = math.floor((height + SLACK_MM - FIRST_LAYER_HEIGHT) / LAYER_HEIGHT)
-    return FIRST_LAYER_HEIGHT + layers * LAYER_HEIGHT
+    layers = math.floor((height + SLACK_MM - first_layer) / layer)
+    return first_layer + layers * layer
 
 
-def tallest(height: float) -> float:
+def tallest(height: float, first_layer: float, layer: float) -> float:
     """The tallest a model can stand within a build height of ``height``.
 
     Just under the middle of the layer above the highest one whole layers reach,
@@ -348,25 +350,28 @@ def tallest(height: float) -> float:
     passes heights up to that middle, so a model in the last thousandth of a
     millimetre below it fits and is still counted as one to cut.
     """
-    top = highest_top(height)
+    top = highest_top(height, first_layer, layer)
     if top == 0:
         return 0.0
-    return min(height, top + LAYER_HEIGHT / 2 - LAYER_MIDDLE_MARGIN_MM)
+    return min(height, top + layer / 2 - LAYER_MIDDLE_MARGIN_MM)
 
 
 def room(volume: BuildVolume) -> BuildVolume:
     """What a model can take of ``volume`` and still print in full.
 
     The bed less :data:`SKIRT_REACH_MM` on every side, and the :func:`tallest`
-    a model can stand within the build height. A bed too small to leave anything
-    has no room, rather than a room of a size it does not have. Each side is
-    rounded to six decimal places, because it is also a flag the slicer is given
-    and a sum's last digits are noise there.
+    a model can stand within the build height in the volume's layers, which the
+    room keeps. A bed too small to leave anything has no room, rather than a
+    room of a size it does not have. Each side is rounded to six decimal places,
+    because it is also a flag the slicer is given and a sum's last digits are
+    noise there.
     """
     return BuildVolume(
         width=round(max(0.0, volume.width - 2 * SKIRT_REACH_MM), 6),
         depth=round(max(0.0, volume.depth - 2 * SKIRT_REACH_MM), 6),
-        height=round(tallest(volume.height), 6),
+        height=round(tallest(volume.height, volume.first_layer, volume.layer), 6),
+        first_layer=volume.first_layer,
+        layer=volume.layer,
     )
 
 
@@ -482,21 +487,24 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
     within = height <= volume.height + SLACK_MM
     # Only worked out for a model no taller than the printer: one taller is
     # refused for its height alone.
-    layered = within and last_layer_top(height) <= volume.height + SLACK_MM
+    layered = (
+        within
+        and last_layer_top(height, volume.first_layer, volume.layer) <= volume.height + SLACK_MM
+    )
     if either_way and layered:
         return ""
     model, taken = footprint_against(width, depth, space.width, space.depth)
     tall, _ = mm_against(height, volume.height, exact=True)
     if within and not layered:
-        tall, ends = last_layer_against(height, volume.height)
+        tall, ends = last_layer_against(height, volume)
     said = [
         f"This model is {model[0]} x {model[1]} x {tall} mm, and the printer's build "
         f"volume is {printer_size(volume.width, volume.depth, volume.height)} mm."
     ]
     if not either_way:
         said.append(
-            f"With room for the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round "
-            f"a model, it can take at most {taken[0]} x {taken[1]} mm of the bed."
+            f"With room for the skirt the slicer draws up to {mm(SKIRT_REACH_MM)} mm "
+            f"round a model, it can take at most {taken[0]} x {taken[1]} mm of the bed."
         )
     if within and not layered:
         said.append(

@@ -97,6 +97,13 @@ class TestTheCommand:
         argv = slicing.build_command("/s", "in.stl", "out.gcode", {})
         assert "--dont-arrange" not in argv
 
+    def test_a_model_is_centred_where_it_is_told(self):
+        """PrusaSlicer's own arrange puts a model with a side over 1000 mm at the
+        bed's corner, its skirt off the bed; given the centre, it puts it there."""
+        argv = slicing.build_command("/s", "in.stl", "out.gcode", {}, center=(600.0, 450.5))
+        assert argv[argv.index("--center") + 1] == "600,450.5"
+        assert argv[-1] == "in.stl"
+
     def test_the_profile_covers_what_a_print_needs(self):
         """A missing one of these makes the slicer fall back to its own default,
         which would make output depend on the installed build."""
@@ -244,6 +251,20 @@ class TestSlicing:
         slicing.slice_mesh(mesh, out)
 
         assert "--dont-arrange" not in seen[0]
+
+    def test_the_centre_reaches_the_slicer(self, installed, monkeypatch, mesh, out):
+        seen: list[list[str]] = []
+
+        def run(argv, **_kwargs):
+            seen.append(argv)
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        slicing.slice_mesh(mesh, out, center=(105.0, 100.0))
+
+        assert seen[0][seen[0].index("--center") + 1] == "105,100"
 
     def test_a_timeout_is_reported_rather_than_raised(self, installed, monkeypatch, mesh, out):
         def boom(*_a, **_k):

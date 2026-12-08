@@ -10,6 +10,8 @@ Whether a model fits that printer is :mod:`tests.test_print_fit`.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cadless import printer_profile, slicing, user_settings
@@ -38,6 +40,45 @@ class TestTheProfileFollowsTheSavedPrinter:
         )
         assert profile["nozzle-diameter"] == "0.6"
         assert profile["filament-diameter"] == "2.85"
+
+    @pytest.mark.parametrize(
+        ("nozzle", "first", "layer"),
+        [(0.2, "0.2", "0.2"), (0.25, "0.25", "0.2"), (0.1, "0.1", "0.1")],
+    )
+    def test_a_nozzle_finer_than_a_layer_is_given_layers_it_can_lay(self, nozzle, first, layer):
+        """PrusaSlicer refused every job past either: at 0.2 mm, "First layer
+        height can't be greater than nozzle diameter"; at 0.1 mm, "Layer height
+        can't be greater than nozzle diameter" too. It exited 0 doing it."""
+        profile = printer_profile.profile_from_settings({"printer_nozzle_diameter": nozzle})
+        assert (profile["first-layer-height"], profile["layer-height"]) == (first, layer)
+
+    @pytest.mark.parametrize("nozzle", [0.3, 2.0])
+    def test_a_nozzle_at_least_as_wide_as_the_first_layer_keeps_the_layers_it_had(self, nozzle):
+        profile = printer_profile.profile_from_settings({"printer_nozzle_diameter": nozzle})
+        assert (profile["first-layer-height"], profile["layer-height"]) == ("0.3", "0.2")
+
+    def test_the_volume_carries_the_layers_the_slicer_is_given(self):
+        volume = printer_profile.build_volume({"printer_nozzle_diameter": 0.25})
+        assert (volume.first_layer, volume.layer) == (0.25, 0.2)
+
+    @pytest.mark.parametrize("saved", [1200.5, 2000.0])
+    def test_a_height_saved_past_what_the_slicer_takes_reads_as_the_most_it_takes(self, saved):
+        """Settings took up to 2000 mm, and PrusaSlicer refuses every job past
+        1200 ("Value out of range: max_print_height"), whatever the model. Such a
+        printer is still that tall, so it is not read as the 195 mm default."""
+        assert printer_profile.build_volume({"printer_max_height": saved}).height == 1200.0
+        profile = printer_profile.profile_from_settings({"printer_max_height": saved})
+        assert profile["max-print-height"] == "1200"
+
+    @pytest.mark.parametrize(("nozzle", "width"), [(0.1, "0.2"), (0.25, "0.5"), (0.4, "0.6")])
+    def test_the_first_layer_is_laid_twice_as_wide_as_it_is_thick(self, nozzle, width):
+        """A fixed 0.6 mm bead laid a 0.1 mm nozzle's first layer six times as wide
+        as the nozzle; the slicer's own default is twice the first layer."""
+        profile = printer_profile.profile_from_settings({"printer_nozzle_diameter": nozzle})
+        assert profile["first-layer-extrusion-width"] == width
+
+    def test_a_height_no_release_accepted_still_falls_back(self):
+        assert printer_profile.build_volume({"printer_max_height": 2000.5}).height == 195.0
 
     def test_a_density_reaches_the_argv_so_grams_are_not_zero(self):
         """The reason the confirmation has always read 0.00 g.
@@ -201,6 +242,35 @@ class TestSavingTheProfile:
         # reader has waited for a slicer to run.
         with pytest.raises(ValueError):
             user_settings.save(patch)
+
+    def test_a_height_past_what_the_slicer_takes_is_refused_at_save_time(self):
+        user_settings.save({"printer_max_height": 1200.0})
+        with pytest.raises(ValueError, match=r"to 1200\.0$"):
+            user_settings.save({"printer_max_height": 1200.5})
+        assert user_settings.load()["printer_max_height"] == 1200.0
+
+    def test_a_height_saved_past_the_ceiling_is_shown_as_it_is_read(self):
+        """Settings sends every box back when it saves. Shown as the file holds it,
+        an earlier release's 1500 had every later save refused, a nozzle included."""
+        user_settings._settings_path().write_text(json.dumps({"printer_max_height": 1500.0}))
+
+        shown = user_settings.status()["printer_max_height"]
+        user_settings.save({"printer_max_height": shown, "printer_nozzle_diameter": 0.25})
+
+        assert shown == 1200.0
+        assert user_settings.load()["printer_nozzle_diameter"] == 0.25
+
+    def test_a_height_too_large_for_a_float_falls_back_rather_than_raising(self):
+        """Raised, it failed every print and the Settings panel that corrects it."""
+        user_settings._settings_path().write_text('{"printer_max_height": 1' + "0" * 400 + "}")
+
+        user_settings.status()
+
+        assert printer_profile.build_volume(user_settings.load()).height == 195.0
+
+    def test_a_number_too_large_for_a_float_is_refused_as_too_large(self):
+        with pytest.raises(ValueError, match="printer_max_height is too large a number"):
+            user_settings.save({"printer_max_height": 10**400})
 
     def test_a_refused_patch_writes_nothing(self):
         user_settings.save({"printer_bed_width": 300.0})

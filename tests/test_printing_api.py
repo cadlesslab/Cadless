@@ -364,6 +364,22 @@ class TestSlicing:
         assert seen["profile"]["bed-shape"] == "0x0,300x0,300x200,0x200"
         assert seen["profile"]["nozzle-diameter"] == "0.6"
 
+    def test_a_model_is_centred_on_the_saved_bed(self, client, version_with_stl, monkeypatch):
+        """Left to arrange, the slicer put a model with a side over 1000 mm at
+        the corner of a 1200 mm bed, its skirt 6.6 mm off the bed."""
+        user_settings.save({"printer_bed_width": 1200.0, "printer_bed_depth": 900.0})
+        seen = {}
+
+        def fake(_mesh, out_path, *, center=None, **_kwargs):
+            seen["center"] = center
+            Path(out_path).write_text("G28\n")
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", fake)
+        client.post(f"/printing/versions/{version_with_stl}/slice")
+
+        assert seen["center"] == (600.0, 450.0)
+
     def test_the_gcode_lands_beside_the_mesh(self, client, version_with_stl, monkeypatch):
         seen = {}
 
@@ -1126,6 +1142,7 @@ class TestAModelInParts:
         assert (suffix, objects) == (".3mf", ["base", "lid"])
         assert kwargs["arrange"] is False
         assert kwargs.get("fit_to") is None and not kwargs.get("rotate_degrees")
+        assert kwargs.get("center") is None
         gcode = _pieces(store, version_in_two_pieces)[0].parent / printing_routes.GCODE_NAME
         assert gcode.read_bytes() == b"; plate\nG28\n"
 

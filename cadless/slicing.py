@@ -116,6 +116,7 @@ def build_command(
     fit_to: BuildVolume | None = None,
     rotate_degrees: float = 0.0,
     arrange: bool = True,
+    center: tuple[float, float] | None = None,
 ) -> list[str]:
     """The argument vector, as a list so nothing goes through a shell.
 
@@ -142,6 +143,10 @@ def build_command(
 
     ``arrange=False`` keeps every object where the input file put it, for a
     plate whose layout was decided and checked before the slicer was asked.
+
+    ``center`` puts the model's middle at that point of the bed. Left to arrange,
+    the slicer can put a large model at the bed's corner, with its skirt off the
+    bed, whatever the bed's size; otherwise the two place a model alike.
     """
     argv = [binary, "--export-gcode", "--output", out_path]
     for key, value in profile.items():
@@ -155,6 +160,8 @@ def build_command(
         ]
     if not arrange:
         argv.append("--dont-arrange")
+    if center is not None:
+        argv += ["--center", f"{fmt(center[0])},{fmt(center[1])}"]
     argv.append(mesh_path)
     return argv
 
@@ -207,10 +214,11 @@ def profile_fingerprint(profile: Mapping[str, str]) -> str:
     Sorted before hashing so the digest is a property of the values rather than
     of dict ordering.
 
-    **What it does not cover**: the arithmetic that sizes a scaled model is not
-    part of the profile, so a job scaled under one answer stays servable after
-    that arithmetic is edited. That takes a source change rather than anything a
-    user can do, so it is written down rather than guarded.
+    **What it does not cover**: the arithmetic that sizes a scaled model, and
+    where a model is placed on the bed, are not part of the profile, so a job
+    sliced under one answer stays servable after either is edited. That takes a
+    source change rather than anything a user can do, so it is written down
+    rather than guarded.
     """
     payload = json.dumps(dict(sorted(profile.items())), separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
@@ -322,6 +330,7 @@ def slice_mesh(
     fit_to: BuildVolume | None = None,
     rotate_degrees: float = 0.0,
     arrange: bool = True,
+    center: tuple[float, float] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> SliceOutcome:
     """Slice ``mesh_path`` into ``out_path``.
@@ -352,6 +361,7 @@ def slice_mesh(
         fit_to=fit_to,
         rotate_degrees=rotate_degrees,
         arrange=arrange,
+        center=center,
     )
     try:
         done = subprocess.run(  # noqa: S603 - argv built here; never a shell string

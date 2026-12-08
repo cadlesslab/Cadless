@@ -176,6 +176,18 @@ def test_a_part_a_fraction_of_a_millimetre_too_tall_is_refused(tmp_path):
     assert not out.exists()
 
 
+def test_a_part_s_last_layer_is_held_to_the_printer_s_own_layers(tmp_path):
+    """At a 0.25 mm nozzle the first layer is finer, and a part the default
+    layers end within the height ends past it."""
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 194.96))
+    fine = BuildVolume(width=210.0, depth=200.0, height=195.0, first_layer=0.25, layer=0.2)
+
+    assert print_plate.make_plate([post], ["post"], BED, str(tmp_path / "coarse.3mf")) is None
+    why = print_plate.make_plate([post], ["post"], fine, str(tmp_path / "fine.3mf"))
+
+    assert why is not None and "195.05" in why
+
+
 def test_a_part_bigger_than_the_bed_either_way_round_is_refused_by_name(tmp_path):
     slab = _box(tmp_path / "slab.stl", (0, 0, 0), (260, 230, 10))
     out = tmp_path / "plate.3mf"

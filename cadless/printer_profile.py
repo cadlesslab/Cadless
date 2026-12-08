@@ -14,8 +14,9 @@ The range table here is read at both ends and for different failures.
 :mod:`cadless.user_settings` refuses a value outside it at save time, so the
 reader is told at the input; :func:`_number` falls back to the default for one
 that got in anyway, so a hand-edited file cannot put ``1e-09`` on a command
-line. Two tables would drift, and the drift would be invisible until a printer
-did something odd.
+line -- except a build height an earlier release saved past the slicer's
+ceiling, which :func:`saved_height` holds to it. Two tables would drift, and the
+drift would be invisible until a printer did something odd.
 """
 
 from __future__ import annotations
@@ -35,6 +36,19 @@ DEFAULT_BED_WIDTH = 210.0
 DEFAULT_BED_DEPTH = 200.0
 
 DEFAULT_MAX_HEIGHT = 195.0
+
+DEFAULT_NOZZLE_DIAMETER = 0.4
+
+#: The tallest build PrusaSlicer accepts, in millimetres. Past it every job is
+#: refused, whatever the model: "Value out of range: max_print_height".
+SLICER_MOST_HEIGHT = 1200.0
+
+#: The tallest build Settings accepted before it was held to the slicer's. A
+#: printer saved taller than the slicer takes is still that tall, so it reads as
+#: the most the slicer takes rather than as the default, which would refuse
+#: models the printer and the slicer both take; a value past this was never
+#: accepted, and falls back as any unusable one does.
+EARLIER_MOST_HEIGHT = 2000.0
 
 #: Grams per cubic centimetre of filament. PLA's figure, because that is what
 #: the rest of this profile is written for.
@@ -61,15 +75,17 @@ DEFAULT_JOINT_CLEARANCE = 0.2
 #: One table, read at both ends and for different failures. `cadless/user_settings.py`
 #: refuses a value outside it at save time, so the reader is told at the input.
 #: `_number` below falls back to the default for one that got in anyway, so a
-#: hand-edited file cannot put `1e-09` where the value is used. For most of these
-#: that place is a command line; two of them reach no flag at all and are checked
-#: on the same terms anyway, because the input check is worth having wherever a
-#: value leaves this process. Two tables would drift, and the drift would be
-#: invisible until a printer did something odd.
+#: hand-edited file cannot put `1e-09` where the value is used -- except a build
+#: height an earlier release saved past the slicer's ceiling, which
+#: `saved_height` holds to it. For most of these that place is a command line;
+#: two of them reach no flag at all and are checked on the same terms anyway,
+#: because the input check is worth having wherever a value leaves this process.
+#: Two tables would drift, and the drift would be invisible until a printer did
+#: something odd.
 PRINTER_PROFILE_LIMITS: dict[str, tuple[float, float]] = {
     "printer_bed_width": (1.0, 2000.0),
     "printer_bed_depth": (1.0, 2000.0),
-    "printer_max_height": (1.0, 2000.0),
+    "printer_max_height": (1.0, SLICER_MOST_HEIGHT),
     "printer_nozzle_diameter": (0.1, 2.0),
     "printer_filament_diameter": (0.5, 5.0),
     # Roughly PLA at the bottom of the range and a filled filament at the top;
@@ -112,24 +128,57 @@ def _bed_shape(width: float, depth: float) -> str:
     return f"0x0,{fmt(width)}x0,{fmt(width)}x{fmt(depth)},0x{fmt(depth)}"
 
 
-#: The layers every print is sliced in, in millimetres: the first, then every one
-#: after it. Named because the fit check works out where a model's last layer
-#: ends from the same two numbers the slicer is told.
+#: The layers a print is sliced in, in millimetres: the first, then every one
+#: after it. Each is held to the nozzle's width where the nozzle is finer
+#: (:func:`first_layer_height`, :func:`layer_height`), and :func:`build_volume`
+#: carries the result to the fit check, so a model is judged on the layers the
+#: slicer is told.
 FIRST_LAYER_HEIGHT = 0.3
 
 LAYER_HEIGHT = 0.2
 
-#: How far out from a model the skirt is drawn and how wide the first layer's
+
+def first_layer_height(nozzle: float) -> float:
+    """The first layer a nozzle ``nozzle`` wide lays: :data:`FIRST_LAYER_HEIGHT`,
+    or the nozzle's own width where that is finer.
+
+    The slicer refuses every job whose first layer is thicker than the nozzle,
+    and exits 0 while doing it. Scaling the layer to the nozzle was chosen over
+    refusing a finer nozzle: one already saved would then read as unusable and
+    fall back to the default, and the slicer would be told the wrong nozzle.
+    """
+    return min(FIRST_LAYER_HEIGHT, nozzle)
+
+
+def first_layer_width(first_layer: float) -> float:
+    """How wide the first layer's bead is laid: twice the first layer, as the
+    slicer's own default has it. A fixed width would lay the first layer of a
+    0.1 mm nozzle six times as wide as the nozzle."""
+    return round(2 * first_layer, 6)
+
+
+def layer_height(nozzle: float) -> float:
+    """Every layer after the first: :data:`LAYER_HEIGHT`, or the nozzle's width
+    where that is finer.
+
+    The slicer refuses every job whose layers are thicker than the nozzle too,
+    as a refusal of its own ("Layer height can't be greater than nozzle
+    diameter"), and exits 0 while doing it.
+    """
+    return min(LAYER_HEIGHT, nozzle)
+
+
+#: How far out from a model the skirt is drawn and the widest the first layer's
 #: bead is, in millimetres, and how many loops the skirt makes. Each equals the
-#: slicer's own default -- the width only while the first layer is 0.3 mm, since
-#: the default is 200% of that -- and is given explicitly for the reason every
-#: value here is, and named because the room a model leaves the skirt on the bed
-#: is worked out from them.
+#: slicer's own default -- the widest bead is the one the thickest first layer
+#: is laid in (:func:`first_layer_width`) -- and is given explicitly for the
+#: reason every value here is, and named because the room a model leaves the
+#: skirt on the bed is worked out from them.
 SKIRT_DISTANCE = 6.0
 
 SKIRT_LOOPS = 1
 
-FIRST_LAYER_WIDTH = 0.6
+FIRST_LAYER_WIDTH = first_layer_width(FIRST_LAYER_HEIGHT)
 
 #: The print profile, as explicit flags. These are the values a first print on a
 #: 210 x 200 x 195 mm FDM machine with a 0.4 mm nozzle and 1.75 mm PLA wants;
@@ -138,7 +187,7 @@ DEFAULT_PROFILE: dict[str, str] = {
     "layer-height": fmt(LAYER_HEIGHT),
     "first-layer-height": fmt(FIRST_LAYER_HEIGHT),
     "first-layer-extrusion-width": fmt(FIRST_LAYER_WIDTH),
-    "nozzle-diameter": "0.4",
+    "nozzle-diameter": fmt(DEFAULT_NOZZLE_DIAMETER),
     "filament-diameter": "1.75",
     "filament-density": fmt(DEFAULT_FILAMENT_DENSITY),
     "temperature": "205",
@@ -159,14 +208,19 @@ DEFAULT_PROFILE: dict[str, str] = {
 
 @dataclass(frozen=True)
 class BuildVolume:
-    """What the printer can physically hold, in millimetres."""
+    """What the printer can physically hold, in millimetres, and the layers it is
+    sliced in, which decide how much of its height a model can take."""
 
     width: float
     depth: float
     height: float
+    first_layer: float = FIRST_LAYER_HEIGHT
+    layer: float = LAYER_HEIGHT
 
 
-def _number(saved: Mapping[str, Any] | None, field_name: str) -> float | None:
+def _number(
+    saved: Mapping[str, Any] | None, field_name: str, most: float | None = None
+) -> float | None:
     """A saved value as a usable number, or ``None`` when it is not one.
 
     Fail closed at the point of use rather than trusting what was validated on
@@ -176,9 +230,10 @@ def _number(saved: Mapping[str, Any] | None, field_name: str) -> float | None:
     is a flag value in scientific notation.
 
     The range is :data:`PRINTER_PROFILE_LIMITS`, the same one the save path
-    refuses on. Whether zero is allowed is a property of the field rather than of
-    the caller, so it lives in that table too: a bed at 0 degrees is a printer
-    without a heated bed, and a nozzle at 0 is nothing.
+    refuses on, or up to ``most`` where it is given. Whether zero is allowed is a
+    property of the field rather than of the caller, so it lives in that table
+    too: a bed at 0 degrees is a printer without a heated bed, and a nozzle at 0
+    is nothing.
     """
     if not saved:
         return None
@@ -188,12 +243,13 @@ def _number(saved: Mapping[str, Any] | None, field_name: str) -> float | None:
         return None
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # An integer too large for a float raises rather than giving inf.
         return None
     if not math.isfinite(value):
         return None
     low, high = PRINTER_PROFILE_LIMITS[field_name]
-    if not low <= value <= high:
+    if not low <= value <= (high if most is None else most):
         return None
     return value
 
@@ -211,12 +267,27 @@ def _or_default(value: float | None, fallback: float) -> float:
     return fallback if value is None else value
 
 
+def saved_height(saved: Mapping[str, Any] | None) -> float | None:
+    """The build height saved, as it is read: held to :data:`SLICER_MOST_HEIGHT`
+    where an earlier release saved more, or ``None`` where none is usable."""
+    height = _number(saved, "printer_max_height", most=EARLIER_MOST_HEIGHT)
+    return None if height is None else min(height, SLICER_MOST_HEIGHT)
+
+
 def build_volume(saved: Mapping[str, Any] | None = None) -> BuildVolume:
-    """The printer's build volume: what the user saved, or the default."""
+    """The printer's build volume and layers: what the user saved, or the default.
+
+    A height saved past :data:`SLICER_MOST_HEIGHT` and up to
+    :data:`EARLIER_MOST_HEIGHT`, as Settings once allowed, is held to
+    :data:`SLICER_MOST_HEIGHT`; past that it falls back to the default.
+    """
+    nozzle = _or_default(_number(saved, "printer_nozzle_diameter"), DEFAULT_NOZZLE_DIAMETER)
     return BuildVolume(
         width=_or_default(_number(saved, "printer_bed_width"), DEFAULT_BED_WIDTH),
         depth=_or_default(_number(saved, "printer_bed_depth"), DEFAULT_BED_DEPTH),
-        height=_or_default(_number(saved, "printer_max_height"), DEFAULT_MAX_HEIGHT),
+        height=_or_default(saved_height(saved), DEFAULT_MAX_HEIGHT),
+        first_layer=first_layer_height(nozzle),
+        layer=layer_height(nozzle),
     )
 
 
@@ -305,6 +376,9 @@ def profile_from_settings(saved: Mapping[str, Any] | None = None) -> dict[str, s
     volume = build_volume(saved)
     profile["bed-shape"] = _bed_shape(volume.width, volume.depth)
     profile["max-print-height"] = fmt(volume.height)
+    profile["first-layer-height"] = fmt(volume.first_layer)
+    profile["first-layer-extrusion-width"] = fmt(first_layer_width(volume.first_layer))
+    profile["layer-height"] = fmt(volume.layer)
 
     nozzle = _number(saved, "printer_nozzle_diameter")
     if nozzle is not None:
