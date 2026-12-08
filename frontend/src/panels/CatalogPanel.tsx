@@ -1,12 +1,17 @@
 /** Catalog flyout: a browsable panel over the curated benchmark projects (#21).
  *
- * A search box plus domain/category facet chips drive a paginated thumbnail
- * grid; clicking a card opens that project in the workspace (deep-links by
- * project id keep working — opening a card routes exactly like before), and the
- * Customize action (#22) clones an item into an editable copy — chat context
- * seeded from the catalog build transcript — and opens it. Fetches are
- * paginated so the panel stays responsive with hundreds of catalog items. */
-import { useEffect, useRef, useState } from "react";
+ * Two levels rather than one filtered grid. The landing lists the domains with
+ * how many items each holds and every item below as one-line rows; stepping
+ * into a domain narrows the rows to it and offers its categories as chips. A
+ * catalog that grows adds rows to a list, not chips to a wall above it — which
+ * is what pushed the items themselves off the first screen.
+ *
+ * Clicking a row opens that project in the workspace (deep-links by project id
+ * keep working — opening a row routes exactly like before), and the Customize
+ * action (#22) clones an item into an editable copy — chat context seeded from
+ * the catalog build transcript — and opens it. Fetches are paginated so the
+ * panel stays responsive with hundreds of catalog items. */
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import {
   BASE,
@@ -21,11 +26,16 @@ import {
   ConfirmDialog,
   domainIcon,
   EmptyState,
-  ItemCard,
+  type Facet,
+  FacetList,
+  IconButton,
+  ItemRow,
   Panel,
+  SlidersIcon,
   TextInput,
   Tooltip,
 } from "../components";
+import { useStoreSelector } from "../state";
 import { useApp } from "../useApp";
 
 const PAGE_SIZE = 24;
@@ -39,13 +49,33 @@ const SEARCH_DEBOUNCE_MS = 200;
 // registry and would disagree the first time a build added a way of arriving.
 const UNSPOKEN_ORIGIN = "local";
 
-function CatalogCard({
+/** A domain's categories past this many fold behind "+ N more": enough to
+ * cover a small domain whole, few enough that a large one keeps its rows on the
+ * first screen. */
+const CATEGORIES_SHOWN = 5;
+
+/** The same facets with their numbers taken off. A count that does not follow
+ * a filter in force says something false beside it — the domain counts are
+ * over the whole catalog whatever is searched or chosen, and the category
+ * counts ignore the search text — so while one applies the facets show as
+ * names, and the result count is the number on screen. */
+function uncounted(facets: Facet[]): Facet[] {
+  return facets.map(({ key, label }) => ({ key, label }));
+}
+
+function CatalogRow({
   item,
+  domainLabel,
   originLabels,
+  selected,
   onRemove,
 }: {
   item: CatalogItem;
+  /** Said first on the row where rows from every domain are mixed; omitted
+   * inside a domain, where it would be the same words on every row. */
+  domainLabel: string | null;
   originLabels: Record<string, string>;
+  selected: boolean;
   onRemove: () => void;
 }) {
   const app = useApp();
@@ -56,14 +86,16 @@ function CatalogCard({
   // there is nothing to spell and nothing to guess at.
   const arrivedLabel = arrived ? originLabels[arrived] : undefined;
   return (
-    <ItemCard
+    <ItemRow
       title={item.name}
+      selected={selected}
       meta={
         <>
+          {domainLabel ? `${domainLabel} · ` : ""}
           {item.category ? `${item.category} · ` : ""}
           {item.steps} step{item.steps === 1 ? "" : "s"}
           {/* Only for the items that came from somewhere. Saying "Local" on
-              every other card would put a label on the ordinary case and leave
+              every other row would put a label on the ordinary case and leave
               the ones worth noticing no easier to pick out. */}
           {arrivedLabel && <span className="catalog-card-origin"> · {arrivedLabel}</span>}
           {/* Its files are the package's own, so it is shown as a preview and
@@ -71,7 +103,6 @@ function CatalogCard({
           {item.unverified && <span className="catalog-card-unverified"> · Unverified</span>}
         </>
       }
-      description={item.description}
       thumbnailUrl={item.thumbnail_url && `${BASE}${item.thumbnail_url}`}
       fallbackIcon={domainIcon(item.domain)}
       onOpen={() => void app.selectProject(item.project_id)}
@@ -138,13 +169,21 @@ export function CatalogPanel() {
   const [error, setError] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [removing, setRemoving] = useState<CatalogItem | null>(null);
+  // Whether the source filter is unfolded. It is shown anyway while a source is
+  // chosen: folding away a filter that still applies leaves a short list and
+  // nothing on screen saying why.
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const activeProjectId = useStoreSelector((st) => st.activeProjectId);
+  // The top of the panel's scroll, so stepping between levels starts each at
+  // its head rather than wherever the last one was scrolled to.
+  const head = useRef<HTMLDivElement>(null);
   // Bumped after a removal so the effect below refetches: what is in the catalog
   // changed, and the counts and facets with it.
   const [reloads, setReloads] = useState(0);
   // How each origin is spelled, from the registry that decides. Asked once —
   // which origins a build has does not change while it runs. Empty until it
-  // answers, and empty if it never does: a card without its origin chip is a
-  // card missing one line, while a card labelled from a guess is wrong.
+  // answers, and empty if it never does: a row without its origin label is a
+  // row missing a few words, while a row labelled from a guess is wrong.
   const [originLabels, setOriginLabels] = useState<Record<string, string>>({});
   const app = useApp();
   // Guards a stale page-1 response from clobbering a newer one (or appended pages).
@@ -162,7 +201,7 @@ export function CatalogPanel() {
         setOriginLabels(Object.fromEntries(r.origins.map((o) => [o.key, o.label])));
       },
       // Left alone rather than retried or surfaced. The listing itself reports
-      // its own failure; this one costs a chip on some cards, and a second
+      // its own failure; this one costs a label on some rows, and a second
       // error message about it would be the louder of the two problems.
       () => {},
     );
@@ -219,89 +258,151 @@ export function CatalogPanel() {
   function pickDomain(key: string | null) {
     setDomain(key);
     setCategory(null); // categories are scoped to the active domain
+    const body = head.current?.closest(".panel-body");
+    if (body) body.scrollTop = 0;
+  }
+
+  const counted = !q && source === null;
+  const domainLabels = Object.fromEntries((res?.domains ?? []).map((d) => [d.key, d.label]));
+  const inDomain = domain !== null ? (res?.domains.find((d) => d.key === domain) ?? null) : null;
+  // Rows from every domain say which one they are in; only on the landing do
+  // they mix, and only when there is more than one domain to tell apart.
+  const mixed = domain === null && (res?.domains.length ?? 0) > 1;
+  const showSources = (res?.sources.length ?? 0) > 1;
+  const catalogSize = (res?.domains ?? []).reduce((n, d) => n + (d.count ?? 0), 0);
+  // Largest first: where most of the catalog is, is where most browsing starts.
+  // The sort is stable, so domains of equal size keep the server's order.
+  const domainsBySize = [...(res?.domains ?? [])].sort((a, b) => (b.count ?? 0) - (a.count ?? 0));
+
+  let listing: ReactNode;
+  if (error) {
+    listing = <EmptyState>Couldn&apos;t load the catalog.</EmptyState>;
+  } else if (res === null) {
+    listing = <EmptyState>Loading…</EmptyState>;
+  } else if (res.total === 0) {
+    listing = (
+      <EmptyState>
+        {q || domain || category || source
+          ? "No catalog items match your search."
+          : "No catalog items yet."}
+      </EmptyState>
+    );
+  } else {
+    listing = (
+      <>
+        {res.details_unavailable && (
+          // Every item is here, but their tags, categories and thumbnails are
+          // not, so the filters look emptier than the catalog is. Saying so
+          // beats letting a names-only listing pass for the whole thing.
+          <p className="catalog-notice" role="status">
+            Item details couldn&apos;t be read, so this list shows names only.
+            Re-load the catalog to restore them.
+          </p>
+        )}
+        <div className="item-rows">
+          {items.map((it) => (
+            <CatalogRow
+              key={it.house_id}
+              item={it}
+              domainLabel={mixed ? (domainLabels[it.domain] ?? it.domain) : null}
+              originLabels={originLabels}
+              selected={it.project_id === activeProjectId}
+              onRemove={() => setRemoving(it)}
+            />
+          ))}
+        </div>
+        <div className="browse-foot">
+          <span className="catalog-count">
+            {items.length} of {res.total}
+          </span>
+          {items.length < res.total && (
+            <button
+              className="browse-more"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+            >
+              {loadingMore ? "Loading…" : "Load more"}
+            </button>
+          )}
+        </div>
+      </>
+    );
   }
 
   return (
     <Panel title="Catalog" className="catalog-panel">
-      <div className="browse-toolbar">
-        <TextInput
-          type="search"
-          aria-label="Search catalog"
-          placeholder="Search catalog…"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-        />
-        {res && res.domains.length > 1 && (
-          <Chips
-            facets={res.domains}
-            active={domain}
-            allLabel="All domains"
-            onPick={pickDomain}
-          />
+      <div className="browse-head" ref={head}>
+        {domain !== null && (
+          <>
+            <button className="browse-back" onClick={() => pickDomain(null)}>
+              <span aria-hidden>‹</span> All domains
+            </button>
+            <div>
+              <h3 className="browse-title">{inDomain?.label ?? domain}</h3>
+              {counted && inDomain?.count !== undefined && (
+                <p className="browse-sub">
+                  {inDomain.count} item{inDomain.count === 1 ? "" : "s"}
+                </p>
+              )}
+            </div>
+          </>
         )}
-        {res && res.categories.length > 0 && (
+        <div className="browse-search">
+          <TextInput
+            type="search"
+            aria-label="Search catalog"
+            placeholder={
+              inDomain
+                ? `Search in ${inDomain.label}`
+                : catalogSize > 0
+                  ? `Search ${catalogSize} items`
+                  : "Search catalog…"
+            }
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          {showSources && (
+            <IconButton
+              label="Filter by source"
+              aria-expanded={filtersOpen || source !== null}
+              className={source !== null ? "on" : ""}
+              onClick={() => setFiltersOpen((open) => !open)}
+            >
+              <SlidersIcon />
+            </IconButton>
+          )}
+        </div>
+        {/* Same rule as the domain list, and for the same reason: with one kind
+            of origin in the catalog the filter narrows nothing, and most
+            catalogs have one. */}
+        {res && showSources && (filtersOpen || source !== null) && (
+          <Chips facets={res.sources} active={source} allLabel="All sources" onPick={setSource} />
+        )}
+        {res && domain !== null && res.categories.length > 0 && (
           <Chips
-            facets={res.categories}
+            facets={q ? uncounted(res.categories) : res.categories}
             active={category}
             allLabel="All categories"
+            collapseAfter={CATEGORIES_SHOWN}
             onPick={setCategory}
           />
         )}
-        {/* Same rule as the domain chips above, and for the same reason: with
-            one kind of origin in the catalog the row filters nothing, and most
-            catalogs have one. */}
-        {res && res.sources.length > 1 && (
-          <Chips facets={res.sources} active={source} allLabel="All sources" onPick={setSource} />
-        )}
       </div>
 
-      {error ? (
-        <EmptyState>Couldn&apos;t load the catalog.</EmptyState>
-      ) : res === null ? (
-        <EmptyState>Loading…</EmptyState>
-      ) : res.total === 0 ? (
-        <EmptyState>
-          {q || domain || category || source
-            ? "No catalog items match your search."
-            : "No catalog items yet."}
-        </EmptyState>
-      ) : (
-        <>
-          {res.details_unavailable && (
-            // Every item is here, but their tags, categories and thumbnails are
-            // not, so the filters look emptier than the catalog is. Saying so
-            // beats letting a names-only listing pass for the whole thing.
-            <p className="catalog-notice" role="status">
-              Item details couldn&apos;t be read, so this list shows names only.
-              Re-load the catalog to restore them.
-            </p>
-          )}
-          <div className="item-grid">
-            {items.map((it) => (
-              <CatalogCard
-                key={it.house_id}
-                item={it}
-                originLabels={originLabels}
-                onRemove={() => setRemoving(it)}
-              />
-            ))}
-          </div>
-          <div className="browse-foot">
-            <span className="catalog-count">
-              {items.length} of {res.total}
-            </span>
-            {items.length < res.total && (
-              <button
-                className="browse-more"
-                onClick={() => void loadMore()}
-                disabled={loadingMore}
-              >
-                {loadingMore ? "Loading…" : "Load more"}
-              </button>
-            )}
-          </div>
-        </>
+      {res && domain === null && res.domains.length > 1 && (
+        <FacetList
+          label="Browse by domain"
+          facets={counted ? domainsBySize : uncounted(domainsBySize)}
+          icon={(f) => domainIcon(f.key)}
+          onPick={pickDomain}
+        />
       )}
+      {domain === null && res !== null && res.total > 0 && !error && (
+        <h3 className="browse-heading browse-heading-rows">
+          {q || source !== null ? "Matching items" : "All items"}
+        </h3>
+      )}
+      {listing}
 
       <ConfirmDialog
         open={removing !== null}

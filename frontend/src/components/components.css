@@ -231,6 +231,29 @@
   text-transform: uppercase; letter-spacing: 0.04em;
 }
 
+/* The head of a browsing panel: where you are, the search, and the filters
+   that narrow it. It stays in view as the rows scroll under it, so a search or
+   the way back is never a scroll away. The negative margins reach the panel
+   body's padding, so the sticky band spans the panel edge to edge. */
+.browse-head {
+  position: sticky; top: calc(-1 * var(--space-3)); z-index: 2;
+  display: flex; flex-direction: column; gap: var(--space-2);
+  margin: calc(-1 * var(--space-3)) calc(-1 * var(--space-3)) var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-2);
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.browse-search { display: flex; align-items: center; gap: var(--space-1); }
+.browse-search .field { flex: 1; min-width: 0; }
+.browse-search .icon-btn.on { color: var(--accent); border-color: var(--accent); }
+.browse-back {
+  align-self: flex-start; font: inherit; font-size: var(--text-sm); color: var(--accent);
+  background: none; border: 0; padding: 0; cursor: pointer;
+}
+.browse-back:hover { text-decoration: underline; }
+.browse-title { margin: 0; font-size: var(--text-lg); font-weight: 600; color: var(--fg); }
+.browse-sub { margin: 0; font-size: var(--text-xs); color: var(--muted); }
+.facet-list + .browse-heading-rows { margin-top: var(--space-3); }
+
 /* Where browsing starts: one row per facet with its count, a table of contents
    rather than a filter. Rows, not chips, so a growing catalog adds height
    instead of pushing the list below off the first screen. */
