@@ -529,7 +529,7 @@ export interface CatalogGroup {
   items: CatalogItem[];
 }
 
-/** One filter chip: a domain or category with its item count (#21). */
+/** One facet to filter by: a domain or category with its item count (#21). */
 export interface CatalogFacet {
   key: string;
   label: string;

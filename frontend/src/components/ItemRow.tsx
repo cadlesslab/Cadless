@@ -1,11 +1,11 @@
 /** One item on one line: a small picture, the title, a meta line, and the
  * actions it carries.
  *
- * The card grid spends a narrow panel on two truncated columns, so a long
- * catalog reads as a wall of half-titles; a row gives the title the panel's
- * whole width and fits about twice as many items on a screen. It is in the kit
- * for the same reason the card is: every panel that browses should draw the
- * same list, because two lists in one app that stop looking alike are the
+ * A grid of cards splits a narrow panel into columns too narrow for a title,
+ * so a long catalog reads as a wall of half-titles; a row gives the title the
+ * panel's whole width and spends less of the screen on each item. It is in the
+ * kit for the same reason the card is: every panel that browses should draw
+ * the same list, because two lists in one app that stop looking alike are the
  * first thing a person notices.
  */
 import { type ReactNode, useId } from "react";

@@ -1,18 +1,18 @@
-/** The card and the chips that browsing a collection of models is made of.
+/** The card, the chips and the picture slot that browsing a collection of
+ * models is drawn with.
  *
  * More than one panel browses: the catalog on this machine, and whatever a
  * build adds that reads a listing somewhere else. They ask different servers
- * different questions and end up rendering the same thing —
- * a grid of pictures with names under them, narrowed by chips above. Written
- * once because a copy would drift, and the first thing to drift would be the
- * part a person notices: two lists in one app that no longer look alike.
+ * different questions and should still look alike. Written once because a copy
+ * would drift, and the first thing to drift would be the part a person
+ * notices: two lists in one app that no longer look alike.
  *
  * What differs between them stays outside: where a thumbnail is fetched from,
- * what the meta line says, which actions a card carries. Those are arguments.
+ * what the meta line says, which actions an item carries. Those are arguments.
  *
- * The picture slot lives here too, because the one-line row beside it frames
- * the same picture the same way and has to fail the same way when it does not
- * arrive.
+ * The card stays for a panel built against it. The picture slot lives here
+ * too, because the one-line row beside it frames the same picture the same way
+ * and has to fail the same way when it does not arrive.
  */
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -39,9 +39,9 @@ export function Chips({
   facets: Facet[];
   active: string | null;
   allLabel: string;
-  /** Show this many and a "+ N more" that shows the rest. A domain can hold a
-   * few dozen categories, and wrapping all of them above the list pushes the
-   * list itself off the first screen. Omitted, every chip shows. */
+  /** Show this many and a "+ N more" that shows the rest. A domain can hold
+   * more categories than fit above the list, and wrapping all of them there
+   * pushes the list itself off the first screen. Omitted, every chip shows. */
   collapseAfter?: number;
   onPick: (key: string | null) => void;
 }) {

@@ -446,7 +446,7 @@ describe("CatalogPanel", () => {
   });
 
   it("offers no source filter when everything came from the same place", async () => {
-    // A row with one chip in it filters nothing. The domain chips already work
+    // A row with one chip in it filters nothing. The domain list already works
     // this way; the alternative is a control that is always there and never
     // does anything, on the catalog most people have.
     fetchCatalog.mockResolvedValueOnce({
