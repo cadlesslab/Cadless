@@ -8,7 +8,7 @@ import pytest
 
 from cadless import pipeline
 from cadless.agent import _route_live_events
-from cadless.catalog.thumbnail import VIEW_ORDER
+from cadless.catalog.thumbnail import VIEW_ORDER, DrawingTooLarge, MeshesTooLarge
 from cadless.config import Settings
 from cadless.llm.provider import ImagesUnsupported
 from cadless.llm.providers import StreamChunk
@@ -654,6 +654,53 @@ def test_a_critique_that_cannot_be_taken_does_not_fail_the_build(tmp_path, exc):
 
 
 @pytest.mark.build123d
+@pytest.mark.parametrize(
+    ("exc", "traced"),
+    [
+        (DrawingTooLarge("200001 triangles to draw, past 200000"), False),
+        (MeshesTooLarge("2 meshes of 9 bytes, past 8"), False),
+        (RuntimeError("x"), True),
+    ],
+    ids=["drawing-bound-held", "read-bound-held", "failure"],
+)
+def test_a_critique_held_to_a_bound_logs_one_line_and_a_failure_its_traceback(
+    tmp_path, caplog, exc, traced
+):
+    """A bound held is an expected answer, and a traceback on every attempt
+    would bury it; a failure keeps its traceback."""
+    cfg = Settings(vlm_critique_enabled=True, repair_max_attempts=3)
+
+    with caplog.at_level("WARNING", logger="cadless.pipeline"):
+        result = Pipeline(generator=AlwaysGood(), config=cfg, critic=_BrokenCritic(exc)).run(
+            "a cube", export_dir=str(tmp_path)
+        )
+
+    assert result.ok
+    (line,) = [r for r in caplog.records if "critique unavailable" in r.getMessage()]
+    assert bool(line.exc_info) is traced
+
+
+def test_a_critique_that_cannot_import_what_it_reads_is_skipped(monkeypatch, caplog):
+    """A stage that is never fatal cannot fail on what it imports either."""
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "cadless.catalog.thumbnail", None)
+    pipe = Pipeline(
+        generator=AlwaysGood(),
+        config=Settings(vlm_critique_enabled=True),
+        critic=_BrokenCritic(RuntimeError("x")),
+    )
+    events: list = []
+
+    with caplog.at_level("WARNING", logger="cadless.pipeline"):
+        verdict = pipe._try_critique(events.append, "a cube", SimpleNamespace(stl_path="m.stl"), 1)
+
+    assert verdict is None
+    assert "critique unavailable" in caplog.text
+
+
+@pytest.mark.build123d
 def test_the_orchestrator_is_told_the_verdict_and_never_the_words(tmp_path):
     """A boolean and an attempt number reach the model. The prose never does.
 
@@ -867,6 +914,13 @@ def test_the_reviewer_reads_the_meshes_within_the_pipeline_s_bound(monkeypatch):
     assert _reviewer_render_call(monkeypatch)["most_bytes"] == pipeline.MESHES_MOST_BYTES
 
 
+def test_the_reviewer_draws_within_the_bound_on_what_is_drawn(monkeypatch):
+    """It draws them in the process serving everyone."""
+    from cadless.catalog import thumbnail
+
+    assert _reviewer_render_call(monkeypatch)["most_drawn"] == thumbnail.DRAWN_MOST_TRIANGLES
+
+
 def test_the_reviewer_sees_its_captures_at_the_configured_size(monkeypatch):
     """The size is the chat route's to give, from the setting."""
     from cadless.config import settings
@@ -993,3 +1047,9 @@ def test_critique_events_are_dropped_with_no_live_sink():
     route({"event": "critique", "attempt": 1, "views": [{"name": "front", "png_b64": "x"}]})
 
     assert collected == []
+
+
+def test_the_reviewer_draws_within_the_bound_on_its_time(monkeypatch):
+    from cadless.catalog import thumbnail
+
+    assert _reviewer_render_call(monkeypatch)["most_seconds"] == thumbnail.DRAWN_MOST_SECONDS

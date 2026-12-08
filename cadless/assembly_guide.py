@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
 import numpy as np
@@ -28,9 +28,10 @@ from cadless.assembly_motion import HEADING_EPSILON, SAME_HEADING_TOLERANCE, req
 from cadless.assembly_motion import MOTION_FILE as MOTION_FILE  # where callers have always found it
 from cadless.catalog.thumbnail import (
     DEFAULT_SIZE,
+    drawing_deadline,
+    hold_drawn,
     isometric_basis,
-    projected_centre,
-    projected_extent,
+    projected_window,
     render_bytes,
 )
 
@@ -314,6 +315,9 @@ def guide_frames(
     order: Sequence[int],
     releases: Sequence[Sequence[float]],
     size: int = DEFAULT_SIZE,
+    *,
+    most_drawn: int | None = None,
+    most_seconds: float | None = None,
 ) -> list[tuple[str, bytes]]:
     """The frames a guide shows, as ``(name, PNG bytes)``.
 
@@ -321,6 +325,16 @@ def guide_frames(
     not an assembly, an order that does not name every part, or a set of headings
     with no direction in it. A picture of a sequence the engine never measured
     would be the one part of a guide a reader cannot check.
+
+    ``most_drawn``, given, bounds the triangles the frames are drawn from --
+    every part's, which the last frame shows together: past it this raises
+    :class:`~cadless.catalog.thumbnail.DrawingTooLarge` before building any.
+    Each frame is built, painted and let go before the next, one at a time
+    rather than all at once, so the memory a guide takes goes with its largest
+    frame rather than with all of them. ``most_seconds`` bounds the CPU time
+    spent working out how far each part travels and fitting and painting the
+    frames, all on one clock started before any of it, and past it the same is
+    raised part-way.
     """
     count = len(part_meshes)
     if count < 2 or sorted(order) != list(range(count)):
@@ -330,27 +344,35 @@ def guide_frames(
         # a false exploded view. The written steps still stand on the order.
         return []
 
+    hold_drawn(sum(len(mesh) for mesh in part_meshes), most_drawn)
+    deadline = drawing_deadline(most_seconds)
+    plans = _frame_plans(count, order)
     travels = _travels(part_meshes, order, releases)
     basis = isometric_basis()
-    plans = _frame_plans(count, order)
-    drawings = [
-        compose(
-            [part_meshes[index] for index in shown],
-            _frame_offsets(shown, releases, moving, travels),
-        )
-        for _, shown, moving in plans
-    ]
+
+    def drawings() -> Iterator[np.ndarray]:
+        # Composed afresh each time it is read rather than kept: each holds the
+        # parts placed so far, and all of them at once are the frames' sum.
+        for _, shown, moving in plans:
+            yield compose(
+                [part_meshes[index] for index in shown],
+                _frame_offsets(shown, releases, moving, travels),
+            )
+
     # One window across the whole set: the same scale, so a part keeps its size
     # from frame to frame, and the same centre, so it keeps its place. A shared
     # scale alone is not enough -- each frame would then re-centre on a subject
     # that is growing, sliding a part that has not moved. Fitted per frame it
     # would also be blown up to fill the first frame it appears alone in.
-    union = np.concatenate(drawings)
-    extent = projected_extent(union, basis)
-    centre = projected_centre(union, basis)
+    extent, centre = projected_window(drawings(), basis, deadline=deadline)
     return [
-        (name, render_bytes(drawing, size, basis=basis, extent=extent, centre=centre))
-        for (name, _, _), drawing in zip(plans, drawings, strict=True)
+        (
+            name,
+            render_bytes(
+                drawing, size, basis=basis, extent=extent, centre=centre, deadline=deadline
+            ),
+        )
+        for (name, _, _), drawing in zip(plans, drawings(), strict=True)
     ]
 
 

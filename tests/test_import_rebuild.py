@@ -204,6 +204,15 @@ def test_a_mesh_past_the_drawing_bound_is_imported_without_a_thumbnail(tmp_path,
     assert load_manifest(result.item_dir).thumbnail is None
 
 
+def test_a_mesh_past_the_bound_on_what_is_drawn_is_imported_without_a_thumbnail(monkeypatch):
+    """Held to no triangles, any rebuilt mesh is past it."""
+    monkeypatch.setattr(importer, "DRAWN_MOST_TRIANGLES", 0)
+
+    result = import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+
+    assert load_manifest(result.item_dir).thumbnail is None
+
+
 def test_a_mesh_the_drawing_fails_on_is_imported_without_a_thumbnail(tmp_path):
     rebuild = FakeRebuild(files={"model.obj": b"v 0 0 0\nf 99 1 1\n"})
 
@@ -991,3 +1000,13 @@ def test_a_real_rebuild_of_a_solid_with_a_face_missing_refuses_the_package(tmp_p
 
     assert nothing_imported()
     assert nothing_staged()
+
+
+def test_a_mesh_past_the_time_a_drawing_is_held_to_is_imported_without_a_thumbnail(
+    monkeypatch,
+):
+    monkeypatch.setattr(importer, "DRAWN_MOST_SECONDS", -1.0)
+
+    result = import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+
+    assert load_manifest(result.item_dir).thumbnail is None

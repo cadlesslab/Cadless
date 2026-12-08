@@ -299,6 +299,40 @@ def test_a_build_s_guide_draws_no_mesh_past_the_bound_and_keeps_its_steps(monkey
     assert not list(tmp_path.glob("guide_f*.png"))
 
 
+def test_a_build_s_guide_past_the_drawing_bound_draws_no_frame_and_keeps_its_steps(
+    monkeypatch, tmp_path, caplog
+):
+    """Read within the bound on bytes, and drawn past the one on triangles."""
+    monkeypatch.setattr(thumbnail, "DRAWN_MOST_TRIANGLES", 1)
+    drawn: list = []
+    import cadless.assembly_guide as guide
+
+    monkeypatch.setattr(guide, "render_bytes", lambda *a, **k: drawn.append(a) or b"")
+
+    with caplog.at_level("WARNING", logger="cadless.pipeline"):
+        rb, _ = _read_with(monkeypatch, tmp_path, lambda held: held, describe=True)
+
+    assert drawn == []
+    assert rb.guide["steps"]
+    assert not list(tmp_path.glob("guide_f*.png"))
+    (line,) = [r for r in caplog.records if "assembly guide" in r.getMessage()]
+    assert "past 1" in line.getMessage() and line.exc_info is None
+
+
+def test_a_build_s_guide_past_the_time_a_drawing_is_held_to_keeps_its_steps(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setattr(thumbnail, "DRAWN_MOST_SECONDS", -1.0)
+
+    with caplog.at_level("WARNING", logger="cadless.pipeline"):
+        rb, _ = _read_with(monkeypatch, tmp_path, lambda held: held, describe=True)
+
+    assert rb.guide["steps"]
+    assert not list(tmp_path.glob("guide_f*.png"))
+    (line,) = [r for r in caplog.records if "assembly guide" in r.getMessage()]
+    assert "past its time" in line.getMessage() and line.exc_info is None
+
+
 def test_a_refused_rebuild_leaves_no_motion_from_an_earlier_build(monkeypatch, tmp_path):
     (tmp_path / MOTION_FILE).write_text('{"order": [1, 0]}', encoding="utf-8")
     _stub_run_code(monkeypatch, _built(_overlapping()))

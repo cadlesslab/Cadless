@@ -62,7 +62,7 @@ from cadless.agent import (
     ToolContext,
     heard_lengths,
 )
-from cadless.catalog.thumbnail import render_views
+from cadless.catalog.thumbnail import DRAWN_MOST_SECONDS, DRAWN_MOST_TRIANGLES, render_views
 from cadless.compaction import compact_history
 from cadless.config import settings
 from cadless.distill import auto_distill
@@ -201,8 +201,10 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
     colour, so without them a step between such faces is not in the picture the
     reviewer is asked about. The critic is told nothing about how a mesh becomes
     an image, so both travel with the renderer rather than through the critic's
-    settings. It reads the meshes in this process, which serves everyone, so it
-    is held to the pipeline's ``MESHES_MOST_BYTES`` rather than a bound of its own.
+    settings. It reads and draws the meshes in this process, which serves
+    everyone, so it is held to the pipeline's ``MESHES_MOST_BYTES`` rather than a
+    bound of its own, and to ``DRAWN_MOST_TRIANGLES`` and ``DRAWN_MOST_SECONDS``,
+    the bounds on drawing a build somebody else's code made.
     """
     return Pipeline(
         critic=VlmCritic(
@@ -211,6 +213,8 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
                 size=settings.vlm_critique_view_size,
                 edges=True,
                 most_bytes=MESHES_MOST_BYTES,
+                most_drawn=DRAWN_MOST_TRIANGLES,
+                most_seconds=DRAWN_MOST_SECONDS,
             )
         ),
         guide_writer=GuideWriter(),
