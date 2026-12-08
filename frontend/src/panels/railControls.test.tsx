@@ -130,4 +130,28 @@ describe("the rail's bottom section", () => {
     remove();
     expect(registeredRailControls().map(({ id }) => id)).toEqual(["account"]);
   });
+
+  it("takes its own registration back when its handle is called", () => {
+    const remove = registerRailControl("account", { render: () => null });
+    remove();
+    expect(registeredRailControls()).toEqual([]);
+  });
+
+  it("keeps a control whose render is defined on its class", () => {
+    class Control {
+      render() {
+        return <span>from a class</span>;
+      }
+    }
+    registerRailControl("account", new Control());
+    expect(typeof registeredRailControls()[0].entry.render).toBe("function");
+  });
+
+  it("tells two registrations of the same control apart", () => {
+    const entry = { render: () => null };
+    const remove = registerRailControl("account", entry);
+    registerRailControl("account", entry);
+    remove();
+    expect(registeredRailControls().map(({ id }) => id)).toEqual(["account"]);
+  });
 });

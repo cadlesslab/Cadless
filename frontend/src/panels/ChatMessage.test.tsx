@@ -7,7 +7,10 @@ import { StoreProvider } from "../state";
 import type { AppState } from "../store";
 import { renderWithProviders } from "../test/utils";
 import { ChatMessage } from "./ChatMessage";
-import type { CritiqueRound, LiveTurn, ChatMessage as Msg } from "./chatModel";
+import { liveTurnFromEvents, type CritiqueRound, type LiveTurn, type ChatMessage as Msg } from "./chatModel";
+import { registerChatRemedy } from "./chatRemedies";
+import { onOpenPanel } from "./openPanel";
+import { registerPanel, unregisterPanel } from "./registry";
 
 function okVersion(): Version {
   return {
@@ -44,8 +47,8 @@ function imageMsg(over: Partial<Extract<Msg, { kind: "image" }>> = {}): Msg {
 function liveTurn(over: Partial<LiveTurn> = {}): LiveTurn {
   return {
     text: "", thinking: "", codegen: "", plan: null, steers: [], stageEvents: [],
-    critique: null, result: null, clarification: null, stopReason: null, error: null, done: false,
-    findings: [],
+    critique: null, result: null, clarification: null, stopReason: null, error: null,
+    errorStatus: null, done: false, findings: [],
     ...over,
   };
 }
@@ -265,6 +268,77 @@ describe("ChatMessage", () => {
     expect(queryByRole("group", { name: "Assembly check" })).toBeNull();
   });
 
+  it("shows a turn refused before any stage ran as its sentence, not as a stalled build", () => {
+    const { container, getByText } = renderMsg({
+      kind: "live-chat",
+      id: "live-chat",
+      turn: liveTurn({ error: "Add a model key to chat.", done: true }),
+    });
+    expect(getByText("Add a model key to chat.")).not.toBeNull();
+    expect(getByText("Retry")).not.toBeNull();
+    expect(getByText("Edit prompt")).not.toBeNull();
+    // A column of pending steps under a refusal reads as a build that stalled.
+    expect(container.querySelector(".staged-steps")).toBeNull();
+  });
+
+  it("offers the build's remedy for the refusal ahead of Retry, opening its panel", () => {
+    registerPanel("test-model-key", { label: "Model key", icon: null, render: () => null });
+    const withdraw = registerChatRemedy(402, { label: "Add a model key", panel: "test-model-key" });
+    const opened: string[] = [];
+    const stopListening = onOpenPanel((id) => opened.push(id));
+    try {
+      const { container, getByText } = renderMsg({
+        kind: "live-chat",
+        id: "live-chat",
+        turn: liveTurnFromEvents([{ event: "error", detail: "Add a model key to chat.", status: 402 }]),
+      });
+      const actions = container.querySelector(".staged-actions") as HTMLElement;
+      expect(within(actions).getAllByRole("button").map((b) => b.textContent)).toEqual([
+        "Add a model key",
+        "Retry",
+        "Edit prompt",
+      ]);
+      // One button to press first: Retry gives way to the remedy.
+      expect(getByText("Retry")).not.toHaveClass("btn-primary");
+      fireEvent.click(getByText("Add a model key"));
+      expect(opened).toEqual(["test-model-key"]);
+    } finally {
+      stopListening();
+      withdraw();
+      unregisterPanel("test-model-key");
+    }
+  });
+
+  it("offers no remedy for a refusal with a status none was registered for", () => {
+    registerPanel("test-model-key", { label: "Model key", icon: null, render: () => null });
+    const withdraw = registerChatRemedy(402, { label: "Add a model key", panel: "test-model-key" });
+    try {
+      const { queryByText } = renderMsg({
+        kind: "live-chat",
+        id: "live-chat",
+        turn: liveTurnFromEvents([{ event: "error", detail: "Too many builds today.", status: 429 }]),
+      });
+      expect(queryByText("Add a model key")).toBeNull();
+    } finally {
+      withdraw();
+      unregisterPanel("test-model-key");
+    }
+  });
+
+  it("keeps the steps of a turn that failed after a stage ran", () => {
+    const { container, getByText } = renderMsg({
+      kind: "live-chat",
+      id: "live-chat",
+      turn: liveTurn({
+        stageEvents: [{ event: "stage", phase: "build", status: "error", attempt: 1 }],
+        error: "The build failed.",
+        done: true,
+      }),
+    });
+    expect(getByText("The build failed.")).not.toBeNull();
+    expect(container.querySelector(".staged-steps")).not.toBeNull();
+  });
+
   it("renders an assembly guide that has no drawings", () => {
     // A build whose release headings went unmeasured still has an order worth
     // reading, so the steps must not be gated on there being pictures.
@@ -294,6 +368,7 @@ describe("ChatMessage", () => {
       clarification: null,
       stopReason: null,
       error: null,
+      errorStatus: null,
       done: false,
     };
     const { container } = renderMsg({ kind: "live-chat", id: "live-chat", turn });
@@ -321,6 +396,7 @@ describe("ChatMessage", () => {
       clarification: null,
       stopReason: null,
       error: null,
+      errorStatus: null,
       done: false,
     };
     const { container, getByText } = renderMsg({ kind: "live-chat", id: "live-chat", turn });
@@ -343,6 +419,7 @@ describe("ChatMessage", () => {
       clarification: null,
       stopReason: "end_turn",
       error: null,
+      errorStatus: null,
       done: true,
     };
     const { container, queryByText } = renderMsg({ kind: "live-chat", id: "live-chat", turn });

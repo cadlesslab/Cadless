@@ -215,12 +215,11 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
 def _refusal(detail: str) -> EventSourceResponse:
     """Answer a turn that cannot run with one error event and nothing else.
 
-    Refusals on this route are delivered in the stream rather than as a status
-    code, because the reason is for the person typing — "that image is too large"
-    belongs in the conversation, where the frontend already renders an ``error``
-    event. It also has to happen *before* the turn starts: once running, an
-    exception settles the turn and reverts the project to its last good version
-    (see ``run``), which is a destructive way to report a rejected attachment.
+    The reason is for the person typing — "that image is too large" belongs in
+    the conversation, as the turn's own ``error`` event. It also has to happen
+    *before* the turn starts: once running, an exception settles the turn and
+    reverts the project to its last good version (see ``run``), which is a
+    destructive way to report a rejected attachment.
     """
 
     async def _one():

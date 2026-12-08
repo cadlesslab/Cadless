@@ -674,6 +674,22 @@ describe("liveTurnFromEvents", () => {
     expect(turn.done).toBe(true);
   });
 
+  it("keeps a refusal's status on the turn, for its remedy", () => {
+    const turn = liveTurnFromEvents([{ event: "error", detail: "Add a model key.", status: 402 }]);
+    expect(turn.errorStatus).toBe(402);
+  });
+
+  it("gives an error inside a stream no status", () => {
+    expect(liveTurnFromEvents([{ event: "error", detail: "aborted" }]).errorStatus).toBeNull();
+  });
+
+  it("never ends a turn on an error with nothing to say", () => {
+    // An empty detail is falsy: the turn would end with no error shown at all.
+    const turn = liveTurnFromEvents([{ event: "error", detail: "" }]);
+    expect(turn.error).toBeTruthy();
+    expect(turn.done).toBe(true);
+  });
+
   it("captures queued steer messages so they render in the transcript", () => {
     const events: ChatEvent[] = [
       { event: "tool_result", version_id: 1, ok: true, metrics: null, thumbnail: null, tool: "generate_model", error: null },

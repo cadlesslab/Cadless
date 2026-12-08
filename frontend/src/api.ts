@@ -207,7 +207,10 @@ export type ChatEvent =
   // A queued/steer message injected mid-run at an iteration boundary.
   | { event: "steer"; text: string }
   | { event: "turn_end"; stop_reason: string | null }
-  | { event: "error"; detail: string };
+  // `status` is the HTTP status of a request refused before any stream opened,
+  // recorded with the refusal by the client that read it. An error inside a
+  // stream arrives on a 200, and has no status of its own.
+  | { event: "error"; detail: string; status?: number };
 
 /** What the assembly check found wrong with a build, in its own words.
  *
@@ -408,16 +411,31 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: outgoingHeaders(init),
   });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      detail = (await res.json()).detail ?? detail;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new ApiError(res.status, detail);
-  }
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
   return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
+}
+
+/** The sentence a refused request puts in front of the person who sent it.
+ *
+ * The body's `detail` comes first because it is the sentence the server wrote
+ * for a person. The reason phrase is only a fallback: HTTP/2 carries none, so
+ * behind a server that speaks it `statusText` is empty, and a refusal that fell
+ * back to it alone reached the screen as nothing. A `detail` that is not a
+ * string — the framework's own 422 sends a list of objects — is skipped rather
+ * than shown as "[object Object]". The last resort names the status, so the
+ * answer is never empty.
+ */
+export async function errorDetail(res: Response): Promise<string> {
+  let detail: unknown;
+  try {
+    detail = (await res.json())?.detail;
+  } catch {
+    // A body that is not JSON, or one whose read was cut short — by Stop, or by
+    // the connection — leaves the fallbacks below to answer.
+  }
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (res.statusText) return res.statusText;
+  return `Request failed with status ${res.status}.`;
 }
 
 /** `req`, under the name the plugin contract publishes it as.
@@ -1175,8 +1193,10 @@ export async function streamChat(
     throw err;
   }
   if (!res.ok || !res.body) {
+    const detail = signal?.aborted ? "" : await errorDetail(res);
+    // Reading the body awaits, and Stop can land while it does.
     if (signal?.aborted) return;
-    throw new ApiError(res.status, res.statusText);
+    throw new ApiError(res.status, detail);
   }
 
   const reader = res.body.getReader();

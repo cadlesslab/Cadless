@@ -101,6 +101,8 @@ export interface LiveTurn {
   stopReason: string | null;
   /** An error detail when the turn faulted / was aborted. */
   error: string | null;
+  /** The HTTP status of a turn refused before it streamed, or null. */
+  errorStatus: number | null;
   /** True once the turn has ended (turn_end or error). */
   done: boolean;
 }
@@ -305,6 +307,7 @@ export function liveTurnFromEvents(events: ChatEvent[]): LiveTurn {
   const steers: string[] = [];
   let stopReason: string | null = null;
   let error: string | null = null;
+  let errorStatus: number | null = null;
   let done = false;
 
   for (const e of events) {
@@ -347,14 +350,17 @@ export function liveTurnFromEvents(events: ChatEvent[]): LiveTurn {
         done = true;
         break;
       case "error":
-        error = e.detail;
+        // `error` doubles as the turn's failed flag, so an empty detail must not
+        // leave it empty.
+        error = e.detail || "The turn failed, and no reason was given.";
+        errorStatus = e.status ?? null;
         done = true;
         break;
     }
   }
   return {
     text, thinking, codegen, plan, steers, stageEvents, critique, result, findings, clarification,
-    stopReason, error, done,
+    stopReason, error, errorStatus, done,
   };
 }
 

@@ -243,7 +243,8 @@ export function chat(
     )
     .catch((e: unknown) => {
       const detail = e instanceof Error ? e.message : "chat failed";
-      store.set({ chatEvents: [...store.get().chatEvents, { event: "error", detail }] });
+      const status = e instanceof api.ApiError ? e.status : undefined;
+      store.set({ chatEvents: [...store.get().chatEvents, { event: "error", detail, status }] });
     })
     .finally(() => void settle());
 }

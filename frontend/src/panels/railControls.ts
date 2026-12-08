@@ -35,7 +35,7 @@ export interface RailControlEntry {
   render: () => ReactNode;
 }
 
-const REGISTERED = new Map<RailControlId, RailControlEntry>();
+const REGISTERED = new Map<RailControlId, { entry: RailControlEntry }>();
 
 /** Offer a control under `id`, replacing one already registered under it.
  *
@@ -52,12 +52,16 @@ const REGISTERED = new Map<RailControlId, RailControlEntry>();
  * Returns a withdrawal, matching `registerRequestHeaders` — a caller that keeps
  * the handle need not also keep the id. */
 export function registerRailControl(id: RailControlId, entry: RailControlEntry): () => void {
-  REGISTERED.set(id, entry);
+  // A record of its own around the caller's entry: compared by the caller's
+  // object, a handle could not tell the same control registered twice apart,
+  // and a copy of the entry would drop a `render` defined on a class.
+  const own = { entry };
+  REGISTERED.set(id, own);
   return () => {
     // Only if it is still the one registered: a later registration under the
     // same id belongs to whoever made it, and a stale handle must not take it
     // away. Idempotent for the same reason.
-    if (REGISTERED.get(id) === entry) REGISTERED.delete(id);
+    if (REGISTERED.get(id) === own) REGISTERED.delete(id);
   };
 }
 
@@ -68,5 +72,5 @@ export function unregisterRailControl(id: RailControlId): void {
 
 /** Every registered control, in the order it was registered. */
 export function registeredRailControls(): { id: RailControlId; entry: RailControlEntry }[] {
-  return [...REGISTERED].map(([id, entry]) => ({ id, entry }));
+  return [...REGISTERED].map(([id, { entry }]) => ({ id, entry }));
 }
