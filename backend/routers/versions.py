@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
-from backend.catalog_state import is_preview, reject_if_catalog
+from backend.catalog_state import is_preview, is_unverified, is_unverified_copy, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
@@ -63,7 +63,7 @@ async def _version_out(store: ScopedStore, vid: int) -> VersionOut:
     return VersionOut.of(
         version,
         await store.list_artifacts(vid),
-        unverified=await is_preview(store, version.project_id),
+        unverified=await is_unverified(store, version),
     )
 
 
@@ -71,9 +71,10 @@ async def _version_out(store: ScopedStore, vid: int) -> VersionOut:
 async def list_versions(project_id: int, store: ScopedStore = Depends(get_store)):
     if not await store.get_project(project_id):
         raise HTTPException(status_code=404, detail="project not found")
-    unverified = await is_preview(store, project_id)
+    item = await is_preview(store, project_id)
     out = []
     for v in await store.list_versions(project_id):
+        unverified = item or is_unverified_copy(v)
         out.append(VersionOut.of(v, await store.list_artifacts(v.id), unverified=unverified))
     return out
 
@@ -86,7 +87,7 @@ async def get_version(version_id: int, store: ScopedStore = Depends(get_store)):
     return VersionOut.of(
         version,
         await store.list_artifacts(version_id),
-        unverified=await is_preview(store, version.project_id),
+        unverified=await is_unverified(store, version),
     )
 
 
@@ -101,9 +102,9 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
     winner = await store.get_version(version_id)
     if not winner:
         raise HTTPException(status_code=404, detail="version not found")
-    unverified = await is_preview(store, winner.project_id)
+    item = await is_preview(store, winner.project_id)
     return [
-        VersionOut.of(v, await store.list_artifacts(v.id), unverified=unverified)
+        VersionOut.of(v, await store.list_artifacts(v.id), unverified=item or is_unverified_copy(v))
         for v in await store.list_candidate_versions(version_id)
     ]
 
@@ -172,6 +173,15 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                 shutil.copy(paths[0], target)
                 if kind not in existing:
                     await store.add_artifact(version_id, kind, str(target))
+            written = {kind: str(dest / paths[0].name) for kind, paths in rebuilt.items() if paths}
+            if written and is_unverified_copy(version):
+                # A copy of a package's files is this engine's once they are
+                # rebuilt: its sizes become the ones just measured, and every
+                # file the rebuild did not write -- the package's own picture or
+                # motion, or a mesh filed under another name -- goes with the mark.
+                await store.mark_rebuilt(
+                    version_id, volume=res.volume, bbox=res.bbox, files=written
+                )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return RerunResponse(ok=res.ok, error=res.error, version=await _version_out(store, version_id))

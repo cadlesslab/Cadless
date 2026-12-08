@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     built_as_assembly INTEGER,
     parts_json TEXT,
     created_at TEXT NOT NULL,
-    root_key TEXT
+    root_key TEXT,
+    unverified_copy INTEGER
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -284,6 +285,10 @@ class ScriptVersion:
     # The key of the stored solid this version's build is, held for it; ``None``
     # where its build's solid was not stored.
     root_key: str | None = None
+    # Whether its files were copied from an item no rebuild vouches for, so they
+    # are the package's and not this engine's. ``None`` where an earlier release
+    # wrote the version and nothing has settled it yet, which counts as one.
+    unverified_copy: bool | None = None
 
 
 @dataclass
@@ -715,6 +720,19 @@ class Store:
             # stored solids. NULL on every earlier row: those versions are their
             # code and their files, and nothing of them was stored by key.
             await db.execute("ALTER TABLE script_versions ADD COLUMN root_key TEXT")
+        if "unverified_copy" not in cols:
+            # Whether a version holds files copied from an item no rebuild
+            # vouches for. NULL on every earlier row: no release before this one
+            # recorded which versions a copy made, so each is settled by
+            # `settle_copies`, which reads them as unverified until it has. A
+            # version of a project nothing was copied or branched from is the
+            # engine's own build, settled here.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN unverified_copy INTEGER")
+            await db.execute(
+                "UPDATE script_versions SET unverified_copy=0 WHERE project_id IN ("
+                "SELECT id FROM projects WHERE derived_from_project_id IS NULL"
+                " AND branched_from_version_id IS NULL)"
+            )
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -1167,6 +1185,7 @@ class Store:
             built_as_assembly=source.built_as_assembly,
             parts=source.parts,
             owner=mine,
+            unverified_copy=source.unverified_copy is not False,
         )
         await self.set_current_version(project.id, seed.id, owner=mine)
         return await self.get_project(project.id, owner=mine)
@@ -1256,6 +1275,7 @@ class Store:
                     parts=v.parts,
                     owner=mine,
                     created_at=v.created_at,
+                    unverified_copy=v.unverified_copy is not False,
                 )
                 id_map[v.id] = new_v.id
                 pieces = _held_in_pieces(artifacts[v.id])
@@ -1317,11 +1337,14 @@ class Store:
         *,
         owner: Owner = UNSCOPED,
         created_at: str | None = None,
+        unverified_copy: bool = False,
     ) -> ScriptVersion:
         """Append a version to a project.
 
         ``created_at`` is now unless given: a copy gives the time the version it
         copies was built, so the copy's versions and messages keep their order.
+        ``unverified_copy`` is given by a copy of a version that holds one, so a
+        copy passes the mark on rather than clearing it.
 
         Raises :class:`LookupError` when this owner has no such project, rather
         than writing into somebody else's. It is a raise and not a ``None``
@@ -1347,8 +1370,8 @@ class Store:
                 "INSERT INTO script_versions"
                 "(project_id,prompt,code,ok,error,volume,bbox_json,parameters_json,"
                 "parent_version_id,candidate_of_version_id,plan_step,built_as_assembly,"
-                "parts_json,created_at)"
-                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+                "parts_json,created_at,unverified_copy)"
+                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                 f" WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND {pred})",
                 (
                     project_id,
@@ -1365,6 +1388,7 @@ class Store:
                     int(built_as_assembly),
                     json.dumps(parts) if parts is not None else None,
                     ts,
+                    int(unverified_copy),
                     project_id,
                     *owner_params,
                 ),
@@ -1389,7 +1413,140 @@ class Store:
                 plan_step,
                 built_as_assembly,
                 parts,
+                unverified_copy=unverified_copy,
             )
+
+    async def settle_copies(self, previews: Callable[[list[str]], Iterable[str]]) -> int:
+        """Settle every version an earlier release wrote before copies were marked.
+
+        ``previews`` answers which of the catalog ids it is given may be shown
+        only as an unverified preview; it is called once, off the event loop,
+        with every id a lineage reaches. Returns how many versions were marked.
+
+        A version is marked when the copy or the branch made it and its project's
+        lineage reaches an item that is a preview, or cannot be followed to its
+        end. A copy made it when it is older than the project, which a copy keeps
+        the times of; a copy that kept none made every version it holds. A
+        branch made its first version, its seed. A version built in the project
+        since is the engine's own.
+
+        A lineage that breaks -- a row it names is gone, or it comes back on
+        itself -- is marked rather than let through: nothing is left to say the
+        original was not a preview, and a rerun ends the mark. Settled once, so
+        a row removed after this cannot turn a settled copy unverified.
+        """
+        async with self._connect() as db:
+            unsettled = await (
+                await db.execute(
+                    "SELECT id, project_id, created_at FROM script_versions"
+                    " WHERE unverified_copy IS NULL ORDER BY id"
+                )
+            ).fetchall()
+            if not unsettled:
+                return 0
+            projects = {
+                r["id"]: r
+                for r in await (
+                    await db.execute(
+                        "SELECT id, created_at, derived_from_project_id,"
+                        " branched_from_version_id, catalog_item_id FROM projects"
+                    )
+                ).fetchall()
+            }
+            seeds: dict[int, int] = {}
+            version_project: dict[int, int] = {}
+            for r in await (
+                await db.execute("SELECT id, project_id FROM script_versions ORDER BY id")
+            ).fetchall():
+                version_project[r["id"]] = r["project_id"]
+                seeds.setdefault(r["project_id"], r["id"])
+        roots = {
+            project_id: _lineage_root(project_id, projects, version_project)
+            for project_id in {r["project_id"] for r in unsettled}
+        }
+        items = sorted({root for root in roots.values() if isinstance(root, str)})
+        bad_items = set(await asyncio.to_thread(previews, items)) if items else set()
+        made = _made_by_copying(unsettled, projects, seeds)
+        marked = {
+            r["id"]
+            for r in unsettled
+            if r["id"] in made
+            and (roots[r["project_id"]] is _BROKEN or roots[r["project_id"]] in bad_items)
+        }
+        settle = (
+            "UPDATE script_versions SET unverified_copy=? WHERE id=? AND unverified_copy IS NULL"
+        )
+        async with self._connect() as db:
+            # Counted from what was written: a version another process settled
+            # meanwhile keeps its answer and is not counted here.
+            cursor = await db.executemany(settle, [(1, vid) for vid in sorted(marked)])
+            written = cursor.rowcount
+            await db.executemany(settle, [(0, r["id"]) for r in unsettled if r["id"] not in marked])
+            await db.commit()
+        return max(written, 0)
+
+    async def mark_rebuilt(
+        self,
+        version_id: int,
+        *,
+        volume: float | None,
+        bbox: Sequence[float] | None,
+        files: Mapping[str, str],
+        owner: Owner = UNSCOPED,
+    ) -> None:
+        """Make ``version_id`` this engine's own once its files were rebuilt.
+
+        The rebuild wrote ``files``, one path per kind, and measured ``volume``
+        and ``bbox``. Those paths become the version's only rows: every other
+        file it holds was copied with it and is let go, a row of a rebuilt kind
+        included where it names another file, since that file is the package's
+        whatever its kind. The mark is cleared in the same transaction. Raises
+        :class:`LookupError` when this owner has no such version.
+        """
+        sizes = {kind: Path(path).stat().st_size for kind, path in files.items()}
+        written = set(files.values())
+        pred, owner_params = _owner_sql(owner, write=True)
+        mine = f"SELECT id FROM projects WHERE {pred}"
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE script_versions SET volume=?, bbox_json=?, unverified_copy=0"
+                f" WHERE id=? AND project_id IN ({mine})",
+                (
+                    volume,
+                    json.dumps(list(bbox)) if bbox else None,
+                    version_id,
+                    *owner_params,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"no version {version_id} for this owner")
+            stale = await (
+                await db.execute(
+                    "SELECT id, path, kind FROM artifacts WHERE version_id=?", (version_id,)
+                )
+            ).fetchall()
+            gone = [r for r in stale if files.get(r["kind"]) != r["path"]]
+            await db.executemany("DELETE FROM artifacts WHERE id=?", [(r["id"],) for r in gone])
+            kept = {(r["kind"], r["path"]) for r in stale if r not in gone}
+            # A kept row names a file the rebuild just wrote over, so its size is
+            # the new file's, not the package's.
+            await db.executemany(
+                "UPDATE artifacts SET bytes=? WHERE id=?",
+                [(sizes[r["kind"]], r["id"]) for r in stale if r not in gone],
+            )
+            await db.executemany(
+                "INSERT INTO artifacts(version_id,kind,path,bytes,part) VALUES (?,?,?,?,0)",
+                [
+                    (version_id, kind, path, sizes[kind])
+                    for kind, path in files.items()
+                    if (kind, path) not in kept
+                ],
+            )
+            await db.commit()
+        for r in gone:
+            if r["path"] not in written:
+                with contextlib.suppress(FileNotFoundError):
+                    Path(r["path"]).unlink()
 
     async def list_versions(
         self, project_id: int, *, owner: Owner = UNSCOPED
@@ -2666,6 +2823,58 @@ async def _carry_publish_forward(db) -> None:
         )
 
 
+#: A lineage that cannot be followed to its end: a row it names is gone, or it
+#: comes back on itself.
+_BROKEN = object()
+
+
+def _lineage_root(project_id: int, projects: Mapping[int, Any], version_project: Mapping[int, int]):
+    """Where ``project_id``'s copies and branches lead: a catalog id, ``None`` or :data:`_BROKEN`.
+
+    ``None`` is a person's own project at the end of the line, whose files are
+    the engine's own builds. Walked to the end, so a copy of a copy answers for
+    the item at the bottom of the line.
+    """
+    seen: set[int] = set()
+    current: int | None = project_id
+    while True:
+        if current is None or current in seen or current not in projects:
+            return _BROKEN
+        seen.add(current)
+        project = projects[current]
+        if project["catalog_item_id"] is not None:
+            return project["catalog_item_id"]
+        if project["derived_from_project_id"] is not None:
+            current = project["derived_from_project_id"]
+        elif project["branched_from_version_id"] is not None:
+            current = version_project.get(project["branched_from_version_id"])
+        else:
+            return None
+
+
+def _made_by_copying(versions, projects: Mapping[int, Any], seeds: Mapping[int, int]) -> set[int]:
+    """Which of ``versions`` a copy or a branch wrote, rather than a build since.
+
+    A copy keeps the times of the versions it copies, which are older than the
+    copy; one made before it kept them wrote every version as new, so then all
+    of the project's count. A branch writes one version, its first.
+    """
+    made: set[int] = set()
+    by_project: dict[int, list] = {}
+    for r in versions:
+        by_project.setdefault(r["project_id"], []).append(r)
+    for project_id, rows in by_project.items():
+        project = projects.get(project_id)
+        if project is None:
+            continue
+        if project["derived_from_project_id"] is not None:
+            older = {r["id"] for r in rows if r["created_at"] < project["created_at"]}
+            made |= older or {r["id"] for r in rows}
+        elif project["branched_from_version_id"] is not None:
+            made |= {r["id"] for r in rows if r["id"] == seeds.get(project_id)}
+    return made
+
+
 def _version(r) -> ScriptVersion:
     bbox = tuple(json.loads(r["bbox_json"])) if r["bbox_json"] else None
     params = json.loads(r["parameters_json"]) if r["parameters_json"] else {}
@@ -2686,6 +2895,7 @@ def _version(r) -> ScriptVersion:
         bool(r["built_as_assembly"]),
         parts_record(json.loads(r["parts_json"])) if r["parts_json"] else None,
         r["root_key"],
+        None if r["unverified_copy"] is None else bool(r["unverified_copy"]),
     )
 
 

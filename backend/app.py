@@ -115,6 +115,45 @@ async def _report_orphans(store: Store) -> None:
     )
 
 
+async def _settle_copies(store: Store) -> None:
+    """Settle the versions an earlier release copied before copies were marked.
+
+    Before the catalog autoload, which may replace the rows their lineage names,
+    and after the ledger's project mapping is copied onto the rows: an item a
+    database from before that column records only in the ledger would otherwise
+    read as a person's own project, and its copies be settled as theirs for good.
+    Where the ledger cannot be read and the database records no item, nothing is
+    settled at that start; the autoload says what that costs. Logged and never raised: a
+    version left unsettled reads as unverified, which costs a rerun, not the
+    service.
+    """
+    from backend.catalog_state import ledger_for
+    from cadless.catalog.importer import preview_items
+    from cadless.catalog.ledger import LedgerUnreadable
+    from cadless.catalog.loader import backfill_catalog_item_ids
+
+    try:
+        try:
+            await backfill_catalog_item_ids(store, ledger_for(store))
+        except LedgerUnreadable:
+            if not await store.catalog_item_ids():
+                logger.warning(
+                    "left the versions earlier releases copied unsettled: the catalog "
+                    "ledger cannot be read, so which projects are items is not known"
+                )
+                return
+        marked = await store.settle_copies(preview_items)
+    except Exception:  # left unsettled, so read as unverified
+        logger.exception("could not settle the versions earlier releases copied")
+        return
+    if marked:
+        logger.warning(
+            "%d version(s) an earlier release copied from an item no rebuild vouches "
+            "for are shown only as previews until each is run again",
+            marked,
+        )
+
+
 async def _remove_import_leftovers() -> None:
     """Delete what imports cut short by an earlier process left in their staging.
 
@@ -288,6 +327,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         _warn_if_unconfined()
         if settings.settle_interrupted_on_start:
             await _settle_interrupted(store, before=started)
+        await _settle_copies(store)
         await _report_orphans(store)
         await _remove_import_leftovers()
         await _sweep_solid_store()

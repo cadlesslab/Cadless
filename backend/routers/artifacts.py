@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 
-from backend.catalog_state import PREVIEW_REFUSAL, is_preview_version
+from backend.catalog_state import preview_refusal
 from backend.deps import get_store
 from cadless.artifact_kinds import PART_KINDS, parts_held
 from cadless.exporters import ASSEMBLY_FILES
@@ -55,11 +55,11 @@ def _serve(path: str, kind: str, filename: str) -> FileResponse:
 
 async def _not_a_preview(store: ScopedStore, version_id: int) -> None:
     """Refuse a preview's files here: they are served only from their own route."""
-    if await is_preview_version(store, version_id):
+    refused = await preview_refusal(store, version_id, "downloaded")
+    if refused is not None:
         raise HTTPException(
             status_code=409,
-            detail=PREVIEW_REFUSAL.format(action="downloaded")
-            + f" A viewer draws it from /versions/{version_id}/preview.",
+            detail=refused + f" A viewer draws it from /versions/{version_id}/preview.",
         )
 
 
