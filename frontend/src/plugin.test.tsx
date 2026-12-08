@@ -16,14 +16,21 @@
  * comes from `./plugin` and nowhere else, which is the restriction
  * `.eslintrc.cjs` already puts on a real plugin's source.
  */
-import { screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
 import type { PrintCapability } from "./api";
 import { renderWithProviders } from "./test/utils";
 
-import { ExportShare, type Version, useActiveVersion } from "./plugin";
+import {
+  CubeIcon,
+  ExportShare,
+  FacetList,
+  ItemRow,
+  type Version,
+  useActiveVersion,
+} from "./plugin";
 
 vi.mock("./api", async (orig) => ({
   ...(await orig<typeof import("./api")>()),
@@ -96,5 +103,28 @@ describe("the plugin contract", () => {
     // panel has to be able to tell. Pinned because the hook's null branch is
     // the half a consumer gets wrong.
     expect(screen.getByText("Nothing is open.")).toBeInTheDocument();
+  });
+});
+
+describe("the browsing kit a plugin draws its list with", () => {
+  it("composes a domain list and item rows from the contract alone", () => {
+    // A marketplace panel built elsewhere draws its landing from these two;
+    // losing either export breaks that build at its typecheck, far from here.
+    const picked: string[] = [];
+    render(
+      <>
+        <FacetList
+          label="Browse by domain"
+          facets={[{ key: "mechanical", label: "Mechanical", count: 3 }]}
+          onPick={(k) => picked.push(k)}
+        />
+        <ItemRow title="Gear" meta="gear" fallbackIcon={<CubeIcon />} onOpen={() => {}} />
+      </>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Mechanical 3" }));
+
+    expect(picked).toEqual(["mechanical"]);
+    expect(screen.getByRole("button", { name: "Gear" })).toBeInTheDocument();
   });
 });

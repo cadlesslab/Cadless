@@ -1,0 +1,74 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import { ItemRow } from "./ItemRow";
+
+function row(props: Partial<Parameters<typeof ItemRow>[0]> = {}) {
+  return (
+    <ItemRow
+      title="L-Bracket"
+      meta="bracket · CC-BY-4.0"
+      fallbackIcon={<i data-testid="fallback" />}
+      onOpen={() => {}}
+      {...props}
+    />
+  );
+}
+
+describe("ItemRow", () => {
+  it("opens on its title, which is what makes the row reachable by name", () => {
+    const onOpen = vi.fn();
+    render(row({ onOpen }));
+
+    fireEvent.click(screen.getByRole("button", { name: "L-Bracket" }));
+
+    expect(onOpen).toHaveBeenCalledOnce();
+  });
+
+  it("shows its meta line beside the title", () => {
+    render(row());
+
+    expect(screen.getByText("bracket · CC-BY-4.0")).toBeInTheDocument();
+  });
+
+  it("runs an action without opening the row", () => {
+    // An action nested inside the open button would be a button in a button:
+    // a click on Customize would open the item as well, and a screen reader
+    // would announce one control where there are two.
+    const onOpen = vi.fn();
+    const onCustomize = vi.fn();
+    render(row({ onOpen, actions: <button onClick={onCustomize}>Customize</button> }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Customize" }));
+
+    expect(onCustomize).toHaveBeenCalledOnce();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the icon when a picture fails to arrive", () => {
+    render(row({ thumbnailUrl: "/a.png" }));
+
+    fireEvent.error(document.querySelector(".item-row img") as HTMLImageElement);
+
+    expect(document.querySelector(".item-row img")).toBeNull();
+    expect(screen.getByTestId("fallback")).toBeInTheDocument();
+  });
+
+  it("marks the row that is open as the current one", () => {
+    render(row({ selected: true }));
+
+    expect(screen.getByRole("button", { name: "L-Bracket" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("refuses to open while held", () => {
+    const onOpen = vi.fn();
+    render(row({ onOpen, disabled: true }));
+
+    fireEvent.click(screen.getByRole("button", { name: "L-Bracket" }));
+
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+});

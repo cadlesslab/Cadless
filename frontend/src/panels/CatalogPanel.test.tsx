@@ -130,7 +130,7 @@ describe("CatalogPanel", () => {
 
   it("filters by domain via the facet chips", async () => {
     renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /House \(1\)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /House 1/ }));
     await waitFor(() =>
       expect(fetchCatalog).toHaveBeenLastCalledWith(
         expect.objectContaining({ domain: "house" }),
@@ -147,7 +147,7 @@ describe("CatalogPanel", () => {
 
   it("filters by category via the facet chips", async () => {
     renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /bungalow \(1\)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /bungalow 1/ }));
     await waitFor(() =>
       expect(fetchCatalog).toHaveBeenLastCalledWith(
         expect.objectContaining({ category: "bungalow" }),
@@ -157,7 +157,7 @@ describe("CatalogPanel", () => {
 
   it("filters by where an item came from via the facet chips", async () => {
     renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /Depot \(1\)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Depot 1/ }));
     await waitFor(() =>
       expect(fetchCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ source: "depot" })),
     );

@@ -1,0 +1,59 @@
+/** One item on one line: a small picture, the title, a meta line, and the
+ * actions it carries.
+ *
+ * The card grid spends a narrow panel on two truncated columns, so a long
+ * catalog reads as a wall of half-titles; a row gives the title the panel's
+ * whole width and fits about twice as many items on a screen. Both panels that
+ * browse draw with it, for the same reason the card is shared: two lists in one
+ * app that stop looking alike are the first thing a person notices.
+ */
+import type { ReactNode } from "react";
+
+import { ItemThumb } from "./ItemCard";
+
+export function ItemRow({
+  title,
+  meta,
+  thumbnailUrl,
+  fallbackIcon,
+  onOpen,
+  actions,
+  selected,
+  disabled,
+}: {
+  title: string;
+  meta: ReactNode;
+  /** Already absolute, or already prefixed with `API_BASE` — this component
+   * does not know which server the picture came from. */
+  thumbnailUrl?: string | null;
+  /** Shown where there is no picture, and where one failed to arrive. */
+  fallbackIcon: ReactNode;
+  onOpen: () => void;
+  /** Shown on hover or focus, outside the open button: a control inside it
+   * would be a button in a button, and a click on it would open the row too. */
+  actions?: ReactNode;
+  /** The row whose item is open right now. */
+  selected?: boolean;
+  /** Whether opening this row is refused for now — opening is itself a
+   * request, so a list that holds its actions while one is out holds this too. */
+  disabled?: boolean;
+}) {
+  return (
+    <div className={`item-row${selected ? " on" : ""}`}>
+      <button
+        className="item-row-open"
+        aria-label={title}
+        aria-current={selected ? "true" : undefined}
+        onClick={onOpen}
+        disabled={disabled}
+      >
+        <ItemThumb thumbnailUrl={thumbnailUrl} fallbackIcon={fallbackIcon} />
+        <span className="item-row-text">
+          <span className="item-row-name">{title}</span>
+          <span className="item-row-meta">{meta}</span>
+        </span>
+      </button>
+      {actions && <span className="item-row-actions">{actions}</span>}
+    </div>
+  );
+}
