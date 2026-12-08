@@ -71,11 +71,12 @@ API's own `data` volume.
    a place the sandbox does not cover. This is a deliberate trade and not an
    oversight: the slicer has to reach the printer's network, which the worker
    container is specifically denied. What bounds it instead is narrower than the
-   sandbox and is named here so it is not mistaken for it — the same CPU rlimit
-   the code-execution child runs under, a wall-clock timeout, and one slice at a
-   time through `app.state.slice_gate`. Moving it behind the worker, with the
-   G-code returned rather than the socket opened there, is the stronger shape and
-   is not what this does.
+   sandbox and is named here so it is not mistaken for it — the CPU rlimit the
+   code-execution child runs under, a file-size rlimit at
+   `CADLESS_SLICER_MAX_BYTES`, a wall-clock timeout, and one slice at a time
+   through `app.state.slice_gate`. Moving it behind the worker, with the G-code
+   returned rather than the socket opened there, is the stronger shape and is
+   not what this does.
 
    A version built in parts reaches the slicer as one plate, and the plate is
    built in the `api` process first: `cadless/print_plate.py` reads each part's
@@ -321,26 +322,25 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    the render critique, the geometry assertions, and — on any build of several
    parts — whether those parts go together, or, on a turn that asked for an
    assembly, whether a build of one part fits the bed at all and whether the
-   whole build is the overall size the request gave. A turn that asked
-   for an assembly is held to every check against its printer; any other build
-   only to whether two parts share volume — the bed, parts that touch nothing,
-   and a part that cannot come out being no fault in a model nobody asked to
-   split, which may be an exploded view or printed in place. That check on an
-   assembly turn is the one that can end a turn rather than only prolong it: a
-   build whose parts overlap, do not fit the bed, do not mate, or admit no
+   whole build is the overall size the request gave. A turn that asked for an
+   assembly is held to every check against its printer; any other build only to
+   whether two parts share volume — the bed, parts that touch nothing, and a
+   part that cannot come out being no fault in a model nobody asked to split,
+   which may be an exploded view or printed in place. That check on an assembly
+   turn is the one that can end a turn rather than only prolong it: a build
+   whose parts overlap, do not fit the bed, do not mate, or admit no
    collision-free assembly order, or that is not the size the request gave, is
-   refused once the repair budget is gone, so a
-   successful execution is not by itself a stored version. Any other build is
-   handed over with the verdict on it, and one whose check could not be
-   established is not repaired at all. Everything else that succeeds is stored
-   as a project version whose source remains available for parameter changes and
-   rebuilds, which are deterministic unless the script depends on object
-   identity (a function's `repr()`, the order of a set of shapes). The
-   exception to a plain re-run of a version's own code is a version in
-   several pieces, or one that turns out to rebuild into them: a single file
-   per kind matches none of the pieces recorded, and choosing between filing
-   it as one more piece and leaving every recorded piece stale would be
-   inventing a contract rather than reading one. The second case
+   refused once the repair budget is gone, so a successful execution is not by
+   itself a stored version. Any other build is handed over with the verdict on
+   it, and one whose check could not be established is not repaired at all.
+   Everything else that succeeds is stored as a project version whose source
+   remains available for parameter changes and rebuilds, which are deterministic
+   unless the script depends on object identity (a function's `repr()`, the
+   order of a set of shapes). The exception to a plain re-run of a version's own
+   code is a version in several pieces, or one that turns out to rebuild into
+   them: a single file per kind matches none of the pieces recorded, and
+   choosing between filing it as one more piece and leaving every recorded piece
+   stale would be inventing a contract rather than reading one. The second case
    is knowable only after rebuilding — a version recorded before a build could
    hold several files of a kind has one row per kind whatever its geometry — so
    a rebuild runs into a staging directory and is discarded there. A version's
@@ -348,10 +348,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    them. A parameter change, from the chat or the parameter panel, is a new
    version rather than a re-run: rebuilt once with no model and judged as a
    build's last attempt is — held to every check when the turn asked for an
-   assembly or the model was built as one, and to an overall size pinned
-   earlier in the same turn, and refused when its parts fail or
-   cannot be checked; any other is kept with the verdict on it — and its
-   findings go back to where the edit was made.
+   assembly or the model was built as one, and to an overall size pinned earlier
+   in the same turn, and refused when its parts fail or cannot be checked; any
+   other is kept with the verdict on it — and its findings go back to where the
+   edit was made.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

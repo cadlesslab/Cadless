@@ -10,11 +10,13 @@ the final name unless the slicer finished.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
 
 import pytest
 
-from cadless import printer_profile, slicing
+from cadless import config, printer_profile, slicing
 
 
 @pytest.fixture
@@ -408,6 +410,46 @@ class TestNothingHalfWrittenSurvives:
         assert not os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
 
+    def test_a_timeout_leaves_nothing_where_the_slicer_writes_before_renaming(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def die(argv, **_k):
+            with open(_output_path(argv) + ".tmp", "w") as handle:
+                handle.write("G28\nG1 X1 ; cut off here")
+            raise subprocess.TimeoutExpired("prusa-slicer", 1)
+
+        monkeypatch.setattr(slicing.subprocess, "run", die)
+
+        assert not slicing.slice_mesh(mesh, out, timeout=1).ok
+        assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
+
+    def test_a_slicer_a_signal_ended_leaves_nothing_where_it_writes_before_renaming(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def die(argv, **_k):
+            with open(_output_path(argv) + ".tmp", "w") as handle:
+                handle.write("G28\nG1 X1 ; cut off here")
+            return subprocess.CompletedProcess(argv, -signal.SIGKILL, "", "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", die)
+
+        assert not slicing.slice_mesh(mesh, out).ok
+        assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
+
+    def test_a_slicer_its_limits_cannot_be_set_on_fails_rather_than_raising(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # A process already held to a lower hard limit cannot raise it for the child.
+        def refuse(argv, **_k):
+            raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
+
+        monkeypatch.setattr(slicing.subprocess, "run", refuse)
+
+        outcome = slicing.slice_mesh(mesh, out)
+
+        assert not outcome.ok
+        assert "limits" in outcome.detail
+
     def test_a_refused_model_leaves_nothing_under_the_final_name(
         self, installed, monkeypatch, mesh, out
     ):
@@ -416,6 +458,19 @@ class TestNothingHalfWrittenSurvives:
         assert not outcome.ok
         assert not os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+    def test_what_an_earlier_slice_left_is_not_taken_for_this_one(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # A stopped slice of an earlier release left its file past the cap.
+        with open(out + slicing.PART_SUFFIX + ".tmp", "wb") as handle:
+            handle.write(bytes(200))
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("", code=1))
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert not outcome.ok
+        assert "cap" not in outcome.detail
 
     def test_a_failed_slice_does_not_disturb_the_last_good_one(
         self, installed, monkeypatch, mesh, out
@@ -434,6 +489,88 @@ class TestNothingHalfWrittenSurvives:
         assert outcome.ok, outcome.detail
         assert os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+
+class TestTheGCodeCap:
+    """The slicer writes no more G-code than a cap, held while it writes."""
+
+    def test_g_code_past_the_cap_fails_names_the_cap_and_leaves_nothing(
+        self, installed, monkeypatch, mesh, out
+    ):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert not outcome.ok
+        assert "100-byte cap" in outcome.detail
+        assert "CADLESS_SLICER_MAX_BYTES" in outcome.detail
+        assert not os.path.exists(out)
+        assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+    def test_g_code_of_the_cap_s_size_is_kept(self, installed, monkeypatch, mesh, out):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 100))
+
+        assert slicing.slice_mesh(mesh, out, max_bytes=100).ok
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGXFSZ"), reason="the file-size signal is POSIX's")
+    def test_a_slicer_the_file_size_signal_ended_is_past_the_cap(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # Wherever it was writing: only the limit the cap sets sends that signal.
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **_k: subprocess.CompletedProcess(argv, -signal.SIGXFSZ, "", ""),
+        )
+
+        assert "100-byte cap" in slicing.slice_mesh(mesh, out, max_bytes=100).detail
+
+    def test_the_cap_is_the_setting_s_unless_one_is_given(self, installed, monkeypatch, mesh, out):
+        monkeypatch.setattr(config.settings, "slicer_max_bytes", 100)
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+
+        assert "100-byte cap" in slicing.slice_mesh(mesh, out).detail
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="the file-size limit is POSIX's")
+    @pytest.mark.parametrize(
+        "script",
+        [
+            'while [ "$1" != "--output" ]; do shift; done\nexec head -c 1000 /dev/zero > "$2.tmp"\n',
+            "import sys\n"
+            "with open(sys.argv[sys.argv.index('--output') + 1] + '.tmp', 'wb') as f:\n"
+            "    f.write(bytes(1000))\n",
+            'while [ "$1" != "--output" ]; do shift; done\n'
+            'printf G28 > "$2.tmp"\n'
+            'exec head -c 1000 /dev/zero > "$2.tmp.postprocess"\n',
+        ],
+        ids=["ended-by-the-signal", "failing-the-write", "while-post-processing"],
+    )
+    def test_the_cap_holds_while_the_slicer_writes(self, monkeypatch, mesh, out, tmp_path, script):
+        # A slicer that would write ten times the cap, where PrusaSlicer writes
+        # it, beside the path it was given until it is done: the limit it runs
+        # under stops it one byte past the cap, so no more reaches the disk, and
+        # what it wrote does not stay there. A C program ends on the limit's
+        # signal; Python ignores it, and the write fails instead.
+        slicer = tmp_path / "slicer"
+        shebang = "#!/bin/sh\n" if script.startswith("while") else f"#!{sys.executable}\n"
+        slicer.write_text(shebang + script)
+        slicer.chmod(0o755)
+        monkeypatch.setattr(slicing, "find_slicer", lambda: str(slicer))
+        written: list[int] = []
+        discard = slicing._discard
+
+        def weighing(path):
+            if os.path.exists(path):
+                written.append(os.path.getsize(path))
+            discard(path)
+
+        monkeypatch.setattr(slicing, "_discard", weighing)
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert "100-byte cap" in outcome.detail
+        assert 101 in written
+        assert not [p for p in os.listdir(os.path.dirname(out)) if p.startswith("print")]
 
 
 class TestReadingStats:
