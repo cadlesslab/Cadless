@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -613,3 +614,120 @@ class TestReadingStats:
             f"; {slicing.CONFIG_BLOCK}\n; filament used [g] = 999\n; prusaslicer_config = end\n"
         )
         assert "filament_grams" not in slicing.read_stats(str(path))
+
+
+class TestNoServerPathInWhatTheReaderIsTold:
+    """The slicer and the system name files by where they sit on the server, and
+    what they say is rendered to the person printing: each path is cut to its
+    last part, which still names the file and not where the server keeps it."""
+
+    SAID = (
+        "Exporting G-code to /data/projects/7/v3/print.gcode.part\n"
+        "Loading of a model file failed: /data/projects/7/v3/model.stl"
+    )
+
+    @pytest.mark.parametrize(
+        "returncode", [-11, 1, 0], ids=["a signal", "a refusal", "a zero exit with no file"]
+    )
+    def test_the_slicer_s_words_name_no_server_path(
+        self, installed, monkeypatch, mesh, out, returncode
+    ):
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(argv, returncode, "", self.SAID),
+        )
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "/data" not in outcome.detail
+        assert "failed: model.stl" in outcome.detail
+
+    def test_the_slicer_s_advice_names_no_server_path(self, installed, monkeypatch, mesh, out):
+        said = (
+            "print warning: Detected print stability issues:\n\n"
+            "/data/projects/7/v3/model.stl\nLow bed adhesion\n\nConsider enabling brim."
+        )
+
+        def run(argv, **_kwargs):
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, said, "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert outcome.ok is True
+        assert "/data" not in outcome.warning
+        assert "model.stl" in outcome.warning
+
+    def test_a_file_that_could_not_be_put_in_place_names_no_server_path(
+        self, installed, monkeypatch, mesh, out
+    ):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\n"))
+
+        def refuse(src, dst):
+            raise PermissionError(13, "Permission denied", "/data/v/print.gcode.part", None, dst)
+
+        monkeypatch.setattr(slicing.os, "replace", refuse)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "Permission denied" in outcome.detail
+        assert "/data" not in outcome.detail and str(out) not in outcome.detail
+
+    def test_a_data_directory_given_relative_reaches_no_reader(
+        self, installed, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("runtime-db/7").mkdir(parents=True)
+        Path("runtime-db/7/model.stl").write_text("solid m\nendsolid m\n")
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(
+                argv,
+                -11,
+                "",
+                f"Loading of a model file failed: {argv[-1]}\n"
+                f"Exporting G-code to {_output_path(argv)}",
+            ),
+        )
+        outcome = slicing.slice_mesh("runtime-db/7/model.stl", "runtime-db/7/print.gcode")
+        assert not outcome.ok
+        assert "runtime-db" not in outcome.detail
+        assert "failed: model.stl" in outcome.detail
+        assert "print.gcode.part" in outcome.detail
+
+    @pytest.mark.parametrize(
+        ("said", "told"),
+        [
+            ("Error:/data/v0/x.stl", "Error:x.stl"),
+            ("see https://help.example/a/b", "see https://help.example/a/b"),
+            ("/data/x.stl,/data/y.stl", "x.stl,y.stl"),
+            ("(see /data/v0/)", "(see v0)"),
+            ("see ~/x/y and ../c/d", "see ~/x/y and ../c/d"),
+            ("denied: '/srv/My Data/x.stl'", "denied: 'x.stl'"),
+            ("a / b, 1/2 of it", "a / b, 1/2 of it"),
+        ],
+        ids=[
+            "after a colon",
+            "a url",
+            "a list",
+            "in brackets",
+            "a relative path",
+            "quoted, with a space",
+            "no path",
+        ],
+    )
+    def test_what_is_cut_and_what_is_kept(self, said, told):
+        assert slicing._no_paths(said) == told
+
+    def test_a_slicer_that_could_not_be_started_names_no_server_path(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def gone(argv, **_kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "/opt/slicer/bin/prusa-slicer")
+
+        monkeypatch.setattr(slicing.subprocess, "run", gone)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "/opt" not in outcome.detail
+        assert "prusa-slicer" in outcome.detail

@@ -8,6 +8,7 @@ call instead of the bytes that arrive.
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 
@@ -352,6 +353,39 @@ class TestSending:
         outcome = printing.send_gcode("192.168.0.1", str(tmp_path / "gone.gcode"))
         assert not outcome.ok
         assert outcome.reason == "missing"
+
+    def test_a_missing_file_names_no_server_path(self, tmp_path):
+        outcome = printing.send_gcode("192.168.0.1", str(tmp_path / "gone.gcode"))
+        assert "No such file or directory" in outcome.detail
+        assert str(tmp_path) not in outcome.detail
+
+    def test_a_job_gone_before_it_is_opened_is_missing_not_unreachable(self, tmp_path, monkeypatch):
+        job = _job(tmp_path)
+
+        def vanish(path):
+            os.remove(path)
+            return False
+
+        def never(*_a, **_k):
+            raise AssertionError("nothing is dialled for a job that is gone")
+
+        monkeypatch.setattr(printing, "contains_escape", vanish)
+        monkeypatch.setattr(printing.socket, "create_connection", never)
+        outcome = printing.send_gcode("192.168.0.1", job)
+        assert outcome.reason == "missing"
+        assert str(tmp_path) not in outcome.detail
+
+    def test_a_job_that_cannot_be_scanned_names_no_server_path(self, tmp_path, monkeypatch):
+        job = _job(tmp_path)
+
+        def refuse(path):
+            raise PermissionError(13, "Permission denied", path)
+
+        monkeypatch.setattr(printing, "contains_escape", refuse)
+        outcome = printing.send_gcode("192.168.0.1", job)
+        assert outcome.reason == "missing"
+        assert "Permission denied" in outcome.detail
+        assert str(tmp_path) not in outcome.detail
 
     def test_a_public_address_is_refused_before_dialling(self, tmp_path):
         outcome = printing.send_gcode("8.8.8.8", _job(tmp_path))

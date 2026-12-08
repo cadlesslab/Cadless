@@ -733,6 +733,42 @@ def test_a_child_past_its_cpu_time_ends_on_it_whatever_its_starter_blocked():
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
+def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_blocked(tmp_path):
+    # A native program, as the slicer is: one that inherited the signal blocked
+    # would see the write fail instead, and exit as if it had refused the model.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGXFSZ})
+    try:
+        with open(tmp_path / "out", "wb") as sink:
+            done = subprocess.run(
+                ["head", "-c", "1000", "/dev/zero"],
+                stdout=sink,
+                preexec_fn=worker._limit_resources(5, file_bytes=100),  # noqa: PLW1509
+                timeout=60,
+            )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+    assert done.returncode == -signal.SIGXFSZ
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
+def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_ignored(tmp_path):
+    # This process ignores SIGXFSZ, as Python does, and an ignored signal stays
+    # ignored across exec unless the child resets it. `restore_signals` would
+    # reset it first, so it is turned off to leave the reset to the limits.
+    with open(tmp_path / "out", "wb") as sink:
+        done = subprocess.run(
+            ["head", "-c", "1000", "/dev/zero"],
+            stdout=sink,
+            preexec_fn=worker._limit_resources(5, file_bytes=100),  # noqa: PLW1509
+            restore_signals=False,
+            timeout=60,
+        )
+
+    assert done.returncode == -signal.SIGXFSZ
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
 def test_a_child_under_the_limits_writes_no_core():
     # Its environment holds what the process that started it was given.
     done = subprocess.run(

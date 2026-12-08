@@ -291,7 +291,7 @@ def _warning_from(done: subprocess.CompletedProcess) -> str:
     for stream in (done.stdout or "", done.stderr or ""):
         found = _advice_in(stream)
         if found:
-            return found
+            return _no_paths(found)
     return ""
 
 
@@ -303,7 +303,30 @@ def _what_it_said(done: subprocess.CompletedProcess) -> str:
     one place for the next person to change and one to forget.
     """
     said = (done.stderr or done.stdout or "").strip().splitlines()
-    return " ".join(line.strip() for line in said[-3:])
+    return _no_paths(" ".join(line.strip() for line in said[-3:]))
+
+
+#: An absolute path. In quotes, as an exception quotes one, it is the whole of
+#: what they hold, spaces and all. Otherwise it is a slash that does not come
+#: straight after a word, dot, tilde, hyphen or another slash -- or one straight
+#: after a colon, unless it opens a URL's "//" -- running to the next
+#: whitespace, quote, comma or closing bracket, so a path with a space in it
+#: outside quotes is cut only up to the space. "1/2", "./a", "~/a" and a URL
+#: are left alone.
+_SERVER_PATH = re.compile(
+    r"""(?<=')/[^']+(?=')|(?<=")/[^"]+(?=")"""
+    r"""|(?:(?<=:)(?!//)|(?<![\w.~:/-]))/[^\s'",)\]]+"""
+)
+
+
+def _no_paths(text: str) -> str:
+    """``text`` with each absolute path cut to its last part.
+
+    What the slicer and the system say reaches the person printing, and both
+    name a file by where it sits on the server. The last part still says which
+    file; the rest says where the server keeps it, which is the server's own.
+    """
+    return _SERVER_PATH.sub(lambda m: m.group(0).rstrip("/").rsplit("/", 1)[-1], text)
 
 
 def _discard(path: str) -> None:
@@ -363,6 +386,10 @@ def slice_mesh(
 ) -> SliceOutcome:
     """Slice ``mesh_path`` into ``out_path``.
 
+    Both are made absolute first, so a path the slicer echoes is one
+    :func:`_no_paths` cuts: a data directory given relative to where the server
+    started would otherwise reach the reader whole.
+
     Failure is returned rather than raised, matching the printer client: a
     handler should be able to report a model the slicer would not take without
     that becoming a 500.
@@ -378,6 +405,10 @@ def slice_mesh(
     cap, so a file of the cap's size is whole, and one the limit stopped is
     refused as past the cap, whichever way the slicer then ended.
     """
+    # Joined to where the server runs rather than resolved: `..` past a symlink
+    # names a different file once it is folded away.
+    mesh_path = os.path.join(os.getcwd(), mesh_path)
+    out_path = os.path.join(os.getcwd(), out_path)
     cap = settings.slicer_max_bytes if max_bytes is None else max_bytes
     binary = find_slicer()
     if binary is None:
@@ -414,12 +445,16 @@ def slice_mesh(
         return SliceOutcome(False, f"The slicer did not finish within {timeout:.0f}s.")
     except OSError as exc:  # the binary vanished between the check and the run
         _discard_part(part_path)
-        return SliceOutcome(False, f"The slicer could not be started: {exc}", missing=True)
+        return SliceOutcome(
+            False, f"The slicer could not be started: {_no_paths(str(exc))}", missing=True
+        )
     except subprocess.SubprocessError as exc:
         # Its limits could not be set: a process already held to a lower hard
         # limit cannot raise it for the child.
         _discard_part(part_path)
-        return SliceOutcome(False, f"The slicer could not be started under its limits: {exc}")
+        return SliceOutcome(
+            False, f"The slicer could not be started under its limits: {_no_paths(str(exc))}"
+        )
 
     if _stopped_by_cap(done, part_path, cap):
         _discard_part(part_path)
@@ -459,7 +494,9 @@ def slice_mesh(
         os.replace(part_path, out_path)
     except OSError as exc:
         _discard_part(part_path)
-        return SliceOutcome(False, f"The sliced file could not be put in place: {exc}")
+        return SliceOutcome(
+            False, f"The sliced file could not be put in place: {_no_paths(str(exc))}"
+        )
 
     # After the rename, never before: a fingerprint sitting beside a job that
     # does not exist would answer for the next one written under that name.
