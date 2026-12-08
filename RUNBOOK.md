@@ -126,6 +126,11 @@ one at a time, and keeps only what that rebuild writes and measures.
   so no start removes them; each start logs those older than an hour. Move the
   item directory inside back under its domain's directory in
   `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
+- **A failed load left in place.** A package whose load fails after it is
+  placed is taken back out. Where that fails too, the log says `could not take
+  back the received files of <name>`, and that directory under
+  `$CADLESS_DATA_DIR/imported-catalog/` is in no listing: delete it and import
+  the package again.
 
 ## Upgrading
 

@@ -19,6 +19,7 @@ import errno
 import io
 import itertools
 import json
+import logging
 import shutil
 import tempfile
 import threading
@@ -265,6 +266,38 @@ def test_import_refuses_code_the_gate_rejects_and_writes_nothing(client, tmp_pat
     # Which file, and why — a refusal nobody can act on sends them guessing.
     assert "steps/01.py" in detail and "os" in detail, detail
     assert imported_items() == []
+
+
+def test_a_package_whose_load_fails_leaves_nothing_received(client, tmp_path):
+    """Its files were left with no row: no listing showed the item, no removal
+    reached it, and no import could take its id again.
+
+    The failure is a real one: ``params`` holding a set passes every check an
+    import makes, and the version's record cannot be written with it.
+    """
+    broken = "params = {'holes': {1, 2}}\n" + STEP_SOURCE
+
+    with pytest.raises(TypeError):
+        post(client, packaged(tmp_path / "broken", step_source=broken))
+
+    assert imported_items() == []
+    assert post(client, packaged(tmp_path / "fixed")).status_code == 200
+
+
+def test_a_discard_that_fails_too_does_not_hide_what_stopped_the_load(
+    client, tmp_path, monkeypatch, caplog
+):
+    broken = "params = {'holes': {1, 2}}\n" + STEP_SOURCE
+
+    def refused(_item_dir):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(packages_router, "discard_item_dir", refused)
+    with caplog.at_level(logging.ERROR, logger="backend.routers.packages"):
+        with pytest.raises(TypeError):
+            post(client, packaged(tmp_path, step_source=broken))
+
+    assert any("l-bracket" in r.getMessage() for r in caplog.records)
 
 
 def test_import_refuses_an_id_this_machine_already_answers_to(client, tmp_path):

@@ -38,6 +38,7 @@ from cadless.catalog.importer import (
     ImportResult,
     Occupation,
     StagedImport,
+    discard_item_dir,
     discard_set_aside,
     discard_staged,
     keep_unrestored,
@@ -278,6 +279,23 @@ async def _write_in(
     finally:
         await asyncio.to_thread(discard_staged, staged)
 
+    # The catalog reaches the store once, at startup: there is no watcher and
+    # no scan loop. An item that only got as far as disk would not be openable
+    # until the next restart. Awaited bare, unlike the two calls above: the
+    # loader hands its own file work to a worker thread.
+    try:
+        project_id = await load_house(store, ledger, imported.item_dir)
+    except BaseException:
+        # The loader takes back the row it made; the files are this import's to
+        # take back. Left in place with no row, nothing lists the item, no
+        # removal reaches it and no import may take its id again. A discard
+        # that fails too is logged rather than raised, so what stopped the
+        # load is what the caller is told.
+        try:
+            await asyncio.to_thread(discard_item_dir, imported.item_dir)
+        except Exception:
+            logger.exception("could not take back the received files of %s", imported.item_dir.name)
+        raise
     # The manifest as checked and written, not as it arrived — what the panel is
     # told about should be what the catalog now holds.
     manifest = imported.manifest
@@ -290,11 +308,7 @@ async def _write_in(
         # compared this with nothing" reach the panel reading as "verified".
         "digest_confirmed": expected_digest is not None,
         "steps_checked": len(package.steps()),
-        # The catalog reaches the store once, at startup: there is no watcher and
-        # no scan loop. An item that only got as far as disk would not be
-        # openable until the next restart. Awaited bare, unlike the two calls
-        # above: the loader hands its own file work to a worker thread.
-        "project_id": await load_house(store, ledger, imported.item_dir),
+        "project_id": project_id,
     }
 
 
