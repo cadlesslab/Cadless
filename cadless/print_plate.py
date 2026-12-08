@@ -35,13 +35,25 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
-from cadless.print_fit import SLACK_MM, fits, footprint_against, mm, mm_against
+from cadless.print_fit import (
+    SKIRT_REACH_MM,
+    SLACK_MM,
+    fits,
+    footprint_against,
+    last_layer_against,
+    last_layer_top,
+    mm,
+    mm_against,
+    mm_within,
+    printer_size,
+    room,
+)
 from cadless.printer_profile import BuildVolume
 
 logger = logging.getLogger(__name__)
 
-#: The space kept between neighbouring parts, so the nozzle's travel and the
-#: slicer's skirt never join two of them.
+#: The space kept between neighbouring parts, so that no two of them print
+#: joined. The skirt does not run between them: it goes once round the block.
 GAP_MM = 5.0
 
 #: The most triangles one plate may hold, which is what bounds the memory and
@@ -183,25 +195,40 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
 
     The parts are set in rows, deepest first, left to right with
     :data:`GAP_MM` between them, and the whole block is centred on the bed.
-    They are laid out first as modelled, each turned a quarter only where that
-    is the one way it fits the bed, and where that overruns the bed, once more
-    with each part's shorter side along the bed's width where it fits that way,
-    which stands narrow parts side by side. A refusal names the size of each
-    layout tried. Rows rather than a closer packing because the question asked
-    of a plate is whether one of each part fits, and a layout a reader can
-    predict makes a refusal one they can check.
+    The block is held to the width and depth of :func:`~cadless.print_fit.room`
+    rather than to the bed, since the slicer draws one skirt round the whole of
+    it, and each part's last layer to the build height. They are laid out first
+    as modelled, each turned a quarter only where that is the one way it fits
+    the room, and where that overruns the room, once more with each part's
+    shorter side along the bed's width where it fits that way, which stands
+    narrow parts side by side. A refusal names the size of each layout tried.
+    Rows rather than a closer packing because the question asked of a plate is
+    whether one of each part fits, and a layout a reader can predict makes a
+    refusal one they can check.
     """
-    width, depth, height = volume.width, volume.depth, volume.height
+    space = room(volume)
+    width, depth, height = space.width, space.depth, volume.height
+    bed = f"{printer_size(volume.width, volume.depth)} mm bed"
+    skirt = f"the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round the parts"
     sides: list[tuple[float, float]] = []
     for (w, d, h), name in zip(sizes, names, strict=True):
         if h > height + SLACK_MM:
-            tall, high = mm_against(h, height)
-            raise PlateError(f"{name} is {tall} mm tall, and the printer builds {high} mm high.")
-        if not (fits(w, d, width, depth) or fits(d, w, width, depth)):
-            part, bed = footprint_against(w, d, width, depth)
+            tall, _ = mm_against(h, height, exact=True)
             raise PlateError(
-                f"{name} is {part[0]} x {part[1]} mm, larger than the {bed[0]} x {bed[1]} mm "
-                "bed either way round."
+                f"{name} is {tall} mm tall, and the printer builds {printer_size(height)} mm high."
+            )
+        if last_layer_top(h) > height + SLACK_MM:
+            tall, ends = last_layer_against(h, height)
+            raise PlateError(
+                f"{name} is {tall} mm tall, and sliced in layers its last one would end at "
+                f"{ends} mm, above the {printer_size(height)} mm the printer builds."
+            )
+        if not (fits(w, d, width, depth) or fits(d, w, width, depth)):
+            part, most = footprint_against(w, d, width, depth)
+            raise PlateError(
+                f"{name} is {part[0]} x {part[1]} mm, larger either way round than the "
+                f"{most[0]} x {most[1]} mm a part can take of the {bed}, which keeps room "
+                f"for {skirt}."
             )
         sides.append((w, d))
 
@@ -213,16 +240,17 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     for footprints in layouts:
         corners, block_width, block_depth = _rows(footprints, width)
         if block_depth <= depth + SLACK_MM:
-            left, front = (width - block_width) / 2, (depth - block_depth) / 2
+            left = (volume.width - block_width) / 2
+            front = (volume.depth - block_depth) / 2
             return [
                 Slot(left + x, front + y, turned)
                 for (x, y), (_, _, turned) in zip(corners, footprints, strict=True)
             ]
         tried.append((block_width, block_depth))
-    # The bed's depth as finely as the nearest overrun needs it.
+    # The room's depth as finely as the nearest overrun needs it.
     nearest = min(block_depth for _, block_depth in tried)
-    _, bed_depth = mm_against(nearest, depth)
-    taken = [f"{mm(w)} x {mm_against(d, depth)[0]} mm" for w, d in tried]
+    _, most_depth = mm_against(nearest, depth)
+    taken = [f"{mm_against(w, width)[0]} x {mm_against(d, depth)[0]} mm" for w, d in tried]
     said = (
         taken[0]
         if len(taken) == 1
@@ -230,8 +258,9 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
         "width where it fits that way"
     )
     raise PlateError(
-        f"The {len(sides)} parts need more than one plate on the {mm(width)} x {bed_depth} mm "
-        f"bed: laid out in rows they take {said}."
+        f"The {len(sides)} parts need more than one plate: laid out in rows they take "
+        f"{said}, and one plate holds at most {mm_within(width)} x {most_depth} mm of the {bed}, "
+        f"which keeps room for {skirt}."
     )
 
 

@@ -16,6 +16,10 @@ this stops being arithmetic and starts being an argv.
 
 from __future__ import annotations
 
+import math
+
+import pytest
+
 from cadless import print_fit, printer_profile, slicing
 
 
@@ -46,10 +50,11 @@ class TestWhetherItCouldFitAtAll:
 
     def test_a_model_that_would_fit_turned_is_not_refused(self):
         # This check exists to produce a better message than the slicer's, so
-        # refusing something that could be printed is the worse error. On a
-        # 210 x 200 bed, 195 x 205 overruns the 200 as given and clears both
-        # once turned a quarter turn -- which costs the operator nothing.
-        assert print_fit.too_big_for([195.0, 205.0, 10.0], self.default()) == ""
+        # refusing something that could be printed is the worse error. In the
+        # 196.8 x 186.8 the default bed leaves a model, 180 x 190 overruns the
+        # 186.8 as given and clears both once turned a quarter turn -- which
+        # costs the operator nothing.
+        assert print_fit.too_big_for([180.0, 190.0, 10.0], self.default()) == ""
 
     def test_a_model_that_fits_in_no_orientation_is_refused(self):
         # The other side of the same rule: 250 exceeds the longer bed axis, so
@@ -82,31 +87,223 @@ class TestWhetherItCouldFitAtAll:
         why = print_fit.too_big_for([1100.0000000000002, 600.0, 450.0], self.default())
         assert "1100 x 600 x 450" in why
 
-    def test_a_model_made_to_the_bed_s_size_and_turned_by_its_script_fits(self):
-        """Turned, a box made to the bed's size measures a hair over it, and was
-        refused as the size of the bed it fits."""
+    def test_a_model_made_to_the_room_s_size_and_turned_by_its_script_fits(self):
+        """Turned, a box made to the size it may take measures a hair over it,
+        and was refused as the size it fits."""
         assert (
-            print_fit.too_big_for([210.00000000000006, 200.00000000000006, 10.0], self.default())
+            print_fit.too_big_for([196.80000000000006, 186.80000000000006, 10.0], self.default())
             == ""
         )
 
-    def test_a_model_just_past_the_bed_reads_as_larger_than_it(self):
-        why = print_fit.too_big_for([210.04, 100.0, 10.0], self.default())
+    def test_a_model_just_past_the_room_reads_as_larger_than_it(self):
+        why = print_fit.too_big_for([196.84, 100.0, 10.0], self.default())
 
-        model, bed = why.split(", and the printer's build volume is ")
-        assert float(model.split()[3]) > float(bed.split()[0])
+        model = why.split("This model is ")[1].split(" mm")[0].split(" x ")
+        most = why.split("it can take at most ")[1].split(" mm")[0].split(" x ")
+        assert float(model[0]) > float(most[0])
 
     def test_a_side_within_the_allowance_does_not_read_as_over(self):
-        """Refused for its height alone, it is no wider or deeper than the bed."""
-        why = print_fit.too_big_for([210.00000000000006, 200.00000000000006, 300.0], self.default())
+        """Refused for its height alone, it is no wider or deeper than it may be."""
+        why = print_fit.too_big_for([196.80000000000006, 186.80000000000006, 300.0], self.default())
 
-        assert "is 210 x 200 x 300 mm" in why
+        assert "is 196.8 x 186.8 x 300 mm" in why
 
     def test_a_height_within_the_allowance_does_not_read_as_over(self):
-        """Refused for its footprint alone, it is no taller than the printer."""
-        why = print_fit.too_big_for([300.0, 100.0, 195.00001], self.default())
+        """On a printer whose height is a layer's top, refused for its footprint alone."""
+        volume = printer_profile.build_volume({"printer_max_height": 100.5})
+        why = print_fit.too_big_for([300.0, 100.0, 100.50001], volume)
 
-        assert "is 300 x 100 x 195 mm" in why
+        assert "is 300 x 100 x 100.5 mm" in why
+
+    def test_a_model_refused_for_its_footprint_alone_says_nothing_of_its_layers(self):
+        why = print_fit.too_big_for([300.0, 100.0, 194.90001], self.default())
+
+        assert "is 300 x 100 x 194.9 mm" in why
+        assert "last one" not in why
+
+    def test_a_model_refused_for_its_height_alone_names_neither_skirt_nor_layer(self):
+        why = print_fit.too_big_for([20.0, 20.0, 300.0], self.default())
+
+        assert why != ""
+        assert "skirt" not in why and "last one" not in why
+
+    def test_a_model_taller_than_any_printer_is_refused_without_raising(self):
+        assert print_fit.too_big_for([20.0, 20.0, 1e39], self.default()) != ""
+
+    def test_a_model_wider_than_a_float_can_cut_is_refused_without_raising(self):
+        """Cut to its places, 1e308 overflowed to infinity and the cut raised."""
+        assert print_fit.too_big_for([1e308, 10.0, 10.0], self.default()) != ""
+        assert print_fit.too_big_for([10.0, 10.0, 1e308], self.default()) != ""
+
+    def test_a_split_past_a_room_of_a_millionth_is_offered_without_raising(self):
+        """1e303 over a 0.000001 mm room overflowed to infinity before it was rounded up."""
+        sliver = printer_profile.BuildVolume(13.200001, 200.0, 195.0)
+
+        assert print_fit.split_offer([1e303, 10.0, 10.0], sliver) is None
+
+    def test_a_volume_without_end_takes_any_model(self):
+        """A volume without end stands for no printer at all."""
+        endless = printer_profile.BuildVolume(math.inf, math.inf, math.inf)
+
+        assert print_fit.too_big_for([900.0, 20.0, 30.0], endless) == ""
+
+    def test_a_volume_without_end_takes_a_model_of_any_height(self):
+        endless = printer_profile.BuildVolume(math.inf, math.inf, math.inf)
+
+        assert print_fit.too_big_for([20.0, 20.0, 1e39], endless) == ""
+
+    def test_a_printer_too_short_for_the_first_layer_leaves_no_height(self):
+        assert print_fit.tallest(0.2) == 0
+
+    def test_the_printer_is_named_by_its_own_size(self):
+        """Rounded, a 220.06 mm bed read as 220.1 beside the room it leaves."""
+        volume = printer_profile.BuildVolume(220.06, 200.0, 195.06)
+        why = print_fit.too_big_for([300.0, 20.0, 300.0], volume)
+
+        assert "build volume is 220.06 x 200 x 195.06 mm" in why
+
+    def test_the_room_said_on_a_bed_given_to_hundredths_is_one_a_model_fits(self):
+        """Rounded, 206.86 reads as 206.9, and a part made to that is refused."""
+        volume = printer_profile.BuildVolume(220.06, 220.06, 195.0)
+        why = print_fit.too_big_for([300.0, 100.0, 10.0], volume)
+        most = why.split("it can take at most ")[1].split(" mm")[0].split(" x ")
+
+        assert most == ["206.8", "206.8"]
+        assert print_fit.too_big_for([206.8, 206.8, 10.0], volume) == ""
+
+    def test_a_build_height_given_to_hundredths_reads_the_same_in_both_sentences(self):
+        volume = printer_profile.BuildVolume(210.0, 200.0, 195.05)
+        why = print_fit.too_big_for([20.0, 20.0, 195.05], volume)
+
+        assert "This model is 20 x 20 x 195.05 mm" in why
+        assert "build volume is 210 x 200 x 195.05 mm" in why
+        assert "would end at 195.1 mm, above the 195.05 mm" in why
+
+    def test_a_model_as_tall_as_a_printer_given_to_hundredths_reads_as_tall(self):
+        """Refused for its footprint alone; cut to a tenth, it read as 194.9."""
+        volume = printer_profile.BuildVolume(210.0, 200.0, 194.96)
+        why = print_fit.too_big_for([300.0, 100.0, 194.96], volume)
+
+        assert "This model is 300 x 100 x 194.96 mm" in why
+
+    def test_a_side_within_the_room_does_not_read_as_over_it(self):
+        """The room is 206.86 mm wide; rounded, a side of exactly that read as 206.9."""
+        volume = printer_profile.BuildVolume(220.06, 200.0, 195.0)
+        why = print_fit.too_big_for([206.86, 300.0, 10.0], volume)
+
+        assert "This model is 206.8 x 300 x 10 mm" in why
+
+    def test_a_side_within_the_wider_room_side_does_not_read_as_over_it(self):
+        """The room is 186.86 x 186.8; beside a width cut to 186.8, 186.85 read as over it."""
+        volume = printer_profile.BuildVolume(200.06, 200.0, 195.0)
+        why = print_fit.too_big_for([186.85, 300.0, 10.0], volume)
+
+        assert "This model is 186.85 x 300 x 10 mm" in why
+        assert "at most 186.86 x 186.8 mm" in why
+
+    def test_a_last_layer_reads_where_it_ends_beside_a_printer_given_to_millionths(self):
+        """The top is a sum of layers; cut as summed, 195.1 read as 195.099999."""
+        volume = printer_profile.BuildVolume(210.0, 200.0, 195.000001)
+        why = print_fit.too_big_for([20.0, 20.0, 195.000001], volume)
+
+        assert "its last one would end at 195.1 mm" in why
+
+    def test_the_room_is_no_taller_than_a_printer_whose_height_is_a_layer_s_top(self):
+        volume = printer_profile.build_volume({"printer_max_height": 180.3})
+
+        assert print_fit.room(volume).height == 180.3
+
+    def test_every_height_settings_accepts_is_replayed(self):
+        most = printer_profile.PRINTER_PROFILE_LIMITS["printer_max_height"][1]
+
+        assert print_fit.REPLAYED_MOST_MM > most
+
+    def test_a_limit_cut_to_hundredths_keeps_its_last_digit(self):
+        """1.15 x 100 is 114.99999999999999 in binary."""
+        assert print_fit._cut(1.15, 2) == 1.15
+
+    def test_the_room_s_height_is_just_under_the_middle_of_the_next_layer(self):
+        """A model 195 mm tall gets a layer ending at 195.1; one a hair shorter does not."""
+        height = print_fit.room(self.default()).height
+
+        assert 194.9 < height < 195.0
+        assert print_fit.too_big_for([20.0, 20.0, height], self.default()) == ""
+
+    def test_the_slicer_is_told_the_room_to_six_places(self):
+        argv = slicing.build_command(
+            "prusa-slicer", "m.stl", "o.gcode", {}, fit_to=print_fit.scaled_target(self.default())
+        )
+
+        assert argv[argv.index("--scale-to-fit") + 1] == "196.8,186.8,194.999"
+
+    def test_a_model_laid_to_the_bed_s_own_size_is_refused_for_its_skirt(self):
+        """The slicer printed this one's skirt off the bed and said nothing."""
+        why = print_fit.too_big_for([210.0, 200.0, 10.0], self.default())
+
+        assert "skirt" in why and "at most 196.8 x 186.8 mm" in why
+
+    def test_a_model_a_tenth_past_the_room_is_refused(self):
+        assert print_fit.too_big_for([196.9, 186.8, 10.0], self.default()) != ""
+
+    def test_the_skirt_s_room_covers_where_the_slicer_was_seen_to_end_it(self):
+        """Measured with PrusaSlicer 2.9.2 and this profile: the skirt's bead ends
+        6.568 mm past the model on every side, at nozzles 0.4, 0.6 and 1.0."""
+        assert print_fit.SKIRT_REACH_MM >= 6.568
+
+    def test_a_model_whose_last_layer_ends_above_the_printer_is_refused_saying_where(self):
+        """The slicer refuses an exact 195 mm model on the 195 mm default, in words
+        that name no size."""
+        why = print_fit.too_big_for([20.0, 20.0, 195.0], self.default())
+
+        assert "its last one would end at 195.1 mm, above the 195 mm" in why
+
+    def test_a_model_whose_last_layer_ends_within_the_printer_is_not_refused(self):
+        assert print_fit.too_big_for([20.0, 20.0, 194.99], self.default()) == ""
+
+    def test_a_top_on_a_layer_s_middle_is_decided_as_the_slicer_decides_it(self):
+        """Both are exact, both fall on a layer's middle, and the slicer printed one
+        and refused the other: it adds each layer's height to the last top, and
+        the sum's rounding decides."""
+        tall = printer_profile.build_volume({"printer_max_height": 100})
+        short = printer_profile.build_volume({"printer_max_height": 10})
+
+        assert print_fit.too_big_for([20.0, 20.0, 100.0], tall) == ""
+        assert print_fit.too_big_for([20.0, 20.0, 10.0], short) != ""
+
+    @pytest.mark.parametrize(
+        ("height", "top"),
+        [
+            (0.2, 0.3),
+            (0.35, 0.3),
+            (0.4, 0.5),
+            (0.41, 0.5),
+            (1.8, 1.7),
+            (9.95, 9.9),
+            (10.0, 10.1),
+            (10.05, 10.1),
+            (50.4, 50.5),
+            (99.95, 99.9),
+            (100.0, 99.9),
+            (194.99, 194.9),
+            (195.0, 195.1),
+            (198.2, 198.1),
+        ],
+    )
+    def test_the_last_layer_ends_where_the_slicer_was_seen_to_end_it(self, height, top):
+        """Each pair measured with PrusaSlicer 2.9.2 on a box of that height. At
+        0.4, 1.8, 50.4 and 198.2 the sum in double precision lands on the other
+        side of the layer's middle than the single-precision mesh does."""
+        assert print_fit.last_layer_top(height) == pytest.approx(top)
+
+    def test_a_bed_too_small_for_the_skirt_takes_nothing(self):
+        tiny = printer_profile.BuildVolume(10.0, 10.0, 195.0)
+
+        assert "at most 0 x 0 mm" in print_fit.too_big_for([1.0, 1.0, 1.0], tiny)
+
+    def test_a_bed_too_small_for_the_skirt_counts_no_split(self):
+        tiny = printer_profile.BuildVolume(10.0, 10.0, 195.0)
+
+        assert print_fit.split_offer([20.0, 20.0, 20.0], tiny) is None
 
     def test_a_bbox_that_is_not_three_numbers_is_not_refused(self):
         # An older version row, or one that never recorded a bbox. Refusing on
@@ -179,7 +376,8 @@ class TestOfferingToScaleItDown:
             if offer.turned:
                 width, depth = depth, width
             factor = min(target.width / width, target.depth / depth, target.height / height)
-            assert offer.percent == round(factor * 100, 1), (bbox, offer)
+            # Cut down to a tenth, never rounded up past what it will print at.
+            assert offer.percent <= factor * 100 < offer.percent + 0.1, (bbox, offer)
 
     def test_nothing_is_offered_when_the_answer_rounds_away(self):
         # "About 0%", or a model one of whose sides is 0 mm, is not something a
@@ -188,14 +386,26 @@ class TestOfferingToScaleItDown:
         for bbox in ([1600.0, 900.0, 0.2], [0.001, 0.001, 300.0], [1.0, 1.0, 1e6]):
             assert print_fit.scale_offer(bbox, volume) is None, bbox
 
-    def test_the_target_leaves_the_bed_room_for_a_skirt(self):
-        # A model scaled to the exact bed is a model whose skirt does not fit.
+    def test_the_target_is_a_size_the_fit_check_passes(self):
+        # A model scaled to the exact bed is a model whose skirt does not fit, and
+        # one scaled to the exact height can end its last layer above it.
         volume = self.default()
         target = print_fit.scaled_target(volume)
+        assert print_fit.too_big_for([target.width, target.depth, target.height], volume) == ""
         assert target.width < volume.width
-        assert target.depth < volume.depth
-        # Height needs none: nothing is drawn beside it upward.
-        assert target.height == volume.height
+        assert target.height < volume.height
+
+    def test_the_offer_never_reads_as_the_size_its_refusal_turned_away(self):
+        """Rounded, an exact 195 mm model, refused, was offered "about 100%, 195 mm"."""
+        offer = print_fit.scale_offer([20.0, 20.0, 195.0], self.default())
+
+        assert offer is not None and offer.percent == 99.9 and offer.size[2] == 194.9
+
+    def test_a_model_laid_to_the_bed_s_size_is_offered_the_room_s(self):
+        """186.8 of its 200 mm depth: the room's, where the old margin offered 95%."""
+        offer = print_fit.scale_offer([210.0, 200.0, 10.0], self.default())
+
+        assert offer is not None and offer.percent == 93.4
 
     def test_a_bigger_printer_changes_the_offer(self):
         # The offer is about this printer, not about this model.
@@ -220,14 +430,14 @@ class TestOfferingToScaleItDown:
     def test_a_model_that_only_fits_turned_is_turned(self):
         # `too_big_for` allows the quarter turn, so something has to take it --
         # otherwise the allowance is a claim about a capability nothing has.
-        volume = self.default()  # 210 x 200
-        assert print_fit.needs_quarter_turn([195.0, 205.0, 10.0], volume) is True
+        volume = self.default()  # leaves a model 196.8 x 186.8
+        assert print_fit.needs_quarter_turn([180.0, 190.0, 10.0], volume) is True
         assert print_fit.needs_quarter_turn([70.0, 70.0, 12.0], volume) is False
         assert print_fit.needs_quarter_turn(None, volume) is False
 
-    def test_a_model_made_to_the_bed_s_size_the_other_way_round_is_turned(self):
+    def test_a_model_made_to_the_room_s_size_the_other_way_round_is_turned(self):
         """Passed as fitting, it has to be turned to fit, measured with the same allowance."""
-        bbox = [200.00000000000006, 210.00000000000006, 10.0]
+        bbox = [186.80000000000006, 196.80000000000006, 10.0]
         assert print_fit.needs_quarter_turn(bbox, self.default()) is True
 
 
@@ -281,11 +491,17 @@ class TestWhatSplittingWouldTake:
     def default(self):
         return printer_profile.build_volume({})
 
+    def test_a_height_the_fit_passes_is_not_counted_as_a_cut(self):
+        """195 is refused for its last layer; 194.95 is not, so it is no cut."""
+        offer = print_fit.split_offer([300.0, 100.0, 194.95], self.default())
+
+        assert offer is not None and offer.pieces == 2
+
     def test_a_model_that_fits_is_offered_no_split(self):
         assert print_fit.split_offer([70.0, 70.3, 12.0], self.default()) is None
 
     def test_a_model_just_past_the_bed_is_counted(self):
-        # 300/200 -> 2 across, 250/190 -> 2 deep, 200/195 -> 2 tall.
+        # Against the room: 300/196.8 -> 2 across, 250/186.8 -> 2 deep, 200/194.999 -> 2 tall.
         offer = print_fit.split_offer([300.0, 250.0, 200.0], self.default())
         assert offer is not None
         assert offer.pieces == 8

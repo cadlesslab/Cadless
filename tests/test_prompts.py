@@ -259,9 +259,17 @@ def test_the_brief_keeps_the_clearance_on_every_other_fit():
     assert "Any other fit between separate parts keeps 0.2 mm of clearance" in brief
 
 
-def test_the_brief_cuts_every_part_longer_than_the_bed():
+def test_the_brief_cuts_every_part_longer_than_the_room():
     brief = " ".join(_assembly_rules(_SPEC).split())
-    assert "a rod or a rail longer than the bed is cut as well, never shortened" in brief
+    assert "a rod or a rail longer than the room is cut as well, never shortened" in brief
+
+
+@pytest.mark.parametrize("rules", [_assembly_rules, _assembly_edit_rules])
+def test_both_briefs_give_each_part_the_room_the_fit_check_holds_it_to(rules):
+    """The bed less the skirt's room, and no taller than its last layer allows:
+    told only the bed, a part is built to it and refused by the check and the plate."""
+    brief = " ".join(rules(_SPEC).split())
+    assert "within 196.8 x 186.8 x 194.9 mm on its own" in brief
 
 
 def test_the_brief_asks_for_a_script_short_enough_to_finish():
@@ -303,7 +311,7 @@ def test_the_brief_says_which_axes_to_cut_along_and_not_to_shrink():
 
     user = fake.last[1]
     assert "every axis" in user
-    assert "262.5 mm wide and 487.5 mm tall" in user
+    assert "246 mm wide and 487.5 mm tall" in user
     assert "2 along its width and 3 along its height" in user
     assert "never shrink" in user.lower()
 
@@ -312,7 +320,7 @@ def test_the_brief_s_worked_example_counts_pieces_as_the_check_does():
     # On a short bed the joint's reach is a large share of a piece, so a panel the
     # ratio alone cuts in 3 along its height needs 4 -- the count the size refusal
     # would then give.
-    spec = AssemblySpec(volume=BuildVolume(width=14.0, depth=14.0, height=40.0), clearance_mm=0.2)
+    spec = AssemblySpec(volume=BuildVolume(width=27.2, depth=27.2, height=40.0), clearance_mm=0.2)
     brief = " ".join(_assembly_rules(spec).split())
     assert (
         "17.5 mm wide and 100 mm tall is cut into 2 along its width and 4 along its height" in brief
@@ -1481,3 +1489,17 @@ def test_a_reply_of_blocks_written_with_other_brackets_fails_rather_than_becomin
     six = _BLOCK.replace("<<<<<<<", "<<<<<<").replace(">>>>>>>", ">>>>>>")
     code = _edit(CodeGenerator(provider=_FakeProvider(six)), "refine")
     assert isinstance(code, PatchFailed) and code == _SHOWN
+
+
+def test_a_half_larger_than_the_room_is_cut_again():
+    """A 200 mm half is no larger than the 210 mm bed, and still refused."""
+    brief = " ".join(_assembly_rules(_SPEC).split())
+    assert "Cut a half still larger than the room again the same way." in brief
+
+
+def test_the_room_said_on_a_bed_given_to_hundredths_is_never_rounded_up():
+    spec = AssemblySpec(
+        volume=BuildVolume(width=220.06, depth=220.06, height=195.0), clearance_mm=0.2
+    )
+    brief = " ".join(_assembly_rules(spec).split())
+    assert "fits within 206.8 x 206.8 x 194.9 mm on its own" in brief

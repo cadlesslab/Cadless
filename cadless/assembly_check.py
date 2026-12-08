@@ -38,7 +38,7 @@ for. Any other build of several parts faces :data:`PARTS_CHECKS` alone: whether
 two parts share volume, which is wrong in any model. Fitting the bed is
 :mod:`cadless.print_fit`'s question for a build nobody asked to split, as it is
 for a lone part nobody asked to split -- a lone part on a turn that did ask is
-held to the bed here, by :func:`evaluate_lone_part`; parts that touch nothing
+held to the room here, by :func:`evaluate_lone_part`; parts that touch nothing
 are not wrong in a model nobody asked to join -- an exploded view, a set of
 separate objects; and a part that cannot come out is not wrong in one printed in
 place -- a chain, a ball in a cage. The requested size is held to by
@@ -58,7 +58,14 @@ from dataclasses import dataclass, field
 from cadless.assembly_motion import _is_slot, _unit
 from cadless.assembly_tree import readable, unnamed
 from cadless.joint_sizes import REACH_MOST_MM, pieces_along
-from cadless.print_fit import _dimensions, _number, too_big_for
+from cadless.print_fit import (
+    _dimensions,
+    _number,
+    printer_size,
+    room,
+    size_beside_room,
+    too_big_for,
+)
 from cadless.printer_profile import (
     PRINTER_PROFILE_LIMITS,
     AssemblySpec,
@@ -127,7 +134,7 @@ _SOCKET_FIX = (
 #: so the refusal says where that length goes and that the half must fit with it.
 _JOINT_ROOM = (
     "the half behind a seam's plane carries its tabs or pegs, which stand up to "
-    f"{REACH_MOST_MM:g} mm past the cut, so that half must fit the bed with them"
+    f"{REACH_MOST_MM:g} mm past the cut, so that half must fit the room with them"
 )
 
 #: How far a side of the whole build may stand from the size the request gave,
@@ -573,9 +580,9 @@ def evaluate_lone_part(
         return report
     volume = spec.volume
     if too_big_for(size, volume):
+        part, taken = size_beside_room(size, volume)
         report.failures.append(
-            f"the build is one part, {_size(size)} mm, and does not fit the printer's "
-            f"{_size((volume.width, volume.depth, volume.height))} mm build volume; "
+            f"the build is one part, {part} mm, and does not fit the {_room(volume, taken)}; "
             f"cut it into {_cuts(size, volume)}, joined as the brief asks -- "
             f"{_JOINT_ROOM} -- and keep the model's size: do not shrink it"
         )
@@ -629,9 +636,9 @@ def evaluate_requested_size(
     ):
         report.failures.append(
             f"the whole build is {_size(size)} mm, but the request asked for "
-            f"{requested_phrase(requested)}: keep every dimension the request gives and meet "
-            "the bed by splitting the model into parts that each fit it, never by "
-            "shrinking or enlarging the model"
+            f"{requested_phrase(requested)}: keep every dimension the request gives and fit "
+            "the printer by splitting the model into parts that each fit the room a part "
+            "has on it, never by shrinking or enlarging the model"
         )
     return report
 
@@ -661,12 +668,26 @@ def _check_fit(
             )
             continue
         if too_big_for(box, volume):
+            part, taken = size_beside_room(size, volume)
             report.failures.append(
-                f"{label} is {_size(size)} mm and does not fit the printer's "
-                f"{_size((volume.width, volume.depth, volume.height))} mm build volume; "
+                f"{label} is {part} mm and does not fit the {_room(volume, taken)}; "
                 f"cut it into {_cuts(size, volume)}, or move its seams so each piece "
                 f"fits -- {_JOINT_ROOM} -- and keep the model's size: do not shrink it"
             )
+
+
+def _room(volume: BuildVolume, taken: str) -> str:
+    """The room a part can take of the printer, and the build volume it is taken from.
+
+    The room is what the fit is held to, so it is the size a part is told, as
+    finely as the part's sides beside it; the build volume beside it is the one
+    the brief names, so the two read as one printer.
+    """
+    return (
+        f"{taken} mm a part can take of the printer's "
+        f"{printer_size(volume.width, volume.depth, volume.height)} mm build volume, with room "
+        "for the skirt the slicer draws round it and for its last layer to end within it"
+    )
 
 
 def _cuts(size: tuple[float, float, float], volume: BuildVolume) -> str:
@@ -680,8 +701,19 @@ def _cuts(size: tuple[float, float, float], volume: BuildVolume) -> str:
     orientation needing fewer pieces is the one said, and the turn is named when
     it is the turned one, so the count asks for no cut the fit would not.
     """
-    as_is = _pieces(size, (volume.width, volume.depth, volume.height))
-    turned = _pieces(size, (volume.depth, volume.width, volume.height))
+    space = room(volume)
+    # Against the room, which the fit is held to. A bed that leaves a part no
+    # room at all is counted against the bed itself: no count is true there.
+    width, depth, height = (
+        side if side > 0 else whole
+        for side, whole in (
+            (space.width, volume.width),
+            (space.depth, volume.depth),
+            (space.height, volume.height),
+        )
+    )
+    as_is = _pieces(size, (width, depth, height))
+    turned = _pieces(size, (depth, width, height))
     if math.prod(turned) < math.prod(as_is):
         counts, note = turned, ", turned a quarter on the bed"
     else:

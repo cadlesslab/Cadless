@@ -85,9 +85,10 @@ def test_a_part_too_big_for_the_bed_is_refused_and_named():
 
 
 def test_a_part_that_fits_only_turned_on_the_bed_is_accepted():
-    # 200 x 205 does not fit 210 x 200 as it stands but does turned a quarter, and
-    # the slicer may place it either way. Refusing it would be the stricter answer.
-    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [200.0, 205.0, 30.0]]), SPEC)
+    # 180 x 190 does not fit the 196.8 x 186.8 a part can take as it stands but
+    # does turned a quarter, and the slicer may place it either way. Refusing it
+    # would be the stricter answer.
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [180.0, 190.0, 30.0]]), SPEC)
     assert report.ok
 
 
@@ -116,19 +117,20 @@ def test_a_refusal_for_size_says_not_to_shrink():
 
 
 def test_the_cuts_count_the_quarter_turn_the_fit_check_allows():
-    # 150 x 205 x 400 fits the footprint turned a quarter, so only the height needs
+    # 150 x 190 x 400 fits the footprint turned a quarter, so only the height needs
     # cutting; counted as it stands it would be told to cut the depth as well, a
     # cut the fit it is held to never asked for.
-    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [150.0, 205.0, 400.0]]), SPEC)
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [150.0, 190.0, 400.0]]), SPEC)
     why = report.failures[0]
     assert "3 along its height" in why
     assert "along its depth" not in why
     assert "turned a quarter" in why
 
 
-def test_a_side_exactly_the_bed_needs_no_cut_and_no_turn():
-    # 210 wide on a 210 bed as it stands; turned it would be 210 against 200.
-    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [210.0, 12.0, 400.0]]), SPEC)
+def test_a_side_exactly_the_room_needs_no_cut_and_no_turn():
+    # 196.8 wide where a part can take 196.8 as it stands; turned it would be 196.8
+    # against 186.8.
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [196.8, 12.0, 400.0]]), SPEC)
     why = report.failures[0]
     assert "3 along its height" in why
     assert "along its width" not in why
@@ -137,9 +139,10 @@ def test_a_side_exactly_the_bed_needs_no_cut_and_no_turn():
 
 def test_the_cuts_count_the_joint_every_seam_adds_to_a_piece():
     # Each seam's tabs stand 12 mm past the cut on the piece behind it, so two
-    # pieces on a 210 mm side make at most 2 x 210 - 12 = 408 mm, not 420.
-    two = evaluate_lone_part((408.0, 100.0, 10.0), SPEC).failures[0]
-    three = evaluate_lone_part((409.0, 100.0, 10.0), SPEC).failures[0]
+    # pieces where a part can take 196.8 mm make at most 2 x 196.8 - 12 = 381.6 mm,
+    # not 393.6.
+    two = evaluate_lone_part((381.5, 100.0, 10.0), SPEC).failures[0]
+    three = evaluate_lone_part((381.7, 100.0, 10.0), SPEC).failures[0]
     assert "2 along its width" in two
     assert "3 along its width" in three
 
@@ -1678,3 +1681,82 @@ def test_a_confirmed_record_beside_no_order_is_no_pass():
 def test_a_build_not_held_to_its_order_is_not_refused_over_a_declared_one():
     report = evaluate_assembly(_m(order=None, declared=_BLOCKED_AT_KEY), SPEC, checks=PARTS_CHECKS)
     assert report.ok
+
+
+def test_a_lone_part_laid_to_the_bed_s_size_is_told_the_room_it_can_take():
+    """The fit is held to what the slicer prints in full, so the part is told that
+    size: told only the bed's, it is cut to the bed and refused again."""
+    why = evaluate_lone_part((205.0, 100.0, 10.0), SPEC).failures[0]
+
+    assert "the 196.8 x 186.8 x 194.9 mm a part can take of the printer's 210 x 200 x 195" in why
+
+
+def test_a_half_carrying_a_seam_s_joint_is_told_to_fit_the_room():
+    why = evaluate_lone_part((205.0, 100.0, 10.0), SPEC).failures[0]
+
+    assert "so that half must fit the room with them" in why
+
+
+def test_a_height_the_fit_passes_asks_for_no_cut_along_it():
+    """194.95 mm is under the middle of the layer above 194.9, so it prints whole."""
+    why = evaluate_lone_part((300.0, 100.0, 194.95), SPEC).failures[0]
+
+    assert "cut it into 2 along its width," in why
+    assert "along its height" not in why
+
+
+def test_the_check_names_the_printer_the_brief_names():
+    spec = AssemblySpec(volume=BuildVolume(220.06, 200.0, 195.0), clearance_mm=0.2)
+
+    why = evaluate_lone_part((300.0, 100.0, 10.0), spec).failures[0]
+
+    assert "of the printer's 220.06 x 200 x 195 mm build volume" in why
+
+
+def test_a_part_s_side_within_the_room_does_not_read_as_over_it():
+    """Rounded, a side as wide as the 196.86 mm room read as 196.9 beside 196.8."""
+    spec = AssemblySpec(volume=BuildVolume(210.06, 200.0, 195.0), clearance_mm=0.2)
+
+    why = evaluate_lone_part((196.86, 250.0, 10.0), spec).failures[0]
+
+    assert "196.8 x 250 x 10 mm, and does not fit" in why
+
+
+def test_a_part_s_side_within_the_wider_room_side_does_not_read_as_over_it():
+    """The room is 220 x 220.05; beside a width cut to 220, 220.04 read as over both."""
+    spec = AssemblySpec(volume=BuildVolume(233.2, 233.25, 191.3), clearance_mm=0.2)
+
+    why = evaluate_lone_part((230.0, 220.046, 10.0), spec).failures[0]
+
+    assert "230 x 220.04 x 10 mm, and does not fit the 220 x 220.05 x" in why
+
+
+def test_a_part_as_tall_as_the_room_holds_does_not_read_as_taller():
+    """194.96 fits the room's 194.999; rounded, it read as 195 beside 194.9."""
+    why = evaluate_lone_part((300.0, 100.0, 194.96), SPEC).failures[0]
+
+    assert "300 x 100 x 194.9 mm, and does not fit the 196.8 x 186.8 x 194.9 mm" in why
+
+
+def test_a_part_past_the_room_s_height_reads_as_over_the_room_s_height():
+    """194.9995 is under the printer's 195 but over the room's 194.999."""
+    why = evaluate_lone_part((300.0, 100.0, 194.9995), SPEC).failures[0]
+
+    assert "300 x 100 x 194.9995 mm, and does not fit the 196.8 x 186.8 x 194.999 mm" in why
+
+
+def test_each_part_s_side_within_the_room_does_not_read_as_over_it():
+    """The per-part check, beside the 196.86 mm room's width rounded to 196.9."""
+    spec = AssemblySpec(volume=BuildVolume(210.06, 200.0, 195.0), clearance_mm=0.2)
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [196.86, 250.0, 10.0]]), spec)
+
+    assert (
+        "part 2 is 196.8 x 250 x 10 mm and does not fit the 196.8 x 186.8 x" in report.failures[0]
+    )
+
+
+def test_a_part_wider_than_a_room_of_a_millionth_can_count_is_refused_without_raising():
+    """1e303 over a 0.000001 mm room overflowed to infinity before it was counted."""
+    spec = AssemblySpec(volume=BuildVolume(13.200001, 200.0, 195.0), clearance_mm=0.2)
+
+    assert evaluate_lone_part((1e303, 10.0, 10.0), spec).failures
