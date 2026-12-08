@@ -978,10 +978,21 @@ def test_a_kind_missing_one_of_its_part_files_is_left_out_whole(tmp_path):
     house = _write_parts_item(
         tmp_path / "cat",
         "parts",
-        {"glb": b"glb-0", "glb:1": None, "glb:2": b"glb-2", "stl": b"stl-0"},
+        {
+            "glb": b"glb-0",
+            "glb:1": None,
+            "glb:2": b"glb-2",
+            "stl": b"stl-0",
+            "stl:1": b"stl-1",
+            "stl:2": b"stl-2",
+        },
     )
 
-    assert _loaded_parts(tmp_path, house) == [("stl", 0, "model.stl", b"stl-0")]
+    assert _loaded_parts(tmp_path, house) == [
+        ("stl", 0, "model_p0.stl", b"stl-0"),
+        ("stl", 1, "model_p1.stl", b"stl-1"),
+        ("stl", 2, "model_p2.stl", b"stl-2"),
+    ]
     assert not list((tmp_path / "arts").rglob("*.glb"))
 
 

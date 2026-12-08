@@ -218,6 +218,50 @@ describe("ExportShare", () => {
     expect(screen.getByRole("button", { name: "STL · 3 pieces" })).toBeInTheDocument();
   });
 
+  it("saves none of a model's pieces when a format is short of its parts, and says so", async () => {
+    // Two STL files of a model in three parts: saved as its pieces, they would
+    // hand over two thirds of the model as all of it.
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare({ ...versionInPieces(2), parts_held: 3 });
+    fireEvent.click(screen.getByRole("button", { name: /STL/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByText("This model is in 3 parts, but STL files are kept for only 2 of them"),
+      ).toBeInTheDocument(),
+    );
+    expect(fetchFn).not.toHaveBeenCalled();
+    // Refused before the busy state is set, so no format is left disabled.
+    expect(screen.getByRole("button", { name: "STL · 2 of 3 parts" })).toBeEnabled();
+  });
+
+  it("saves no one file of a model in parts as the model", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare({ ...versionInPieces(1), parts_held: 3 });
+    fireEvent.click(screen.getByRole("button", { name: /STL/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByText("This model is in 3 parts, but STL files are kept for only 1 of them"),
+      ).toBeInTheDocument(),
+    );
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("saves every piece of a model each of whose parts its format holds", async () => {
+    // What every server that counts the parts sends for a whole model.
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare({ ...versionInPieces(3), parts_held: 3 });
+    fireEvent.click(screen.getByRole("button", { name: "STL · 3 pieces" }));
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(3));
+  });
+
+  it("says on the chip how many of the model's parts a format holds", () => {
+    renderShare({ ...versionInPieces(2), parts_held: 3 });
+    expect(screen.getByRole("button", { name: "STL · 2 of 3 parts" })).toBeInTheDocument();
+  });
+
   it("shows an error toast when an artifact is missing", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 404 }));
     renderShare(version(["obj"]));
