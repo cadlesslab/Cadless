@@ -3,11 +3,12 @@
  *
  * The card grid spends a narrow panel on two truncated columns, so a long
  * catalog reads as a wall of half-titles; a row gives the title the panel's
- * whole width and fits about twice as many items on a screen. Both panels that
- * browse draw with it, for the same reason the card is shared: two lists in one
- * app that stop looking alike are the first thing a person notices.
+ * whole width and fits about twice as many items on a screen. It is in the kit
+ * for the same reason the card is: every panel that browses should draw the
+ * same list, because two lists in one app that stop looking alike are the
+ * first thing a person notices.
  */
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 
 import { ItemThumb } from "./ItemCard";
 
@@ -38,11 +39,15 @@ export function ItemRow({
    * request, so a list that holds its actions while one is out holds this too. */
   disabled?: boolean;
 }) {
+  // The title is the button's whole name, so the meta line — where an item came
+  // from, whether it is verified — is attached as its description to be heard.
+  const metaId = useId();
   return (
     <div className={`item-row${selected ? " on" : ""}`}>
       <button
         className="item-row-open"
         aria-label={title}
+        aria-describedby={metaId}
         aria-current={selected ? "true" : undefined}
         onClick={onOpen}
         disabled={disabled}
@@ -50,7 +55,9 @@ export function ItemRow({
         <ItemThumb thumbnailUrl={thumbnailUrl} fallbackIcon={fallbackIcon} />
         <span className="item-row-text">
           <span className="item-row-name">{title}</span>
-          <span className="item-row-meta">{meta}</span>
+          <span className="item-row-meta" id={metaId}>
+            {meta}
+          </span>
         </span>
       </button>
       {actions && <span className="item-row-actions">{actions}</span>}

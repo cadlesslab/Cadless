@@ -32,10 +32,21 @@ export function FacetList({
       <h3 className="browse-heading" id={id}>
         {label}
       </h3>
-      <ul aria-labelledby={id}>
+      {/* `role="list"` restated because Safari drops the role from a list
+          whose bullets are styled away, and the list's name goes with it. */}
+      <ul role="list" aria-labelledby={id}>
         {shown.map((f) => (
           <li key={f.key}>
-            <button className="facet-row" onClick={() => onPick(f.key)}>
+            <button
+              className="facet-row"
+              // Named outright, the same as a counted chip, so the count is
+              // read as a count rather than run into the label.
+              aria-label={f.count === undefined ? undefined : `${f.label} (${f.count})`}
+              // How a panel finds this row again to put focus back on it
+              // after stepping out of the facet it opened.
+              data-facet-key={f.key}
+              onClick={() => onPick(f.key)}
+            >
               {icon && (
                 <span className="facet-icon" aria-hidden>
                   {icon(f)}

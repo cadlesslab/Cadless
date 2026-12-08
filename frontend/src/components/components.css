@@ -164,10 +164,9 @@
 .segment-active { background: var(--bg-elevated); color: var(--fg); box-shadow: var(--shadow-1); }
 .segment:focus-visible { outline: 2px solid var(--accent); }
 
-/* Browsing a collection of models: the toolbar above it, the chips that narrow
-   it, and the cards it is made of. Shared by the catalog on this machine and by
-   any panel that browses elsewhere — they ask different servers and render the
-   same thing. */
+/* Browsing a collection of models: a toolbar, the chips that narrow it, and
+   the cards of a grid. In the kit so any panel that browses renders the same
+   thing whichever server it asks. */
 .browse-toolbar { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-3); }
 .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .chip {
@@ -226,6 +225,9 @@
 .browse-more:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .browse-more:disabled { opacity: 0.6; cursor: default; }
 .chip-count { margin-left: 4px; opacity: 0.7; font-variant-numeric: tabular-nums; }
+/* Unfolded, a domain's categories can outgrow the sticky head they sit in and
+   push the rows out of reach, so the unfolded set scrolls on its own. */
+.chips-expanded { max-height: 30vh; overflow-y: auto; }
 .browse-heading {
   margin: 0 0 var(--space-1); font-size: var(--text-xs); font-weight: 600; color: var(--muted);
   text-transform: uppercase; letter-spacing: 0.04em;
@@ -278,13 +280,18 @@
 /* One item per line: the title gets the panel's whole width, up to two lines,
    instead of a truncated half of it. */
 .item-rows { display: flex; flex-direction: column; gap: 6px; }
-.item-row { position: relative; display: flex; }
+/* The frame is the row's rather than the button's, so actions that sit in the
+   row's flow (on a touch screen, below) are inside it. */
+.item-row {
+  position: relative; display: flex; align-items: center;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
+.item-row:hover, .item-row.on { border-color: var(--accent); }
 .item-row-open {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2);
-  padding: 6px; text-align: left; font: inherit; color: var(--fg); background: var(--panel-2);
-  border: 1px solid var(--border); border-radius: var(--radius-md); cursor: pointer;
+  padding: 6px; text-align: left; font: inherit; color: var(--fg); background: none;
+  border: 0; border-radius: inherit; cursor: pointer;
 }
-.item-row-open:hover, .item-row.on .item-row-open { border-color: var(--accent); }
 .item-row-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .item-row .item-thumb { width: 52px; flex: none; }
 .item-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -296,14 +303,25 @@
   font-size: var(--text-xs); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Over the end of the row while it is hovered or focused, faded in from the
+   row's own colour so the text under them reads as running out rather than as
+   colliding with them. */
 .item-row-actions {
   position: absolute; top: 50%; right: var(--space-2); transform: translateY(-50%);
   display: flex; gap: var(--space-1); opacity: 0;
+  padding-left: var(--space-4); background: linear-gradient(to right, transparent, var(--panel-2) var(--space-3));
 }
 .item-row:hover .item-row-actions,
 .item-row:focus-within .item-row-actions { opacity: 1; }
-/* Nothing hovers on a touch screen, so there the actions simply show. */
-@media (hover: none) { .item-row-actions { opacity: 1; } }
+/* Nothing hovers on a touch screen, so there the actions take their own place
+   at the end of the row and always show: laid over the text, they would hide
+   its end on every row for good. */
+@media (hover: none) {
+  .item-row-actions {
+    position: static; transform: none; opacity: 1; background: none;
+    padding: 0 var(--space-2) 0 0;
+  }
+}
 
 /* Reaching a tag by typing towards it. The suggestions sit under the field and
    only while something is typed — a hundred tags shown unprompted is the

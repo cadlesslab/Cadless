@@ -108,8 +108,8 @@ describe("the plugin contract", () => {
 
 describe("the browsing kit a plugin draws its list with", () => {
   it("composes a domain list and item rows from the contract alone", () => {
-    // A marketplace panel built elsewhere draws its landing from these two;
-    // losing either export breaks that build at its typecheck, far from here.
+    // A panel built elsewhere draws its list from these two; losing either
+    // export breaks that build at its typecheck, far from here.
     const picked: string[] = [];
     render(
       <>
@@ -122,7 +122,7 @@ describe("the browsing kit a plugin draws its list with", () => {
       </>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Mechanical 3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mechanical (3)" }));
 
     expect(picked).toEqual(["mechanical"]);
     expect(screen.getByRole("button", { name: "Gear" })).toBeInTheDocument();

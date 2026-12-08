@@ -11,7 +11,7 @@
  * action (#22) clones an item into an editable copy — chat context seeded from
  * the catalog build transcript — and opens it. Fetches are paginated so the
  * panel stays responsive with hundreds of catalog items. */
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import {
   BASE,
@@ -41,10 +41,10 @@ import { useApp } from "../useApp";
 const PAGE_SIZE = 24;
 const SEARCH_DEBOUNCE_MS = 200;
 
-// The one origin a card stays quiet about. `local` is the ordinary case and
+// The one origin a row stays quiet about. `local` is the ordinary case and
 // covers the bundled samples, work authored on this machine, and whatever
 // catalogue a deployment mounted in their place — one word for all three would
-// be a claim about which of them a card is. Which origins exist, and how each is
+// be a claim about which of them a row is. Which origins exist, and how each is
 // spelled, comes from the server: a table here would be a second copy of the
 // registry and would disagree the first time a build added a way of arriving.
 const UNSPOKEN_ORIGIN = "local";
@@ -55,10 +55,10 @@ const UNSPOKEN_ORIGIN = "local";
 const CATEGORIES_SHOWN = 5;
 
 /** The same facets with their numbers taken off. A count that does not follow
- * a filter in force says something false beside it — the domain counts are
- * over the whole catalog whatever is searched or chosen, and the category
- * counts ignore the search text — so while one applies the facets show as
- * names, and the result count is the number on screen. */
+ * a filter in force says something false beside it — the domain and source
+ * counts are over the whole catalog whatever is searched or chosen, and the
+ * category counts ignore the search text — so while one applies the facets
+ * show as names, and the result count is the number on screen. */
 function uncounted(facets: Facet[]): Facet[] {
   return facets.map(({ key, label }) => ({ key, label }));
 }
@@ -165,6 +165,11 @@ export function CatalogPanel() {
   const [category, setCategory] = useState<string | null>(null);
   const [source, setSource] = useState<string | null>(null);
   const [res, setRes] = useState<CatalogResponse | null>(null);
+  // The domain `res` answered for. Stepping between levels changes `domain` at
+  // once and `res` only when the answer lands; until then what `res` holds is
+  // the other level's rows and categories, and drawing them under this level's
+  // heading would offer a category the domain does not have.
+  const [resDomain, setResDomain] = useState<string | null>(null);
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [error, setError] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -177,6 +182,13 @@ export function CatalogPanel() {
   // The top of the panel's scroll, so stepping between levels starts each at
   // its head rather than wherever the last one was scrolled to.
   const head = useRef<HTMLDivElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const sourcesId = useId();
+  // Where focus goes once the level stepped to has drawn: the button pressed to
+  // step is gone afterwards, and focus left with it falls to the top of the
+  // document — a keyboard would start over from there. Stepping in lands on
+  // the domain's heading, stepping out on the row of the domain just left.
+  const focusAfter = useRef<{ title: true } | { facet: string } | null>(null);
   // Bumped after a removal so the effect below refetches: what is in the catalog
   // changed, and the counts and facets with it.
   const [reloads, setReloads] = useState(0);
@@ -227,8 +239,16 @@ export function CatalogPanel() {
             if (fetchSeq.current !== seq) return;
             applied.current = args;
             setRes(r);
+            setResDomain(args.domain ?? null);
             setItems(r.items);
             setError(false);
+            // Its last item removed, the open domain is no longer in the
+            // catalog; staying would leave a heading over an empty list with no
+            // row to step back into it from.
+            if (args.domain !== undefined && !r.domains.some((d) => d.key === args.domain)) {
+              setDomain(null);
+              setCategory(null);
+            }
           })
           .catch(() => fetchSeq.current === seq && setError(true));
       },
@@ -255,20 +275,66 @@ export function CatalogPanel() {
     }
   }
 
+  useEffect(() => {
+    const want = focusAfter.current;
+    if (want === null) return;
+    const el =
+      "facet" in want
+        ? [
+            ...(head.current?.closest(".panel-body")?.querySelectorAll<HTMLElement>(
+              "[data-facet-key]",
+            ) ?? []),
+          ].find((b) => b.dataset.facetKey === want.facet)
+        : title.current;
+    // Not drawn yet: the next render tries again. A domain row that is still
+    // missing once the landing's own answer is in is not coming, so it stops.
+    if (!el) {
+      if (domain === null && resDomain === null) focusAfter.current = null;
+      return;
+    }
+    focusAfter.current = null;
+    el.focus();
+  });
+
   function pickDomain(key: string | null) {
+    focusAfter.current = key !== null ? { title: true } : domain !== null ? { facet: domain } : null;
     setDomain(key);
     setCategory(null); // categories are scoped to the active domain
     const body = head.current?.closest(".panel-body");
     if (body) body.scrollTop = 0;
   }
 
+  /** With a source chosen its chips stay in view, so the button beside the
+   * search has nothing left to fold; it takes the filter off instead. */
+  function toggleSources() {
+    if (source !== null) {
+      setSource(null);
+      setFiltersOpen(false);
+    } else {
+      setFiltersOpen((open) => !open);
+    }
+  }
+
+  // Whether `res` is this level's answer rather than the one stepped from.
+  const current = res !== null && resDomain === domain;
   const counted = !q && source === null;
   const domainLabels = Object.fromEntries((res?.domains ?? []).map((d) => [d.key, d.label]));
   const inDomain = domain !== null ? (res?.domains.find((d) => d.key === domain) ?? null) : null;
   // Rows from every domain say which one they are in; only on the landing do
   // they mix, and only when there is more than one domain to tell apart.
   const mixed = domain === null && (res?.domains.length ?? 0) > 1;
-  const showSources = (res?.sources.length ?? 0) > 1;
+  // A chosen source keeps its filter in view even once the catalog no longer
+  // holds two origins — its last item removed, say — since hiding the one
+  // filter in force would leave a short list and nothing saying why.
+  const showSources = (res?.sources.length ?? 0) > 1 || source !== null;
+  // The chosen source stays a chip after its last item is gone, so what is
+  // narrowing the list can be seen and undone where it was picked.
+  const sourceFacets =
+    res === null
+      ? []
+      : source !== null && !res.sources.some((s) => s.key === source)
+        ? [...res.sources, { key: source, label: originLabels[source] ?? source }]
+        : res.sources;
   const catalogSize = (res?.domains ?? []).reduce((n, d) => n + (d.count ?? 0), 0);
   // Largest first: where most of the catalog is, is where most browsing starts.
   // The sort is stable, so domains of equal size keep the server's order.
@@ -277,7 +343,7 @@ export function CatalogPanel() {
   let listing: ReactNode;
   if (error) {
     listing = <EmptyState>Couldn&apos;t load the catalog.</EmptyState>;
-  } else if (res === null) {
+  } else if (res === null || !current) {
     listing = <EmptyState>Loading…</EmptyState>;
   } else if (res.total === 0) {
     listing = (
@@ -338,8 +404,13 @@ export function CatalogPanel() {
               <span aria-hidden>‹</span> All domains
             </button>
             <div>
-              <h3 className="browse-title">{inDomain?.label ?? domain}</h3>
-              {counted && inDomain?.count !== undefined && (
+              {/* Focusable from code only: it is where focus lands on
+                  stepping in, so a screen reader hears which domain it is in. */}
+              <h3 className="browse-title" ref={title} tabIndex={-1}>
+                {inDomain?.label ?? domain}
+              </h3>
+              {/* The domain's size, which a chosen category no longer is. */}
+              {counted && category === null && inDomain?.count !== undefined && (
                 <p className="browse-sub">
                   {inDomain.count} item{inDomain.count === 1 ? "" : "s"}
                 </p>
@@ -351,11 +422,14 @@ export function CatalogPanel() {
           <TextInput
             type="search"
             aria-label="Search catalog"
+            // The catalog's size is the number searched only while nothing
+            // narrows it; with a source chosen it would promise items the
+            // search will not reach.
             placeholder={
               inDomain
                 ? `Search in ${inDomain.label}`
-                : catalogSize > 0
-                  ? `Search ${catalogSize} items`
+                : counted && catalogSize > 0
+                  ? `Search ${catalogSize} item${catalogSize === 1 ? "" : "s"}`
                   : "Search catalog…"
             }
             value={q}
@@ -363,10 +437,11 @@ export function CatalogPanel() {
           />
           {showSources && (
             <IconButton
-              label="Filter by source"
-              aria-expanded={filtersOpen || source !== null}
+              label={source !== null ? "Clear the source filter" : "Filter by source"}
+              aria-expanded={source === null ? filtersOpen : undefined}
+              aria-controls={source === null && filtersOpen ? sourcesId : undefined}
               className={source !== null ? "on" : ""}
-              onClick={() => setFiltersOpen((open) => !open)}
+              onClick={toggleSources}
             >
               <SlidersIcon />
             </IconButton>
@@ -376,9 +451,18 @@ export function CatalogPanel() {
             of origin in the catalog the filter narrows nothing, and most
             catalogs have one. */}
         {res && showSources && (filtersOpen || source !== null) && (
-          <Chips facets={res.sources} active={source} allLabel="All sources" onPick={setSource} />
+          <div id={sourcesId}>
+            <Chips
+              // Counted over the whole catalog: right on the landing with
+              // nothing searched, wrong inside a domain or beside a search.
+              facets={!q && domain === null ? sourceFacets : uncounted(sourceFacets)}
+              active={source}
+              allLabel="All sources"
+              onPick={setSource}
+            />
+          </div>
         )}
-        {res && domain !== null && res.categories.length > 0 && (
+        {res && current && domain !== null && res.categories.length > 0 && (
           <Chips
             facets={q ? uncounted(res.categories) : res.categories}
             active={category}
@@ -397,7 +481,7 @@ export function CatalogPanel() {
           onPick={pickDomain}
         />
       )}
-      {domain === null && res !== null && res.total > 0 && !error && (
+      {domain === null && res !== null && current && res.total > 0 && !error && (
         <h3 className="browse-heading browse-heading-rows">
           {q || source !== null ? "Matching items" : "All items"}
         </h3>

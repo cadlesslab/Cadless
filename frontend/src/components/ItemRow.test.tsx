@@ -31,6 +31,16 @@ describe("ItemRow", () => {
     expect(screen.getByText("bracket · CC-BY-4.0")).toBeInTheDocument();
   });
 
+  it("reads its meta line out as the row's description", () => {
+    // The title is the button's whole name, so without this a screen reader
+    // never hears the line that says where an item came from.
+    render(row());
+
+    expect(screen.getByRole("button", { name: "L-Bracket" })).toHaveAccessibleDescription(
+      "bracket · CC-BY-4.0",
+    );
+  });
+
   it("runs an action without opening the row", () => {
     // An action nested inside the open button would be a button in a button:
     // a click on Customize would open the item as well, and a screen reader

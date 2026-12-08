@@ -14,7 +14,7 @@
  * the same picture the same way and has to fail the same way when it does not
  * arrive.
  */
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 /** One chip's — or one facet row's — worth of filter.
  *
@@ -46,13 +46,30 @@ export function Chips({
   onPick: (key: string | null) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const cut = expanded || collapseAfter === undefined ? facets.length : collapseAfter;
+  // Where focus goes once a fold or unfold has rendered. The button pressed for
+  // either one is gone afterwards, and focus left with it would fall back to the
+  // top of the document — a keyboard would start over from there.
+  const chips = useRef(new Map<string, HTMLButtonElement | null>());
+  const more = useRef<HTMLButtonElement>(null);
+  const focusAfter = useRef<(() => HTMLButtonElement | null | undefined) | null>(null);
+  useEffect(() => {
+    const target = focusAfter.current;
+    if (target === null) return;
+    focusAfter.current = null;
+    target()?.focus();
+  });
+  const foldable = collapseAfter !== undefined && facets.length > collapseAfter;
+  const cut = expanded || !foldable ? facets.length : collapseAfter;
   // The chosen chip stays in view past the cut: hiding the one filter that is
   // narrowing the list would leave a short list with nothing saying why.
   const shown = facets.filter((f, i) => i < cut || f.key === active);
   const hidden = facets.length - shown.length;
   return (
-    <div className="chips" role="group" aria-label={allLabel}>
+    <div
+      className={`chips${expanded && foldable ? " chips-expanded" : ""}`}
+      role="group"
+      aria-label={allLabel}
+    >
       <button
         className={`chip ${active === null ? "on" : ""}`}
         aria-pressed={active === null}
@@ -63,8 +80,12 @@ export function Chips({
       {shown.map((f) => (
         <button
           key={f.key}
+          ref={(el) => chips.current.set(f.key, el)}
           className={`chip ${active === f.key ? "on" : ""}`}
           aria-pressed={active === f.key}
+          // Named outright where there is a count: a browser joins an inline
+          // span to the text before it, and would read "gear" and "9" as "gear9".
+          aria-label={f.count === undefined ? undefined : `${f.label} (${f.count})`}
           onClick={() => onPick(active === f.key ? null : f.key)}
         >
           {f.label}
@@ -72,8 +93,27 @@ export function Chips({
         </button>
       ))}
       {hidden > 0 && (
-        <button className="chip chip-more" onClick={() => setExpanded(true)}>
+        <button
+          ref={more}
+          className="chip chip-more"
+          onClick={() => {
+            const first = facets.find((f) => !shown.includes(f))?.key;
+            focusAfter.current = () => (first === undefined ? null : chips.current.get(first));
+            setExpanded(true);
+          }}
+        >
           + {hidden} more
+        </button>
+      )}
+      {expanded && foldable && (
+        <button
+          className="chip chip-more"
+          onClick={() => {
+            focusAfter.current = () => more.current;
+            setExpanded(false);
+          }}
+        >
+          Show fewer
         </button>
       )}
     </div>

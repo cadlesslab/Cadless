@@ -13,8 +13,8 @@ describe("FacetList", () => {
     render(<FacetList label="Browse by domain" facets={DOMAINS} onPick={() => {}} />);
 
     const list = screen.getByRole("list", { name: "Browse by domain" });
-    expect(within(list).getByRole("button", { name: "Mechanical 52" })).toBeInTheDocument();
-    expect(within(list).getByRole("button", { name: "Furniture 19" })).toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "Mechanical (52)" })).toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "Furniture (19)" })).toBeInTheDocument();
     expect(screen.getByText("Browse by domain")).toBeInTheDocument();
   });
 
@@ -22,7 +22,7 @@ describe("FacetList", () => {
     const onPick = vi.fn();
     render(<FacetList label="Browse by domain" facets={DOMAINS} onPick={onPick} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Furniture 19" }));
+    fireEvent.click(screen.getByRole("button", { name: "Furniture (19)" }));
 
     expect(onPick).toHaveBeenCalledWith("furniture");
   });
@@ -40,6 +40,23 @@ describe("FacetList", () => {
 
     expect(screen.queryByRole("button", { name: /Kitchen/ })).toBeNull();
     expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("names a row with its count apart from the label", () => {
+    render(<FacetList label="Browse by domain" facets={DOMAINS} onPick={() => {}} />);
+
+    expect(screen.getByText("Mechanical").closest("button")).toHaveAttribute(
+      "aria-label",
+      "Mechanical (52)",
+    );
+  });
+
+  it("stays a list to a screen reader with its bullets styled away", () => {
+    // Safari drops the list role from a list with no bullets, and the list's
+    // name goes with it.
+    render(<FacetList label="Browse by domain" facets={DOMAINS} onPick={() => {}} />);
+
+    expect(document.querySelector(".facet-list ul")).toHaveAttribute("role", "list");
   });
 
   it("shows no number for a facet nobody counted", () => {
