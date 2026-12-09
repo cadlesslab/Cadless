@@ -306,7 +306,7 @@ Two things follow from this that are worth knowing before you rely on them:
 - **`/catalog/origins` answers the keys and labels**, and `/catalog/origins/
   {kind}` answers which items are already held from one of them. The frontend
   reads both rather than keeping its own table, so a registered origin is
-  spelled correctly on a card without this tree being edited.
+  spelled correctly wherever an item shows it, without this tree being edited.
 
 **What you remember about a project.** `Store.record_plugin_data(project_id,
 plugin, data)` and `Store.plugin_data(project_id, plugin)` are a slot per build

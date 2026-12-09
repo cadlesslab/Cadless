@@ -15,6 +15,7 @@ from cadless.config import Settings
 from cadless.solid_bytes import decode, encode
 from cadless.staging import open_run
 from cadless.worker import build_items_locally
+from tests.measuring import measures
 from worker import service
 
 #: Two leaf keys; the worker only names leaves by them.
@@ -65,6 +66,7 @@ def _run(staging, solids, **body):
     return reply, run_dir
 
 
+@measures
 def test_a_stored_leaf_and_one_to_build_are_put_together(staging):
     reply, run_dir = _run(staging, [_stored(), _to_build()])
 
@@ -81,6 +83,7 @@ def test_a_stored_leaf_and_one_to_build_are_put_together(staging):
     assert decode((run_dir / "leaf_1.brep").read_bytes()).volume == pytest.approx(4.0)
 
 
+@measures
 def test_a_closure_whose_leaves_are_all_stored_starts_no_leaf_child(staging, monkeypatch):
     def refused(*args, **kwargs):
         raise AssertionError("a leaf was built for a closure the store holds whole")

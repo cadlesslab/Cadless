@@ -145,6 +145,24 @@ class CatalogStep(BaseModel):
         return artifacts
 
     @model_validator(mode="after")
+    def _a_file_per_part_in_every_format(self) -> CatalogStep:
+        """Refuse a step whose part formats hold files for unequal numbers of parts.
+
+        A format with fewer files than another is missing a part, and whatever
+        reads it would take part of the model for all of it. Refused wherever a
+        manifest is read, a package's too though an import replaces its files, so
+        whoever made it is told which format is short.
+        """
+        counts = self._part_files()
+        if len(set(counts.values())) > 1:
+            held = ", ".join(f"{kind} {count}" for kind, count in sorted(counts.items()))
+            raise ValueError(
+                f"the step's formats hold files for unequal numbers of parts ({held}): "
+                "each part format holds one file per part"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _names_its_parts(self) -> CatalogStep:
         """Refuse names that are not one per part, each a name a reader can read.
 
@@ -163,8 +181,8 @@ class CatalogStep(BaseModel):
                     "or holds a control, line separator, bidi embedding, override or isolate, "
                     "tag or lone surrogate"
                 )
-        files = [len(keys) for kind, keys in self.artifact_parts().items() if kind in PART_KINDS]
-        held = max(files, default=0)
+        # Every part format holds the same count, refused above otherwise.
+        held = max(self._part_files().values(), default=0)
         if held > MAX_PARTS:
             raise ValueError(
                 f"the step's files hold {held} parts, more than the {MAX_PARTS} "
@@ -175,6 +193,12 @@ class CatalogStep(BaseModel):
                 f"`parts` gives {len(self.parts)} names, but the step's files hold {held} parts"
             )
         return self
+
+    def _part_files(self) -> dict[str, int]:
+        """How many files each part format holds."""
+        return {
+            kind: len(keys) for kind, keys in self.artifact_parts().items() if kind in PART_KINDS
+        }
 
     def artifact_parts(self) -> dict[str, list[str]]:
         """Each kind's artifact keys, in part order."""
@@ -280,7 +304,8 @@ def load_manifest(house_dir: Path) -> CatalogManifest:
     ``domain`` must be registered in the domain registry; every referenced
     ``code`` file must exist; every ``code``, artifact and ``thumbnail`` path
     must stay inside ``house_dir``, which itself must not be a symlink; every
-    artifact key must pass ``CatalogStep``'s key check; a step's ``parts``, if
+    artifact key must pass ``CatalogStep``'s key check; every part format a step
+    carries must hold as many files as the others; a step's ``parts``, if
     given, must name each of its parts once; and a step's motion, where its file
     is there, must be one the viewport plays over that step's parts. Raises
     ``ValueError`` otherwise.

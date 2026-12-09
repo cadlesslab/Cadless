@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "../api";
@@ -92,14 +92,248 @@ afterEach(() => {
 });
 
 describe("CatalogPanel", () => {
-  it("renders a card per item with thumbnail and metadata", async () => {
+  it("lists every item as a row, with its domain on the landing", async () => {
     renderWithProviders(<CatalogPanel />);
-    expect(await screen.findByRole("button", { name: "House One" })).toBeInTheDocument();
+    const house = await screen.findByRole("button", { name: "House One" });
     expect(screen.getByRole("button", { name: "Flanged Shaft" })).toBeInTheDocument();
     // the baked thumbnail is shown; items without one get a placeholder
-    const img = document.querySelector(".item-thumb img");
+    const img = document.querySelector(".item-row .item-thumb img");
     expect(img).toHaveAttribute("src", expect.stringContaining("/versions/100/artifacts/thumbnail"));
-    expect(screen.getByText("Cosy bungalow.")).toBeInTheDocument();
+    // Across every domain, a row says which one it is in.
+    expect(house.closest(".item-row")).toHaveTextContent("House · bungalow · 16 steps");
+  });
+
+  it("lists the domains with their counts as the place to start", async () => {
+    renderWithProviders(<CatalogPanel />);
+    const list = await screen.findByRole("list", { name: "Browse by domain" });
+    expect(within(list).getByRole("button", { name: "House (1)" })).toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "Mechanical (1)" })).toBeInTheDocument();
+  });
+
+  it("lists the domains that hold the most first", async () => {
+    fetchCatalog.mockResolvedValue({
+      ...RESPONSE,
+      domains: [
+        { key: "house", label: "House", count: 1 },
+        { key: "mechanical", label: "Mechanical", count: 18 },
+      ],
+    });
+    renderWithProviders(<CatalogPanel />);
+    const list = await screen.findByRole("list", { name: "Browse by domain" });
+    expect(within(list).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Mechanical18",
+      "House1",
+    ]);
+  });
+
+  it("keeps the category chips for inside a domain, off the landing", async () => {
+    // Every category of every domain above the list is the wall of chips that
+    // pushed the items off the first screen.
+    renderWithProviders(<CatalogPanel />);
+    await screen.findByRole("list", { name: "Browse by domain" });
+    expect(screen.queryByRole("group", { name: "All categories" })).toBeNull();
+  });
+
+  it("offers no domain list when the catalog holds one domain", async () => {
+    // A list with one row in it narrows nothing.
+    fetchCatalog.mockResolvedValue({
+      ...RESPONSE,
+      domains: [{ key: "house", label: "House", count: 2 }],
+    });
+    renderWithProviders(<CatalogPanel />);
+    await screen.findByRole("button", { name: "House One" });
+    expect(screen.queryByRole("list", { name: "Browse by domain" })).toBeNull();
+  });
+
+  it("steps into a domain: fetches it and shows its categories with counts", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Mechanical (1)" }));
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.objectContaining({ domain: "mechanical" }),
+      ),
+    );
+    expect(await screen.findByRole("heading", { name: "Mechanical" })).toBeInTheDocument();
+    const chips = screen.getByRole("group", { name: "All categories" });
+    expect(within(chips).getByRole("button", { name: "bungalow (1)" })).toBeInTheDocument();
+    // Inside a domain the domain list has done its job.
+    expect(screen.queryByRole("list", { name: "Browse by domain" })).toBeNull();
+  });
+
+  it("leaves the domain off a row inside it, where every row would say the same", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("heading", { name: "House" });
+    const row = screen.getByRole("button", { name: "House One" }).closest(".item-row");
+    expect(row).toHaveTextContent("bungalow · 16 steps");
+    expect(row).not.toHaveTextContent("House ·");
+  });
+
+  it("goes back to every domain, dropping the domain and its category", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "bungalow (1)" }));
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.objectContaining({ domain: "house", category: "bungalow" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "All domains" }));
+
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ domain: expect.anything() }),
+      ),
+    );
+    expect(fetchCatalog).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ category: expect.anything() }),
+    );
+    expect(await screen.findByRole("list", { name: "Browse by domain" })).toBeInTheDocument();
+  });
+
+  it("hides the domain counts while searching, since they count the whole catalog", async () => {
+    // The counts ignore the search text, so beside a search they would promise
+    // items the search has already ruled out.
+    renderWithProviders(<CatalogPanel />);
+    await screen.findByRole("button", { name: "House (1)" });
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search catalog" }), {
+      target: { value: "shaft" },
+    });
+    expect(await screen.findByRole("button", { name: "House" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "House (1)" })).toBeNull();
+  });
+
+  it("hides the category counts while searching inside a domain", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("button", { name: "bungalow (1)" });
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search catalog" }), {
+      target: { value: "cosy" },
+    });
+    expect(await screen.findByRole("button", { name: "bungalow" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "bungalow (1)" })).toBeNull();
+  });
+
+  it("hides the domain counts while narrowed by source, which they do not follow", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Filter by source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Depot (1)" }));
+    expect(await screen.findByRole("button", { name: "Mechanical" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mechanical (1)" })).toBeNull();
+  });
+
+  it("draws a domain from its own answer, not from the level it came from", async () => {
+    // Until the domain's answer lands, what is on screen is the landing's: its
+    // rows are other domains' items and its chips are every domain's
+    // categories. Picking one of those chips would narrow the domain to a
+    // category it does not have.
+    renderWithProviders(<CatalogPanel />);
+    await screen.findByRole("button", { name: "House One" });
+    fetchCatalog.mockReturnValueOnce(new Promise(() => {}));
+
+    fireEvent.click(screen.getByRole("button", { name: "Mechanical (1)" }));
+
+    expect(await screen.findByRole("heading", { name: "Mechanical" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "All categories" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "House One" })).toBeNull();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+  });
+
+  it("draws the landing from its own answer when stepping back out", async () => {
+    // The domain's rows under "All items" would say the catalog is that domain.
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("heading", { name: "House" });
+    fetchCatalog.mockReturnValueOnce(new Promise(() => {}));
+
+    fireEvent.click(screen.getByRole("button", { name: "All domains" }));
+
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "All items" })).toBeNull();
+  });
+
+  it("puts focus on the domain's heading when stepping in", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+
+    expect(await screen.findByRole("heading", { name: "House" })).toHaveFocus();
+  });
+
+  it("puts focus back on the domain's row when stepping out", async () => {
+    // The button pressed is gone once pressed; left alone, focus would fall to
+    // the top of the document and a keyboard would start over.
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("heading", { name: "House" });
+
+    fireEvent.click(screen.getByRole("button", { name: "All domains" }));
+
+    expect(await screen.findByRole("button", { name: "House (1)" })).toHaveFocus();
+  });
+
+  it("goes back to every domain when the one open has emptied", async () => {
+    // Its last item removed, the domain is no longer in the catalog at all, and
+    // staying would leave a heading over nothing.
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Mechanical (1)" }));
+    await screen.findByRole("heading", { name: "Mechanical" });
+    fetchCatalog.mockResolvedValue({
+      ...RESPONSE,
+      items: [ITEMS[0]],
+      total: 1,
+      domains: [{ key: "house", label: "House", count: 1 }],
+    });
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search catalog" }), {
+      target: { value: "x" },
+    });
+
+    // On the landing again: nothing left to step back out of.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "All domains" })).toBeNull());
+  });
+
+  it("hides a domain's size while a category narrows it", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    expect(await screen.findByText("1 item")).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "bungalow (1)" }));
+
+    await waitFor(() => expect(screen.queryByText("1 item")).toBeNull());
+  });
+
+  it("says how many it searches only while that number is the list's", async () => {
+    renderWithProviders(<CatalogPanel />);
+    const box = await screen.findByRole("searchbox", { name: "Search catalog" });
+    await waitFor(() => expect(box).toHaveAttribute("placeholder", "Search 2 items"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter by source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Depot (1)" }));
+
+    await waitFor(() => expect(box).toHaveAttribute("placeholder", "Search catalog…"));
+  });
+
+  it("says one item, not one items", async () => {
+    fetchCatalog.mockResolvedValue({
+      ...RESPONSE,
+      items: [ITEMS[0]],
+      total: 1,
+      domains: [{ key: "house", label: "House", count: 1 }],
+    });
+    renderWithProviders(<CatalogPanel />);
+    const box = await screen.findByRole("searchbox", { name: "Search catalog" });
+
+    await waitFor(() => expect(box).toHaveAttribute("placeholder", "Search 1 item"));
+  });
+
+  it("marks the row of the item that is open", async () => {
+    renderWithProviders(<CatalogPanel />, { activeProjectId: 21 });
+    expect(await screen.findByRole("button", { name: "Flanged Shaft" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "House One" })).not.toHaveAttribute("aria-current");
   });
 
   it("says so when the listing is names only", async () => {
@@ -128,36 +362,24 @@ describe("CatalogPanel", () => {
     );
   });
 
-  it("filters by domain via the facet chips", async () => {
+  it("narrows a domain by category with the chips", async () => {
     renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /House \(1\)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "bungalow (1)" }));
     await waitFor(() =>
       expect(fetchCatalog).toHaveBeenLastCalledWith(
-        expect.objectContaining({ domain: "house" }),
-      ),
-    );
-    // toggling back to All drops the filter
-    fireEvent.click(screen.getByRole("button", { name: /All domains/ }));
-    await waitFor(() =>
-      expect(fetchCatalog).toHaveBeenLastCalledWith(
-        expect.not.objectContaining({ domain: expect.anything() }),
+        expect.objectContaining({ domain: "house", category: "bungalow" }),
       ),
     );
   });
 
-  it("filters by category via the facet chips", async () => {
+  it("filters by where an item came from, behind the filter button", async () => {
     renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /bungalow \(1\)/ }));
-    await waitFor(() =>
-      expect(fetchCatalog).toHaveBeenLastCalledWith(
-        expect.objectContaining({ category: "bungalow" }),
-      ),
-    );
-  });
+    await screen.findByRole("button", { name: "House One" });
+    expect(screen.queryByRole("group", { name: "All sources" })).toBeNull();
 
-  it("filters by where an item came from via the facet chips", async () => {
-    renderWithProviders(<CatalogPanel />);
-    fireEvent.click(await screen.findByRole("button", { name: /Depot \(1\)/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Filter by source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Depot (1)" }));
     await waitFor(() =>
       expect(fetchCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ source: "depot" })),
     );
@@ -169,8 +391,62 @@ describe("CatalogPanel", () => {
     );
   });
 
-  it("offers no source chips when everything came from the same place", async () => {
-    // A row with one chip in it filters nothing. The domain chips already work
+  it("takes the counts off the source chips wherever they would be wrong", async () => {
+    // The server counts sources over the whole catalog, whatever is searched or
+    // chosen, so inside a domain "Depot 1" would promise an item the domain may
+    // not hold.
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("heading", { name: "House" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter by source" }));
+
+    expect(screen.getByRole("button", { name: "Depot" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Depot (1)" })).toBeNull();
+  });
+
+  it("keeps a chosen source in view and clearable after its last item goes", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Filter by source" }));
+    fetchCatalog.mockResolvedValue({
+      ...RESPONSE,
+      items: [],
+      total: 0,
+      sources: [{ key: "local", label: "Local", count: 1 }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Depot (1)" }));
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ source: "depot" })),
+    );
+
+    expect(await screen.findByRole("group", { name: "All sources" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "All sources" }));
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ source: expect.anything() }),
+      ),
+    );
+  });
+
+  it("clears a chosen source from the filter button", async () => {
+    // With a source chosen its chips stay in view, so the button has nothing
+    // left to fold; it takes the filter off instead.
+    renderWithProviders(<CatalogPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Filter by source" }));
+    fireEvent.click(screen.getByRole("button", { name: "Depot (1)" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Clear the source filter" }));
+
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ source: expect.anything() }),
+      ),
+    );
+    expect(screen.queryByRole("group", { name: "All sources" })).toBeNull();
+  });
+
+  it("offers no source filter when everything came from the same place", async () => {
+    // A row with one chip in it filters nothing. The domain list already works
     // this way; the alternative is a control that is always there and never
     // does anything, on the catalog most people have.
     fetchCatalog.mockResolvedValueOnce({
@@ -179,17 +455,19 @@ describe("CatalogPanel", () => {
     });
     renderWithProviders(<CatalogPanel />);
     await screen.findByRole("button", { name: "House One" });
-    expect(screen.queryByRole("group", { name: /sources/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Filter by source" })).toBeNull();
   });
 
-  it("marks the card of an item that arrived from a registered origin", async () => {
+  it("marks the row of an item that arrived from a registered origin", async () => {
     renderWithProviders(<CatalogPanel />);
     const card = (await screen.findByRole("button", { name: "Flanged Shaft" })).closest(
-      ".item-card",
+      ".item-row",
     );
     expect(card).toHaveTextContent("Depot");
-    // Where most items came from is not worth saying on every card.
-    const local = screen.getByRole("button", { name: "House One" }).closest(".item-card");
+    // Kept whole however narrow the rail: it is the part worth noticing.
+    expect(screen.getByText(/Depot/).closest(".item-row-marks")).not.toBeNull();
+    // Where most items came from is not worth saying on every row.
+    const local = screen.getByRole("button", { name: "House One" }).closest(".item-row");
     expect(local).not.toHaveTextContent("Local");
   });
 
@@ -212,7 +490,7 @@ describe("CatalogPanel", () => {
     });
     renderWithProviders(<CatalogPanel />);
     const card = (await screen.findByRole("button", { name: "From A Depot" })).closest(
-      ".item-card",
+      ".item-row",
     );
     expect(card).toHaveTextContent("The Depot");
   });
@@ -224,14 +502,14 @@ describe("CatalogPanel", () => {
     vi.mocked(api.fetchCatalogOrigins).mockRejectedValueOnce(new Error("offline"));
     renderWithProviders(<CatalogPanel />);
     const card = (await screen.findByRole("button", { name: "Flanged Shaft" })).closest(
-      ".item-card",
+      ".item-row",
     );
     expect(card).not.toHaveTextContent("Depot");
     // And the listing itself is unaffected — this failure is not that one.
     expect(screen.getByRole("button", { name: "House One" })).toBeInTheDocument();
   });
 
-  it("opens a project when a card is clicked", async () => {
+  it("opens a project when a row is clicked", async () => {
     const { store } = renderWithProviders(<CatalogPanel />);
     fireEvent.click(await screen.findByRole("button", { name: "House One" }));
     expect(store.get().activeProjectId).toBe(11);
@@ -264,16 +542,49 @@ describe("CatalogPanel", () => {
     expect(screen.getByRole("button", { name: "House One" })).toBeInTheDocument();
   });
 
+  it("pages from the query on screen, not from a search still being typed", async () => {
+    fetchCatalog.mockResolvedValueOnce({ ...RESPONSE, items: [ITEMS[0]], total: 3 });
+    fetchCatalog.mockResolvedValueOnce({ ...RESPONSE, items: [ITEMS[1]], total: 3, offset: 1 });
+    renderWithProviders(<CatalogPanel />);
+    await screen.findByRole("button", { name: "House One" });
+
+    // Typed, and not yet asked for: the search waits for the typing to stop.
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search catalog" }), {
+      target: { value: "zil" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenCalledWith(expect.objectContaining({ offset: 1 })),
+    );
+    expect(fetchCatalog).not.toHaveBeenCalledWith(expect.objectContaining({ q: "zil", offset: 1 }));
+  });
+
+  it("pages inside a domain with that domain", async () => {
+    renderWithProviders(<CatalogPanel />);
+    fetchCatalog.mockResolvedValue({ ...RESPONSE, items: [ITEMS[0]], total: 3 });
+    fireEvent.click(await screen.findByRole("button", { name: "House (1)" }));
+    await screen.findByRole("heading", { name: "House" });
+    fetchCatalog.mockResolvedValueOnce({ ...RESPONSE, items: [ITEMS[1]], total: 3, offset: 1 });
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(fetchCatalog).toHaveBeenLastCalledWith(
+        expect.objectContaining({ domain: "house", offset: 1 }),
+      ),
+    );
+  });
+
   it("marks an unverified preview and offers no copy of it, while still offering its removal", async () => {
     const OLD = { ...RECEIVED, house_id: "old-1", name: "Old Kit", unverified: true };
     fetchCatalog.mockResolvedValue({ ...RESPONSE, items: [ITEMS[0], OLD] });
     renderWithProviders(<CatalogPanel />);
 
-    const card = (await screen.findByRole("button", { name: "Old Kit" })).closest(".item-card");
+    const card = (await screen.findByRole("button", { name: "Old Kit" })).closest(".item-row");
     expect(card).toHaveTextContent("Unverified");
+    expect(screen.getByText(/Unverified/).closest(".item-row-marks")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Customize Old Kit" })).toBeNull();
     expect(screen.getByRole("button", { name: "Remove Old Kit" })).toBeInTheDocument();
-    const verified = screen.getByRole("button", { name: "House One" }).closest(".item-card");
+    const verified = screen.getByRole("button", { name: "House One" }).closest(".item-row");
     expect(verified).not.toHaveTextContent("Unverified");
     expect(screen.getByRole("button", { name: "Customize House One" })).toBeInTheDocument();
   });

@@ -23,7 +23,7 @@ from cadless.catalog.loader import (
     list_state,
     load_house,
 )
-from cadless.catalog.manifest import discover_houses
+from cadless.catalog.manifest import discover_houses, load_manifest
 from cadless.config import settings
 from cadless.store import Store
 
@@ -81,8 +81,22 @@ async def _run_load(
     # into the api container is observable instead of anecdotal.
     total = time.perf_counter()
     loaded = 0
+    refused = 0
     for hid in houses:
         started = time.perf_counter()
+        # A manifest refused costs only its own item: an item can arrive from
+        # outside, and the rest of the catalog must still load. Read here first
+        # because a refusal is raised before anything is written, so the item is
+        # neither loaded nor cleared. Any failure past it stops the run as it
+        # always has: under `reload` an item is cleared before it is loaded
+        # again, so carrying on past a failure every item meets -- a full disk,
+        # a ledger it cannot lock -- would clear the whole catalog.
+        try:
+            await asyncio.to_thread(load_manifest, Path(catalog_dir) / hid)
+        except (ValueError, OSError, RecursionError) as exc:
+            refused += 1
+            print(f"{hid}: refused: {exc}")
+            continue
         pid = await load_house(store, ledger, Path(catalog_dir) / hid, reload=reload)
         elapsed = time.perf_counter() - started
         if pid:
@@ -90,8 +104,11 @@ async def _run_load(
             print(f"{hid}: loaded pid={pid} ({elapsed:.2f}s)")
         else:
             print(f"{hid}: already loaded (skipped)")
-    print(f"total: {loaded}/{len(houses)} item(s) loaded in {time.perf_counter() - total:.2f}s")
-    return 0
+    print(
+        f"total: {loaded}/{len(houses)} item(s) loaded, {refused} refused,"
+        f" in {time.perf_counter() - total:.2f}s"
+    )
+    return 1 if refused else 0
 
 
 async def _run_clear(args: argparse.Namespace, store: Store, ledger: Ledger) -> int:

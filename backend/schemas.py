@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from cadless.artifact_kinds import parts_held
 from cadless.assembly_tree import unnamed
 from cadless.exporters import EXPORTERS
 from cadless.llm.types import ContentBlock
@@ -163,6 +164,10 @@ class VersionOut(BaseModel):
     built_as_assembly: bool = False
     artifacts: list[ArtifactOut] = []
     parts: list[PartOut] = []
+    # How many parts the model is in, counted from its build's names and every
+    # part kind's files. ``parts`` lists only the parts some file is kept for,
+    # so it cannot count a part its build named that no file holds.
+    parts_held: int = 0
     # Set on a version of an item imported before imports were rebuilt: its
     # files are the package's own and are served only from the preview route.
     # Its volume and box are then the package's claims, and are not sent as if
@@ -191,5 +196,6 @@ class VersionOut(BaseModel):
             built_as_assembly=v.built_as_assembly,
             artifacts=[ArtifactOut.of(a) for a in (artifacts or [])],
             parts=_parts_of(v, artifacts or []),
+            parts_held=parts_held(v.parts, [a.kind for a in artifacts or []]),
             unverified=unverified,
         )

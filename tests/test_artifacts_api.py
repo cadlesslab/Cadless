@@ -234,6 +234,18 @@ def test_several_files_of_a_model_held_in_more_parts_than_that_are_not_named_as_
     )
 
 
+def test_a_version_counts_the_parts_its_build_named_where_its_files_fall_short(client, store):
+    vid = _seed_stl_files(store, stl=2, names=["base", "lid", "hinge"])
+
+    assert client.get(f"/versions/{vid}").json()["parts_held"] == 3
+
+
+def test_a_version_counts_the_parts_of_the_kind_with_the_most_files(client, store):
+    vid = _seed_stl_files(store, glb_parts=3)
+
+    assert client.get(f"/versions/{vid}").json()["parts_held"] == 3
+
+
 def test_a_model_its_record_names_in_parts_with_no_file_of_a_kind_has_none_to_serve(client, store):
     vid = _seed_stl_files(store, stl=0, names=["base", "lid"])
 

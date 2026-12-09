@@ -10,7 +10,7 @@ this panel its details, not its contents.
 Discovery (#21): ``q`` searches name/tags/description case-insensitively,
 ``domain``/``category`` filter exactly, and ``limit``/``offset`` paginate the
 flat, deterministically ordered item list (registry domain order, then name).
-``domains``/``categories`` facets drive the UI's filter chips — domain counts
+``domains``/``categories`` facets drive the UI's filters — domain counts
 are global while category counts follow the active domain filter. The legacy
 ``groups`` view (asserted by the #20 acceptance tests and pre-#21 clients) is
 kept, grouping exactly the returned page.

@@ -46,6 +46,15 @@ def test_on_a_curved_part_the_first_level_keeps_at_most_a_quarter_of_the_triangl
     assert coarse["triangles"] * 4 <= fine["triangles"]
 
 
+@pytest.mark.parametrize("name", _CURVED)
+def test_on_a_curved_part_the_second_level_holds_fewer_triangles_than_the_first(name, tmp_path):
+    # Strictly: test_no_level_holds_more_triangles_or_bytes_than_the_one_finer_than_it
+    # passes a second level that is only a copy of the first.
+    _, first, second = _levels(_parts()[name], tmp_path)
+
+    assert second["triangles"] < first["triangles"]
+
+
 def test_each_level_is_counted_from_the_file_written(tmp_path):
     from cadless.exporters import glb_triangles
 

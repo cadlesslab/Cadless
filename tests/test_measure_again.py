@@ -20,13 +20,7 @@ from cadless.config import Settings
 from cadless.solid_bytes import encode, encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
-
-#: For a test that starts a measurement. A measurement holds itself to a limit
-#: set from the memory it holds, which it reads from /proc; where there is none
-#: it refuses every request, as it is meant to, so there is nothing to measure.
-_measures = pytest.mark.skipif(
-    sys.platform != "linux", reason="a measurement's memory limit is read from /proc"
-)
+from tests.measuring import measures
 
 
 @pytest.fixture
@@ -92,7 +86,7 @@ def _stl_bounds(path: Path) -> list[float]:
     return [*points.min(axis=0).tolist(), *points.max(axis=0).tolist()]
 
 
-@_measures
+@measures
 def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
     # The order is the certificate's: it says what is checked, never what holds.
     reply = _measure(staging, **_overlapping(), check={"order": [0, 1]})
@@ -104,7 +98,7 @@ def test_solids_declared_clear_are_measured_with_the_overlap_they_have(staging):
     assert result["assembly"]["declared"]["outcome"] == "blocked"
 
 
-@_measures
+@measures
 def test_a_measurement_leaves_its_solids_soundness_unread(staging):
     # Its solids were read back already, held to that test: the kernel's
     # checker is not run on them again for a reading no measurement uses.
@@ -114,7 +108,7 @@ def test_a_measurement_leaves_its_solids_soundness_unread(staging):
     assert result["valid"] is None
 
 
-@_measures
+@measures
 def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging):
     # The solids arrive in millimetres; a build authored at ten to the
     # millimetre reports its overlaps in its own units, and so does this.
@@ -134,7 +128,7 @@ def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging
     )
 
 
-@_measures
+@measures
 def test_the_files_written_are_of_the_solids_measured(staging):
     reply = _measure(staging, **_overlapping(), kinds=["stl"])
 
@@ -157,7 +151,7 @@ def test_the_files_written_are_of_the_solids_measured(staging):
         ] == pytest.approx(size, abs=1e-3)
 
 
-@_measures
+@measures
 def test_each_part_keeps_the_name_it_was_sent_with(staging):
     result = _measure(staging, **_overlapping(), kinds=["stl"]).json()
 
@@ -247,7 +241,7 @@ result.color = Color(0.2, 0.4, 0.9, 1)
 
 
 @pytest.mark.parametrize("script", [_CAR, _BRICK], ids=["car", "brick"])
-@_measures
+@measures
 def test_a_kit_measured_again_has_the_build_s_names_groups_and_colours(staging, built, script):
     measured = _measure(staging, **_kit_of(script)).json()
 
@@ -263,7 +257,7 @@ result = Box(1, 2, 3)
 
 
 @pytest.mark.parametrize("script", [_BOX, _BRICK], ids=["unnamed", "named"])
-@_measures
+@measures
 def test_a_build_of_one_solid_measured_again_writes_the_build_s_nodes_and_products(
     staging, built, script
 ):
@@ -282,7 +276,7 @@ def _products(step: str) -> list[str]:
     return re.findall(r"PRODUCT\('([^']*)'", Path(step).read_text())
 
 
-@_measures
+@measures
 def test_a_kit_measured_again_writes_the_build_s_groups(staging, built):
     # A part's groups are not among what is reported of it: they are seen in
     # the whole assembly file, one node each, the two axles two all the same.
@@ -300,7 +294,7 @@ def _node_names(glb: str) -> list[str]:
     return [node.get("name", "") for node in json.loads(data[20 : 20 + length])["nodes"]]
 
 
-@_measures
+@measures
 def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, built):
     measured = _measure(staging, **_kit_of(_CAR)).json()
 
@@ -309,7 +303,7 @@ def test_a_kit_measured_again_writes_the_solid_its_parts_share_once(staging, bui
     assert again <= Path(built(_CAR).assembly_glb_path).stat().st_size
 
 
-@_measures
+@measures
 def test_a_volume_measured_again_is_the_build_s_to_a_millionth(staging, built):
     # The kit is in millimetres and the volume reported is in the build's units:
     # what is divided by the scale cubed is held to the same tolerance. The kit
@@ -326,7 +320,7 @@ def test_a_build_s_volume_is_every_part_s(built, script):
 
 
 @pytest.mark.parametrize("script", [_CAR, _DEEP_CAR], ids=["groups", "groups-in-groups"])
-@_measures
+@measures
 def test_a_volume_measured_again_is_every_part_s(staging, script):
     measured = _measure(staging, **_kit_of(script), kinds=["step"]).json()
 
@@ -374,7 +368,7 @@ result = Compound(children=[box, Compound(children=[inner])])
 """
 
 
-@_measures
+@measures
 def test_a_build_holding_a_closed_shell_measures_again_as_it_built(staging, built):
     measured = _measure(staging, **_kit_of(_SHELL_BESIDE), kinds=["step"]).json()
 
@@ -402,7 +396,7 @@ def test_a_list_longer_than_a_build_s_is_refused_in_one_error(staging):
     assert [error["loc"] for error in reply.json()["detail"]] == [["body", "parts", 0, "location"]]
 
 
-@_measures
+@measures
 def test_bytes_that_are_no_solid_are_refused(staging):
     result = _measure(staging, **_bytes_as("base", b"not a solid")).json()
 
@@ -431,7 +425,7 @@ def _inside_out_box():
 
 
 @pytest.mark.parametrize("made", [_open_box, _inside_out_box], ids=["open", "inside-out"])
-@_measures
+@measures
 def test_a_solid_that_is_not_closed_and_valid_is_refused(staging, made):
     result = _measure(staging, **_sent(("base", _BASE), ("lid", made()))).json()
 
@@ -450,7 +444,7 @@ def test_a_build_of_a_solid_with_a_face_missing_reports_it_as_built():
     assert res.manifold is False
 
 
-@_measures
+@measures
 def test_bytes_of_no_shape_at_all_are_refused(staging):
     # The kernel reads them without complaint, and would crash on the shape it
     # gives back: through the route, so a crash is a failed answer, not this run.
@@ -466,7 +460,7 @@ def test_bytes_of_no_shape_at_all_are_refused(staging):
     assert not result["ok"] and "nothing was read" in result["error"]
 
 
-@_measures
+@measures
 def test_a_worker_named_in_the_worker_s_own_settings_does_not_stop_a_measurement(
     staging, monkeypatch
 ):
@@ -492,7 +486,7 @@ def test_a_measurement_is_not_made_while_a_build_is_running(staging):
     assert "another build" in reply.json()["detail"]
 
 
-@_measures
+@measures
 def test_the_measuring_child_runs_no_script(tmp_path):
     parts = tmp_path / "kit.json"
     parts.write_text(json.dumps(_overlapping()))
@@ -527,7 +521,7 @@ def _run_python(probe: str, env: dict[str, str] | None = None) -> str:
     return run.stdout
 
 
-@_measures
+@measures
 def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_within_it():
     # A count inside an entry, which no count of sections can see past, asks
     # the kernel for 1.5 GB of nodes; it makes room for them before it reads one.
@@ -572,7 +566,7 @@ def test_a_build_runs_with_no_limit_on_its_memory_but_the_container_s(tmp_path):
     assert limit == resource.getrlimit(resource.RLIMIT_DATA)[0]
 
 
-@_measures
+@measures
 def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memory(tmp_path):
     # Started under the limit, their stacks come out of the budget, one per
     # processor: a machine of many would have nothing left to measure with. The
@@ -606,7 +600,7 @@ def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memo
     assert int(after) == int(at_the_limit)
 
 
-@_measures
+@measures
 def test_a_measurement_s_limit_narrows_one_already_set_and_writes_no_core():
     probe = (
         "import resource\n"
@@ -626,7 +620,7 @@ def test_a_measurement_s_limit_narrows_one_already_set_and_writes_no_core():
     assert core == [0, 0]
 
 
-@_measures
+@measures
 def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_path):
     # Each thread's work takes memory of its own: a pool sized to the whole
     # machine would ask more of the budget the more processors it has.
@@ -643,7 +637,7 @@ def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_pa
     assert _run_python(probe).split("POOL ")[1].split()[0] == "3"
 
 
-@_measures
+@measures
 @pytest.mark.skipif(
     sys.platform == "linux" and len(os.sched_getaffinity(0)) < 2,
     reason="on one processor the linear algebra starts no threads of its own to hold",
@@ -706,7 +700,7 @@ def test_where_no_processors_are_named_to_it_a_measurement_counts_the_machine_s(
     assert child._processors(str(tmp_path / "cpu.max")) == given
 
 
-@_measures
+@measures
 def test_a_check_that_needs_more_memory_than_measuring_has_is_refused_saying_so(tmp_path):
     kit = tmp_path / "kit.json"
     kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))
@@ -799,7 +793,7 @@ def test_a_length_declared_past_the_cap_is_refused_with_nothing_read(monkeypatch
     assert read == 0
 
 
-@_measures
+@measures
 def test_a_body_that_arrives_in_pieces_is_measured_whole(staging):
     # A server hands a body of any size on in pieces; the route must see them
     # all, in order, as one.
@@ -836,6 +830,7 @@ def _one_curved():
     return _sent(("solid", Cylinder(5, 20).solids()[0]))
 
 
+@measures
 def test_a_solid_measured_for_the_store_is_written_at_three_levels(staging):
     result = _measure(staging, **_one_curved(), kinds=["glb"], levels=True).json()
 
@@ -846,6 +841,7 @@ def test_a_solid_measured_for_the_store_is_written_at_three_levels(staging):
     assert result["levels"][1]["triangles"] < result["levels"][0]["triangles"]
 
 
+@measures
 def test_a_measurement_not_asked_for_levels_writes_none(staging):
     result = _measure(staging, **_one_curved(), kinds=["glb"]).json()
 
@@ -854,6 +850,7 @@ def test_a_measurement_not_asked_for_levels_writes_none(staging):
     assert not list(Path(result["glb_path"]).parent.glob("lod*.glb"))
 
 
+@measures
 def test_a_level_an_earlier_run_left_is_cleared(tmp_path):
     # The worker's service takes only an empty directory; the runner beneath it
     # writes wherever it is pointed, as a build run beside its caller does.
@@ -887,6 +884,7 @@ _NO_GLB = "levels are written beside a glb, and none is written"
     ],
     ids=["two-parts", "no-glb", "no-export-dir"],
 )
+@measures
 def test_levels_are_made_only_of_one_solid_written_as_a_glb(staging, asked, refused):
     # Refused as asked, before anything is decoded or written: not left to fail
     # later for want of the one glb the levels are cut beside.

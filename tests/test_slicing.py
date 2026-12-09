@@ -10,11 +10,14 @@ the final name unless the slicer finished.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-from cadless import printer_profile, slicing
+from cadless import config, printer_profile, slicing
 
 
 @pytest.fixture
@@ -187,15 +190,15 @@ class TestSlicing:
 
     @pytest.mark.parametrize(
         ("returncode", "said"),
-        [(-11, "crashed (SIGSEGV)"), (-9, "killed (resource limit)")],
+        [(-11, "crashed (SIGSEGV)"), (-24, "ran out of CPU time")],
         ids=["a crash", "the CPU limit"],
     )
     def test_a_slicer_a_signal_ended_is_not_said_to_have_refused_the_model(
         self, installed, monkeypatch, mesh, out, returncode, said
     ):
-        # A slicer that crashed, or ran into the CPU limit it runs under, did
-        # not refuse the model: saying so sends the user to fix a model that
-        # may be fine.
+        # A slicer that crashed, ran into the CPU limit it runs under or was
+        # killed did not refuse the model: saying so sends the user to fix a
+        # model that may be fine.
         monkeypatch.setattr(
             slicing.subprocess,
             "run",
@@ -429,6 +432,46 @@ class TestNothingHalfWrittenSurvives:
         assert not os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
 
+    def test_a_timeout_leaves_nothing_where_the_slicer_writes_before_renaming(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def die(argv, **_k):
+            with open(_output_path(argv) + ".tmp", "w") as handle:
+                handle.write("G28\nG1 X1 ; cut off here")
+            raise subprocess.TimeoutExpired("prusa-slicer", 1)
+
+        monkeypatch.setattr(slicing.subprocess, "run", die)
+
+        assert not slicing.slice_mesh(mesh, out, timeout=1).ok
+        assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
+
+    def test_a_slicer_a_signal_ended_leaves_nothing_where_it_writes_before_renaming(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def die(argv, **_k):
+            with open(_output_path(argv) + ".tmp", "w") as handle:
+                handle.write("G28\nG1 X1 ; cut off here")
+            return subprocess.CompletedProcess(argv, -signal.SIGKILL, "", "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", die)
+
+        assert not slicing.slice_mesh(mesh, out).ok
+        assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
+
+    def test_a_slicer_its_limits_cannot_be_set_on_fails_rather_than_raising(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # A process already held to a lower hard limit cannot raise it for the child.
+        def refuse(argv, **_k):
+            raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
+
+        monkeypatch.setattr(slicing.subprocess, "run", refuse)
+
+        outcome = slicing.slice_mesh(mesh, out)
+
+        assert not outcome.ok
+        assert "limits" in outcome.detail
+
     def test_a_refused_model_leaves_nothing_under_the_final_name(
         self, installed, monkeypatch, mesh, out
     ):
@@ -437,6 +480,19 @@ class TestNothingHalfWrittenSurvives:
         assert not outcome.ok
         assert not os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+    def test_what_an_earlier_slice_left_is_not_taken_for_this_one(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # A stopped slice of an earlier release left its file past the cap.
+        with open(out + slicing.PART_SUFFIX + ".tmp", "wb") as handle:
+            handle.write(bytes(200))
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("", code=1))
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert not outcome.ok
+        assert "cap" not in outcome.detail
 
     def test_a_failed_slice_does_not_disturb_the_last_good_one(
         self, installed, monkeypatch, mesh, out
@@ -455,6 +511,88 @@ class TestNothingHalfWrittenSurvives:
         assert outcome.ok, outcome.detail
         assert os.path.exists(out)
         assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+
+class TestTheGCodeCap:
+    """The slicer writes no more G-code than a cap, held while it writes."""
+
+    def test_g_code_past_the_cap_fails_names_the_cap_and_leaves_nothing(
+        self, installed, monkeypatch, mesh, out
+    ):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert not outcome.ok
+        assert "100-byte cap" in outcome.detail
+        assert "CADLESS_SLICER_MAX_BYTES" in outcome.detail
+        assert not os.path.exists(out)
+        assert not os.path.exists(out + slicing.PART_SUFFIX)
+
+    def test_g_code_of_the_cap_s_size_is_kept(self, installed, monkeypatch, mesh, out):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 100))
+
+        assert slicing.slice_mesh(mesh, out, max_bytes=100).ok
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGXFSZ"), reason="the file-size signal is POSIX's")
+    def test_a_slicer_the_file_size_signal_ended_is_past_the_cap(
+        self, installed, monkeypatch, mesh, out
+    ):
+        # Wherever it was writing: only the limit the cap sets sends that signal.
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **_k: subprocess.CompletedProcess(argv, -signal.SIGXFSZ, "", ""),
+        )
+
+        assert "100-byte cap" in slicing.slice_mesh(mesh, out, max_bytes=100).detail
+
+    def test_the_cap_is_the_setting_s_unless_one_is_given(self, installed, monkeypatch, mesh, out):
+        monkeypatch.setattr(config.settings, "slicer_max_bytes", 100)
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+
+        assert "100-byte cap" in slicing.slice_mesh(mesh, out).detail
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="the file-size limit is POSIX's")
+    @pytest.mark.parametrize(
+        "script",
+        [
+            'while [ "$1" != "--output" ]; do shift; done\nexec head -c 1000 /dev/zero > "$2.tmp"\n',
+            "import sys\n"
+            "with open(sys.argv[sys.argv.index('--output') + 1] + '.tmp', 'wb') as f:\n"
+            "    f.write(bytes(1000))\n",
+            'while [ "$1" != "--output" ]; do shift; done\n'
+            'printf G28 > "$2.tmp"\n'
+            'exec head -c 1000 /dev/zero > "$2.tmp.postprocess"\n',
+        ],
+        ids=["ended-by-the-signal", "failing-the-write", "while-post-processing"],
+    )
+    def test_the_cap_holds_while_the_slicer_writes(self, monkeypatch, mesh, out, tmp_path, script):
+        # A slicer that would write ten times the cap, where PrusaSlicer writes
+        # it, beside the path it was given until it is done: the limit it runs
+        # under stops it one byte past the cap, so no more reaches the disk, and
+        # what it wrote does not stay there. A C program ends on the limit's
+        # signal; Python ignores it, and the write fails instead.
+        slicer = tmp_path / "slicer"
+        shebang = "#!/bin/sh\n" if script.startswith("while") else f"#!{sys.executable}\n"
+        slicer.write_text(shebang + script)
+        slicer.chmod(0o755)
+        monkeypatch.setattr(slicing, "find_slicer", lambda: str(slicer))
+        written: list[int] = []
+        discard = slicing._discard
+
+        def weighing(path):
+            if os.path.exists(path):
+                written.append(os.path.getsize(path))
+            discard(path)
+
+        monkeypatch.setattr(slicing, "_discard", weighing)
+
+        outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
+
+        assert "100-byte cap" in outcome.detail
+        assert 101 in written
+        assert not [p for p in os.listdir(os.path.dirname(out)) if p.startswith("print")]
 
 
 class TestReadingStats:
@@ -497,3 +635,120 @@ class TestReadingStats:
             f"; {slicing.CONFIG_BLOCK}\n; filament used [g] = 999\n; prusaslicer_config = end\n"
         )
         assert "filament_grams" not in slicing.read_stats(str(path))
+
+
+class TestNoServerPathInWhatTheReaderIsTold:
+    """The slicer and the system name files by where they sit on the server, and
+    what they say is rendered to the person printing: each path is cut to its
+    last part, which still names the file and not where the server keeps it."""
+
+    SAID = (
+        "Exporting G-code to /data/projects/7/v3/print.gcode.part\n"
+        "Loading of a model file failed: /data/projects/7/v3/model.stl"
+    )
+
+    @pytest.mark.parametrize(
+        "returncode", [-11, 1, 0], ids=["a signal", "a refusal", "a zero exit with no file"]
+    )
+    def test_the_slicer_s_words_name_no_server_path(
+        self, installed, monkeypatch, mesh, out, returncode
+    ):
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(argv, returncode, "", self.SAID),
+        )
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "/data" not in outcome.detail
+        assert "failed: model.stl" in outcome.detail
+
+    def test_the_slicer_s_advice_names_no_server_path(self, installed, monkeypatch, mesh, out):
+        said = (
+            "print warning: Detected print stability issues:\n\n"
+            "/data/projects/7/v3/model.stl\nLow bed adhesion\n\nConsider enabling brim."
+        )
+
+        def run(argv, **_kwargs):
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, said, "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert outcome.ok is True
+        assert "/data" not in outcome.warning
+        assert "model.stl" in outcome.warning
+
+    def test_a_file_that_could_not_be_put_in_place_names_no_server_path(
+        self, installed, monkeypatch, mesh, out
+    ):
+        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\n"))
+
+        def refuse(src, dst):
+            raise PermissionError(13, "Permission denied", "/data/v/print.gcode.part", None, dst)
+
+        monkeypatch.setattr(slicing.os, "replace", refuse)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "Permission denied" in outcome.detail
+        assert "/data" not in outcome.detail and str(out) not in outcome.detail
+
+    def test_a_data_directory_given_relative_reaches_no_reader(
+        self, installed, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("runtime-db/7").mkdir(parents=True)
+        Path("runtime-db/7/model.stl").write_text("solid m\nendsolid m\n")
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(
+                argv,
+                -11,
+                "",
+                f"Loading of a model file failed: {argv[-1]}\n"
+                f"Exporting G-code to {_output_path(argv)}",
+            ),
+        )
+        outcome = slicing.slice_mesh("runtime-db/7/model.stl", "runtime-db/7/print.gcode")
+        assert not outcome.ok
+        assert "runtime-db" not in outcome.detail
+        assert "failed: model.stl" in outcome.detail
+        assert "print.gcode.part" in outcome.detail
+
+    @pytest.mark.parametrize(
+        ("said", "told"),
+        [
+            ("Error:/data/v0/x.stl", "Error:x.stl"),
+            ("see https://help.example/a/b", "see https://help.example/a/b"),
+            ("/data/x.stl,/data/y.stl", "x.stl,y.stl"),
+            ("(see /data/v0/)", "(see v0)"),
+            ("see ~/x/y and ../c/d", "see ~/x/y and ../c/d"),
+            ("denied: '/srv/My Data/x.stl'", "denied: 'x.stl'"),
+            ("a / b, 1/2 of it", "a / b, 1/2 of it"),
+        ],
+        ids=[
+            "after a colon",
+            "a url",
+            "a list",
+            "in brackets",
+            "a relative path",
+            "quoted, with a space",
+            "no path",
+        ],
+    )
+    def test_what_is_cut_and_what_is_kept(self, said, told):
+        assert slicing._no_paths(said) == told
+
+    def test_a_slicer_that_could_not_be_started_names_no_server_path(
+        self, installed, monkeypatch, mesh, out
+    ):
+        def gone(argv, **_kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "/opt/slicer/bin/prusa-slicer")
+
+        monkeypatch.setattr(slicing.subprocess, "run", gone)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert not outcome.ok
+        assert "/opt" not in outcome.detail
+        assert "prusa-slicer" in outcome.detail

@@ -68,6 +68,11 @@ export interface Version {
   /** The version's parts by name. Optional because a server older than part
    * names sends none. */
   parts?: PartRef[];
+  /** How many parts the model is in, counted from its build's names and every
+   * format's files: `parts` lists only the parts some file is kept for, so it
+   * cannot count a part its build named that no file holds. Optional because a
+   * server older than the count sends none. */
+  parts_held?: number;
   /** Set on a version of an item imported before imports were rebuilt: its
    * files are the package's own, served only from the preview route for
    * looking at, and its size is not sent. Optional because a server older than
@@ -529,7 +534,7 @@ export interface CatalogGroup {
   items: CatalogItem[];
 }
 
-/** One filter chip: a domain or category with its item count (#21). */
+/** One facet to filter by: a domain or category with its item count (#21). */
 export interface CatalogFacet {
   key: string;
   label: string;

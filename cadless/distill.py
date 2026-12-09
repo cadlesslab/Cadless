@@ -216,8 +216,9 @@ async def auto_distill(
         )
     except EmbeddingsUnsupported:
         # Expected on providers with no embeddings API (e.g. anthropic): the KB flywheel
-        # is additive (ADR-0002), so skip quietly instead of warning every turn.
-        logger.info(
+        # is additive (ADR-0002), so it is said at DEBUG, which the server does not print,
+        # rather than printed on every turn.
+        logger.debug(
             "provider has no embeddings API; skipping KB distill for project %s version %s",
             project_id,
             version_id,

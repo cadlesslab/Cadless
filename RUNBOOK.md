@@ -126,8 +126,25 @@ one at a time, and keeps only what that rebuild writes and measures.
   so no start removes them; each start logs those older than an hour. Move the
   item directory inside back under its domain's directory in
   `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
+- **A failed load left in place.** A package whose load fails after it is
+  placed is taken back out. Where that fails too, the log says `could not take
+  back the received files of <name>`, and that directory under
+  `$CADLESS_DATA_DIR/imported-catalog/` is in no listing: delete it and import
+  the package again.
 
 ## Upgrading
+
+### A stored solid carries its coarser meshes
+From backend 2.1.0:
+
+- Upgrade the worker with or before the API. The API stores a solid only with
+  the coarser meshes the worker writes beside it, and an older worker writes
+  none. Until the worker is upgraded, builds and versions are saved as before
+  but the store keeps no solid: no entry is added under
+  `$CADLESS_DATA_DIR/solids`.
+- From a release before 2.0.0, upgrade both together: 2.0.0 needs the API
+  first ([Builds delegated to a worker](#builds-delegated-to-a-worker-staging-one-build-at-a-time)),
+  and 2.1.0 the worker.
 
 ### Importing a package rebuilds it
 An import runs every step of a package again on the build worker and keeps only

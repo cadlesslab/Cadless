@@ -5,6 +5,7 @@ import json
 import marshal
 import math
 import os
+import signal
 import subprocess
 import sys
 import types
@@ -16,6 +17,7 @@ from cadless import worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
 from cadless.worker import run_code
+from tests.measuring import measures
 
 pytestmark = pytest.mark.build123d
 
@@ -654,8 +656,8 @@ def test_a_result_that_is_not_an_object_is_a_failed_build(monkeypatch, line):
 
 @pytest.mark.parametrize(
     ("returncode", "timed_out"),
-    [(1, False), (-9, True), (-11, False)],
-    ids=["an error", "the CPU limit's kill", "a crash"],
+    [(1, False), (-24, True), (-11, False)],
+    ids=["an error", "the CPU limit's signal", "a crash"],
 )
 def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
     monkeypatch, returncode, timed_out
@@ -689,11 +691,103 @@ def _dying(monkeypatch, returncode: int | None, *, writes=(), line: str = "", at
     monkeypatch.setattr(worker, "subprocess", stand_in)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+def test_a_child_past_its_cpu_time_ends_on_the_cpu_limit_s_own_signal():
+    # Not on SIGKILL, which a container's memory limit ends a process with too.
+    done = subprocess.run(
+        [sys.executable, "-c", "while True:\n    pass"],
+        preexec_fn=worker._limit_resources(1),  # noqa: PLW1509 - the limit under test
+        timeout=60,
+    )
+
+    assert done.returncode == -signal.SIGXCPU
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+def test_a_child_past_its_cpu_time_ends_on_it_whatever_its_starter_ignored():
+    ignored = signal.signal(signal.SIGXCPU, signal.SIG_IGN)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", "while True:\n    pass"],
+            preexec_fn=worker._limit_resources(1),  # noqa: PLW1509 - the limit under test
+            timeout=60,
+        )
+    finally:
+        signal.signal(signal.SIGXCPU, ignored)
+
+    assert done.returncode == -signal.SIGXCPU
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+def test_a_child_past_its_cpu_time_ends_on_it_whatever_its_starter_blocked():
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGXCPU})
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", "while True:\n    pass"],
+            preexec_fn=worker._limit_resources(1),  # noqa: PLW1509 - the limit under test
+            timeout=60,
+        )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+    assert done.returncode == -signal.SIGXCPU
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
+def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_blocked(tmp_path):
+    # A native program, as the slicer is: one that inherited the signal blocked
+    # would see the write fail instead, and exit as if it had refused the model.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGXFSZ})
+    try:
+        with open(tmp_path / "out", "wb") as sink:
+            done = subprocess.run(
+                ["head", "-c", "1000", "/dev/zero"],
+                stdout=sink,
+                preexec_fn=worker._limit_resources(5, file_bytes=100),  # noqa: PLW1509
+                timeout=60,
+            )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+    assert done.returncode == -signal.SIGXFSZ
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
+def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_ignored(tmp_path):
+    # This process ignores SIGXFSZ, as Python does, and an ignored signal stays
+    # ignored across exec unless the child resets it. `restore_signals` would
+    # reset it first, so it is turned off to leave the reset to the limits.
+    with open(tmp_path / "out", "wb") as sink:
+        done = subprocess.run(
+            ["head", "-c", "1000", "/dev/zero"],
+            stdout=sink,
+            preexec_fn=worker._limit_resources(5, file_bytes=100),  # noqa: PLW1509
+            restore_signals=False,
+            timeout=60,
+        )
+
+    assert done.returncode == -signal.SIGXFSZ
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
+def test_a_child_under_the_limits_writes_no_core():
+    # Its environment holds what the process that started it was given.
+    done = subprocess.run(
+        [sys.executable, "-c", "import resource; print(resource.getrlimit(resource.RLIMIT_CORE))"],
+        preexec_fn=worker._limit_resources(5),  # noqa: PLW1509 - the limit under test
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.stdout.strip() == "(0, 0)"
+
+
 @pytest.mark.parametrize(
     ("returncode", "said", "timed_out"),
     [
-        (-9, "killed (resource limit)", True),
-        (-24, "killed (resource limit)", True),
+        (-9, "killed, past its memory limit or from outside", False),
+        (-24, "ran out of CPU time", True),
         (-11, "crashed (SIGSEGV)", False),
         (-6, "crashed (SIGABRT)", False),
     ],
@@ -702,9 +796,9 @@ def _dying(monkeypatch, returncode: int | None, *, writes=(), line: str = "", at
 def test_a_build_that_died_on_a_signal_is_read_by_the_signal(
     monkeypatch, returncode, said, timed_out
 ):
-    # Only the signals a limit sends are a limit: the CPU limit's kill, or its
-    # warning. A crash is not a timeout, or a step that crashed is refused as
-    # one too large to rebuild and a repair is told it ran out of time.
+    # Only the CPU limit's signal is running out of time. A kill, which is how a
+    # container's memory limit ends a process, is not, nor is a crash: read as
+    # one, either is refused as a step too large to rebuild.
     _dying(monkeypatch, returncode)
 
     res = run_code("result = 1\n")
@@ -1145,6 +1239,7 @@ def test_a_build_s_solid_is_the_same_whichever_kinds_it_exports(tmp_path, capsys
     assert left[0] == left[1]
 
 
+@measures
 def test_a_measurement_leaves_no_solid(tmp_path):
     import base64
 

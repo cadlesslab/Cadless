@@ -101,15 +101,15 @@ body.resizing { cursor: col-resize; user-select: none; }
 .proj-actions { display: flex; opacity: 0; }
 .proj-item:hover .proj-actions, .proj-item.active .proj-actions { opacity: 1; }
 
-/* catalog panel (#21: search + facet chips + thumbnail grid)
-   The toolbar, chips, grid and card live in components.css — any panel that
+/* catalog panel (#21: domains with counts, then one-line rows)
+   The head, facet list, chips and rows live in components.css — any panel that
    browses renders the same ones. What stays here is what only this panel has. */
 /* Where an item came from, on the same line as the rest of its metadata and
-   only on the cards that came from somewhere. Given the accent so the two the
-   catalog can be filtered by are findable by eye, not by reading every card. */
+   only on the rows that came from somewhere. Given the accent so the two the
+   catalog can be filtered by are findable by eye, not by reading every row. */
 .catalog-card-origin { color: var(--accent); }
 .catalog-card-unverified { color: var(--warn); font-weight: 600; }
-/* Customize (#22): the card's primary action — clone into an editable copy.
+/* Customize (#22): the row's primary action — clone into an editable copy.
    A panel that browses somewhere further away wants the same shape: the same
    slot, asking for the same thing — bring this in and start working on it — and
    the only difference is how far away the thing starts. Someone who knows that
@@ -124,7 +124,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .catalog-customize:hover { filter: brightness(1.1); }
 /* Remove: only on items that arrived here, and secondary to Customize — taking
-   something off the machine should not read as the thing to do with a card. */
+   something off the machine should not read as the thing to do with an item. */
 .catalog-remove {
   font: inherit; font-size: var(--text-xs); font-weight: 500;
   color: var(--muted); background: var(--panel);
@@ -132,7 +132,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   padding: 2px var(--space-2); cursor: pointer; white-space: nowrap;
 }
 .catalog-remove:hover { color: var(--bad); border-color: var(--bad); }
-/* Said above the grid when the listing is names only: the items are all there,
+/* Said above the rows when the listing is names only: the items are all there,
    their details are not, and a stripped catalog must not read as a whole one. */
 .catalog-notice {
   font-size: var(--text-xs); color: var(--muted);

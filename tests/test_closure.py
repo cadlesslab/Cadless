@@ -19,6 +19,7 @@ from cadless.solid_bytes import decode_kit, encode
 from cadless.solid_store import LEVELS, Measured, SolidStore, Stored
 from cadless.store import Store
 from tests.live_server import LiveServer
+from tests.measuring import measures
 from worker import reaper, service
 
 #: A leaf: a box as wide as its one param.
@@ -416,6 +417,7 @@ _TWO_BOXES = {
 }
 
 
+@measures
 def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
     worker_up, store, tmp_path, monkeypatch
 ):
@@ -440,6 +442,7 @@ def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
     assert second.volume == pytest.approx(first.volume)
 
 
+@measures
 def test_a_leaf_stored_over_the_worker_holds_a_mesh_at_every_level(worker_up, store, tmp_path):
     first = _build(_TWO_BOXES, worker_up, store, tmp_path)
 
@@ -454,6 +457,7 @@ def test_a_leaf_stored_over_the_worker_holds_a_mesh_at_every_level(worker_up, st
     ]
 
 
+@measures
 def test_a_failing_leaf_is_named_by_key_and_every_other_built_is_stored(worker_up, store, tmp_path):
     items = {
         "root": _placed(Placement("good", "box"), Placement("bad", "with_a_set")),
@@ -471,6 +475,7 @@ def test_a_failing_leaf_is_named_by_key_and_every_other_built_is_stored(worker_u
     assert SolidStore.for_settings(worker_up).entry(bad["key"]) is None
 
 
+@measures
 def test_an_entry_that_cannot_be_read_is_built_again(worker_up, store, tmp_path):
     first = _build(_TWO_BOXES, worker_up, store, tmp_path)
     entry = SolidStore.for_settings(worker_up).entry(first.solids[0]["key"])
@@ -527,6 +532,7 @@ def test_a_worker_that_does_not_build_items_is_unavailable(data, store, tmp_path
     assert result.error.startswith("the worker is of a release that cannot do this")
 
 
+@measures
 def test_stored_solids_past_the_cap_are_refused_with_nothing_sent(
     worker_up, store, tmp_path, monkeypatch
 ):

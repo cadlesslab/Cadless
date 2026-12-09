@@ -145,7 +145,7 @@ class FakeRebuild:
         self.files = files
         self.parts = parts
 
-    def __call__(self, code, *, export_dir, describe, config, export_scale, motion_most_bytes=None):
+    def __call__(self, code, *, export_dir, describe, config, export_scale):
         from cadless.pipeline import Rebuild  # noqa: PLC0415 - heavy, and only some tests build
         from cadless.worker import ExecResult  # noqa: PLC0415
 

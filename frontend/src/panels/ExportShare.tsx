@@ -27,6 +27,7 @@ import {
   downloadFilename,
   FORMAT_META,
   partsOf,
+  partsHeldIfShort,
   shareUrl,
 } from "./exportFormats";
 import {
@@ -155,9 +156,19 @@ export function ExportShare({ version }: { version: Version }) {
     : "";
 
   async function download(kind: ArtifactKind) {
-    setBusy(kind);
     const label = FORMAT_META[kind].label;
     const pieces = partsOf(version, kind);
+    // Refused before anything is saved: pieces already on disk would read as
+    // the model.
+    const held = partsHeldIfShort(version, kind);
+    if (held !== null) {
+      toast.error(
+        `Couldn't download ${label}`,
+        `This model is in ${held} parts, but ${label} files are kept for only ${pieces.length} of them`,
+      );
+      return;
+    }
+    setBusy(kind);
     // What each piece is called, told apart where two would read alike, for the
     // message if one does not arrive.
     const labels = partLabels(version, pieces.map((piece) => piece.part));
