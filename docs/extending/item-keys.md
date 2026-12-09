@@ -132,8 +132,10 @@ a location is:
 
 Two readings of a turn that is a little off one can round to different poses,
 so a reader keying locations follows this rule exactly. It is the rule
-`scipy.spatial.transform.Rotation.from_matrix` follows, and each location vector
-was checked against it when it was written.
+`scipy.spatial.transform.Rotation.from_matrix` follows when it is told the turn
+is one (`assume_valid=True`); by default it first makes the turn exactly one,
+which can move the last place kept. Each location vector was checked against it
+so called when it was written.
 
 A turn worked out in doubles is near a turn rather than exactly one, so a location
 the engine writes reads back as the pose it was written from.
@@ -398,7 +400,9 @@ A version that only adds a kind of key, leaving every preimage the old one had a
 it was, is still a new version, so that a reader can tell which kinds it can
 check. Its release notes say that each old kind is computed as it was: a key
 still moves where its toolchain text does, as with any change to a hashed file.
-Version 2 is one.
+Version 2 is one. A members key is the exception: the version is in a members
+document, so every new version moves every members key, even one that only adds
+a kind.
 
 Adding a helper is not a definitions change, and neither is an engine module that
 a helper's source starts to import: each needs its place in `HELPER_SOURCES`, and
