@@ -17,6 +17,7 @@ from cadless import worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
 from cadless.worker import run_code
+from tests.measuring import measures
 
 pytestmark = pytest.mark.build123d
 
@@ -1238,6 +1239,7 @@ def test_a_build_s_solid_is_the_same_whichever_kinds_it_exports(tmp_path, capsys
     assert left[0] == left[1]
 
 
+@measures
 def test_a_measurement_leaves_no_solid(tmp_path):
     import base64
 

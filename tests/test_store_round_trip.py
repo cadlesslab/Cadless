@@ -33,6 +33,7 @@ from cadless.solid_store import (
     on_the_worker,
 )
 from cadless.worker import measure_locally
+from tests.measuring import measures
 
 pytestmark = pytest.mark.build123d
 
@@ -172,6 +173,7 @@ def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, levels=False
     [lambda: Box(4, 2, 1), lambda: Sphere(5), lambda: Cone(5, 0, 10)],
     ids=["box", "sphere", "pointed-cone"],
 )
+@measures
 def test_the_worker_records_what_the_stored_solid_measures(shape, monkeypatch, tmp_path):
     monkeypatch.setattr(solid_store, "measure_solids", _on_a_local_worker)
     solid = _unplaced(shape().solids()[0])
@@ -182,6 +184,7 @@ def test_the_worker_records_what_the_stored_solid_measures(shape, monkeypatch, t
     assert not _differs(stored.measured, _facts(solid))
 
 
+@measures
 def test_a_solid_stored_through_the_worker_holds_its_meshes_coarser_each_level(
     monkeypatch, tmp_path
 ):
@@ -193,9 +196,10 @@ def test_a_solid_stored_through_the_worker_holds_its_meshes_coarser_each_level(
     held = _meshes_held(store, stored)
     assert held == [mesh.triangles for mesh in stored.meshes]
     fine, lod1, lod2 = held
-    assert lod2 <= lod1 and lod1 * 4 <= fine
+    assert lod2 < lod1 and lod1 * 4 <= fine
 
 
+@measures
 def test_a_solid_stored_placed_is_refused_rather_than_measured_elsewhere(monkeypatch, tmp_path):
     monkeypatch.setattr(solid_store, "measure_solids", _on_a_local_worker)
     store = _store(tmp_path, on_the_worker(settings.model_copy(update={"worker_url": ""})))
