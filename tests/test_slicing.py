@@ -180,15 +180,15 @@ class TestSlicing:
 
     @pytest.mark.parametrize(
         ("returncode", "said"),
-        [(-11, "crashed (SIGSEGV)"), (-9, "killed (resource limit)")],
+        [(-11, "crashed (SIGSEGV)"), (-24, "ran out of CPU time")],
         ids=["a crash", "the CPU limit"],
     )
     def test_a_slicer_a_signal_ended_is_not_said_to_have_refused_the_model(
         self, installed, monkeypatch, mesh, out, returncode, said
     ):
-        # A slicer that crashed, or ran into the CPU limit it runs under, did
-        # not refuse the model: saying so sends the user to fix a model that
-        # may be fine.
+        # A slicer that crashed, ran into the CPU limit it runs under or was
+        # killed did not refuse the model: saying so sends the user to fix a
+        # model that may be fine.
         monkeypatch.setattr(
             slicing.subprocess,
             "run",

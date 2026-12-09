@@ -194,13 +194,15 @@ distinct leaf by key, and `instances`, each place one is put; both are `None`
 for any other build. A measurement asked for levels fills `levels`, `None`
 otherwise.
 
-`timed_out` is set only where a limit ended the run: the clock, or a kill --
-the CPU limit's, or the container's memory limit's, which are not told apart
-here. A child that ended on any other signal crashed, and its error names the
-signal; a measurement holds itself to a memory limit, past which the kernel
-can end on a crash's signal, so there the error says it may have been that
-limit. A run that failed leaves none of the files it wrote, save the leaves of
-a closure, each of which is whole and stored for itself.
+`timed_out` is set only where the run ran out of time: on the clock, or on the
+CPU limit, which ends a child on SIGXCPU. A child ended by SIGKILL, which is
+how a container's memory limit ends one, did not, and its error says it was
+killed, past its memory limit or from outside. A child that ended on any other
+signal crashed, and its error names the signal; a measurement holds itself to a
+memory limit, past which the kernel can end on a crash's signal, so there the
+error says it may have been that limit. A run that failed leaves none of the
+files it wrote, save the leaves of a closure, each of which is whole and stored
+for itself.
 
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:

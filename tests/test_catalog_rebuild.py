@@ -13,7 +13,7 @@ from cadless.catalog.rebuild import RebuildRefused, RebuildUnavailable, rebuild_
 from cadless.config import Settings
 from cadless.item_key import helpers_called, leaf_key, toolchain_identity
 from cadless.pipeline import Rebuild
-from cadless.worker import ExecResult
+from cadless.worker import ExecResult, ended_on_signal
 
 BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 
@@ -204,6 +204,28 @@ def test_a_step_whose_solid_was_not_read_for_soundness_is_kept(tmp_path):
     rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
 
     assert len(builder.calls) == 1
+
+
+def test_a_step_a_kill_ended_is_refused_as_past_its_memory_not_its_time(tmp_path):
+    # The kill a container's memory limit ends a process with, on a clock the
+    # budget cut short, where running out of time is the import being too large.
+    said, ran_out = ended_on_signal(-9)
+    now = iter([0.0, 700.0])
+    builder = _Builder(results=[ExecResult(ok=False, timed_out=ran_out, error=said)])
+
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps(
+            [BOX],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=builder,
+            clock=lambda: next(now),
+        )
+
+    assert "past its memory limit" in str(refused.value)
+    assert "within" not in str(refused.value)
+    assert not refused.value.too_large
 
 
 def test_a_step_past_its_clock_is_refused(tmp_path):

@@ -379,8 +379,9 @@ def slice_mesh(
     if done.returncode != 0:
         _discard(part_path)
         if done.returncode < 0:
-            # A slicer a signal ended did not refuse the model: it crashed, or
-            # ran into the CPU limit it runs under, and the model may be fine.
+            # A slicer a signal ended did not refuse the model: it crashed, ran
+            # into the CPU limit it runs under or was killed, and the model may
+            # be fine.
             said, _ = ended_on_signal(done.returncode)
             words = _what_it_said(done)
             return SliceOutcome(

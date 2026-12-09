@@ -278,6 +278,15 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
     never raise it. Python ignores the signal a write past it sends, so the
     write fails instead, and the child with it.
 
+    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more.
+    Past the soft limit the kernel sends SIGXCPU, which ends the child, so
+    running out of CPU time ends it on a signal of its own rather than on the
+    SIGKILL the hard limit sends: that is also how a container's memory limit
+    ends a process, and the two are then told apart. The child is given
+    SIGXCPU's default action, unblocked, whatever it inherited from the process
+    that started it. That default is to dump core, where SIGKILL's is not, and a
+    core holds the process's environment, so no core is written at all.
+
     Note: we deliberately do NOT set RLIMIT_AS. OCCT reserves a very large
     virtual address space, so an AS cap makes it thrash rather than fail cleanly.
     Real *memory* limiting is enforced at the container level (cgroup mem_limit);
@@ -288,28 +297,38 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
     def _apply():
         import resource
 
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU})
         if file_bytes is not None:
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
 
     return _apply
 
 
-#: The signals a limit ends a child with. The CPU limit's soft limit is its hard
-#: one, at which the kernel kills; a soft limit below the hard one sends SIGXCPU.
-#: SIGKILL is also how a container's memory limit ends a process, which is not
-#: told from the CPU limit's kill here, so it too reads as running out of time.
-#: Off POSIX there are neither, nor the limits that send them.
-_LIMIT_SIGNALS = frozenset(
-    getattr(signal, name) for name in ("SIGKILL", "SIGXCPU") if hasattr(signal, name)
-)
+#: The signals a child is ended with from outside it, what each is reported as,
+#: and whether it ran out of time. The CPU limit sends SIGXCPU. SIGKILL is how a
+#: container's memory limit ends a process, or anything else that kills it, and
+#: the CPU limit only past a soft limit the child ignored: all are read as a
+#: kill, not as running out of time. Off POSIX there are neither, nor the limits
+#: that send them.
+_ENDED_FROM_OUTSIDE = {
+    getattr(signal, name): read
+    for name, read in (
+        ("SIGXCPU", ("ran out of CPU time", True)),
+        ("SIGKILL", ("killed, past its memory limit or from outside", False)),
+    )
+    if hasattr(signal, name)
+}
 
 
 def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[str, bool]:
     """What a child a signal ended, ``-returncode``, is reported as, and whether it ran out of time.
 
-    Only a limit's signal is a limit: read as one, a crash is repaired as a
-    script that took too long and refused as an import too large to rebuild.
+    Only the CPU limit's signal is running out of time: read as that, a crash
+    or a kill is repaired as a script that took too long and refused as an
+    import too large to rebuild.
     A memory limit a process holds itself to is not among them. Past it an
     allocation fails, and the kernel does not always survive that: it ends on
     the signal of a crash, as it does on bytes it cannot read. Where
@@ -317,8 +336,9 @@ def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[s
     says so.
     """
     number = -returncode
-    if number in _LIMIT_SIGNALS:
-        return "killed (resource limit)", True
+    read = _ENDED_FROM_OUTSIDE.get(number)
+    if read is not None:
+        return read
     try:
         name = signal.Signals(number).name
     except ValueError:
