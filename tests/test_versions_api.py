@@ -82,6 +82,21 @@ def test_built_as_assembly_in_version_payload(client, store):
     )
 
 
+def test_a_version_kept_with_a_lone_surrogate_in_its_params_is_still_served(client, store):
+    # Kept before such a block was refused: it failed the reply for every
+    # version of the project, not only its own.
+    async def keep():
+        p = await store.create_project("P")
+        await store.add_version(p.id, "a", "result = 1", ok=True)
+        await store.add_version(p.id, "b", "result = 1", ok=True, parameters={"s": "a\ud800"})
+        return p.id
+
+    pid = asyncio.run(keep())
+    r = client.get(f"/projects/{pid}/versions")
+    assert r.status_code == 200
+    assert [v["parameters"] for v in r.json()] == [{}, {"s": "a?"}]
+
+
 def test_list_versions_unknown_project_404(client):
     assert client.get("/projects/999/versions").status_code == 404
 
