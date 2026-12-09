@@ -152,14 +152,19 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
   `CADLESS_WORKER_FILE_MAX_BYTES`; the child lowers the latter before each
   export to what `CADLESS_WORKER_RUN_MAX_BYTES` leaves, so a build that writes
   too much fails as it writes rather than once it has. The wall-clock timeout is
-  `settings.exec_timeout_secs` (default 30 s) and also drives the CPU limit. A
-  build on a turn that asked for an assembly (`run_code(assembly_turn=True)`,
-  which the pipeline sets whenever it builds against an assembly spec) runs on
-  `settings.assembly_exec_timeout_secs` instead: its order search gets a share of
-  what the build leaves of the clock, and a split into many parts needs more than
-  the plain clock leaves it. The measurement flag does not choose the clock —
-  the pipeline measures every build. On the remote path the api sends the clock
-  it chose, and the worker runs on it.
+  `settings.exec_timeout_secs` (default 30 s) and also drives the CPU limit:
+  that clock and a second, on each processor the worker is given. A child's CPU
+  time counts all of its threads, so a limit set as if it ran one ended a child
+  running on several processors before its clock did; the clock is what ends a
+  build, and the CPU limit only backs it. The slicer's limit is set the same
+  way. A build on a turn that asked for an assembly
+  (`run_code(assembly_turn=True)`, which the pipeline sets whenever it builds
+  against an assembly spec) runs on `settings.assembly_exec_timeout_secs`
+  instead: its order search gets a share of what the build leaves of the clock,
+  and a split into many parts needs more than the plain clock leaves it. The
+  measurement flag does not choose the clock — the pipeline measures every
+  build. On the remote path the api sends the clock it chose, and the worker
+  runs on it.
 - `RLIMIT_AS` is **deliberately not set**: OCCT reserves a very large virtual
   address range up front, so an address-space cap causes thrashing rather
   than safety. Real memory limits come from the container cgroup

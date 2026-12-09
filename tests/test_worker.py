@@ -17,6 +17,7 @@ from cadless import worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
 from cadless.worker import run_code
+from tests.busy_child import busy_on_every_processor
 from tests.measuring import measures
 
 pytestmark = pytest.mark.build123d
@@ -767,6 +768,21 @@ def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_ignored(tmp_
         )
 
     assert done.returncode == -signal.SIGXFSZ
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+def test_a_child_busy_on_every_processor_it_is_given_ends_on_the_clock(tmp_path, monkeypatch):
+    # The clock is what a build is held to, and the CPU limit the backstop
+    # behind it. A child's CPU time counts all of its threads: held to the clock
+    # and a second, as if it ran one thread, a child on every processor ended on
+    # the CPU limit long before its clock.
+    child = busy_on_every_processor(tmp_path / "child")
+    monkeypatch.setattr(worker, "sys", types.SimpleNamespace(executable=str(child)))
+
+    res = worker._run_child([], wall=3.0, check=None, kinds=None, tmp=str(tmp_path))
+
+    assert res.timed_out
+    assert "exceeded 3s" in res.error
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
