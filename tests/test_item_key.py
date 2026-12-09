@@ -1004,14 +1004,13 @@ def test_an_unreadable_helper_source_is_named_the_same_under_any_hash_seed(
 _NOT_HASHED = {
     "validation": "the code gate: it refuses a recipe or lets it run, never shapes it",
     "joinery": "a helper, hashed into the leaves that call it",
-    "exporters": "writes files from the solid; a key names the solid",
     "assembly_measure": "measures the parts it is given",
     "assembly_check": "the record of those measurements",
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
     "staging": "moves the files a build wrote, or refuses them; a key names the solid",
     "artifact_kinds": "names the files a build writes; a key names the solid",
-    "solid_bytes": "decodes a stored solid to measure it again; a key names the solid",
+    "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
 }
 
 
@@ -1046,6 +1045,28 @@ def test_the_files_hashed_are_the_ones_beside_the_module_as_imported(tmp_path: P
     for name in RUN_AND_BAKE_FILES:
         shutil.copy(package / name, copy / name)
     _change_one_byte(copy / "params.py")
+    (copy / "item_key.py").symlink_to(package / "item_key.py")
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() != _parts(toolchain_identity())["runtime"]
+
+
+@pytest.mark.parametrize("name", ["exporters.py", "solid_bytes.py"])
+def test_a_change_to_what_decides_a_part_s_solid_moves_every_key(tmp_path: Path, name) -> None:
+    """Which of a build's parts share a solid, and what each is at no location, is
+    decided there: left out, a part's key named a different solid unchanged."""
+    package = Path(item_key_module.__file__).parent
+    copy = tmp_path / "cadless"
+    copy.mkdir()
+    (copy / "__init__.py").write_text("")
+    for hashed in RUN_AND_BAKE_FILES:
+        shutil.copy(package / hashed, copy / hashed)
+    _change_one_byte(copy / name)
     (copy / "item_key.py").symlink_to(package / "item_key.py")
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],

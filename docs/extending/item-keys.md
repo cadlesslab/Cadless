@@ -217,7 +217,7 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `build123d`, `ocp` | the one installed distribution providing each kernel module, and its version, read from package metadata without importing the kernel; refused unless the file Python would import the module from is one that distribution installed |
 | `python` | major.minor |
 | `platform` | `sys.platform` and the machine |
-| `runtime` | the sha256 of the canonical JSON mapping each of `RUN_AND_BAKE_FILES` to the sha256 of its bytes: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, the worker that starts the run, the child that bakes it, and the tree that places and scales a build's parts and keeps each as the build placed it), read from beside the module as imported |
+| `runtime` | the sha256 of the canonical JSON mapping each of `RUN_AND_BAKE_FILES` to the sha256 of its bytes: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, the worker that starts the run, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported |
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
 | `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
 
@@ -228,11 +228,13 @@ engine module that is neither hashed nor known to leave solids alone.
 
 Outside the toolchain, on purpose: the other packages build123d builds geometry
 with (scipy, sympy and others), which an engine release pins in its constraints
-but does not hash, so a release that changes only them keeps every key; the code
-gate, which refuses a recipe or lets it run but never shapes it; and the
-exporters. A key names the solid, so a file exported from it in some format
-depends on that format's exporter as well, and is keyed with it by whatever stores
-it.
+but does not hash, so a release that changes only them keeps every key; and the
+code gate, which refuses a recipe or lets it run but never shapes it. The
+exporters' module is in it whole, as the code there decides which parts share a
+solid and so what each part's solid is: a change to any format writer beside that
+code moves every key as well, a single part's included. A key names the solid, so a
+file exported from it in some format depends on that format's exporter as well,
+and is keyed with it by whatever stores it.
 
 ## Leaf keys
 

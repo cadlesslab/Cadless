@@ -546,10 +546,11 @@ _NAMED_BINDINGS = (
 
 #: The engine files beside this module that run a recipe and bake its solid: the
 #: runtime and its allow-list, the code that writes the declared values into the
-#: recipe, the worker that starts the run, the child that bakes the result, and the
-#: tree that places and scales a build's parts. A leaf is keyed on their whole bytes
-#: rather than on chosen functions in them, so no change to them can slip past the
-#: key.
+#: recipe, the worker that starts the run, the child that bakes the result, the
+#: tree that places and scales a build's parts, and the code that decides which
+#: parts share a solid and what each is at no location, and encodes it. A leaf is
+#: keyed on their whole bytes rather than on chosen functions in them, so no change
+#: to them can slip past the key, a part's key included.
 RUN_AND_BAKE_FILES = (
     "script_runtime.py",
     "api_subset.py",
@@ -557,6 +558,8 @@ RUN_AND_BAKE_FILES = (
     "worker.py",
     "_worker_child.py",
     "assembly_tree.py",
+    "exporters.py",
+    "solid_bytes.py",
 )
 
 # The geometry kernel, by the toolchain part and the top-level module each is.
