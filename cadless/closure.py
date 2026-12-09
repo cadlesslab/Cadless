@@ -422,6 +422,13 @@ async def build_closure(
         if found is not None:
             held[n] = found
             size += len(found[0])
+    # Read is used: the store collects the solids no one holds least recently
+    # used first, and a closure holds none of them. Not recording it costs only
+    # how long they are kept, never the closure.
+    try:
+        await store.touch_nodes(resolved.leaves[n].key for n in held)
+    except Exception:
+        logger.warning("could not record the use of a closure's stored leaves", exc_info=True)
     build = {
         "name": "",
         "solids": [

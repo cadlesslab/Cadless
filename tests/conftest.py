@@ -9,6 +9,9 @@ pytest's own way of sharing a fixture is this file.
 The origin's constants and its reader stay in `tests/depot_origin.py`, which
 several modules import directly for the values they assert against.
 
+Every test also gets a data directory of its own, so nothing a test starts
+works on a directory a local run of the API uses.
+
 It also registers the chat API tests' shared harness for assertion rewriting:
 the harness asserts on the responses it streams, and pytest rewrites only test
 modules unless told, so without this a failing assert there would report no
@@ -22,11 +25,24 @@ from pathlib import Path
 
 import pytest
 
+from cadless.config import settings
 from tests.depot_origin import depot_origin  # noqa: F401 — re-exported as a fixture
 
 __all__ = ["depot_origin"]
 
 pytest.register_assert_rewrite("tests.chat_api_helpers")
+
+
+@pytest.fixture(autouse=True)
+def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
+    """Point every test's settings at a data directory no other test or run shares.
+
+    An app started on a test's own database still keeps its solids under
+    ``settings.data_dir``, and letting go of or collecting a node removes its
+    entry there. Left at the relative default, which a local run of the API
+    uses too, a test would remove that run's solids.
+    """
+    monkeypatch.setattr(settings, "data_dir", tmp_path_factory.mktemp("data"))
 
 
 @pytest.fixture

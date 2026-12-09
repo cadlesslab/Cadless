@@ -2,8 +2,11 @@
 
 import asyncio
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
+import aiosqlite
 import pytest
 
 from cadless.store import LEGACY_PUBLISH_PLUGIN, Store
@@ -15,6 +18,49 @@ def _store(tmp_path: Path) -> Store:
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def _threads_left() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()}
+
+
+def test_a_read_cancelled_while_its_connection_is_set_up_leaves_no_thread_behind(
+    tmp_path, monkeypatch
+):
+    """Cancelled after the connection opens and before it is handed over, and
+    kept with its result unread, as a shutdown leaves a task: the connection's
+    thread, no daemon, would otherwise hold the process open at exit."""
+    store = _store(tmp_path)
+    run(store.init())
+    before = _threads_left()
+    opened: list[aiosqlite.Connection] = []
+    execute = aiosqlite.Connection.execute
+
+    def watched(self, sql, *args, **kwargs):
+        if sql.startswith("PRAGMA foreign_keys"):
+            opened.append(self)
+        return execute(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", watched)
+
+    async def go():
+        reading = asyncio.ensure_future(store.node_keys())
+        while not opened:
+            await asyncio.sleep(0)
+        reading.cancel()
+        await asyncio.wait({reading})
+        deadline = time.monotonic() + 10
+        while _threads_left() - before and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        left = _threads_left() - before
+        if left:  # so a regression fails here rather than hanging the run at exit
+            for connection in opened:
+                connection.stop()
+        return left, reading
+
+    left, _kept = run(go())
+
+    assert left == set()
 
 
 def test_project_crud(tmp_path):

@@ -54,12 +54,14 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import threading
 import time
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cadless import staging
@@ -99,6 +101,11 @@ _META_MOST_BYTES = 64 * 1024
 _INCOMING = ".incoming"
 _RETIRED = ".retired"
 _KEY = re.compile(r"[0-9a-f]{64}")
+#: The file at a solid store's root naming the database whose rows record its entries.
+_RECORDED_BY = "recorded-by"
+#: The most of that mark read. An id is far shorter, so a longer mark names no one.
+_MARK_MOST_BYTES = 256
+_PREFIX = re.compile(r"[0-9a-f]{2}")
 #: What opening or reading an entry's record answers where the record itself is
 #: damaged: gone, a directory, or a link. Any other error is the reading's, and
 #: is passed on rather than taken for damage, which would have a sound entry
@@ -956,6 +963,82 @@ class SolidStore:
                     removed.append(left)
         return removed
 
+    def recorded_by(self, database: str) -> bool:
+        """Whether the database ``database`` names is the one whose rows record
+        this store's entries.
+
+        The first to ask is written down as that one: any other reads the
+        entries it has no rows for as unrecorded, though they are another's.
+        Written whole under ``.incoming`` and linked into place, which refuses a
+        name already taken, so two asking at once agree on one, a mark cut short
+        names no one, and a crash leaves only what a sweep removes.
+        """
+        self._writable()
+        mark = self.root / _RECORDED_BY
+        named = _mark_read(mark)
+        if named is None:
+            incoming = self.root / _INCOMING
+            incoming.mkdir(parents=True, exist_ok=True)
+            fd, written = tempfile.mkstemp(dir=incoming, prefix=f"{_RECORDED_BY}-")
+            try:
+                with os.fdopen(fd, "w") as out:
+                    out.write(database)
+                    out.flush()
+                    os.fsync(out.fileno())
+                with contextlib.suppress(FileExistsError):
+                    os.link(written, mark)
+            finally:
+                os.unlink(written)
+            _sync(self.root)
+            named = _mark_read(mark)
+        return named == database
+
+    def keys(self) -> list[tuple[str, float]]:
+        """Every entry's key, with when its directory last changed, oldest first.
+
+        What a put or a retirement has under way is in its own directory, not
+        here; an entry that goes while it is listed is left out.
+        """
+        found = []
+        if not self.root.is_dir():
+            return found
+        for prefix in self.root.iterdir():
+            if not _PREFIX.fullmatch(prefix.name) or not prefix.is_dir() or prefix.is_symlink():
+                continue
+            for entry in prefix.iterdir():
+                if not _KEY.fullmatch(entry.name) or entry.name[:2] != prefix.name:
+                    continue
+                try:
+                    changed = entry.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(changed.st_mode):
+                    found.append((entry.name, changed.st_mtime))
+        return sorted(found, key=lambda kept: (kept[1], kept[0]))
+
+
+def _mark_read(mark: Path) -> str | None:
+    """What ``mark`` says, or ``None`` where there is none.
+
+    Anything but a regular file read whole names no one: a link, which is not
+    followed; a directory; a FIFO, which is opened without waiting on a writer;
+    or a mark that cannot be read.
+    """
+    try:
+        fd = os.open(mark, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return os.read(fd, _MARK_MOST_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
 
 def _swept(left: Path, cutoff: float) -> bool:
     """Remove ``left`` where it is old enough and nothing claims it, and return whether it was."""
@@ -1501,7 +1584,12 @@ def _for_this_loop[T](held: dict[asyncio.AbstractEventLoop, T], make: Callable[[
 
 
 async def retire_solid(
-    store: Store, solids: SolidStore, key: str, *, unless_held: bool = False
+    store: Store,
+    solids: SolidStore,
+    key: str,
+    *,
+    unless_held: bool = False,
+    unused_since: str | None = None,
 ) -> bool:
     """Recall the solid under ``key``: its files and its rows. Returns whether there was one.
 
@@ -1514,6 +1602,7 @@ async def retire_solid(
     ``unless_held`` lets go of a solid nothing needs rather than recalling one:
     a solid anyone holds, or a stored item is keyed by, is kept, nothing is
     removed, and ``False`` is returned rather than anything raised.
+    ``unused_since`` keeps, in the same way, a solid used at that time or later.
     """
     taken: list[Path | None] = [None]
 
@@ -1525,6 +1614,7 @@ async def retire_solid(
             key,
             then=functools.partial(_in_thread, lock, take_away),
             unless_held=unless_held,
+            unused_since=unused_since,
         )
 
     try:
@@ -1539,6 +1629,105 @@ async def retire_solid(
         if taken[0] is not None:
             await _removed(taken[0])
     return forgotten or taken[0] is not None
+
+
+async def collect(
+    store: Store,
+    solids: SolidStore,
+    *,
+    grace: float,
+    keep_bytes: int,
+    now: Callable[[], float] = time.time,
+    unrecorded: bool = True,
+) -> list[str]:
+    """Retire what no one needs, and return the keys retired.
+
+    Only a node no one holds and no node places, and only once it has been
+    unused for ``grace`` seconds. One with no files is collected then. A solid
+    may be: least recently used first, for as long as the solids no one holds,
+    those still within the grace period among them, take more than
+    ``keep_bytes``. Those are kept for a later build or closure that would make
+    the same solid again, and a held node, a user's, counts for nothing here.
+    Then, where ``unrecorded``, the entries with no rows at all, whose put was
+    cut short between moving them into place and recording them, once their
+    directory is ``grace`` seconds old -- but only where the database is in the
+    data directory that holds ``solids`` and is the one the store says records
+    it (:meth:`SolidStore.recorded_by`). Any other database knows nothing of
+    them, so it reads every one as unrecorded.
+
+    The grace covers a put between recording a node and holding it. Each
+    retirement asks again, under the key's lock and in the transaction that
+    removes the rows, that the node is unheld, unplaced and unused since the
+    cutoff, so a put that records it, or a hold taken on it, after it was
+    listed keeps it. A put that found it stored before then, and had not yet
+    recorded it, is refused as when any retirement crosses a put: it records
+    nothing, and the next build that makes the solid stores it again. A
+    retirement that fails is logged and the key left for the next collection;
+    so is a failure to look through the entries with no rows, which then wait
+    for the next collection that looks.
+    """
+    cutoff = now() - grace
+    since = datetime.fromtimestamp(cutoff, UTC).isoformat()
+    retired: list[str] = []
+    # Passes, since a solid placed by a node collected in one pass is unplaced
+    # in the next; they end with the first that collects nothing.
+    while True:
+        unheld = await store.unheld_nodes()
+        over = sum(node.bytes for node in unheld) - keep_bytes
+        collected = 0
+        for node in unheld:
+            if node.used_at >= since:
+                break  # every node after it was used later still
+            if node.bytes and over <= 0:
+                continue
+            if await _collected(store, solids, node.key, since):
+                retired.append(node.key)
+                collected += 1
+                over -= node.bytes
+        if not collected:
+            break
+    if not unrecorded:
+        return retired
+    try:
+        retired += await _unrecorded_collected(store, solids, cutoff, since)
+    except Exception:
+        # Logged rather than raised, so what the passes above retired is still
+        # reported.
+        logger.warning("could not look for entries with no rows in %s", solids.root, exc_info=True)
+    return retired
+
+
+async def _unrecorded_collected(
+    store: Store, solids: SolidStore, cutoff: float, since: str
+) -> list[str]:
+    if store.db_path.resolve().parent != solids.root.parent:
+        logger.info("the database is not beside %s: its entries with no rows are left", solids.root)
+        return []
+    if not await asyncio.to_thread(solids.recorded_by, await store.identity()):
+        logger.warning(
+            "%s names another database as the one recording its solids, or its mark"
+            " cannot be read, so its entries with no rows are left; where this database"
+            " has replaced the one named, or the mark is not a plain file, remove %s",
+            solids.root,
+            solids.root / _RECORDED_BY,
+        )
+        return []
+    retired = []
+    recorded = await store.node_keys()
+    for key, changed in await asyncio.to_thread(solids.keys):
+        if changed > cutoff:
+            break  # listed oldest first
+        if key not in recorded and await _collected(store, solids, key, since):
+            retired.append(key)
+    return retired
+
+
+async def _collected(store: Store, solids: SolidStore, key: str, since: str) -> bool:
+    try:
+        return await retire_solid(store, solids, key, unless_held=True, unused_since=since)
+    except Exception:
+        logger.warning("could not collect the node %s", key, exc_info=True)
+        return False
 
 
 def _digest(files: tuple[StoredFile, ...], name: str) -> str | None:

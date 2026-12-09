@@ -23,7 +23,8 @@ import logging
 import math
 import shutil
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -149,7 +150,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     interface_json TEXT,
     volume REAL,
     bbox_json TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    used_at TEXT
 );
 CREATE TABLE IF NOT EXISTS node_members (
     parent_key TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
@@ -159,6 +161,10 @@ CREATE TABLE IF NOT EXISTS node_members (
     PRIMARY KEY (parent_key, name)
 );
 CREATE INDEX IF NOT EXISTS idx_node_members_child ON node_members(child_key);
+CREATE TABLE IF NOT EXISTS store_identity (
+    only INTEGER PRIMARY KEY CHECK (only = 1),
+    id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS blobs (
     key TEXT NOT NULL REFERENCES nodes(key) ON DELETE CASCADE,
     kind TEXT NOT NULL,
@@ -373,6 +379,20 @@ class StoredNode:
     params: dict
     created_at: str
     blobs: tuple[Blob, ...]
+    used_at: str | None = None
+
+
+@dataclass(frozen=True)
+class UnheldNode:
+    """A node no one holds and no node places: what the store may collect.
+
+    ``bytes`` is what its files take; ``used_at`` is when it was last stored,
+    found or read, or when it was made where no use was ever recorded.
+    """
+
+    key: str
+    bytes: int
+    used_at: str
 
 
 def _blocks_to_json(blocks: list[ContentBlock] | None) -> str | None:
@@ -555,7 +575,17 @@ class Store:
         async with self._connect() as db:
             await db.executescript(_SCHEMA)
             await self._migrate(db)
+            await db.execute(
+                "INSERT OR IGNORE INTO store_identity (only, id) VALUES (1, ?)",
+                (uuid.uuid4().hex,),
+            )
             await db.commit()
+
+    async def identity(self) -> str:
+        """This database's own id, made when it was first set up and kept with it."""
+        async with self._connect() as db:
+            row = await (await db.execute("SELECT id FROM store_identity")).fetchone()
+        return row[0]
 
     @staticmethod
     async def _migrate(db) -> None:
@@ -685,6 +715,13 @@ class Store:
             # stored solids. NULL on every earlier row: those versions are their
             # code and their files, and nothing of them was stored by key.
             await db.execute("ALTER TABLE script_versions ADD COLUMN root_key TEXT")
+        node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
+        if node_rows and "used_at" not in {r["name"] for r in node_rows}:
+            # When a node was last stored, found or read, which the collection
+            # of nodes no one holds goes by. A node stored before it was
+            # recorded was last used when it was made, as far as anyone knows.
+            await db.execute("ALTER TABLE nodes ADD COLUMN used_at TEXT")
+            await db.execute("UPDATE nodes SET used_at = created_at")
         msg_rows = await (await db.execute("PRAGMA table_info(chat_messages)")).fetchall()
         msg_cols = {r["name"] for r in msg_rows}
         if msg_cols and "blocks_json" not in msg_cols:
@@ -2113,10 +2150,10 @@ class Store:
                     raise LookupError(f"version {version_id} or one of its parts is gone")
                 now = _now()
                 await db.executemany(
-                    "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at)"
-                    " VALUES (?, 'members', ?, ?)",
+                    "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at, used_at)"
+                    " VALUES (?, 'members', ?, ?, ?)",
                     [
-                        (node.key, json.dumps(node.document, sort_keys=True), now)
+                        (node.key, json.dumps(node.document, sort_keys=True), now, now)
                         for node in built.nodes
                     ],
                 )
@@ -2253,6 +2290,7 @@ class Store:
             recipe=row["recipe"],
             params=json.loads(row["params_json"]) if row["params_json"] else {},
             created_at=row["created_at"],
+            used_at=row["used_at"],
             blobs=tuple(
                 Blob(r["kind"], r["path"], r["bytes"], r["sha256"], r["lod"]) for r in files
             ),
@@ -2280,6 +2318,37 @@ class Store:
             await db.execute("DELETE FROM node_owners WHERE key = ? AND owner = ?", (key, owner))
             await db.commit()
 
+    async def node_keys(self) -> set[str]:
+        """The key of every node recorded."""
+        async with self._connect() as db:
+            return {
+                row["key"] for row in await (await db.execute("SELECT key FROM nodes")).fetchall()
+            }
+
+    async def unheld_nodes(self) -> list[UnheldNode]:
+        """Every node no one holds and no node places, least recently used first."""
+        async with self._connect() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT n.key, COALESCE(n.used_at, n.created_at) AS used_at,"
+                    " (SELECT COALESCE(SUM(b.bytes), 0) FROM blobs b WHERE b.key = n.key) AS bytes"
+                    " FROM nodes n"
+                    " WHERE NOT EXISTS (SELECT 1 FROM node_owners o WHERE o.key = n.key)"
+                    " AND NOT EXISTS (SELECT 1 FROM node_members m WHERE m.child_key = n.key)"
+                    " ORDER BY used_at, n.key"
+                )
+            ).fetchall()
+        return [UnheldNode(r["key"], r["bytes"], r["used_at"]) for r in rows]
+
+    async def touch_nodes(self, keys: Iterable[str]) -> None:
+        """Record that each node of ``keys`` was used now. A key with no node is passed over."""
+        now = _now()
+        async with self._connect() as db:
+            await db.executemany(
+                "UPDATE nodes SET used_at = ? WHERE key = ?", [(now, key) for key in keys]
+            )
+            await db.commit()
+
     async def node_holders(self, key: str) -> list[str]:
         async with self._connect() as db:
             rows = await (
@@ -2295,6 +2364,7 @@ class Store:
         *,
         then: Callable[[], Awaitable[object]] | None = None,
         unless_held: bool = False,
+        unused_since: str | None = None,
     ) -> bool:
         """Remove the rows of ``key``: the node, its files, its holders and its members.
 
@@ -2310,6 +2380,10 @@ class Store:
         :class:`NodeInUse`; asked in that transaction too, so no holder or
         member is added between.
 
+        ``unused_since`` keeps a node used at that time or later in the same
+        way: ``False``, nothing removed and ``then`` not run, so a put that
+        finds or stores the node after it was listed for removal keeps it.
+
         The connection, and with it the write lock, is held until ``then``
         returns, cancelled or not; ``then`` therefore returns only once it no
         longer acts, waiting out any thread it runs.
@@ -2323,6 +2397,15 @@ class Store:
                     " UNION ALL SELECT 1 FROM node_members WHERE child_key = ? LIMIT 1"
                 )
                 if await (await db.execute(needed, (key, key))).fetchone() is not None:
+                    return False
+            if unused_since is not None:
+                used = await (
+                    await db.execute(
+                        "SELECT COALESCE(used_at, created_at) AS used_at FROM nodes WHERE key = ?",
+                        (key,),
+                    )
+                ).fetchone()
+                if used is not None and used["used_at"] >= unused_since:
                     return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
@@ -2439,8 +2522,16 @@ class _ConfiguredConnection:
 
     async def __aenter__(self):
         db = await self._conn
-        db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA foreign_keys=ON")
+        try:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            # Cut short here, by a cancellation above all, nothing reaches
+            # __aexit__; and a cancelled task kept with its result unread keeps
+            # this connection referenced, so its thread, which is no daemon,
+            # would hold the process open at exit.
+            await db.close()
+            raise
         self._db = db
         return db
 
@@ -2463,6 +2554,8 @@ async def _write_solid_rows(
         " VALUES (?, 'solid', ?, ?, ?, ?)",
         (key, json.dumps(doc, sort_keys=True), recipe, json.dumps(params), _now()),
     )
+    # Stored now, or found stored by a put that would have stored it: used either way.
+    await db.execute("UPDATE nodes SET used_at = ? WHERE key = ?", (_now(), key))
     await db.execute("DELETE FROM blobs WHERE key = ?", (key,))
     await db.executemany(
         "INSERT INTO blobs (key, kind, lod, path, bytes, sha256) VALUES (?, ?, ?, ?, ?, ?)",
