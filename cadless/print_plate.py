@@ -46,7 +46,9 @@ from cadless.print_fit import (
     mm_against,
     mm_within,
     printer_size,
+    reach_said,
     room,
+    within_reach,
 )
 from cadless.printer_profile import BuildVolume
 
@@ -202,6 +204,8 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     the room, and where that overruns the room, once more with each part's
     shorter side along the bed's width where it fits that way, which stands
     narrow parts side by side. A refusal names the size of each layout tried.
+    Each part is also held to the reach the slicer fills from a part's middle,
+    which is the part's own and not the block's, since each is its own object.
     Rows rather than a closer packing because the question asked of a plate is
     whether one of each part fits, and a layout a reader can predict makes a
     refusal one they can check.
@@ -229,6 +233,13 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
                 f"{name} is {part[0]} x {part[1]} mm, larger either way round than the "
                 f"{most[0]} x {most[1]} mm a part can take of the {bed}, which keeps room "
                 f"for {skirt}."
+            )
+        if not within_reach(w, d):
+            far, most = reach_said(w, d)
+            raise PlateError(
+                f"{name} is {mm(w)} x {mm(d)} mm, and its corners lie {far} mm from its "
+                f"middle; the slicer cannot fill a part reaching more than {most} mm from "
+                "its middle."
             )
         sides.append((w, d))
 

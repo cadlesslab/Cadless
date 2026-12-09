@@ -448,7 +448,9 @@ async def slice_version(
                         else {"percent": offer.percent, "size": list(offer.size)}
                     ),
                 }
-            fit_to = print_fit.scaled_target(volume)
+            # The box the offer was worked out against: the room, or the model's
+            # own box at the offer's scale where the slicer's reach is what binds.
+            fit_to = offer.fit_to
             # The turn those numbers assume, actually taken. The slicer fits each
             # axis against the matching one, so laying the model the other way
             # round than the offer assumed prints a different size than the one

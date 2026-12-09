@@ -1760,3 +1760,58 @@ def test_a_part_wider_than_a_room_of_a_millionth_can_count_is_refused_without_ra
     spec = AssemblySpec(volume=BuildVolume(13.200001, 200.0, 195.0), clearance_mm=0.2)
 
     assert evaluate_lone_part((1e303, 10.0, 10.0), spec).failures
+
+
+def test_a_part_reaching_past_what_the_slicer_fills_is_cut():
+    """It fits the room of a 2000 mm bed, so the room's sentence would call it one
+    that fits; the slicer still cannot fill it."""
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [1600.0, 1400.0, 30.0]]), huge)
+
+    (failure,) = report.failures
+    assert failure.startswith("part 2 is 1600 x 1400 x 30 mm and its corners lie 1063 mm")
+    assert "more than 1052 mm from its middle" in failure
+    assert "cut it into 2 along its width" in failure
+
+
+def test_a_lone_part_reaching_past_what_the_slicer_fills_is_told_so():
+    """It fits the room, so the room's sentence would say it does not fit a room
+    its own sides fit."""
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    (failure,) = evaluate_lone_part((1600.0, 1400.0, 30.0), huge).failures
+
+    assert "1600 x 1400 x 30 mm, and its corners lie 1063 mm from its middle" in failure
+    assert "does not fit the" not in failure
+
+
+def test_a_part_whose_room_cuts_leave_pieces_within_reach_is_cut_no_further():
+    """Its pieces are about 1000 x 1500 mm, well within the slicer's reach."""
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [2000.0, 3000.0, 30.0]]), huge)
+
+    (failure,) = report.failures
+    assert "cut it into 2 along its width and 2 along its depth" in failure
+
+
+def test_a_part_whose_joints_carry_its_pieces_past_the_reach_is_cut_once_more():
+    """Halved each way, a 2970 mm square's pieces lie within the reach by their
+    cuts alone, and past it once the joint each carries is counted."""
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [2970.0, 2970.0, 30.0]]), huge)
+
+    (failure,) = report.failures
+    assert "cut it into 2 along its width and 3 along its depth" in failure
+
+
+def test_a_long_narrow_part_is_cut_as_the_room_needs():
+    """Each half of a 3100 mm rail lies well within the slicer's reach."""
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    report = evaluate_assembly(_m(part_bboxes=[[100.0, 100.0, 50.0], [3100.0, 10.0, 10.0]]), huge)
+
+    (failure,) = report.failures
+    assert "cut it into 2 along its width," in failure

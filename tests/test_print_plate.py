@@ -511,3 +511,16 @@ def test_a_name_xml_cannot_carry_goes_by_its_number(tmp_path):
     assert print_plate.make_plate(parts, ["base", "lid\ufffe"], BED, out) is None
 
     assert list(_objects(out)) == ["base", "part 2"]
+
+
+def test_a_part_reaching_past_what_the_slicer_fills_is_refused_and_named(tmp_path):
+    """On a 2000 mm bed the room takes it, and the slicer would exit on it naming
+    no part."""
+    huge = BuildVolume(width=2000.0, depth=2000.0, height=195.0)
+    deck = _box(tmp_path / "deck.stl", (0, 0, 0), (1600, 1400, 10))
+
+    why = print_plate.make_plate([deck], ["deck"], huge, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("deck is 1600 x 1400 mm")
+    assert "its corners lie 1063 mm from its middle" in why
+    assert "more than 1052 mm" in why

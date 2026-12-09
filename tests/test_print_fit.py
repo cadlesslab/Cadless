@@ -592,6 +592,119 @@ class TestWhatSplittingWouldTake:
         offer = print_fit.split_offer([300.0, 250.0, 200.0], self.default())
         assert print_fit.split_sentence(offer) == (
             "It would take an assembly of at least 8 parts to fit. This model was "
-            "built in one piece, so that is a measure of how far past the build "
-            "volume this is rather than a way to print this version."
+            "built in one piece, so that is a measure of how far past what one "
+            "print can take this is rather than a way to print this version."
         )
+
+
+class TestTheSlicersReach:
+    """PrusaSlicer fills a model along lines laid from its middle in more than one
+    direction, counting in whole nanometres, and past a reach from that middle it
+    exits with ``cannot create std::vector larger than max_size()``, which names no
+    size. The fit check holds a footprint to that reach so the refusal names it
+    instead, and what it offers lies within it."""
+
+    def huge(self, height: float = 195.0):
+        return printer_profile.build_volume(
+            {"printer_bed_width": 2000, "printer_bed_depth": 2000, "printer_max_height": height}
+        )
+
+    def test_a_footprint_reaching_past_it_is_refused_saying_how_far(self):
+        why = print_fit.too_big_for([1600.0, 1400.0, 10.0], self.huge())
+
+        assert "Its corners lie 1063 mm from its middle" in why
+        assert "more than 1052 mm from its middle" in why
+
+    def test_a_footprint_within_it_is_passed(self):
+        assert print_fit.too_big_for([1487.0, 1487.0, 10.0], self.huge()) == ""
+
+    def test_a_long_narrow_model_the_room_takes_is_passed(self):
+        """Held to a square within the reach instead, the check would refuse a rail
+        the slicer prints."""
+        assert print_fit.too_big_for([1900.0, 10.0, 10.0], self.huge()) == ""
+
+    @pytest.mark.parametrize("size", [[1600.0, 1400.0, 10.0], [1600.0, 1400.0, 600.0]])
+    def test_a_model_past_it_is_sent_only_to_a_smaller_model(self, size):
+        """No printer setting moves the reach, whatever else is also true of it."""
+        why = print_fit.too_big_for(size, self.huge(height=500.0))
+
+        assert why.endswith("Ask for a smaller model.")
+
+    def test_a_refusal_within_it_still_offers_settings(self):
+        why = print_fit.too_big_for([1100.0, 600.0, 450.0], printer_profile.build_volume({}))
+
+        assert why.endswith("Ask for a smaller model, or set your printer's real size in Settings.")
+        assert "middle" not in why
+
+    def test_a_model_past_it_is_scaled_into_its_own_box_within_it(self):
+        """Aimed at the room, the slicer would scale it as far as the room allows,
+        which is past the reach."""
+        offer = print_fit.scale_offer([1600.0, 1400.0, 10.0], self.huge())
+
+        assert offer is not None and offer.fit_to is not None
+        box = offer.fit_to
+        assert math.hypot(box.width, box.depth) / 2 <= 1052
+        assert box.width / box.depth == pytest.approx(1600 / 1400)
+        assert offer.percent == pytest.approx(100 * 1052 / (math.hypot(1600, 1400) / 2), abs=0.1)
+
+    def test_the_offer_lies_within_it(self):
+        offer = print_fit.scale_offer([3000.0, 3000.0, 10.0], self.huge())
+
+        assert offer is not None
+        assert math.hypot(offer.size[0], offer.size[1]) / 2 <= 1052
+
+    def test_a_model_the_room_limits_is_aimed_at_the_room(self):
+        """A model within the reach is scaled only as far as the room needs."""
+        volume = self.huge(height=500.0)
+
+        offer = print_fit.scale_offer([1900.0, 10.0, 600.0], volume)
+
+        assert offer is not None
+        assert offer.fit_to == print_fit.room(volume)
+        assert offer.percent == pytest.approx(100 * print_fit.room(volume).height / 600, abs=0.1)
+
+    def test_a_footprint_too_long_to_square_is_measured_in_no_pieces(self):
+        """Its pieces, cut as far as a split goes, are past what a float squares."""
+        assert print_fit.split_offer([1.7e308, 1500.0, 10.0], self.huge()) is None
+
+    def test_a_model_past_it_is_measured_in_pieces_within_it(self):
+        offer = print_fit.split_offer([1600.0, 1400.0, 10.0], self.huge())
+
+        assert offer is not None and offer.pieces == 2
+
+    def test_pieces_the_room_s_cuts_leave_within_it_are_cut_no_further(self):
+        """Its pieces are 1000 x 1500 mm: counted as long as the room, each would
+        reach past and be cut again."""
+        offer = print_fit.split_offer([2000.0, 3000.0, 10.0], self.huge())
+
+        assert offer is not None and offer.pieces == 4
+
+    def test_pieces_reaching_past_are_cut_the_fewest_more_that_bring_them_within(self):
+        """Four 1500 mm squares reach past; two across and three along lie within."""
+        offer = print_fit.split_offer([3000.0, 3000.0, 10.0], self.huge())
+
+        assert offer is not None and offer.pieces == 6
+
+    def test_a_model_the_reach_scales_after_its_turn_is_aimed_at_its_turned_box(self):
+        """Its box laid flat, the slicer would scale it to fit that box turned, at
+        about half the size offered."""
+        volume = printer_profile.build_volume(
+            {"printer_bed_width": 2000, "printer_bed_depth": 1000, "printer_max_height": 195}
+        )
+
+        offer = print_fit.scale_offer([1000.0, 1900.0, 10.0], volume)
+
+        assert offer is not None and offer.turned and offer.fit_to is not None
+        assert offer.fit_to.width / offer.fit_to.depth == pytest.approx(1900 / 1000)
+
+    def test_a_long_narrow_model_is_measured_in_the_pieces_the_room_needs(self):
+        """Each half of a 3100 mm rail lies well within the reach."""
+        offer = print_fit.split_offer([3100.0, 10.0, 10.0], self.huge())
+
+        assert offer is not None and offer.pieces == 2
+
+    def test_the_widest_nozzle_is_the_one_the_reach_was_measured_at(self):
+        """Policy lock. The reach keeps the margin a 2 mm nozzle's lines take past a
+        model; a wider nozzle allowed in Settings would pass footprints the slicer
+        refuses in words that name no size."""
+        assert printer_profile.PRINTER_PROFILE_LIMITS["printer_nozzle_diameter"][1] == 2.0
