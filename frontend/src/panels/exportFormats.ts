@@ -27,13 +27,29 @@ export function partsOf(version: Version, kind: ArtifactKind): Version["artifact
   return version.artifacts.filter((a) => a.kind === kind).sort((a, b) => a.part - b.part);
 }
 
+/** How many parts the model is in, where `kind` holds files for fewer of them;
+ * `null` where it holds one for each.
+ *
+ * Its files, saved as the model's pieces, would then hand over part of the
+ * model as all of it. A server older than the count sends none, and the files
+ * are then all there is to count.
+ */
+export function partsHeldIfShort(version: Version, kind: ArtifactKind): number | null {
+  const held = version.parts_held ?? 0;
+  return partsOf(version, kind).length < held ? held : null;
+}
+
 /** What a format chip reads.
  *
  * A model in several pieces says so, because one click then saves several files
  * and a reader who was not told sees a burst of downloads they did not ask for.
+ * A format short of the model's parts says how many it holds, before the click
+ * that would be refused.
  */
 export function chipLabel(version: Version, kind: ArtifactKind): string {
   const count = partsOf(version, kind).length;
+  const held = partsHeldIfShort(version, kind);
+  if (held !== null) return `${FORMAT_META[kind].label} · ${count} of ${held} parts`;
   return count > 1 ? `${FORMAT_META[kind].label} · ${count} pieces` : FORMAT_META[kind].label;
 }
 

@@ -1303,19 +1303,23 @@ def _cut_before(store, version_id) -> None:
 
 
 def _catalog_step(store, root: Path, stl: int, glb: int, names: list[str] | None) -> int:
-    """Load a catalog item of one step holding ``stl`` STL and ``glb`` glb files,
-    through the loader, and return its version's id.
+    """Load a catalog item of one step holding ``stl`` STL and ``glb`` glb files
+    and return its version's id.
 
     Written under the root the build loads at startup, as an item shipped with
     it is: one that root does not hold is shown only as an unverified preview,
-    and refused printing before its files are counted."""
+    and refused printing before its files are counted. The loader refuses a
+    step whose formats hold files for unequal numbers of parts, so it loads as
+    many of each as the shorter holds, and the rest are recorded after it, as an
+    earlier release, which loaded such a step, left them."""
     house = settings.catalog_root / "parts" / "parts-item"
     (house / "steps").mkdir(parents=True)
     (house / "artifacts").mkdir()
     (house / "steps" / "01.py").write_text("result = 1\n")
+    loaded = min(stl, glb)
     artifacts = {}
-    for kind, count in (("stl", stl), ("glb", glb)):
-        for n in range(count):
+    for kind in ("stl", "glb"):
+        for n in range(loaded):
             rel = f"artifacts/{kind}{n}.{kind}"
             if kind == "stl":
                 box_stl(house / rel, (n * 100.0, 0.0, 0.0), (40, 30, 20))
@@ -1333,6 +1337,15 @@ def _catalog_step(store, root: Path, stl: int, glb: int, names: list[str] | None
         await store.init()
         project_id = await load_house(store, Ledger(root / "ledger.json"), house)
         (version,) = await store.list_versions(project_id)
+        kept = Path(store.version_artifact_dir(version.id))
+        for kind, count in (("stl", stl), ("glb", glb)):
+            for n in range(loaded, count):
+                later = kept / f"later_{kind}{n}.{kind}"
+                if kind == "stl":
+                    box_stl(later, (n * 100.0, 0.0, 0.0), (40, 30, 20))
+                else:
+                    later.write_bytes(b"glb")
+                await store.add_artifact(version.id, kind, str(later))
         return version.id
 
     return asyncio.run(go())

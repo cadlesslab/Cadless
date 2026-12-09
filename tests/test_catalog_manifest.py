@@ -301,11 +301,13 @@ def test_a_kind_whose_part_numbers_skip_one_is_refused(tmp_path, keys):
 def test_numbered_keys_group_a_kind_s_parts_in_part_order(tmp_path):
     item = tmp_path / "item"
     item.mkdir()
-    step = _step(artifacts={"glb:1": "a/1.glb", "stl": "a/0.stl", "glb": "a/0.glb"})
+    step = _step(
+        artifacts={"glb:1": "a/1.glb", "stl:1": "a/1.stl", "stl": "a/0.stl", "glb": "a/0.glb"}
+    )
     _write_item(item, {"id": "h", "name": "House", "steps": [step]})
     assert load_manifest(item).steps[0].artifact_parts() == {
         "glb": ["glb", "glb:1"],
-        "stl": ["stl"],
+        "stl": ["stl", "stl:1"],
     }
 
 
@@ -396,10 +398,27 @@ def test_a_name_of_the_longest_length_is_kept(tmp_path):
     assert load_manifest(item).steps[0].parts == names
 
 
-def test_parts_are_counted_by_the_part_files_of_the_most_files(tmp_path):
-    """Two stl parts and one step file are two parts, as the API numbers them."""
+_THREE_DRAWN = {
+    ("glb" if part == 0 else f"glb:{part}"): f"artifacts/01/model_p{part}.glb" for part in range(3)
+}
+
+
+@pytest.mark.parametrize(
+    "named",
+    [{}, {"parts": ["a", "b", "c"]}, {"parts": ["a", "b"]}],
+    ids=["unnamed", "named-for-the-most", "named-for-the-fewest"],
+)
+def test_a_step_whose_formats_hold_files_for_unequal_parts_is_refused(tmp_path, named):
     item = tmp_path / "item"
-    artifacts = {**_TWO_PARTS, "step": "artifacts/01/model_p0.step"}
+    step = _step(artifacts={**_THREE_DRAWN, **_TWO_PARTS}, **named)
+    _write_item(item, {"id": "h", "name": "H", "steps": [step]})
+    with pytest.raises(ValueError, match="glb 3, stl 2"):
+        load_manifest(item)
+
+
+def test_a_step_whose_formats_each_hold_a_file_per_part_loads(tmp_path):
+    item = tmp_path / "item"
+    artifacts = {**_TWO_PARTS, "glb": "artifacts/01/model_p0.glb", "glb:1": "artifacts/01/p1.glb"}
     _write_item(
         item, {"id": "h", "name": "H", "steps": [_step(artifacts=artifacts, parts=["a", "b"])]}
     )
