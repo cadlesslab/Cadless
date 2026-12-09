@@ -147,7 +147,8 @@ services:
     # read here to measure its motion, draw its guide or show the critic, are
     # read within `pipeline.MESHES_MOST_BYTES`, about 10 MB, and at most 64 part
     # files (`pipeline.MESHES_MOST_PARTS`, and the renderer's own
-    # `thumbnail.MAX_COMPOSITE_PARTS` for the critic).
+    # `thumbnail.MAX_COMPOSITE_PARTS` for the critic). A model sliced turned is
+    # first copied centred here, a block of facets at a time (`binary_stl.BLOCK`).
     #
     # The margin is the point. This is one uvicorn process serving chat as well,
     # so being killed for memory takes everything with it, and the route that can
