@@ -21,7 +21,9 @@ def run(tmp_path):
 
 def _take(run_dir, dest, **caps):
     return take_run(
-        run_dir, dest, **({"cap": _CAP, "max_files": 100, "max_bytes": 100 * _CAP} | caps)
+        run_dir,
+        dest,
+        **({"cap": _CAP, "solid_cap": _CAP, "max_files": 100, "max_bytes": 100 * _CAP} | caps),
     )
 
 
@@ -243,8 +245,14 @@ def test_a_build_s_solid_is_taken_last_with_its_files(run):
         {"max_bytes": len(b"this build") + len(b"its solid, too large") - 1},
         {"max_files": 1},
         {"cap": len(b"this build")},
+        {"solid_cap": len(b"its solid, too large") - 1},
     ],
-    ids=["past-what-the-files-leave-in-all", "past-the-file-count", "past-a-file-s-cap"],
+    ids=[
+        "past-what-the-files-leave-in-all",
+        "past-the-file-count",
+        "past-a-file-s-cap",
+        "past-what-the-store-takes",
+    ],
 )
 def test_a_solid_past_what_the_caps_leave_is_left_and_the_build_taken(run, caps):
     run_dir, dest = run
@@ -337,6 +345,43 @@ def test_a_layout_past_what_the_caps_leave_leaves_its_solids_too(run):
     _laid_out(run_dir, b"solid 0", b"solid 1", kit=b"a layout too large")
 
     assert _take(run_dir, dest, cap=len(b"this build")) == {"model_p0.stl"}
+
+
+def test_a_leaf_past_what_the_store_takes_is_left_and_one_at_it_taken(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "leaf_0.brep", b"a leaf, too large")
+    _write(run_dir / "leaf_1.brep", b"a leaf")
+
+    assert _take(run_dir, dest, solid_cap=len(b"a leaf")) == {"model.stl", "leaf_1.brep"}
+
+
+def test_part_solids_and_a_layout_each_at_its_reader_s_cap_are_taken(run, monkeypatch):
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_LAYOUT_BYTES", len(b"{}"))
+    _laid_out(run_dir, b"solid 0", b"solid 1", kit=b"{}")
+
+    assert _take(run_dir, dest, solid_cap=len(b"solid 0")) == {
+        "model_p0.stl",
+        "solid_0.brep",
+        "solid_1.brep",
+        "kit.json",
+    }
+
+
+def test_a_layout_past_what_its_reader_takes_is_never_copied(run, monkeypatch):
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_LAYOUT_BYTES", len(b"{}"))
+    _laid_out(run_dir, b"solid 0", kit=b"{ }")
+
+    assert _take(run_dir, dest) == {"model_p0.stl"}
+
+
+def test_a_part_solid_past_what_the_store_takes_is_never_copied(run):
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1, too large", kit=b"{}")
+
+    assert _take(run_dir, dest, solid_cap=len(b"solid 0")) == {"model_p0.stl"}
 
 
 @pytest.mark.parametrize(

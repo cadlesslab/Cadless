@@ -32,7 +32,7 @@ from cadless.artifact_kinds import (
     leaf_number,
     part_solid_number,
 )
-from cadless.assembly_tree import MAX_PARTS
+from cadless.assembly_tree import MAX_LAYOUT_BYTES, MAX_PARTS
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,7 @@ def take_run(
     cap: int,
     max_files: int,
     max_bytes: int,
+    solid_cap: int,
     leaves_only: bool = False,
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
@@ -273,6 +274,10 @@ def take_run(
     against ``max_files``; the leaves and part solids do not, since a build has
     one for each solid it built, but more of them than a build may have parts
     refuse the run, as more files do.
+
+    The solid, each leaf and each part solid are held to ``solid_cap`` as well,
+    and the layout to :data:`MAX_LAYOUT_BYTES`, so none that whatever reads it
+    would refuse is copied.
 
     ``leaves_only`` takes a closure's leaves and nothing else, and clears only
     ``dest``'s earlier leaves: what a build that failed wrote is no build's
@@ -325,15 +330,18 @@ def take_run(
                     )
             extras = [SOLID_FILE] if solid and len(names) < max_files else []
             for name in [*extras, *sorted(leaves, key=leaf_number)]:
-                size = _take_if_it_fits(held, name, dest, min(cap, max_bytes - copied))
+                size = _take_if_it_fits(held, name, dest, min(cap, solid_cap, max_bytes - copied))
                 if size is not None:
                     copied += size
                     kept.append(name)
             laid_out = sorted(part_solids, key=part_solid_number)
             whole = [part_solid_number(name) for name in laid_out] == list(range(len(laid_out)))
             if kit and laid_out and whole:
-                taking = [*laid_out, KIT_FILE]
-                copied += _take_all_or_none(held, taking, dest, cap, max_bytes - copied, kept)
+                # Each held to what reads it as well, so one past that is never
+                # copied only to be refused once it is.
+                taking = [(name, min(cap, solid_cap)) for name in laid_out]
+                taking.append((KIT_FILE, min(cap, MAX_LAYOUT_BYTES)))
+                copied += _take_all_or_none(held, taking, dest, max_bytes - copied, kept)
             elif kit or laid_out:
                 logger.info("the build's part solids were left in staging: not a whole set")
         except BaseException:
@@ -346,21 +354,21 @@ def take_run(
 
 
 def _take_all_or_none(
-    held: int, names: list[str], dest: Path, cap: int, room: int, kept: list[str]
+    held: int, names: list[tuple[str, int]], dest: Path, room: int, kept: list[str]
 ) -> int:
     """Copy every one of ``names`` into ``dest``, adding each to ``kept``, or none; return the bytes.
 
-    Where any is not taken -- past ``cap`` or what ``room`` leaves, not a plain
-    file, or a copy that fails -- those copied are removed again and nothing
-    is: a build stored part by part with a part missing would store a tree with
-    a hole in it.
+    Each name comes with its own cap. Where any is not taken -- past its cap or
+    what ``room`` leaves, not a plain file, or a copy that fails -- those copied
+    are removed again and nothing is: a build stored part by part with a part
+    missing would store a tree with a hole in it.
     """
     copied = 0
-    for place, name in enumerate(names):
+    for place, (name, cap) in enumerate(names):
         size = _take_if_it_fits(held, name, dest, min(cap, room - copied))
         if size is None:
             # Kept as each is taken, so a raise between them still has them removed.
-            for taken in names[:place]:
+            for taken, _ in names[:place]:
                 (dest / taken).unlink(missing_ok=True)
                 kept.remove(taken)
             return 0
