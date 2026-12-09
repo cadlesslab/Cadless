@@ -113,17 +113,17 @@ API's own `data` volume.
    Most of them reach an external process's *command line*:
    `cadless/printer_profile.py` turns them into slicer flags. That is why every
    one is checked twice against a single range table,
-   `printer_profile.PRINTER_PROFILE_LIMITS` — refused at the input so
-   the reader is told there, and fallen back to the default on the way out so a
-   hand-edited `settings.json` cannot put `1e-09` in an argv. The argv is a list
-   and never a shell string, so the risk being managed is an unusable value
-   rather than an injected one. Two members reach no flag and are in the table
-   anyway, because the input check is worth having wherever the value leaves
-   this process: the cartridge's capacity is a number reported back, and the
-   joint clearance is told to the model that writes the part, where a bad value
-   is an assembly that does not go together rather than a print that leaves the
-   bed. Unset stays unset: an installation that has saved
-   nothing slices exactly as it did before the profile existed.
+   `printer_profile.PRINTER_PROFILE_LIMITS` — refused at the input so the reader
+   is told there, and fallen back to the default on the way out (a height an
+   earlier release saved past the slicer's ceiling is held to it) so a
+   hand-edited `settings.json` cannot put `1e-09` in an argv, a list and never a
+   shell string: the risk is an unusable value, not an injected one. Two members
+   reach no flag and are in the table anyway, because the input check is worth
+   having wherever the value leaves this process: the cartridge's capacity is a
+   number reported back, and the joint clearance is told to the model that
+   writes the part, where a bad value is an assembly that does not go together
+   rather than a print that leaves the bed. Unset stays unset: an installation
+   that has saved nothing slices exactly as it did before the profile existed.
 
    A sliced job records which profile it was cut under, and `/gcode` and `/send`
    refuse one that disagrees with the profile configured now. While the profile

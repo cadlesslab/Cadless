@@ -470,6 +470,7 @@ async def slice_version(
             profile=profile,
             fit_to=fit_to,
             rotate_degrees=rotate,
+            center=(volume.width / 2, volume.depth / 2),
         )
     return {
         "ok": outcome.ok,

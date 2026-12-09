@@ -217,8 +217,8 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
             raise PlateError(
                 f"{name} is {tall} mm tall, and the printer builds {printer_size(height)} mm high."
             )
-        if last_layer_top(h) > height + SLACK_MM:
-            tall, ends = last_layer_against(h, height)
+        if last_layer_top(h, volume.first_layer, volume.layer) > height + SLACK_MM:
+            tall, ends = last_layer_against(h, volume)
             raise PlateError(
                 f"{name} is {tall} mm tall, and sliced in layers its last one would end at "
                 f"{ends} mm, above the {printer_size(height)} mm the printer builds."

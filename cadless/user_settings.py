@@ -28,7 +28,7 @@ from typing import Any
 
 from cadless.config import settings
 from cadless.model_profiles import PROFILES
-from cadless.printer_profile import PRINTER_PROFILE_LIMITS
+from cadless.printer_profile import PRINTER_PROFILE_LIMITS, saved_height
 from cadless.printing import AddressRefused, refuse_public_literal
 
 # Non-secret UI field -> environment variable (CADLESS_*) it corresponds to.
@@ -409,6 +409,8 @@ def _validate_printer_profile(patch: dict[str, Any]) -> None:
             raise ValueError(f"{field}={raw!r} is not a measurement")
         try:
             value = float(raw)
+        except OverflowError:
+            raise ValueError(f"{field} is too large a number") from None
         except (TypeError, ValueError):
             raise ValueError(f"{field}={raw!r} is not a number") from None
         if not math.isfinite(value):
@@ -563,6 +565,12 @@ def status() -> dict[str, Any]:
     }
     for field in _SAVED_ONLY_FIELDS:
         out[field] = saved.get(field)
+    # As it is read rather than as the file holds it: the panel sends every box
+    # back when it saves, and a height shown past the slicer's ceiling would
+    # have every later save refused.
+    held = saved_height(saved)
+    if held is not None:
+        out["printer_max_height"] = held
     return out
 
 

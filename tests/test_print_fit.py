@@ -153,7 +153,7 @@ class TestWhetherItCouldFitAtAll:
         assert print_fit.too_big_for([20.0, 20.0, 1e39], endless) == ""
 
     def test_a_printer_too_short_for_the_first_layer_leaves_no_height(self):
-        assert print_fit.tallest(0.2) == 0
+        assert print_fit.tallest(0.2, 0.3, 0.2) == 0
 
     def test_the_printer_is_named_by_its_own_size(self):
         """Rounded, a 220.06 mm bed read as 220.1 beside the room it leaves."""
@@ -293,7 +293,7 @@ class TestWhetherItCouldFitAtAll:
         """Each pair measured with PrusaSlicer 2.9.2 on a box of that height. At
         0.4, 1.8, 50.4 and 198.2 the sum in double precision lands on the other
         side of the layer's middle than the single-precision mesh does."""
-        assert print_fit.last_layer_top(height) == pytest.approx(top)
+        assert print_fit.last_layer_top(height, 0.3, 0.2) == pytest.approx(top)
 
     def test_a_bed_too_small_for_the_skirt_takes_nothing(self):
         tiny = printer_profile.BuildVolume(10.0, 10.0, 195.0)
@@ -316,6 +316,48 @@ class TestWhetherItCouldFitAtAll:
         # measured side is below zero: each was refused with a size nobody measured.
         for bbox in (["300", "300", "300"], [True, 300.0, 300.0], [-300.0, 300.0, 10.0]):
             assert print_fit.too_big_for(bbox, self.default()) == ""
+
+
+class TestTheLayersFollowTheNozzle:
+    """A nozzle finer than a layer is sliced in layers held to its width, so
+    where a model's last layer ends, and the height a model can take, move with
+    the nozzle."""
+
+    def fine(self):
+        return printer_profile.build_volume({"printer_nozzle_diameter": 0.25})
+
+    def test_the_last_layer_ends_on_the_nozzle_s_layers(self):
+        """Seen with PrusaSlicer 2.9.2: a 2 mm box at a 0.25 mm nozzle ends at 2.05."""
+        volume = self.fine()
+        assert print_fit.last_layer_top(2.0, volume.first_layer, volume.layer) == pytest.approx(
+            2.05
+        )
+
+    def test_the_room_s_height_is_on_the_nozzle_s_layers(self):
+        assert print_fit.room(self.fine()).height == pytest.approx(194.949)
+        assert print_fit.room(printer_profile.build_volume({})).height == pytest.approx(194.999)
+
+    def test_a_nozzle_finer_than_a_layer_ends_the_last_layer_on_its_own_layers(self):
+        """Seen with PrusaSlicer 2.9.2: a 195 mm box at a 0.1 mm nozzle ends at 195,
+        where the default layers would end it at 195.1."""
+        volume = printer_profile.build_volume({"printer_nozzle_diameter": 0.1})
+
+        assert print_fit.last_layer_top(195.0, volume.first_layer, volume.layer) == pytest.approx(
+            195.0
+        )
+        assert print_fit.too_big_for([20.0, 20.0, 195.0], volume) == ""
+
+    def test_the_room_s_height_steps_by_the_nozzle_s_later_layers(self):
+        volume = printer_profile.build_volume(
+            {"printer_nozzle_diameter": 0.1, "printer_max_height": 195.07}
+        )
+        assert print_fit.room(volume).height == pytest.approx(195.049)
+
+    def test_a_model_the_coarse_layers_fit_is_refused_on_the_fine_ones(self):
+        why = print_fit.too_big_for([20.0, 20.0, 194.96], self.fine())
+
+        assert "195.05" in why
+        assert print_fit.too_big_for([20.0, 20.0, 194.96], printer_profile.build_volume({})) == ""
 
 
 class TestOfferingToScaleItDown:
