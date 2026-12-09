@@ -341,6 +341,37 @@ def test_a_cut_off_script_fails_validation_as_cut_off_and_the_repair_is_told():
     assert gen.last_repair_error == first.error
 
 
+def test_a_params_block_a_version_cannot_record_fails_validation_and_the_repair_is_told():
+    """Built, it would be a version whose record cannot be written, which ended
+    the turn; refused here, the repair is told which entry and why."""
+    unrecordable = "from build123d import *\nparams = {'holes': {1, 2}}\nresult = Box(1, 1, 1)\n"
+    gen = FakeGen([unrecordable, BANNED])
+    result = Pipeline(generator=gen, config=Settings(repair_max_attempts=2)).run("a plate")
+
+    first = result.attempts[0]
+    assert first.stage == "validate"
+    assert "`params` entry 'holes' holds a set" in first.error
+    assert gen.last_repair_error == first.error
+
+
+def test_a_script_the_parser_cannot_read_is_refused_not_raised():
+    """The gate refuses it; what is asked beside the gate must not raise on it."""
+    gen = FakeGen(["x = " + "-" * 6_000 + "1\n"])
+    result = Pipeline(generator=gen, config=Settings(repair_max_attempts=1)).run("a plate")
+
+    assert result.attempts[0].stage == "validate" and "too large" in result.attempts[0].error
+
+
+def test_a_set_outside_the_params_block_is_not_refused_for_it():
+    kept = "import os\nkept = {1, 2}\nparams = {'holes': [1, 2]}\nresult = 1\n"
+    gen = FakeGen([kept])
+    result = Pipeline(generator=gen, config=Settings(repair_max_attempts=1)).run("a plate")
+
+    first = result.attempts[0]
+    assert first.stage == "validate" and "os" in first.error
+    assert "a set" not in first.error
+
+
 def test_an_edit_whose_blocks_did_not_apply_fails_and_is_never_returned():
     # The failed patch is the unchanged prior script; passed as though edited,
     # it would build, succeed and be stored as the edit the user asked for.

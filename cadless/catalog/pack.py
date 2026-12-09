@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
+from cadless.params import extract_params, unrecordable
 from cadless.validation import validate_code
 
 # Excluded from the digest so a signature can be taken over the digest and then
@@ -806,11 +807,18 @@ def verify_steps(package: ClsPackage) -> list[StepRefusal]:
     The same check an upload gate runs, for the reason that gate running it is
     not enough: it saw the package once, and this one
     may have been edited since or never have been through it at all. The threat
-    lands here — this is the machine that runs the code.
+    lands here — this is the machine that runs the code. A step whose ``params``
+    block a version could not record is refused here too, which the gate does
+    not ask.
     """
     refused = []
     for path, source in sorted(package.steps().items()):
-        verdict = validate_code(source)
-        if not verdict.ok:
-            refused.append(StepRefusal(path=path, reasons=tuple(verdict.reasons)))
+        reasons = list(validate_code(source).reasons)
+        # Beside the gate rather than in it, as the pipeline asks it: a block a
+        # version cannot record builds, and then fails the import as a 500.
+        unrecorded = unrecordable(extract_params(source))
+        if unrecorded is not None:
+            reasons.append(unrecorded)
+        if reasons:
+            refused.append(StepRefusal(path=path, reasons=tuple(reasons)))
     return refused

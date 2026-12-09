@@ -56,7 +56,7 @@ from cadless.assertions import (
 from cadless.config import Settings, settings
 from cadless.exporters import exported_parts
 from cadless.llm.types import ContentBlock
-from cadless.params import extract_params
+from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
 from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
 from cadless.validation import ValidationResult, validate_code
@@ -300,6 +300,21 @@ class GenerationResult:
 UNAVAILABLE_STAGE = "unavailable"
 
 
+def _gated(code: str) -> ValidationResult:
+    """The gate's verdict on ``code``, refusing as well a ``params`` block a version
+    could not record, so the repair is told why rather than the build failing to
+    be recorded once it has run.
+
+    Asked beside the gate rather than by it: the gate is the sandbox's first
+    layer and is copied as it is where this package is not.
+    """
+    verdict = validate_code(code)
+    unrecorded = unrecordable(extract_params(code))
+    if unrecorded is None:
+        return verdict
+    return ValidationResult(ok=False, reasons=[*verdict.reasons, unrecorded])
+
+
 class Pipeline:
     def __init__(
         self,
@@ -496,7 +511,7 @@ class Pipeline:
             if isinstance(code, CutOffScript | PatchFailed):
                 verdict = ValidationResult(ok=False, reasons=[code.reason])
             else:
-                verdict = validate_code(code)
+                verdict = _gated(code)
             if not verdict.ok:
                 last_error = "validation: " + "; ".join(verdict.reasons)
                 _emit_stage(on_progress, "validate", "error", n, last_error)
