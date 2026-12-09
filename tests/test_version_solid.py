@@ -844,6 +844,240 @@ def _tree_kept(store, solids, version, sources, owner=A):
     )
 
 
+def test_a_part_waits_its_turn_at_the_gate_however_long_lone_puts_hold_it(
+    store, solids, tmp_path, monkeypatch
+):
+    """A part given up would let its whole build go."""
+    monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.05)
+    made, _ = solids
+    version = _version(store, A, parts=_CAR_PARTS)
+    sources = _sources(tmp_path)
+
+    async def go():
+        gate = solid_store._one_at_a_time()
+        await gate.acquire()
+        keeping = asyncio.ensure_future(
+            store.keep_version_tree(
+                version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+            )
+        )
+        await asyncio.sleep(0.3)
+        gate.release()
+        return await keeping
+
+    root = asyncio.run(go())
+
+    assert _read(store, version.id).root_key == root
+
+
+def test_one_build_s_parts_are_all_stored_before_the_next_build_s(store, solids, tmp_path):
+    """So a lone put waits behind one build's part at most, never behind many."""
+    made, measured = solids
+    other_code, other_params = CODE.replace("10.0", "11.0"), {"w": 11.0, "n": 2}
+    first = _version(store, A, parts=_CAR_PARTS)
+    second = _version(store, A, code=other_code, parts=_CAR_PARTS)
+
+    async def go():
+        await asyncio.gather(
+            store.keep_version_tree(
+                first.id,
+                made,
+                _sources(tmp_path / "first"),
+                _CAR,
+                recipe=CODE,
+                params=PARAMS,
+                types=TYPES,
+                owner=A,
+            ),
+            store.keep_version_tree(
+                second.id,
+                made,
+                _sources(tmp_path / "second", (b"hull", b"rotor")),
+                _CAR,
+                recipe=other_code,
+                params=other_params,
+                types=TYPES,
+                owner=A,
+            ),
+        )
+
+    asyncio.run(go())
+
+    assert measured in (
+        [b"body", b"wheel", b"hull", b"rotor"],
+        [b"hull", b"rotor", b"body", b"wheel"],
+    )
+
+
+def _held_turn_then_kept(store, solids, version, sources, held_for):
+    """Keep ``version``'s build while another build holds the builds' turn for ``held_for`` s."""
+    made, _ = solids
+
+    async def go():
+        turn = solid_store._one_build_at_a_time()
+        await turn.gate.acquire()
+        keeping = asyncio.ensure_future(
+            store.keep_version_tree(
+                version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+            )
+        )
+        await asyncio.sleep(held_for)
+        turn.gate.release()
+        return await keeping
+
+    return asyncio.run(go())
+
+
+def test_a_build_waits_its_turn_however_long_the_build_before_it_takes(
+    store, solids, tmp_path, monkeypatch
+):
+    """A build saved just after a long one is stored after it, not given up."""
+    monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.05)
+    version = _version(store, A, parts=_CAR_PARTS)
+
+    root = _held_turn_then_kept(store, solids, version, _sources(tmp_path), held_for=0.5)
+
+    assert _read(store, version.id).root_key == root
+
+
+def _keeping(store, made, version, where):
+    return asyncio.ensure_future(
+        store.keep_version_tree(
+            version.id,
+            made,
+            _sources(where),
+            _CAR,
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            owner=A,
+        )
+    )
+
+
+async def _until_waiting(count):
+    """Until ``count`` builds wait for their turn; past :data:`_HELD_S`, a failure rather than a hang."""
+    async with asyncio.timeout(_HELD_S):
+        while solid_store._one_build_at_a_time().waiting < count:
+            await asyncio.sleep(0.01)
+
+
+def test_a_build_past_those_already_waiting_is_refused_before_anything_is_stored(
+    store, solids, tmp_path, monkeypatch
+):
+    """So the solids the waiting builds hold stay bounded; the refused one takes no place."""
+    monkeypatch.setattr(solid_store, "_BUILDS_WAITING", 1)
+    made, _ = solids
+    waiting, refused, later = (_version(store, A, parts=_CAR_PARTS) for _ in range(3))
+
+    async def go():
+        turn = solid_store._one_build_at_a_time()
+        await turn.gate.acquire()
+        first = _keeping(store, made, waiting, tmp_path / "waiting")
+        await _until_waiting(1)
+        # Bounded: a build let wait would wait on the turn this test holds, for ever.
+        with pytest.raises(SolidRefused, match="already waiting"):
+            async with asyncio.timeout(_HELD_S):
+                await store.keep_version_tree(
+                    refused.id,
+                    made,
+                    _sources(tmp_path / "refused"),
+                    _CAR,
+                    recipe=CODE,
+                    params=PARAMS,
+                    types=TYPES,
+                    owner=A,
+                )
+        turn.gate.release()
+        await first
+        await _keeping(store, made, later, tmp_path / "later")
+
+    asyncio.run(go())
+
+    assert _read(store, refused.id).root_key is None
+    assert _read(store, waiting.id).root_key is not None
+    assert _read(store, later.id).root_key is not None
+
+
+def test_a_build_that_stops_waiting_gives_up_its_place(store, solids, tmp_path, monkeypatch):
+    """Whether it is cancelled or given its turn, so the queue is never full of none."""
+    monkeypatch.setattr(solid_store, "_BUILDS_WAITING", 1)
+    made, _ = solids
+    cancelled, waited, later = (_version(store, A, parts=_CAR_PARTS) for _ in range(3))
+
+    async def go():
+        turn = solid_store._one_build_at_a_time()
+        await turn.gate.acquire()
+        gone = _keeping(store, made, cancelled, tmp_path / "cancelled")
+        await _until_waiting(1)
+        gone.cancel()
+        await asyncio.wait({gone})
+        second = _keeping(store, made, waited, tmp_path / "waited")
+        await _until_waiting(1)
+        turn.gate.release()
+        await second
+        await _keeping(store, made, later, tmp_path / "later")
+
+    asyncio.run(go())
+
+    assert _read(store, waited.id).root_key is not None
+    assert _read(store, later.id).root_key is not None
+
+
+def test_a_build_s_bound_runs_from_its_turn_not_from_its_wait(store, solids, tmp_path, monkeypatch):
+    made, _ = solids
+    measure = made.measure
+
+    def slow(solid, into):
+        time.sleep(0.3)
+        return measure(solid, into)
+
+    monkeypatch.setattr(made, "measure", slow)
+    monkeypatch.setattr(solid_store, "_PARTS_SECS", 1.8)
+    version = _version(store, A, parts=_CAR_PARTS)
+
+    root = _held_turn_then_kept(store, solids, version, _sources(tmp_path), held_for=2.0)
+
+    assert _read(store, version.id).root_key == root
+
+
+def test_a_part_s_own_timeout_is_raised_as_itself_not_as_the_build_s_bound(
+    store, solids, tmp_path, monkeypatch
+):
+    made, _ = solids
+
+    def times_out(solid, into):
+        raise TimeoutError("the measurement's own")
+
+    monkeypatch.setattr(made, "measure", times_out)
+    version = _version(store, A, parts=_CAR_PARTS)
+
+    with pytest.raises(TimeoutError, match="the measurement's own"):
+        _tree_kept(store, solids, version, _sources(tmp_path))
+
+
+def test_a_build_not_stored_within_its_bound_lets_go_of_every_part(
+    store, solids, tmp_path, monkeypatch
+):
+    made, _ = solids
+    measure = made.measure
+
+    def slow(solid, into):
+        if solid.read_bytes() == b"wheel":
+            time.sleep(1.0)
+        return measure(solid, into)
+
+    monkeypatch.setattr(made, "measure", slow)
+    monkeypatch.setattr(solid_store, "_PARTS_SECS", 0.5)
+    version = _version(store, A, parts=_CAR_PARTS)
+
+    with pytest.raises(SolidRefused, match="not stored within"):
+        _tree_kept(store, solids, version, _sources(tmp_path))
+
+    assert asyncio.run(_rows(store, "SELECT key FROM nodes")) == []
+    assert _read(store, version.id).root_key is None
+
+
 async def _rows(store, sql, *args):
     async with aiosqlite.connect(store.db_path) as db:
         return [tuple(row) for row in await (await db.execute(sql, args)).fetchall()]

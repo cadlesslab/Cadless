@@ -373,9 +373,14 @@ Every change that writes, imports into or serves the store keeps all four.
   rebuilds it or a trusted signer signs it.
 - A build of several parts is stored a part at a time, each measured in turn
   under the one gate every entry takes, and all or nothing: a part that cannot
-  be stored, or waits past its turn behind others, lets go of the parts stored
-  before it. A build of many distinct solids holds the gate for as many
-  measurements. And since an item is keyed by each of its parts, a damaged entry under
+  be stored lets go of the parts stored before it. One build is stored at a
+  time, so a lone put waits behind one of its parts, never the whole build,
+  and a build's parts wait their turn behind lone puts rather than give way.
+  At most four builds wait for their turn at once, and one more is refused, so
+  the solids that waiting builds hold stay bounded. A build of many
+  distinct solids still takes as many measurements, one after another, and one
+  not stored within an hour of its turn is let go of whole: a build whose
+  solids take longer than that to measure is never stored. And since an item is keyed by each of its parts, a damaged entry under
   one part's key, which is not replaced while an item is keyed by it, refuses
   every later store of that build until each version holding it is gone.
 - The four rules are a security boundary in the sense of ADR-0003: loosening one

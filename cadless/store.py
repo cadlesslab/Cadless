@@ -2044,7 +2044,8 @@ class Store:
         ``sources`` holds each distinct solid of the build, by its number, as
         :func:`cadless.solid_store.store_solid` takes one, and ``parts`` its
         layout, as :func:`cadless.members.kit_record` reads it. Each solid
-        is stored as a part of ``recipe``, and the build's members nodes are
+        is stored as a part of ``recipe`` by
+        :func:`cadless.solid_store.store_parts`, and the build's members nodes are
         written over them as :func:`cadless.members.build_nodes` gives them,
         with a row for each member. Every node is held for the version, as
         ``version:<id>``, and the root's key recorded as its ``root_key``; the
@@ -2062,7 +2063,8 @@ class Store:
         nodes than :data:`cadless.members.MAX_NODES`.
         Raises :class:`LookupError` when this owner has no such version, or
         where the version or a part is gone by the time it is recorded; and
-        whatever storing a solid raises. Where anything raises, the version
+        whatever :func:`~cadless.solid_store.store_parts` raises. Where anything
+        raises, the version
         lets go of what it held, and each part it stored is retired unless
         another holds it or an item is keyed by it. A caller cancelled between
         two parts leaves those stored so far held for the version, so they go
@@ -2070,7 +2072,7 @@ class Store:
         """
         # Imported here: the solid store's module imports this one.
         from cadless.members import MAX_NODES, build_nodes, node_count  # noqa: PLC0415
-        from cadless.solid_store import SolidRefused, retire_solid, store_solid  # noqa: PLC0415
+        from cadless.solid_store import SolidRefused, retire_solid, store_parts  # noqa: PLC0415
 
         await self._writable_version(version_id, owner)
         # Both come from the build; the part list is what the version shows, so
@@ -2100,20 +2102,9 @@ class Store:
                 await db.commit()
 
         try:
-            # TECH-DEBT: each distinct solid is measured on the worker in a
-            # request of its own, so a build of many holds the gate as many times /
-            # measuring a build's solids in one request resolves it.
-            for number, source in enumerate(sources):
-                await store_solid(
-                    self,
-                    solids,
-                    source,
-                    recipe=recipe,
-                    params=params,
-                    types=types,
-                    then=hold,
-                    part=number,
-                )
+            await store_parts(
+                self, solids, sources, recipe=recipe, params=params, types=types, then=hold
+            )
             # Off the event loop: a layout may hold thousands of groups.
             built = await asyncio.to_thread(build_nodes, parts, held)
             async with self._connect() as db:
