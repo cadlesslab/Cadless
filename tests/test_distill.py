@@ -265,7 +265,7 @@ def test_distill_raises_typed_error_when_provider_lacks_embeddings(tmp_path):
 
 def test_auto_distill_skips_quietly_when_embeddings_unsupported(tmp_path, caplog):
     """The flywheel treats a no-embeddings provider as an expected skip: no entry,
-    no exception, and no per-turn WARNING noise (a quiet INFO instead)."""
+    no exception, and no line printed on every turn (it is said at DEBUG)."""
     import logging
 
     from cadless.llm.providers.anthropic import AnthropicChatProvider
@@ -288,6 +288,6 @@ def test_auto_distill_skips_quietly_when_embeddings_unsupported(tmp_path, caplog
             )
         assert out is None
         assert await s.list_kb_entries() == []
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not [r for r in caplog.records if r.levelno >= logging.INFO]
 
     run(go())

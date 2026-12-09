@@ -228,6 +228,43 @@ async def _autoload_catalog(store: Store) -> None:
                 logger.info("autoloaded %d catalog item(s) from %s", len(fresh), catalog_dir)
 
 
+#: The engine's own loggers, by the package each one's name starts with.
+_OWN_LOGGERS = ("backend", "cadless")
+
+
+def _while_the_root_has_no_handler(record: logging.LogRecord) -> bool:
+    """Whether nothing is set up on the root logger to print ``record`` instead."""
+    return not logging.getLogger().handlers
+
+
+def _print_own_lines() -> None:
+    """Print the engine's own INFO lines, where nothing else was set up to.
+
+    Under uvicorn's own logging, uvicorn's loggers print and the root is left at
+    Python's default, which drops everything under WARNING: the reports the
+    start-up makes, such as the artifact sweep's, among it. Opening the root at
+    INFO would print every library's INFO lines too, and an HTTP client says
+    each request it makes there. So only the engine's own loggers get a handler.
+
+    A root that has a handler was set up by whoever runs the API, with a log
+    config of their own, and is left to them; so is a logger an earlier start of
+    the app in the same process gave one. The handler stands down, too, whenever
+    the root has gained one since -- a library can set logging up when it is
+    first imported -- because a record goes on to the root's handler as well,
+    and printed here too it would print twice.
+    """
+    if logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.addFilter(_while_the_root_has_no_handler)
+    handler.setFormatter(logging.Formatter("%(levelname)s:  %(name)s: %(message)s"))
+    for name in _OWN_LOGGERS:
+        own = logging.getLogger(name)
+        if not own.handlers:
+            own.setLevel(logging.INFO)
+            own.addHandler(handler)
+
+
 def _warn_if_unconfined() -> None:
     """Say so where builds go to a worker but staging was left under the data directory.
 
@@ -248,6 +285,8 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # First, so that what the rest of the start-up says is printed.
+        _print_own_lines()
         # Taken before anything can start a turn, so every reply older than this
         # belongs to a process that has gone.
         started = datetime.now(UTC).isoformat()
