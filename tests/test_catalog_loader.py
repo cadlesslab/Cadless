@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from cadless.catalog import ledger as ledger_module
-from cadless.catalog.ledger import Ledger
+from cadless.catalog.ledger import Ledger, LedgerBusy
 from cadless.catalog.loader import (
     clear_all,
     clear_house,
@@ -1431,20 +1431,29 @@ def test_an_item_whose_sizes_could_not_be_set_keeps_the_hash_that_says_so(tmp_pa
     assert after == before  # so the next load converts it
 
 
-def test_a_ledger_that_cannot_record_the_conversion_does_not_fail_the_load(tmp_path, monkeypatch):
-    from cadless.catalog.ledger import LedgerBusy
-
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(lambda: LedgerBusy("held"), id="busy"),
+        pytest.param(lambda: OSError(28, "No space left on device"), id="unwritable"),
+    ],
+)
+def test_a_ledger_that_cannot_record_the_conversion_does_not_fail_the_load(
+    tmp_path, monkeypatch, refusal
+):
+    """A ledger that is held, or that nothing can write, must not fail the load:
+    the sizes are set, and the next load records them."""
     item = _write_measured_item(tmp_path / "cat", "house1", "house", [12.4, 8.4, 6.9], 158.0)
 
-    def busy(self, house_id, content_hash):
-        raise LedgerBusy("another process holds it")
+    def refused(self, house_id, content_hash):
+        raise refusal()
 
     async def go():
         s = _store(tmp_path)
         await s.init()
         led = Ledger(tmp_path / "ledger.json")
         await _filed_unconverted(s, led, item, monkeypatch)
-        monkeypatch.setattr(Ledger, "set_content_hash", busy)
+        monkeypatch.setattr(Ledger, "set_content_hash", refused)
         answer = await load_house(s, led, item)
         pid = await s.project_id_for_catalog_item(item.name)
         return answer, (await s.list_versions(pid))[-1].bbox
@@ -1473,3 +1482,125 @@ def test_catalogue_sizes_are_set_only_on_a_catalogue_project_with_a_version_for_
 
     assert own_bbox == pytest.approx((1, 1, 1))
     assert item_bbox == pytest.approx((12400.0, 8400.0, 6900.0))
+
+
+def test_a_load_that_fails_after_the_row_is_made_leaves_no_row(tmp_path):
+    """A row left marked as a catalog item with no entry beside it is skipped by
+    every later load, so the item stayed empty until somebody reloaded it.
+
+    The failure here is a real one: ``params`` holding a set is a literal the
+    params block reads, and one the version's record cannot be written with.
+    """
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 2)
+    (house / "steps" / "02.py").write_text("params = {'holes': {1, 2}}\nresult = 2\n")
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        with pytest.raises(TypeError):
+            await load_house(s, led, house)
+        left = await s.project_id_for_catalog_item("h1"), await s.list_projects()
+        (house / "steps" / "02.py").write_text("result = 2\n")
+        pid = await load_house(s, led, house)
+        return left, pid, await s.list_versions(pid) if pid else []
+
+    (row, projects), pid, versions = run(go())
+
+    assert (row, projects) == (None, [])
+    assert pid is not None and len(versions) == 2
+    assert led.get("h1") is not None
+
+
+@pytest.mark.parametrize("call", ["add_artifact", "add_message", "set_current_version"])
+def test_a_store_write_that_fails_part_way_takes_the_row_back_out(tmp_path, monkeypatch, call):
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 2)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+
+        async def refused(*_args, **_kwargs):
+            raise RuntimeError(f"{call} refused")
+
+        monkeypatch.setattr(s, call, refused)
+        with pytest.raises(RuntimeError):
+            await load_house(s, led, house)
+        return await s.project_id_for_catalog_item("h1"), await s.list_projects()
+
+    assert run(go()) == (None, [])
+    assert [p for p in (tmp_path / "arts").rglob("*") if p.is_file()] == []
+
+
+def test_a_ledger_that_cannot_be_written_leaves_the_item_loaded(tmp_path, monkeypatch):
+    """As a ledger that cannot be read does: a lock file another user made, or a
+    full disk, fails every write, and undoing the load each time would leave the
+    catalog empty on every start."""
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 1)
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(led, "record", full)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        pid = await load_house(s, led, house)
+        return pid, await s.project_id_for_catalog_item("h1"), await s.list_versions(pid)
+
+    pid, marked, versions = run(go())
+
+    assert pid is not None and marked == pid and len(versions) == 1
+
+
+def test_a_cancelled_load_takes_the_row_back_out(tmp_path, monkeypatch):
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 2)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        reached = asyncio.Event()
+
+        async def waits(*_args, **_kwargs):
+            reached.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(s, "add_message", waits)
+        load = asyncio.create_task(load_house(s, led, house))
+        await reached.wait()
+        load.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await load
+        return await s.project_id_for_catalog_item("h1"), await s.list_projects()
+
+    assert run(go()) == (None, [])
+
+
+def test_a_clear_that_fails_too_does_not_hide_what_stopped_the_load(tmp_path, monkeypatch, caplog):
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 1)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+
+        async def refused(*_args, **_kwargs):
+            raise LookupError("add_message refused")
+
+        async def locked(*_args, **_kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(s, "add_message", refused)
+        monkeypatch.setattr(s, "delete_project", locked)
+        with pytest.raises(LookupError):
+            await load_house(s, led, house)
+
+    with caplog.at_level(logging.ERROR, logger="cadless.catalog.loader"):
+        run(go())
+
+    # The log is the only record that a row was left behind.
+    assert any("h1" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)

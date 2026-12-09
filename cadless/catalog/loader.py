@@ -159,23 +159,6 @@ def _copy_thumbnail(
     return _copy_artifact(store, version_id, thumbnail_path(item, manifest), "thumbnail.png")
 
 
-async def _read_or_clear(store: AnyStore, ledger: Ledger, manifest: CatalogManifest, call, *args):
-    """Run one checked read in a worker thread; if it fails, take the item back out.
-
-    Every path was checked when the manifest was read, so a refusal here means
-    a file changed under the load or was never readable as the manifest
-    promised, and a filesystem error means the same or worse. Either way the
-    project row created before the read would stay
-    behind with no versions, which `load_house` reads as loaded and never
-    rebuilds — so the row goes with the failure.
-    """
-    try:
-        return await asyncio.to_thread(call, *args)
-    except (ValueError, OSError):
-        await clear_house(store, ledger, manifest.id)
-        raise
-
-
 async def load_house(
     store: AnyStore, ledger: Ledger, house_dir: Path, *, reload: bool = False
 ) -> int | None:
@@ -226,11 +209,12 @@ async def load_house(
         if stored == await asyncio.to_thread(_hash_before_conversion, house_dir, manifest):
             # The sizes are set before the hash is recorded, so a load stopped
             # between the two sets the same values again next time. A ledger that
-            # cannot be written leaves the old hash, with the same result.
+            # cannot be read or written, or that is held, leaves the old hash,
+            # with the same result.
             await store.set_catalog_geometry(loaded_as, _filed_geometry(manifest))
             try:
                 await asyncio.to_thread(ledger.set_content_hash, manifest.id, content_hash)
-            except (LedgerUnreadable, LedgerBusy):
+            except (LedgerUnreadable, LedgerBusy, OSError):
                 logger.warning(
                     "converted %s's sizes but could not record it; the next load does it again",
                     manifest.id,
@@ -246,103 +230,118 @@ async def load_house(
     # Marked as a catalog item in the same insert that creates it, so there is no
     # moment where it exists on disk as an ordinary, editable project.
     project = await store.create_project(manifest.name, catalog_item_id=manifest.id)
-    session = await store.get_or_create_session(project.id)
-    parent: int | None = None
-    last_vid: int | None = None
-    for step, (volume, bbox) in zip(manifest.steps, filed_geometry, strict=True):
-        code = await _read_or_clear(store, ledger, manifest, _read_step_code, item, step)
-        # Surface the script's editable ``params`` block the same way
-        # the live generation path does, so catalog items are parametric in the UI.
-        version = await store.add_version(
-            project.id,
-            step.instruction,
-            code,
-            ok=True,
-            volume=volume,
-            bbox=bbox,
-            parameters=extract_params(code),
-            parent_version_id=parent,
-            parts=_part_record(step.parts),
-        )
-        for kind, keys in step.artifact_parts().items():
-            copied = await _read_or_clear(
-                store, ledger, manifest, _copy_step_kind, store, version.id, item, step, kind, keys
-            )
-            for dst in copied:
-                await store.add_artifact(version.id, kind, dst)
-        # Replay a realistic conversation when the step carries a re-authored
-        # transcript; otherwise fall back to the legacy placeholder.
-        if step.transcript is not None:
-            user_text = step.transcript.user_prompt
-            assistant_text = step.transcript.assistant_message
-        else:
-            user_text = step.instruction
-            assistant_text = f"Built step {step.index}: {step.instruction}"
-        await store.add_message(session.id, "user", user_text)
-        await store.add_message(
-            session.id,
-            "assistant",
-            assistant_text,
-            version_id=version.id,
-        )
-        parent = version.id
-        last_vid = version.id
-
-    if last_vid is not None:
-        await store.set_current_version(project.id, last_vid)
-    # The baked item thumbnail (#21) rides on the final version so the API can
-    # serve it through the ordinary per-version artifact route.
-    has_thumbnail = False
-    if manifest.thumbnail and last_vid is not None:
-        dst = await _read_or_clear(
-            store, ledger, manifest, _copy_thumbnail, store, last_vid, item, manifest
-        )
-        if dst is not None:
-            await store.add_artifact(last_vid, "thumbnail", dst)
-            has_thumbnail = True
-    source = await asyncio.to_thread(read_source_json, house_dir)
-    # Recording the display metadata comes after the item is in and marked, and a
-    # ledger that cannot be read-modify-written must not undo that: the project is
-    # loaded and read-only either way, and what is missing is what the catalog
-    # panel shows about it. Reporting the load as a failure would invite a retry
-    # that the db would then correctly skip, leaving the same gap.
-    #
-    # `LedgerBusy` joins it for the same reason: waiting the other writer out is
-    # what must not happen here, since this runs with the import gate held
-    # (`backend/routers/packages.py`).
-    #
-    # What is left behind outlasts the next start. A row saying "already loaded"
-    # with no entry beside it is skipped above for good — `clear_house` says the
-    # same thing from the other end — so the item lists under its project's name
-    # with no tags, no category, no thumbnail and a step count of zero, and the
-    # whole listing reports its details as incomplete. `catalog reload` is what
-    # rewrites them, which is the remedy the startup path already names for the
-    # same state after an unreadable ledger is moved aside.
+    # An exception or a cancellation from here on takes the row back out before
+    # it is passed on. The row says the item is loaded, and with no entry
+    # recorded beside it every later load skips it for good, so a load stopped
+    # part-way would leave an item missing what it had not reached, which only a
+    # reload by hand repairs. A cancellation stops it part-way too, hence
+    # ``BaseException``. A process killed outright runs no handler and still
+    # leaves the row. The ledger conditions caught below are not failures of the
+    # load and do not reach this.
     try:
-        await asyncio.to_thread(
-            ledger.record,
-            manifest.id,
-            len(manifest.steps),
-            name=manifest.name,
-            domain=manifest.domain,
-            category=manifest.category,
-            tags=manifest.tags,
-            description=manifest.description,
-            thumbnail=has_thumbnail,
-            source=source,
-            content_hash=content_hash,
-        )
-    except LedgerUnreadable:
-        logger.exception("loaded %s but could not record its catalog details", manifest.id)
-    except LedgerBusy:
-        # A condition this asked for, not a fault: reported at the level the
-        # clear path uses for the same thing, without a traceback that would
-        # read as a crash on every import a CLI run happened to overlap.
-        logger.warning(
-            "loaded %s but another process held the catalog ledger; "
-            "its details are missing until `catalog reload`",
-            manifest.id,
-        )
+        session = await store.get_or_create_session(project.id)
+        parent: int | None = None
+        last_vid: int | None = None
+        for step, (volume, bbox) in zip(manifest.steps, filed_geometry, strict=True):
+            code = await asyncio.to_thread(_read_step_code, item, step)
+            # Surface the script's editable ``params`` block the same way
+            # the live generation path does, so catalog items are parametric in the UI.
+            version = await store.add_version(
+                project.id,
+                step.instruction,
+                code,
+                ok=True,
+                volume=volume,
+                bbox=bbox,
+                parameters=extract_params(code),
+                parent_version_id=parent,
+                parts=_part_record(step.parts),
+            )
+            for kind, keys in step.artifact_parts().items():
+                copied = await asyncio.to_thread(
+                    _copy_step_kind, store, version.id, item, step, kind, keys
+                )
+                for dst in copied:
+                    await store.add_artifact(version.id, kind, dst)
+            # Replay a realistic conversation when the step carries a re-authored
+            # transcript; otherwise fall back to the legacy placeholder.
+            if step.transcript is not None:
+                user_text = step.transcript.user_prompt
+                assistant_text = step.transcript.assistant_message
+            else:
+                user_text = step.instruction
+                assistant_text = f"Built step {step.index}: {step.instruction}"
+            await store.add_message(session.id, "user", user_text)
+            await store.add_message(
+                session.id,
+                "assistant",
+                assistant_text,
+                version_id=version.id,
+            )
+            parent = version.id
+            last_vid = version.id
+
+        if last_vid is not None:
+            await store.set_current_version(project.id, last_vid)
+        # The baked item thumbnail (#21) rides on the final version so the API can
+        # serve it through the ordinary per-version artifact route.
+        has_thumbnail = False
+        if manifest.thumbnail and last_vid is not None:
+            dst = await asyncio.to_thread(_copy_thumbnail, store, last_vid, item, manifest)
+            if dst is not None:
+                await store.add_artifact(last_vid, "thumbnail", dst)
+                has_thumbnail = True
+        source = await asyncio.to_thread(read_source_json, house_dir)
+        # Recording the display metadata comes after the item is in and marked, and a
+        # ledger that cannot be read or written must not undo that: the project is
+        # loaded and read-only either way, and what is missing is what the catalog
+        # panel shows about it, while a ledger that stays unusable -- a lock file
+        # another user made, a full disk -- would undo every load on every retry.
+        #
+        # `LedgerBusy` joins it for the same reason: waiting the other writer out is
+        # what must not happen here, since this runs with the import gate held
+        # (`backend/routers/packages.py`).
+        #
+        # What is left behind outlasts the next start. A row saying "already loaded"
+        # with no entry beside it is skipped above for good — `clear_house` says the
+        # same thing from the other end — so the item lists under its project's name
+        # with no tags, no category, no thumbnail and a step count of zero, and the
+        # whole listing reports its details as incomplete. `catalog reload` is what
+        # rewrites them, which is the remedy the startup path already names for the
+        # same state after an unreadable ledger is moved aside.
+        try:
+            await asyncio.to_thread(
+                ledger.record,
+                manifest.id,
+                len(manifest.steps),
+                name=manifest.name,
+                domain=manifest.domain,
+                category=manifest.category,
+                tags=manifest.tags,
+                description=manifest.description,
+                thumbnail=has_thumbnail,
+                source=source,
+                content_hash=content_hash,
+            )
+        except (LedgerUnreadable, OSError):
+            logger.exception("loaded %s but could not record its catalog details", manifest.id)
+        except LedgerBusy:
+            # A condition this asked for, not a fault: reported at the level the
+            # clear path uses for the same thing, without a traceback that would
+            # read as a crash on every import a CLI run happened to overlap.
+            logger.warning(
+                "loaded %s but another process held the catalog ledger; "
+                "its details are missing until `catalog reload`",
+                manifest.id,
+            )
+    except BaseException:
+        # A clear that fails too is logged rather than raised, so what stopped
+        # the load is what the caller is told.
+        try:
+            await clear_house(store, ledger, manifest.id)
+        except Exception:
+            logger.exception("could not take back the part-loaded row of %r", manifest.id)
+        raise
     return project.id
 
 
