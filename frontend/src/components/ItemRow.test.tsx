@@ -41,6 +41,24 @@ describe("ItemRow", () => {
     );
   });
 
+  it("keeps its marks out of the part of the line that is cut short", () => {
+    // A mark is what a row says that is worth noticing — that an item is
+    // unverified, that it is here already. At the end of one line that runs
+    // out, it is the first thing an ellipsis takes.
+    render(row({ marks: " · Unverified" }));
+
+    expect(screen.getByText("· Unverified").closest(".item-row-facts")).toBeNull();
+    expect(screen.getByText("bracket · CC-BY-4.0").closest(".item-row-facts")).not.toBeNull();
+  });
+
+  it("reads its marks out with the meta line", () => {
+    render(row({ marks: " · Unverified" }));
+
+    expect(screen.getByRole("button", { name: "L-Bracket" })).toHaveAccessibleDescription(
+      "bracket · CC-BY-4.0 · Unverified",
+    );
+  });
+
   it("runs an action without opening the row", () => {
     // An action nested inside the open button would be a button in a button:
     // a click on Customize would open the item as well, and a screen reader

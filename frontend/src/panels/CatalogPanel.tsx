@@ -94,14 +94,20 @@ function CatalogRow({
           {domainLabel ? `${domainLabel} · ` : ""}
           {item.category ? `${item.category} · ` : ""}
           {item.steps} step{item.steps === 1 ? "" : "s"}
-          {/* Only for the items that came from somewhere. Saying "Local" on
-              every other row would put a label on the ordinary case and leave
-              the ones worth noticing no easier to pick out. */}
-          {arrivedLabel && <span className="catalog-card-origin"> · {arrivedLabel}</span>}
-          {/* Its files are the package's own, so it is shown as a preview and
-              cannot be copied: the server refuses, so no button offers it. */}
-          {item.unverified && <span className="catalog-card-unverified"> · Unverified</span>}
         </>
+      }
+      marks={
+        (arrivedLabel || item.unverified) && (
+          <>
+            {/* Only for the items that came from somewhere. Saying "Local" on
+                every other row would put a label on the ordinary case and leave
+                the ones worth noticing no easier to pick out. */}
+            {arrivedLabel && <span className="catalog-card-origin"> · {arrivedLabel}</span>}
+            {/* Its files are the package's own, so it is shown as a preview and
+                cannot be copied: the server refuses, so no button offers it. */}
+            {item.unverified && <span className="catalog-card-unverified"> · Unverified</span>}
+          </>
+        )
       }
       thumbnailUrl={item.thumbnail_url && `${BASE}${item.thumbnail_url}`}
       fallbackIcon={domainIcon(item.domain)}

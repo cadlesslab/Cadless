@@ -15,6 +15,7 @@ import { ItemThumb } from "./ItemCard";
 export function ItemRow({
   title,
   meta,
+  marks,
   thumbnailUrl,
   fallbackIcon,
   onOpen,
@@ -24,6 +25,12 @@ export function ItemRow({
 }: {
   title: string;
   meta: ReactNode;
+  /** What the row says that is worth noticing — that an item is unverified,
+   * that it is here already — with its own separator, said after the meta line.
+   * The line is one line, and where it runs out the meta line is cut short to
+   * keep these whole: at its end they would be the first thing an ellipsis
+   * took. */
+  marks?: ReactNode;
   /** Already absolute, or already prefixed with `API_BASE` — this component
    * does not know which server the picture came from. */
   thumbnailUrl?: string | null;
@@ -56,7 +63,8 @@ export function ItemRow({
         <span className="item-row-text">
           <span className="item-row-name">{title}</span>
           <span className="item-row-meta" id={metaId}>
-            {meta}
+            <span className="item-row-facts">{meta}</span>
+            {marks && <span className="item-row-marks">{marks}</span>}
           </span>
         </span>
       </button>

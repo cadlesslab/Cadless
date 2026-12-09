@@ -300,8 +300,16 @@
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .item-row-meta {
-  font-size: var(--text-xs); color: var(--muted);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: flex; min-width: 0;
+  font-size: var(--text-xs); color: var(--muted); white-space: nowrap;
+}
+/* Where the line runs out, the facts give way and the marks stay whole. */
+.item-row-facts { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* `pre` keeps the space a mark opens with, which as a flex item's first
+   character would otherwise be dropped. */
+.item-row-marks {
+  flex: none; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: pre;
 }
 /* Over the end of the row while it is hovered or focused, faded in from the
    row's own colour so the text under them reads as running out rather than as

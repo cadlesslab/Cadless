@@ -464,6 +464,8 @@ describe("CatalogPanel", () => {
       ".item-row",
     );
     expect(card).toHaveTextContent("Depot");
+    // Kept whole however narrow the rail: it is the part worth noticing.
+    expect(screen.getByText(/Depot/).closest(".item-row-marks")).not.toBeNull();
     // Where most items came from is not worth saying on every row.
     const local = screen.getByRole("button", { name: "House One" }).closest(".item-row");
     expect(local).not.toHaveTextContent("Local");
@@ -579,6 +581,7 @@ describe("CatalogPanel", () => {
 
     const card = (await screen.findByRole("button", { name: "Old Kit" })).closest(".item-row");
     expect(card).toHaveTextContent("Unverified");
+    expect(screen.getByText(/Unverified/).closest(".item-row-marks")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Customize Old Kit" })).toBeNull();
     expect(screen.getByRole("button", { name: "Remove Old Kit" })).toBeInTheDocument();
     const verified = screen.getByRole("button", { name: "House One" }).closest(".item-row");
