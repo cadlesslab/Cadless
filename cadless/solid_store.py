@@ -58,7 +58,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,6 +70,7 @@ from cadless.item_key import (
     ItemKeyError,
     helpers_called,
     leaf_key,
+    part_key,
     toolchain_identity,
 )
 from cadless.print_fit import _dimensions, _finite
@@ -1144,6 +1145,8 @@ async def store_solid(
     params: Mapping[str, object],
     types: Mapping[str, str],
     then: Callable[[Stored], Awaitable[object]] | None = None,
+    part: int | None = None,
+    patient: bool = False,
 ) -> Stored:
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
@@ -1166,31 +1169,106 @@ async def store_solid(
     A put that waits past :data:`_GATE_WAIT_SECS` at the gate is refused,
     :class:`SolidRefused`, with nothing stored: the gate is every caller's, so
     one slow measurement, or a queue of ordinary ones, would otherwise hold every
-    caller behind it.
+    caller behind it. A ``patient`` put waits its turn however long it takes, as
+    :func:`store_parts` has a build's parts wait, bounding the build's wait itself.
 
     The recipe is recorded without its comments (:func:`_recorded_recipe`); one
-    no such text of which keys to its key is refused, :class:`SolidRefused`,
+    no such text of which keys to its leaf key is refused, :class:`SolidRefused`,
     with nothing stored.
 
     ``then`` is awaited with what was stored once its rows are written, as part
     of the put: a caller cancelled once the put has begun waits for both, so
     whatever ``then`` records of the solid is recorded wherever the solid is.
     What it raises is raised here, the solid stored all the same.
+
+    ``part`` stores one solid of a recipe that builds several: the ``part``-th
+    of its distinct solids, under :func:`~cadless.item_key.part_key` of the
+    recipe's leaf key, its node recording which it is.
     """
-    key, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    leaf, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    key = leaf if part is None else part_key(leaf, part)
     gate = _one_at_a_time()
-    try:
-        await asyncio.wait_for(gate.acquire(), _GATE_WAIT_SECS)
-    except TimeoutError:
-        raise SolidRefused(
-            f"the store was busy for {_GATE_WAIT_SECS:g} s; nothing was stored"
-        ) from None
+    if patient:
+        await gate.acquire()
+    else:
+        try:
+            await asyncio.wait_for(gate.acquire(), _GATE_WAIT_SECS)
+        except TimeoutError:
+            raise SolidRefused(
+                f"the store was busy for {_GATE_WAIT_SECS:g} s; nothing was stored"
+            ) from None
     try:
         return await _to_its_end(
-            _stored_then(store, solids, source, key, toolchain, recipe, params, types, then)
+            _stored_then(
+                store, solids, source, key, toolchain, recipe, params, types, then, leaf, part
+            )
         )
     finally:
         gate.release()
+
+
+async def store_parts(
+    store: Store,
+    solids: SolidStore,
+    sources: Sequence[Path],
+    *,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+    then: Callable[[Stored], Awaitable[object]],
+) -> None:
+    """Store each of ``sources`` as the part of ``recipe`` its place names, as :func:`store_solid` does.
+
+    One build at a time in the running loop, its parts in turn: so at most one
+    part of any build waits at the gate beside other puts, and a put queued
+    behind a build of many waits for one part's measurement, never the build's.
+    A build waits for its turn however long the builds before it take, so one
+    saved while another is stored is stored after it; but no more than
+    :data:`_BUILDS_WAITING` wait at once, and one past them is refused before
+    anything is stored, so the files that waiting builds hold stay bounded.
+    Each part then waits its turn however long other puts hold the gate, rather
+    than give way as a lone put does, since one part given up lets the whole
+    build go.
+
+    Once its turn comes, a build is bounded by :data:`_PARTS_SECS`, past which
+    it raises :class:`SolidRefused`; a part being stored when that passes is
+    stored to its end first. ``then`` is awaited with each part as it is stored,
+    as :func:`store_solid` awaits it, so a caller that lets go of what it
+    recorded lets go of every part stored.
+    """
+    turn = _one_build_at_a_time()
+    if turn.waiting >= _BUILDS_WAITING:
+        raise SolidRefused(
+            f"{_BUILDS_WAITING} builds were already waiting to be stored; nothing was stored"
+        )
+    turn.waiting += 1
+    try:
+        await turn.gate.acquire()
+    finally:
+        turn.waiting -= 1
+    try:
+        deadline = asyncio.timeout(_PARTS_SECS)
+        async with deadline:
+            for number, source in enumerate(sources):
+                await store_solid(
+                    store,
+                    solids,
+                    source,
+                    recipe=recipe,
+                    params=params,
+                    types=types,
+                    then=then,
+                    part=number,
+                    patient=True,
+                )
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        raise SolidRefused(
+            f"the build's {len(sources)} solids were not stored within {_PARTS_SECS:g} s"
+        ) from None
+    finally:
+        turn.gate.release()
 
 
 async def _stored_then(
@@ -1203,8 +1281,12 @@ async def _stored_then(
     params: Mapping[str, object],
     types: Mapping[str, str],
     then: Callable[[Stored], Awaitable[object]] | None,
+    leaf: str,
+    part: int | None,
 ) -> Stored:
-    stored = await _files_and_rows(store, solids, source, key, toolchain, recipe, params, types)
+    stored = await _files_and_rows(
+        store, solids, source, key, toolchain, recipe, params, types, leaf, part
+    )
     if then is not None:
         await then(stored)
     return stored
@@ -1219,10 +1301,19 @@ async def _files_and_rows(
     recipe: str,
     params: Mapping[str, object],
     types: Mapping[str, str],
+    leaf: str,
+    part: int | None,
 ) -> Stored:
-    recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, key)
+    recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, leaf)
+    doc: dict[str, object] = {
+        "definitions": DEFINITIONS_VERSION,
+        "kind": "solid",
+        "toolchain": toolchain,
+    }
+    if part is not None:
+        doc["part"] = part
     rows = {
-        "doc": {"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+        "doc": doc,
         "recipe": recorded,
         "params": {"values": dict(params), "types": dict(types)},
     }
@@ -1265,16 +1356,17 @@ def _recorded_recipe(
     params: Mapping[str, object],
     types: Mapping[str, str],
     toolchain: str,
-    key: str,
+    leaf: str,
 ) -> str:
     """The text a node records of ``recipe``: what it builds, with no comment in it.
 
     A node is shared by every build of its key, which no comment or docstring is
     part of, so it records neither of any one writer's. ``recipe`` is written back
     by ``ast.unparse``, which leaves out its comments and layout, and without its
-    docstrings where that text keys to ``key`` too: a body that opens with two
+    docstrings where that text keys to ``leaf`` too: a body that opens with two
     strings keys its second as its docstring once the first is dropped, so there
-    every docstring is kept. The text recorded always keys to ``key``, and raises
+    every docstring is kept. The text recorded always keys to ``leaf``, the
+    recipe's leaf key, which a part's key is made from; and raises
     :class:`SolidRefused` where neither does, rather than record what the script
     says beside what it builds.
     """
@@ -1285,11 +1377,11 @@ def _recorded_recipe(
         undocumented = ast.unparse(_without_docstrings(ast.parse(recipe)))
     for text in (undocumented, written):
         try:
-            if leaf_key(text, params, types, toolchain) == key:
+            if leaf_key(text, params, types, toolchain) == leaf:
                 return text
         except ItemKeyError:
             continue
-    raise SolidRefused(f"no text of the recipe without its comments keys to {key}")
+    raise SolidRefused(f"no text of the recipe without its comments keys to {leaf}")
 
 
 def _without_docstrings(tree: ast.Module) -> ast.Module:
@@ -1357,21 +1449,55 @@ async def _replaced(
 #: best effort, and is refused rather than hold its caller longer.
 _GATE_WAIT_SECS = 10.0
 
+#: How long storing a build's parts may take once its turn has come, but for
+#: the part being stored when it passes. Each part is measured on the worker in
+#: turn, so a build of many takes long; this bounds how long one holds the
+#: builds' turn and the worker's measurements, and past it the build is let go
+#: of whole rather than kept waiting for. Its value trades the largest build
+#: that can be stored against how long one build may hold the store.
+_PARTS_SECS = 3600.0
+
+#: How many builds of several parts may wait for their turn at once. Each holds
+#: the solids it set apart while it waits, so a count rather than a time bounds
+#: them: a time would refuse a build saved just after a long one, which a count
+#: lets wait its turn.
+_BUILDS_WAITING = 4
+
+
+@dataclass
+class _Turn:
+    """The builds' turn in one running loop: its gate, and how many wait at it."""
+
+    gate: asyncio.Semaphore
+    waiting: int = 0
+
+
 #: The gate each running loop's store puts pass one at a time.
 _GATES: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+#: The turn each running loop's builds of several parts take one at a time.
+_TURNS: dict[asyncio.AbstractEventLoop, _Turn] = {}
 
 
 def _one_at_a_time() -> asyncio.Semaphore:
     """The running loop's gate for store puts, made the first time that loop asks."""
+    return _for_this_loop(_GATES, lambda: asyncio.Semaphore(1))
+
+
+def _one_build_at_a_time() -> _Turn:
+    """The running loop's turn for builds of several parts, made as the put gate is."""
+    return _for_this_loop(_TURNS, lambda: _Turn(asyncio.Semaphore(1)))
+
+
+def _for_this_loop[T](held: dict[asyncio.AbstractEventLoop, T], make: Callable[[], T]) -> T:
     loop = asyncio.get_running_loop()
     # A closed loop runs no put again, so its gate goes. Held weakly instead, it
     # would stay: a gate once waited on holds its loop.
-    for closed in [held for held in list(_GATES) if held.is_closed()]:
-        _GATES.pop(closed, None)
-    gate = _GATES.get(loop)
-    if gate is None:
-        gate = _GATES[loop] = asyncio.Semaphore(1)
-    return gate
+    for closed in [each for each in list(held) if each.is_closed()]:
+        held.pop(closed, None)
+    made = held.get(loop)
+    if made is None:
+        made = held[loop] = make()
+    return made
 
 
 async def retire_solid(

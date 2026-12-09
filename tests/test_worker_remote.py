@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from cadless import worker
-from cadless.config import Settings
+from cadless.config import Settings, settings
 from cadless.solid_bytes import encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
@@ -1202,9 +1202,30 @@ def test_worker_service_writes_only_the_kinds_asked(staging):
         reply = c.post("/run", json=asked).json()
 
     assert reply["ok"] is True
-    assert sorted(path.name for path in run_dir.iterdir()) == ["model_p0.stl", "model_p1.stl"]
+    # Beside the kind asked, only what the build leaves for the solid store.
+    assert sorted(path.name for path in run_dir.iterdir()) == [
+        "kit.json",
+        "model_p0.stl",
+        "model_p1.stl",
+        "solid_0.brep",
+        "solid_1.brep",
+    ]
     assert reply["stl_path"] == str(run_dir / "model_p0.stl")
     assert (reply["glb_path"], reply["assembly_glb_path"]) == (None, None)
+
+
+def test_a_part_solid_past_what_a_measurement_may_send_is_not_taken(staging, tmp_path):
+    """The store measures each part solid again, so it refuses one past that."""
+    run_dir = open_run(staging)
+    (run_dir / "model_p0.stl").write_bytes(b"this build")
+    (run_dir / "solid_0.brep").write_bytes(b"a part solid")
+    (run_dir / "kit.json").write_bytes(b"{}")
+    cfg = settings.model_copy(update={"worker_measure_max_bytes": len(b"a part solid") - 1})
+    dest = tmp_path / "taken"
+
+    worker._taken(worker.ExecResult(ok=True), run_dir, str(dest), cfg)
+
+    assert sorted(path.name for path in dest.iterdir()) == ["model_p0.stl"]
 
 
 _RESULT = json.dumps({"ok": True, "volume": 8.0, "bbox": [2, 2, 2]}).encode()

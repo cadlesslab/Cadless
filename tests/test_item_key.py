@@ -38,6 +38,8 @@ from cadless.item_key import (
     item_key,
     jcs,
     leaf_key,
+    location_pose,
+    part_key,
     toolchain_identity,
     typed_params,
 )
@@ -1002,14 +1004,13 @@ def test_an_unreadable_helper_source_is_named_the_same_under_any_hash_seed(
 _NOT_HASHED = {
     "validation": "the code gate: it refuses a recipe or lets it run, never shapes it",
     "joinery": "a helper, hashed into the leaves that call it",
-    "exporters": "writes files from the solid; a key names the solid",
     "assembly_measure": "measures the parts it is given",
     "assembly_check": "the record of those measurements",
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
     "staging": "moves the files a build wrote, or refuses them; a key names the solid",
     "artifact_kinds": "names the files a build writes; a key names the solid",
-    "solid_bytes": "decodes a stored solid to measure it again; a key names the solid",
+    "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
 }
 
 
@@ -1044,6 +1045,28 @@ def test_the_files_hashed_are_the_ones_beside_the_module_as_imported(tmp_path: P
     for name in RUN_AND_BAKE_FILES:
         shutil.copy(package / name, copy / name)
     _change_one_byte(copy / "params.py")
+    (copy / "item_key.py").symlink_to(package / "item_key.py")
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() != _parts(toolchain_identity())["runtime"]
+
+
+@pytest.mark.parametrize("name", ["exporters.py", "solid_bytes.py"])
+def test_a_change_to_what_decides_a_part_s_solid_moves_every_key(tmp_path: Path, name) -> None:
+    """Which of a build's parts share a solid, and what each is at no location, is
+    decided there: left out, a part's key named a different solid unchanged."""
+    package = Path(item_key_module.__file__).parent
+    copy = tmp_path / "cadless"
+    copy.mkdir()
+    (copy / "__init__.py").write_text("")
+    for hashed in RUN_AND_BAKE_FILES:
+        shutil.copy(package / hashed, copy / hashed)
+    _change_one_byte(copy / name)
     (copy / "item_key.py").symlink_to(package / "item_key.py")
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],
@@ -1453,6 +1476,140 @@ def test_a_document_that_is_not_a_mapping_is_refused(document: object) -> None:
         item_key(document)
 
 
+# --- part keys --------------------------------------------------------------
+
+LEAF = "0123456789abcdef" * 4
+
+
+class _LyingLeaf(str):
+    def encode(self, *args, **kwargs):
+        return b"another leaf"
+
+
+class _LyingPlace(int):
+    def __str__(self):
+        return "7"
+
+    def __ge__(self, other):
+        return True
+
+    def __le__(self, other):
+        return True
+
+
+class _PosingAsALeaf:
+    __class__ = str  # type: ignore[assignment]
+
+
+class _PosingAsAPlace:
+    __class__ = int  # type: ignore[assignment]
+
+
+def test_a_leaf_that_only_poses_as_a_str_is_refused() -> None:
+    with pytest.raises(ItemKeyError, match="leaf key"):
+        part_key(_PosingAsALeaf(), 0)
+
+
+def test_a_place_that_only_poses_as_an_int_is_refused() -> None:
+    with pytest.raises(ItemKeyError, match="solid"):
+        part_key(LEAF, _PosingAsAPlace())
+
+
+def test_a_part_key_reads_a_leaf_of_a_subclass_by_its_value() -> None:
+    assert part_key(_LyingLeaf(LEAF), 1) == part_key(LEAF, 1)
+
+
+def test_a_part_key_reads_a_place_of_a_subclass_by_its_value() -> None:
+    assert part_key(LEAF, _LyingPlace(1)) == part_key(LEAF, 1)
+
+
+def test_a_place_of_a_subclass_out_of_range_is_refused_whatever_it_compares_as() -> None:
+    with pytest.raises(ItemKeyError):
+        part_key(LEAF, _LyingPlace(2**60))
+
+
+def test_a_part_key_is_the_sha256_of_its_leaf_key_and_its_solid() -> None:
+    # Written out here rather than through the module, so a drift in either is seen.
+    assert part_key(LEAF, 12) == hashlib.sha256(LEAF.encode() + b"\x00" + b"12").hexdigest()
+
+
+@pytest.mark.parametrize("leaf", [LEAF.upper(), LEAF[:-1], LEAF + "0", b"0" * 64, None], ids=repr)
+def test_a_part_of_what_is_not_a_leaf_key_is_refused(leaf: object) -> None:
+    with pytest.raises(ItemKeyError, match="leaf key"):
+        part_key(leaf, 0)
+
+
+@pytest.mark.parametrize("solid", [-1, True, 1.0, "1", 2**53], ids=repr)
+def test_a_part_whose_solid_is_no_place_in_a_kit_is_refused(solid: object) -> None:
+    with pytest.raises(ItemKeyError, match="solid"):
+        part_key(LEAF, solid)
+
+
+# --- location poses ----------------------------------------------------------
+
+_HALF = math.sqrt(0.5)
+
+
+def _rows(move, turn):
+    """A kit's twelve numbers for ``turn`` (x, y, z, w) and ``move``, as the worker writes them."""
+    x, y, z, w = turn
+    rows = (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+    return [value for row, at in zip(rows, move, strict=True) for value in (*row, at)]
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        (0, 0, _HALF, _HALF),
+        (1, 0, 0, 0),
+        (0, 1, 0, 0),
+        (0, 0, 1, 0),
+        (0.5, -0.5, 0.5, 0.5),
+        (0.1, 0.7, -0.1, 0.7),
+        (0.7, 0.1, 0.1, -0.1),
+    ],
+    ids=[
+        "quarter about z",
+        "half about x",
+        "half about y",
+        "half about z",
+        "a third about a diagonal",
+        "an odd turn",
+        "most of a half about x",
+    ],
+)
+def test_a_location_reads_back_as_the_pose_it_was_written_from(turn) -> None:
+    length = math.sqrt(sum(v * v for v in turn))
+    unit = tuple(v / length for v in turn)
+    move = (12.5, -3.0, 1e-7)
+
+    assert location_pose(_rows(move, unit)) == canonical_pose((*move, *unit))
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        [1, 0, 0, math.inf, 0, 1, 0, 0, 0, 0, 1, 0],
+        [True, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+        "1,0,0,0,0,1,0,0,0,0,1,0",
+    ],
+    ids=["no finite move", "a flag", "text"],
+)
+def test_a_location_no_vector_can_hold_is_refused(location) -> None:
+    with pytest.raises(ItemKeyError, match="location"):
+        location_pose(location)
+
+
+def test_a_pose_whose_quaternion_is_too_large_to_square_and_sum_is_refused() -> None:
+    # Each part squares to a double, and their sum to none.
+    with pytest.raises(ItemKeyError, match="far from unit length"):
+        canonical_pose([0, 0, 0, 1e154, 1e154, 0, 0])
+
+
 # --- shared vectors ---------------------------------------------------------
 
 VECTORS = json.loads(
@@ -1467,6 +1624,8 @@ _OUTCOME = {
     "recipe": "output",
     "leaf": "key",
     "item": "key",
+    "part": "key",
+    "location": "output",
 }
 
 
@@ -1535,3 +1694,13 @@ def test_leaf_vectors(case: dict) -> None:
 @pytest.mark.parametrize("case", _vectors("item"))
 def test_item_vectors(case: dict) -> None:
     _expect(case, "key", lambda: item_key(case["document"]))
+
+
+@pytest.mark.parametrize("case", _vectors("part"))
+def test_part_vectors(case: dict) -> None:
+    _expect(case, "key", lambda: part_key(case["leaf"], case["solid"]))
+
+
+@pytest.mark.parametrize("case", _vectors("location"))
+def test_location_vectors(case: dict) -> None:
+    _expect(case, "output", lambda: jcs(location_pose(case["location"])).decode("utf-8"))

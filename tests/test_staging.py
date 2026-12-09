@@ -21,7 +21,9 @@ def run(tmp_path):
 
 def _take(run_dir, dest, **caps):
     return take_run(
-        run_dir, dest, **({"cap": _CAP, "max_files": 100, "max_bytes": 100 * _CAP} | caps)
+        run_dir,
+        dest,
+        **({"cap": _CAP, "solid_cap": _CAP, "max_files": 100, "max_bytes": 100 * _CAP} | caps),
     )
 
 
@@ -205,7 +207,15 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
     run_dir, dest = run
     dest.mkdir()
     earlier = ("model_p0.stl", "model_p1.stl", "model_p2.stl", "model_p01.glb", "assembly.step")
-    for name in (*earlier, "solid.brep", "leaf_0.brep", "leaf_07.brep", "lod1.glb", "lod2.glb"):
+    solids = (
+        "solid.brep",
+        "solid_0.brep",
+        "solid_07.brep",
+        "kit.json",
+        "leaf_0.brep",
+        "leaf_07.brep",
+    )
+    for name in (*earlier, *solids, "lod1.glb", "lod2.glb"):
         _write(dest / name, b"earlier")
     for name in ("assembly.json", "guide_f0.png"):
         _write(dest / name, b"the api's own")
@@ -235,8 +245,14 @@ def test_a_build_s_solid_is_taken_last_with_its_files(run):
         {"max_bytes": len(b"this build") + len(b"its solid, too large") - 1},
         {"max_files": 1},
         {"cap": len(b"this build")},
+        {"solid_cap": len(b"its solid, too large") - 1},
     ],
-    ids=["past-what-the-files-leave-in-all", "past-the-file-count", "past-a-file-s-cap"],
+    ids=[
+        "past-what-the-files-leave-in-all",
+        "past-the-file-count",
+        "past-a-file-s-cap",
+        "past-what-the-store-takes",
+    ],
 )
 def test_a_solid_past_what_the_caps_leave_is_left_and_the_build_taken(run, caps):
     run_dir, dest = run
@@ -247,11 +263,18 @@ def test_a_solid_past_what_the_caps_leave_is_left_and_the_build_taken(run, caps)
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
-@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep"])
+#: What a file taken only with others is written beside, so that its own
+#: failure is what leaves the set.
+_TAKEN_WITH = {"solid_0.brep": "kit.json", "kit.json": "solid_0.brep"}
+
+
+@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep", "solid_0.brep", "kit.json"])
 def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypatch, extra):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
     _write(run_dir / extra, b"its solid")
+    if extra in _TAKEN_WITH:
+        _write(run_dir / _TAKEN_WITH[extra], b"taken with it")
     copy = staging.copy_file
 
     def disk_full(held, name, into, cap):
@@ -265,14 +288,152 @@ def test_a_solid_that_cannot_be_copied_is_left_and_the_build_taken(run, monkeypa
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
 
 
-@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep"])
+@pytest.mark.parametrize("extra", ["solid.brep", "leaf_0.brep", "solid_0.brep", "kit.json"])
 def test_a_solid_that_is_a_link_is_left_and_the_build_taken(run, extra):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
     (run_dir / extra).symlink_to(run_dir / "model.stl")
+    if extra in _TAKEN_WITH:
+        _write(run_dir / _TAKEN_WITH[extra], b"taken with it")
 
     assert _take(run_dir, dest) == {"model.stl"}
     assert [path.name for path in dest.iterdir()] == ["model.stl"]
+
+
+def _laid_out(run_dir, *solids: bytes, kit: bytes = b'{"parts": []}'):
+    """A build of several parts' files in ``run_dir``: its export, its solids and its layout."""
+    _write(run_dir / "model_p0.stl", b"this build")
+    for n, data in enumerate(solids):
+        _write(run_dir / f"solid_{n}.brep", data)
+    if kit is not None:
+        _write(run_dir / "kit.json", kit)
+
+
+def test_a_build_s_part_solids_are_taken_last_with_its_layout_outside_its_count(run):
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1")
+
+    assert _take(run_dir, dest, max_files=1) == {
+        "model_p0.stl",
+        "solid_0.brep",
+        "solid_1.brep",
+        "kit.json",
+    }
+    assert (dest / "solid_1.brep").read_bytes() == b"solid 1"
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [
+        {"max_bytes": len(b"this build") + len(b"solid 0") + len(b"solid 1, too large") - 1},
+        {"cap": len(b"this build")},
+    ],
+    ids=["past-what-the-files-leave-in-all", "past-a-file-s-cap"],
+)
+def test_part_solids_are_taken_all_or_none(run, caps):
+    # A build is stored part by part only whole: a part missing would store a
+    # tree with a hole in it.
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1, too large", kit=b"{}")
+
+    assert _take(run_dir, dest, **caps) == {"model_p0.stl"}
+    assert [path.name for path in dest.iterdir()] == ["model_p0.stl"]
+
+
+def test_a_layout_past_what_the_caps_leave_leaves_its_solids_too(run):
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1", kit=b"a layout too large")
+
+    assert _take(run_dir, dest, cap=len(b"this build")) == {"model_p0.stl"}
+
+
+def test_a_leaf_past_what_the_store_takes_is_left_and_one_at_it_taken(run):
+    run_dir, dest = run
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "leaf_0.brep", b"a leaf, too large")
+    _write(run_dir / "leaf_1.brep", b"a leaf")
+
+    assert _take(run_dir, dest, solid_cap=len(b"a leaf")) == {"model.stl", "leaf_1.brep"}
+
+
+def test_part_solids_and_a_layout_each_at_its_reader_s_cap_are_taken(run, monkeypatch):
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_LAYOUT_BYTES", len(b"{}"))
+    _laid_out(run_dir, b"solid 0", b"solid 1", kit=b"{}")
+
+    assert _take(run_dir, dest, solid_cap=len(b"solid 0")) == {
+        "model_p0.stl",
+        "solid_0.brep",
+        "solid_1.brep",
+        "kit.json",
+    }
+
+
+def test_a_layout_past_what_its_reader_takes_is_never_copied(run, monkeypatch):
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_LAYOUT_BYTES", len(b"{}"))
+    _laid_out(run_dir, b"solid 0", kit=b"{ }")
+
+    assert _take(run_dir, dest) == {"model_p0.stl"}
+
+
+def test_a_part_solid_past_what_the_store_takes_is_never_copied(run):
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1, too large", kit=b"{}")
+
+    assert _take(run_dir, dest, solid_cap=len(b"solid 0")) == {"model_p0.stl"}
+
+
+@pytest.mark.parametrize(
+    "left",
+    [
+        {"solids": (b"solid 0",), "kit": None},
+        {"solids": (), "kit": b"{}"},
+    ],
+    ids=["solids-with-no-layout", "a-layout-with-no-solids"],
+)
+def test_part_solids_and_their_layout_are_taken_only_together(run, left):
+    run_dir, dest = run
+    _laid_out(run_dir, *left["solids"], kit=left["kit"])
+
+    assert _take(run_dir, dest) == {"model_p0.stl"}
+
+
+def test_part_solids_numbered_with_a_gap_are_left(run):
+    run_dir, dest = run
+    _laid_out(run_dir)
+    for n in (0, 2):
+        _write(run_dir / f"solid_{n}.brep", f"solid {n}".encode())
+
+    assert _take(run_dir, dest) == {"model_p0.stl"}
+
+
+def test_a_part_solid_spelled_otherwise_than_the_writer_spells_it_is_not_taken(run):
+    run_dir, dest = run
+    _laid_out(run_dir)
+    _write(run_dir / "solid_00.brep", b"solid 0")
+
+    assert _take(run_dir, dest) == {"model_p0.stl"}
+
+
+def test_a_closure_takes_no_part_solid(run):
+    run_dir, dest = run
+    _write(run_dir / "leaf_0.brep", b"leaf 0")
+    _write(run_dir / "solid_0.brep", b"solid 0")
+    _write(run_dir / "kit.json", b"{}")
+
+    assert _take(run_dir, dest, leaves_only=True) == {"leaf_0.brep"}
+
+
+def test_a_closure_takes_its_leaves_however_many_part_solids_lie_beside_them(run, monkeypatch):
+    # Part solids are no closure's to take, so none of them counts against it.
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_PARTS", 2)
+    _write(run_dir / "leaf_0.brep", b"leaf 0")
+    for n in (0, 1, 2):
+        _write(run_dir / f"solid_{n}.brep", b"a part solid")
+
+    assert _take(run_dir, dest, leaves_only=True) == {"leaf_0.brep"}
 
 
 def test_a_closure_s_leaves_are_taken_outside_the_count_of_its_files(run):
@@ -316,6 +477,25 @@ def test_more_leaves_than_a_closure_can_have_refuse_the_run(run, monkeypatch):
     with pytest.raises(StagingRefused, match="leaves past the cap of 2"):
         _take(run_dir, dest)
     assert not dest.exists()
+
+
+@pytest.mark.parametrize(("count", "refused"), [(2, False), (3, True)])
+def test_more_part_solids_than_a_build_has_parts_refuse_the_run(run, monkeypatch, count, refused):
+    # Empty files pass every cap on bytes, so their number is all that holds them.
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_PARTS", 2)
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "kit.json", b"[]")
+    for n in range(count):
+        _write(run_dir / f"solid_{n}.brep")
+
+    if refused:
+        with pytest.raises(StagingRefused, match="part solids past the cap of 2"):
+            _take(run_dir, dest)
+        assert not dest.exists()
+    else:
+        _take(run_dir, dest)
+        assert (dest / f"solid_{count - 1}.brep").exists()
 
 
 def test_open_run_makes_a_fresh_directory_at_its_real_path(tmp_path):

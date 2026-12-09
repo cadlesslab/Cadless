@@ -67,6 +67,7 @@ async def go():
             logging.basicConfig()
         logging.getLogger("httpx").info("a library's own line")
         alone.mkdir()
+        (alone / "solid.brep").write_bytes(b"a one-part build's solid")
         await _stored(Refusing(), 7, alone, "result = 1")
         built = alone.parent / "leaf.brep"
         built.write_bytes(b"a solid")

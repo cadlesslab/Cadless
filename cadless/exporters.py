@@ -629,9 +629,9 @@ def mesher() -> str:
     """What cuts and writes a stored mesh, as the text a mesh is named by beside its deflections.
 
     The kernel parts of :func:`cadless.item_key.toolchain_identity`, and the
-    digest of this file, which writes the mesh: a leaf's key leaves the
-    exporters out, so whoever stores a file they wrote names them. Fields are
-    joined with commas, never semicolons, which part a stored mesh's name.
+    digest of this file, which writes the mesh, so a mesh names what wrote it
+    whatever key it is stored under. Fields are joined with commas, never
+    semicolons, which part a stored mesh's name.
     """
     from cadless.item_key import toolchain_identity  # noqa: PLC0415 - lazy, as the kernel is
 

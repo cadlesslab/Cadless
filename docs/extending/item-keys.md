@@ -1,11 +1,12 @@
 # Item keys
 
 An item key names a part or an assembly by what it is, so that the same item gets
-the same key wherever it is built and a changed item gets a new one. There are two
-kinds:
+the same key wherever it is built and a changed item gets a new one. There are
+three kinds:
 
 - a **leaf key** names one solid built by a recipe: a build123d script with its
   editable dimensions in one `params = {...}` literal;
+- a **part key** names one of the distinct solids of a recipe that builds several;
 - an **item key** names an item with members: other items placed by a pose, each
   named by its own key, to any depth.
 
@@ -18,19 +19,21 @@ below are what it does, written down so that they can be reviewed, and pinned by
 the shared vectors in `cadless/item_key_vectors.json`, which hold leaf cases for
 Python 3.12, 3.13 and 3.14.
 
-These are **definitions version 1** (`DEFINITIONS_VERSION`).
+These are **definitions version 2** (`DEFINITIONS_VERSION`). Version 2 added part
+keys, locations and the members document; every key version 1 gave is unchanged.
 
 ## What each key covers
 
 | Key | The sha256, as lowercase hex, of |
 | --- | --- |
 | Leaf | the canonical recipe, a 0x00 byte, the canonical params, a 0x00 byte, the toolchain |
+| Part | the leaf key as its 64 hex digits, a 0x00 byte, the solid's place in decimal |
 | Item | the canonical JSON of the item document, its own top-level `key` field left out |
 
 None of the three parts of a leaf key holds a 0x00 byte (a recipe or toolchain
 that would is refused), so no two different inputs share a preimage. A leaf
-preimage always holds two 0x00 bytes and canonical JSON never holds one, so a leaf
-key and an item key cannot share one either.
+preimage always holds two 0x00 bytes, a part preimage one and canonical JSON none,
+so no two kinds of key share one either.
 
 ## Canonical JSON
 
@@ -100,6 +103,42 @@ at most 1e-6, and normalising the rounded one again could move its last digit, s
 without this rule about one canonical pose in a hundred would change when
 canonicalised a second time. With it, a canonical pose is its own canonical form,
 and so is its negation.
+
+### Locations
+
+A build places each of its parts by a **location**: twelve numbers, the three rows
+of a turn, each followed by one number of the move. `location_pose` gives the pose
+a location is:
+
+1. A location is refused unless the product of each row of its turn with itself
+   is within 1e-6 of one, and with each other row within 1e-6 of nought, and
+   the turn does not mirror (its determinant is positive). Anything else scales,
+   shears or mirrors what it places, which no pose can. A location with any
+   number of its turn past two is refused before anything is multiplied.
+2. The turn, rows `(a b c)`, `(d e f)` and `(g h i)`, with trace `t = a + e + i`,
+   is read as its quaternion `(x, y, z, w)` from the largest of `a`, `e`, `i`
+   and `t`, the earlier of them in that order on a tie:
+
+   | Largest | `(x, y, z, w)` |
+   | --- | --- |
+   | `a` | `(1 - t + 2a, d + b, g + c, h - f)` |
+   | `e` | `(b + d, 1 - t + 2e, h + f, c - g)` |
+   | `i` | `(c + g, f + h, 1 - t + 2i, d - b)` |
+   | `t` | `(h - f, c - g, d - b, 1 + t)` |
+
+   Then it is divided by its length, taken with `math.fsum`. So the largest part
+   of the quaternion is never the difference of two numbers near each other.
+3. The move and that quaternion are put through `canonical_pose`.
+
+Two readings of a turn that is a little off one can round to different poses,
+so a reader keying locations follows this rule exactly. It is the rule
+`scipy.spatial.transform.Rotation.from_matrix` follows when it is told the turn
+is one (`assume_valid=True`); by default it first makes the turn exactly one,
+which can move the last place kept. Each location vector was checked against it
+so called when it was written.
+
+A turn worked out in doubles is near a turn rather than exactly one, so a location
+the engine writes reads back as the pose it was written from.
 
 ## Recipes
 
@@ -180,7 +219,7 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `build123d`, `ocp` | the one installed distribution providing each kernel module, and its version, read from package metadata without importing the kernel; refused unless the file Python would import the module from is one that distribution installed |
 | `python` | major.minor |
 | `platform` | `sys.platform` and the machine |
-| `runtime` | the sha256 of the canonical JSON mapping each of `RUN_AND_BAKE_FILES` to the sha256 of its bytes: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, the worker that starts the run, the child that bakes it, and the tree that places and scales a build's parts and keeps each as the build placed it), read from beside the module as imported |
+| `runtime` | the sha256 of the canonical JSON mapping each of `RUN_AND_BAKE_FILES` to the sha256 of its bytes: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, the worker that starts the run, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported |
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
 | `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
 
@@ -191,11 +230,13 @@ engine module that is neither hashed nor known to leave solids alone.
 
 Outside the toolchain, on purpose: the other packages build123d builds geometry
 with (scipy, sympy and others), which an engine release pins in its constraints
-but does not hash, so a release that changes only them keeps every key; the code
-gate, which refuses a recipe or lets it run but never shapes it; and the
-exporters. A key names the solid, so a file exported from it in some format
-depends on that format's exporter as well, and is keyed with it by whatever stores
-it.
+but does not hash, so a release that changes only them keeps every key; and the
+code gate, which refuses a recipe or lets it run but never shapes it. The
+exporters' module is in it whole, as the code there decides which parts share a
+solid and so what each part's solid is: a change to any format writer beside that
+code moves every key as well, a single part's included. A key names the solid, so a
+file exported from it in some format depends on that format's exporter as well,
+and is keyed with it by whatever stores it.
 
 ## Leaf keys
 
@@ -243,12 +284,46 @@ set of shapes, which hash by identity, orders them differently each time. The
 closed-recipe rules are to refuse that; until they do, such a recipe is a way
 for a leaf to build differently under one key.
 
+## Part keys
+
+`part_key(leaf, solid)` keys one solid of a recipe that builds several. `leaf` is
+the recipe's leaf key and `solid` its place among the recipe's distinct solids:
+each solid once, in the order the build's parts first place it. A solid that
+several parts place is one solid, with one key, placed by each of them.
+
+The preimage holds no recipe, so a part key is the same on every interpreter that
+gives the leaf the same key. `part_key` refuses a `leaf` that is not 64 lowercase
+hex digits and a `solid` that is not an integer from 0 to 2^53 - 1.
+
 ## Item keys
 
 `item_key(document)` keys an item document as canonical JSON, without its own
 top-level `key` field, so a document can carry its key. List each member with its
 key and its pose as `canonical_pose` gives it: the item's key then changes
 whenever a member's does, to any depth, while a member's own `key` field stays in.
+
+### The members document
+
+The engine stores a build of several parts as one item with members, written as a
+**members document**:
+
+```json
+{"definitions": 2, "kind": "members", "members": [
+  {"name": "wheel", "key": "<part key>", "pose": [60, 0, 0, 0, 0, 0, 1], "color": [0.2, 0.2, 0.2, 1]},
+  {"name": "body", "key": "<members key>", "pose": [0, 0, 0, 0, 0, 0, 1]}
+]}
+```
+
+- `members` follow the build's own order.
+- A member is a part, keyed by its part key, or a named group of the build,
+  keyed by a members document of its own. A group stands where its first part
+  stands in the build's order, and is placed at the identity pose; each part
+  carries its whole location as a pose.
+- `name` is the part's or group's name in the build. Names can repeat, so a
+  member is told apart by its place in `members`.
+- `color` is the part's colour, as red, green, blue and alpha, where it has one.
+- `definitions` is the version the document was written under, so the same build
+  keyed under another version has another key.
 
 ## Closed recipes
 
@@ -273,24 +348,26 @@ enforced yet. Keys assume what they will require:
 | `typed_params(params, types)` | the values converted to their declared types |
 | `canonical_params(params, types)` | the canonical params, as bytes |
 | `canonical_pose(pose)` | the seven numbers in canonical form |
+| `location_pose(location)` | a location's pose, in canonical form |
 | `canonical_recipe(source)` | the canonical recipe text, as UTF-8 bytes |
 | `helpers_called(source)` | the helpers a recipe loads |
 | `toolchain_identity(helpers)` | the toolchain text for this machine |
 | `leaf_key(source, params, types, toolchain)` | a leaf's key |
+| `part_key(leaf, solid)` | the key of one solid of a leaf that builds several |
 | `item_key(document)` | an item's key |
 | `PARAM_TYPES`, `HELPER_SOURCES`, `RUN_AND_BAKE_FILES` | the constants above |
 
 ## The vectors
 
 `cadless/item_key_vectors.json` ships inside the package, so it arrives with the
-wheel. It records `definitions`, then cases in six sections (`jcs`, `params`,
-`pose`, `recipe`, `leaf`, `item`). Each case gives its input and either its
-outcome or `"refused": true`; numbers given as `bits` are IEEE 754 doubles in hex.
-Leaf cases name their toolchain as text, so their keys do not depend on the rest
-of the machine; a leaf case with a `python` field applies on that Python minor
-version only, and every supported version has its own. `tests/test_item_key.py`
-runs every case for the Python running it; code that calls this module can run
-them too:
+wheel. It records `definitions`, then cases in eight sections (`jcs`, `params`,
+`pose`, `recipe`, `leaf`, `item`, and from version 2 `part` and `location`).
+Each case gives its input and either its outcome or `"refused": true`; numbers
+given as `bits` are IEEE 754 doubles in hex. Leaf cases name their toolchain as
+text, so their keys do not depend on the rest of the machine; a leaf case with a
+`python` field applies on that Python minor version only, and every supported
+version has its own. `tests/test_item_key.py` runs every case for the Python
+running it; code that calls this module can run them too:
 
 ```python
 import json, sys
@@ -316,8 +393,16 @@ so it ships as a new definitions version, never inside the current one:
 - [ ] Change the rules here and in the module in the same pull request.
 - [ ] Update the outcomes the change moves, and check them against an
       independent implementation of canonical JSON and sha256.
-- [ ] Say in the release notes that keys of the old version are not comparable
+- [ ] Say in the release notes which keys of the old version are not comparable
       with the new ones, so stored items need re-keying.
+
+A version that only adds a kind of key, leaving every preimage the old one had as
+it was, is still a new version, so that a reader can tell which kinds it can
+check. Its release notes say that each old kind is computed as it was: a key
+still moves where its toolchain text does, as with any change to a hashed file.
+Version 2 is one. A members key is the exception: the version is in a members
+document, so every new version moves every members key, even one that only adds
+a kind.
 
 Adding a helper is not a definitions change, and neither is an engine module that
 a helper's source starts to import: each needs its place in `HELPER_SOURCES`, and

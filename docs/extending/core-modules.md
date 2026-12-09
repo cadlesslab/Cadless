@@ -278,13 +278,13 @@ write, the measurement is refused.
 The solid store holds a solid to `worker_measure_max_bytes` as it takes it,
 before copying it, so it keeps none it could not send to be measured again; its
 meshes are held to `worker_file_max_bytes`.
-The solid store names each mesh of a solid by the leaf's key, its level, its
-linear deflection (relative to each edge's size) and angular deflection (in
-radians), and `exporters.mesher()`: the kernel parts of the toolchain and the
-digest of the exporters' own file. Two meshes of one key cut differently are two
+The solid store names each mesh of a solid by its key, a leaf's or a part's,
+its level, its linear deflection (relative to each edge's size) and angular
+deflection (in radians), and `exporters.mesher()`: the kernel parts of the
+toolchain and the digest of the exporters' own file. Two meshes of one key cut differently are two
 meshes, and a mesher's name never holds the semicolon that parts a stored mesh's
-name. The key itself names the solid alone (definitions v1, `item-keys.md`), so a
-mesh depends on its mesher as well, and is named with it.
+name. The key itself names the solid alone (a leaf's or a part's, `item-keys.md`),
+so a mesh depends on its mesher as well, and is named with it.
 
 ```python
 run_items(build, *, export_dir, check=None, kinds=None, config=None,
@@ -321,8 +321,8 @@ another solid, and keeps the first. A leaf also has to leave exactly one solid,
 which the worker checks once it has run. A closure hands the worker each leaf's
 params as `typed_params` returns them, which `apply_param_overrides` writes into
 the literal exactly. These are what the engine enforces of the closed recipes
-that definitions v1 (`item-keys.md`) assume; the definitions themselves are
-unchanged.
+that the item key definitions (`item-keys.md`) assume; enforcing them changes
+none of the definitions.
 
 ## Adding an export format
 

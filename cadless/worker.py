@@ -1436,6 +1436,8 @@ def _taken(
             max_files=_MOST_FILES,
             max_bytes=cfg.worker_run_max_bytes,
             leaves_only=not result.ok,
+            # A solid past this is one the store refuses to measure.
+            solid_cap=cfg.worker_measure_max_bytes,
         )
     except StagingRefused as refused:
         return ExecResult(ok=False, error=f"the build's files were refused: {refused}")

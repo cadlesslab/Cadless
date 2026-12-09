@@ -109,6 +109,18 @@ def test_a_measurement_leaves_its_solids_soundness_unread(staging):
 
 
 @measures
+def test_a_measurement_of_several_parts_keeps_no_part_solid(staging):
+    # Its solids are stored already: a measurement is no build to store again.
+    run = open_run(staging)
+    with TestClient(service.app) as client:
+        result = client.post("/measure", json={"export_dir": str(run), **_overlapping()}).json()
+
+    assert result["ok"], result["error"]
+    assert list(run.glob("solid_*.brep")) == []
+    assert not (run / "kit.json").exists()
+
+
+@measures
 def test_what_is_reported_in_the_build_s_units_is_reported_in_them_again(staging):
     # The solids arrive in millimetres; a build authored at ten to the
     # millimetre reports its overlaps in its own units, and so does this.
