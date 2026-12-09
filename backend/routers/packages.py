@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -63,6 +63,16 @@ router = APIRouter(prefix="/packages", tags=["packages"])
 # Where what this machine knows of a failed replacement goes: paths under the
 # data directory are not told to whoever sent the package.
 logger = logging.getLogger(__name__)
+
+
+class _Placed(NamedTuple):
+    """A package placed in the catalog, and what it was placed over."""
+
+    imported: ImportResult
+    #: What answered to the ids it replaced; their records are still there.
+    replaced: list[Occupation]
+    #: Each directory moved out of its way, as (where it went, where it was).
+    aside: list[tuple[Path, Path]]
 
 
 # What a received package may weigh. The reader will not expand an archive past
@@ -257,9 +267,9 @@ async def _write_in(
     # replacement does is change it.
     already_loaded = set((await store.catalog_item_ids()).values())
     # Staged in full, rebuild included, before anything here is touched. A
-    # replacement removes what is in the way only once the package is ready to
-    # take its place: removed first, any refusal of the rebuild would leave the
-    # owner with neither the copy they had nor the one they asked for. Without
+    # replacement removes what is in the way only once the package is loaded in
+    # its place: removed first, any refusal of the rebuild or the load would leave
+    # the owner with neither the copy they had nor the one they asked for. Without
     # a replacement, a taken id is refused before anything is built, and so is
     # a replacement of something no download may replace.
     if overwrite:
@@ -275,27 +285,35 @@ async def _write_in(
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
-        imported = await _placed(store, ledger, staged, already_loaded, overwrite)
+        placed = await _placed(store, ledger, staged, already_loaded, overwrite)
     finally:
         await asyncio.to_thread(discard_staged, staged)
+    imported = placed.imported
 
     # The catalog reaches the store once, at startup: there is no watcher and
     # no scan loop. An item that only got as far as disk would not be openable
     # until the next restart. Awaited bare, unlike the two calls above: the
-    # loader hands its own file work to a worker thread.
+    # loader hands its own file work to a worker thread. The records of what
+    # it replaces are cleared first, since the loader would otherwise read the
+    # package's id as already loaded.
     try:
+        await _clear_replaced(store, ledger, placed.replaced)
         project_id = await load_house(store, ledger, imported.item_dir)
     except BaseException:
         # The loader takes back the row it made; the files are this import's to
         # take back. Left in place with no row, nothing lists the item, no
         # removal reaches it and no import may take its id again. A discard
         # that fails too is logged rather than raised, so what stopped the
-        # load is what the caller is told.
+        # load is what the caller is told. What it was placed over goes back
+        # where it was, in the place the discard has just freed.
         try:
             await asyncio.to_thread(discard_item_dir, imported.item_dir)
         except Exception:
             logger.exception("could not take back the received files of %s", imported.item_dir.name)
+        await _restore(store, ledger, placed.aside)
         raise
+    for moved, _ in placed.aside:
+        await asyncio.to_thread(discard_set_aside, moved)
     # The manifest as checked and written, not as it arrived — what the panel is
     # told about should be what the catalog now holds.
     manifest = imported.manifest
@@ -318,14 +336,19 @@ async def _placed(
     staged: StagedImport,
     already_loaded: set[str],
     overwrite: bool,
-) -> ImportResult:
+) -> _Placed:
     """Put the staged package in place, or, where something is in the way and the
     caller may replace it, make room and place it again.
+
+    What was in the way is moved aside, not removed, and its records are left:
+    the caller clears them, and removes it or puts it back once it knows whether
+    the package loaded.
 
     The caller holds the import gate. This does not take it.
     """
     try:
-        return await _answered(place_staged, staged, already_loaded=already_loaded)
+        placed = await _answered(place_staged, staged, already_loaded=already_loaded)
+        return _Placed(placed, [], [])
     except CatalogImportConflict as exc:
         if not overwrite:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -338,10 +361,11 @@ async def _placed(
     # already taken something away, so what is in the way is counted in full
     # first and removed only if all of it is ours to remove.
     in_the_way = await _replaceable(store, staged.package)
-    # Moved aside rather than removed, and its record left as it is, until the
-    # new copy is in place: removed first, a placement that then failed would
-    # leave the owner with neither. What is in the way answers to the ids being
-    # replaced, so the placement is asked about the store less those.
+    # Moved aside rather than removed until the new copy is loaded, and its
+    # record left for the caller, which clears it just before that load: removed
+    # first, a placement or a load that then failed would leave the owner with
+    # neither. What is in the way answers to the ids being replaced, so the
+    # placement is asked about the store less those.
     aside = await _set_aside(in_the_way)
     try:
         replaced = {seen.occupant for seen in in_the_way}
@@ -359,8 +383,7 @@ async def _placed(
     except BaseException:
         await asyncio.to_thread(_put_back, aside)
         raise
-    await _clear_replaced(store, ledger, in_the_way, aside)
-    return placed
+    return _Placed(placed, in_the_way, aside)
 
 
 async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -460,16 +483,17 @@ async def _set_aside(in_the_way: list[Occupation]) -> list[tuple[Path, Path]]:
     return aside
 
 
-def _put_back(aside: list[tuple[Path, Path]]) -> None:
-    """Return what :func:`_set_aside` moved, last first. Nothing of the store was
-    changed by then, so the copies are as they were once their files are back.
+def _put_back(aside: list[tuple[Path, Path]]) -> list[Path]:
+    """Return what :func:`_set_aside` moved, last first, and say which are back.
 
     A copy that cannot be returned is kept where no start removes it, and where
     is logged: it may be the only one of its item.
     """
+    returned: list[Path] = []
     for moved, was in reversed(aside):
         try:
             put_back(moved, was)
+            returned.append(was)
         except OSError:
             # Raised past, the refusal the caller is answering would be lost;
             # the copy is still whole where it was moved to, and that is said.
@@ -480,16 +504,27 @@ def _put_back(aside: list[tuple[Path, Path]]) -> None:
                 logger.exception("could not keep it aside either; it is still at %s", moved)
                 continue
             logger.error("kept %s at %s, to be put back by hand", was, kept)
+    return returned
 
 
-async def _clear_replaced(
-    store: ScopedStore,
-    ledger: Ledger,
-    in_the_way: list[Occupation],
-    aside: list[tuple[Path, Path]],
-) -> None:
-    """Take away what a replacement placed over: the records of the ids it
-    answered to, then the files that were moved aside.
+async def _restore(store: ScopedStore, ledger: Ledger, aside: list[tuple[Path, Path]]) -> None:
+    """Put back what a replacement that did not load was placed over, and load it.
+
+    Its records may be cleared by then, and nothing else loads an item before
+    the next start: put back without loading, it would be on disk but listed
+    nowhere until then. One whose records are still there is skipped by the
+    load as already loaded. A load that fails is logged rather than raised, so
+    what stopped the replacement is what the caller is told.
+    """
+    for was in await asyncio.to_thread(_put_back, aside):
+        try:
+            await load_house(store, ledger, was)
+        except Exception:
+            logger.exception("put %s back, but could not load it again", was.name)
+
+
+async def _clear_replaced(store: ScopedStore, ledger: Ledger, in_the_way: list[Occupation]) -> None:
+    """Clear the records of the ids a replacement answered to.
 
     The caller holds the import gate. This does not take it — `DELETE /catalog`
     does, and reusing that path here would deadlock.
@@ -498,19 +533,13 @@ async def _clear_replaced(
         for seen in in_the_way:
             await clear_house(store, ledger, seen.occupant)
     except OSError as exc:
-        # The new copy is in place by now, so this is not a replacement refused;
-        # what did not happen is the loading, which the caller would otherwise
-        # have done next.
         raise HTTPException(
             status_code=500,
             detail=(
-                f"The package was put in place, but the record of {seen.occupant!r} it "
-                "replaces could not be cleared, so it is not loaded."
+                f"The record of {seen.occupant!r} could not be cleared to replace it, "
+                "so the package was not loaded."
             ),
         ) from exc
-    finally:
-        for moved, _ in aside:
-            await asyncio.to_thread(discard_set_aside, moved)
 
 
 def _require_package_type(header: str) -> None:

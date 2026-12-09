@@ -856,6 +856,68 @@ def test_overwrite_makes_room_for_an_item_that_is_already_here(tmp_path):
     assert len(imported_items()) == 1
 
 
+def _replacing_and_failing_loads(tmp_path, monkeypatch, failing: dict[int, Exception]):
+    """Load a package, then replace it with another, the loads numbered in
+    ``failing`` raising what they map to: the first one's answer, and the ids
+    loaded after."""
+    original = packaged(tmp_path / "first")
+    replacement = packaged(tmp_path / "second", step_source=STEP_SOURCE.replace("10, 10", "20, 10"))
+    loads = itertools.count(1)
+    load = packages_router.load_house
+
+    async def some_fail(*args, **kwargs):
+        if (failure := failing.get(next(loads))) is not None:
+            raise failure
+        return await load(*args, **kwargs)
+
+    monkeypatch.setattr(packages_router, "load_house", some_fail)
+
+    async def go():
+        store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+        await store.init()
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
+        )
+        placing = {"store": store, "expected_digest": None}
+        first = await packages_router.place_package(
+            request, origin="first.cls", payload=original, **placing
+        )
+        with pytest.raises(TypeError):
+            await packages_router.place_package(
+                request, origin="second.cls", payload=replacement, overwrite=True, **placing
+            )
+        return first, await store.catalog_item_ids()
+
+    return asyncio.run(go())
+
+
+def _only_the_first_is_on_disk() -> bool:
+    (manifest,) = imported_items()
+    steps = sorted(manifest.parent.glob("**/*.py"))
+    return bool(steps) and all("Box(10, 10, 10)" in step.read_text() for step in steps)
+
+
+def test_a_replacement_that_fails_to_load_leaves_the_copy_it_replaced(tmp_path, monkeypatch):
+    """Set aside until the replacement is in place, and then discarded before
+    it was loaded: a load that failed left the owner with neither copy."""
+    failing = {2: TypeError("a manifest this loader cannot read")}
+
+    first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
+
+    assert _only_the_first_is_on_disk()
+    assert list(loaded.values()) == [first["id"]]
+
+
+def test_a_replaced_copy_that_cannot_be_loaded_again_is_still_put_back(tmp_path, monkeypatch):
+    """What stopped the replacement is what the caller is told."""
+    failing = {2: TypeError("a manifest this loader cannot read"), 3: OSError("no space left")}
+
+    _first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
+
+    assert _only_the_first_is_on_disk()
+    assert list(loaded.values()) == []
+
+
 def test_overwrite_does_not_reach_past_the_received_root(tmp_path):
     """A bundled item is the product's own, mounted read-only in the shipped
     image. `_make_room` frees a name among received items and must not treat a

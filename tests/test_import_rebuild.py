@@ -771,15 +771,16 @@ def test_a_replacement_that_cannot_move_everything_aside_puts_back_what_it_moved
     }
 
 
-def test_a_replacement_placed_whose_old_record_could_not_be_cleared_says_it_is_not_loaded(
+def test_a_replacement_whose_old_record_could_not_be_cleared_keeps_the_copy_that_was_there(
     tmp_path, monkeypatch
 ):
     async def cannot_clear(*_args, **_kwargs):
         raise OSError("the disk said no")
 
-    refused, _ = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
+    refused, held = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
 
-    assert "put in place" in refused.detail and "not loaded" in refused.detail
+    assert "could not be cleared" in refused.detail and "not loaded" in refused.detail
+    assert held and not nothing_imported()
 
 
 def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypatch):
