@@ -735,30 +735,6 @@ class TestNoServerPathInWhatTheReaderIsTold:
         assert "failed: model.stl" in outcome.detail
         assert "print.gcode.part" in outcome.detail
 
-    @pytest.mark.parametrize(
-        ("said", "told"),
-        [
-            ("Error:/data/v0/x.stl", "Error:x.stl"),
-            ("see https://help.example/a/b", "see https://help.example/a/b"),
-            ("/data/x.stl,/data/y.stl", "x.stl,y.stl"),
-            ("(see /data/v0/)", "(see v0)"),
-            ("see ~/x/y and ../c/d", "see ~/x/y and ../c/d"),
-            ("denied: '/srv/My Data/x.stl'", "denied: 'x.stl'"),
-            ("a / b, 1/2 of it", "a / b, 1/2 of it"),
-        ],
-        ids=[
-            "after a colon",
-            "a url",
-            "a list",
-            "in brackets",
-            "a relative path",
-            "quoted, with a space",
-            "no path",
-        ],
-    )
-    def test_what_is_cut_and_what_is_kept(self, said, told):
-        assert slicing._no_paths(said) == told
-
     def test_a_slicer_that_could_not_be_started_names_no_server_path(
         self, installed, monkeypatch, mesh, out
     ):

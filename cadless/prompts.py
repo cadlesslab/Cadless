@@ -47,6 +47,7 @@ from cadless.script_patch import (
     looks_like_blocks,
     parse_blocks,
 )
+from cadless.server_paths import told
 from cadless.system_prompt import SYSTEM_PROMPT
 
 if TYPE_CHECKING:
@@ -411,11 +412,15 @@ def _format_failure(error: str, context: RepairContext | None) -> str:
     """Render the failure block, preferring structured context when present."""
     if context is None:
         return error
-    parts = [f"{context.error_type}: {context.message}".rstrip(": ")]
+    parts = [f"{context.error_type}: {told(context.message)}".rstrip(": ")]
     if context.offending_line:
         parts.append(f"Offending line: {context.offending_line}")
     if context.last_traceback:
-        parts.append(f"Traceback:\n{context.last_traceback.strip()}")
+        # Where the engine is installed is the server's, and what the model is
+        # shown it can write into what a person reads, so the message above is
+        # cut too. A script's own frames name no directory, so what a repair is
+        # made from is all still here.
+        parts.append(f"Traceback:\n{told(context.last_traceback.strip(), end=True)}")
     return "\n".join(parts)
 
 

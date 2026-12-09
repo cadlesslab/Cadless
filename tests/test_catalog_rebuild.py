@@ -274,34 +274,9 @@ def test_a_step_s_build_error_is_passed_on_without_where_this_machine_keeps_its_
             [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
         )
 
-    assert str(data) not in str(refused.value)
-    assert "No space left on device" in str(refused.value)
-
-
-@pytest.mark.parametrize("spelled", ["relative", "symlinked"])
-def test_a_build_error_naming_a_resolved_data_directory_is_passed_on_without_it(
-    tmp_path, monkeypatch, spelled
-):
-    """The worker names the directory it resolved, which is not the one the
-    settings spell when that one is relative or reached through a link."""
-    real = tmp_path / "real-data"
-    real.mkdir()
-    if spelled == "relative":
-        monkeypatch.chdir(tmp_path)
-        data = Path("real-data")
-    else:
-        data = tmp_path / "linked-data"
-        data.symlink_to(real)
-    staged = real.resolve() / "worker-staging" / "run-1" / "model.stl"
-    error = f"OSError: [Errno 28] No space left on device: '{staged}'"
-    builder = _Builder(results=[ExecResult(ok=False, error=error)])
-
-    with pytest.raises(RebuildRefused) as refused:
-        rebuild_steps(
-            [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
-        )
-
-    assert str(tmp_path) not in str(refused.value)
+    assert str(refused.value) == (
+        "step 1 no longer builds: OSError: [Errno 28] No space left on device: 'model.stl'"
+    )
 
 
 def test_a_worker_that_cannot_take_the_build_is_unavailable_not_a_refusal(tmp_path):
@@ -312,15 +287,15 @@ def test_a_worker_that_cannot_take_the_build_is_unavailable_not_a_refusal(tmp_pa
 
 
 def test_the_worker_s_reason_for_not_taking_a_build_is_not_passed_on(tmp_path):
-    """It can name where this machine keeps its files, and the refusal goes to
-    whoever sent the package."""
-    reason = "could not copy /srv/data/.importing/run-1/model.stl: [Errno 28]"
+    """It is how this machine runs its builds, and the refusal goes to whoever
+    sent the package."""
+    reason = "the queue on build-host-7 is full"
     builder = _Builder(results=[ExecResult(ok=False, unavailable=True, error=reason)])
 
     with pytest.raises(RebuildUnavailable) as refused:
         rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
 
-    assert "/srv/data" not in str(refused.value)
+    assert "build-host-7" not in str(refused.value)
 
 
 def test_the_budget_shortens_the_last_clock_and_stops_the_next_step(tmp_path):

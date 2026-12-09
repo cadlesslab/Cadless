@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,7 @@ from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.item_key import is_toolchain
 from cadless.print_fit import _dimensions, _finite
+from cadless.server_paths import TOLD_MOST, paths_in, told
 from cadless.staging import (
     StagingRefused,
     build_files_in,
@@ -49,6 +51,8 @@ from cadless.staging import (
     remove_written_since,
     take_run,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -138,6 +142,58 @@ class ExecResult:
     # keys what was built. ``None`` from a worker that does not say, or says it
     # in another form than the key library writes, and from a build run here.
     toolchain: str | None = None
+
+    def __post_init__(self) -> None:
+        # What a failed build says reaches the person who asked for it, by every
+        # route that reports one, and where the server keeps a file it names is
+        # the server's own. Cut here, where every failure is made a result --
+        # the child's, this process's, a worker's, a leaf's -- so one added later
+        # is cut too, and shortened first, since what a build raises is as long
+        # as it chose. The paths cut go to the server's log, where they are the
+        # operator's to read: a disk that is full is found by its directory.
+        if self.error is not None:
+            self.error = _told(self.error)
+        if self.solids:
+            # Read as text whatever it holds, so a leaf that says something
+            # other than text is cut too, rather than passed on as it came.
+            self.solids = [
+                {**entry, "error": _told(str(entry["error"]))}
+                if isinstance(entry, dict) and entry.get("error") is not None
+                else entry
+                for entry in self.solids
+            ]
+
+
+#: What of the paths a failure names is logged: the build's words can be as long
+#: as it likes, and the paths in them are what the server's operator needs.
+_LOGGED_PATHS = 10
+_LOGGED_PATH_CHARS = 200
+
+
+def _told(error: str) -> str:
+    """``error`` as the person who asked may read it; the paths cut from it are logged."""
+    cut = paths_in(error[:TOLD_MOST], _LOGGED_PATHS)
+    if cut:
+        logger.warning(
+            "a build failed naming the server's files: %r",
+            [path[:_LOGGED_PATH_CHARS] for path in cut],
+        )
+    return told(error)
+
+
+#: How much of what a child wrote before it ended the person is told: its last
+#: words are what say why.
+_LAST_WORDS_TOLD = 500
+
+
+def _last_words(stderr: str) -> str:
+    """The end of what a child wrote, with where the server keeps a file cut out.
+
+    Cut before it is shortened to what is told, and read from the start of a
+    line: shortened first, it can open part-way through a path, which nothing
+    then knows for one.
+    """
+    return told(stderr, end=True)[-_LAST_WORDS_TOLD:]
 
 
 def _repair_context_from_payload(
@@ -924,8 +980,11 @@ def _run_child(
     if payload is None:
         if ended is not None:
             return ExecResult(ok=False, error=ended[0], timed_out=ended[1])
-        stderr = (proc.stderr or "").strip()[-500:]
-        return ExecResult(ok=False, error=stderr or "no result emitted")
+        stderr = (proc.stderr or "").strip()
+        if stderr:
+            # The person is told which file it names; the server's log, where.
+            logger.warning("a build's process ended before it reported: %r", stderr[-TOLD_MOST:])
+        return ExecResult(ok=False, error=_last_words(stderr) or "no result emitted")
     if payload.get("ok") is True and proc.returncode != 0:
         # The child exits 0 after reporting a success. One that did not end
         # cleanly after its line is no success, whatever the line says.
