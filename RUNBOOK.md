@@ -158,8 +158,12 @@ copies or branches it, or reports its size. A copy or branch an earlier release
 made of one is a preview the same way, version by version, and so is one whose
 original was already gone at the first start of this release, since nothing is
 left to say it was not one. Each version stays one until it is run again
-(`POST /versions/{id}/rerun`); building it again makes a new version, which is
-the engine's own, and leaves the marked one as it is. The first start logs how
+(`POST /versions/{id}/rerun`), which rebuilds it in the unit its catalog item
+was written in and is refused where the catalog cannot say which unit that
+is: for good once that item is removed, imported again or reloaded, once a
+copy between it and the item is deleted, or where it was already gone.
+Building it again makes a new version, which is the
+engine's own, and leaves the marked one as it is. The first start logs how
 many it marked. Where that is every copy of every item, bundled ones included,
 the received catalog could not be read at that start, and each needs a rerun.
 

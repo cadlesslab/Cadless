@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.catalog_state import COPY_REFUSAL, is_unverified_copy
+from backend.catalog_state import COPY_REFUSAL, is_unverified_copy, ledger_for
 from backend.routers import chat as chat_routes
 from backend.routers import printing as printing_routes
 from cadless import user_settings
@@ -364,6 +364,7 @@ def test_an_earlier_database_settles_every_version_of_a_project_with_no_lineage(
 
 @pytest.fixture
 def marked(store):
+    _written_in(store, "old-kit", "mechanical")
     _received("old-kit")
     copy = _copy(store, "old-kit")
     return run(store.list_versions(copy))[0].id
@@ -371,6 +372,11 @@ def marked(store):
 
 def _client(store):
     return TestClient(create_app(store=store), headers=ACT)
+
+
+def _written_in(store: Store, item_id: str, domain: str) -> None:
+    """Record ``item_id`` in the catalog's ledger as an item of ``domain``."""
+    ledger_for(store).record(item_id, 1, domain=domain)
 
 
 def test_start_up_settles_the_copies_an_earlier_release_made(store, marked):
@@ -403,7 +409,7 @@ def test_a_marked_version_is_served_only_from_the_preview_route(store, marked):
 
     assert refused.status_code == 409
     assert refused.json()["detail"].startswith(COPY_REFUSAL.format(action="downloaded"))
-    assert "Running it again makes its files this engine's own" in refused.json()["detail"]
+    assert "makes its files this engine's own" in refused.json()["detail"]
     assert viewed.status_code == 200
     assert (payload["unverified"], payload["volume"]) == (True, None)
 
@@ -426,13 +432,18 @@ def test_a_copy_lists_each_version_as_what_it_is(store, marked):
     assert listed == {marked: True, since: False}
 
 
-def _rerun_writes(monkeypatch, *kinds: str) -> None:
-    def build(code, *, export_dir):
+def _rerun_writes(monkeypatch, *kinds: str) -> list[float]:
+    """Have a rerun write ``kinds``; the scales it was asked to export at."""
+    scales: list[float] = []
+
+    def build(code, *, export_dir, export_scale=1.0):
+        scales.append(export_scale)
         for kind in kinds:
             (Path(export_dir) / f"model.{kind}").write_bytes(FILES.get(kind, b"rebuilt"))
         return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
+    return scales
 
 
 def test_a_rerun_version_of_a_marked_copy_is_served_normally(store, marked, monkeypatch):
@@ -454,11 +465,12 @@ def test_a_rerun_of_a_version_of_ones_own_keeps_its_files_and_sizes(store, monke
         return (await _version(store, project.id)).id
 
     vid = run(go())
-    _rerun_writes(monkeypatch, "stl")
+    scales = _rerun_writes(monkeypatch, "stl")
     with _client(store) as client:
         client.post(f"/versions/{vid}/rerun")
         payload = client.get(f"/versions/{vid}").json()
 
+    assert scales == [1.0]
     assert payload["volume"] == 5.0
     assert {a["kind"] for a in payload["artifacts"]} == set(FILES)
 
@@ -473,7 +485,7 @@ def test_a_rerun_lets_go_of_a_package_file_filed_under_another_name(store, marke
     con.commit()
     con.close()
 
-    def build(code, *, export_dir):
+    def build(code, *, export_dir, export_scale=1.0):
         (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 84)
         return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
 
@@ -519,7 +531,7 @@ def test_a_rerun_lets_go_of_a_package_kind_it_did_not_write(store, marked, monke
 
 
 def test_a_rerun_reports_the_size_of_the_files_it_wrote(store, marked, monkeypatch):
-    def build(code, *, export_dir):
+    def build(code, *, export_dir, export_scale=1.0):
         (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 184)
         return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
 
@@ -531,8 +543,53 @@ def test_a_rerun_reports_the_size_of_the_files_it_wrote(store, marked, monkeypat
     assert [a["bytes"] for a in payload["artifacts"] if a["kind"] == "stl"] == [184]
 
 
+def test_a_rerun_of_a_copy_written_in_metres_files_its_sizes_in_millimetres(
+    store, marked, monkeypatch
+):
+    """Built at scale 1.0, a script in metres came back a thousand times smaller than
+    the catalog filed it, and was then served as the engine's own."""
+    _written_in(store, "old-kit", "house")
+    scales: list[float] = []
+
+    def build(code, *, export_dir, export_scale=1.0):
+        scales.append(export_scale)
+        (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 84)
+        return SimpleNamespace(ok=True, error=None, volume=240.0, bbox=(10.0, 8.0, 3.0))
+
+    monkeypatch.setattr("backend.routers.versions.run_code", build)
+    with _client(store) as client:
+        client.post(f"/versions/{marked}/rerun")
+        payload = client.get(f"/versions/{marked}").json()
+
+    assert scales == [1000.0]
+    assert payload["unverified"] is False
+    assert payload["volume"] == pytest.approx(240e9)
+    assert payload["bbox"] == pytest.approx([10000.0, 8000.0, 3000.0])
+
+
+@pytest.mark.parametrize("why", ["gone", "unreadable"])
+def test_a_copy_whose_unit_cannot_be_read_is_not_run_again(store, marked, monkeypatch, why):
+    """Rebuilt at a guessed scale, it would be filed at sizes nobody measured."""
+    ledger = ledger_for(store).path
+    built: list[str] = []
+    monkeypatch.setattr("backend.routers.versions.run_code", lambda code, **_kw: built.append(code))
+    with _client(store) as client:
+        # After start-up, which moves a damaged ledger aside before any request.
+        if why == "gone":
+            ledger.unlink()
+        else:
+            ledger.write_text("{not json")
+        refused = client.post(f"/versions/{marked}/rerun")
+
+    assert refused.status_code == 409
+    assert "building it again makes a new version" in refused.json()["detail"]
+    assert built == []
+    kept = run(store.get_version(marked))
+    assert (kept.unverified_copy, kept.volume) == (True, 5.0)
+
+
 def test_a_failed_rerun_of_a_marked_version_still_reports_it_unverified(store, marked, monkeypatch):
-    def fails(code, *, export_dir):
+    def fails(code, *, export_dir, export_scale=1.0):
         return SimpleNamespace(ok=False, error="boom", volume=None, bbox=None)
 
     monkeypatch.setattr("backend.routers.versions.run_code", fails)

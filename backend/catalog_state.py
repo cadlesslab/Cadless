@@ -157,8 +157,9 @@ async def is_preview(store: ScopedStore, project_id: int) -> bool:
 COPY_REFUSAL = (
     "This version may hold files an earlier release copied from an item this engine "
     "did not rebuild, so it is shown only as an unverified preview and cannot be "
-    "{action}. Running it again makes its files this engine's own; building it "
-    "again makes a new version that is."
+    "{action}. Running it again, while it can still be traced to the catalog item "
+    "it came from, makes its files this engine's own; building it again makes a new "
+    "version that is."
 )
 
 

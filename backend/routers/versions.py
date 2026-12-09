@@ -17,10 +17,18 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
-from backend.catalog_state import is_preview, is_unverified, is_unverified_copy, reject_if_catalog
+from backend.catalog_state import (
+    authoring_units,
+    is_preview,
+    is_unverified,
+    is_unverified_copy,
+    reject_if_catalog,
+)
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
+from cadless.catalog.domains import MM_PER_UNIT
+from cadless.catalog.manifest import StepGeometry
 from cadless.exporters import EXPORTERS
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
@@ -135,6 +143,29 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
             ),
         )
 
+    # A copy's files and sizes are the catalog's, in millimetres, made from a
+    # script written in its item's unit. Rebuilt at scale 1.0, a script in metres
+    # comes back a thousand times smaller than it was filed, and the mark that
+    # kept it a preview is then cleared: so it is rebuilt at its lineage's scale,
+    # and not at all where that unit cannot be read, rather than at a guess. Said
+    # as lasting, since it mostly is: an item removed or imported again leaves
+    # its copies pointing at a row that never comes back.
+    scale = 1.0
+    if is_unverified_copy(version):
+        project = await store.get_project(version.project_id)
+        units = await authoring_units(store, project) if project is not None else None
+        if units is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The unit this copy's catalog item was written in cannot be read: the "
+                    "copy can no longer be traced to that item, or the catalog cannot be "
+                    "read. It was not run again; building it again makes a new version "
+                    "that is this engine's own."
+                ),
+            )
+        scale = MM_PER_UNIT[units]
+
     # Never export into the version's own directory. The export step clears a
     # kind's earlier files before writing that kind, so a rebuild landing there
     # deletes what this version is currently serving -- and where the rebuild
@@ -143,7 +174,9 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
     staging.mkdir(parents=True, exist_ok=True)
     try:
-        res = await run_in_threadpool(run_code, version.code, export_dir=str(staging))
+        res = await run_in_threadpool(
+            run_code, version.code, export_dir=str(staging), export_scale=scale
+        )
         if res.ok:
             rebuilt = {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
             if any(len(paths) > 1 for paths in rebuilt.values()):
@@ -179,8 +212,11 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                 # rebuilt: its sizes become the ones just measured, and every
                 # file the rebuild did not write -- the package's own picture or
                 # motion, or a mesh filed under another name -- goes with the mark.
+                # A build measures in the script's unit, and a version keeps
+                # millimetres.
+                measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(scale)
                 await store.mark_rebuilt(
-                    version_id, volume=res.volume, bbox=res.bbox, files=written
+                    version_id, volume=measured.volume, bbox=measured.bbox, files=written
                 )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
