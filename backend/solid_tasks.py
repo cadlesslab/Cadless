@@ -73,11 +73,17 @@ class SolidTasks:
         except SolidRefused as refused:
             logger.warning("no node was let go: %s", refused)
             return
-        # A member is kept while the node it is a member of is there, and the
-        # keys come in no order of parents and members: so what one pass kept is
-        # tried again, for as long as a pass leaves fewer than it was given. A
-        # key that raised is not tried again.
-        left = keys
+        # A member is kept while the node it is a member of is there: so the
+        # nodes holding others go first, and each member is free by the time it
+        # is reached. What a pass still kept -- held from outside these keys --
+        # is tried again for as long as a pass leaves fewer than it was given.
+        # A key that raised is not tried again.
+        try:
+            left = await self._store.parents_first(keys)
+        except Exception:
+            # Only the order is lost: each is still tried, pass after pass.
+            logger.warning("could not order the nodes to let go of", exc_info=True)
+            left = list(dict.fromkeys(keys))
         while left:
             kept = []
             for key in left:

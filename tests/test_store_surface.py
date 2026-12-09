@@ -60,6 +60,10 @@ UNSCOPED_BY_DESIGN = {
     "release_node",
     "node_holders",
     "forget_node",
+    # The order a deleted project's nodes are let go of in. It reads which node
+    # places which across owners, as a node is the installation's, and answers
+    # with the keys it was given and nothing else.
+    "parents_first",
     "replace_solid_node",
 }
 

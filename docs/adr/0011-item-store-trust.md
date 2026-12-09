@@ -74,7 +74,10 @@ far stay held for the version, so they go when it does. A build
 that is more than its solids is not stored, as a solid beside other geometry is
 not the build. Nor is a script no key names; with no worker nothing is stored,
 and a version whose solid is not stored keeps no root and is otherwise as
-before. A deleted project's versions let go of the nodes they held, and deleting
+before. Nor is a build whose layout lays out other parts than its version's
+part list names, or whose version keeps none, as one past the list's size does
+not; nor one whose groups would make more nodes than a build may have. A deleted
+project's versions let go of the nodes they held, and deleting
 it from its route retires each of those nodes that nothing holds or is keyed by
 any longer, a node before its members; so is a solid stored for a version whose
 project was deleted while it was being stored. A node records its recipe
@@ -368,5 +371,12 @@ Every change that writes, imports into or serves the store keeps all four.
   measured exactly, or the check stops and reports it unchecked.
 - Work produced outside the engine stays out of the store until the engine
   rebuilds it or a trusted signer signs it.
+- A build of several parts is stored a part at a time, each measured in turn
+  under the one gate every entry takes, and all or nothing: a part that cannot
+  be stored, or waits past its turn behind others, lets go of the parts stored
+  before it. A build of many distinct solids holds the gate for as many
+  measurements. And since an item is keyed by each of its parts, a damaged entry under
+  one part's key, which is not replaced while an item is keyed by it, refuses
+  every later store of that build until each version holding it is gone.
 - The four rules are a security boundary in the sense of ADR-0003: loosening one
   is a security decision, not a convenience patch.

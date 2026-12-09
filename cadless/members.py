@@ -52,6 +52,27 @@ class BuildNodes:
     rows: tuple[Member, ...]
 
 
+#: The most members nodes one build may make: itself and each group in it.
+#: Fewer of them hold two or more members than a build has parts, and at most one
+#: per part holds a single part, so a layout in which no group but the build holds
+#: a lone group makes no more than twice as many. Groups that each hold one group
+#: are what can make more, and a layout of them past this is refused. Each
+#: node is a row, held for its version and let go of with it, so their number is
+#: held before any part is stored.
+MAX_NODES = 2 * MAX_PARTS
+
+
+def node_count(parts: Sequence[dict]) -> int:
+    """The most members nodes :func:`build_nodes` makes of ``parts``: the build,
+    and each group of its parts, though two groups alike make one node."""
+    groups = {
+        tuple(part["group_ids"][: depth + 1])
+        for part in parts
+        for depth in range(len(part["group_ids"]))
+    }
+    return len(groups) + 1
+
+
 def build_nodes(parts: Sequence[dict], part_keys: Sequence[str]) -> BuildNodes:
     """The members nodes of a build whose layout is ``parts``, its solids keyed ``part_keys``.
 

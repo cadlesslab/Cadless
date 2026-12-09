@@ -526,6 +526,18 @@ def _scan(
     return orphans, matched, seen
 
 
+def _as_listed(parts: Sequence[dict]) -> list[tuple]:
+    """Each part as a version's part list names it: its name, path and colour."""
+    return [
+        (
+            part["name"],
+            list(part["path"]),
+            None if part.get("color") is None else [float(c) for c in part["color"]],
+        )
+        for part in parts
+    ]
+
+
 class Store:
     def __init__(
         self,
@@ -2043,6 +2055,11 @@ class Store:
         version and every part still there, so a version records a root only
         with everything under it.
 
+        Raises :class:`~cadless.solid_store.SolidRefused`, before any part is
+        stored, where the version keeps no part list, where ``parts`` does not
+        lay out the parts that list names -- the same names, under the same
+        paths, in the same colours, in the same order -- or where it makes more
+        nodes than :data:`cadless.members.MAX_NODES`.
         Raises :class:`LookupError` when this owner has no such version, or
         where the version or a part is gone by the time it is recorded; and
         whatever storing a solid raises. Where anything raises, the version
@@ -2052,10 +2069,19 @@ class Store:
         with it.
         """
         # Imported here: the solid store's module imports this one.
-        from cadless.members import build_nodes  # noqa: PLC0415
-        from cadless.solid_store import retire_solid, store_solid  # noqa: PLC0415
+        from cadless.members import MAX_NODES, build_nodes, node_count  # noqa: PLC0415
+        from cadless.solid_store import SolidRefused, retire_solid, store_solid  # noqa: PLC0415
 
         await self._writable_version(version_id, owner)
+        # Both come from the build; the part list is what the version shows, so
+        # a layout of other parts would be a root for something it never names.
+        kept = await self._kept_parts(version_id)
+        if kept is None:
+            raise SolidRefused("the build's version keeps no part list")
+        if _as_listed(parts) != _as_listed(kept):
+            raise SolidRefused("the build's layout does not lay out its version's part list")
+        if node_count(parts) > MAX_NODES:
+            raise SolidRefused(f"the build's layout makes more than {MAX_NODES} nodes")
         holder = f"{_VERSION_HOLDER}{version_id}"
         # Each part as it is stored, before it is held: one stored for a version
         # gone by then is let go of with the rest.
@@ -2074,6 +2100,9 @@ class Store:
                 await db.commit()
 
         try:
+            # TECH-DEBT: each distinct solid is measured on the worker in a
+            # request of its own, so a build of many holds the gate as many times /
+            # measuring a build's solids in one request resolves it.
             for number, source in enumerate(sources):
                 await store_solid(
                     self,
@@ -2132,6 +2161,51 @@ class Store:
                     logger.warning("could not let go of the part %s", key, exc_info=True)
             raise
         return built.root
+
+    async def _kept_parts(self, version_id: int) -> list[dict] | None:
+        """The part list the version ``version_id`` keeps, or ``None`` where it keeps none."""
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT parts_json FROM script_versions WHERE id = ?", (version_id,)
+                )
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        return parts_record(json.loads(row[0]))
+
+    async def parents_first(self, keys: Sequence[str]) -> list[str]:
+        """``keys`` once each, every node after each of them it is a member of."""
+        wanted = list(dict.fromkeys(keys))
+        among = set(wanted)
+        holders: dict[str, set[str]] = {key: set() for key in wanted}
+        async with self._connect() as db:
+            for start in range(0, len(wanted), _SQL_IN_CHUNK):
+                some = wanted[start : start + _SQL_IN_CHUNK]
+                cursor = await db.execute(
+                    "SELECT parent_key, child_key FROM node_members"
+                    f" WHERE parent_key IN ({','.join('?' * len(some))})",
+                    some,
+                )
+                # Row by row: a node of a large build has thousands of members,
+                # and only those among the keys are wanted.
+                async for parent, child in cursor:
+                    if child in among and child != parent:
+                        holders[child].add(parent)
+        members: dict[str, list[str]] = {key: [] for key in wanted}
+        for child, parents in holders.items():
+            for parent in parents:
+                members[parent].append(child)
+        waiting = {key: len(holders[key]) for key in wanted}
+        ordered = [key for key in wanted if not waiting[key]]
+        for key in ordered:  # grows as each member's last holder is placed
+            for child in members[key]:
+                waiting[child] -= 1
+                if not waiting[child]:
+                    ordered.append(child)
+        # None holds itself through others -- a node's key is made of its
+        # members' -- but none is dropped if one did.
+        return ordered + [key for key in wanted if waiting[key]]
 
     async def _writable_version(self, version_id: int, owner: Owner) -> None:
         """Raise :class:`LookupError` unless ``owner`` may write the version ``version_id``."""

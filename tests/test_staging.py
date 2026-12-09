@@ -434,6 +434,25 @@ def test_more_leaves_than_a_closure_can_have_refuse_the_run(run, monkeypatch):
     assert not dest.exists()
 
 
+@pytest.mark.parametrize(("count", "refused"), [(2, False), (3, True)])
+def test_more_part_solids_than_a_build_has_parts_refuse_the_run(run, monkeypatch, count, refused):
+    # Empty files pass every cap on bytes, so their number is all that holds them.
+    run_dir, dest = run
+    monkeypatch.setattr(staging, "MAX_PARTS", 2)
+    _write(run_dir / "model.stl", b"this build")
+    _write(run_dir / "kit.json", b"[]")
+    for n in range(count):
+        _write(run_dir / f"solid_{n}.brep")
+
+    if refused:
+        with pytest.raises(StagingRefused, match="part solids past the cap of 2"):
+            _take(run_dir, dest)
+        assert not dest.exists()
+    else:
+        _take(run_dir, dest)
+        assert (dest / f"solid_{count - 1}.brep").exists()
+
+
 def test_open_run_makes_a_fresh_directory_at_its_real_path(tmp_path):
     real = tmp_path / "real"
     real.mkdir()

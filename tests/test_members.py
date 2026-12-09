@@ -16,7 +16,7 @@ from cadless.assembly_tree import (
     parts_record,
 )
 from cadless.item_key import ItemKeyError
-from cadless.members import build_nodes, kit_record
+from cadless.members import build_nodes, kit_record, node_count
 from tests.kit_helpers import UNTURNED, placing
 
 BODY, WHEEL = "b" * 64, "w" * 64
@@ -65,6 +65,20 @@ def test_each_group_is_a_node_and_the_build_is_its_root():
 
     assert built.root == _key(root)
     assert [node.key for node in built.nodes] == [_key(axle), _key(car), _key(root)]
+
+
+def test_a_group_holding_only_a_group_is_counted_as_a_node():
+    """The car holds nothing but its axle, and is still a node of its own."""
+    parts = [placing("wheel", 0, ("car", "axle"), (0, 1))]
+
+    assert node_count(parts) == len(build_nodes(parts, [WHEEL]).nodes) == 3
+
+
+def test_two_groups_sharing_a_name_are_counted_as_two_nodes():
+    """Groups are told apart by the build, not by their names."""
+    parts = [placing("wheel", 0, ("axle",), (0,)), placing("wheel", 0, ("axle",), (1,))]
+
+    assert node_count(parts) == 3
 
 
 def test_each_member_is_a_row_named_by_its_place():

@@ -42,8 +42,9 @@ MAX_RECORD_BYTES = 256 * 1024
 #: :func:`layout_bytes` writes it: the part list a version keeps, whose names,
 #: paths and colours it repeats in no more bytes, with room for what each part
 #: adds -- its group ids, its solid and its location. So a build whose part
-#: list is kept leaves a layout that is read, and one whose list is too large
-#: to keep is not stored part by part either. Held to that rather than to the
+#: list is kept leaves a layout that is read; one whose list is too large to
+#: keep is not stored part by part either, as a layout is stored only for the
+#: part list its version keeps. Held to that rather than to the
 #: largest names a build may have: a layout is parsed whole, and a parser
 #: builds many times its bytes from a file of nothing but small values.
 MAX_LAYOUT_BYTES = MAX_RECORD_BYTES + MAX_PARTS * 1024
