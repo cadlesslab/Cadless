@@ -8,6 +8,7 @@ keeps it, which is the server's own.
 
 from __future__ import annotations
 
+import logging
 import re
 from itertools import islice
 
@@ -71,3 +72,23 @@ def told(text: str, *, end: bool = False) -> str:
         # One past its end, so the quote that closes a quoted path goes with it.
         reach = max(reach, found.end() + 1)
     return no_paths(window[:reach])[:room] + _SHORTENED
+
+
+#: What of the paths a text names is logged where it is cut: the text can be as
+#: long as whatever raised it chose, and the paths in it are what the server's
+#: operator needs.
+_LOGGED_PATHS = 10
+_LOGGED_PATH_CHARS = 200
+
+
+def told_logged(text: str, log: logging.Logger, what: str) -> str:
+    """:func:`told` of ``text``, with the paths it cuts logged to ``log`` after ``what``."""
+    cut = paths_in(text[:TOLD_MOST], _LOGGED_PATHS)
+    if cut:
+        log.warning(
+            "%s naming the server's files: %r",
+            what,
+            [p[:_LOGGED_PATH_CHARS] for p in cut],
+            stacklevel=2,
+        )
+    return told(text)

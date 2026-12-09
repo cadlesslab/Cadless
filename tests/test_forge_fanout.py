@@ -11,6 +11,7 @@ threading, candidate count, and failure isolation are asserted deterministically
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -153,6 +154,36 @@ def test_run_candidates_failure_isolation():
     assert len(results) == 3  # all 3 candidates represented
     failed = [r for r in results if not r.ok and r.error and "boom" in r.error]
     assert len(failed) == 1  # the raising candidate became a failed result
+
+
+class _DeniedGen(_RecordingGen):
+    def generate(
+        self,
+        intent,
+        grounding=None,
+        temperature=None,
+        images=(),
+        on_reading=None,
+        assembly=None,
+    ):
+        raise RuntimeError("could not read '/srv/data/artifacts/161/model.step'")
+
+
+def test_a_candidate_that_raises_naming_a_server_file_is_kept_without_where():
+    pipe = Pipeline(generator=_DeniedGen(), config=Settings(repair_max_attempts=1))
+    results = pipe.run_candidates("a bracket", n=2)
+
+    assert [r.error for r in results] == [
+        f"candidate {n} raised: RuntimeError(\"could not read 'model.step'\")" for n in (0, 1)
+    ]
+
+
+def test_the_file_a_candidate_s_failure_loses_is_logged(caplog):
+    pipe = Pipeline(generator=_DeniedGen(), config=Settings(repair_max_attempts=1))
+    with caplog.at_level(logging.WARNING, logger="cadless.pipeline"):
+        pipe.run_candidates("a bracket", n=2)
+
+    assert "/srv/data/artifacts/161/model.step" in caplog.text
 
 
 def test_run_candidates_n_le_1_is_single_normal_run():

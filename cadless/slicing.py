@@ -44,7 +44,7 @@ import numpy as np
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
-from cadless.server_paths import no_paths
+from cadless.server_paths import told
 from cadless.worker import _cpu_secs, _limit_resources, ended_on_signal
 
 #: Names the binary goes by. Debian ships ``prusa-slicer``; the upstream builds
@@ -300,7 +300,7 @@ def _warning_from(done: subprocess.CompletedProcess) -> str:
     for stream in (done.stdout or "", done.stderr or ""):
         found = _advice_in(stream)
         if found:
-            return no_paths(found)
+            return told(found)
     return ""
 
 
@@ -312,7 +312,7 @@ def _what_it_said(done: subprocess.CompletedProcess) -> str:
     one place for the next person to change and one to forget.
     """
     said = (done.stderr or done.stdout or "").strip().splitlines()
-    return no_paths(" ".join(line.strip() for line in said[-3:]))
+    return told(" ".join(line.strip() for line in said[-3:]))
 
 
 def _discard(path: str) -> None:
@@ -423,7 +423,7 @@ def slice_mesh(
     """Slice ``mesh_path`` into ``out_path``.
 
     Both are made absolute first, so a path the slicer echoes is one
-    :func:`~cadless.server_paths.no_paths` cuts: a data directory given relative to where the server
+    :func:`~cadless.server_paths.told` cuts: a data directory given relative to where the server
     started would otherwise reach the reader whole.
 
     Failure is returned rather than raised, matching the printer client: a
@@ -497,14 +497,14 @@ def slice_mesh(
     except OSError as exc:  # the binary vanished between the check and the run
         _discard_part(part_path)
         return SliceOutcome(
-            False, f"The slicer could not be started: {no_paths(str(exc))}", missing=True
+            False, f"The slicer could not be started: {told(str(exc))}", missing=True
         )
     except subprocess.SubprocessError as exc:
         # Its limits could not be set: a process already held to a lower hard
         # limit cannot raise it for the child.
         _discard_part(part_path)
         return SliceOutcome(
-            False, f"The slicer could not be started under its limits: {no_paths(str(exc))}"
+            False, f"The slicer could not be started under its limits: {told(str(exc))}"
         )
     finally:
         # The whole directory, so a copy cut short by any fault goes with it.
@@ -549,9 +549,7 @@ def slice_mesh(
         os.replace(part_path, out_path)
     except OSError as exc:
         _discard_part(part_path)
-        return SliceOutcome(
-            False, f"The sliced file could not be put in place: {no_paths(str(exc))}"
-        )
+        return SliceOutcome(False, f"The sliced file could not be put in place: {told(str(exc))}")
 
     # After the rename, never before: a fingerprint sitting beside a job that
     # does not exist would answer for the next one written under that name.

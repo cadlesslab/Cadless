@@ -969,3 +969,24 @@ def test_overwrite_does_not_reach_past_the_received_root(tmp_path):
     assert refused.value.status_code == 403, refused.value.detail
     # Refused with the bundled item still on disk, untouched.
     assert (bundled / "manifest.json").exists()
+
+
+def test_an_item_that_would_not_load_is_refused_without_where_it_was_staged(
+    client, tmp_path, monkeypatch, caplog
+):
+    # The read-back names the directory it read, which is the server's.
+    staged: list[str] = []
+
+    def unloadable(item_dir):
+        staged.append(str(item_dir))
+        raise ValueError(f"no manifest.json in {item_dir}")
+
+    monkeypatch.setattr(catalog_importer, "load_manifest", unloadable)
+    with caplog.at_level(logging.WARNING, logger="cadless.catalog.importer"):
+        r = post(client, packaged(tmp_path))
+
+    assert r.status_code == 400
+    said = r.json()["detail"]
+    assert said.startswith("the rebuilt item would not load: no manifest.json in ")
+    assert "/" not in said
+    assert staged[0] in caplog.text

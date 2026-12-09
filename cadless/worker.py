@@ -40,7 +40,7 @@ from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.item_key import is_toolchain
 from cadless.print_fit import _dimensions, _finite
-from cadless.server_paths import TOLD_MOST, paths_in, told
+from cadless.server_paths import TOLD_MOST, told, told_logged
 from cadless.staging import (
     StagingRefused,
     build_files_in,
@@ -164,21 +164,9 @@ class ExecResult:
             ]
 
 
-#: What of the paths a failure names is logged: the build's words can be as long
-#: as it likes, and the paths in them are what the server's operator needs.
-_LOGGED_PATHS = 10
-_LOGGED_PATH_CHARS = 200
-
-
 def _told(error: str) -> str:
     """``error`` as the person who asked may read it; the paths cut from it are logged."""
-    cut = paths_in(error[:TOLD_MOST], _LOGGED_PATHS)
-    if cut:
-        logger.warning(
-            "a build failed naming the server's files: %r",
-            [path[:_LOGGED_PATH_CHARS] for path in cut],
-        )
-    return told(error)
+    return told_logged(error, logger, "a build failed")
 
 
 #: How much of what a child wrote before it ended the person is told: its last
