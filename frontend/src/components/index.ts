@@ -3,6 +3,8 @@ export { Modal, PromptDialog, ConfirmDialog } from "./Modal";
 export { ToastProvider, useToast } from "./Toast";
 export type { ToastVariant } from "./Toast";
 export { Chips, ItemCard } from "./ItemCard";
+export { ItemRow } from "./ItemRow";
+export { FacetList } from "./FacetList";
 export type { Facet } from "./ItemCard";
 export { TagPicker } from "./TagPicker";
 export { Tooltip } from "./Tooltip";
