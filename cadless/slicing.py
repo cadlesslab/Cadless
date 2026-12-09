@@ -19,9 +19,9 @@ answer to it is an install rather than a retry.
 this project treats as untrusted -- a catalogue item can arrive from elsewhere
 and is executable -- and the slicer is a large C++ mesh parser. It runs in the
 API process's container rather than behind the execution sandbox, so the CPU
-rlimit below and the caller's concurrency gate are what bound it. That is a
-weaker boundary than the one generated code runs behind, and it is recorded in
-``docs/architecture.md`` rather than left implicit.
+and file-size rlimits below and the caller's concurrency gate are what bound
+it. That is a weaker boundary than the one generated code runs behind, and it
+is recorded in ``docs/architecture.md`` rather than left implicit.
 """
 
 from __future__ import annotations
@@ -32,11 +32,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from cadless.config import settings
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
 from cadless.worker import _limit_resources, ended_on_signal
 
@@ -67,6 +69,12 @@ CONFIG_BLOCK = "prusaslicer_config = begin"
 #: Written while slicing, renamed on success. A half-written file under the
 #: final name would be indistinguishable from a finished one.
 PART_SUFFIX = ".part"
+
+#: What PrusaSlicer writes beside the path it is given, which here is the
+#: part-file: the G-code, then the G-code its post-processing rewrites, which
+#: replaces the first before that is renamed onto the path. A slicer stopped
+#: part-way leaves either or both.
+SLICER_TMP_SUFFIXES = (".tmp", ".tmp.postprocess")
 
 #: Written beside a finished job, naming the profile it was sliced under.
 #:
@@ -299,9 +307,33 @@ def _what_it_said(done: subprocess.CompletedProcess) -> str:
 
 
 def _discard(path: str) -> None:
-    """Remove a part-file, ignoring the case where it was never created."""
+    """Remove a file, ignoring the case where it does not exist."""
     with contextlib.suppress(OSError):
         os.unlink(path)
+
+
+def _slicer_files(part_path: str) -> tuple[str, ...]:
+    """The part-file and every file the slicer writes before renaming onto it."""
+    return (part_path, *(part_path + suffix for suffix in SLICER_TMP_SUFFIXES))
+
+
+def _discard_part(part_path: str) -> None:
+    """Remove the part-file and what the slicer writes before renaming onto it."""
+    for path in _slicer_files(part_path):
+        _discard(path)
+
+
+def _stopped_by_cap(done: subprocess.CompletedProcess, part_path: str, cap: int) -> bool:
+    """Whether the file-size limit one byte past ``cap`` stopped the slicer.
+
+    A program that does not ignore the limit's signal ends on it; one that
+    does fails the write and exits, its file at the limit, past the cap.
+    """
+    if hasattr(signal, "SIGXFSZ") and done.returncode == -signal.SIGXFSZ:
+        return True
+    return any(
+        os.path.exists(path) and os.path.getsize(path) > cap for path in _slicer_files(part_path)
+    )
 
 
 def sliced_under(gcode_path: str) -> str:
@@ -327,6 +359,7 @@ def slice_mesh(
     rotate_degrees: float = 0.0,
     arrange: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
+    max_bytes: int | None = None,
 ) -> SliceOutcome:
     """Slice ``mesh_path`` into ``out_path``.
 
@@ -339,7 +372,13 @@ def slice_mesh(
     the slicer part-way through writing -- leaves a truncated file under the
     final name, and the only thing standing between that and a printer is a
     caller checking whether the path exists.
+
+    The G-code is held to ``max_bytes``, the setting's cap unless given, while
+    the slicer writes it: the file-size limit it runs under is one byte past the
+    cap, so a file of the cap's size is whole, and one the limit stopped is
+    refused as past the cap, whichever way the slicer then ended.
     """
+    cap = settings.slicer_max_bytes if max_bytes is None else max_bytes
     binary = find_slicer()
     if binary is None:
         return SliceOutcome(False, INSTALL_HINT, missing=True)
@@ -347,7 +386,7 @@ def slice_mesh(
         return SliceOutcome(False, "The model file to print is missing from disk.")
 
     part_path = out_path + PART_SUFFIX
-    _discard(part_path)
+    _discard_part(part_path)
     argv = build_command(
         binary,
         mesh_path,
@@ -365,19 +404,32 @@ def slice_mesh(
             timeout=timeout,
             check=False,
             # The mesh is untrusted input to a large C++ parser. A wall-clock
-            # timeout alone does not stop it burning a core; this is the same
-            # cap the code-execution subprocess runs under.
-            preexec_fn=_limit_resources(int(timeout)),  # noqa: PLW1509
+            # timeout alone does not stop it burning a core, or filling the disk
+            # in the time it has: it runs under a CPU and a file-size limit, the
+            # latter at the slicer's own cap.
+            preexec_fn=_limit_resources(int(timeout), file_bytes=cap + 1),  # noqa: PLW1509
         )
     except subprocess.TimeoutExpired:
-        _discard(part_path)
+        _discard_part(part_path)
         return SliceOutcome(False, f"The slicer did not finish within {timeout:.0f}s.")
     except OSError as exc:  # the binary vanished between the check and the run
-        _discard(part_path)
+        _discard_part(part_path)
         return SliceOutcome(False, f"The slicer could not be started: {exc}", missing=True)
+    except subprocess.SubprocessError as exc:
+        # Its limits could not be set: a process already held to a lower hard
+        # limit cannot raise it for the child.
+        _discard_part(part_path)
+        return SliceOutcome(False, f"The slicer could not be started under its limits: {exc}")
 
+    if _stopped_by_cap(done, part_path, cap):
+        _discard_part(part_path)
+        return SliceOutcome(
+            False,
+            f"The slicer stopped: its G-code passed the {cap}-byte cap this deployment "
+            "holds it to (CADLESS_SLICER_MAX_BYTES).",
+        )
     if done.returncode != 0:
-        _discard(part_path)
+        _discard_part(part_path)
         if done.returncode < 0:
             # A slicer a signal ended did not refuse the model: it crashed, ran
             # into the CPU limit it runs under or was killed, and the model may
@@ -393,7 +445,7 @@ def slice_mesh(
         return SliceOutcome(False, f"The slicer refused this model: {tail}")
 
     if not os.path.exists(part_path) or os.path.getsize(part_path) == 0:
-        _discard(part_path)
+        _discard_part(part_path)
         # It exited zero and wrote nothing, which happens when every object is
         # outside the print volume -- and it says so on stderr before doing it.
         # Reading that only on the non-zero branch turned a precise explanation
@@ -406,7 +458,7 @@ def slice_mesh(
     try:
         os.replace(part_path, out_path)
     except OSError as exc:
-        _discard(part_path)
+        _discard_part(part_path)
         return SliceOutcome(False, f"The sliced file could not be put in place: {exc}")
 
     # After the rename, never before: a fingerprint sitting beside a job that

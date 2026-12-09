@@ -257,6 +257,10 @@ class Settings(BaseSettings):
     # that question asked directly. A build that cannot save one -- anything
     # refusing settings writes -- lands on download without being told to.
     printing: str = "auto"
+    # The largest G-code file the slicer may write, held while it writes it.
+    # Its own cap rather than the worker's per-file one, so the two are tuned
+    # apart: that one is sized for a build's meshes and solids.
+    slicer_max_bytes: int = Field(256 * 1024 * 1024, ge=1)
 
     @field_validator("printing")
     @classmethod
