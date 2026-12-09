@@ -87,6 +87,33 @@ so no writer's comments stay in a node another version still holds. So a
 build is under rule 2, with the import's caveat on the toolchain its
 key names, and under rule 3's scale, its meshes included.
 
+Only a node no one holds and no node places is collected, and only once it has
+gone unused for `CADLESS_SOLID_STORE_GRACE_SECS`, an hour by default. One with
+no files, a members node, is collected then; a solid only least recently used
+first, while the solids no one holds take more than
+`CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`, 1 GiB by default, since a later build or
+closure that makes it again finds it stored. A held solid counts for nothing
+there: it is a user's. A node is used when it is stored, when a put finds it
+stored and when a closure reads it. Whatever left a node unheld -- a let-go cut
+short at shutdown, a crash between a node's rows and its hold, a closure's
+leaves -- the collection reaches it. An entry whose rows were never written
+goes once it is as old, looked for at startup and a grace period after: mostly
+a process that ended leaves one, and a put whose rows could not be written waits
+for the next start or the next put of its solid. Only where the database is in
+the data directory beside the solids, and is the one the solids name as theirs:
+the first to collect there, written down in `solids/recorded-by`. Any other
+database has no record of them and removes none, so each test keeps its data
+directory to itself; a database that replaces the one written down, rather than
+sitting beside it, collects them once that file is removed. A database restored
+from a backup keeps its id, and so reads every solid stored since as one with no
+rows. Each
+removal asks again, under the key's lock and in the transaction that removes the
+rows, that the node is unheld, unplaced and unused since, so a put that records
+it meanwhile, or a hold taken on it, keeps it; a put that found it stored and
+had not yet recorded it is refused, and records nothing. Any holder keeps a
+node, so a hold is what pins one. The API collects at startup and every grace
+period after.
+
 These writers are ordinary user builds, so they fill the store every build
 shares, and the first writer of a key wins. A script that gets past the first
 sandbox layer can therefore plant the solid that every later build of the same
