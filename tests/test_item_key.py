@@ -1481,6 +1481,53 @@ def test_a_document_that_is_not_a_mapping_is_refused(document: object) -> None:
 LEAF = "0123456789abcdef" * 4
 
 
+class _LyingLeaf(str):
+    def encode(self, *args, **kwargs):
+        return b"another leaf"
+
+
+class _LyingPlace(int):
+    def __str__(self):
+        return "7"
+
+    def __ge__(self, other):
+        return True
+
+    def __le__(self, other):
+        return True
+
+
+class _PosingAsALeaf:
+    __class__ = str  # type: ignore[assignment]
+
+
+class _PosingAsAPlace:
+    __class__ = int  # type: ignore[assignment]
+
+
+def test_a_leaf_that_only_poses_as_a_str_is_refused() -> None:
+    with pytest.raises(ItemKeyError, match="leaf key"):
+        part_key(_PosingAsALeaf(), 0)
+
+
+def test_a_place_that_only_poses_as_an_int_is_refused() -> None:
+    with pytest.raises(ItemKeyError, match="solid"):
+        part_key(LEAF, _PosingAsAPlace())
+
+
+def test_a_part_key_reads_a_leaf_of_a_subclass_by_its_value() -> None:
+    assert part_key(_LyingLeaf(LEAF), 1) == part_key(LEAF, 1)
+
+
+def test_a_part_key_reads_a_place_of_a_subclass_by_its_value() -> None:
+    assert part_key(LEAF, _LyingPlace(1)) == part_key(LEAF, 1)
+
+
+def test_a_place_of_a_subclass_out_of_range_is_refused_whatever_it_compares_as() -> None:
+    with pytest.raises(ItemKeyError):
+        part_key(LEAF, _LyingPlace(2**60))
+
+
 def test_a_part_key_is_the_sha256_of_its_leaf_key_and_its_solid() -> None:
     # Written out here rather than through the module, so a drift in either is seen.
     assert part_key(LEAF, 12) == hashlib.sha256(LEAF.encode() + b"\x00" + b"12").hexdigest()

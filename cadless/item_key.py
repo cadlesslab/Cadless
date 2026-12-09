@@ -795,16 +795,21 @@ def part_key(leaf: str, solid: int) -> str:
     the same on every interpreter that gives its leaf the same key.
 
     Raises ``ItemKeyError`` when ``leaf`` is not 64 lowercase hex digits, or
-    ``solid`` is not an int from 0 to 2**53 - 1.
+    ``solid`` is not an int from 0 to 2**53 - 1. A subclass of either is read
+    by its value alone, never through a method of its own.
     """
-    if not isinstance(leaf, str) or len(leaf) != 64 or not set(leaf) <= _HEX_DIGITS:
+    # By type() rather than isinstance(), which an object faking its __class__
+    # passes, so that it is refused as any other non-str is.
+    text = str.__str__(leaf) if issubclass(type(leaf), str) else None
+    if text is None or len(text) != 64 or not set(text) <= _HEX_DIGITS:
         raise ItemKeyError(f"a part is of a leaf key, 64 lowercase hex digits, not {_shown(leaf)}")
-    if isinstance(solid, bool) or not isinstance(solid, int) or not 0 <= solid <= _SAFE_INTEGER:
+    kind = type(solid)
+    place = int.__int__(solid) if issubclass(kind, int) and not issubclass(kind, bool) else None
+    if place is None or not 0 <= place <= _SAFE_INTEGER:
         raise ItemKeyError(
             f"a part's solid is its place among its build's solids, not {_shown(solid)}"
         )
-    place = str(int.__int__(solid)).encode("ascii")
-    return hashlib.sha256(leaf.encode("ascii") + b"\x00" + place).hexdigest()
+    return hashlib.sha256(text.encode("ascii") + b"\x00" + str(place).encode("ascii")).hexdigest()
 
 
 @_refused_when_too_deep
