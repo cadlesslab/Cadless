@@ -287,6 +287,11 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
     that started it. That default is to dump core, where SIGKILL's is not, and a
     core holds the process's environment, so no core is written at all.
 
+    SIGXFSZ, which a write past ``file_bytes`` sends, is given the same. A
+    native program such as the slicer then ends on it, which is how a caller tells its
+    cap from a refusal; inheriting it blocked, the program would see the write
+    fail and exit as if it had refused its input. Python still ignores it.
+
     Note: we deliberately do NOT set RLIMIT_AS. OCCT reserves a very large
     virtual address space, so an AS cap makes it thrash rather than fail cleanly.
     Real *memory* limiting is enforced at the container level (cgroup mem_limit);
@@ -300,7 +305,8 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         signal.signal(signal.SIGXCPU, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU})
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU, signal.SIGXFSZ})
         if file_bytes is not None:
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
 

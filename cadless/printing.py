@@ -396,7 +396,7 @@ def send_gcode(
     try:
         size = os.path.getsize(gcode_path)
     except OSError as exc:
-        return PrintOutcome(False, f"missing: the sliced file could not be read ({exc})")
+        return PrintOutcome(False, _unreadable(exc))
     if size == 0:
         return PrintOutcome(False, "empty: there is nothing to print")
 
@@ -411,13 +411,19 @@ def send_gcode(
                 False, "payload: the sliced job contains an escape byte and will not be sent"
             )
     except OSError as exc:
-        return PrintOutcome(False, f"missing: the sliced file could not be read ({exc})")
+        return PrintOutcome(False, _unreadable(exc))
 
     header, footer = pjl_header(name), PJL_FOOTER
     sent = 0
+    # Opened before anything is dialled: a job gone since it was checked is
+    # missing, not a printer that could not be reached.
+    try:
+        body = open(gcode_path, "rb")
+    except OSError as exc:
+        return PrintOutcome(False, _unreadable(exc))
     try:
         with (
-            open(gcode_path, "rb") as body,
+            body,
             socket.create_connection((target, PRINT_PORT), timeout=connect_timeout) as sock,
         ):
             sock.settimeout(send_timeout)
@@ -445,6 +451,15 @@ def send_gcode(
         )
 
     return PrintOutcome(True, f"sent {sent} bytes to {target}", bytes_sent=sent)
+
+
+def _unreadable(exc: OSError) -> str:
+    """Why the job could not be read, without its path.
+
+    The detail reaches the person printing; the path is where the job sits on
+    the server, and the reason is all they can act on.
+    """
+    return f"missing: the sliced file could not be read ({exc.strerror or 'unreadable'})"
 
 
 def _colour(parts: list[str]) -> str | None:
