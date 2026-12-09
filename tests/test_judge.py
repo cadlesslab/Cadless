@@ -200,6 +200,26 @@ def test_vlm_breaks_tie_only_when_critic_enabled_and_still_tied():
     assert critic.calls == ["/a.stl", "/b.stl"]
 
 
+def test_a_candidate_the_critic_cannot_be_shown_is_not_a_match(caplog):
+    """That is one candidate the critic did not see, not a race that failed."""
+
+    class _Refusing(_SpyCritic):
+        def critique(self, intent, mesh_path):
+            if mesh_path == "/a.stl":
+                self.calls.append(mesh_path)
+                raise ValueError("3 meshes of 30000000 bytes, past 10000084")
+            return super().critique(intent, mesh_path)
+
+    a = _ok(code="A", glb_path="/a.glb", stl_path="/a.stl")
+    b = _ok(code="B", glb_path="/b.glb", stl_path="/b.stl")
+    critic = _Refusing({"/b.stl": True})
+
+    result = select_winner([a, b], intent="a bracket", critic=critic, provider=_NeverProvider())
+
+    assert (result.winner, result.rung) == (b, Rung.VLM)
+    assert "past 10000084" in caplog.text
+
+
 def test_vlm_rung_reads_the_artifact_the_renderer_can_load():
     """The guard and the call must both name the mesh the renderer reads.
 

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from cadless import pipeline
 from cadless.agent import _route_live_events
 from cadless.catalog.thumbnail import VIEW_ORDER
 from cadless.config import Settings
@@ -859,6 +860,11 @@ def _reviewer_render_call(monkeypatch) -> dict:
     monkeypatch.setattr(chat, "render_views", record)
     chat.build_pipeline()._critic._render("/tmp/model.stl", ("front",))
     return seen
+
+
+def test_the_reviewer_reads_the_meshes_within_the_pipeline_s_bound(monkeypatch):
+    """It reads them in the process serving everyone."""
+    assert _reviewer_render_call(monkeypatch)["most_bytes"] == pipeline.MESHES_MOST_BYTES
 
 
 def test_the_reviewer_sees_its_captures_at_the_configured_size(monkeypatch):

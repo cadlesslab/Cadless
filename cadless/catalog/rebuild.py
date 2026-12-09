@@ -71,11 +71,6 @@ MOST_KEPT_FILES = MAX_ENTRIES
 #: steps, and a step's clock bounds the step's run rather than all the time the
 #: step takes, so an import can end past this by about one step's clock.
 IMPORT_BUDGET_SECS = 900.0
-#: The most bytes of part meshes read to measure one step's motion: as many as a
-#: binary STL of 200,000 triangles. The reading happens in this process, which
-#: serves everyone, and the meshes are what a stranger's code built; past this
-#: the step's motion is kept without its travel.
-MOTION_MOST_BYTES = 84 + 50 * 200_000
 
 
 class RebuildRefused(Exception):
@@ -225,7 +220,6 @@ def rebuild_steps(
             describe=False,
             config=config,
             export_scale=scale,
-            motion_most_bytes=MOTION_MOST_BYTES,
         )
         res = outcome.result
         if res.unavailable:

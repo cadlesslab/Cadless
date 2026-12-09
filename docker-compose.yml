@@ -143,10 +143,11 @@ services:
     # besides importing, which is most of what it does and has not been measured.
     # An import also draws its rebuilt item's picture here, one import at a time:
     # from a mesh of at most `importer.DRAWN_MOST_BYTES`, about 10 MB, where a
-    # 16 MiB mesh was measured to peak at 167 MiB. It reads each step's part
-    # meshes to measure their motion within `rebuild.MOTION_MOST_BYTES` and
-    # `pipeline.BOUNDED_MOTION_MOST_PARTS`. A chat or edit build's are read with
-    # no bound.
+    # 16 MiB mesh was measured to peak at 167 MiB. Every build's part meshes,
+    # read here to measure its motion, draw its guide or show the critic, are
+    # read within `pipeline.MESHES_MOST_BYTES`, about 10 MB, and at most 64 part
+    # files (`pipeline.MESHES_MOST_PARTS`, and the renderer's own
+    # `thumbnail.MAX_COMPOSITE_PARTS` for the critic).
     #
     # The margin is the point. This is one uvicorn process serving chat as well,
     # so being killed for memory takes everything with it, and the route that can

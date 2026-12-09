@@ -736,6 +736,45 @@ def test_render_views_draws_right_up_to_the_ceiling(tmp_path):
     assert [name for name, _ in thumb.render_views(parts, ("iso",), size=64)] == ["iso"]
 
 
+def _two_parts(tmp_path) -> tuple[list, int]:
+    parts = [
+        _write_binary_stl(tmp_path / f"model_p{i}.stl", _cube_tris((i * 2.0, 0.0, 0.0), 0.5))
+        for i in range(2)
+    ]
+    return parts, sum(Path(part).stat().st_size for part in parts)
+
+
+def test_render_views_reads_no_mesh_past_its_bound(tmp_path, monkeypatch):
+    """Weighed before anything is read, as a caller drawing what a stranger's
+    code built, in a process that serves others, needs."""
+    parts, held = _two_parts(tmp_path)
+    read: list = []
+    real = thumb.load_mesh
+    monkeypatch.setattr(
+        thumb, "load_mesh", lambda path, **bound: read.append(path) or real(path, **bound)
+    )
+
+    with pytest.raises(ValueError, match=f"past {held - 1}"):
+        thumb.render_views(parts, ("iso",), size=64, most_bytes=held - 1)
+
+    assert read == []
+
+
+def test_render_views_draws_meshes_within_its_bound(tmp_path):
+    parts, held = _two_parts(tmp_path)
+
+    assert [name for name, _ in thumb.render_views(parts, ("iso",), size=64, most_bytes=held)] == [
+        "iso"
+    ]
+
+
+def test_render_views_holds_one_mesh_to_its_bound(tmp_path):
+    stl = _write_binary_stl(tmp_path / "tet.stl")
+
+    with pytest.raises(ValueError, match="past"):
+        thumb.render_views(stl, ("iso",), size=64, most_bytes=Path(stl).stat().st_size - 1)
+
+
 def test_top_and_bottom_are_not_degenerate(tmp_path):
     """A pure top view is where the naive basis divides by a zero cross product."""
     stl = _write_binary_stl(tmp_path / "tet.stl")

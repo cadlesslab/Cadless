@@ -6,6 +6,7 @@ asks of the worker and what it does with the verdict.
 
 import json
 import struct
+from pathlib import Path
 
 from cadless import pipeline
 from cadless.assembly_check import AssemblyMeasurements
@@ -210,63 +211,92 @@ def _export_two_parts(directory) -> int:
     return 2 * len(blob)
 
 
-def _motion_read_with(monkeypatch, tmp_path, most_bytes) -> tuple[dict, list]:
+def _read_with(monkeypatch, tmp_path, most_bytes, *, describe=False):
+    """Rebuild two exported parts, held to ``most_bytes(held)`` bytes of mesh.
+    Returns the rebuild and each mesh read, with the most bytes it was read to."""
     _stub_run_code(monkeypatch, _built(_sound()))
     held = _export_two_parts(tmp_path)
+    monkeypatch.setattr(pipeline, "MESHES_MOST_BYTES", most_bytes(held))
     read: list = []
     real = thumbnail.load_mesh
-    monkeypatch.setattr(thumbnail, "load_mesh", lambda path: read.append(path) or real(path))
 
-    rebuild("code", export_dir=str(tmp_path), describe=False, motion_most_bytes=most_bytes(held))
+    def reading(path, **bound):
+        read.append((Path(path).name, bound.get("most_bytes")))
+        return real(path, **bound)
 
-    return json.loads((tmp_path / MOTION_FILE).read_text()), read
+    monkeypatch.setattr(thumbnail, "load_mesh", reading)
+
+    rb = rebuild("code", export_dir=str(tmp_path), describe=describe)
+
+    return rb, read
 
 
-def test_a_rebuild_bounded_below_its_parts_meshes_reads_none_and_writes_no_travel(
+def _motion(tmp_path) -> dict:
+    return json.loads((tmp_path / MOTION_FILE).read_text())
+
+
+def test_a_build_past_the_bound_on_its_parts_meshes_reads_none_and_writes_no_travel(
     monkeypatch, tmp_path
 ):
-    """The meshes are a stranger's code's output where the caller sets a bound,
-    read in this process, so they are weighed before any is read."""
-    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: held - 1)
+    """The meshes are read in the process serving everyone, and the code that
+    built them is whoever's, so they are weighed before any is read."""
+    _, read = _read_with(monkeypatch, tmp_path, lambda held: held - 1)
 
     assert read == []
-    assert motion["order"] == [0, 1]
-    assert "travel" not in motion
+    assert _motion(tmp_path)["order"] == [0, 1]
+    assert "travel" not in _motion(tmp_path)
 
 
-def test_a_rebuild_within_the_bound_on_its_parts_meshes_measures_their_travel(
-    monkeypatch, tmp_path
-):
-    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: held)
+def test_a_build_within_the_bound_on_its_parts_meshes_measures_their_travel(monkeypatch, tmp_path):
+    # As many part files as the bound allows, and as many bytes.
+    monkeypatch.setattr(pipeline, "MESHES_MOST_PARTS", 2)
+    _, read = _read_with(monkeypatch, tmp_path, lambda held: held)
 
     assert len(read) == 2
-    assert "travel" in motion
+    assert "travel" in _motion(tmp_path)
 
 
-def test_a_bounded_rebuild_of_more_parts_than_it_measures_writes_no_motion(monkeypatch, tmp_path):
+def test_each_mesh_is_read_to_no_more_than_it_lists(monkeypatch, tmp_path):
+    """Weighed by what each file lists, then held to it as each is read: a file
+    can hold more than it lists, and the bound weighed is then the bound read."""
+    _, read = _read_with(monkeypatch, tmp_path, lambda held: held)
+
+    assert read == [
+        ("model_p0.stl", (tmp_path / "model_p0.stl").stat().st_size),
+        ("model_p1.stl", (tmp_path / "model_p1.stl").stat().st_size),
+    ]
+
+
+def test_a_build_of_more_parts_than_the_bound_writes_no_motion(monkeypatch, tmp_path):
     """Spacing the parts takes time in the square of their number, with or
     without their meshes."""
-    monkeypatch.setattr(pipeline, "BOUNDED_MOTION_MOST_PARTS", 1)
+    monkeypatch.setattr(pipeline, "MESHES_MOST_PARTS", 1)
     _stub_run_code(monkeypatch, _built(_sound()))
     _export_two_parts(tmp_path)
 
-    rebuild("code", export_dir=str(tmp_path), describe=False, motion_most_bytes=10_000)
+    rebuild("code", export_dir=str(tmp_path), describe=False)
 
     assert not (tmp_path / MOTION_FILE).exists()
 
 
-def test_a_bounded_rebuild_reads_no_mesh_past_the_most_part_files_it_measures(
-    monkeypatch, tmp_path
-):
+def test_a_build_reads_no_mesh_past_the_most_part_files_the_bound_allows(monkeypatch, tmp_path):
     """A build can leave more part files than the parts its order names."""
-    monkeypatch.setattr(pipeline, "BOUNDED_MOTION_MOST_PARTS", 2)
+    monkeypatch.setattr(pipeline, "MESHES_MOST_PARTS", 2)
     _export_two_parts(tmp_path)
     (tmp_path / "model_p2.stl").write_bytes((tmp_path / "model_p0.stl").read_bytes())
 
-    motion, read = _motion_read_with(monkeypatch, tmp_path, lambda held: 10_000)
+    _, read = _read_with(monkeypatch, tmp_path, lambda held: 10_000)
 
     assert read == []
-    assert "travel" not in motion
+    assert "travel" not in _motion(tmp_path)
+
+
+def test_a_build_s_guide_draws_no_mesh_past_the_bound_and_keeps_its_steps(monkeypatch, tmp_path):
+    rb, read = _read_with(monkeypatch, tmp_path, lambda held: held - 1, describe=True)
+
+    assert read == []
+    assert rb.guide["steps"]
+    assert not list(tmp_path.glob("guide_f*.png"))
 
 
 def test_a_refused_rebuild_leaves_no_motion_from_an_earlier_build(monkeypatch, tmp_path):
