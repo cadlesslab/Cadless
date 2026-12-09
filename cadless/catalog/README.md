@@ -32,3 +32,6 @@ Loading the bundled mechanical catalog into a running stack:
 docker exec cadless-api-1 python -m cadless.catalog load --all \
   --catalog-dir /catalog/mech-catalog
 ```
+
+An item whose manifest it refuses is named with the reason, the others load
+all the same, and the command then exits 1. Any other failure stops the run.
