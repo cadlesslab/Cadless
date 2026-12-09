@@ -274,3 +274,11 @@ class TestKnowingWhatAJobWasSlicedUnder:
         job = tmp_path / "print.gcode"
         job.write_text("G28\\n")
         assert slicing.sliced_under(str(job)) == ""
+
+
+def test_the_skirt_the_fit_leaves_room_for_is_the_one_the_slicer_is_told():
+    """The room a model leaves the skirt is worked out from these two. Left to the
+    slicer's own defaults, that room would hold only for the build installed."""
+    profile = printer_profile.profile_from_settings({"printer_nozzle_diameter": 0.6})
+
+    assert (profile["skirt-distance"], profile["first-layer-extrusion-width"]) == ("6", "0.6")

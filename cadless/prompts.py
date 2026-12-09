@@ -35,6 +35,7 @@ from cadless.llm.types import (
     TurnParams,
 )
 from cadless.params import extract_params
+from cadless.print_fit import mm_within, room
 from cadless.printer_profile import AssemblySpec, fmt, requested_phrase
 from cadless.script_patch import (
     BLOCK_END,
@@ -441,6 +442,19 @@ def _fits(spec: AssemblySpec) -> str:
     return f"{fmt(volume.width)} x {fmt(volume.depth)} x {fmt(volume.height)} mm"
 
 
+def _room(spec: AssemblySpec) -> str:
+    """What a part can take of the build volume, as every rule states it.
+
+    The size the fit is held to: the bed less room for the skirt the slicer draws
+    round a part, and no taller than lets its last layer end within the build
+    height. Each side is cut down rather than rounded, so a part built to it fits.
+    Stated beside :func:`_fits` rather than in its place, so the printer is still
+    named by its own size.
+    """
+    space = room(spec.volume)
+    return f"{mm_within(space.width)} x {mm_within(space.depth)} x {mm_within(space.height)} mm"
+
+
 def _requested(spec: AssemblySpec) -> str:
     """The overall size the request gave, as both rules state it, or ``""``.
 
@@ -493,30 +507,34 @@ def _assembly_rules(spec: AssemblySpec) -> str:
     :func:`_assembly_edit_rules` instead.
     """
     fits = _fits(spec)
-    volume = spec.volume
+    taken = _room(spec)
+    space = room(spec.volume)
     size = _requested(spec)
     band = stated_band_mm(spec.clearance_mm)
     spot = stated_spot_mm(spec.clearance_mm)
-    # The worked example's panel, counted as the size refusal counts it, so the
-    # two never tell the model different numbers for the same part.
-    panel_wide = round(max(volume.width, volume.depth) * 1.25, 1)
-    panel_tall = round(volume.height * 2.5, 1)
-    across = pieces_along(panel_wide, max(volume.width, volume.depth))
-    up = pieces_along(panel_tall, volume.height)
+    # The worked example's panel, counted against the room as the size refusal
+    # counts it, so the two never tell the model different numbers for one part.
+    panel_wide = round(max(space.width, space.depth) * 1.25, 1)
+    panel_tall = round(space.height * 2.5, 1)
+    across = pieces_along(panel_wide, max(space.width, space.depth))
+    up = pieces_along(panel_tall, space.height)
     return (
         f"This part is for a 3D printer whose build volume is {fits}, and it is "
         "too large to print in one piece. Build it as an ASSEMBLY of separate "
         "solids:\n"
-        f"  * Split it into the FEWEST parts such that each one fits within {fits} "
-        "on its own. Every part counts, the thin ones too: a rod or a rail longer "
-        "than the bed is cut as well, never shortened.\n"
-        "  * A part fits only when its width, depth and height each fit the bed at "
+        f"  * Split it into the FEWEST parts such that each one fits within {taken} "
+        "on its own -- the room a part has on this printer: its build volume less "
+        "space for the skirt the slicer draws round a part, and no taller than lets "
+        "its last layer end within the build height. Every part counts, the thin "
+        "ones too: a rod or a rail longer than the room is cut as well, never "
+        "shortened.\n"
+        "  * A part fits only when its width, depth and height each fit the room at "
         "once; turning it a quarter on the bed swaps width and depth but never "
-        "helps its height. Along every axis the model is longer than the bed, cut "
+        "helps its height. Along every axis the model is longer than the room, cut "
         "it into enough pieces that each fits with its joint: the half behind a "
         "seam's plane carries split_and_join's tabs or pegs, which stand up to "
         f"{fmt(REACH_MOST_MM)} mm past the cut, so n pieces along an axis span at most "
-        f"n times the bed less {fmt(REACH_MOST_MM)} mm for every seam between them, "
+        f"n times the room less {fmt(REACH_MOST_MM)} mm for every seam between them, "
         f"and a seam between two halves goes {fmt(REACH_MOST_MM / 2)} mm off-centre, "
         "toward the half behind it, so both come out the same length. On this "
         f"printer a panel {fmt(panel_wide)} mm wide and {fmt(panel_tall)} mm tall is "
@@ -558,7 +576,7 @@ def _assembly_rules(spec: AssemblySpec) -> str:
         "another. It is the plane's normal only when that is how the part goes in: a "
         "rod, an axle or a bar cut across its length, or a part cut through its height "
         "that sits down onto the piece below, joined by pegs. Cut a half still larger "
-        "than the bed again the same way.\n"
+        "than the room again the same way.\n"
         "  * split_and_join needs solid material where it cuts: for a dovetail, a band "
         f"of the cut face at least {fmt(band)} mm wide that a line along insert_along "
         f"crosses in one unbroken run of at least {fmt(RUN_LEAST)} mm; for a peg, a "
@@ -595,9 +613,9 @@ def _assembly_edit_rules(spec: AssemblySpec) -> str:
     edit one round on, fixing what the edit produced. A repair forced by the
     assembly check does not, because there the split is what failed, and nor does
     any repair after it, which is fixing that redesign. What any such
-    round must still respect is the arithmetic it cannot infer: the bed each solid
+    round must still respect is the arithmetic it cannot infer: the room each solid
     has to fit, along every axis at once, and the gap a joint needs to go together
-    in plastic -- and that the bed is met by cutting, never by shrinking, which a
+    in plastic -- and that the room is met by cutting, never by shrinking, which a
     round asked only to fix a part would otherwise reach for. A request that
     itself resizes the model is the one exception, and it is named.
 
@@ -617,10 +635,14 @@ def _assembly_edit_rules(spec: AssemblySpec) -> str:
     the same as a seam the full brief asks for.
     """
     fits = _fits(spec)
+    taken = _room(spec)
     size = _requested(spec)
     return (
         f"This turn is for a 3D printer whose build volume is {fits}. Every separate "
-        f"solid in the result must fit within {fits} on its own, along all three axes "
+        f"solid in the result must fit within {taken} on its own -- the room a part "
+        "has on this printer: its build volume less space for the skirt the slicer "
+        "draws round a part, and no taller than lets its last layer end within the build "
+        "height -- along all three axes "
         "at once, and any fit between separate parts other than a seam split_and_join "
         f"made must keep {fmt(spec.clearance_mm)} mm of clearance -- a joint that is "
         "exact in CAD does not go together in plastic. "
@@ -642,7 +664,7 @@ def _assembly_edit_rules(spec: AssemblySpec) -> str:
         "across its length), handing it one solid, the part's pieces overlapping so "
         "they fuse, and never write the seam's dovetail, tab or socket yourself; the "
         "half behind its plane carries the tabs or pegs, which stand up to "
-        f"{fmt(REACH_MOST_MM)} mm past the cut, and must fit the bed with them."
+        f"{fmt(REACH_MOST_MM)} mm past the cut, and must fit the room with them."
     )
 
 

@@ -10,6 +10,7 @@ size the model is told is the size it gets.
 from __future__ import annotations
 
 import math
+import sys
 
 #: Off square, each flank of a dovetail: enough to lock the halves across the
 #: seam. Swept along an upright axis, a dovetail prints without support; along a
@@ -51,7 +52,9 @@ def pieces_along(extent: float, limit: float) -> int:
     if extent <= limit:
         return 1
     if limit <= 2 * REACH_MOST_MM:
-        return math.ceil(extent / limit)
+        # Held to the largest float before it is rounded up: over a limit of a
+        # millionth, a large extent overflows to infinity, which has no count.
+        return math.ceil(min(extent / limit, sys.float_info.max))
     return math.ceil((extent - REACH_MOST_MM) / (limit - REACH_MOST_MM))
 
 

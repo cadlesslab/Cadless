@@ -134,9 +134,9 @@ def test_a_turned_part_is_turned_and_not_mirrored(tmp_path):
     assert _signed_volume(out, "rail") == pytest.approx(200 * 40 * 10)
 
 
-def test_a_part_made_to_the_bed_s_exact_size_fits(tmp_path):
-    """Single-precision meshes can put a part made to the bed's size a hair over it."""
-    panel = _box(tmp_path / "panel.stl", (33.3, 0, 0), (210, 150, 10))
+def test_a_part_made_to_the_room_s_exact_size_fits(tmp_path):
+    """Single-precision meshes can put a part made to the size it may take a hair over it."""
+    panel = _box(tmp_path / "panel.stl", (33.3, 0, 0), (196.8, 150, 10))
     out = str(tmp_path / "plate.3mf")
 
     assert print_plate.make_plate([panel], ["panel"], BED, out) is None
@@ -197,9 +197,9 @@ def test_parts_that_need_more_than_one_plate_are_refused(tmp_path):
 
 
 def _beam_and_block(tmp_path):
-    """As modelled the two take two rows and overrun the bed; with the beam
+    """As modelled the two take two rows and overrun the room; with the beam
     turned to lie along the bed's depth, they stand side by side in one row."""
-    beam = _box(tmp_path / "beam.stl", (0, 0, 0), (190, 90, 10))
+    beam = _box(tmp_path / "beam.stl", (0, 0, 0), (180, 90, 10))
     block = _box(tmp_path / "block.stl", (300, 0, 0), (90, 120, 10))
     out = str(tmp_path / "plate.3mf")
     why = print_plate.make_plate([beam, block], ["beam", "block"], BED, out)
@@ -211,7 +211,7 @@ def test_parts_that_share_the_bed_only_with_one_turned_are_laid_out_that_way(tmp
 
     assert why is None
     beam = _extent(_objects(out)["beam"])
-    assert (beam[3] - beam[0], beam[4] - beam[1]) == pytest.approx((90, 190))
+    assert (beam[3] - beam[0], beam[4] - beam[1]) == pytest.approx((90, 180))
 
 
 def test_a_part_turned_to_share_the_bed_keeps_its_gap_from_the_next(tmp_path):
@@ -234,17 +234,17 @@ def test_parts_that_fit_no_layout_tried_say_what_was_tried(tmp_path):
     )
 
     assert why is not None and "shorter side" in why
-    assert "205 x 280" in why and "185 x 310" in why
+    assert "100 x 565" in why and "185 x 310" in why
 
 
 def test_parts_no_turn_lays_out_otherwise_are_refused_naming_one_layout(tmp_path):
     """Neither part fits with its shorter side along the bed's width, so the
     second layout would be the first again, and is not named as another."""
-    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (205, 150, 10)) for i in range(2)]
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (190, 150, 10)) for i in range(2)]
 
     why = print_plate.make_plate(paths, ["a", "b"], BED, str(tmp_path / "plate.3mf"))
 
-    assert why is not None and why.count("205 x 305") == 1
+    assert why is not None and why.count("190 x 305") == 1
     assert "shorter side" not in why
 
 
@@ -252,30 +252,142 @@ def _numbers(text: str) -> list[float]:
     return [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
 
 
-def test_a_part_just_past_the_bed_s_longer_side_reads_as_larger_than_it(tmp_path):
-    """Read against the bed's shorter side, the part's longer side was printed
-    to as few places as it took to beat that, and so read as the bed's longer
+def test_a_part_just_past_the_room_s_longer_side_reads_as_larger_than_it(tmp_path):
+    """Read against the room's shorter side, the part's longer side was printed
+    to as few places as it took to beat that, and so read as the room's longer
     side exactly."""
-    slab = _box(tmp_path / "slab.stl", (0, 0, 0), (100, 210.00006, 10))
+    slab = _box(tmp_path / "slab.stl", (0, 0, 0), (100, 196.8001, 10))
 
     why = print_plate.make_plate([slab], ["slab"], BED, str(tmp_path / "plate.3mf"))
 
     assert why is not None and why.startswith("slab is ")
-    _, depth, bed_width, _ = _numbers(why)
-    assert depth > bed_width
+    _, depth, most_width, *_ = _numbers(why)
+    assert depth > most_width
 
 
-def test_a_part_over_the_bed_s_shorter_side_both_ways_reads_so(tmp_path):
-    """Each side reads as more than every bed side it is over: read only against
-    the bed's longer side, one would read as the shorter, and the part as one
-    that fits turned."""
-    square = _box(tmp_path / "square.stl", (0, 0, 0), (200.04, 200.04, 10))
+def test_a_part_over_the_room_s_shorter_side_both_ways_reads_so(tmp_path):
+    """Each side reads as more than every side of the room it is over: read only
+    against the longer, one would read as the shorter, and the part as one that
+    fits turned."""
+    square = _box(tmp_path / "square.stl", (0, 0, 0), (186.84, 186.84, 10))
 
     why = print_plate.make_plate([square], ["square"], BED, str(tmp_path / "plate.3mf"))
 
     assert why is not None
-    width, depth, _, bed_depth = _numbers(why)
-    assert min(width, depth) > bed_depth
+    width, depth, _, most_depth, *_ = _numbers(why)
+    assert min(width, depth) > most_depth
+
+
+def test_two_parts_that_fill_the_bed_side_by_side_are_refused_for_the_skirt(tmp_path):
+    """Laid out at 205 x 190 they took the slicer's one skirt round the block off
+    a 210 mm bed, and it said nothing."""
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 190, 10)) for i in range(2)]
+    out = tmp_path / "plate.3mf"
+
+    why = print_plate.make_plate(paths, ["a", "b"], BED, str(out))
+
+    assert why is not None and "skirt" in why
+    assert not out.exists()
+
+
+def test_a_block_of_the_room_s_size_leaves_the_skirt_its_reach_on_every_side(tmp_path):
+    """One skirt runs round the whole block, 6.6 mm out, so nothing is laid nearer
+    the bed's edge than that."""
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (95.9, 186.8, 10)) for i in range(2)]
+    out = str(tmp_path / "plate.3mf")
+
+    assert print_plate.make_plate(paths, ["a", "b"], BED, out) is None
+
+    for x0, y0, _, x1, y1, _ in (_extent(p) for p in _objects(out).values()):
+        assert x0 >= 6.6 - 1e-4 and x1 <= BED.width - 6.6 + 1e-4
+        assert y0 >= 6.6 - 1e-4 and y1 <= BED.depth - 6.6 + 1e-4
+
+
+def test_a_part_whose_last_layer_ends_above_the_printer_is_refused_saying_where(tmp_path):
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 195))
+
+    why = print_plate.make_plate([post], ["post"], BED, str(tmp_path / "plate.3mf"))
+
+    assert why == (
+        "post is 195 mm tall, and sliced in layers its last one would end at 195.1 mm, "
+        "above the 195 mm the printer builds."
+    )
+
+
+def test_a_part_refused_for_its_last_layer_reads_to_the_build_height_s_places(tmp_path):
+    """Rounded to a tenth, a part as tall as a 195.05 mm printer read as 195.1."""
+    tall = BuildVolume(width=210.0, depth=200.0, height=195.05)
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 195.05))
+
+    why = print_plate.make_plate([post], ["post"], tall, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("post is 195.05 mm tall,")
+    assert "above the 195.05 mm the printer builds" in why
+
+
+def test_the_plate_said_on_a_bed_given_to_hundredths_is_never_rounded_up(tmp_path):
+    """The room is 206.86 x 186.86 mm there; rounded, it read as 206.9 x 186.9."""
+    wide = BuildVolume(width=220.06, depth=200.06, height=195.0)
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 90, 10)) for i in range(6)]
+
+    why = print_plate.make_plate(
+        paths, [f"panel {i}" for i in range(6)], wide, str(tmp_path / "plate.3mf")
+    )
+
+    assert why is not None and "one plate holds at most 206.8 x 186.8 mm" in why
+
+
+def test_a_part_s_height_read_from_its_mesh_is_said_as_modelled(tmp_path):
+    """195.04 is 195.0399933 in a mesh; cut without easing, it read as 195.03."""
+    tall = BuildVolume(width=210.0, depth=200.0, height=195.05)
+    post = _box(tmp_path / "post.stl", (0, 0, 0), (20, 20, 195.04))
+
+    why = print_plate.make_plate([post], ["post"], tall, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("post is 195.04 mm tall,")
+
+
+def test_a_side_within_the_room_does_not_read_as_over_it(tmp_path):
+    """The room is 206.86 mm wide; rounded, a side of exactly that read as 206.9."""
+    wide = BuildVolume(width=220.06, depth=200.06, height=195.0)
+    part = _box(tmp_path / "p.stl", (0, 0, 0), (206.86, 190, 10))
+
+    why = print_plate.make_plate([part], ["p"], wide, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("p is 206.8 x 190 mm,")
+
+
+def test_a_side_past_the_room_reads_as_modelled(tmp_path):
+    """196.87 is 196.8699951 in a mesh; cut without easing, it read as 196.869."""
+    wide = BuildVolume(width=210.06, depth=200.0, height=195.0)
+    part = _box(tmp_path / "p.stl", (0, 0, 0), (196.87, 190, 10))
+
+    why = print_plate.make_plate([part], ["p"], wide, str(tmp_path / "plate.3mf"))
+
+    assert why is not None and why.startswith("p is 196.87 x 190 mm,")
+
+
+def test_a_block_as_wide_as_the_room_does_not_read_as_wider(tmp_path):
+    """Two parts fill the 206.86 mm room's width; rounded, the block read as 206.9."""
+    wide = BuildVolume(width=220.06, depth=200.06, height=195.0)
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100.93, 100, 10)) for i in range(4)]
+
+    why = print_plate.make_plate(
+        paths, [f"panel {i}" for i in range(4)], wide, str(tmp_path / "plate.3mf")
+    )
+
+    assert why is not None and "they take 206.8 x 205 mm" in why
+
+
+def test_the_plate_names_the_bed_by_its_own_size(tmp_path):
+    wide = BuildVolume(width=220.06, depth=200.06, height=195.0)
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 90, 10)) for i in range(6)]
+
+    why = print_plate.make_plate(
+        paths, [f"panel {i}" for i in range(6)], wide, str(tmp_path / "plate.3mf")
+    )
+
+    assert why is not None and "of the 220.06 x 200.06 mm bed" in why
 
 
 def test_a_part_a_hair_taller_than_a_bed_given_to_a_hundredth_reads_as_taller(tmp_path):

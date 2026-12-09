@@ -112,12 +112,32 @@ def _bed_shape(width: float, depth: float) -> str:
     return f"0x0,{fmt(width)}x0,{fmt(width)}x{fmt(depth)},0x{fmt(depth)}"
 
 
+#: The layers every print is sliced in, in millimetres: the first, then every one
+#: after it. Named because the fit check works out where a model's last layer
+#: ends from the same two numbers the slicer is told.
+FIRST_LAYER_HEIGHT = 0.3
+
+LAYER_HEIGHT = 0.2
+
+#: How far out from a model the skirt is drawn and how wide the first layer's
+#: bead is, in millimetres, and how many loops the skirt makes. Each equals the
+#: slicer's own default -- the width only while the first layer is 0.3 mm, since
+#: the default is 200% of that -- and is given explicitly for the reason every
+#: value here is, and named because the room a model leaves the skirt on the bed
+#: is worked out from them.
+SKIRT_DISTANCE = 6.0
+
+SKIRT_LOOPS = 1
+
+FIRST_LAYER_WIDTH = 0.6
+
 #: The print profile, as explicit flags. These are the values a first print on a
 #: 210 x 200 x 195 mm FDM machine with a 0.4 mm nozzle and 1.75 mm PLA wants;
 #: they are deliberately conservative rather than fast.
 DEFAULT_PROFILE: dict[str, str] = {
-    "layer-height": "0.2",
-    "first-layer-height": "0.3",
+    "layer-height": fmt(LAYER_HEIGHT),
+    "first-layer-height": fmt(FIRST_LAYER_HEIGHT),
+    "first-layer-extrusion-width": fmt(FIRST_LAYER_WIDTH),
     "nozzle-diameter": "0.4",
     "filament-diameter": "1.75",
     "filament-density": fmt(DEFAULT_FILAMENT_DENSITY),
@@ -129,7 +149,8 @@ DEFAULT_PROFILE: dict[str, str] = {
     "perimeters": "2",
     "top-solid-layers": "4",
     "bottom-solid-layers": "3",
-    "skirts": "1",
+    "skirts": str(SKIRT_LOOPS),
+    "skirt-distance": fmt(SKIRT_DISTANCE),
     "gcode-flavor": "marlin",
     "bed-shape": _bed_shape(DEFAULT_BED_WIDTH, DEFAULT_BED_DEPTH),
     "max-print-height": fmt(DEFAULT_MAX_HEIGHT),

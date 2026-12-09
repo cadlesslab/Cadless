@@ -142,15 +142,11 @@ def build_command(
     model that fits turned and not as it stands or one whose offered size assumes
     that orientation.
 
-    **The order of the two is load-bearing and measured.** ``--rotate`` is
-    emitted first, and PrusaSlicer applies the transforms in that order: the same
-    model and volume give 97.4% rotated-then-fitted and 92.7% the other way
-    round. :func:`scale_offer` promises the first of those, so reordering these
-    two blocks would break the promise with every test still green. Measured
-    against the real binary in the API image, 1600 x 900 x 750 mm on the default
-    bed: ``--rotate 90 --scale-to-fit 200,190,195`` puts extruding moves across
-    106.42 x 189.55 mm, which is that box turned and scaled by 11.875%, not by
-    the 12.5% an unrotated fit would give.
+    **The order of the two is load-bearing.** ``--rotate`` is emitted first, and
+    PrusaSlicer applies the transforms in that order, so a model turned and then
+    fitted comes out at a different size than one fitted and then turned.
+    :func:`scale_offer` promises the first of those, so reordering these two
+    blocks would break the promise with every test still green.
 
     ``arrange=False`` keeps every object where the input file put it, for a
     plate whose layout was decided and checked before the slicer was asked.
@@ -219,10 +215,10 @@ def profile_fingerprint(profile: Mapping[str, str]) -> str:
     Sorted before hashing so the digest is a property of the values rather than
     of dict ordering.
 
-    **What it does not cover**: :data:`SCALE_MARGIN_MM` is not part of the
-    profile, so a job scaled under one margin stays servable after that constant
-    is edited. That takes a source change rather than anything a user can do, so
-    it is written down rather than guarded.
+    **What it does not cover**: the arithmetic that sizes a scaled model is not
+    part of the profile, so a job scaled under one answer stays servable after
+    that arithmetic is edited. That takes a source change rather than anything a
+    user can do, so it is written down rather than guarded.
     """
     payload = json.dumps(dict(sorted(profile.items())), separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]

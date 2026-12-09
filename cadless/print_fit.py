@@ -21,25 +21,38 @@ from __future__ import annotations
 
 import math
 import numbers
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from cadless.printer_profile import BuildVolume, fmt
+from cadless.printer_profile import (
+    FIRST_LAYER_HEIGHT,
+    FIRST_LAYER_WIDTH,
+    LAYER_HEIGHT,
+    SKIRT_DISTANCE,
+    SKIRT_LOOPS,
+    BuildVolume,
+    fmt,
+)
 
-#: How much of the bed to leave free around a scaled object, in millimetres.
+#: How far past a model's edge the skirt reaches, in millimetres, on every side.
 #:
-#: A skirt is drawn beside the part, not on it, so a model scaled to the exact
-#: build volume is a model whose skirt does not fit. Split across both sides.
-SCALE_MARGIN_MM = 10.0
+#: The skirt is drawn beside the model, not on it, so a model laid to the bed's
+#: own size prints its skirt off the bed's edge, and the slicer says nothing.
+#: The bead's centre runs the skirt distance out plus half its spacing, which is
+#: narrower than the bead, so the bead ends within one bead's width past that
+#: distance, and each further loop adds a bead. Round a plate the skirt runs once
+#: round the whole block of parts.
+SKIRT_REACH_MM = SKIRT_DISTANCE + SKIRT_LOOPS * FIRST_LAYER_WIDTH
 
 
-#: How far past the bed a model may measure and still count as fitting: enough
+#: How far over its limit a model may measure and still count as fitting: enough
 #: for the rounding a size picks up near the origin -- single precision in a
 #: mesh, a turn in a bounding box -- and deliberately no more. The slicer leaves
 #: a part a fraction of a millimetre over off the plate without a word and
 #: prints the rest, so a part over by more than rounding is over as printed.
-#: Without this, one made to the bed's exact size was refused at the bed's own
+#: Without this, one made to the exact size it may take was refused at that
 #: size by rounding alone. Far from the origin single precision rounds by more,
 #: and such a part is still refused rather than risk that. Refusing a model that
 #: prints is otherwise the worse error, so a model that fits only turned and is
@@ -69,26 +82,99 @@ def _to_places(value: float, places: int) -> str:
     return f"{value:.{places}f}".rstrip("0").rstrip(".")
 
 
+def _cut(value: float, places: int) -> float:
+    """``value`` cut down to ``places`` decimal places rather than rounded.
+
+    A measured size, and a limit a part is held to, are cut for a sentence
+    rather than rounded: rounded, a room of 206.86 mm reads as 206.9 and a part
+    made to it is refused, and a side that fits reads as more than the limit
+    beside it. The millionth added
+    absorbs the binary error in the product, which can land just under a whole
+    number of the last place -- 1.15 x 100 is 114.99999999999999.
+    """
+    scale = 10**places
+    scaled = value * scale
+    # A size this large has no fractional digits left to cut, and flooring one
+    # that overflowed to infinity raises.
+    if not abs(scaled) < 2**52:
+        return value
+    return math.floor(scaled + 1e-6) / scale
+
+
+def _cut_to_places(value: float, places: int) -> str:
+    """:func:`_cut` for a sentence, without the zeros that add nothing."""
+    return _to_places(_cut(value, places), places)
+
+
+def mm_within(value: float) -> str:
+    """A limit for a sentence somebody reads: :func:`mm`, but never more than it is."""
+    return _cut_to_places(value, 1)
+
+
 def _places_apart(value: float, limit: float) -> int:
     """The fewest decimal places at which ``value`` reads as more than ``limit``."""
     for places in range(1, 7):
-        if float(_to_places(value, places)) > float(_to_places(limit, places)):
+        if _cut(value, places) > _cut(limit, places):
             return places
     return 6
 
 
-def mm_against(value: float, limit: float) -> tuple[str, str]:
+def _size_said(value: float, limit: float) -> float:
+    """A measured size as it is cut for a sentence beside ``limit``.
+
+    Eased up by :data:`SLACK_MM` first, the rounding a measured size picks up, so
+    a 195.04 mm part read from a mesh as 195.0399933 is not cut to 195.03; and
+    no more than ``limit`` where it counts as within it, so it never reads as over.
+    """
+    eased = value + SLACK_MM
+    return eased if value > limit + SLACK_MM else min(eased, limit)
+
+
+def _given_places(value: float) -> int:
+    """The decimal places ``value`` is written to by :func:`fmt`, at most six."""
+    return min(6, len(fmt(value).partition(".")[2]))
+
+
+def mm_against(value: float, limit: float, *, exact: bool = False) -> tuple[str, str]:
     """``value`` and ``limit`` in millimetres, for a refusal.
 
     Where ``value`` is over by more than :data:`SLACK_MM`, both go to as many
     places as make it read as more, the limit included, since a bed given to a
     hundredth and printed to a tenth can read as the part's own size. Otherwise
-    both are rounded, so a size that counts as fitting does not read as over.
+    ``value`` is said as no more than ``limit``, so a size that counts as fitting
+    does not read as over. ``exact`` is for a limit the sentence states as
+    :func:`printer_size` does: ``value`` then goes to at least the places the
+    limit is given to, so a model as tall as a 195.05 mm printer reads as 195.05.
     """
+    said = _size_said(value, limit)
+    least = max(1, _given_places(limit)) if exact else 1
     if value <= limit + SLACK_MM:
-        return mm(value), mm(limit)
-    places = _places_apart(value, limit)
-    return _to_places(value, places), _to_places(limit, places)
+        return _cut_to_places(said, least), _cut_to_places(limit, least)
+    places = max(_places_apart(said, limit), least)
+    return _cut_to_places(said, places), _cut_to_places(limit, places)
+
+
+def last_layer_against(height: float, limit: float) -> tuple[str, str]:
+    """A model's height and where its last layer ends, for a refusal.
+
+    Both to the places that show the last layer over the build height ``limit``,
+    which the refusal states as the printer's own size; the height itself, which
+    counts as within it, is said as no more than it.
+    """
+    # Rounded to the last place first: the top is a sum of layer heights, and
+    # the binary error in it would otherwise cut 195.1 to 195.099999.
+    ends = round(last_layer_top(height), 6)
+    places = max(_places_apart(ends, limit), _given_places(limit))
+    return _cut_to_places(_size_said(height, limit), places), _cut_to_places(ends, places)
+
+
+def printer_size(*sides: float) -> str:
+    """The printer's own size for a sentence, as Settings holds it.
+
+    Neither rounded nor cut down: it names the printer the brief names, while
+    a limit a part is held to is said by :func:`mm_within`.
+    """
+    return " x ".join(fmt(side) for side in sides)
 
 
 def footprint_against(
@@ -96,22 +182,49 @@ def footprint_against(
 ) -> tuple[tuple[str, str], tuple[str, str]]:
     """A footprint and the bed, each as two sides for a sentence, in their own order.
 
-    Each side is printed to as many places as make it read as more than every
-    bed side it is over, and each bed side as finely as the sides over it. A
-    side that read as no more than a bed side it is over would describe a part
-    that fits turned.
+    Each side reads as more than a bed side exactly where it is: it is printed
+    to as many places as make it read as more than every bed side it is over,
+    and is said as no more than the smallest bed side it fits. Each bed side is
+    printed as finely as any side beside it, over it or not. A side that read
+    as no more than a bed side it is over would describe a part that fits
+    turned; one that read as more than a bed side it fits, a part that does not.
     """
     sides, bed = (width, depth), (bed_width, bed_depth)
+    said = []
+    for side in sides:
+        held = [limit for limit in bed if side <= limit + SLACK_MM]
+        said.append(_size_said(side, min(held) if held else min(bed)))
     side_places, bed_places = [1, 1], [1, 1]
     for i, side in enumerate(sides):
         for j, limit in enumerate(bed):
             if side > limit + SLACK_MM:
-                places = _places_apart(side, limit)
+                places = _places_apart(said[i], limit)
                 side_places[i] = max(side_places[i], places)
                 bed_places[j] = max(bed_places[j], places)
+    for i, side in enumerate(sides):
+        for j, limit in enumerate(bed):
+            if side <= limit + SLACK_MM:
+                bed_places[j] = max(bed_places[j], side_places[i])
     return (
-        (_to_places(width, side_places[0]), _to_places(depth, side_places[1])),
-        (_to_places(bed_width, bed_places[0]), _to_places(bed_depth, bed_places[1])),
+        (_cut_to_places(said[0], side_places[0]), _cut_to_places(said[1], side_places[1])),
+        (_cut_to_places(bed_width, bed_places[0]), _cut_to_places(bed_depth, bed_places[1])),
+    )
+
+
+def size_beside_room(size: Sequence[float], volume: BuildVolume) -> tuple[str, str]:
+    """A part's three sides and :func:`room`'s, for a sentence that names both.
+
+    Each side reads as more than the room's beside it only where it is: the
+    footprint either way round, as :func:`footprint_against` says it, and the
+    height against the room's.
+    """
+    width, depth, height = size
+    space = room(volume)
+    footprint, taken = footprint_against(width, depth, space.width, space.depth)
+    tall, high = mm_against(height, space.height)
+    return (
+        f"{footprint[0]} x {footprint[1]} x {tall}",
+        f"{taken[0]} x {taken[1]} x {high}",
     )
 
 
@@ -180,13 +293,86 @@ class ScaleOffer:
     turned: bool = False
 
 
-def scaled_target(volume: BuildVolume) -> BuildVolume:
-    """The volume to aim a scaled model at: the bed, less room for a skirt."""
+def last_layer_top(height: float) -> float:
+    """Where the last layer the slicer prints of a model ``height`` tall ends.
+
+    The slicer lays the first layer, then one more while the middle of the next
+    lies below the model's top, adding each layer's height to the top before it.
+    It is done the same way here, sum for sum, because whether a top that falls
+    on a layer's middle gets that layer is decided by rounding: an exact 195 mm
+    model ends at 195.1 mm, and an exact 100 mm one at 99.9. The height is taken
+    in single precision first, as the slicer reads a mesh whose base is on the
+    bed, because a height on a layer's middle rounds there to one side of it or
+    the other. A model above :data:`REPLAYED_MOST_MM` is taken to end at its own
+    height: no printer Settings accepts is that tall, and the replay's cost grows
+    with the height.
+    """
+    if not height <= REPLAYED_MOST_MM:
+        return height
+    (seen,) = struct.unpack("<f", struct.pack("<f", height))
+    top = FIRST_LAYER_HEIGHT
+    while top + LAYER_HEIGHT / 2 < seen:
+        top += LAYER_HEIGHT
+    return top
+
+
+#: The tallest model whose last layer is replayed one layer at a time, in mm.
+REPLAYED_MOST_MM = 10_000.0
+
+#: How far under the middle of the layer above the highest one the room's height
+#: stops, in mm: past the rounding single precision gives a height on any
+#: printer Settings accepts, so a model made to the room is not given that layer.
+LAYER_MIDDLE_MARGIN_MM = 1e-3
+
+
+def highest_top(height: float) -> float:
+    """The highest a whole number of layers reaches within ``height``, or 0 for none.
+
+    Counted rather than walked, so its cost does not grow with the height, and a
+    height without end -- a volume standing for no printer at all -- is its own.
+    """
+    if not math.isfinite(height):
+        return height
+    if FIRST_LAYER_HEIGHT > height + SLACK_MM:
+        return 0.0
+    layers = math.floor((height + SLACK_MM - FIRST_LAYER_HEIGHT) / LAYER_HEIGHT)
+    return FIRST_LAYER_HEIGHT + layers * LAYER_HEIGHT
+
+
+def tallest(height: float) -> float:
+    """The tallest a model can stand within a build height of ``height``.
+
+    Just under the middle of the layer above the highest one whole layers reach,
+    since the slicer adds that layer once the model's top passes its middle, and
+    never past ``height`` itself; 0 where not even the first layer fits. The fit
+    passes heights up to that middle, so a model in the last thousandth of a
+    millimetre below it fits and is still counted as one to cut.
+    """
+    top = highest_top(height)
+    if top == 0:
+        return 0.0
+    return min(height, top + LAYER_HEIGHT / 2 - LAYER_MIDDLE_MARGIN_MM)
+
+
+def room(volume: BuildVolume) -> BuildVolume:
+    """What a model can take of ``volume`` and still print in full.
+
+    The bed less :data:`SKIRT_REACH_MM` on every side, and the :func:`tallest`
+    a model can stand within the build height. A bed too small to leave anything
+    has no room, rather than a room of a size it does not have. Each side is
+    rounded to six decimal places, because it is also a flag the slicer is given
+    and a sum's last digits are noise there.
+    """
     return BuildVolume(
-        width=max(1.0, volume.width - SCALE_MARGIN_MM),
-        depth=max(1.0, volume.depth - SCALE_MARGIN_MM),
-        height=volume.height,
+        width=round(max(0.0, volume.width - 2 * SKIRT_REACH_MM), 6),
+        depth=round(max(0.0, volume.depth - 2 * SKIRT_REACH_MM), 6),
+        height=round(tallest(volume.height), 6),
     )
+
+
+def scaled_target(volume: BuildVolume) -> BuildVolume:
+    """The volume to aim a scaled model at: :func:`room`, which a model fits."""
+    return room(volume)
 
 
 def scale_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> ScaleOffer | None:
@@ -219,9 +405,11 @@ def scale_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> ScaleOffer |
     if factor >= 1:
         return None
 
-    percent = round(factor * 100, 1)
-    size = (round(width * factor, 1), round(depth * factor, 1), round(height * factor, 1))
-    # Nothing to offer when the answer rounds away. "About 0%", or a model one of
+    # Cut down rather than rounded, so the offer never reads as the size the
+    # refusal beside it turned away: 99.99% of a 195 mm model is not "about 100%".
+    percent = _cut(factor * 100, 1)
+    size = (_cut(width * factor, 1), _cut(depth * factor, 1), _cut(height * factor, 1))
+    # Nothing to offer when the answer comes to nothing. "About 0%", or a model one of
     # whose sides is 0 mm, is not something a person can agree to, and the button
     # beside it would start a print of nothing.
     if percent <= 0 or any(value <= 0 for value in size):
@@ -246,8 +434,9 @@ def needs_quarter_turn(bbox: Sequence[Any] | None, volume: BuildVolume) -> bool:
     if dimensions is None:
         return False
     width, depth, _height = dimensions
-    fits_flat = fits(width, depth, volume.width, volume.depth)
-    fits_turned = fits(depth, width, volume.width, volume.depth)
+    space = room(volume)
+    fits_flat = fits(width, depth, space.width, space.depth)
+    fits_turned = fits(depth, width, space.width, space.depth)
     return fits_turned and not fits_flat
 
 
@@ -262,9 +451,9 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
     **Deliberately conservative.** This exists to say something more useful than
     the slicer would, so refusing a model that could be printed is the worse
     error. The footprint is therefore compared in both orientations, because the
-    slicer may place a part either way and this check must never be the stricter
-    of the two; and a bounding box that is not three usable numbers is not
-    refused at all.
+    slicer may place a part either way and this check must never be stricter than
+    what the slicer prints in full; and a bounding box that is not three usable
+    numbers is not refused at all.
 
     **It reads ``bbox`` as millimetres, and cannot tell when it is not.** That is
     the unit a version's size is filed in and the exported STL is in. A size
@@ -273,24 +462,49 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
     hashing -- reads a thousand times too small here and is never refused. That
     fails **open**: the reader gets the slicer's own message instead of this
     one, which is worse copy and not a wrong answer.
+
+    **It is held to :func:`room`, not to the bare build volume**, because that
+    is what the slicer prints in full: a model laid to the bed's own size prints
+    its skirt off the bed without a word, and one whose last layer ends above
+    the build height is refused by the slicer in words that name no size. Each
+    of those is said in its own sentence, since the build volume alone would
+    read as one the model fits.
     """
     dimensions = _dimensions(bbox)
     if dimensions is None:
         return ""
     width, depth, height = dimensions
+    space = room(volume)
 
-    either_way = fits(width, depth, volume.width, volume.depth) or fits(
-        depth, width, volume.width, volume.depth
+    either_way = fits(width, depth, space.width, space.depth) or fits(
+        depth, width, space.width, space.depth
     )
-    if either_way and height <= volume.height + SLACK_MM:
+    within = height <= volume.height + SLACK_MM
+    # Only worked out for a model no taller than the printer: one taller is
+    # refused for its height alone.
+    layered = within and last_layer_top(height) <= volume.height + SLACK_MM
+    if either_way and layered:
         return ""
-    model, bed = footprint_against(width, depth, volume.width, volume.depth)
-    tall, high = mm_against(height, volume.height)
-    return (
-        f"This model is {model[0]} x {model[1]} x {tall} mm, and the printer's "
-        f"build volume is {bed[0]} x {bed[1]} x {high} mm. "
-        "Ask for a smaller model, or set your printer's real size in Settings."
-    )
+    model, taken = footprint_against(width, depth, space.width, space.depth)
+    tall, _ = mm_against(height, volume.height, exact=True)
+    if within and not layered:
+        tall, ends = last_layer_against(height, volume.height)
+    said = [
+        f"This model is {model[0]} x {model[1]} x {tall} mm, and the printer's build "
+        f"volume is {printer_size(volume.width, volume.depth, volume.height)} mm."
+    ]
+    if not either_way:
+        said.append(
+            f"With room for the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round "
+            f"a model, it can take at most {taken[0]} x {taken[1]} mm of the bed."
+        )
+    if within and not layered:
+        said.append(
+            f"Sliced in layers, its last one would end at {ends} mm, above the "
+            f"{fmt(volume.height)} mm the printer builds."
+        )
+    said.append("Ask for a smaller model, or set your printer's real size in Settings.")
+    return " ".join(said)
 
 
 #: Above this many parts, splitting stops being worth saying at all.
@@ -338,9 +552,13 @@ def split_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> SplitOffer |
     if dimensions is None:
         return None
     target = scaled_target(volume)
+    if min(target.width, target.depth, target.height) <= 0:
+        return None
     pieces = 1
     for size, limit in zip(dimensions, (target.width, target.depth, target.height), strict=True):
-        pieces *= max(1, math.ceil(size / limit))
+        # Held to one past the most before it is rounded: past a room of a
+        # millionth, a size over the limit overflows to infinity.
+        pieces *= max(1, math.ceil(min(size / limit, MAX_SPLIT_PIECES + 1)))
     if pieces <= 1 or pieces > MAX_SPLIT_PIECES:
         return None
     return SplitOffer(pieces=pieces)

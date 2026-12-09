@@ -416,7 +416,11 @@ async def slice_version(
         why = print_fit.too_big_for(version.bbox, volume)
         if why:
             offer = print_fit.scale_offer(version.bbox, volume)
-            if not scale_to_fit:
+            # Asked to scale with nothing to scale to -- a bed the skirt leaves no
+            # room on, or a model so far over that its offer comes to nothing --
+            # the refusal stands, rather than the slicer being handed a target
+            # with a side of nothing or asked for a print nobody was offered.
+            if not scale_to_fit or offer is None:
                 # Not a dead end any more: most of the catalogue is furniture at
                 # real scale, so for that half the plain refusal was always the
                 # last word. The offer is returned beside the refusal and nothing

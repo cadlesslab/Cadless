@@ -467,6 +467,23 @@ class TestOfferingToScaleItDown:
         volume = printer_profile.build_volume({})
         assert seen["fit_to"] == print_fit.scaled_target(volume)
 
+    def test_a_scale_asked_of_a_bed_with_no_room_is_refused_unsliced(
+        self, client, oversized_version, monkeypatch
+    ):
+        # The skirt leaves a 10 mm bed nothing, so there is no size to scale to,
+        # and the slicer would only be handed a target with a side of nothing.
+        user_settings.save({"printer_bed_width": 10.0, "printer_bed_depth": 10.0})
+
+        def never(*_a, **_k):
+            raise AssertionError("nothing is sliced without a size to scale to")
+
+        monkeypatch.setattr(slicing, "slice_mesh", never)
+        body = client.post(f"/printing/versions/{oversized_version}/slice?scale_to_fit=true").json()
+
+        assert body["ok"] is False
+        assert body["scale_offer"] is None
+        assert "at most 0 x 0 mm" in body["detail"]
+
     def test_the_turn_the_offer_assumed_is_the_turn_that_is_taken(
         self, client, turned_version, monkeypatch
     ):
