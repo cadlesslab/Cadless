@@ -792,7 +792,7 @@ class SolidStore:
                 )
         return taken
 
-    def _swap(self, prepared: _Prepared) -> Stored:
+    def _swap(self, prefix: int, prepared: _Prepared) -> Stored:
         """Put the copy in ``prepared`` in place of the damaged entry it found.
 
         Returns what then stands under the key, and records in ``prepared`` where
@@ -809,12 +809,12 @@ class SolidStore:
         """
         key, final = prepared.key, self._dir(prepared.key)
         try:
-            there = os.lstat(final)
+            there = os.lstat(key, dir_fd=prefix)
         except FileNotFoundError:
             there = None
         damaged = prepared.damaged
         if there is not None and damaged is not None and os.path.samestat(there, damaged):
-            prepared.set_aside = self._take_away(key)
+            prepared.set_aside = self._take_away(key, prefix=prefix)
         if prepared.place(final):
             return Stored(key, True, prepared.files, prepared.measured, prepared.meshes)
         return Stored(key, False, *_kept(final, key))
@@ -921,16 +921,38 @@ class SolidStore:
         Renamed out of place before it is removed, so it is gone at once for every
         reader even where removing it is cut short. Not only an entry: anything
         else standing at its place would keep every put of the key failing.
+
+        Found and set aside through its prefix directory, opened without following
+        a link: a prefix a writer of the data directory swapped for one is refused,
+        not retired through.
         """
-        gone = self._take_away(key)
+        entry = self._dir(key)
+        self._writable()
+        try:
+            prefix = os.open(entry.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        try:
+            gone = self._take_away(key, prefix=prefix)
+        finally:
+            os.close(prefix)
         if gone is not None:
             _discard(gone)
         return gone is not None
 
-    def _take_away(self, key: str) -> Path | None:
-        found = self._dir(key)
+    def _take_away(self, key: str, *, prefix: int) -> Path | None:
+        """Set aside whatever stands under ``key``, and return where; ``None`` where nothing did.
+
+        Through ``prefix``, a descriptor of the key's prefix directory. By path, a
+        writer of the data directory who swapped the prefix for a link since it was
+        opened would have the rename set aside, and the caller remove, the
+        same-named entry where the link leads.
+        """
+        self._dir(key)  # refuses what is not a key: it is looked up as one name inside prefix
         self._writable()
-        if not os.path.lexists(found):
+        try:
+            os.lstat(key, dir_fd=prefix)
+        except FileNotFoundError:
             return None
         gone = self.root / _RETIRED / uuid.uuid4().hex
         gone.parent.mkdir(exist_ok=True)
@@ -938,11 +960,11 @@ class SolidStore:
             # Its age counts from now, set before it is set aside: renamed with
             # the entry's own, a sweep would read it as long abandoned the moment
             # it landed.
-            os.utime(found, follow_symlinks=False)
-            os.rename(found, gone)
+            os.utime(key, dir_fd=prefix, follow_symlinks=False)
+            os.rename(key, gone, src_dir_fd=prefix)
         except FileNotFoundError:
             return None  # another retirement took it first
-        _sync(found.parent)
+        os.fsync(prefix)
         return gone
 
     def sweep(self, *, grace: float) -> list[Path]:
@@ -956,11 +978,24 @@ class SolidStore:
         cutoff = time.time() - grace
         removed = []
         for holder in (self.root / _INCOMING, self.root / _RETIRED):
-            if not holder.is_dir():
+            # Walked through the directory it is, not by its path: a writer of the
+            # data directory who swapped it for a link would otherwise have the
+            # sweep remove whatever is old enough where the link leads.
+            try:
+                held = os.open(holder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
                 continue
-            for left in sorted(holder.iterdir()):
-                if _swept(left, cutoff):
-                    removed.append(left)
+            except OSError as error:
+                if error.errno not in (errno.ENOTDIR, errno.ELOOP):
+                    raise
+                logger.warning("%s is not a directory of the store's, so it is not swept", holder)
+                continue
+            try:
+                for name in sorted(os.listdir(held)):
+                    if _swept(held, name, cutoff):
+                        removed.append(holder / name)
+            finally:
+                os.close(held)
         return removed
 
     def recorded_by(self, database: str) -> bool:
@@ -1040,25 +1075,26 @@ def _mark_read(mark: Path) -> str | None:
         os.close(fd)
 
 
-def _swept(left: Path, cutoff: float) -> bool:
-    """Remove ``left`` where it is old enough and nothing claims it, and return whether it was."""
+def _swept(holder: int, name: str, cutoff: float) -> bool:
+    """Remove ``name`` in the directory ``holder`` is open on where it is old enough and
+    nothing claims it, and return whether it was."""
     try:
-        if left.lstat().st_mtime > cutoff:
+        if os.lstat(name, dir_fd=holder).st_mtime > cutoff:
             return False
-        claim = os.open(left, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        claim = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=holder)
     except FileNotFoundError:
         return False  # finished, or removed by another, since it was listed
     except OSError as error:
         if error.errno not in (errno.ENOTDIR, errno.ELOOP):
             raise
-        _discard(left)  # not a directory, so nothing claims it
+        _discard(name, dir_fd=holder)  # not a directory, so nothing claims it
         return True
     try:
         fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return False  # a put still writing it
     else:
-        _discard(left)
+        _discard(name, dir_fd=holder)
         return True
     finally:
         os.close(claim)
@@ -1125,13 +1161,18 @@ class _Hold:
         #: Set once a thread that started under the hold has ended.
         self.ended = threading.Event()
 
-    def run[T](self, call: Callable[..., T], *args: object) -> T:
+    def run[T](self, call: Callable[..., T], *args: object, at_lock: bool = False) -> T:
+        """``call(*args)``, or ``call(lock, *args)`` with the duplicate where ``at_lock``:
+        the thread's own descriptor of the lock, open for as long as the call runs,
+        where the caller's may be closed beneath it once the caller is cancelled
+        outright."""
         with self._mutex:
             if self._held is None:
                 raise SolidRefused("given up before it began")
             self._started = True
+            held = self._held
         try:
-            return call(*args)
+            return call(held, *args) if at_lock else call(*args)
         finally:
             self._close()
             self.ended.set()
@@ -1155,7 +1196,9 @@ class _Hold:
             os.close(held)
 
 
-async def _in_thread[T](lock: int, call: Callable[..., T], *args: object) -> T:
+async def _in_thread[T](
+    lock: int, call: Callable[..., T], *args: object, at_lock: bool = False
+) -> T:
     """``call`` run in a thread under ``lock``, and awaited until that thread ends.
 
     A cancellation, however often it comes, is passed on only once the thread
@@ -1167,7 +1210,7 @@ async def _in_thread[T](lock: int, call: Callable[..., T], *args: object) -> T:
     """
     hold = _Hold(lock)
     try:
-        return await asyncio.to_thread(hold.run, call, *args)
+        return await asyncio.to_thread(hold.run, call, *args, at_lock=at_lock)
     except asyncio.CancelledError:
         if hold.give_up():
             while not hold.ended.is_set():
@@ -1496,7 +1539,7 @@ async def _replaced(
     swapped: list[Stored] = []
 
     async def swap() -> list[Blob]:
-        swapped.append(await _in_thread(lock, solids._swap, prepared))
+        swapped.append(await _in_thread(lock, solids._swap, prepared, at_lock=True))
         return blobs(key, swapped[0].files, swapped[0].meshes)
 
     try:
@@ -1606,13 +1649,13 @@ async def retire_solid(
     """
     taken: list[Path | None] = [None]
 
-    def take_away() -> None:
-        taken[0] = solids._take_away(key)
+    def take_away(prefix: int) -> None:
+        taken[0] = solids._take_away(key, prefix=prefix)
 
     async def rows_and_files(lock: int) -> bool:
         return await store.forget_node(
             key,
-            then=functools.partial(_in_thread, lock, take_away),
+            then=functools.partial(_in_thread, lock, take_away, at_lock=True),
             unless_held=unless_held,
             unused_since=unused_since,
         )
@@ -1889,18 +1932,24 @@ def _remove_empty(directory: Path) -> None:
         logger.warning("could not remove %s from the solid store: %s", directory, error)
 
 
-def _discard(path: Path) -> None:
-    """Remove what the store set aside, logging what could not be removed."""
+def _discard(path: Path | str, *, dir_fd: int | None = None) -> None:
+    """Remove what the store set aside, relative to ``dir_fd`` where it is given, logging
+    what could not be removed."""
 
     def left(_function, failed, error):
         # Gone already is removed: a sweep and a retirement may remove one together.
         if not isinstance(error, FileNotFoundError):
             logger.warning("could not remove %s from the solid store: %s", failed, error)
 
-    if path.is_symlink() or not path.is_dir():
+    try:
+        found = os.lstat(path, dir_fd=dir_fd)
+    except OSError as error:
+        left(None, path, error)
+        return
+    if not stat.S_ISDIR(found.st_mode):
         try:
-            path.unlink(missing_ok=True)
+            os.unlink(path, dir_fd=dir_fd)
         except OSError as error:
             left(None, path, error)
     else:
-        shutil.rmtree(path, onexc=left)
+        shutil.rmtree(path, dir_fd=dir_fd, onexc=left)
