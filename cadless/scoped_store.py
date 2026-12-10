@@ -32,7 +32,16 @@ from typing import TYPE_CHECKING, Any
 
 from cadless.identity import SYSTEM_KEY, Principal
 from cadless.llm.types import ContentBlock
-from cadless.store import Artifact, ChatMessage, ChatSession, KBEntry, Project, ScriptVersion, Store
+from cadless.store import (
+    Artifact,
+    ChatMessage,
+    ChatSession,
+    EarlierLoads,
+    KBEntry,
+    Project,
+    ScriptVersion,
+    Store,
+)
 
 if TYPE_CHECKING:
     from cadless.solid_store import SolidStore
@@ -373,7 +382,7 @@ class BuildStore(ScopedStore):
 
     async def take_earlier_load(
         self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
-    ) -> list[int]:
+    ) -> EarlierLoads:
         return await self._store.take_earlier_load(name, steps, item_id)
 
     async def set_catalog_geometry(

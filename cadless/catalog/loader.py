@@ -178,10 +178,14 @@ async def _take_earlier_load(store: BuildStore, manifest: CatalogManifest) -> in
     built on, talked to or reverted no longer is. The code is not compared, so
     one loaded from an earlier edition whose words are unchanged is taken too.
     Two so shaped are refused rather than guessed between: the item is not
-    loaded beside them, and is marked once all but one are gone.
+    loaded beside them, and is marked once all but one are gone. Where none is,
+    the local person's unmarked projects of its name are named as it is loaded
+    beside them: one can be a load of an edition whose words were changed since,
+    which nothing tells from a project of their own.
     """
     steps = [(step.instruction, *_replayed(step)) for step in manifest.steps]
-    found = await store.take_earlier_load(manifest.name, steps, manifest.id)
+    loads = await store.take_earlier_load(manifest.name, steps, manifest.id)
+    found = loads.shaped
     if len(found) > 1:
         raise ValueError(
             f"{manifest.id!r} was loaded as projects {', '.join(map(str, found))} before "
@@ -189,6 +193,15 @@ async def _take_earlier_load(store: BuildStore, manifest: CatalogManifest) -> in
             "next start marks the one left"
         )
     if not found:
+        if loads.passed:
+            logger.warning(
+                "%r is loaded beside project(s) %s of its name, none of which replays this "
+                "edition's words as a load of it from before catalog items were marked "
+                "would. Where one is such a load, it stays an ordinary editable project; "
+                "delete it to keep one copy",
+                manifest.id,
+                ", ".join(map(str, loads.passed)),
+            )
         return None
     logger.info(
         "marked project %d as %r, loaded before catalog items were marked", found[0], manifest.id
@@ -225,9 +238,11 @@ async def load_house(
 
     ``adopt_earlier`` marks the project a database from before catalog items were
     marked loaded the item as, rather than adding a second
-    (:func:`_take_earlier_load`). It is for a start of the app: a load a person
-    asks for -- an import, the command line -- leaves an unmarked project
-    alone, whatever it looks like.
+    (:func:`_take_earlier_load`). It is for a start of the app, and for the
+    catalog it ships: a load a person asks for -- an import, the command line --
+    leaves an unmarked project alone, whatever it looks like, and so does a
+    start's load of an item received, which the person's own project, published
+    and imported back, is shaped exactly as a load of.
     """
     store = system_view(store)
     house_dir = Path(house_dir)

@@ -714,7 +714,7 @@ def test_the_take_holds_the_store_against_other_writers_while_it_looks(
     found = asyncio.run(store.take_earlier_load("Read Only Item", steps, "cat-1"))
     monkeypatch.undo()
 
-    assert found == [pid]
+    assert found.shaped == [pid]
     assert seen == ["database is locked"]
 
 
@@ -798,3 +798,47 @@ def test_startup_carries_on_when_the_db_already_knows(store, tmp_path, caplog):
     assert list(asyncio.run(store.catalog_item_ids()).values()) == ["cat-1"]
     assert len(asyncio.run(store.list_projects())) == 1
     assert list(ledger_path(store).parent.glob("catalog-ledger.json.corrupt-*"))
+
+
+def test_a_received_item_shaped_as_its_owner_s_project_leaves_the_project_theirs(store):
+    """A person's own project, published and imported back, is shaped exactly as a
+    load of its package. A start that finds the package received with no row loads
+    it beside the project, rather than taking the project from them."""
+
+    async def theirs() -> int:
+        await store.init()
+        project = await store.create_project("L Bracket")
+        version = await store.add_version(project.id, "A bracket.", "result = 1\n", True)
+        await store.set_current_version(project.id, version.id)
+        session = await store.get_or_create_session(project.id)
+        await store.add_message(session.id, "user", "A bracket.")
+        await store.add_message(session.id, "assistant", "Built step 1: A bracket.")
+        return project.id
+
+    pid = asyncio.run(theirs())
+    _sql(store, "UPDATE projects SET owner = ? WHERE id = ?", LOCAL.key, pid)
+    write_package_item(imported_domain_dir("mechanical"))
+
+    _start(store)
+
+    rows = sorted((p.id, p.catalog_item_id, p.owner) for p in asyncio.run(store.list_projects()))
+    assert rows[0] == (pid, None, LOCAL.key)
+    assert [row[1] for row in rows[1:]] == ["l-bracket"]
+
+
+def test_an_earlier_load_of_an_edition_whose_words_changed_is_named_as_it_is_passed(
+    store, tmp_path, caplog
+):
+    """Its edition has a transcript now, so it replays other words than the row
+    holds: the row is not taken, and the start says which row it loaded beside."""
+    pid = _earlier_load(store, tmp_path)
+    manifest = tmp_path / "cat" / "cat-1" / "manifest.json"
+    written = json.loads(manifest.read_text())
+    for step in written["steps"]:
+        step["transcript"] = {"user_prompt": "Make it.", "assistant_message": "Made."}
+    manifest.write_text(json.dumps(written))
+
+    _start_unreadable(store, tmp_path)
+
+    assert pid not in asyncio.run(store.catalog_item_ids())
+    assert f"'cat-1' is loaded beside project(s) {pid} of its name" in caplog.text

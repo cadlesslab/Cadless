@@ -235,9 +235,14 @@ async def _autoload_catalog(store: Store) -> None:
         # loaded an item -- loading finds the project each item was loaded as,
         # as every start does, rather than adding a second beside it.
     for domain in all_domains():
-        for catalog_dir in (
-            settings.domain_catalog_dir(domain.key),
-            imported_domain_dir(domain.key),
+        # An earlier load is taken from the catalog the app ships, and never for
+        # an item received: a person's own project, published and imported back,
+        # is shaped exactly as a load of its package, and taking it would hand
+        # their project to the build. A received item loaded before catalog items
+        # were marked is loaded beside that load instead, which leaves it editable.
+        for catalog_dir, adopt_earlier in (
+            (settings.domain_catalog_dir(domain.key), True),
+            (imported_domain_dir(domain.key), False),
         ):
             if not catalog_dir.is_dir():
                 continue
@@ -247,11 +252,11 @@ async def _autoload_catalog(store: Store) -> None:
                 # what this catch is left with is a root that cannot be walked at
                 # all. Between them, a broken item takes neither its neighbours
                 # nor the other root's items with it. Every start finds the
-                # project an earlier release loaded an item as, and not only the
+                # project an earlier release loaded a shipped item as, not only the
                 # one that set an unreadable ledger aside: an item that start
                 # could not read, or refused, would otherwise be loaded a second
                 # time by the next.
-                loaded = await load_all(store, ledger, catalog_dir, adopt_earlier=True)
+                loaded = await load_all(store, ledger, catalog_dir, adopt_earlier=adopt_earlier)
             except Exception:  # a bad catalog item must never block startup
                 logger.exception("catalog autoload failed for %s", catalog_dir)
                 continue

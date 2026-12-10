@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aiosqlite
 from pydantic import ValidationError
@@ -366,6 +366,15 @@ class Blob:
     bytes: int
     sha256: str
     lod: str = ""
+
+
+class EarlierLoads(NamedTuple):
+    """What :meth:`Store.take_earlier_load` found of a catalogue item's name: the
+    projects shaped as its load, and the local person's other unmarked projects
+    of the name, which it passed over."""
+
+    shaped: list[int]
+    passed: list[int]
 
 
 @dataclass(frozen=True)
@@ -882,9 +891,10 @@ class Store:
 
     async def take_earlier_load(
         self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
-    ) -> list[int]:
+    ) -> EarlierLoads:
         """Mark as catalogue item ``item_id`` the one project named ``name`` shaped
-        exactly as the loader writes ``steps``, and return every project so shaped.
+        exactly as the loader writes ``steps``, and return every project so shaped,
+        with the local person's other unmarked projects of that name, passed over.
 
         ``steps`` is each step's instruction with the user's and the assistant's words
         the loader replays beside it. A project is so shaped where it is unmarked,
@@ -904,7 +914,7 @@ class Store:
         reason that is.
         """
         if not steps:
-            return []
+            return EarlierLoads([], [])
         replay = [
             message
             for _, user, assistant in steps
@@ -944,13 +954,20 @@ class Store:
                     and [(m["role"], m["content"]) for m in messages] == replay
                 ):
                     found.append(project["id"])
+            named = await (
+                await db.execute(
+                    "SELECT id FROM projects WHERE name = ? AND catalog_item_id IS NULL "
+                    "AND owner = ? ORDER BY id",
+                    (name, LOCAL.key),
+                )
+            ).fetchall()
             if len(found) == 1:
                 await db.execute(
                     "UPDATE projects SET catalog_item_id=?, owner=? WHERE id=?",
                     (item_id, SYSTEM_KEY, found[0]),
                 )
             await db.commit()
-        return found
+        return EarlierLoads(found, [row["id"] for row in named if row["id"] not in found])
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
         """Point an existing project row at a catalog item (or clear it).
