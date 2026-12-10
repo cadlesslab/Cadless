@@ -223,6 +223,15 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
 | `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
 
+`is_toolchain(text)` says whether text is in that form: the seven parts in that
+order, joined by `;`, with nothing before or after. Each kernel part is a
+distribution name, `==` and its version, each 1 to 128 characters starting with
+a letter or digit, the name drawn from `A-Z a-z 0-9 . _ -` and the version from
+those and `+ !`; `python` is 1 to 4 digits, a dot and 1 to 4 digits; `platform`
+1 to 128 of `A-Z a-z 0-9 . _ -`; `runtime` 64 lowercase hex digits; `helpers`
+the same or `-`; `fonts` `-`. `leaf_key` refuses a toolchain in any other form,
+so one another process names, such as a build worker, is keyed with only in it.
+
 There is no engine version number. A change to the engine's own code that can
 alter a shape changes a hashed file, and a kernel upgrade changes a kernel part,
 giving every leaf a new key. A test fails when a hashed file starts importing an
@@ -253,6 +262,7 @@ Beyond the refusals of its parts, it refuses:
   helper, so that one leaf has one key;
 - a toolchain naming another Python than the one running, whose `ast.unparse`
   could write the recipe otherwise;
+- a toolchain not in the form `toolchain_identity` writes;
 - a recipe that draws text, until fonts ship with the engine and are hashed.
 
 ### What a keyed build relies on
@@ -352,6 +362,7 @@ enforced yet. Keys assume what they will require:
 | `canonical_recipe(source)` | the canonical recipe text, as UTF-8 bytes |
 | `helpers_called(source)` | the helpers a recipe loads |
 | `toolchain_identity(helpers)` | the toolchain text for this machine |
+| `is_toolchain(text)` | whether text is in the form `toolchain_identity` writes |
 | `leaf_key(source, params, types, toolchain)` | a leaf's key |
 | `part_key(leaf, solid)` | the key of one solid of a leaf that builds several |
 | `item_key(document)` | an item's key |

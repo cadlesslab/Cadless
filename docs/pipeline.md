@@ -190,7 +190,10 @@ subprocess.run([sys.executable, "-m", "cadless._worker_child", ...],
 compose stack, where the worker is on no network; an `http://` address reaches
 one over a network). The
 API delegates with `POST /run` to `worker/service.py`, which calls the same
-`run_code` locally inside the worker container. The worker forces
+`run_code` locally inside the worker container. Its reply to a build that
+succeeded names the toolchain the worker built on, `toolchain_identity` of the
+script's helpers computed there; an import keys each rebuilt step with it,
+read only in the form that function writes. The worker forces
 `worker_url=""` for its own runs, so it can never delegate to itself.
 
 The worker is never sent the run directory. `run_code` makes a fresh directory

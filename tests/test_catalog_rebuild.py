@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,6 +21,14 @@ BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 
 def _settings(**changes) -> Settings:
     return Settings(worker_url="http://worker:9000", **changes)
+
+
+# A toolchain the worker could report, other than this process's own: another
+# runtime, as a worker built from another tree has. Not another Python, which the
+# key library refuses to key on this one.
+WORKER = re.sub(
+    r"runtime=[0-9a-f]+", "runtime=" + "1" * 64, toolchain_identity(helpers_called(BOX))
+)
 
 
 class _Builder:
@@ -44,7 +53,7 @@ class _Builder:
         res = (
             self.results.pop(0)
             if self.results
-            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))
+            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=WORKER)
         )
         return Rebuild(res, res.ok, res.error, None, None)
 
@@ -369,11 +378,42 @@ def test_volume_box_and_part_names_are_the_rebuild_s(tmp_path):
 
 
 def test_a_step_is_keyed_with_each_param_typed_as_its_literal_is_written(tmp_path):
+    # The worker's toolchain is not this process's, so keying with this one would show.
+    assert WORKER != toolchain_identity(helpers_called(BOX))
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
-    toolchain = toolchain_identity(helpers_called(BOX))
-    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, toolchain)
+    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, WORKER)
     assert (step.key, step.unkeyed) == (expected, None)
+
+
+def test_a_step_whose_worker_names_no_toolchain_is_rebuilt_unkeyed(tmp_path):
+    built = ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=[built])
+    )
+
+    assert step.key is None
+    assert "did not name, in the form the key library writes" in step.unkeyed
+    assert step.files
+
+
+def test_one_script_rebuilt_on_two_toolchains_is_keyed_for_each(tmp_path):
+    other = WORKER.replace("runtime=" + "1" * 64, "runtime=" + "2" * 64)
+    results = [
+        ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=toolchain)
+        for toolchain in (WORKER, other)
+    ]
+
+    first, second = rebuild_steps(
+        [BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=results)
+    )
+
+    params, types = {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}
+    assert (first.key, second.key) == (
+        leaf_key(BOX, params, types, WORKER),
+        leaf_key(BOX, params, types, other),
+    )
 
 
 @pytest.mark.parametrize(
