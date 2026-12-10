@@ -77,14 +77,14 @@ API's own `data` volume.
    returned rather than the socket opened there, is the stronger shape and is
    not what this does.
 
-   On the way to the slicer, a build's meshes are also read in the `api` process
-   by this repository's own code, with no rlimit or timeout, and each reader
-   refuses a file whose length disagrees with its header (`cadless/binary_stl.py`),
-   so what it parses is a fixed-size record array. A version built in parts reaches the slicer as
-   one plate, which `cadless/print_plate.py` reads, lays out and writes as a 3MF,
-   bounded by a triangle cap summed from the file sizes before anything is read.
-   A model sliced turned is first copied centred in its file by
-   `cadless/slicing.py`, a block of facets at a time, so what it holds does not
+   On the way to the slicer, a build's meshes are also read in the `api` process by
+   this repository's own code, with no rlimit or timeout. Each reader opens only a
+   plain file, never a link, without waiting on it (`cadless/plain_file.py`), and
+   refuses a length its header disagrees with (`cadless/binary_stl.py`), so what it
+   parses is a fixed-size record array. A version in parts reaches the slicer as one
+   plate, which `cadless/print_plate.py` reads and lays out, capped by triangles
+   summed from file sizes before any read; a turned model is first copied centred in
+   its file by `cadless/slicing.py`, a block at a time, so what it holds does not
    grow with the mesh. Each lives in a temporary directory, under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that

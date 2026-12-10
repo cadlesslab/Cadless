@@ -43,6 +43,7 @@ import numpy as np
 
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
+from cadless.plain_file import open_plain
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
 from cadless.worker import _limit_resources, ended_on_signal
 
@@ -365,7 +366,7 @@ def _centred(mesh_path: str, into: str) -> str | None:
     """
     copy = os.path.join(into, os.path.basename(mesh_path))
     try:
-        with open(mesh_path, "rb") as given:
+        with open_plain(mesh_path) as given:
             opening = given.read(FACETS_AT)
             count = facet_count(opening, os.fstat(given.fileno()).st_size)
             if not count:
@@ -391,7 +392,8 @@ def _centred(mesh_path: str, into: str) -> str | None:
                     block["corners"] = corners
                     written.write(block.tobytes())
     except (OSError, ValueError):
-        # ValueError: the mesh ended before its header's count while being read.
+        # ValueError: the mesh is not a plain file, or it ended before its
+        # header's count while being read.
         _discard(copy)
         return None
     return copy

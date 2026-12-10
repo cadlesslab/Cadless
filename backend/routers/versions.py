@@ -10,11 +10,10 @@ import logging
 import math
 import os
 import shutil
-import stat
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -33,11 +32,13 @@ from backend.catalog_state import (
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
+from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.catalog.domains import MM_PER_UNIT
 from cadless.catalog.manifest import StepGeometry
 from cadless.exporters import EXPORTERS
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
+from cadless.plain_file import open_plain
 from cadless.scoped_store import ScopedStore
 from cadless.worker import run_code  # monkeypatchable in tests
 
@@ -139,13 +140,6 @@ _NOT_AS_SERVED = (
 _SAME_SCALE = 0.1
 
 
-#: A binary STL's record of one triangle: its normal, its corners, two spare bytes.
-_STL_FACET = np.dtype([("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("spare", "<u2")])
-
-#: Triangles a rerun reads of an STL at a time, so a model of any size costs it the
-#: same memory.
-_STL_BLOCK = 1 << 16
-
 #: What a rerun reads of an OBJ at most. One is read only where no STL can be, and
 #: parsed as text, so one past this is left to the filed size rather than hold the
 #: rerun for seconds more.
@@ -158,19 +152,6 @@ _OBJ_BLOCK = 1 << 22
 #: writes, and short enough that what is carried from one block to the next stays
 #: small.
 _LONGEST_OBJ_LINE = 512
-
-
-def _opened(path: str | Path) -> BinaryIO:
-    """``path`` open to read, if it is a plain file: a link is not followed, and
-    whatever else is there is refused without waiting on it."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("it is not a plain file")
-        return os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
 
 
 def _span(lows: np.ndarray, highs: np.ndarray) -> float:
@@ -188,28 +169,22 @@ def _stl_extent(path: str | Path) -> float:
     a time rather than mapped: a rerun of the same version may be writing it over,
     and a mapped file cut short under its reader takes the process down with it,
     where a read cut short is only a short read."""
-    with _opened(path) as fh:
-        fh.seek(80)
-        head = fh.read(4)
-        count = int.from_bytes(head, "little") if len(head) == 4 else 0
-        if count == 0 or os.fstat(fh.fileno()).st_size != 84 + _STL_FACET.itemsize * count:
+    with open_plain(path) as fh:
+        count = facet_count(fh.read(FACETS_AT), os.fstat(fh.fileno()).st_size)
+        if not count:
             raise ValueError("it is not a binary STL holding triangles")
         lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
-        while count:
-            corners = np.fromfile(fh, dtype=_STL_FACET, count=min(count, _STL_BLOCK))["corners"]
-            if not len(corners):
-                raise ValueError("it ended before its triangles did")
-            points = corners.reshape(-1, 3)
+        for facets in facet_blocks(fh, count):
+            points = facets["corners"].reshape(-1, 3)
             lows = np.minimum(lows, points.min(axis=0))
             highs = np.maximum(highs, points.max(axis=0))
-            count -= len(corners)
     return _span(lows, highs)
 
 
 def _obj_extent(path: str | Path) -> float:
     """The longest side of the box the OBJ at ``path``'s vertices span."""
     lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
-    with _opened(path) as fh:
+    with open_plain(path) as fh:
         if os.fstat(fh.fileno()).st_size > _MOST_OBJ_BYTES:
             raise ValueError("it is larger than a rerun reads")
         tail, read = b"", 0

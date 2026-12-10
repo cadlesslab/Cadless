@@ -840,7 +840,7 @@ def test_an_stl_is_measured_across_every_block_it_is_read_in(tmp_path, monkeypat
     """Its box runs from the first block read to the last."""
     from backend.routers import versions
 
-    monkeypatch.setattr(versions, "_STL_BLOCK", 1)
+    monkeypatch.setattr("cadless.binary_stl.BLOCK", 1)
 
     def facet(*xs: float) -> bytes:
         corners = b"".join(struct.pack("<3f", x, 0.0, 0.0) for x in xs)

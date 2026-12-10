@@ -15,11 +15,8 @@ path wherever a GL context is unavailable.
 
 from __future__ import annotations
 
-import errno
 import io
-import os
 import re
-import stat
 import struct
 import time
 from array import array
@@ -29,7 +26,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from cadless.binary_stl import COUNT, FACET, FACETS_AT, HEADER
 from cadless.catalog.manifest import CatalogManifest, step_artifact_path
+from cadless.plain_file import open_plain
 
 # A renderer takes (triangles (n,3,3) float64, out_path, size) and writes a PNG.
 # Where the caller bounds the drawing's time it is also handed ``deadline=``, a
@@ -111,15 +110,6 @@ _THUMBNAIL_REL = "artifacts/thumbnail.png"
 _SUPERSAMPLE = 2  # draw at 2x then downscale for cheap antialiasing
 _MARGIN = 0.08  # bbox-fit margin as a fraction of the canvas
 _BASE_RGB = np.array([116, 150, 185], dtype=np.float64)  # steel blue-gray
-
-# 50-byte binary STL facet record: normal, 3 vertices, attribute byte count.
-_STL_FACET = np.dtype(
-    [
-        ("normal", "<f4", (3,)),
-        ("verts", "<f4", (3, 3)),
-        ("attr", "<u2"),
-    ]
-)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,21 +206,13 @@ def _listed(path: Path) -> int:
 
 
 def _read(path: Path, most_bytes: int | None) -> bytes:
-    # Opened without waiting, so a pipe or a device is refused rather than read
-    # or waited on: only a plain file holds a mesh. Nor through a link: a name
-    # in an export directory is the built code's to choose, and a link there
-    # reads whatever it points at. A file that cannot be opened is named by its
-    # name, as every refusal here is: the error's own words carry where it is.
+    # A file that cannot be opened is named by its name, as every refusal here
+    # is: the error's own words carry where it is.
     try:
-        held = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        held = open_plain(path)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"{path.name} is a link, not a plain file") from None
         raise ValueError(f"{path.name} cannot be read: {exc.strerror}") from None
-    if not stat.S_ISREG(os.fstat(held).st_mode):
-        os.close(held)
-        raise ValueError(f"{path.name} is not a plain file")
-    with os.fdopen(held, "rb") as mesh:
+    with held as mesh:
         data = mesh.read() if most_bytes is None else mesh.read(most_bytes + 1)
     if most_bytes is not None and len(data) > most_bytes:
         raise ValueError(f"{path.name} is past {most_bytes} bytes, too large to draw")
@@ -284,12 +266,12 @@ def _load_stl(data: bytes, most_drawn: int | None) -> np.ndarray:
                 raise _past(most_drawn)
             corners.extend(_coordinates(line))
         return np.frombuffer(corners, dtype=np.float64).reshape(-1, 3, 3)
-    if len(data) < 84:
+    if len(data) < FACETS_AT:
         raise ValueError("shorter than an STL header")
-    (count,) = struct.unpack_from("<I", data, 80)
+    (count,) = COUNT.unpack_from(data, HEADER)
     hold_drawn(count, most_drawn)
-    facets = np.frombuffer(data, dtype=_STL_FACET, count=count, offset=84)
-    return facets["verts"].astype(np.float64)
+    facets = np.frombuffer(data, dtype=FACET, count=count, offset=FACETS_AT)
+    return facets["corners"].astype(np.float64)
 
 
 def _load_obj(data: bytes, most_drawn: int | None) -> np.ndarray:
