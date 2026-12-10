@@ -325,6 +325,31 @@ def test_marking_a_version_rebuilt_keeps_what_was_rebuilt_and_its_measures(store
     assert not Path(thumbnail).exists()
 
 
+def test_a_file_a_row_names_by_a_relative_path_is_the_one_its_rebuild_names(
+    store, tmp_path, monkeypatch
+):
+    """A row stored while the data directory was named relative to where the
+    server ran names the same file as the rebuild's absolute path to it."""
+    _received("old-kit")
+    copy = _copy(store, "old-kit")
+    _settle(store)
+    vid = run(store.list_versions(copy))[0].id
+    rebuilt = {kind: run(store.get_artifact(vid, kind)).path for kind in ("stl", "glb")}
+    monkeypatch.chdir(tmp_path)
+    con = sqlite3.connect(store.db_path)
+    with con:
+        for path in rebuilt.values():
+            con.execute(
+                "UPDATE artifacts SET path=? WHERE path=?",
+                (str(Path(path).relative_to(tmp_path)), path),
+            )
+    con.close()
+
+    run(store.mark_rebuilt(vid, volume=9.0, bbox=(3.0, 3.0, 1.0), files=rebuilt))
+
+    assert all(Path(path).exists() for path in rebuilt.values())
+
+
 def test_a_version_built_without_saying_whether_it_was_copied_reads_as_unverified():
     version = ScriptVersion(1, 1, "s1", "result = 1\n", True, None, None, None, "t")
 
