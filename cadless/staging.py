@@ -244,7 +244,7 @@ def _chunks(reader, name: str, cap: int) -> Iterator[bytes]:
 
 def take_run(
     run_dir: Path,
-    dest: Path,
+    dest: Path | int,
     *,
     cap: int,
     max_files: int,
@@ -253,6 +253,11 @@ def take_run(
     leaves_only: bool = False,
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
+
+    ``dest`` is a directory, made where it is not there, or a descriptor of one
+    held open, which everything here is then done in: listed, cleared and written
+    through the descriptor, so a directory above it swapped for a link leads
+    nothing here anywhere else.
 
     Every other name a build writes is checked before anything is copied, so a
     refused run leaves ``dest`` as it was. Then the files an earlier build left in
@@ -320,10 +325,11 @@ def take_run(
         total = check_held(held, names, cap)
         if total > max_bytes:
             raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
-        dest.mkdir(parents=True, exist_ok=True)
+        if not isinstance(dest, int):
+            dest.mkdir(parents=True, exist_ok=True)
         for earlier in os.listdir(dest):
             if earlier_leaf(earlier) if leaves_only else _earlier_build_file(earlier):
-                (dest / earlier).unlink()
+                _unlink(dest, earlier)
         copied, kept = 0, []
         try:
             for name in names:
@@ -352,15 +358,27 @@ def take_run(
                 logger.info("the build's part solids were left in staging: not a whole set")
         except BaseException:
             for name in kept:
-                (dest / name).unlink(missing_ok=True)
+                _unlink(dest, name, missing_ok=True)
             raise
     finally:
         os.close(held)
     return frozenset(kept)
 
 
+def _unlink(dest: Path | int, name: str, *, missing_ok: bool = False) -> None:
+    """Remove ``name`` from ``dest``, a directory or a descriptor of one held open."""
+    try:
+        if isinstance(dest, int):
+            os.unlink(name, dir_fd=dest)
+        else:
+            (dest / name).unlink()
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+
+
 def _take_all_or_none(
-    held: int, names: list[tuple[str, int]], dest: Path, room: int, kept: list[str]
+    held: int, names: list[tuple[str, int]], dest: Path | int, room: int, kept: list[str]
 ) -> int:
     """Copy every one of ``names`` into ``dest``, adding each to ``kept``, or none; return the bytes.
 
@@ -375,7 +393,7 @@ def _take_all_or_none(
         if size is None:
             # Kept as each is taken, so a raise between them still has them removed.
             for taken, _ in names[:place]:
-                (dest / taken).unlink(missing_ok=True)
+                _unlink(dest, taken, missing_ok=True)
                 kept.remove(taken)
             return 0
         copied += size
@@ -383,7 +401,7 @@ def _take_all_or_none(
     return copied
 
 
-def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
+def _take_if_it_fits(held: int, name: str, dest: Path | int, room: int) -> int | None:
     """Copy ``name`` into ``dest`` where it is within ``room`` and return its size; say why where it is left."""
     try:
         check_held(held, [name], room)

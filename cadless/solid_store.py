@@ -274,10 +274,12 @@ class Measurement:
     meshes: tuple[Mesh, ...]
 
 
-#: Measures the solid at a path, the store's own copy, writes its meshes into
-#: the directory at the second, and returns what it measured and wrote; raises
-#: :class:`SolidRefused` where it will not, or cannot.
-Measure = Callable[[Path, Path], Measurement]
+#: Measures a solid, the bytes of the store's own copy, writes its meshes into
+#: the directory the second holds open, and returns what it measured and wrote;
+#: raises :class:`SolidRefused` where it will not, or cannot. Neither is a path:
+#: a directory above the copy swapped for a link would have a path lead the
+#: measurement to another solid, and its meshes elsewhere.
+Measure = Callable[[bytes, int], Measurement]
 
 
 @dataclass(frozen=True)
@@ -370,11 +372,12 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     The solid goes as a kit of one part placing it where it stands: a solid is
     stored unplaced, its parts place it, so one stored placed is refused there
     rather than measured somewhere else. Its size is asked before it is read,
-    so a solid past what a measurement may send is refused unread. The kit is
+    so a solid past what a measurement may send is refused unsent. The kit is
     written here rather than by the kernel's encoder, so the API never loads the
     kernel to send it. The worker writes the solid's meshes at every level in
-    the same request, from the solid it measures, into the directory the store
-    hands over: :func:`measure_solids` is told it as a build's export directory.
+    the same request, from the solid it measures, and they are taken into the
+    directory the store holds open and hands over: :func:`measure_solids` is
+    told it as a build's export directory.
 
     Raises :class:`SolidRefused` where no worker answers -- with no worker
     address there is none, and nothing is stored -- where the worker refuses
@@ -383,16 +386,16 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     """
     cfg = config or settings
 
-    def measure(solid: Path, into: Path) -> Measurement:
-        size = solid.stat().st_size
+    def measure(solid: bytes, into: int) -> Measurement:
+        size = len(solid)
         if size > cfg.worker_measure_max_bytes:
             raise SolidRefused(
                 f"the solid is {size} bytes, past the {cfg.worker_measure_max_bytes} "
                 "a measurement may send"
             )
         got = measure_solids(
-            kit_of(solid.read_bytes()),
-            export_dir=str(into),
+            kit_of(solid),
+            export_dir=into,
             kinds=["glb"],
             config=cfg,
             levels=True,
@@ -646,7 +649,7 @@ class SolidStore:
         incoming, claim = self._claim_incoming()
         try:
             solid = self._take(source, claim)
-            measured, meshes, meshed = self._measured(incoming, claim)
+            measured, meshes, meshed = self._measured(claim)
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
@@ -752,10 +755,8 @@ class SolidStore:
         finally:
             os.close(holder)
 
-    def _measured(
-        self, incoming: Path, claim: int
-    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
-        """What :attr:`measure` made of the solid in ``incoming``: its facts, meshes and their files.
+    def _measured(self, claim: int) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
+        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes and their files.
 
         Refused unless the facts read as a solid's and the meshes as every one
         of :data:`LEVELS`, finest first, each no larger than the one finer than
@@ -766,11 +767,17 @@ class SolidStore:
         each a plain file under its own name and the size cap, then copied in
         beside the solid; the directory is removed whatever comes of it.
 
-        All of it through ``claim``, the descriptor of ``incoming`` the put holds,
-        the meshes taken from their directory as made there and held open: the
-        measurement writes by path, and ``.incoming`` swapped for a link would
-        have its files land where the link leads, which are not taken.
+        All of it through ``claim``, the descriptor of the copy under ``.incoming``
+        the put holds: the solid measured is read through it, and the meshes'
+        directory is handed to the measurement as made there and held open. By
+        path, ``.incoming`` swapped for a link would have another solid measured
+        and recorded with this one, and the measurement's files removed and
+        written wherever the link leads.
         """
+        try:
+            solid = staging.read_file(claim, SOLID, self.solid_cap)
+        except StagingRefused as refused:
+            raise SolidRefused(f"the solid cannot be measured: {refused}") from None
         os.mkdir(_MESHES_DIR, dir_fd=claim)
         try:
             made = os.open(_MESHES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=claim)
@@ -778,7 +785,7 @@ class SolidStore:
             _discard(_MESHES_DIR, dir_fd=claim)
             raise
         try:
-            got = self.measure(incoming / SOLID, incoming / _MESHES_DIR)
+            got = self.measure(solid, made)
             if not isinstance(got, Measurement):
                 raise SolidRefused(f"the measurement returned {type(got).__name__}, not facts")
             try:

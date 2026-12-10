@@ -230,6 +230,33 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
     }
 
 
+def test_a_run_taken_into_a_held_directory_is_taken_there_wherever_its_path_now_leads(
+    run, tmp_path
+):
+    """Handed a directory held open, everything is done through it: its path since
+    swapped for another directory holding another earlier build's files, that one is
+    left as it was, and the earlier files cleared and the build's written are the held
+    one's."""
+    run_dir, dest = run
+    dest.mkdir()
+    _write(dest / "model_p0.stl", b"earlier")
+    _write(run_dir / "model.stl", b"this build")
+    held = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dest.rename(tmp_path / "moved")
+        dest.mkdir()
+        _write(dest / "model_p1.stl", b"another's")
+
+        assert _take(run_dir, held) == {"model.stl"}
+    finally:
+        os.close(held)
+
+    assert {p.name: p.read_bytes() for p in (tmp_path / "moved").iterdir()} == {
+        "model.stl": b"this build"
+    }
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == {"model_p1.stl": b"another's"}
+
+
 def test_a_build_s_solid_is_taken_last_with_its_files(run):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"this build")
