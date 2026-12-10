@@ -114,6 +114,13 @@ describe("ExportShare", () => {
     expect(screen.getByRole("note")).toHaveTextContent("removing it and importing its package again");
   });
 
+  it("tells a copy of an unverified preview what makes it the engine's own", () => {
+    // The panel cannot tell a copy from the item it was made of, so it names both remedies.
+    renderShare({ ...version(["step", "glb", "stl"]), unverified: true });
+
+    expect(screen.getByRole("note")).toHaveTextContent("when each of its versions is run again");
+  });
+
   it("downloads a format via fetch + blob and toasts success", async () => {
     const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
     vi.stubGlobal("fetch", fetchFn);

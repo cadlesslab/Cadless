@@ -115,6 +115,8 @@ services:
       CADLESS_WORKER_RUN_MAX_BYTES:
       CADLESS_WORKER_MEASURE_MAX_BYTES:
       CADLESS_SLICER_MAX_BYTES:
+      CADLESS_SOLID_STORE_GRACE_SECS:
+      CADLESS_SOLID_STORE_UNHELD_MAX_BYTES:
       # Passed through only when set: with no value here, a key left unset
       # stays unset in the container rather than arriving as an empty string.
       ANTHROPIC_API_KEY:

@@ -168,8 +168,9 @@ class VersionOut(BaseModel):
     # part kind's files. ``parts`` lists only the parts some file is kept for,
     # so it cannot count a part its build named that no file holds.
     parts_held: int = 0
-    # Set on a version of an item imported before imports were rebuilt: its
-    # files are the package's own and are served only from the preview route.
+    # Set on a version of an item imported before imports were rebuilt, and on
+    # one marked as a copy an earlier release made of such an item: its files
+    # are the package's own and are served only from the preview route.
     # Its volume and box are then the package's claims, and are not sent as if
     # they had been measured.
     unverified: bool = False

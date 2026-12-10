@@ -20,7 +20,7 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
-from backend.catalog_state import is_preview, reject_if_catalog
+from backend.catalog_state import is_unverified, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.solid_tasks import SolidTasks
@@ -174,9 +174,7 @@ async def generate(
     return GenerateResponse(
         ok=version.ok,
         attempt_count=attempts,
-        version=VersionOut.of(
-            version, artifacts, unverified=await is_preview(store, version.project_id)
-        ),
+        version=VersionOut.of(version, artifacts, unverified=await is_unverified(store, version)),
     )
 
 
