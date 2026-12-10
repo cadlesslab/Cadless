@@ -993,8 +993,8 @@ def test_an_entry_another_put_placed_while_the_damaged_one_was_set_aside_stands(
     _cut_short(solids.entry(KEY))
     take_away = solids._take_away
 
-    def then_another_put(key):
-        gone = take_away(key)
+    def then_another_put(key, **at):
+        gone = take_away(key, **at)
         _put(solids, _source(tmp_path / "c", {"solid.brep": b"placed meanwhile"}))
         return gone
 
@@ -1178,6 +1178,87 @@ def test_a_retired_solid_loses_its_files_rows_and_holders(store, solids, tmp_pat
     assert asyncio.run(store.node_holders(KEY)) == []
 
 
+@pytest.mark.parametrize("there", [True, False], ids=["a same-named entry", "nothing"])
+def test_a_retirement_takes_nothing_from_where_its_prefix_was_swapped_to_lead(
+    store, solids, tmp_path, monkeypatch, there
+):
+    """Taken through the prefix it holds: a writer of the data directory who swaps
+    that prefix for a link meanwhile would otherwise have it retire the same-named
+    entry where the link leads, or find nothing there and leave its own."""
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
+    prefix, moved, elsewhere = solids.root / KEY[:2], tmp_path / "moved", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if there:
+        (elsewhere / KEY).mkdir()
+        (elsewhere / KEY / "kept").write_bytes(b"not the store's")
+        os.utime(elsewhere / KEY, (1_000_000, 1_000_000))
+    forget = store.forget_node
+
+    async def swapped_first(key, **kwargs):
+        prefix.rename(moved)
+        prefix.symlink_to(elsewhere, target_is_directory=True)
+        return await forget(key, **kwargs)
+
+    monkeypatch.setattr(store, "forget_node", swapped_first)
+
+    assert asyncio.run(retire_solid(store, solids, KEY))
+
+    assert not (moved / KEY).exists()
+    if there:
+        assert (elsewhere / KEY / "kept").read_bytes() == b"not the store's"
+        assert (elsewhere / KEY).stat().st_mtime == 1_000_000
+
+
+@pytest.mark.parametrize(
+    "when", ["_place", "_swap"], ids=["before it is placed", "before the swap"]
+)
+def test_a_damaged_entry_s_replacement_takes_nothing_from_where_its_prefix_was_swapped_to_lead(
+    store, solids, tmp_path, monkeypatch, when
+):
+    """Found and set aside through the prefix it holds: a writer of the data directory
+    who swaps that prefix for a link meanwhile would otherwise have the replacement
+    set aside, and remove, the same-named entry where the link leads in place of the
+    damaged one."""
+    _store_solid(store, solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
+    _cut_short(solids.entry(KEY))
+    prefix, elsewhere = solids.root / KEY[:2], tmp_path / "elsewhere"
+    (elsewhere / KEY).mkdir(parents=True)
+    (elsewhere / KEY / "kept").write_bytes(b"not the store's")
+    os.utime(elsewhere / KEY, (1_000_000, 1_000_000))
+    real = getattr(solids, when)
+
+    def swapped_first(*args, **at):
+        if not prefix.is_symlink():
+            prefix.rename(tmp_path / "moved")
+            prefix.symlink_to(elsewhere, target_is_directory=True)
+        return real(*args, **at)
+
+    monkeypatch.setattr(solids, when, swapped_first)
+
+    with contextlib.suppress(SolidRefused):
+        _store_solid(store, solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+    assert (elsewhere / KEY / "kept").read_bytes() == b"not the store's"
+    assert (elsewhere / KEY).stat().st_mtime == 1_000_000
+
+
+def test_a_retirement_without_the_lock_refuses_a_prefix_swapped_for_a_link(solids, tmp_path):
+    """Found through its prefix opened without following a link: one a writer of the
+    data directory swapped for a link is refused, not retired through."""
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
+    prefix, elsewhere = solids.root / KEY[:2], tmp_path / "elsewhere"
+    (elsewhere / KEY).mkdir(parents=True)
+    (elsewhere / KEY / "kept").write_bytes(b"not the store's")
+    prefix.rename(tmp_path / "moved")
+    prefix.symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(OSError) as refused:
+        solids.retire(KEY)
+
+    assert refused.value.errno in (errno.ENOTDIR, errno.ELOOP)
+    assert (elsewhere / KEY / "kept").read_bytes() == b"not the store's"
+
+
 def test_a_retirement_that_cannot_remove_the_files_keeps_the_rows(
     store, solids, tmp_path, monkeypatch
 ):
@@ -1185,7 +1266,7 @@ def test_a_retirement_that_cannot_remove_the_files_keeps_the_rows(
     # where files left without rows would be recorded again by the next put.
     _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
 
-    def refused(key):
+    def refused(key, **at):
         raise OSError("read-only file system")
 
     monkeypatch.setattr(solids, "_take_away", refused)
@@ -1203,9 +1284,9 @@ def test_the_rows_of_a_solid_are_removed_only_once_its_files_are_taken_away(
     seen = []
     take_away = solids._take_away
 
-    def watched(key):
+    def watched(key, **at):
         seen.append(sqlite3.connect(store.db_path).execute("SELECT count(*) FROM nodes").fetchone())
-        return take_away(key)
+        return take_away(key, **at)
 
     monkeypatch.setattr(solids, "_take_away", watched)
 
@@ -1741,14 +1822,18 @@ def test_an_entry_being_retired_is_not_swept_from_under_it(solids, tmp_path, mon
     os.utime(solids.entry(KEY), (hour_ago, hour_ago))
     rename, swept = os.rename, []
 
-    def rename_then_sweep(source, destination):
-        rename(source, destination)
+    def rename_then_sweep(source, destination, **at):
+        rename(source, destination, **at)
         if Path(destination).parent.name == ".retired":
             swept.extend(solids.sweep(grace=600))
 
     monkeypatch.setattr(os, "rename", rename_then_sweep)
 
-    gone = solids._take_away(KEY)
+    prefix = os.open(solids.root / KEY[:2], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        gone = solids._take_away(KEY, prefix=prefix)
+    finally:
+        os.close(prefix)
 
     assert swept == []
     assert gone is not None and gone.is_dir()
@@ -1762,8 +1847,8 @@ def _flushes(monkeypatch):
         events.append(("sync", os.readlink(f"/proc/self/fd/{fd}")))
         fsync(fd)
 
-    def renamed(source, target):
-        rename(source, target)
+    def renamed(source, target, **at):
+        rename(source, target, **at)
         events.append(("rename", str(source)))
 
     monkeypatch.setattr(solid_store.os, "fsync", synced)
@@ -1839,9 +1924,9 @@ def test_a_retirement_another_got_to_first_says_there_was_none(solids, tmp_path,
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
     rename = os.rename
 
-    def beaten(source, target):
+    def beaten(source, target, **at):
         solid_store._discard(solids.entry(KEY))  # the other retirement
-        rename(source, target)
+        rename(source, target, **at)
 
     monkeypatch.setattr(solid_store.os, "rename", beaten)
 
@@ -1879,13 +1964,13 @@ def test_a_put_still_writing_is_not_swept_however_old_its_directory_looks(solids
 
 def test_what_goes_between_listing_and_looking_is_passed_over(solids, monkeypatch):
     (solids.root / ".incoming").mkdir(parents=True)
-    iterdir = Path.iterdir
+    listdir = os.listdir
 
-    def listed_with_one_gone(directory):
-        found = list(iterdir(directory))
-        return found + [directory / "gone"] if directory.name == ".incoming" else found
+    def listed_with_one_gone(holder):
+        found = listdir(holder)
+        return [*found, "gone"] if isinstance(holder, int) else found
 
-    monkeypatch.setattr(Path, "iterdir", listed_with_one_gone)
+    monkeypatch.setattr(solid_store.os, "listdir", listed_with_one_gone)
 
     assert solids.sweep(grace=0) == []
 
@@ -1898,12 +1983,74 @@ def test_a_stray_file_set_aside_is_swept(solids):
     assert list((solids.root / ".retired").iterdir()) == []
 
 
+def test_a_sweep_removes_nothing_from_where_a_holder_swapped_for_a_link_leads(
+    solids, tmp_path, caplog
+):
+    """A holder a writer of the data directory swapped for a link is not swept: it
+    would otherwise have everything old enough where the link leads removed."""
+    holder = ".retired"
+    (solids.root / holder).mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    _source(elsewhere / "kept", {"solid.brep": b"not the store's"})
+    hour_ago = time.time() - 3600
+    os.utime(elsewhere / "kept", (hour_ago, hour_ago))
+    (solids.root / holder).rename(tmp_path / "moved")
+    (solids.root / holder).symlink_to(elsewhere, target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        swept = solids.sweep(grace=600)
+
+    assert swept == []
+    assert (elsewhere / "kept" / "solid.brep").read_bytes() == b"not the store's"
+    assert "is not a directory of the store's, so it is not swept" in caplog.text
+
+
+def test_a_sweep_removes_what_it_listed_from_the_holder_it_opened(solids, tmp_path, monkeypatch):
+    """Not by its path: a holder swapped for a link once listed would otherwise have
+    the sweep remove the same-named entry where the link leads."""
+    holder, moved, elsewhere = solids.root / ".incoming", tmp_path / "moved", tmp_path / "elsewhere"
+    _source(holder / "old", {"solid.brep": b"b"})
+    _source(elsewhere / "old", {"solid.brep": b"not the store's"})
+    hour_ago = time.time() - 3600
+    for old in (holder / "old", elsewhere / "old"):
+        os.utime(old, (hour_ago, hour_ago))
+    listdir = os.listdir
+
+    def listed_then_swapped(held):
+        found = listdir(held)
+        if isinstance(held, int) and not holder.is_symlink():
+            holder.rename(moved)
+            holder.symlink_to(elsewhere, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(solid_store.os, "listdir", listed_then_swapped)
+
+    solids.sweep(grace=600)
+
+    assert not (moved / "old").exists()
+    assert (elsewhere / "old" / "solid.brep").read_bytes() == b"not the store's"
+
+
+def test_what_set_aside_cannot_be_removed_is_logged_rather_than_raised(tmp_path, caplog):
+    """Removed after the call it serves has its answer, which a raise here would replace."""
+    (tmp_path / "a file").write_bytes(b"")
+
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        solid_store._discard(tmp_path / "a file" / "under it")
+
+    assert "could not remove" in caplog.text
+
+
 def test_an_entry_set_aside_counts_its_age_from_its_retirement(solids, tmp_path):
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"b"}))
     hour_ago = time.time() - 3600
     os.utime(solids.entry(KEY), (hour_ago, hour_ago))
 
-    gone = solids._take_away(KEY)
+    prefix = os.open(solids.root / KEY[:2], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        gone = solids._take_away(KEY, prefix=prefix)
+    finally:
+        os.close(prefix)
 
     assert gone.lstat().st_mtime > hour_ago + 3000
     assert solids.sweep(grace=600) == []
@@ -2214,9 +2361,9 @@ def test_no_item_is_keyed_by_a_solid_while_it_is_replaced(store, solids, tmp_pat
     _cut_short(solids.entry(KEY))
     take_away, added = solids._take_away, []
 
-    def an_item_stored_as_it_is_set_aside(key):
+    def an_item_stored_as_it_is_set_aside(key, **at):
         added.append(_an_item_keyed_by_it_is_stored_now(store.db_path))
-        return take_away(key)
+        return take_away(key, **at)
 
     monkeypatch.setattr(solids, "_take_away", an_item_stored_as_it_is_set_aside)
 
