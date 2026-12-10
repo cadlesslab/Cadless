@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.2.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.1.0...backend-v2.2.0) (2026-12-10)
+
+
+### Features
+
+* browse the catalog by domain, then as one-line rows ([#166](https://github.com/cadlesslab/Cadless/issues/166)) ([4f43609](https://github.com/cadlesslab/Cadless/commit/4f436092ba990b08abb3bc0cb4c66f3242b0ec76))
+* key and store each part of a build; item key definitions 2 compute version-1 keys as before ([#150](https://github.com/cadlesslab/Cadless/issues/150)) ([b88eddc](https://github.com/cadlesslab/Cadless/commit/b88eddcdf2220f620f3d6817490bdeb66c4b6cdd))
+* show a refused chat turn's sentence, and let a build offer a way out ([#152](https://github.com/cadlesslab/Cadless/issues/152)) ([0f5d2cd](https://github.com/cadlesslab/Cadless/commit/0f5d2cd955c141da7ed82ea486b4499f929109e6))
+* **store:** collect the stored nodes no one holds ([#151](https://github.com/cadlesslab/Cadless/issues/151)) ([e185227](https://github.com/cadlesslab/Cadless/commit/e185227cb29f13edf9a374fc4081505a3c14c3a0))
+
+
+### Fixes
+
+* bound the meshes the API reads to measure, draw and critique a build ([#160](https://github.com/cadlesslab/Cadless/issues/160)) ([7490034](https://github.com/cadlesslab/Cadless/commit/74900344c10ba840774313b4284094159818574f))
+* bound what the API draws of a build, in triangles and in time ([#168](https://github.com/cadlesslab/Cadless/issues/168)) ([c61cd5e](https://github.com/cadlesslab/Cadless/commit/c61cd5ebd4de8bf63c44ad2ec79947fd71aef933))
+* count a model's parts from every format in the export panel and the catalog ([#159](https://github.com/cadlesslab/Cadless/issues/159)) ([cf46c81](https://github.com/cadlesslab/Cadless/commit/cf46c8103797c5e4efff610202dc23dc7347a512))
+* fit a model and a plate to the bed with room for the skirt ([#163](https://github.com/cadlesslab/Cadless/issues/163)) ([425d7cb](https://github.com/cadlesslab/Cadless/commit/425d7cbef13bd0ae192a4fd2e2f752b07af3368d))
+* hold the slicer's G-code to a byte cap of its own ([#158](https://github.com/cadlesslab/Cadless/issues/158)) ([ee83dea](https://github.com/cadlesslab/Cadless/commit/ee83deaf91508dd28e34d67da9089acd092a0d10))
+* keep a model within the slicer's coordinate reach ([#172](https://github.com/cadlesslab/Cadless/issues/172)) ([c8b1527](https://github.com/cadlesslab/Cadless/commit/c8b1527eecbf018228164dea7ac0ea51ec22637d))
+* keep the copy a replacement set aside until the replacement loads ([#173](https://github.com/cadlesslab/Cadless/issues/173)) ([35713a9](https://github.com/cadlesslab/Cadless/commit/35713a99023079e6bfaedac03b2b9404a7737258))
+* load every other item when the catalog CLI refuses one's manifest ([#162](https://github.com/cadlesslab/Cadless/issues/162)) ([fecbec1](https://github.com/cadlesslab/Cadless/commit/fecbec1ff3688645c81a74bb3b8048db9da8190c))
+* print the engine's own INFO lines where nothing else was set up to ([#156](https://github.com/cadlesslab/Cadless/issues/156)) ([4b62442](https://github.com/cadlesslab/Cadless/commit/4b62442341b673358b185aa5870b88b6a4188a08))
+* quote no server path in a slice refusal, and let SIGXFSZ end the slicer ([#164](https://github.com/cadlesslab/Cadless/issues/164)) ([d9db8be](https://github.com/cadlesslab/Cadless/commit/d9db8bed9e3de6a937d9ab6ac7d4bca17ddd08c9))
+* refuse a params block a version cannot record ([#171](https://github.com/cadlesslab/Cadless/issues/171)) ([eebcc53](https://github.com/cadlesslab/Cadless/commit/eebcc536b370d4821576204adf0f945302d85a36))
+* retire and sweep stored solids through the directories held ([#178](https://github.com/cadlesslab/Cadless/issues/178)) ([d92acfe](https://github.com/cadlesslab/Cadless/commit/d92acfe43e92006fde6a93bdb0e4874f53a56c03))
+* show a copy an earlier release made of an unrebuilt import as a preview ([#161](https://github.com/cadlesslab/Cadless/issues/161)) ([fe075d2](https://github.com/cadlesslab/Cadless/commit/fe075d2efd8cc9b0066e3185653ea4dbcff17a1d))
+* slice in the nozzle's layers, under the slicer's height, centred ([#167](https://github.com/cadlesslab/Cadless/issues/167)) ([1804d65](https://github.com/cadlesslab/Cadless/commit/1804d65e4b46f9d4ec2b239d14e2d8e1b36a52d6))
+* take a catalog item's row back out when its load fails part-way ([#165](https://github.com/cadlesslab/Cadless/issues/165)) ([a8fa9fb](https://github.com/cadlesslab/Cadless/commit/a8fa9fb0789ff462f8e4ba8f2a973d0034cd5882))
+* tell a child the CPU limit ended from one a kill ended ([#157](https://github.com/cadlesslab/Cadless/issues/157)) ([b8e9e94](https://github.com/cadlesslab/Cadless/commit/b8e9e948e4d2a782af504e5e893ede1f5bff03de))
+
 ## [2.1.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.0.0...backend-v2.1.0) (2026-12-03)
 
 
