@@ -689,7 +689,7 @@ def test_a_version_built_since_in_a_copy_written_in_metres_is_rerun_at_its_own_s
         payload = client.get(f"/versions/{vid}").json()
 
     assert rerun.status_code == 200
-    assert scales == [1000.0, 1.0]
+    assert scales == [1.0]
     assert payload["volume"] == 5.0
     stl = Path(store.version_artifact_dir(vid)) / "model.stl"
     assert stl.read_bytes() == _stl(50.0, 50.0, 50.0)
@@ -821,10 +821,12 @@ def test_a_branch_whose_source_is_gone_is_rerun_as_before(store, monkeypatch):
 
 
 def test_a_copy_whose_stl_is_lost_is_rerun_at_the_scale_its_obj_shows(store, monkeypatch):
-    """A copy filed in its item's unit reads as 1.0 by its size: the OBJ it serves
-    says otherwise, and every file it serves is kept at the catalog's size."""
+    """A copy filed in its item's unit whose item is gone reads as 1.0 by its size:
+    the OBJ it serves says otherwise, and every file it serves is kept at the
+    catalog's size."""
     _written_in(store, "kit", "house")
-    _, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    item, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    run(store.delete_project(item))
     obj = Path(store.version_artifact_dir(vid)) / "model.obj"
     obj.write_text(_obj(1000.0, 2000.0, 3000.0))
     run(store.add_artifact(vid, "obj", str(obj)))
@@ -833,7 +835,7 @@ def test_a_copy_whose_stl_is_lost_is_rerun_at_the_scale_its_obj_shows(store, mon
         rerun = client.post(f"/versions/{vid}/rerun")
 
     assert rerun.status_code == 200
-    assert scales == [1000.0]
+    assert scales == [1.0, 1000.0]
     assert obj.read_text() == _obj(1000.0, 2000.0, 3000.0)
 
 
@@ -2078,3 +2080,97 @@ def test_a_chat_turn_measures_again_at_its_next_build_after_a_measure_fails(stor
         True,
         False,
     )
+
+
+def test_a_copy_an_earlier_rerun_shrank_is_rerun_at_its_item_s_scale(store, monkeypatch):
+    """Rewritten at 1.0 by a rerun before reruns read their scale, its files show
+    1.0; it was copied from its item, so it is rebuilt at the catalog's size."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(1.0, 2.0, 3.0))
+    _sql_bbox(store, vid, (1000.0, 2000.0, 3000.0))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(1000.0, 2000.0, 3000.0)
+
+
+def test_a_copy_filed_in_its_item_s_unit_serving_no_mesh_is_rerun_at_its_item_s_scale(
+    store, monkeypatch
+):
+    """Filed before sizes were kept in millimetres, its size reads as 1.0, and it
+    serves no mesh to say otherwise; it was copied from its item."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    assert payload["bbox"] == pytest.approx([1000.0, 2000.0, 3000.0])
+
+
+def _sql_bbox(store: Store, vid: int, bbox: tuple[float, float, float]) -> None:
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET bbox_json=? WHERE id=?", (json.dumps(list(bbox)), vid))
+    con.commit()
+    con.close()
+
+
+def test_a_copy_that_kept_no_times_is_rerun_at_the_scale_its_files_show(store, monkeypatch):
+    """Its line cannot say which of its versions it copied, so its files decide:
+    built first at its item's scale, then again at theirs."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(1.0, 2.0, 3.0))
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET created_at='9999' WHERE id=?", (vid,))
+    con.commit()
+    con.close()
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1000.0, 1.0])
+
+
+def test_a_fresh_branch_of_a_metres_item_is_rerun_at_its_item_s_scale(store, monkeypatch):
+    _written_in(store, "kit", "house")
+
+    async def go():
+        item = await store.create_project("kit", catalog_item_id="kit")
+        step = await store.add_version(
+            item.id, "s1", _METRES, ok=True, bbox=(3000.0, 3000.0, 1000.0), parameters={"w": 3.0}
+        )
+        branch = await store.branch_project(step.id)
+        return (await store.list_versions(branch.id))[0].id
+
+    seed = run(go())
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{seed}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1000.0])
+
+
+def test_a_version_serving_files_made_at_another_scale_has_its_sizes_filed_again(
+    store, monkeypatch
+):
+    """Built at 1.0 but serving files and sizes made at its item's scale, as a
+    rerun before this release could leave one: rebuilt at 1.0, its sizes are filed
+    again with the files written now."""
+    vid = _built_since(store, _metres_seed(store))
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    stl.write_bytes(_stl(3000.0, 3000.0, 1000.0))
+    run(store.add_artifact(vid, "stl", str(stl)))
+    _sql_bbox(store, vid, (3000.0, 3000.0, 1000.0))
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1.0])
+    assert run(store.get_version(vid)).bbox == (3.0, 3.0, 1.0)

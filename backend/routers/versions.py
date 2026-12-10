@@ -491,19 +491,35 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
     marked = is_unverified_copy(version)
     if units is None and marked:
         raise HTTPException(status_code=409, detail=_UNIT_UNREAD)
-    # Any other version is rebuilt at the scale its served files were made at,
+    # Rebuilt at the scale its code was built at where that can be told, whatever
+    # its files show: a rerun before reruns read their scale rewrote a copy's at
+    # 1.0, and a copy filed before sizes were kept in millimetres reads as 1.0 by
+    # its size. Where it cannot, at the scale its served files were made at,
     # which its meshes show against a rebuild's, or its filed size does where
-    # neither can be read. The first build is at its line's unit where that can
-    # be read, else at 1.0. One serving no files has none to keep, and
-    # one whose line is in millimetres has only the one scale.
-    scale = 1.0 if units is None or not (marked or recorded) else MM_PER_UNIT[units]
-    check = not marked and bool(recorded) and (units is None or scale != 1.0)
+    # neither can be read -- which leaves its files as they are. That first build
+    # is at its line's unit where that can be read, else at 1.0. One serving no
+    # files has none to keep, and one whose line is in millimetres has only the
+    # one scale.
+    known = await built_scale(store, project, version) if project is not None else None
+    if known is not None:
+        scale, check = known, False
+    else:
+        scale = 1.0 if units is None or not (marked or recorded) else MM_PER_UNIT[units]
+        check = not marked and bool(recorded) and (units is None or scale != 1.0)
 
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
     try:
         res, rebuilt = await _rebuilt_in(
             staging / "1", version.code, scale, assembly_turn=bool(version.built_as_assembly)
         )
+        stale = False
+        if res.ok and known is not None and not marked:
+            # Built at the scale its line says, not at the one its files show; they
+            # are measured all the same, since sizes filed beside files made at
+            # another scale are as far off as the files were.
+            served = await store.list_artifacts(version_id)
+            found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
+            stale = found is not None and found != scale
         if res.ok and check:
             served = await store.list_artifacts(version_id)
             found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
@@ -548,9 +564,10 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                 await store.mark_rebuilt(
                     version_id, volume=measured.volume, bbox=measured.bbox, files=written
                 )
-            elif written and scale != 1.0:
+            elif written and (scale != 1.0 or stale):
                 # Filed again as measured: a copy made before sizes were kept in
-                # millimetres holds them in its item's unit.
+                # millimetres holds them in its item's unit, and one whose files
+                # were made at another scale holds sizes made with them.
                 await store.refile_sizes(version_id, volume=measured.volume, bbox=measured.bbox)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
