@@ -25,10 +25,13 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import (
     authoring_units,
+    built_scale,
     is_preview,
     is_unverified,
     is_unverified_copy,
+    read_catalog,
     reject_if_catalog,
+    scale_unread,
 )
 from backend.deps import get_store
 from backend.schemas import VersionOut
@@ -39,6 +42,7 @@ from cadless.exporters import EXPORTERS
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
 from cadless.scoped_store import ScopedStore
+from cadless.store import Project, ScriptVersion
 from cadless.worker import run_code  # monkeypatchable in tests
 
 router = APIRouter(tags=["versions"])
@@ -124,6 +128,8 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
     ]
 
 
+_SCALE_UNREAD = scale_unread("Its parameters were not edited.")
+
 _UNIT_UNREAD = (
     "The unit this copy's catalog item was written in cannot be read: the copy can no "
     "longer be traced to that item, or the catalog cannot be read. It was not run again; "
@@ -183,9 +189,9 @@ def _span(lows: np.ndarray, highs: np.ndarray) -> float:
     return float(sides.max())
 
 
-def _stl_extent(path: str | Path) -> float:
-    """The longest side of the box the binary STL at ``path`` spans, read a block at
-    a time rather than mapped: a rerun of the same version may be writing it over,
+def _stl_box(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest corners of the box the binary STL at ``path`` spans,
+    read a block at a time rather than mapped: a rerun of the same version may be writing it over,
     and a mapped file cut short under its reader takes the process down with it,
     where a read cut short is only a short read."""
     with _opened(path) as fh:
@@ -203,11 +209,11 @@ def _stl_extent(path: str | Path) -> float:
             lows = np.minimum(lows, points.min(axis=0))
             highs = np.maximum(highs, points.max(axis=0))
             count -= len(corners)
-    return _span(lows, highs)
+    return lows, highs
 
 
-def _obj_extent(path: str | Path) -> float:
-    """The longest side of the box the OBJ at ``path``'s vertices span."""
+def _obj_box(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest corners of the box the OBJ at ``path``'s vertices span."""
     lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
     with _opened(path) as fh:
         if os.fstat(fh.fileno()).st_size > _MOST_OBJ_BYTES:
@@ -234,21 +240,33 @@ def _obj_extent(path: str | Path) -> float:
                 break
     if lows[0] == np.inf:
         raise ValueError("it holds no vertices")
-    return _span(lows, highs)
+    return lows, highs
 
 
 #: The meshes a rerun measures, in the order it trusts them: both are written from
 #: the same scaled result, in the same frame.
-_EXTENTS = {"stl": _stl_extent, "obj": _obj_extent}
+_EXTENTS = {"stl": _stl_box, "obj": _obj_box}
 
 
-def _measured(kind: str, path: str | Path) -> float | None:
-    """The extent of the mesh of ``kind`` at ``path``, or ``None``, logged, where it
-    cannot be read."""
+def _measured(kind: str, paths: Sequence[str | Path]) -> float | None:
+    """The extent of the meshes of ``kind`` at ``paths`` together, or ``None`` where
+    there are none, or, logged, where one cannot be read. Together because the
+    pieces of a model in several are written in its one frame, so the box around
+    them all is the model's, where any one piece's is only that piece's."""
+    lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
+    for path in paths:
+        try:
+            low, high = _EXTENTS[kind](path)
+        except (OSError, ValueError) as exc:
+            logger.warning("could not measure the %s at %s: %s", kind.upper(), path, exc)
+            return None
+        lows, highs = np.minimum(lows, low), np.maximum(highs, high)
+    if not paths:
+        return None
     try:
-        return _EXTENTS[kind](path)
-    except (OSError, ValueError) as exc:
-        logger.warning("a rerun could not measure the %s at %s: %s", kind.upper(), path, exc)
+        return _span(lows, highs)
+    except ValueError as exc:
+        logger.warning("could not measure the %ss at %s: %s", kind.upper(), paths, exc)
         return None
 
 
@@ -265,7 +283,7 @@ def _scale_of(was: float, now: float, scale: float) -> float | None:
         None,
     )
     if fits is None:
-        logger.warning("a rerun's files are at %.4g, which is no unit's scale", found)
+        logger.warning("files measured at %.4g, which is no unit's scale", found)
     return fits
 
 
@@ -279,7 +297,8 @@ def _served_scale(
     just rebuilt at ``scale``: one of the units' scales, or ``None`` where no unit's
     scale fits or nothing can be measured, each logged.
 
-    The first mesh measured on both sides decides. Where none is, the size ``filed``
+    The first kind of mesh measured on both sides decides, every file of that
+    kind on each side measured together. Where none is, the size ``filed``
     for the version stands in for the served one: a rerun is how a lost file is
     written again, and refusing for want of the very file it would restore would
     leave the version unable to get it back. That size is in the frame its files
@@ -289,27 +308,127 @@ def _served_scale(
     refiling, which reads as made at its item's scale and is written back to it."""
     now_size = None
     for kind in _EXTENTS:
-        now = rebuilt.get(kind)
-        now_here = _measured(kind, now[0]) if now else None
+        now_here = _measured(kind, rebuilt.get(kind, ()))
         if now_here is None:
             continue
         now_size = now_size if now_size is not None else now_here
-        was = next((a.path for a in served if a.kind == kind), None)
-        was_here = _measured(kind, was) if was is not None else None
+        was_here = _measured(kind, [a.path for a in served if a.kind == kind])
         if was_here is not None:
             return _scale_of(was_here, now_here, scale)
     if now_size is None:
-        logger.warning("a rerun rebuilt no mesh it could measure")
+        logger.warning("a rebuild made no mesh that could be measured")
         return None
     if not filed:
-        logger.warning("a rerun has neither a mesh it serves nor a filed size to go by")
+        logger.warning("neither a mesh served nor a filed size to measure a rebuild against")
         return None
     return _scale_of(max(filed), now_size, scale)
 
 
-async def _rebuilt_in(staging: Path, code: str, scale: float) -> tuple[Any, dict[str, list[Path]]]:
+async def _built_in(
+    staging: Path, code: str, scale: float, *, assembly_turn: bool = False
+) -> tuple[Any, dict[str, list[Path]]]:
+    """Run ``code`` at ``scale`` into ``staging``, made here: the result, and each
+    kind's files, none where the run failed. ``assembly_turn`` gives it the time an
+    assembly's build is given."""
+    staging.mkdir(parents=True)
+    res = await run_in_threadpool(
+        run_code,
+        code,
+        export_dir=str(staging),
+        export_scale=scale,
+        assembly_turn=assembly_turn,
+    )
+    if not res.ok:
+        return res, {}
+    return res, {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
+
+
+class ScaleUnmeasured(Exception):
+    """The build of a version's own code made to measure the scale its files were
+    made at failed: that says nothing of its unit, so it is not refused as one
+    whose scale cannot be told."""
+
+
+async def scale_to_build(
+    store: ScopedStore, project: Project, version: ScriptVersion
+) -> float | None:
+    """The scale an edit of ``version``'s script is built at, or ``None`` where it
+    cannot be told.
+
+    As :func:`built_scale` tells it. Where nothing recorded it and its line cannot
+    tell it, it is built as its files show against a build of its own code at 1.0:
+    its meshes, a model in pieces measured whole, or its filed size where none can
+    be read. Not a version marked unverified, whose files may be a package's rather
+    than made from its code, and whose mark does not say its code is its item's: a
+    model built since in a copy that kept no times is marked as well, and its
+    item's unit could build it a thousand times over. Nor one holding neither a
+    mesh nor a size: both are refused before anything is built.
+
+    A scale found that way is recorded, so it is measured once, unless the catalog
+    ledger cannot be read: the line may then reach an item that would tell it once
+    the ledger can be, and a record is never replaced. A recorded scale no unit has
+    is not overruled. Raises :class:`ScaleUnmeasured` where the build fails.
+    """
+    known = await built_scale(store, project, version)
+    if known is not None or version.export_scale is not None or not version.code:
+        return known
+    # Read here and held, and the line asked again with it: whether a scale found
+    # may be recorded turns on the ledger, which the walk above may have met
+    # unreadable a moment ago.
+    catalog = await read_catalog(store)
+    if catalog is not None:
+        known = await built_scale(store, project, version, catalog=catalog)
+        if known is not None:
+            return known
+    if is_unverified_copy(version):
+        logger.warning("version %d's scale cannot be told: it is marked unverified", version.id)
+        return None
+    served = await store.list_artifacts(version.id)
+    if not version.bbox and not any(a.kind in _EXTENTS for a in served):
+        logger.warning(
+            "version %d's scale cannot be measured: it holds no mesh or size", version.id
+        )
+        return None
+    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
+    try:
+        # As long as an edit of it is given: a measure cut short refuses the edit.
+        res, rebuilt = await _built_in(
+            staging, version.code, 1.0, assembly_turn=bool(version.built_as_assembly)
+        )
+        if not res.ok:
+            logger.warning(
+                "version %d's scale cannot be measured: its code did not build: %s",
+                version.id,
+                res.error,
+            )
+            raise ScaleUnmeasured(
+                "This version's scale is measured from a build of its own code, and "
+                "that build failed, so nothing was built from it."
+            )
+        found = await run_in_threadpool(_served_scale, served, rebuilt, 1.0, version.bbox)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    if found is None:
+        return None
+    if catalog is None:
+        logger.warning(
+            "version %d's scale, measured from its files, is %g; not recorded while the "
+            "catalog ledger cannot be read",
+            version.id,
+            found,
+        )
+    else:
+        await store.set_version_scale(version.id, found)
+        logger.info("version %d's scale, measured from its files, is %g", version.id, found)
+    return found
+
+
+async def _rebuilt_in(
+    staging: Path, code: str, scale: float, *, assembly_turn: bool = False
+) -> tuple[Any, dict[str, list[Path]]]:
     """Run ``code`` at ``scale`` into ``staging``: the result, and each kind's files.
-    Raises a 409 where the model rebuilds in several pieces.
+    Raises a 409 where the model rebuilds in several pieces. ``assembly_turn`` is
+    as :func:`_built_in` takes it.
 
     Never the version's own directory. The export step clears a kind's earlier
     files before writing that kind, so a rebuild landing there deletes what the
@@ -317,11 +436,7 @@ async def _rebuilt_in(staging: Path, code: str, scale: float) -> tuple[Any, dict
     pieces than the rows recorded, every one of those rows is left pointing at a
     file that is gone while the response still reads ok.
     """
-    staging.mkdir(parents=True)
-    res = await run_in_threadpool(run_code, code, export_dir=str(staging), export_scale=scale)
-    if not res.ok:
-        return res, {}
-    rebuilt = {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
+    res, rebuilt = await _built_in(staging, code, scale, assembly_turn=assembly_turn)
     if any(len(paths) > 1 for paths in rebuilt.values()):
         # The row count before the run cannot see this one. A version built
         # before a build could hold several files of a kind has exactly one row
@@ -364,13 +479,13 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         )
 
     # A copy's files are the catalog's, made from a script written in its item's
-    # unit; a version built since in the same project may be made at 1.0. Rebuilt
-    # at the other scale, a model in metres comes back a thousand times smaller
-    # or larger than the files it serves. A marked copy holds only the catalog's:
-    # it is rebuilt at its item's scale, and not at all where that unit cannot be
-    # read, rather than at a guess. Said as lasting, since it mostly is: an item
-    # removed or imported again leaves its copies pointing at a row that never
-    # comes back.
+    # unit; a version built since in the same project may be made at 1.0.
+    # Rebuilt at the other scale, a model in metres comes back a thousand times
+    # smaller or larger than the files it serves. A marked copy is taken to hold
+    # only the catalog's: it is rebuilt at its item's scale, and not at all
+    # where that unit cannot be read, rather than at a guess. Said as lasting,
+    # since it mostly is: an item removed or imported again leaves its copies
+    # pointing at a row that never comes back.
     project = await store.get_project(version.project_id)
     units = await authoring_units(store, project) if project is not None else None
     marked = is_unverified_copy(version)
@@ -386,13 +501,20 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
 
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
     try:
-        res, rebuilt = await _rebuilt_in(staging / "1", version.code, scale)
+        res, rebuilt = await _rebuilt_in(
+            staging / "1", version.code, scale, assembly_turn=bool(version.built_as_assembly)
+        )
         if res.ok and check:
             served = await store.list_artifacts(version_id)
             found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
             if found is not None and found != scale:
                 scale = found
-                res, rebuilt = await _rebuilt_in(staging / "2", version.code, scale)
+                res, rebuilt = await _rebuilt_in(
+                    staging / "2",
+                    version.code,
+                    scale,
+                    assembly_turn=bool(version.built_as_assembly),
+                )
                 if res.ok:
                     found = await run_in_threadpool(
                         _served_scale, served, rebuilt, scale, version.bbox
@@ -462,6 +584,16 @@ async def reparametrize_version(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     merged = {**version.parameters, **body.params}
+    # The edited script is the version's with other numbers, in the same unit,
+    # so it is built at the scale the version's files were made at: a script
+    # copied from an item written in metres is still in metres.
+    project = await store.get_project(version.project_id)
+    try:
+        scale = await scale_to_build(store, project, version) if project is not None else None
+    except ScaleUnmeasured as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if scale is None:
+        raise HTTPException(status_code=409, detail=_SCALE_UNREAD)
     # Judged as the chat judges the same edit: a model built as an assembly is
     # held to every check against the printer saved now, any other to the parts
     # checks alone.
@@ -471,17 +603,24 @@ async def reparametrize_version(
     try:
         # Motion only: a guide is read in the chat, and this edit has no turn.
         rb = await run_in_threadpool(
-            rebuild, new_code, export_dir=str(staging), assembly=spec, describe=False
+            rebuild,
+            new_code,
+            export_dir=str(staging),
+            assembly=spec,
+            describe=False,
+            export_scale=scale,
         )
         res = rb.result
+        # A build measures in the script's unit, and a version keeps millimetres.
+        measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(scale)
         new_version = await store.add_version(
             version.project_id,
             version.prompt,
             new_code,
             rb.ok,
             rb.error,
-            res.volume,
-            res.bbox,
+            measured.volume,
+            measured.bbox,
             parameters=merged,
             parent_version_id=version.id,
             # Re-parametrising rebuilds the same model with different numbers, so
@@ -491,6 +630,7 @@ async def reparametrize_version(
             # the panel route reaching the same store method.
             built_as_assembly=version.built_as_assembly,
             parts=res.parts,
+            export_scale=scale,
         )
         if rb.ok:
             await artifact_io.copy_and_register(store, new_version.id, staging)

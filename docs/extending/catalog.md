@@ -98,6 +98,22 @@ before items were filed in millimetres, or from an item whose ledger entry
 predates content hashing, still carries the item's own units until it is
 re-run, and converting it before then would make it a thousand times too small.
 
+A step's script is in those units too, so each version records the scale its
+files were made at, the loader recording each step's, and an edit of its code —
+new parameters, a chat turn's edit, a refinement — is built at that scale again.
+A version filed before the record began was built at 1.0, unless it is a catalog
+item's own, which the loader filed at its domain's scale, or a copy or a branch
+wrote it. A copy keeps the time of each version it copies, so a copied version
+is followed back to the one row of that time in its source, as far as the item,
+whose steps are at its unit's scale, or the copy it was built in; a branch's
+seed is followed back to the version it was branched from. That line is read
+while it is there: at start-up for every version with no scale recorded, and as
+a copy or a branch is made for what it copies, unless the ledger cannot be read
+then or neither it nor the database names any item. Where it cannot tell the
+scale, the version's own files tell it, as a rerun reads them, unless it is
+marked unverified; where they cannot, the edit is refused rather than built a
+thousand times too large or too small.
+
 `source.json` also carries `derived_from` when the project it was written from
 is a copy of something fetched from a listing: the `catalog_id`, `version_id`
 and `digest` of the listing the line began at, and `unchanged` where the copy

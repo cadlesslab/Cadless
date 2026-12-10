@@ -387,6 +387,20 @@ def test_refile_sizes_refuses_another_owners_version(two_owners):
     assert (after.volume, after.bbox) == (before.volume, before.bbox)
 
 
+def test_set_version_scale_refuses_another_owners_version(two_owners):
+    from cadless.identity import Principal
+    from cadless.scoped_store import ScopedStore
+
+    s, _a, b, _ = two_owners
+    as_a = ScopedStore(s, Principal(A))
+
+    async def go():
+        recorded = await as_a.set_version_scale(b.version_id, 1000.0)
+        return recorded, (await s.get_version(b.version_id, owner=B)).export_scale
+
+    assert run(go()) == (False, None)
+
+
 def test_set_current_version_refuses_another_owners_project(two_owners):
     s, _a, b, _ = two_owners
 

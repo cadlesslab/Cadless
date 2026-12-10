@@ -237,8 +237,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    reports its own, because a constant in the script measures one feature rather
    than the whole model. That size is stated only where the project's scripts
    are written in millimetres: a copy or branch of a catalog item authored in
-   another unit keeps a recorded size that a build of its script does not
-   measure in the same unit.
+   another unit may keep a size an earlier release filed in that unit, which
+   cannot be read as millimetres.
    What the assembly framing says differs by round, and deliberately: a fresh
    run is entitled to
    decide the split, so it carries the whole brief — how few parts, along which
@@ -336,11 +336,11 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    Everything else that succeeds is stored as a project version whose source
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
-   order of a set of shapes). A marked copy re-runs at its item's scale and any
-   other version at the scale its files show, or it is refused. The exception to
-   a plain re-run of a version's own code is a version in several pieces, or one
-   that turns out to rebuild into them: a single file per kind matches none of
-   the pieces recorded, and choosing between filing it as one more piece and
+   order of a set of shapes). Edits build at the version's scale; a marked copy
+   re-runs at its item's, others at their files', or are refused. The exception
+   to a plain re-run of a version's own code is a version in several pieces, or
+   one that turns out to rebuild into them: a single file per kind matches none
+   of the pieces recorded, and choosing between filing it as one more piece and
    leaving every recorded piece stale would be inventing a contract rather than
    reading one. The second case is knowable only after rebuilding — a version
    recorded before a build could hold several files of a kind has one row per
@@ -584,13 +584,13 @@ catalog content read-only.
   authored in metres being scaled to them at export; a stored solid's meshes are
   cut at its own units, so one authored in metres is a thousand times short
   until whatever serves it scales it. The measure tool converts a length
-  measured in the scene before labelling it in millimetres. A version's size and
-  volume are filed in millimetres too: a catalog item records them in its
-  domain's authoring units, the loader converts them as it files each step, and
-  an item filed unconverted by an earlier engine is converted where it is. A
-  copy made of one before then keeps its filed unit until it is re-run; an item
-  whose ledger entry predates content hashing keeps its own. A build that writes
-  a version's back into an item converts them to authoring units again
+  measured in the scene before labelling it in millimetres. A version files its
+  size and volume in millimetres and records the scale its files were made at;
+  an edit is built at it, else its line's, else its files', or refused. The
+  loader converts an item's sizes from its domain's units, in place where an
+  earlier engine filed them unconverted; an item whose ledger entry predates
+  content hashing, any copy of it, and a copy made before then keep the item's
+  unit until re-run. Writing a version's back into an item converts them again
   (`StepGeometry.in_authoring_units`). The grid and axes size from the model.
 - `docs/pipeline.md` is the detailed source for repair, progress, thread, and
   process sequencing; this document intentionally does not duplicate it.

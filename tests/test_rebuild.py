@@ -167,6 +167,20 @@ def test_a_rebuild_of_an_assembly_into_one_part_too_big_for_the_bed_is_refused(m
     assert "one part" in rb.assembly["failures"][0]
 
 
+def test_a_rebuild_in_metres_is_held_to_the_bed_in_millimetres(monkeypatch):
+    # Measured in the script's metres, 0.3 by 0.25 by 0.018 is 300 mm across: past
+    # the bed once read at the scale the rebuild was made at.
+    _stub_run_code(
+        monkeypatch,
+        ExecResult(ok=True, volume=0.002, bbox=(0.3, 0.25, 0.018), part_count=1, assembly=None),
+    )
+
+    rb = rebuild("code", assembly=SPEC, export_scale=1000.0)
+
+    assert rb.ok is False
+    assert "one part" in rb.assembly["failures"][0]
+
+
 def test_a_build_that_failed_is_reported_as_it_failed(monkeypatch):
     _stub_run_code(monkeypatch, ExecResult(ok=False, error="NameError: x"))
 

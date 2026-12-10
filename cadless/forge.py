@@ -117,6 +117,8 @@ async def persist_losers(
             parameters=cand.parameters,
             parent_version_id=parent_version_id,
             candidate_of_version_id=winner_version_id,
+            # A fresh model, raced as the engine builds one: in millimetres.
+            export_scale=1.0,
             # A loser was raced under the same spec as the winner. It is not current,
             # but it is promotable, and a promoted row whose flag contradicts its
             # geometry would land the project back on a model that looks single.
