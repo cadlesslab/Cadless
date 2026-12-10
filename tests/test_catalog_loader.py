@@ -1495,24 +1495,24 @@ def test_catalogue_sizes_are_set_only_on_a_catalogue_project_with_a_version_for_
     assert item_bbox == pytest.approx((12400.0, 8400.0, 6900.0))
 
 
-def test_a_load_that_fails_after_the_row_is_made_leaves_no_row(tmp_path):
-    """A row left marked as a catalog item with no entry beside it is skipped by
-    every later load, so the item stayed empty until somebody reloaded it.
-
-    The failure here is a real one: ``params`` holding a set is a literal the
-    params block reads, and one the version's record cannot be written with.
-    """
+def test_a_step_a_version_cannot_record_is_refused_before_the_row_is_made(tmp_path):
+    """``params`` holding a set is a literal the params block reads and one a
+    version's record cannot be written with. Passed, it failed the load after the
+    row was made, naming nothing; no check a load from a directory runs reads the
+    code, so the loader reads this itself."""
     led = Ledger(tmp_path / "ledger.json")
     house = _write_house(tmp_path / "cat", "h1", 2)
-    (house / "steps" / "02.py").write_text("params = {'holes': {1, 2}}\nresult = 2\n")
+    (house / "steps" / "01.py").write_text("params = {'holes': {1, 2}}\nresult = 1\n")
 
     async def go():
         s = _store(tmp_path)
         await s.init()
-        with pytest.raises(TypeError):
+        with pytest.raises(
+            ValueError, match=r"^h1: steps/01\.py: `params` entry 'holes' holds a set"
+        ):
             await load_house(s, led, house)
         left = await s.project_id_for_catalog_item("h1"), await s.list_projects()
-        (house / "steps" / "02.py").write_text("result = 2\n")
+        (house / "steps" / "01.py").write_text("result = 1\n")
         pid = await load_house(s, led, house)
         return left, pid, await s.list_versions(pid) if pid else []
 
@@ -1523,7 +1523,30 @@ def test_a_load_that_fails_after_the_row_is_made_leaves_no_row(tmp_path):
     assert led.get("h1") is not None
 
 
-@pytest.mark.parametrize("call", ["add_artifact", "add_message", "set_current_version"])
+def test_a_changed_item_whose_step_cannot_be_recorded_leaves_the_loaded_copy(tmp_path):
+    """Refused before the loaded copy is cleared for its replacement, which would
+    otherwise leave the item with neither."""
+    led = Ledger(tmp_path / "ledger.json")
+    house = _write_house(tmp_path / "cat", "h1", 2)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        loaded = await load_house(s, led, house)
+        (house / "steps" / "02.py").write_text("params = {'holes': {1, 2}}\nresult = 2\n")
+        with pytest.raises(ValueError, match="holds a set"):
+            await load_house(s, led, house)
+        return loaded, await s.project_id_for_catalog_item("h1"), await s.list_versions(loaded)
+
+    loaded, after, versions = run(go())
+
+    assert loaded is not None and after == loaded
+    assert len(versions) == 2
+
+
+@pytest.mark.parametrize(
+    "call", ["add_version", "add_artifact", "add_message", "set_current_version"]
+)
 def test_a_store_write_that_fails_part_way_takes_the_row_back_out(tmp_path, monkeypatch, call):
     led = Ledger(tmp_path / "ledger.json")
     house = _write_house(tmp_path / "cat", "h1", 2)

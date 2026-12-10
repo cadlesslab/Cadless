@@ -33,7 +33,7 @@ from cadless.catalog.manifest import (
     step_code_path,
     thumbnail_path,
 )
-from cadless.params import extract_params
+from cadless.params import extract_params, unrecordable
 from cadless.scoped_store import AnyStore, system_view
 from cadless.store import Store
 
@@ -221,6 +221,15 @@ async def load_house(
                 )
             return None
         reload = True  # content changed on disk: refresh the loaded copy
+    # Every step is read, and its params held to what a version records, before
+    # anything is written or the loaded copy is cleared for this one: a step
+    # refused part-way would leave an item with neither. No check a load from a
+    # directory runs reads the code, so this one does.
+    codes = [await asyncio.to_thread(_read_step_code, item, step) for step in manifest.steps]
+    for step, code in zip(manifest.steps, codes, strict=True):
+        unrecorded = unrecordable(extract_params(code))
+        if unrecorded is not None:
+            raise ValueError(f"{manifest.id}: {step.code}: {unrecorded}")
     if reload and loaded_as is not None:
         await clear_house(store, ledger, manifest.id)
     if content_hash is None:
@@ -242,8 +251,7 @@ async def load_house(
         session = await store.get_or_create_session(project.id)
         parent: int | None = None
         last_vid: int | None = None
-        for step, (volume, bbox) in zip(manifest.steps, filed_geometry, strict=True):
-            code = await asyncio.to_thread(_read_step_code, item, step)
+        for step, code, (volume, bbox) in zip(manifest.steps, codes, filed_geometry, strict=True):
             # Surface the script's editable ``params`` block the same way
             # the live generation path does, so catalog items are parametric in the UI.
             version = await store.add_version(
