@@ -979,6 +979,23 @@
       "refused": true
     },
     {
+      "name": "refused-toolchain-not-in-form-py3.13",
+      "python": "3.13",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
+      "refused": true
+    },
+    {
       "name": "refused-name-not-declared-py3.13",
       "python": "3.13",
       "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
@@ -1235,6 +1252,23 @@
       "refused": true
     },
     {
+      "name": "refused-toolchain-not-in-form-py3.12",
+      "python": "3.12",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
+      "refused": true
+    },
+    {
       "name": "refused-name-not-declared-py3.12",
       "python": "3.12",
       "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
@@ -1488,6 +1522,23 @@
         "label": "str"
       },
       "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "refused": true
+    },
+    {
+      "name": "refused-toolchain-not-in-form-py3.14",
+      "python": "3.14",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
       "refused": true
     },
     {

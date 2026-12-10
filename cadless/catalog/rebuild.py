@@ -27,7 +27,7 @@ from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
-from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
+from cadless.item_key import ItemKeyError, leaf_key
 from cadless.param_types import literal_types
 from cadless.params import extract_params
 
@@ -198,7 +198,7 @@ def rebuild_steps(
     rebuilt: list[RebuiltStep] = []
     # By a digest of the code rather than the code, which would keep every
     # step's code held to the end.
-    keys: dict[str, tuple[str | None, str | None]] = {}
+    keys: dict[tuple[str, str | None], tuple[str | None, str | None]] = {}
     kept_bytes = kept_files = 0
     for index, code in enumerate(codes, start=1):
         encoded = code.encode("utf-8")
@@ -262,10 +262,11 @@ def rebuild_steps(
                 f"{MOST_KEPT_BYTES} bytes",
                 too_large=True,
             )
-        digest = hashlib.sha256(encoded).hexdigest()
-        if digest not in keys:
-            keys[digest] = _key(code)
-        key, unkeyed = keys[digest]
+        # Per toolchain as well: one script built on two toolchains is two leaves.
+        held = (hashlib.sha256(encoded).hexdigest(), res.toolchain)
+        if held not in keys:
+            keys[held] = _key(code, res.toolchain)
+        key, unkeyed = keys[held]
         rebuilt.append(
             RebuiltStep(
                 index=index,
@@ -331,21 +332,26 @@ def _told(error: str | None, settings: Settings) -> str:
     return text
 
 
-def _key(code: str) -> tuple[str | None, str | None]:
-    """The step's leaf key, or ``None`` and the reason the key library gives.
+def _key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
+    """The step's leaf key on ``toolchain``, or ``None`` and the reason it has none.
 
     A package of this format declares no param types, so each is typed as its
     literal is written. That is what the code runs with, since nothing here
     overrides a value, so the key names the solid that was rebuilt.
 
-    The toolchain named is this process's, where the key wants the one the leaf
-    was built on, the worker's.
+    ``toolchain`` is the one the worker says it built the step on: this
+    process's would name the worker's only where both are built from one tree.
+    A worker that names none, or could not name one, leaves the step unkeyed
+    rather than keyed on a guess.
     """
+    if toolchain is None:
+        return None, (
+            "the build worker did not name, in the form the key library writes, "
+            "the toolchain it built this step on"
+        )
     try:
         params = extract_params(code)
         types = literal_types(params)
-        # TECH-DEBT: the key names this process's toolchain, not the worker's the
-        # leaf was built on / key with the toolchain the worker reports with its build
-        return leaf_key(code, params, types, toolchain_identity(helpers_called(code))), None
+        return leaf_key(code, params, types, toolchain), None
     except ItemKeyError as error:
         return None, str(error)
