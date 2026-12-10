@@ -200,7 +200,8 @@ succeeded names the toolchain the worker built on, `toolchain_identity` of the
 script's helpers computed there, read only in the form that function writes: an
 import keys each rebuilt step with it, and a version's solid is stored only
 where it is the toolchain the solid store keys with, which `POST /toolchain`
-names. The worker forces `worker_url=""` for its own runs, so it can never
+names; each is taken only where it is the API's own toolchain for the
+script. The worker forces `worker_url=""` for its own runs, so it can never
 delegate to itself.
 
 The worker is never sent the run directory. `run_code` makes a fresh directory

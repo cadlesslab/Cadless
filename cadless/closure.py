@@ -289,8 +289,9 @@ class _Walk:
             key = self.keys.get(keyed_by)
             if key is None:
                 key = self.keys[keyed_by] = self.key_of(item.recipe, params, types)[0]
-        # The store's, where the worker names no toolchain to key with: the
-        # closure is then unavailable, which no leaf of it is to blame for.
+        # The store's, where the worker names no toolchain to key with, or another
+        # than this API's: the closure is then unavailable, which no leaf of it is
+        # to blame for.
         except SolidRefused:
             raise
         # A params literal a recipe cannot hold -- a list for a name -- raises
@@ -391,9 +392,10 @@ async def build_closure(
     storing has not begun by then is named, and the next build of it stores it.
 
     An entry that cannot be read is built again. With no worker, or one that
-    names no toolchain to key the leaves with, the closure is unavailable; with
-    more bytes of stored solids to send than a measurement may, or a request
-    larger than the worker reads, it is refused; either before anything is sent.
+    names no toolchain to key the leaves with, or another than this API's, the
+    closure is unavailable; with more bytes of stored solids to send than a
+    measurement may, or a request larger than the worker reads, it is refused;
+    either before anything is sent.
 
     Raises :class:`ClosureRefused` where the closure cannot be built as given,
     before anything is read or sent.
@@ -402,14 +404,17 @@ async def build_closure(
     wall = cfg.exec_timeout_secs if timeout is None else timeout
     deadline = time.monotonic() + wall
     # A toolchain is read once for each set of helpers, and only for this
-    # closure: reading one hashes the engine's files.
-    key_of = partial(solids.key_of, toolchains={})
+    # closure, to key its leaves and to store them: reading one asks the worker
+    # and hashes the engine's files.
+    toolchains: dict[frozenset[str], str] = {}
+    key_of = partial(solids.key_of, toolchains=toolchains)
     try:
         resolved = await asyncio.to_thread(resolve, items, root, key_of, deadline=deadline)
     except TimeoutError as ran_out:
         return ExecResult(ok=False, timed_out=True, error=str(ran_out))
     except SolidRefused as unkeyed:
-        # The worker named no toolchain to key the leaves with.
+        # The worker named no toolchain to key the leaves with, or another than
+        # this API's.
         return ExecResult(
             ok=False, unavailable=True, error=f"the closure cannot be keyed: {unkeyed}"
         )
@@ -477,7 +482,12 @@ async def build_closure(
                 entries.append(_entry(leaf.key, False, None, said))
             else:
                 measured, error = await _stored(
-                    store, solids, out / leaf_file(n), leaf, reported[n].get("toolchain")
+                    store,
+                    solids,
+                    out / leaf_file(n),
+                    leaf,
+                    reported[n].get("toolchain"),
+                    toolchains,
                 )
                 entries.append(_entry(leaf.key, False, measured, error))
     finally:
@@ -520,10 +530,16 @@ def _entry(key: str, hit: bool, measured: Measured | None, error: str | None) ->
 
 
 async def _stored(
-    store: Store, solids: SolidStore, built: Path, leaf: ResolvedLeaf, built_on: str | None
+    store: Store,
+    solids: SolidStore,
+    built: Path,
+    leaf: ResolvedLeaf,
+    built_on: str | None,
+    toolchains: dict[frozenset[str], str],
 ) -> tuple[Measured | None, str | None]:
     """Store the leaf the worker built at ``built``, on the toolchain ``built_on`` its report
-    names: what was measured of it, or why it was not."""
+    names: what was measured of it, or why it was not. ``toolchains`` is the closure's, the
+    one its leaves were keyed with."""
     try:
         alone = await asyncio.to_thread(_set_apart, built)
     except OSError as failed:
@@ -540,6 +556,7 @@ async def _stored(
             params=leaf.params,
             types=leaf.types,
             built_on=built_on,
+            toolchains=toolchains,
         )
     except (ItemKeyError, SolidRefused) as refused:
         # Quoted: a refusal can repeat what the worker said.

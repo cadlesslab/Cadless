@@ -457,8 +457,8 @@ catalog content read-only.
   body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused unparsed. A closure's
   leaf the store lacks goes as a recipe, gated by `validate_recipe`, built one
   child at a time on the closure's clock, and comes back through staging as
-  `leaf_<n>.brep`. `/toolchain` names, building nothing, the toolchain the store
-  keys with and a stored solid's build must name. Their 404 reads as no worker.
+  `leaf_<n>.brep`. `/toolchain` names the toolchain a solid is keyed with where
+  it is the API's own, and its build must name. Their 404 reads as no worker.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so

@@ -23,12 +23,12 @@ def _settings(**changes) -> Settings:
     return Settings(worker_url="http://worker:9000", **changes)
 
 
-# A toolchain the worker could report, other than this process's own: another
-# runtime, as a worker built from another tree has. Not another Python, which the
-# key library refuses to key on this one.
-WORKER = re.sub(
-    r"runtime=[0-9a-f]+", "runtime=" + "1" * 64, toolchain_identity(helpers_called(BOX))
-)
+#: The toolchain this process builds BOX on, which a worker of its tree names.
+OWN = toolchain_identity(helpers_called(BOX))
+# A toolchain a worker could report other than this process's own: another runtime,
+# as a worker built from another tree, or one that lies, would name. Not another
+# Python, which the key library refuses to key on this one.
+WORKER = re.sub(r"runtime=[0-9a-f]+", "runtime=" + "1" * 64, OWN)
 
 
 class _Builder:
@@ -53,7 +53,7 @@ class _Builder:
         res = (
             self.results.pop(0)
             if self.results
-            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=WORKER)
+            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=OWN)
         )
         return Rebuild(res, res.ok, res.error, None, None)
 
@@ -378,12 +378,24 @@ def test_volume_box_and_part_names_are_the_rebuild_s(tmp_path):
 
 
 def test_a_step_is_keyed_with_each_param_typed_as_its_literal_is_written(tmp_path):
-    # The worker's toolchain is not this process's, so keying with this one would show.
-    assert WORKER != toolchain_identity(helpers_called(BOX))
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
-    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, WORKER)
+    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, OWN)
     assert (step.key, step.unkeyed) == (expected, None)
+
+
+def test_a_step_whose_worker_names_another_toolchain_is_rebuilt_unkeyed(tmp_path):
+    """A worker's word is taken only where it names the toolchain this API builds the
+    step on: another is left unkeyed, so no worker chooses the key a step is filed under."""
+    built = ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=WORKER)
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=[built])
+    )
+
+    assert step.key is None
+    assert step.unkeyed.endswith("another toolchain than this API's: runtime differs")
+    assert step.files
 
 
 def test_a_step_whose_worker_names_no_toolchain_is_rebuilt_unkeyed(tmp_path):
@@ -398,22 +410,34 @@ def test_a_step_whose_worker_names_no_toolchain_is_rebuilt_unkeyed(tmp_path):
     assert step.files
 
 
-def test_one_script_rebuilt_on_two_toolchains_is_keyed_for_each(tmp_path):
-    other = WORKER.replace("runtime=" + "1" * 64, "runtime=" + "2" * 64)
+def test_a_step_calling_a_helper_is_ruled_on_the_toolchain_for_its_helpers(tmp_path):
+    # The worker names the toolchain for the helpers the step calls, so this
+    # process's own is the one for the same helpers, not for none.
+    joined = 'params = {"x": 50.0}\na, b = split_and_join(part, plane, axis, params["x"])\n'
+    own = toolchain_identity(helpers_called(joined))
+    built = ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=own)
+
+    (step,) = rebuild_steps(
+        [joined], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=[built])
+    )
+
+    assert (step.key, step.unkeyed) == (leaf_key(joined, {"x": 50.0}, {"x": "float"}, own), None)
+
+
+def test_one_script_rebuilt_on_two_toolchains_is_ruled_on_each(tmp_path):
+    # Each step is ruled on its own toolchain: the key one step got is not reused
+    # for the same script built on another.
     results = [
         ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=toolchain)
-        for toolchain in (WORKER, other)
+        for toolchain in (OWN, WORKER)
     ]
 
     first, second = rebuild_steps(
         [BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=results)
     )
 
-    params, types = {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}
-    assert (first.key, second.key) == (
-        leaf_key(BOX, params, types, WORKER),
-        leaf_key(BOX, params, types, other),
-    )
+    assert first.key == leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, OWN)
+    assert (second.key, "another toolchain" in (second.unkeyed or "")) == (None, True)
 
 
 @pytest.mark.parametrize(

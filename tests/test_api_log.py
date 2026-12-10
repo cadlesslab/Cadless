@@ -72,7 +72,7 @@ async def go():
         built = alone.parent / "leaf.brep"
         built.write_bytes(b"a solid")
         leaf = closure.ResolvedLeaf("the-leaf-key", "leaf", "result = 1", {}, {})
-        await closure._stored(None, None, built, leaf, None)
+        await closure._stored(None, None, built, leaf, None, {})
 
 
 asyncio.run(go())

@@ -27,9 +27,10 @@ from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
-from cadless.item_key import ItemKeyError, leaf_key
+from cadless.item_key import ItemKeyError, helpers_called, leaf_key
 from cadless.param_types import literal_types
 from cadless.params import extract_params
+from cadless.worker import ToolchainUnnamed, accepted_toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -339,10 +340,11 @@ def _key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
     literal is written. That is what the code runs with, since nothing here
     overrides a value, so the key names the solid that was rebuilt.
 
-    ``toolchain`` is the one the worker says it built the step on: this
-    process's would name the worker's only where both are built from one tree.
-    A worker that names none, or could not name one, leaves the step unkeyed
-    rather than keyed on a guess.
+    ``toolchain`` is the one the worker says it built the step on, taken only
+    where it is the one this process builds the step on: another, whether from a
+    worker of another tree or one that lies, would let the worker choose the key.
+    A worker that names none, or could not name one, or names another, leaves the
+    step unkeyed rather than keyed on its word.
     """
     if toolchain is None:
         return None, (
@@ -352,6 +354,7 @@ def _key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
     try:
         params = extract_params(code)
         types = literal_types(params)
+        accepted_toolchain(toolchain, helpers_called(code))
         return leaf_key(code, params, types, toolchain), None
-    except ItemKeyError as error:
+    except (ItemKeyError, ToolchainUnnamed) as error:
         return None, str(error)

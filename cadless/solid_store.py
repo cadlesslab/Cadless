@@ -8,8 +8,9 @@ exported from it and its record; the database's rows index it.
 
 - **The key is computed here, never taken.** The store keys the recipe and its
   typed params with the toolchain :attr:`SolidStore.toolchain` names for its
-  helpers -- the worker's, asked of it, where one builds -- so no caller chooses
-  the key a solid is filed under (ADR-0011 rule 2); what a build says it ran on
+  helpers -- the worker's, asked of it, where one builds, and only where it is
+  this process's own -- so neither a caller nor a worker chooses the key a solid
+  is filed under (ADR-0011 rule 2); what a build says it ran on
   is only checked against that toolchain, and the bytes filed are still the
   caller's. A recipe the key library refuses is not stored.
 - **The first write wins.** An entry is written whole and flushed under
@@ -80,7 +81,7 @@ from cadless.item_key import (
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import Blob, NodeInUse, Store
-from cadless.worker import ToolchainUnnamed, measure_solids, named_toolchain
+from cadless.worker import ToolchainUnnamed, accepted_toolchain, measure_solids, named_toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +367,13 @@ def kit_of(solid: bytes) -> dict:
     return {"name": "", "solids": [solid], "parts": [part | {"location": list(_UNMOVED)}]}
 
 
+def _worker_toolchain(helpers: frozenset[str], cfg: Settings) -> str:
+    """The toolchain the worker names for ``helpers``, taken only where it is this
+    process's own (:func:`accepted_toolchain`): a store keys with no toolchain a
+    worker chooses."""
+    return accepted_toolchain(named_toolchain(helpers, cfg), helpers)
+
+
 def on_the_worker(config: Settings | None = None) -> Measure:
     """A :data:`Measure` that sends the stored solid to the worker alone and reads what it measured.
 
@@ -460,7 +468,8 @@ class SolidStore:
         self.solid_cap = cap if solid_cap is None else min(cap, solid_cap)
         self.measure = measure
         #: The toolchain a recipe calling a set of helpers is built on, which it
-        #: is keyed with: the worker's, asked of it, where one builds.
+        #: is keyed with: the worker's, asked of it, where one builds, and only
+        #: where it is this process's own.
         self.toolchain = toolchain
 
     @classmethod
@@ -472,7 +481,7 @@ class SolidStore:
             cap=cfg.worker_file_max_bytes,
             measure=on_the_worker(cfg),
             solid_cap=cfg.worker_measure_max_bytes,
-            toolchain=functools.partial(named_toolchain, cfg=cfg)
+            toolchain=functools.partial(_worker_toolchain, cfg=cfg)
             if cfg.worker_url
             else toolchain_identity,
         )
@@ -518,7 +527,8 @@ class SolidStore:
         still.
 
         Raises ``ItemKeyError`` where the recipe cannot be keyed, and
-        :class:`SolidRefused` where the worker names no toolchain to key it with.
+        :class:`SolidRefused` where the worker names no toolchain to key it with,
+        or another than this process's.
         """
         helpers = helpers_called(recipe)
         toolchain = None if toolchains is None else toolchains.get(helpers)
@@ -1302,10 +1312,10 @@ def _keyed_as_built(built_on: str, toolchain: str) -> None:
 
     A solid filed under a key naming another toolchain than the one that built it
     would be found for a build it never came from: a worker whose toolchain
-    changed between the build and the question, or another worker answering it. Both
-    are the worker's word, so this holds a worker to what it said, not to the truth:
-    one that lies names the toolchain it likes, as it already chooses the bytes that
-    are stored.
+    changed between the build and the question, or another worker answering it. A
+    build's reply is the worker's word, so this holds a worker to what it said, not
+    to the truth: one that lies can name the toolchain the key names whatever it
+    built on, as it already chooses the bytes that are stored.
     """
     if built_on != toolchain:
         raise SolidRefused(

@@ -18,10 +18,9 @@ rebuild wrote and measured, refuses a step whose solid the kernel's checker
 finds not valid or that encloses no volume, as measuring it again would, where
 the worker reports it, keys
 each step from its script with the toolchain the worker says it built the step
-on, leaving a step unkeyed where the worker names none in the form the key
-library writes, or the library refuses the one it names (a toolchain on
-another Python than the API's), and
-refuses a package when there is no worker. On
+on, taken only where it is the API's own toolchain for that script, leaving a
+step unkeyed where the worker names none in the form the key library writes,
+or another than the API's, and refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
@@ -38,12 +37,14 @@ The solid store exists (`cadless/solid_store.py`), keyed by leaf key, or by
 part key for one solid of a build of several. It files
 a solid only under the key it computes from the recipe and params it is given
 and the toolchain the worker names for the recipe's helpers, asked of it before
-the solid is stored (`POST /toolchain`), and only where the build's reply names
+the solid is stored (`POST /toolchain`) and taken only where it is the API's own
+`toolchain_identity` for those helpers, and only where the build's reply names
 that same toolchain: a solid built on another, or by a build or a worker that
-names none, is refused, and nothing is stored. Both are the worker's word, so
-this holds a worker to what it said and catches one whose toolchain changed in
-between; one that lies names the toolchain it likes, as it already chooses the
-bytes stored (rule 2). It never stores over a sound entry it holds; one whose
+names none or another than the API's, is refused, and nothing is stored. So no
+worker chooses a key, whatever it answers: one built from another tree than the
+API's has nothing keyed or stored, and one that lies still chooses only what is
+stored under the API's own key: the bytes, and what is recorded of them
+(rule 2). It never stores over a sound entry it holds; one whose
 files are not as its record states is replaced by the next store of its leaf,
 unless a stored item is keyed by it, when the store is refused and the item has
 to be retired first, as for a retirement. A record that is gone, a directory, a
@@ -133,7 +134,8 @@ entries, would close it.
 
 A closure of items is built by key (`cadless/closure.py`), though nothing calls
 it yet. The API keys every leaf it reaches with the toolchain the worker names,
-and builds nothing where it names none; it reads each the store holds, and sends
+where it is the API's own, and builds nothing where it names none or another;
+it reads each the store holds, and sends
 the worker that solid's bytes and every other leaf's recipe with its typed
 params; no label in a closure is taken for a key, and no name, colour or
 placement the worker would refuse is sent. The worker, which mounts only

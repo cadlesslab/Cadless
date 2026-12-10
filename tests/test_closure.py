@@ -496,6 +496,32 @@ def test_a_leaf_stored_over_the_worker_holds_a_mesh_at_every_level(worker_up, st
 
 
 @measures
+def test_a_closure_asks_the_worker_its_toolchain_once_to_key_and_store_its_leaves(
+    worker_up, store, tmp_path, monkeypatch
+):
+    # Each ask is a round trip and a hash of the engine's files: storing reads the
+    # toolchain the closure keyed its leaves with.
+    asked = []
+
+    def counted(helpers, cfg):
+        asked.append(helpers)
+        return worker.named_toolchain(helpers, cfg)
+
+    monkeypatch.setattr(solid_store, "named_toolchain", counted)
+    items = {
+        "root": _placed(Placement("small", "small"), Placement("large", "large")),
+        "small": Leaf(BOX, {"w": 2.0}),
+        "large": Leaf(BOX, {"w": 3.0}),
+    }
+
+    result = _build(items, worker_up, store, tmp_path)
+
+    assert result.ok, result.error
+    assert [s["error"] for s in result.solids] == [None, None]
+    assert len(asked) == 1
+
+
+@measures
 def test_a_failing_leaf_is_named_by_key_and_every_other_built_is_stored(worker_up, store, tmp_path):
     items = {
         "root": _placed(Placement("good", "box"), Placement("bad", "with_a_set")),
@@ -576,6 +602,42 @@ def test_a_closure_whose_worker_names_no_toolchain_is_unavailable_with_nothing_s
     assert result.unavailable
     assert result.error.startswith("the closure cannot be keyed")
     assert "the worker is of a release that cannot do this" in result.error
+
+
+_ANOTHER_TREE = FastAPI()
+
+
+@_ANOTHER_TREE.post("/toolchain")
+def _another_toolchain() -> dict:
+    # Another build123d on this Python, in the form the key library writes.
+    return {
+        "toolchain": ";".join(["build123d=build123d==0.0.1", *toolchain_identity().split(";")[1:]])
+    }
+
+
+@_ANOTHER_TREE.post("/items")
+def _another_tree_items() -> dict:
+    raise AssertionError("a closure keyed with another toolchain was sent")
+
+
+def test_a_closure_whose_worker_names_another_toolchain_is_unavailable_with_nothing_sent(
+    data, store, tmp_path
+):
+    # So no worker chooses a leaf's key: the closure is unavailable before anything is sent.
+    live = _serving(_ANOTHER_TREE)
+    cfg = Settings(
+        worker_url=f"http://127.0.0.1:{live.port}",
+        data_dir=data,
+        worker_staging_dir=data / "worker-staging",
+    )
+    try:
+        result = _build(_TWO_BOXES, cfg, store, tmp_path)
+    finally:
+        live.stop()
+
+    assert result.unavailable
+    assert result.error.startswith("the closure cannot be keyed")
+    assert result.error.endswith("another toolchain than this API's: build123d differs")
 
 
 def test_a_worker_that_does_not_build_items_is_unavailable(data, store, tmp_path):
@@ -842,7 +904,7 @@ def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
     _worker_reports(monkeypatch, _built)
     stored = []
 
-    async def slow(store, solids, alone, *, recipe, params, types, built_on):
+    async def slow(store, solids, alone, *, recipe, params, types, built_on, toolchains):
         await asyncio.sleep(1.2)
         stored.append(params["w"])
         return Stored(_key_of(recipe, params, types)[0], True, (), Measured(1.0, (1, 1, 1), True))

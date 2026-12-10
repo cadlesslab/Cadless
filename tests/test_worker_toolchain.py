@@ -12,7 +12,7 @@ from cadless import worker
 from cadless.config import Settings
 from cadless.item_key import HELPER_SOURCES, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import SolidRefused, SolidStore
-from cadless.worker import ToolchainUnnamed, named_toolchain
+from cadless.worker import ToolchainUnnamed, accepted_toolchain, named_toolchain
 from tests.live_server import LiveServer
 from worker import service
 
@@ -63,20 +63,20 @@ def _store_for(cfg, tmp_path):
     return SolidStore.for_settings(cfg)
 
 
-def test_a_store_set_up_for_a_worker_keys_with_the_toolchain_the_worker_names(
+def test_a_store_set_up_for_a_worker_keys_nothing_where_it_names_another_toolchain(
     monkeypatch, tmp_path
 ):
-    # Another build123d on this Python: a key is computed on the Python its toolchain names.
+    # So no worker, of another tree or one that lies, chooses the key a solid is filed under.
     other = ";".join(["build123d=build123d==0.0.1", *toolchain_identity().split(";")[1:]])
     monkeypatch.setattr(service, "toolchain_identity", lambda helpers=(): other)
     live, cfg = _served(service.app)
     try:
-        key, toolchain = _store_for(cfg, tmp_path).key_of(_BOX, {"w": 1.0}, {"w": "float"})
+        with pytest.raises(
+            SolidRefused, match="another toolchain than this API's: build123d differs$"
+        ):
+            _store_for(cfg, tmp_path).key_of(_BOX, {"w": 1.0}, {"w": "float"})
     finally:
         live.stop()
-
-    assert toolchain == other
-    assert key == leaf_key(_BOX, {"w": 1.0}, {"w": "float"}, other)
 
 
 #: A recipe calling an engine helper, which the toolchain it is keyed with names.
@@ -199,3 +199,23 @@ def test_a_closure_s_leaf_is_read_with_the_toolchain_it_names_where_it_names_one
     (reported,) = worker._leaves_reported([entry])
 
     assert reported["toolchain"] == read
+
+
+def _with(**parts):
+    """This process's toolchain with ``parts`` set to other values."""
+    own = (part.partition("=")[::2] for part in toolchain_identity().split(";"))
+    return ";".join(f"{name}={parts.get(name, value)}" for name, value in own)
+
+
+@pytest.mark.parametrize(
+    ("named", "told"),
+    [
+        (_with(build123d="build123d==0.0.1", runtime="1" * 64), "build123d, runtime differ"),
+        (toolchain_identity() + ";extra=1", "its form differs"),
+    ],
+    ids=["two parts", "an extra part"],
+)
+def test_a_toolchain_other_than_this_api_s_is_refused_naming_only_its_own_parts(named, told):
+    # Only this process's part names are told, so nothing the worker chose is repeated.
+    with pytest.raises(ToolchainUnnamed, match=f"this API's: {told}$"):
+        accepted_toolchain(named, frozenset())

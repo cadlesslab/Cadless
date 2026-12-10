@@ -609,7 +609,7 @@ def built_on(code: str, named: dict[frozenset[str], str] | None = None) -> str |
 
 
 class ToolchainUnnamed(RuntimeError):
-    """The worker did not name the toolchain it builds on."""
+    """The worker named no toolchain to key with: none, or another than this process's own."""
 
 
 #: How long the worker is given to name its toolchain: it hashes the engine's
@@ -629,9 +629,9 @@ def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str
     """The toolchain the worker builds a recipe calling ``helpers`` on, as a leaf key
     names it.
 
-    Asked of the worker rather than named here: the two agree only where both are
-    built from one tree, and a solid keyed with any other toolchain than the one it
-    is built on would be found for a build it never came from. Raises
+    The worker's word as it is, which a caller keying with it holds to its own
+    (:func:`accepted_toolchain`): asking still catches a worker of another tree, or
+    one that cannot build the helpers, before anything is built. Raises
     :class:`ToolchainUnnamed` where the worker cannot be reached, is of a release
     with no such question, refuses the helpers, or answers with no toolchain.
 
@@ -671,6 +671,34 @@ def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str
     if not is_toolchain(named):
         raise ToolchainUnnamed("the worker's answer names no toolchain")
     return named
+
+
+def accepted_toolchain(named: str, helpers: frozenset[str]) -> str:
+    """``named``, a toolchain a worker names for a recipe calling ``helpers``, where it
+    is the one this process builds that recipe on.
+
+    The worker's word alone would let a worker of another tree, or one that lies,
+    choose the key a solid or a step is filed under: the form the key library
+    checks bounds only how a toolchain is written. This process's own toolchain is
+    the one thing here a worker cannot choose. Raises :class:`ToolchainUnnamed`,
+    naming the parts that differ, where ``named`` is any other, and ``ItemKeyError``
+    where this process cannot name its own.
+    """
+    own = toolchain_identity(helpers)
+    if named == own:
+        return named
+    # Only this process's own part names are told, so nothing the worker chose
+    # is repeated; one written with other parts than these differs in its form.
+    theirs = dict(part.partition("=")[::2] for part in named.split(";"))
+    differ = [
+        name
+        for name, value in (part.partition("=")[::2] for part in own.split(";"))
+        if theirs.get(name) != value
+    ] or ["its form"]
+    raise ToolchainUnnamed(
+        "the worker builds on another toolchain than this API's: "
+        f"{', '.join(differ)} {'differs' if len(differ) == 1 else 'differ'}"
+    )
 
 
 def run_items(

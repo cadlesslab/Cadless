@@ -137,6 +137,17 @@ one at a time, and keeps only what that rebuild writes and measures.
 
 ## Upgrading
 
+### The API and the worker built from one tree
+From the release that holds a worker's toolchain to the API's own:
+
+- Build the API and the worker from the same engine release and constraints,
+  on the same Python and platform, as the compose stack's two images are. The
+  API keys a stored solid, and an imported step, only with the toolchain the
+  worker names where it is the API's own. A worker built from another tree is
+  not refused a build, but the store keeps no solid from it, a closure is
+  unavailable, and an import's steps are rebuilt unkeyed, each naming the parts
+  of the toolchain that differ.
+
 ### A stored solid carries its coarser meshes
 From backend 2.1.0:
 
