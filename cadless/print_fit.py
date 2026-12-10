@@ -22,8 +22,8 @@ from __future__ import annotations
 import math
 import numbers
 import struct
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from cadless.printer_profile import (
@@ -63,6 +63,101 @@ SLACK_MM = 5e-5
 def fits(width: float, depth: float, bed_width: float, bed_depth: float) -> bool:
     """Whether a footprint fits the bed laid as it is given."""
     return width <= bed_width + SLACK_MM and depth <= bed_depth + SLACK_MM
+
+
+#: How far a model's footprint may reach from its middle and still be filled by
+#: the slicer, in millimetres.
+#:
+#: PrusaSlicer counts in whole nanometres and lays its infill in lines from a
+#: model's middle, in more than one direction. Past a reach of 2**30 nm along a
+#: line, a little over 1073 mm, it exits naming no size. Its lines also run a
+#: little past the model, further the wider the nozzle. This is held under that
+#: reach by the margin the widest nozzle Settings accepts takes, so one constant
+#: serves every nozzle; the cost is a sliver of footprints, on beds near the
+#: largest, that a narrower nozzle would fill, and a wider nozzle allowed in
+#: Settings needs it measured again. What is held to it is the footprint's
+#: half-diagonal, which bounds its reach in every direction a line can take, so
+#: turning a model never moves it past.
+SLICER_REACH_MM = 1052.0
+
+
+def reach(width: float, depth: float) -> float:
+    """How far a footprint's corners lie from its middle: half its diagonal."""
+    return math.hypot(width, depth) / 2
+
+
+def within_reach(width: float, depth: float) -> bool:
+    """Whether the slicer can fill a footprint of these sides, laid either way."""
+    return reach(width, depth) <= SLICER_REACH_MM + SLACK_MM
+
+
+def reach_said(width: float, depth: float) -> tuple[str, str]:
+    """How far a footprint reaches, and :data:`SLICER_REACH_MM`, for a refusal."""
+    return mm_against(reach(width, depth), SLICER_REACH_MM)
+
+
+def _longest_beside(side: float) -> float:
+    """The longest side a footprint can have beside one ``side`` long and still lie
+    within :data:`SLICER_REACH_MM` as :func:`within_reach` holds it, or 0 where no
+    side can."""
+    diagonal = 2 * (SLICER_REACH_MM + SLACK_MM)
+    if not side < diagonal:
+        # Squared, a side this long can pass what a float holds.
+        return 0.0
+    return math.sqrt(diagonal**2 - side**2)
+
+
+#: How many counts across :func:`reach_pieces` tries past the room's own before it
+#: gives the room cut alike to the reach. Each costs a few sums; a part needing
+#: more is thousands of rooms across, where the fewest pieces are not worth the
+#: time and the count given still lies within the reach.
+_REACH_RECOUNTS_MOST = 1000
+
+
+def reach_pieces(
+    width: float,
+    depth: float,
+    limits: tuple[float, float],
+    along: Callable[[float, float], int],
+    piece: Callable[[float, int], float],
+) -> tuple[int, int]:
+    """How many pieces a ``width`` x ``depth`` footprint is cut into across its
+    width and across its depth, so that each fits ``limits`` -- the room's width
+    and depth -- and lies within :data:`SLICER_REACH_MM`.
+
+    ``along(extent, limit)`` counts the pieces an extent needs so that none is
+    longer than ``limit``, and ``piece(extent, count)`` is how long the longest of
+    ``count`` pieces of it is: the two ways a caller cuts. Counted against the
+    room first, and taken where the pieces that count leaves lie within the
+    reach. Where they do not, each count across from the room's upward is taken
+    with the fewest across the depth that bring every piece within, and the pair
+    of fewest pieces in all is given. The reach is held as a limit of its own
+    rather than by cutting the room to it, which would cut a long, narrow part
+    the room and the reach both take whole.
+    """
+    room_width, room_depth = limits
+    across, deep = along(width, room_width), along(depth, room_depth)
+    if within_reach(piece(width, across), piece(depth, deep)):
+        return across, deep
+    # Always within, so a count is always given: a room cut alike to the reach
+    # lies within it, and so does every piece it bounds.
+    room_reach = reach(room_width, room_depth)
+    cut = 1.0 if room_reach <= SLICER_REACH_MM else SLICER_REACH_MM / room_reach
+    best = (along(width, room_width * cut), along(depth, room_depth * cut))
+    for more in range(across, across + _REACH_RECOUNTS_MOST):
+        # No count across past here can do better: the depth is never cut less
+        # than the room needs.
+        if more * deep >= best[0] * best[1]:
+            break
+        beside = min(room_depth, _longest_beside(piece(width, more)))
+        if beside <= 0:
+            continue
+        counts = (more, along(depth, beside))
+        if counts[0] * counts[1] < best[0] * best[1] and within_reach(
+            piece(width, counts[0]), piece(depth, counts[1])
+        ):
+            best = counts
+    return best
 
 
 def mm(value: float) -> str:
@@ -292,6 +387,10 @@ class ScaleOffer:
     percent: float
     size: tuple[float, float, float]
     turned: bool = False
+    #: The box the slicer is to scale the model into, in the orientation
+    #: ``turned`` gives: the room, or the model's own box at the offer's scale
+    #: where the slicer's reach rather than the room is what limits it.
+    fit_to: BuildVolume | None = None
 
 
 def last_layer_top(height: float, first_layer: float, layer: float) -> float:
@@ -406,9 +505,26 @@ def scale_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> ScaleOffer |
     # own starting point and this arithmetic is the arithmetic it will do.
     flat = min(target.width / width, target.depth / depth, target.height / height)
     turned = min(target.width / depth, target.depth / width, target.height / height)
+    # The reach is the same either way round, so it never decides the turn. A
+    # footprint too small for its reach to be told from none lies within it.
+    corners = reach(width, depth)
+    reached = SLICER_REACH_MM / corners if corners > 0 else math.inf
+    flat, turned = min(flat, reached), min(turned, reached)
     factor, quarter_turn = (turned, True) if turned > flat else (flat, False)
     if factor >= 1:
         return None
+    # Where the reach rather than the room is what binds, the slicer is aimed at
+    # the model's own box at that factor, laid as it will be: aimed at the room,
+    # it would scale the model as far as the room allows, past the reach.
+    fit_to = target
+    if factor == reached:
+        laid = (depth, width) if quarter_turn else (width, depth)
+        fit_to = replace(
+            target,
+            width=_cut(laid[0] * factor, 6),
+            depth=_cut(laid[1] * factor, 6),
+            height=_cut(height * factor, 6),
+        )
 
     # Cut down rather than rounded, so the offer never reads as the size the
     # refusal beside it turned away: 99.99% of a 195 mm model is not "about 100%".
@@ -419,7 +535,7 @@ def scale_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> ScaleOffer |
     # beside it would start a print of nothing.
     if percent <= 0 or any(value <= 0 for value in size):
         return None
-    return ScaleOffer(percent=percent, size=size, turned=quarter_turn)
+    return ScaleOffer(percent=percent, size=size, turned=quarter_turn, fit_to=fit_to)
 
 
 #: A quarter turn about Z, in degrees. The only rotation anything here asks for
@@ -443,6 +559,32 @@ def needs_quarter_turn(bbox: Sequence[Any] | None, volume: BuildVolume) -> bool:
     fits_flat = fits(width, depth, space.width, space.depth)
     fits_turned = fits(depth, width, space.width, space.depth)
     return fits_turned and not fits_flat
+
+
+def _room_fit(
+    width: float, depth: float, height: float, volume: BuildVolume
+) -> tuple[bool, bool, bool]:
+    """Whether a footprint fits :func:`room` either way round, whether its height
+    is within the printer's, and whether its last layer ends within that height."""
+    space = room(volume)
+    either_way = fits(width, depth, space.width, space.depth) or fits(
+        depth, width, space.width, space.depth
+    )
+    within = height <= volume.height + SLACK_MM
+    # Only worked out for a model no taller than the printer: one taller is
+    # refused for its height alone.
+    layered = (
+        within
+        and last_layer_top(height, volume.first_layer, volume.layer) <= volume.height + SLACK_MM
+    )
+    return either_way, within, layered
+
+
+def fits_room(size: Sequence[float], volume: BuildVolume) -> bool:
+    """Whether a model of these three sides fits :func:`room`: all that
+    :func:`too_big_for` asks but the reach."""
+    either_way, _, layered = _room_fit(*size, volume)
+    return either_way and layered
 
 
 def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
@@ -474,24 +616,19 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
     the build height is refused by the slicer in words that name no size. Each
     of those is said in its own sentence, since the build volume alone would
     read as one the model fits.
+
+    **And to :data:`SLICER_REACH_MM`**, which only the largest beds' rooms reach
+    past, said in a sentence of its own for the same reason. It is the one place
+    this refuses a footprint that may print, and why is said beside the constant.
     """
     dimensions = _dimensions(bbox)
     if dimensions is None:
         return ""
     width, depth, height = dimensions
     space = room(volume)
-
-    either_way = fits(width, depth, space.width, space.depth) or fits(
-        depth, width, space.width, space.depth
-    )
-    within = height <= volume.height + SLACK_MM
-    # Only worked out for a model no taller than the printer: one taller is
-    # refused for its height alone.
-    layered = (
-        within
-        and last_layer_top(height, volume.first_layer, volume.layer) <= volume.height + SLACK_MM
-    )
-    if either_way and layered:
+    either_way, within, layered = _room_fit(width, depth, height, volume)
+    reached = within_reach(width, depth)
+    if either_way and layered and reached:
         return ""
     model, taken = footprint_against(width, depth, space.width, space.depth)
     tall, _ = mm_against(height, volume.height, exact=True)
@@ -511,7 +648,18 @@ def too_big_for(bbox: Sequence[Any] | None, volume: BuildVolume) -> str:
             f"Sliced in layers, its last one would end at {ends} mm, above the "
             f"{fmt(volume.height)} mm the printer builds."
         )
-    said.append("Ask for a smaller model, or set your printer's real size in Settings.")
+    if not reached:
+        far, most = reach_said(width, depth)
+        said.append(
+            f"Its corners lie {far} mm from its middle, and the slicer cannot fill a "
+            f"model reaching more than {most} mm from its middle."
+        )
+    if not reached:
+        # No printer of another size lets the slicer reach further, so the model
+        # has to be smaller whatever else is also true of it.
+        said.append("Ask for a smaller model.")
+    else:
+        said.append("Ask for a smaller model, or set your printer's real size in Settings.")
     return " ".join(said)
 
 
@@ -552,7 +700,7 @@ def split_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> SplitOffer |
     usable numbers -- the same silence the rest of this module keeps, and for the
     same reason. It is measured against :func:`scaled_target` rather than the bare
     bed because each part is printed on its own, so each one needs the room a
-    skirt takes.
+    skirt takes, and each is held to the slicer's reach (:func:`reach_pieces`).
     """
     if not too_big_for(bbox, volume):
         return None
@@ -562,11 +710,17 @@ def split_offer(bbox: Sequence[Any] | None, volume: BuildVolume) -> SplitOffer |
     target = scaled_target(volume)
     if min(target.width, target.depth, target.height) <= 0:
         return None
-    pieces = 1
-    for size, limit in zip(dimensions, (target.width, target.depth, target.height), strict=True):
+
+    def along(size: float, limit: float) -> int:
         # Held to one past the most before it is rounded: past a room of a
         # millionth, a size over the limit overflows to infinity.
-        pieces *= max(1, math.ceil(min(size / limit, MAX_SPLIT_PIECES + 1)))
+        return max(1, math.ceil(min(size / limit, MAX_SPLIT_PIECES + 1)))
+
+    width, depth, height = dimensions
+    across, deep = reach_pieces(
+        width, depth, (target.width, target.depth), along, lambda size, count: size / count
+    )
+    pieces = across * deep * along(height, target.height)
     if pieces <= 1 or pieces > MAX_SPLIT_PIECES:
         return None
     return SplitOffer(pieces=pieces)
@@ -586,11 +740,11 @@ def split_sentence(offer: SplitOffer) -> str:
     and a count worked out from one box promises nothing about how the parts of
     that build would print.
 
-    So it names no control and promises no outcome: it says how far past the bed
-    this model is, in the unit the reader is about to think in anyway.
+    So it names no control and promises no outcome: it says how far past what
+    one print can take this model is, in the unit the reader is about to think in anyway.
     """
     return (
         f"It would take an assembly of at least {offer.pieces} parts to fit. "
         "This model was built in one piece, so that is a measure of how far past "
-        "the build volume this is rather than a way to print this version."
+        "what one print can take this is rather than a way to print this version."
     )

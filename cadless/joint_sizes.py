@@ -58,6 +58,15 @@ def pieces_along(extent: float, limit: float) -> int:
     return math.ceil((extent - REACH_MOST_MM) / (limit - REACH_MOST_MM))
 
 
+def piece_along(extent: float, count: int) -> float:
+    """How long the longest of ``count`` pieces of an ``extent`` is, cut so that
+    each piece behind a seam carries its joint's reach: the length
+    :func:`pieces_along` holds each to its limit by."""
+    if count <= 1:
+        return extent
+    return (extent - REACH_MOST_MM) / count + REACH_MOST_MM
+
+
 def margin_mm(clearance: float) -> float:
     """What a socket keeps clear of every edge and hole, beyond its clearance (mm)."""
     return max(1.0, 2 * clearance)

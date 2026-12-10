@@ -64,28 +64,28 @@ API's own `data` volume.
    set of strings, an `assert`, the integer digit limit, the warning filters,
    the locale).
 
-   The slicer is the one place that reads a *product* of that execution outside
-   the boundary. `cadless/slicing.py` hands the exported mesh to a large
-   third-party parser running in the `api` container — which, unlike the worker,
-   has egress and holds provider credentials — so the mesh is untrusted input in
-   a place the sandbox does not cover. This is a deliberate trade and not an
-   oversight: the slicer has to reach the printer's network, which the worker
-   container is specifically denied. What bounds it instead is narrower than the
-   sandbox and is named here so it is not mistaken for it — the CPU rlimit the
-   code-execution child runs under, a file-size rlimit at
+   The slicer is the one third-party parser that reads a *product* of that
+   execution outside the boundary. `cadless/slicing.py` hands the exported mesh to a large
+   third-party parser in the `api` container — which, unlike the worker, has
+   egress and holds provider credentials — so the mesh is untrusted input where
+   the sandbox does not reach. That is deliberate: the slicer has to reach the
+   printer's network, which the worker container is denied. What bounds it is
+   narrower than the sandbox and named here so it is not mistaken for it —
+   a CPU rlimit like the code-execution child's, a file-size rlimit at
    `CADLESS_SLICER_MAX_BYTES`, a wall-clock timeout, and one slice at a time
    through `app.state.slice_gate`. Moving it behind the worker, with the G-code
    returned rather than the socket opened there, is the stronger shape and is
    not what this does.
 
-   A version built in parts reaches the slicer as one plate, and the plate is
-   built in the `api` process first: `cadless/print_plate.py` reads each part's
-   mesh, lays the parts out and writes a 3MF. That reader is this repository's
-   own code, bounded by a triangle cap summed from the file sizes before anything
-   is read, and it refuses a file whose length disagrees with its header, so
-   what it parses is a fixed-size record array, viewed through numpy. It has no
-   rlimit or timeout of its own, so the cap is what bounds it. The plate lives in
-   a temporary directory and is built and sliced under the same gate.
+   On the way to the slicer, a build's meshes are also read in the `api` process
+   by this repository's own code, with no rlimit or timeout, and each reader
+   refuses a file whose length disagrees with its header (`cadless/binary_stl.py`),
+   so what it parses is a fixed-size record array. A version built in parts reaches the slicer as
+   one plate, which `cadless/print_plate.py` reads, lays out and writes as a 3MF,
+   bounded by a triangle cap summed from the file sizes before anything is read.
+   A model sliced turned is first copied centred in its file by
+   `cadless/slicing.py`, a block of facets at a time, so what it holds does not
+   grow with the mesh. Each lives in a temporary directory, under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the

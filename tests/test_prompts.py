@@ -1503,3 +1503,17 @@ def test_the_room_said_on_a_bed_given_to_hundredths_is_never_rounded_up():
     )
     brief = " ".join(_assembly_rules(spec).split())
     assert "fits within 206.8 x 206.8 x 194.9 mm on its own" in brief
+
+
+@pytest.mark.parametrize("rules", [_assembly_rules, _assembly_edit_rules])
+def test_a_large_bed_s_brief_holds_each_part_to_what_the_slicer_fills(rules):
+    huge = AssemblySpec(volume=BuildVolume(2000.0, 2000.0, 195.0), clearance_mm=0.2)
+
+    brief = " ".join(rules(huge).split())
+
+    assert "x 194.9 mm, its corners no more than 1052 mm from its middle, on its own" in brief
+
+
+@pytest.mark.parametrize("rules", [_assembly_rules, _assembly_edit_rules])
+def test_an_ordinary_bed_s_brief_says_nothing_of_it(rules):
+    assert "from its middle" not in " ".join(rules(_SPEC).split())

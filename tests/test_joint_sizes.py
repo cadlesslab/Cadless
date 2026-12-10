@@ -13,6 +13,7 @@ from cadless.joint_sizes import (
     REACH_MOST_MM,
     least_band_mm,
     least_peg_spot_mm,
+    piece_along,
     pieces_along,
     stated_band_mm,
     stated_spot_mm,
@@ -29,6 +30,18 @@ CLEARANCES = [0.2, 0.6]
 def _rod(diameter: float):
     """A rod along X, cut across by :data:`SEAM`."""
     return Rot(0, 90, 0) * Cylinder(diameter / 2, 300)
+
+
+@pytest.mark.parametrize(
+    ("extent", "limit"), [(400.0, 190.0), (1000.0, 300.0), (3000.0, 1990.0), (5000.0, 1500.0)]
+)
+def test_the_longest_piece_a_count_leaves_is_the_one_that_count_was_held_to(extent, limit):
+    """The count is the fewest whose longest piece, its joint's reach included, is
+    within the limit: one piece fewer and it is not."""
+    count = pieces_along(extent, limit)
+
+    assert piece_along(extent, count) <= limit + 1e-9
+    assert piece_along(extent, count - 1) > limit
 
 
 def test_the_half_behind_a_seam_reaches_past_the_cut_as_far_as_stated():

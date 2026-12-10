@@ -57,11 +57,14 @@ from dataclasses import dataclass, field
 
 from cadless.assembly_motion import _is_slot, _unit
 from cadless.assembly_tree import readable, unnamed
-from cadless.joint_sizes import REACH_MOST_MM, pieces_along
+from cadless.joint_sizes import REACH_MOST_MM, piece_along, pieces_along
 from cadless.print_fit import (
     _dimensions,
     _number,
+    fits_room,
     printer_size,
+    reach_pieces,
+    reach_said,
     room,
     size_beside_room,
     too_big_for,
@@ -582,7 +585,7 @@ def evaluate_lone_part(
     if too_big_for(size, volume):
         part, taken = size_beside_room(size, volume)
         report.failures.append(
-            f"the build is one part, {part} mm, and does not fit the {_room(volume, taken)}; "
+            f"the build is one part, {part} mm, and {_why_too_big(size, volume, taken)}; "
             f"cut it into {_cuts(size, volume)}, joined as the brief asks -- "
             f"{_JOINT_ROOM} -- and keep the model's size: do not shrink it"
         )
@@ -667,13 +670,32 @@ def _check_fit(
                 f"build volume fit for {label}: its bounding box is not three finite lengths"
             )
             continue
-        if too_big_for(box, volume):
-            part, taken = size_beside_room(size, volume)
-            report.failures.append(
-                f"{label} is {part} mm and does not fit the {_room(volume, taken)}; "
-                f"cut it into {_cuts(size, volume)}, or move its seams so each piece "
-                f"fits -- {_JOINT_ROOM} -- and keep the model's size: do not shrink it"
-            )
+        if not too_big_for(box, volume):
+            continue
+        part, taken = size_beside_room(size, volume)
+        cuts = (
+            f"cut it into {_cuts(size, volume)}, or move its seams so each piece "
+            f"fits -- {_JOINT_ROOM} -- and keep the model's size: do not shrink it"
+        )
+        report.failures.append(
+            f"{label} is {part} mm and {_why_too_big(size, volume, taken)}; {cuts}"
+        )
+
+
+def _why_too_big(size: tuple[float, float, float], volume: BuildVolume, taken: str) -> str:
+    """Why a part :func:`too_big_for` refuses is too big, to follow its size and an "and".
+
+    The room, or, for a part the room takes, the slicer's reach: told the room
+    alone, a part refused for its reach is told it does not fit a room its own
+    sides fit.
+    """
+    if not fits_room(size, volume):
+        return f"does not fit the {_room(volume, taken)}"
+    far, most = reach_said(size[0], size[1])
+    return (
+        f"its corners lie {far} mm from its middle: the slicer cannot fill a part "
+        f"reaching more than {most} mm from its middle"
+    )
 
 
 def _room(volume: BuildVolume, taken: str) -> str:
@@ -729,11 +751,10 @@ def _cuts(size: tuple[float, float, float], volume: BuildVolume) -> str:
 def _pieces(
     size: tuple[float, float, float], limits: tuple[float, float, float]
 ) -> tuple[int, int, int]:
-    """Pieces per axis that straight cuts leave: :func:`pieces_along` for each extent and limit."""
-    width, depth, height = (
-        pieces_along(extent, limit) for extent, limit in zip(size, limits, strict=True)
-    )
-    return width, depth, height
+    """Pieces per axis that straight cuts leave: :func:`pieces_along` for each extent and
+    limit, the footprint's pieces held to the slicer's reach too (:func:`reach_pieces`)."""
+    width, depth = reach_pieces(size[0], size[1], (limits[0], limits[1]), pieces_along, piece_along)
+    return width, depth, pieces_along(size[2], limits[2])
 
 
 def _read_overlaps(

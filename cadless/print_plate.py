@@ -26,7 +26,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import struct
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
+from cadless.binary_stl import FACET, FACETS_AT, facet_count
 from cadless.print_fit import (
     SKIRT_REACH_MM,
     SLACK_MM,
@@ -46,7 +46,9 @@ from cadless.print_fit import (
     mm_against,
     mm_within,
     printer_size,
+    reach_said,
     room,
+    within_reach,
 )
 from cadless.printer_profile import BuildVolume
 
@@ -60,9 +62,6 @@ GAP_MM = 5.0
 #: time a plate costs this process.
 MOST_TRIANGLES = 500_000
 
-_HEADER = 80
-_COUNT = struct.Struct("<I")
-_FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
 
 #: Rows formatted at a time on their way into the archive.
 _ROWS = 20_000
@@ -158,7 +157,7 @@ def _rows(
 
 
 def _most_bytes() -> int:
-    return _HEADER + _COUNT.size + MOST_TRIANGLES * _FACET.itemsize
+    return FACETS_AT + MOST_TRIANGLES * FACET.itemsize
 
 
 def read_stl(path: str, name: str) -> PartMesh:
@@ -175,14 +174,12 @@ def read_stl(path: str, name: str) -> PartMesh:
             f"The mesh of {name} is larger than one plate takes, which is "
             f"{MOST_TRIANGLES:,} triangles."
         )
-    if len(data) < _HEADER + _COUNT.size:
-        raise PlateError(f"The mesh of {name} is not a binary STL, so it cannot go on a plate.")
-    (count,) = _COUNT.unpack_from(data, _HEADER)
-    if len(data) != _HEADER + _COUNT.size + count * _FACET.itemsize:
+    count = facet_count(data, len(data))
+    if count is None:
         raise PlateError(f"The mesh of {name} is not a binary STL, so it cannot go on a plate.")
     if count == 0:
         raise PlateError(f"The mesh of {name} holds no triangles, so it cannot go on a plate.")
-    facets = np.frombuffer(data, dtype=_FACET, count=count, offset=_HEADER + _COUNT.size)
+    facets = np.frombuffer(data, dtype=FACET, count=count, offset=FACETS_AT)
     corners = facets["corners"].reshape(-1, 3)
     if not np.isfinite(corners).all():
         raise PlateError(f"The mesh of {name} holds a point that is not a number.")
@@ -202,6 +199,8 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     the room, and where that overruns the room, once more with each part's
     shorter side along the bed's width where it fits that way, which stands
     narrow parts side by side. A refusal names the size of each layout tried.
+    Each part is also held to the reach the slicer fills from a part's middle,
+    which is the part's own and not the block's, since each is its own object.
     Rows rather than a closer packing because the question asked of a plate is
     whether one of each part fits, and a layout a reader can predict makes a
     refusal one they can check.
@@ -229,6 +228,13 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
                 f"{name} is {part[0]} x {part[1]} mm, larger either way round than the "
                 f"{most[0]} x {most[1]} mm a part can take of the {bed}, which keeps room "
                 f"for {skirt}."
+            )
+        if not within_reach(w, d):
+            far, most = reach_said(w, d)
+            raise PlateError(
+                f"{name} is {mm(w)} x {mm(d)} mm, and its corners lie {far} mm from its "
+                f"middle; the slicer cannot fill a part reaching more than {most} mm from "
+                "its middle."
             )
         sides.append((w, d))
 
@@ -324,10 +330,7 @@ def make_plate(
         for number, name in enumerate(names, start=1)
     ]
     try:
-        total = sum(
-            max(0, (os.path.getsize(path) - _HEADER - _COUNT.size) // _FACET.itemsize)
-            for path in paths
-        )
+        total = sum(max(0, (os.path.getsize(path) - FACETS_AT) // FACET.itemsize) for path in paths)
         if total > MOST_TRIANGLES:
             raise PlateError(
                 f"The parts' meshes hold {total:,} triangles together; one plate takes at "

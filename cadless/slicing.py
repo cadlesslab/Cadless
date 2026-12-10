@@ -34,10 +34,14 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
+from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
 from cadless.worker import _limit_resources, ended_on_signal
@@ -344,6 +348,55 @@ def _slicer_files(part_path: str) -> tuple[str, ...]:
     return (part_path, *(part_path + suffix for suffix in SLICER_TMP_SUFFIXES))
 
 
+def _centred(mesh_path: str, into: str) -> str | None:
+    """A copy of a binary STL in ``into``, under its own name, with its footprint's
+    middle moved to its file's origin, or ``None`` where it is not a binary STL
+    this can read or the copy cannot be written.
+
+    Turned, the slicer turns a model about its file's origin, and one lying far
+    from it was printed away from the point it was centred on, or off the bed.
+    Centred first, the turn leaves it in place. Only its footprint is moved: its
+    height is the slicer's to set on the bed. The header, normals and attributes
+    go unchanged, so the slicer reads the copy as it reads the file.
+
+    The mesh is a build's, so it is read twice, a block of facets at a time, once
+    for its footprint and once to write the copy, rather than held whole: this
+    runs in the API process, whose memory every request shares.
+    """
+    copy = os.path.join(into, os.path.basename(mesh_path))
+    try:
+        with open(mesh_path, "rb") as given:
+            opening = given.read(FACETS_AT)
+            count = facet_count(opening, os.fstat(given.fileno()).st_size)
+            if not count:
+                return None
+            low, high = np.full(2, np.inf), np.full(2, -np.inf)
+            for block in facet_blocks(given, count):
+                corners = block["corners"]
+                if not np.isfinite(corners).all():
+                    return None
+                footprint = corners[..., :2].reshape(-1, 2)
+                low = np.minimum(low, footprint.min(axis=0))
+                high = np.maximum(high, footprint.max(axis=0))
+            middle = (low + high) / 2
+            given.seek(FACETS_AT)
+            with open(copy, "wb") as written:
+                written.write(opening)
+                for block in facet_blocks(given, count):
+                    # Every corner is moved by the one middle, so a corner two
+                    # facets share stays one point; in double precision, so it
+                    # is rounded to single only once.
+                    corners = block["corners"].astype(np.float64)
+                    corners[..., :2] -= middle
+                    block["corners"] = corners
+                    written.write(block.tobytes())
+    except (OSError, ValueError):
+        # ValueError: the mesh ended before its header's count while being read.
+        _discard(copy)
+        return None
+    return copy
+
+
 def _discard_part(part_path: str) -> None:
     """Remove the part-file and what the slicer writes before renaming onto it."""
     for path in _slicer_files(part_path):
@@ -409,6 +462,11 @@ def slice_mesh(
     the slicer writes it: the file-size limit it runs under is one byte past the
     cap, so a file of the cap's size is whole, and one the limit stopped is
     refused as past the cap, whichever way the slicer then ended.
+
+    Turned, the model is given to the slicer as a copy centred in its file, made
+    beside ``out_path`` and removed once the slicer has run: see :func:`_centred`.
+    A mesh that is not a binary STL, or that no copy could be made of, is given
+    as it is.
     """
     # Joined to where the server runs rather than resolved: `..` past a symlink
     # names a different file once it is folded away.
@@ -423,17 +481,26 @@ def slice_mesh(
 
     part_path = out_path + PART_SUFFIX
     _discard_part(part_path)
-    argv = build_command(
-        binary,
-        mesh_path,
-        part_path,
-        profile or DEFAULT_PROFILE,
-        fit_to=fit_to,
-        rotate_degrees=rotate_degrees,
-        arrange=arrange,
-        center=center,
-    )
+    turning: str | None = None
+    given = mesh_path
     try:
+        if rotate_degrees:
+            # Where the centred copy goes; with nowhere to put it, the model is
+            # given as it is.
+            with contextlib.suppress(OSError):
+                turning = tempfile.mkdtemp(dir=os.path.dirname(out_path))
+            if turning is not None:
+                given = _centred(mesh_path, turning) or mesh_path
+        argv = build_command(
+            binary,
+            given,
+            part_path,
+            profile or DEFAULT_PROFILE,
+            fit_to=fit_to,
+            rotate_degrees=rotate_degrees,
+            arrange=arrange,
+            center=center,
+        )
         done = subprocess.run(  # noqa: S603 - argv built here; never a shell string
             argv,
             capture_output=True,
@@ -461,6 +528,10 @@ def slice_mesh(
         return SliceOutcome(
             False, f"The slicer could not be started under its limits: {_no_paths(str(exc))}"
         )
+    finally:
+        # The whole directory, so a copy cut short by any fault goes with it.
+        if turning is not None:
+            shutil.rmtree(turning, ignore_errors=True)
 
     if _stopped_by_cap(done, part_path, cap):
         _discard_part(part_path)
