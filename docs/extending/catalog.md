@@ -95,8 +95,8 @@ authoring units, so each step's go through `StepGeometry.in_authoring_units`
 with the domain's `export_scale`; copied as they are, an item in metres would
 come back a thousand times too large. A version copied from an item in metres
 before items were filed in millimetres, or from an item whose ledger entry
-predates content hashing, still carries the item's own units, and converting it
-would make it a thousand times too small.
+predates content hashing, still carries the item's own units until it is
+re-run, and converting it before then would make it a thousand times too small.
 
 `source.json` also carries `derived_from` when the project it was written from
 is a copy of something fetched from a listing: the `catalog_id`, `version_id`

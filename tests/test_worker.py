@@ -369,9 +369,10 @@ def test_export_scale_scales_artifacts_not_geometry(tmp_path):
     # reader this used to call left with the authoring stack.
     from cadless.catalog.thumbnail import load_mesh
 
-    tris = load_mesh(res.stl_path).reshape(-1, 3)
-    span = tris.max(axis=0) - tris.min(axis=0)
-    assert span == pytest.approx((2000.0, 2000.0, 2000.0), rel=1e-3)
+    for path in (res.stl_path, res.obj_path):
+        tris = load_mesh(path).reshape(-1, 3)
+        span = tris.max(axis=0) - tris.min(axis=0)
+        assert span == pytest.approx((2000.0, 2000.0, 2000.0), rel=1e-3)
 
 
 # --- the assembly measurement, through the real child ---------------------
