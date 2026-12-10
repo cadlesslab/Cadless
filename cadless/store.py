@@ -1346,6 +1346,9 @@ class Store:
         ``unverified_copy`` is given by a copy of a version that holds one, so a
         copy passes the mark on rather than clearing it.
 
+        The version returned holds ``parameters`` as they were recorded, keys as
+        text and tuples as lists, so it reads as the version read back does.
+
         Raises :class:`LookupError` when this owner has no such project, rather
         than writing into somebody else's. It is a raise and not a ``None``
         because every caller here has already found the project — a miss means
@@ -1407,7 +1410,7 @@ class Store:
                 volume,
                 bbox,
                 ts,
-                params,
+                json.loads(params_json) if params_json else {},
                 parent_version_id,
                 candidate_of_version_id,
                 plan_step,

@@ -302,8 +302,9 @@ UNAVAILABLE_STAGE = "unavailable"
 
 def _gated(code: str) -> ValidationResult:
     """The gate's verdict on ``code``, refusing as well a ``params`` block a version
-    could not record, so the repair is told why rather than the build failing to
-    be recorded once it has run.
+    could not record or give back, so the repair is told why rather than the
+    build failing to be recorded, or being read back as something else, once it
+    has run.
 
     Asked beside the gate rather than by it: the gate is the sandbox's first
     layer and is copied as it is where this package is not.
