@@ -243,6 +243,18 @@ class Settings(BaseSettings):
     # whose mesh needs more than this is not written here.
     worker_measure_memory_bytes: int = 512 * 1024 * 1024
 
+    # The least time a stored node no one holds is kept after it was last
+    # stored, found or read, and how old what a cut-short put or retirement left
+    # must be before it is removed. It covers a put between recording a node and
+    # holding it, so it is a minute at the least; the API collects this often.
+    solid_store_grace_secs: float = Field(3600.0, ge=60.0)
+    # The most bytes the stored solids no one holds may take, those within the
+    # grace period among them, before the least recently used past it go: a
+    # later build or closure that makes one of them again finds it rather than
+    # building and measuring it. Held solids count for nothing here. 0 keeps
+    # none past the grace period.
+    solid_store_unheld_max_bytes: int = Field(1024 * 1024 * 1024, ge=0)
+
     @property
     def worker_staging_root(self) -> Path:
         return self.worker_staging_dir or self.data_dir / "worker-staging"

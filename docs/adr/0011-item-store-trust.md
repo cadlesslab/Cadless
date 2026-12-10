@@ -27,8 +27,10 @@ wait for the store. An item imported before the import rebuilt is served only as
 an unverified preview until it is removed and imported again: from a route of
 its own (`/versions/{id}/preview`), for viewing only, after a format check and
 under size caps, never printed, copied or branched, and with no size reported as
-measured. A copy made of one by an earlier release keeps its package's files, as
-any project keeps its own, until each of its versions is run again.
+measured. A copy or branch an earlier release made of one is a preview the same
+way, version by version: each version it copied is marked once, at the first
+start, and so is each version a copy made whose original was gone by then, which
+nothing is left to vouch for. Running a version again ends its mark.
 
 The solid store exists (`cadless/solid_store.py`), keyed by leaf key, or by
 part key for one solid of a build of several. It files
@@ -86,6 +88,33 @@ with two strings, as dropping the first would leave the second out of the key;
 so no writer's comments stay in a node another version still holds. So a
 build is under rule 2, with the import's caveat on the toolchain its
 key names, and under rule 3's scale, its meshes included.
+
+Only a node no one holds and no node places is collected, and only once it has
+gone unused for `CADLESS_SOLID_STORE_GRACE_SECS`, an hour by default. One with
+no files, a members node, is collected then; a solid only least recently used
+first, while the solids no one holds take more than
+`CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`, 1 GiB by default, since a later build or
+closure that makes it again finds it stored. A held solid counts for nothing
+there: it is a user's. A node is used when it is stored, when a put finds it
+stored and when a closure reads it. Whatever left a node unheld -- a let-go cut
+short at shutdown, a crash between a node's rows and its hold, a closure's
+leaves -- the collection reaches it. An entry whose rows were never written
+goes once it is as old, looked for at startup and a grace period after: mostly
+a process that ended leaves one, and a put whose rows could not be written waits
+for the next start or the next put of its solid. Only where the database is in
+the data directory beside the solids, and is the one the solids name as theirs:
+the first to collect there, written down in `solids/recorded-by`. Any other
+database has no record of them and removes none, so each test keeps its data
+directory to itself; a database that replaces the one written down, rather than
+sitting beside it, collects them once that file is removed. A database restored
+from a backup keeps its id, and so reads every solid stored since as one with no
+rows. Each
+removal asks again, under the key's lock and in the transaction that removes the
+rows, that the node is unheld, unplaced and unused since, so a put that records
+it meanwhile, or a hold taken on it, keeps it; a put that found it stored and
+had not yet recorded it is refused, and records nothing. Any holder keeps a
+node, so a hold is what pins one. The API collects at startup and every grace
+period after.
 
 These writers are ordinary user builds, so they fill the store every build
 shares, and the first writer of a key wins. A script that gets past the first
@@ -258,6 +287,8 @@ Every change that writes, imports into or serves the store keeps all four.
        signature from a signer the configuration does not name counts for
        nothing;
      - a preview is served only from its own route;
+     - a copy an earlier release made of a preview, or of an original gone
+       since, is served as one until its version is run again;
      - a preview past its cap or of a bad format is refused;
      - a key, a verdict, a measured fact, a rebuild or a print never reads a
        preview.

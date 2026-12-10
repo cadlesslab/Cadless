@@ -809,6 +809,20 @@ def test_a_start_sweeps_what_a_put_left_once_it_is_old_enough(store, solids):
     assert fresh.exists()
 
 
+def test_a_start_sweeps_by_the_grace_period_it_is_given(store, solids, monkeypatch):
+    made, _ = solids
+    left = made.root / ".incoming" / "left"
+    left.mkdir(parents=True)
+    hours_ago = time.time() - 2 * 3600
+    os.utime(left, (hours_ago, hours_ago))
+    monkeypatch.setattr(settings, "solid_store_grace_secs", 3 * 3600.0)
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert left.exists()
+
+
 # ---- a build of several parts -------------------------------------------------
 
 #: A body, and an axle holding one wheel twice.
@@ -1092,6 +1106,18 @@ def test_a_kept_build_of_several_parts_is_its_version_s_root(store, solids, tmp_
 
     assert root == build_nodes(_CAR, _part_keys(solids)).root
     assert _read(store, version.id).root_key == root
+
+
+def test_every_node_of_a_kept_build_records_its_use(store, solids, tmp_path):
+    # So a node a version lets go of is kept the grace period from its use,
+    # as any node no one holds is.
+    version = _version(store, A, parts=_CAR_PARTS)
+
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    [(nodes,)] = asyncio.run(_rows(store, "SELECT count(*) FROM nodes"))
+    assert nodes > len(_SOLIDS)  # its members nodes, beside its solids
+    assert asyncio.run(_rows(store, "SELECT key FROM nodes WHERE used_at IS NULL")) == []
 
 
 def test_each_distinct_solid_of_a_build_is_a_solid_node_of_its_own(store, solids, tmp_path):
@@ -1607,3 +1633,122 @@ def test_deleting_a_project_retires_every_node_of_its_build(store, solids, tmp_p
     assert _delete(store, version.project_id)
 
     assert _nothing_left(store, solids)
+
+
+# ---- collecting what no one holds ---------------------------------------------
+
+
+def _collections_asked(monkeypatch, collected):
+    """Every collection ``SolidTasks`` asks for, each answered by ``collected``."""
+    asked = []
+
+    async def recorded(store, solids, *, grace, keep_bytes, unrecorded):
+        asked.append((grace, keep_bytes, unrecorded))
+        return await collected(len(asked))
+
+    monkeypatch.setattr(solid_tasks, "collect", recorded)
+    monkeypatch.setattr(SolidStore, "for_settings", classmethod(lambda cls, config=None: None))
+    return asked
+
+
+async def _collected_twice_then_closed(tasks, asked, times=2):
+    async def twice():
+        while len(asked) < times:
+            await asyncio.sleep(0.005)
+
+    tasks.collect_every(0.01, 5)
+    await asyncio.wait_for(twice(), 5)
+    # What waits for the store's work does not wait for a collection that never ends.
+    await asyncio.wait_for(tasks.drain(), 1)
+    await tasks.close()
+    closed_at = len(asked)
+    await asyncio.sleep(0.05)
+    return closed_at
+
+
+def test_the_nodes_no_one_holds_are_collected_at_once_and_each_grace_period_after(
+    store, monkeypatch
+):
+    async def nothing(_):
+        return []
+
+    asked = _collections_asked(monkeypatch, nothing)
+
+    closed_at = asyncio.run(_collected_twice_then_closed(SolidTasks(store), asked))
+
+    assert [ask[:2] for ask in asked[:2]] == [(0.01, 5), (0.01, 5)]
+    assert len(asked) == closed_at
+
+
+def test_the_first_collection_does_not_wait_a_grace_period(store, monkeypatch):
+    async def nothing(_):
+        return []
+
+    asked = _collections_asked(monkeypatch, nothing)
+
+    async def first_then_closed():
+        tasks = SolidTasks(store)
+        tasks.collect_every(3600.0, 0)
+        while not asked:
+            await asyncio.sleep(0.005)
+        await tasks.close()
+
+    asyncio.run(asyncio.wait_for(first_then_closed(), 5))
+
+    assert asked == [(3600.0, 0, True)]
+
+
+async def _nothing_collected(_count):
+    return []
+
+
+def test_entries_with_no_rows_are_looked_for_in_the_first_two_collections_alone(store, monkeypatch):
+    """Only a process that ended leaves one: what was too young at the start is
+    old enough a grace period later."""
+    asked = _collections_asked(monkeypatch, _nothing_collected)
+
+    asyncio.run(_collected_twice_then_closed(SolidTasks(store), asked, times=4))
+
+    assert [ask[2] for ask in asked[:4]] == [True, True, False, False]
+
+
+def test_collecting_is_started_once_however_often_it_is_asked_for(store, monkeypatch):
+    asked = _collections_asked(monkeypatch, _nothing_collected)
+
+    async def asked_twice():
+        tasks = SolidTasks(store)
+        tasks.collect_every(0.01, 5)
+        await _collected_twice_then_closed(tasks, asked, times=4)
+
+    asyncio.run(asked_twice())
+
+    assert [ask[2] for ask in asked[:4]] == [True, True, False, False]
+
+
+def test_a_collection_that_fails_is_logged_and_tried_again(store, monkeypatch, caplog):
+    async def failing_first(count):
+        if count == 1:
+            raise OSError("the disk said no")
+        return []
+
+    asked = _collections_asked(monkeypatch, failing_first)
+
+    with caplog.at_level(logging.WARNING, logger="backend.solid_tasks"):
+        asyncio.run(_collected_twice_then_closed(SolidTasks(store), asked))
+
+    assert "could not collect the nodes no one holds" in caplog.text
+    assert len(asked) >= 2
+
+
+def test_an_app_collects_from_its_start_on_the_settings_it_is_given(store, monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        SolidTasks, "collect_every", lambda self, grace, keep: asked.append((grace, keep))
+    )
+    monkeypatch.setattr(settings, "solid_store_grace_secs", 120.0)
+    monkeypatch.setattr(settings, "solid_store_unheld_max_bytes", 5)
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert asked == [(120.0, 5)]

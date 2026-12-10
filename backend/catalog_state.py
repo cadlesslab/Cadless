@@ -29,7 +29,7 @@ from cadless.catalog.domains import find_domain
 from cadless.catalog.importer import preview_items
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.scoped_store import ScopedStore
-from cadless.store import Project
+from cadless.store import Project, ScriptVersion
 
 logger = logging.getLogger(__name__)
 
@@ -150,10 +150,52 @@ async def is_preview(store: ScopedStore, project_id: int) -> bool:
     return bool(await asyncio.to_thread(preview_items, [project.catalog_item_id]))
 
 
+#: What a version marked as a copy is refused, and what ends it. "May": a version
+#: whose lineage broke, or that nothing has settled yet, is marked without being
+#: shown to be a copy. Not the item's remedy: removing the item would leave the
+#: copy as it is.
+COPY_REFUSAL = (
+    "This version may hold files an earlier release copied from an item this engine "
+    "did not rebuild, so it is shown only as an unverified preview and cannot be "
+    "{action}. Running it again, while it can still be traced to the catalog item "
+    "it came from, makes its files this engine's own; building it again makes a new "
+    "version that is."
+)
+
+
+def is_unverified_copy(version: ScriptVersion) -> bool:
+    """Whether ``version`` holds files copied from an item no rebuild vouches for.
+
+    One not yet settled counts: until something has looked, nothing says its
+    files are the engine's.
+    """
+    return version.unverified_copy is not False
+
+
+async def is_unverified(store: ScopedStore, version: ScriptVersion) -> bool:
+    """Whether ``version`` is shown only as an unverified preview, as an item or a copy."""
+    return is_unverified_copy(version) or await is_preview(store, version.project_id)
+
+
 async def is_preview_version(store: ScopedStore, version_id: int) -> bool:
-    """Whether ``version_id`` belongs to a preview. An unknown version is not one."""
+    """Whether ``version_id`` is shown only as a preview. An unknown version is not one."""
     version = await store.get_version(version_id)
-    return version is not None and await is_preview(store, version.project_id)
+    return version is not None and await is_unverified(store, version)
+
+
+async def preview_refusal(store: ScopedStore, version_id: int, action: str) -> str | None:
+    """Why ``version_id`` cannot be ``action``, as a preview; ``None`` when it is not one.
+
+    A copy is told its own remedy, which differs from an item's.
+    """
+    version = await store.get_version(version_id)
+    if version is None:
+        return None
+    if is_unverified_copy(version):
+        return COPY_REFUSAL.format(action=action)
+    if await is_preview(store, version.project_id):
+        return PREVIEW_REFUSAL.format(action=action)
+    return None
 
 
 async def reject_if_preview(store: ScopedStore, project_id: int, action: str) -> None:

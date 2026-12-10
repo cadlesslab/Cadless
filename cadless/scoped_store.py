@@ -181,6 +181,18 @@ class ScopedStore:
     async def set_current_version(self, project_id: int, version_id: int) -> bool:
         return await self._store.set_current_version(project_id, version_id, owner=self._owner)
 
+    async def mark_rebuilt(
+        self,
+        version_id: int,
+        *,
+        volume: float | None,
+        bbox: Sequence[float] | None,
+        files: Mapping[str, str],
+    ) -> None:
+        await self._store.mark_rebuilt(
+            version_id, volume=volume, bbox=bbox, files=files, owner=self._owner
+        )
+
     async def keep_version_solid(
         self,
         version_id: int,

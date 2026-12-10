@@ -50,6 +50,10 @@ UNSCOPED_BY_DESIGN = {
     # replies pending for good; reachable from a route, it could settle a turn
     # another request is still running.
     "settle_interrupted_turns",
+    # Settles every owner's versions an earlier release copied, at startup,
+    # before any request exists. Scoped, it would leave every other owner's
+    # copies unsettled, which reads as unverified for good.
+    "settle_copies",
     # The solid store's rows. A node is content under the key the engine
     # computed for it, so it is the installation's rather than anyone's: two
     # owners who build the same leaf hold the one node. Scoped, a retirement
@@ -65,6 +69,13 @@ UNSCOPED_BY_DESIGN = {
     # with the keys it was given and nothing else.
     "parents_first",
     "replace_solid_node",
+    # What the store may collect, and when a node was last used: the same
+    # installation-wide rows, for the same reason.
+    "unheld_nodes",
+    "touch_nodes",
+    "node_keys",
+    # Which database this is, for the solids it records beside it.
+    "identity",
 }
 
 # On the scoped view but taking no owner, because they read no rows.
@@ -157,7 +168,9 @@ NARROWED_ON_PURPOSE = {
     # store's own copy of a project keeps a source's times; a backdated message
     # would count, or stop counting, toward the size a build is held to.
     "add_message": {"created_at"},
-    "add_version": {"created_at"},
+    # `unverified_copy` would let a request choose whether a version is marked,
+    # where the store decides it. Only its own copy and branch carry a source's mark.
+    "add_version": {"created_at", "unverified_copy"},
 }
 
 
