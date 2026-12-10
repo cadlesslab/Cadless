@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import BinaryIO
 
 from cadless.artifact_kinds import (
     ASSEMBLY_FILES,
@@ -165,9 +166,7 @@ def copy_file(held: int, name: str, dest: Path | int, cap: int) -> tuple[int, st
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
     it is read; nothing of it is left in ``dest`` then.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
+    with _open_taken(held, name, cap) as reader:
         at = dest if isinstance(dest, int) else None
         target = name if at is not None else dest / name
         written = os.open(
@@ -193,9 +192,7 @@ def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
 
     Nothing is written. Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
+    with _open_taken(held, name, cap) as reader:
         size = 0
         digest = hashlib.sha256()
         for chunk in _chunks(reader, name, cap):
@@ -209,16 +206,20 @@ def read_file(held: int, name: str, cap: int) -> bytes:
 
     Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
+    with _open_taken(held, name, cap) as reader:
         return b"".join(_chunks(reader, name, cap))
 
 
-def _open_taken(held: int, name: str) -> int:
-    """``name`` in the held directory, opened for reading without following a link."""
+def _open_taken(held: int, name: str, cap: int) -> BinaryIO:
+    """``name`` in the held directory, opened for reading without following a link, and
+    checked once open as a plain file with one link within ``cap``.
+
+    Checked before it is read through, and closed where it is refused: anything but a
+    plain file -- a directory planted under the name opens as well -- would otherwise
+    fail the reader's own open, leaving the descriptor open with no one to close it.
+    """
     try:
-        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
     except OSError as refused:
         # Not followed: a file swapped for a link since the first look is no
         # longer the build's to take, nor is one that has gone, nor one the
@@ -229,6 +230,12 @@ def _open_taken(held: int, name: str) -> int:
             raise StagingRefused(f"{name} was removed while it was taken") from None
         if refused.errno in (errno.EACCES, errno.EPERM):
             raise StagingRefused(f"{name} could not be read") from None
+        raise
+    try:
+        _check(os.fstat(source), name, cap)
+        return open(source, "rb")
+    except BaseException:
+        os.close(source)
         raise
 
 
@@ -256,8 +263,8 @@ def take_run(
 
     ``dest`` is a directory, made where it is not there, or a descriptor of one
     held open, which everything here is then done in: listed, cleared and written
-    through the descriptor, so a directory above it swapped for a link leads
-    nothing here anywhere else.
+    through the descriptor, so the directory, or one above it, swapped for a link
+    leads nothing here anywhere else.
 
     Every other name a build writes is checked before anything is copied, so a
     refused run leaves ``dest`` as it was. Then the files an earlier build left in

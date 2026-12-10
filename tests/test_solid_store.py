@@ -8,6 +8,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import os
@@ -1435,31 +1436,12 @@ def test_a_put_places_nothing_from_where_its_incoming_holder_was_swapped_to_lead
     )
 
 
-class _Reply:
-    """Reads as a worker's reply does: its whole body once, then nothing."""
-
-    def __init__(self, body: dict):
-        self._said = json.dumps(body).encode()
-
-    def read1(self, size=-1):
-        said, self._said = self._said, b""
-        return said
-
-    read = read1
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        return False
-
-
 def _measured_by_a_worker(monkeypatch, tmp_path, before=None):
     """A store measuring on a stand-in worker reached as a real one is, and the solids sent.
 
     The worker writes every level's mesh into the directory it is sent, as
     a real one does, each a byte shorter than the one before; ``before`` is
-    called with the request first. The worker client takes them out of
+    called with the request's body first. The worker client takes them out of
     staging into the directory the store hands it, as it does for a real one.
     """
     import urllib.request
@@ -1474,16 +1456,15 @@ def _measured_by_a_worker(monkeypatch, tmp_path, before=None):
         run = Path(body["export_dir"])
         for level, file in enumerate(LEVELS):
             (run / file).write_bytes(b"m" * (len(LEVELS) - level))
-        return _Reply(
-            {
-                "ok": True,
-                "volume": 6.0,
-                "bbox": [1.0, 2.0, 3.0],
-                "manifold": True,
-                "levels": _LEVELS_SAID,
-                "glb_path": str(run / LEVELS[0]),
-            }
-        )
+        said = {
+            "ok": True,
+            "volume": 6.0,
+            "bbox": [1.0, 2.0, 3.0],
+            "manifold": True,
+            "levels": _LEVELS_SAID,
+            "glb_path": str(run / LEVELS[0]),
+        }
+        return io.BytesIO(json.dumps(said).encode())
 
     monkeypatch.setattr(urllib.request, "urlopen", worker)
     data = tmp_path / "data"
@@ -1519,11 +1500,22 @@ def test_a_measurement_writes_and_removes_nothing_where_a_swapped_directory_lead
         link.symlink_to(target, target_is_directory=True)
 
     solids, _ = _measured_by_a_worker(monkeypatch, tmp_path, before=swap)
+    taken_from, meshes_taken = [], solids._meshes_taken
 
-    # Refused, or put in place from what the store holds: either way not through the link.
-    with contextlib.suppress(SolidRefused, OSError):
+    def recorded(made, claim, meshes):
+        taken_from.append(sorted(os.listdir(made)))
+        return meshes_taken(made, claim, meshes)
+
+    monkeypatch.setattr(solids, "_meshes_taken", recorded)
+
+    if swapped == ".incoming":
+        # Left a link, ``.incoming`` is not renamed out of: the copy is not put in place.
+        with pytest.raises(OSError):
+            _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+    else:
         _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
 
+    assert taken_from == [sorted(LEVELS)]
     (led,) = list(elsewhere.rglob(LEVELS[0]))
     assert {p.name: p.read_bytes() for p in led.parent.iterdir()} == {LEVELS[0]: b"not the store's"}
 
@@ -1555,8 +1547,7 @@ def test_what_is_measured_is_the_solid_a_put_copied_whatever_its_holder_leads_to
 
     monkeypatch.setattr(solids, "_take", swapped_once_taken)
 
-    with contextlib.suppress(SolidRefused):
-        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+    _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
 
     assert sent == [b"built"]
 
@@ -2940,9 +2931,16 @@ def test_a_database_made_before_the_solid_store_gains_it_in_place(tmp_path):
     assert "root_key" in columns and root_key is None
 
 
-def test_the_store_measures_its_own_copy_before_putting_it_in_place(solids, tmp_path):
+def test_the_store_measures_its_own_copy_before_putting_it_in_place(solids, tmp_path, monkeypatch):
     source = _source(tmp_path / "s", {"solid.brep": b"the solid"})
-    handed = []
+    handed, take = [], solids._take
+
+    def taken_then_changed(source, claim):
+        taken = take(source, claim)
+        (source / "solid.brep").write_bytes(b"the build's, changed since")
+        return taken
+
+    monkeypatch.setattr(solids, "_take", taken_then_changed)
 
     def measure(solid):
         handed.append((solid, solids.entry(KEY)))
@@ -2976,6 +2974,52 @@ def test_a_copy_whose_solid_is_no_longer_a_plain_file_is_refused_unmeasured(
     with pytest.raises(SolidRefused, match="cannot be measured"):
         _put(solids, _source(tmp_path / "s", {"solid.brep": b"the solid"}))
     assert measured == []
+    assert solids.entry(KEY) is None
+
+
+def test_a_copy_whose_solid_was_rewritten_in_place_is_refused_unmeasured(
+    solids, tmp_path, monkeypatch
+):
+    """What is measured is the solid as copied: rewritten in place since, through no
+    link, it is another solid, refused rather than measured and recorded with this one."""
+    take, measured = solids._take, []
+
+    def taken_then_rewritten(source, claim):
+        taken = take(source, claim)
+        rewritten = os.open("solid.brep", os.O_WRONLY | os.O_TRUNC, dir_fd=claim)
+        with open(rewritten, "wb") as out:
+            out.write(b"another")
+        return taken
+
+    monkeypatch.setattr(solids, "_take", taken_then_rewritten)
+    solids.measure = lambda solid, into: measured.append(solid)
+
+    with pytest.raises(SolidRefused, match="changed after it was copied"):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"the solid"}))
+    assert measured == []
+    assert solids.entry(KEY) is None
+
+
+def test_a_copy_whose_solid_grew_past_the_solid_cap_is_refused_unread(tmp_path, monkeypatch):
+    """The solid is read for measuring within the cap it was copied to, so one grown past
+    it since is refused before it is read whole, whatever the store's cap for others."""
+    data = tmp_path / "data"
+    solids = SolidStore(
+        data / "solids", staging_root=data / "staging", cap=_CAP, solid_cap=16, measure=_measure
+    )
+    take = solids._take
+
+    def taken_then_grown(source, claim):
+        taken = take(source, claim)
+        grown = os.open("solid.brep", os.O_WRONLY | os.O_APPEND, dir_fd=claim)
+        with open(grown, "wb") as out:
+            out.write(b"#" * 32)
+        return taken
+
+    monkeypatch.setattr(solids, "_take", taken_then_grown)
+
+    with pytest.raises(SolidRefused, match="past the cap of 16"):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"the solid"}))
     assert solids.entry(KEY) is None
 
 

@@ -371,8 +371,8 @@ def on_the_worker(config: Settings | None = None) -> Measure:
 
     The solid goes as a kit of one part placing it where it stands: a solid is
     stored unplaced, its parts place it, so one stored placed is refused there
-    rather than measured somewhere else. Its size is asked before it is read,
-    so a solid past what a measurement may send is refused unsent. The kit is
+    rather than measured somewhere else. A solid past what a measurement may
+    send is refused before a kit is made of it. The kit is
     written here rather than by the kernel's encoder, so the API never loads the
     kernel to send it. The worker writes the solid's meshes at every level in
     the same request, from the solid it measures, and they are taken into the
@@ -649,7 +649,7 @@ class SolidStore:
         incoming, claim = self._claim_incoming()
         try:
             solid = self._take(source, claim)
-            measured, meshes, meshed = self._measured(claim)
+            measured, meshes, meshed = self._measured(claim, _digest(solid, SOLID))
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
@@ -755,7 +755,9 @@ class SolidStore:
         finally:
             os.close(holder)
 
-    def _measured(self, claim: int) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
+    def _measured(
+        self, claim: int, copied: str | None
+    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
         """What :attr:`measure` made of the solid in ``claim``: its facts, meshes and their files.
 
         Refused unless the facts read as a solid's and the meshes as every one
@@ -763,7 +765,7 @@ class SolidStore:
         it in triangles or in bytes: so an entry is never put in place with a
         record it would itself refuse to read back, or a coarse mesh larger than
         the one finer than it. The meshes are written into a directory of
-        their own inside ``incoming`` and taken from it as staged files are,
+        their own inside the copy and taken from it as staged files are,
         each a plain file under its own name and the size cap, then copied in
         beside the solid; the directory is removed whatever comes of it.
 
@@ -771,13 +773,17 @@ class SolidStore:
         the put holds: the solid measured is read through it, and the meshes'
         directory is handed to the measurement as made there and held open. By
         path, ``.incoming`` swapped for a link would have another solid measured
-        and recorded with this one, and the measurement's files removed and
-        written wherever the link leads.
+        and recorded with this one, and the files there named as an earlier
+        build's removed, and the measurement's written, wherever the link leads. What is read is measured only where its
+        digest is ``copied``, the one the copy was written with: rewritten in
+        place since, it is another solid, which no link is needed to put there.
         """
         try:
             solid = staging.read_file(claim, SOLID, self.solid_cap)
         except StagingRefused as refused:
             raise SolidRefused(f"the solid cannot be measured: {refused}") from None
+        if hashlib.sha256(solid).hexdigest() != copied:
+            raise SolidRefused("the solid cannot be measured: it changed after it was copied")
         os.mkdir(_MESHES_DIR, dir_fd=claim)
         try:
             made = os.open(_MESHES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=claim)

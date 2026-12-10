@@ -280,8 +280,8 @@ before copying it, so it keeps none it could not send to be measured again; its
 meshes are held to `worker_file_max_bytes`. It sends the solid as read through
 the copy it holds, and has the meshes taken into a directory it holds open,
 given as `export_dir` by its descriptor -- the files are then reported by name
-alone -- so a directory above the copy swapped for a link leads neither what is
-measured nor what is written anywhere else.
+alone -- so neither a directory above the copy nor the meshes' directory itself,
+swapped for a link, leads what is measured or what is written anywhere else.
 The solid store names each mesh of a solid by its key, a leaf's or a part's,
 its level, its linear deflection (relative to each edge's size) and angular
 deflection (in radians), and `exporters.mesher()`: the kernel parts of the
