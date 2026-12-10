@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -679,7 +680,7 @@ def test_retiring_a_key_not_stored_says_so(solids):
 
 def test_a_retired_key_is_gone_even_where_removing_it_is_cut_short(solids, tmp_path, monkeypatch):
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"recalled"}))
-    monkeypatch.setattr(solid_store, "_discard", lambda path: None)
+    monkeypatch.setattr(solid_store, "_discard", lambda path, **at: None)
 
     solids.retire(KEY)
 
@@ -1015,9 +1016,9 @@ def test_an_entry_another_put_placed_after_the_damage_was_found_is_not_set_aside
     _cut_short(solids.entry(KEY))
     place, met = solids._place, []
 
-    def then_retired_and_put_again(prepared):
+    def then_retired_and_put_again(prefix, prepared):
         try:
-            return place(prepared)
+            return place(prefix, prepared)
         except solid_store.EntryDamaged:
             if not met:  # a direct retirement and put, which take no lock
                 met.append(prepared.key)
@@ -1039,9 +1040,9 @@ def test_an_entry_found_sound_and_retired_before_the_put_is_done_is_not_replaced
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     place, retired = solids._place, []
 
-    def retired_first(prepared):
+    def retired_first(prefix, prepared):
         retired.append(solids.retire(prepared.key))
-        return place(prepared)
+        return place(prefix, prepared)
 
     monkeypatch.setattr(solids, "_place", retired_first)
 
@@ -1059,13 +1060,13 @@ def test_a_copy_that_lost_its_place_to_an_entry_retired_since_is_put_in_place(
 ):
     placed, lost = solid_store._placed, []
 
-    def lost_once(incoming, final):
+    def lost_once(incoming, claim, key, prefix):
         # As if another put had placed an entry first, retired by the time it is
         # looked for: nothing stands, yet this put made a copy to put there.
         if not lost:
-            lost.append(final)
+            lost.append(key)
             return False
-        return placed(incoming, final)
+        return placed(incoming, claim, key, prefix)
 
     monkeypatch.setattr(solid_store, "_placed", lost_once)
 
@@ -1152,9 +1153,9 @@ def test_a_put_made_ready_where_a_sound_entry_stood_never_replaces_it(
     place, measured = solids._place, []
     monkeypatch.setattr(solids, "measure", _meshing(lambda solid: measured.append(solid) or _FACTS))
 
-    def damaged_meanwhile(prepared):
+    def damaged_meanwhile(prefix, prepared):
         _cut_short(solids.entry(KEY))  # sound when the put was made ready, so not copied
-        return place(prepared)
+        return place(prefix, prepared)
 
     monkeypatch.setattr(solids, "_place", damaged_meanwhile)
 
@@ -1259,6 +1260,287 @@ def test_a_retirement_without_the_lock_refuses_a_prefix_swapped_for_a_link(solid
     assert (elsewhere / KEY / "kept").read_bytes() == b"not the store's"
 
 
+def _sound_entry_elsewhere(tmp_path, solid):
+    """A sound entry under :data:`KEY` holding ``solid``, as another store wrote it."""
+    other = SolidStore(
+        tmp_path / "other" / "solids",
+        staging_root=tmp_path / "other" / "worker-staging",
+        cap=_CAP,
+        measure=_measure,
+    )
+    _put(other, _source(tmp_path / "other-source", {"solid.brep": solid}))
+    return other.entry(KEY)
+
+
+@pytest.mark.parametrize("there", ["nothing", "a sound entry"])
+@pytest.mark.parametrize("through", ["store_solid", "put"])
+def test_a_put_places_its_copy_in_the_prefix_it_holds_not_where_a_link_leads(
+    store, solids, tmp_path, monkeypatch, there, through
+):
+    """Renamed into the prefix it holds: a writer of the data directory who swaps that
+    prefix for a link meanwhile would otherwise have the copy land where the link
+    leads."""
+    prefix, moved, elsewhere = solids.root / KEY[:2], tmp_path / "moved", tmp_path / "elsewhere"
+    prefix.mkdir(parents=True)
+    elsewhere.mkdir()
+    if there == "a sound entry":
+        shutil.copytree(_sound_entry_elsewhere(tmp_path, b"planted"), elsewhere / KEY)
+    planted = sorted(p.name for p in elsewhere.rglob("*"))
+    real = solids._place
+
+    def swapped_first(*args, **at):
+        if not prefix.is_symlink():
+            prefix.rename(moved)
+            prefix.symlink_to(elsewhere, target_is_directory=True)
+        return real(*args, **at)
+
+    monkeypatch.setattr(solids, "_place", swapped_first)
+    source = _source(tmp_path / "s", {"solid.brep": b"built"})
+
+    if through == "put":
+        stored = _put(solids, source)
+    else:
+        stored = _store_solid(store, solids, source)
+
+    assert stored.created
+    assert (moved / KEY / "solid.brep").read_bytes() == b"built"
+    assert sorted(p.name for p in elsewhere.rglob("*")) == planted
+
+
+@pytest.mark.parametrize("through", ["store_solid", "put"])
+def test_a_put_that_finds_its_key_taken_reads_the_entry_in_the_prefix_it_holds(
+    store, solids, tmp_path, monkeypatch, through
+):
+    """Read back through the prefix it holds: an entry planted where a swapped prefix
+    leads would otherwise be taken for the one stored under the key, and recorded."""
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+    prefix, elsewhere = solids.root / KEY[:2], tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    shutil.copytree(_sound_entry_elsewhere(tmp_path, b"planted"), elsewhere / KEY)
+    real = solids._place
+
+    def swapped_first(*args, **at):
+        if not prefix.is_symlink():
+            prefix.rename(tmp_path / "moved")
+            prefix.symlink_to(elsewhere, target_is_directory=True)
+        return real(*args, **at)
+
+    monkeypatch.setattr(solids, "_place", swapped_first)
+    source = _source(tmp_path / "b", {"solid.brep": b"second"})
+
+    if through == "put":
+        stored = _put(solids, source)
+    else:
+        stored = _store_solid(store, solids, source)
+
+    assert not stored.created
+    (solid,) = [f for f in stored.files if f.name == "solid.brep"]
+    assert solid.sha256 == hashlib.sha256(b"first").hexdigest()
+
+
+@pytest.mark.parametrize("planted", ["a link to a sound entry", "a file"])
+def test_an_entry_swapped_for_a_link_or_a_file_is_read_as_damage(
+    solids, tmp_path, monkeypatch, planted
+):
+    """What stands under the key is read as an entry only as a directory, opened
+    without following a link: a link to a sound entry elsewhere would otherwise
+    answer as the one stored."""
+    _put(solids, _source(tmp_path / "a", {"solid.brep": b"first"}))
+    entry, real = solids.entry(KEY), solids._place
+
+    def swapped_first(prefix, prepared):
+        entry.rename(tmp_path / "moved")
+        if planted == "a file":
+            entry.write_bytes(b"not an entry")
+        else:
+            entry.symlink_to(_sound_entry_elsewhere(tmp_path, b"planted"), target_is_directory=True)
+        return real(prefix, prepared)
+
+    monkeypatch.setattr(solids, "_place", swapped_first)
+
+    with pytest.raises(solid_store.EntryDamaged):
+        _put(solids, _source(tmp_path / "b", {"solid.brep": b"second"}))
+
+
+def test_a_put_refuses_an_incoming_holder_that_is_a_link(solids, tmp_path):
+    """Its copy is made in ``.incoming`` opened without following a link: one a writer
+    of the data directory swapped for a link would have the copy written, and
+    measured, where it leads."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    solids.root.mkdir(parents=True)
+    (solids.root / ".incoming").symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(OSError) as refused:
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    assert refused.value.errno in (errno.ENOTDIR, errno.ELOOP)
+    assert list(elsewhere.iterdir()) == []
+    assert solids.entry(KEY) is None
+
+
+@pytest.mark.parametrize("then", ["left", "swapped back before the record is written"])
+def test_a_put_places_nothing_from_where_its_incoming_holder_was_swapped_to_lead(
+    solids, tmp_path, monkeypatch, then
+):
+    """The meshes are taken from the directory made for them in the copy claimed,
+    held open: with ``.incoming`` swapped for a link while the solid is measured,
+    what the measurement wrote lands where the link leads and is not taken, nor is
+    the copy there removed. Taken by path, they would be the meshes planted there,
+    put in place once the swap is undone."""
+    holder, moved, elsewhere = solids.root / ".incoming", tmp_path / "moved", tmp_path / "elsewhere"
+    measure, write_meta, planted = solids.measure, solid_store._write_meta, []
+
+    def swapped_first(solid, into):
+        copy = elsewhere / into.parent.name
+        holder.rename(moved)
+        holder.symlink_to(elsewhere, target_is_directory=True)
+        (copy / into.name).mkdir(parents=True)
+        (copy / "solid.brep").write_bytes(b"planted")
+        planted.append(copy / into.name)
+        return measure(solid, into)
+
+    def swapped_back(*args, **kwargs):
+        holder.unlink()
+        moved.rename(holder)
+        return write_meta(*args, **kwargs)
+
+    solids.measure = swapped_first
+    if then == "swapped back before the record is written":
+        monkeypatch.setattr(solid_store, "_write_meta", swapped_back)
+
+    with pytest.raises(SolidRefused):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    assert solids.entry(KEY) is None
+    (meshes,) = planted
+    assert (meshes.parent / "solid.brep").read_bytes() == b"planted"
+    assert sorted(p.name for p in meshes.iterdir()) == sorted(LEVELS)
+
+
+def test_a_link_planted_in_a_put_s_copy_is_not_written_through(solids, tmp_path):
+    """Its record is made, not opened, in the directory it claimed: by path, a link
+    planted under the record's name would have the record written over whatever
+    the link leads to."""
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"kept")
+    measure = solids.measure
+
+    def planted_first(solid, into):
+        (into.parent / "meta.json").symlink_to(victim)
+        return measure(solid, into)
+
+    solids.measure = planted_first
+
+    with pytest.raises(SolidRefused, match="record"):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    assert victim.read_bytes() == b"kept"
+    assert solids.entry(KEY) is None
+
+
+def test_a_put_writes_its_copy_only_into_the_directory_it_claimed(solids, tmp_path, monkeypatch):
+    """The solid is copied, and the meshes' directory made, through the directory
+    claimed: by path, ``.incoming`` swapped for a link once claimed would have them
+    written where the link leads."""
+    holder, elsewhere = solids.root / ".incoming", tmp_path / "elsewhere"
+    take, led = solids._take, []
+
+    def swapped_first(source, claim):
+        (claimed,) = os.listdir(holder)
+        holder.rename(tmp_path / "moved")
+        holder.symlink_to(elsewhere, target_is_directory=True)
+        (elsewhere / claimed).mkdir(parents=True)
+        led.append(elsewhere / claimed)
+        return take(source, claim)
+
+    monkeypatch.setattr(solids, "_take", swapped_first)
+
+    with pytest.raises((SolidRefused, OSError)):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    (copy,) = led
+    assert list(copy.iterdir()) == []
+    assert solids.entry(KEY) is None
+
+
+def test_the_store_s_mark_is_not_linked_to_what_a_link_in_its_place_leads_to(
+    solids, tmp_path, monkeypatch
+):
+    """Linked into place without following a link: followed, a link swapped in for the
+    file written would make the mark another name for what it leads to."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text(_ID)
+    link = os.link
+
+    def swapped_first(source, target, **at):
+        os.unlink(source, dir_fd=at.get("src_dir_fd"))
+        os.symlink(elsewhere, source, dir_fd=at.get("src_dir_fd"))
+        return link(source, target, **at)
+
+    monkeypatch.setattr(solid_store.os, "link", swapped_first)
+
+    solids.recorded_by(_ID)
+
+    mark = solids.root / "recorded-by"
+    assert not os.path.samestat(os.stat(mark, follow_symlinks=False), os.stat(elsewhere))
+
+
+def test_a_put_places_only_the_copy_it_claimed(solids, tmp_path, monkeypatch):
+    """Renamed out of ``.incoming`` only where the name there, asked just before, is
+    still the directory the put claimed: a writer of the data directory who put
+    another in its place would otherwise have that one put in place under the key."""
+    real = solids._place
+
+    def replaced_first(prefix, prepared):
+        prepared.incoming.rename(tmp_path / "aside")
+        prepared.incoming.mkdir()
+        (prepared.incoming / "solid.brep").write_bytes(b"planted")
+        return real(prefix, prepared)
+
+    monkeypatch.setattr(solids, "_place", replaced_first)
+
+    with pytest.raises(SolidRefused, match="moved before it was put in place"):
+        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+
+    assert solids.entry(KEY) is None
+
+
+@pytest.mark.parametrize("through", ["retire", "retire_solid"])
+def test_a_retirement_refuses_a_retired_holder_that_is_a_link(store, solids, tmp_path, through):
+    """Set aside into ``.retired`` opened without following a link: one a writer of the
+    data directory swapped for a link would have the entry moved where it leads."""
+    _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (solids.root / ".retired").symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(OSError) as refused:
+        if through == "retire":
+            solids.retire(KEY)
+        else:
+            asyncio.run(retire_solid(store, solids, KEY))
+
+    assert refused.value.errno in (errno.ENOTDIR, errno.ELOOP)
+    assert list(elsewhere.iterdir()) == []
+    assert (solids.entry(KEY) / "solid.brep").read_bytes() == b"built"
+
+
+def test_the_store_s_mark_refuses_an_incoming_holder_that_is_a_link(solids, tmp_path):
+    """Written in ``.incoming`` opened without following a link, as a put's copy is."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    solids.root.mkdir(parents=True)
+    (solids.root / ".incoming").symlink_to(elsewhere, target_is_directory=True)
+
+    with pytest.raises(OSError) as refused:
+        solids.recorded_by(_ID)
+
+    assert refused.value.errno in (errno.ENOTDIR, errno.ELOOP)
+    assert list(elsewhere.iterdir()) == []
+    assert not (solids.root / "recorded-by").exists()
+
+
 def test_a_retirement_that_cannot_remove_the_files_keeps_the_rows(
     store, solids, tmp_path, monkeypatch
 ):
@@ -1336,19 +1618,20 @@ def test_a_root_that_comes_to_reach_staging_as_a_put_begins_copies_nothing_there
     solids = SolidStore(data / "solids", staging_root=data / "staging", cap=_CAP, measure=_measure)
     solids.root.mkdir(parents=True)
     source = _source(tmp_path / "s", {"solid.brep": b"b"})
-    mkdir, copy, copied_into = Path.mkdir, solid_store.staging.copy_file, []
+    mkdir, copy, copied_into = os.mkdir, solid_store.staging.copy_file, []
 
-    def swapped_as_it_is_made(path, *args, **kwargs):
-        if path.parent.name == ".incoming" and not (data / "solids").is_symlink():
+    def swapped_as_it_is_made(path, *args, dir_fd=None, **kwargs):
+        # The claimed directory is made in ``.incoming`` held open.
+        if dir_fd is not None and not (data / "solids").is_symlink():
             (data / "solids").rename(data / "aside")
             (data / "solids").symlink_to(data / "staging")
-        return mkdir(path, *args, **kwargs)
+        return mkdir(path, *args, dir_fd=dir_fd, **kwargs)
 
     def recorded(held, name, dest, cap):
         copied_into.append(Path(dest).resolve())
         return copy(held, name, dest, cap)
 
-    monkeypatch.setattr(Path, "mkdir", swapped_as_it_is_made)
+    monkeypatch.setattr(solid_store.os, "mkdir", swapped_as_it_is_made)
     monkeypatch.setattr(solid_store.staging, "copy_file", recorded)
 
     with pytest.raises(SolidRefused, match="overlaps"):
@@ -1356,12 +1639,48 @@ def test_a_root_that_comes_to_reach_staging_as_a_put_begins_copies_nothing_there
 
     staging_root = (data / "staging").resolve()
     assert not any(staging_root in dest.parents for dest in copied_into)
-    assert list((data / "staging" / ".incoming").iterdir()) == []
+    assert list((data / "staging").rglob("*")) == []
 
 
 async def _take_the_lock(solids):
     async with solid_store._locked(solids, KEY):
         pass
+
+
+def _open_on(path):
+    """This process's descriptors open on ``path``."""
+    found = []
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            if os.readlink(f"/proc/self/fd/{fd}") == str(path):
+                found.append(fd)
+    return found
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/fd is Linux's")
+def test_a_waiter_cancelled_while_its_prefix_is_made_leaves_nothing_open(solids, monkeypatch):
+    """The prefix is opened on the loop once a thread has made it: opened in that
+    thread, a waiter cancelled meanwhile would leave it open, with no one to close it."""
+    made, release, prefix_of = threading.Event(), threading.Event(), solids._prefix
+
+    def slowly(key):
+        made.set()
+        release.wait(10)
+        return prefix_of(key)
+
+    monkeypatch.setattr(solids, "_prefix", slowly)
+
+    async def cancelled():
+        waiter = asyncio.ensure_future(_take_the_lock(solids))
+        await asyncio.to_thread(made.wait, 10)
+        waiter.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiter
+        release.set()
+
+    asyncio.run(cancelled())  # ends once the thread making the prefix has
+
+    assert _open_on(solids.root / KEY[:2]) == []
 
 
 def _lock_is_free(solids):
@@ -1849,7 +2168,9 @@ def _flushes(monkeypatch):
 
     def renamed(source, target, **at):
         rename(source, target, **at)
-        events.append(("rename", str(source)))
+        held = at.get("src_dir_fd")
+        where = "" if held is None else os.readlink(f"/proc/self/fd/{held}") + "/"
+        events.append(("rename", f"{where}{source}"))
 
     monkeypatch.setattr(solid_store.os, "fsync", synced)
     monkeypatch.setattr(solid_store.os, "rename", renamed)
@@ -2162,9 +2483,9 @@ def test_a_copy_let_go_is_removed_off_the_event_loop(store, solids, tmp_path, mo
     _damaged_and_keyed_by_an_item(store, solids, tmp_path)
     discard, on_the_loop = solid_store._discard, []
 
-    def discarded(path):
+    def discarded(path, **at):
         on_the_loop.append(threading.current_thread() is threading.main_thread())
-        discard(path)
+        discard(path, **at)
 
     monkeypatch.setattr(solid_store, "_discard", discarded)
 
@@ -3175,9 +3496,9 @@ def test_a_store_refused_as_its_entry_was_retired_meanwhile_records_nothing(
     _put(solids, _source(tmp_path / "a", {"solid.brep": b"first build"}))
     place = solids._place
 
-    def retired_first(prepared):
+    def retired_first(prefix, prepared):
         solids.retire(prepared.key)
-        return place(prepared)
+        return place(prefix, prepared)
 
     monkeypatch.setattr(solids, "_place", retired_first)
 
@@ -3229,14 +3550,15 @@ def test_a_database_that_loses_the_race_to_the_mark_is_not_written_down(solids, 
 def test_what_a_mark_cut_short_leaves_is_swept(solids, monkeypatch):
     unlink = os.unlink
     kept = []
-    monkeypatch.setattr(solid_store.os, "unlink", lambda path: kept.append(path))
+    monkeypatch.setattr(solid_store.os, "unlink", lambda path, **at: kept.append(path))
     assert solids.recorded_by(_ID)
     monkeypatch.setattr(solid_store.os, "unlink", unlink)
-    assert len(kept) == 1 and os.path.exists(kept[0])
+    (left,) = [solids.root / ".incoming" / name for name in kept]
+    assert left.exists()
 
     solids.sweep(grace=0)
 
-    assert not os.path.exists(kept[0])
+    assert not left.exists()
 
 
 def test_a_root_linked_elsewhere_since_the_store_was_opened_is_not_marked(solids, tmp_path):
