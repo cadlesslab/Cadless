@@ -1,10 +1,12 @@
 """Static-validation tests."""
 
+import ast
 import time
 from pathlib import Path
 
 import pytest
 
+from cadless import validation
 from cadless.api_subset import ALLOWED_EXAMPLE, REJECTED_EXAMPLE
 from cadless.few_shot import FEW_SHOT
 from cadless.validation import validate_code, validate_recipe
@@ -425,3 +427,25 @@ def test_a_dict_is_still_a_recipe_s_to_make():
     # A display with keys is a dict, ordered as written, which the set rule leaves.
     res = validate_recipe(_CLOSED + "sizes = {'a': 1, **{'b': 2}}\nwide = {k: 1 for k in 'ab'}\n")
     assert res.ok, res.reasons
+
+
+def test_the_gate_loads_with_nothing_from_the_package_but_its_policy():
+    """The gate is copied as it is where the rest of the package is not, so a
+    module-level import of anything else breaks the copy the next time it is
+    taken. An import inside a function the copy never calls is not one."""
+    tree = ast.parse(Path(validation.__file__).read_text())
+
+    taken = {
+        node.module or "."
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and (node.level > 0 or (node.module or "").startswith("cadless"))
+    } | {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name.startswith("cadless")
+    }
+
+    assert taken == {"cadless.api_subset"}

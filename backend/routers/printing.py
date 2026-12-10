@@ -34,7 +34,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
-from backend.catalog_state import PREVIEW_REFUSAL, is_catalog_project, is_preview_version
+from backend.catalog_state import is_catalog_project, preview_refusal
 from backend.deps import get_store
 from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
 from cadless.artifact_kinds import parts_held
@@ -136,8 +136,9 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
 
     A preview's files are the package's own, which a slicer is never handed.
     """
-    if await is_preview_version(store, version_id):
-        raise HTTPException(status_code=409, detail=PREVIEW_REFUSAL.format(action="printed"))
+    refused = await preview_refusal(store, version_id, "printed")
+    if refused is not None:
+        raise HTTPException(status_code=409, detail=refused)
     artifacts = await store.list_artifacts(version_id)
     version = await store.get_version(version_id)
     names = version.parts if version is not None else None
@@ -448,7 +449,9 @@ async def slice_version(
                         else {"percent": offer.percent, "size": list(offer.size)}
                     ),
                 }
-            fit_to = print_fit.scaled_target(volume)
+            # The box the offer was worked out against: the room, or the model's
+            # own box at the offer's scale where the slicer's reach is what binds.
+            fit_to = offer.fit_to
             # The turn those numbers assume, actually taken. The slicer fits each
             # axis against the matching one, so laying the model the other way
             # round than the offer assumed prints a different size than the one

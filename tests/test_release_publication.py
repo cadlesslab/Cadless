@@ -58,6 +58,7 @@ def _bash(script: str, tmp_path: Path, **env: str) -> subprocess.CompletedProces
         ["bash", "-eo", "pipefail", "-c", script],
         cwd=env.get("CWD", ROOT),
         env=full_env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=60,
@@ -291,6 +292,14 @@ def _registry(
         tmp_path,
         "docker",
         f'echo "$*" >> "{log}"\n'
+        # A login's input is read to the end whatever its flags: a stand-in that
+        # left it unread could exit before the step's writer wrote, and kill the
+        # writer. Taken as the password only where `--password-stdin` asks, as
+        # docker does; otherwise docker reads no password from its input.
+        'if [ "$1" = login ]; then\n'
+        '  given="$(cat)"\n'
+        f'  case " $* " in *" --password-stdin "*) echo "password $given" >> "{log}" ;; esac\n'
+        "fi\n"
         'if [ "$1 $2 $3" = "buildx imagetools inspect" ]; then\n'
         f'  case "$4" in *{existing}:*) ;; *)\n'
         f'    grep -qxF "push $4" "{log}" || {{ echo "ERROR: $4: {refusal}" >&2; exit 1; }} ;;\n'
@@ -325,7 +334,7 @@ def _push_images(tmp_path: Path) -> subprocess.CompletedProcess[str]:
     script = step_script(IMAGES, "Push the API and worker images")
     env = {
         "TAG": "backend-v1.2.3",
-        "GH_TOKEN": "t",
+        "GH_TOKEN": "the-registry-token",
         "ACTOR": "a",
         "OWNER": "o",
         "REPOSITORY": "o/r",
@@ -335,6 +344,16 @@ def _push_images(tmp_path: Path) -> subprocess.CompletedProcess[str]:
 
 def _pushes(log: Path) -> list[str]:
     return [c for c in log.read_text(encoding="utf-8").splitlines() if c.startswith("push ")]
+
+
+def test_the_registry_token_reaches_docker_on_its_input_never_its_command_line(tmp_path):
+    """A command line is readable by every process on the runner; its input is not."""
+    log = _registry(tmp_path, existing="cadless-api")
+    result = _push_images(tmp_path)
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert "password the-registry-token" in lines
+    assert not [c for c in lines if "the-registry-token" in c and not c.startswith("password ")]
 
 
 def test_an_image_version_already_pushed_from_this_commit_is_kept(tmp_path):
@@ -349,6 +368,7 @@ def test_an_image_version_pushed_from_another_commit_stops_the_run(tmp_path):
     log = _registry(tmp_path, existing="cadless-api", built_from="f" * 40)
     result = _push_images(tmp_path)
     assert result.returncode != 0
+    assert "was built from " + "f" * 40 in result.stdout
     assert _pushes(log) == []
 
 
@@ -357,6 +377,7 @@ def test_a_registry_that_cannot_answer_stops_the_run(tmp_path):
     log = _registry(tmp_path, existing="nothing", refusal="unexpected status: 502 Bad Gateway")
     result = _push_images(tmp_path)
     assert result.returncode != 0
+    assert "cannot tell whether ghcr.io/o/cadless-api:1.2.3 exists" in result.stdout
     assert _pushes(log) == []
 
 

@@ -60,7 +60,11 @@ from cadless.catalog.rebuild import (
     refuse_past_package_code_cap,
     refuse_past_step_cap,
 )
-from cadless.catalog.thumbnail import render_item_thumbnail
+from cadless.catalog.thumbnail import (
+    DRAWN_MOST_SECONDS,
+    DRAWN_MOST_TRIANGLES,
+    render_item_thumbnail,
+)
 from cadless.config import Settings, settings
 
 # Where this machine's side of a failed import goes. Nothing signs in to import
@@ -71,11 +75,10 @@ logger = logging.getLogger(__name__)
 
 IMPORTED_DIRNAME = "imported-catalog"
 
-# The largest rebuilt mesh an import draws a picture of: a binary STL of
-# 200,000 triangles. Drawing runs in this process and takes time and memory
-# in proportion to the triangles, and the mesh is written by a stranger's code;
-# past this the item is kept without a picture.
-DRAWN_MOST_BYTES = 84 + 50 * 200_000
+# The largest rebuilt mesh an import reads to draw a picture of: a binary STL
+# of as many triangles as a drawing may hold. It is read in this process, and
+# written by a stranger's code; past this the item is kept without a picture.
+DRAWN_MOST_BYTES = 84 + 50 * DRAWN_MOST_TRIANGLES
 # Long enough for any id a person would write, short enough that the directory
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128
@@ -1105,12 +1108,19 @@ def _drawn(manifest: CatalogManifest, staging: Path) -> CatalogManifest:
     The package's own picture is one of its files, and a file made to trip a
     viewer reads like any other, so the picture kept is the engine's drawing of
     what it built. A rebuild that left no mesh to draw, one past
-    :data:`DRAWN_MOST_BYTES`, or one the drawing fails on for any reason leaves
-    the item without a picture rather than refusing it: an item listed without
-    one is the lesser failure, and the mesh is somebody else's code's output.
+    :data:`DRAWN_MOST_BYTES`, past the triangles or the time a drawing is held
+    to, or one the drawing fails on for any reason leaves the item without a
+    picture rather than refusing it: an item listed without one is the lesser
+    failure, and the mesh is somebody else's code's output.
     """
     try:
-        drawn = render_item_thumbnail(staging, manifest, most_bytes=DRAWN_MOST_BYTES)
+        drawn = render_item_thumbnail(
+            staging,
+            manifest,
+            most_bytes=DRAWN_MOST_BYTES,
+            most_drawn=DRAWN_MOST_TRIANGLES,
+            most_seconds=DRAWN_MOST_SECONDS,
+        )
     except Exception as exc:  # noqa: BLE001 - any failure to draw leaves no picture
         logger.warning("drew no thumbnail for the imported item %r: %s", manifest.id, exc)
         drawn = None

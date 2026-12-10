@@ -79,8 +79,9 @@ function VersionCard({
           />
         </Tooltip>
         <IconButton label={`Use v${v.id} prompt`} onClick={onRecall}>↩</IconButton>
-        {/* A branch of an unverified preview would be an ordinary project made of
-            files this engine did not build, and the backend refuses it. */}
+        {/* Not offered on an unverified version: the backend refuses a branch of
+            an item's, and one of a marked copy's would only be another marked
+            version, whose files nothing can do more with until it is run again. */}
         {!v.unverified && (
           <IconButton label={`Branch from v${v.id}`} onClick={onBranch}>⑂</IconButton>
         )}

@@ -17,6 +17,7 @@ from cadless.assembly_guide import (
     compose,
     guide_frames,
 )
+from cadless.catalog.thumbnail import DrawingTooLarge
 
 
 def _cube(centre=(0.0, 0.0, 0.0), side=10.0) -> np.ndarray:
@@ -768,3 +769,161 @@ def test_a_sub_assembly_with_no_splits_is_refused_as_a_grouping():
             steps=_SLEEVE_STEPS,
             subassemblies=[{"parts": [1, 2]}],
         )
+
+
+def _four_in_steps() -> tuple[list, list[int], list[list[float]]]:
+    """Four 12-triangle cubes in step frames: the frames show 1, 2, 3 and 4 of
+    them, 120 triangles drawn from the 48 the parts hold."""
+    meshes = [_cube((i * 20.0, 0.0, 0.0)) for i in range(4)]
+    return meshes, [0, 1, 2, 3], [[0.0, 0.0, 1.0]] * 4
+
+
+def test_a_guide_holds_its_parts_not_its_frames_to_its_bound():
+    """120 triangles drawn from 48 held: counted over the frames, a small
+    assembly lost its drawings."""
+    assert STEP_FRAME_MIN_PARTS <= 4
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge, match="48 triangles to draw, past 47"):
+        guide_frames(meshes, order, releases, size=64, most_drawn=47)
+
+    assert len(guide_frames(meshes, order, releases, size=64, most_drawn=48)) == 4
+
+
+def test_a_guide_builds_one_frame_at_a_time(monkeypatch):
+    """Each step frame holds the parts placed so far; built all at once, with
+    their union, they held many times the parts themselves. No more than one is
+    alive as each is built or painted, the window's pass over them included."""
+    import weakref
+
+    import cadless.assembly_guide as guide
+
+    made: list = []
+    alive: list[int] = []
+    composing = guide.compose
+
+    def counted(*args, **kwargs):
+        alive.append(sum(ref() is not None for ref in made))
+        frame = composing(*args, **kwargs)
+        made.append(weakref.ref(frame))
+        return frame
+
+    def painted(tris, *_args, **_kwargs):
+        alive.append(sum(ref() is not None for ref in made))
+        return b"png"
+
+    monkeypatch.setattr(guide, "compose", counted)
+    monkeypatch.setattr(guide, "render_bytes", painted)
+    meshes, order, releases = _four_in_steps()
+
+    assert len(guide_frames(meshes, order, releases, size=64)) == 4
+    assert len(made) == 8
+    assert max(alive) <= 1
+
+
+def test_a_guide_s_window_holds_every_frame(monkeypatch):
+    """Parts that leave along different headings stand out of different frames:
+    a window fitted to any one frame cuts another's part off."""
+    import cadless.assembly_guide as guide
+
+    painted: list = []
+
+    def capture(tris, _size, *, basis, extent, centre, **_kwargs):
+        painted.append((np.asarray(tris), basis, extent, centre))
+        return b"png"
+
+    monkeypatch.setattr(guide, "render_bytes", capture)
+    meshes = [_cube((i * 20.0, 0.0, 0.0)) for i in range(4)]
+    releases = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]
+
+    assert len(guide_frames(meshes, [0, 1, 2, 3], releases, size=64)) == 4
+
+    for tris, basis, extent, centre in painted:
+        xy = (tris.reshape(-1, 3) @ basis.T)[:, :2]
+        assert np.all(np.abs(xy - centre) <= extent / 2 + 1e-9)
+
+
+def test_a_guide_past_its_bound_builds_no_frame(monkeypatch):
+    """Built first, the frames held memory in proportion to the count refused."""
+    import cadless.assembly_guide as guide
+
+    built: list = []
+    monkeypatch.setattr(guide, "compose", lambda *a, **k: built.append(a))
+    monkeypatch.setattr(guide, "_travels", lambda *a, **k: built.append(a))
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge):
+        guide_frames(meshes, order, releases, size=64, most_drawn=47)
+
+    assert built == []
+
+
+@pytest.mark.parametrize(("seconds", "drawn"), [(7.5, None), (8.0, 4)])
+def test_a_guide_holds_every_frame_to_one_time(monkeypatch, seconds, drawn):
+    """Four step frames of 12 to 48 triangles read the clock twice each, as the
+    window is fitted to them and as each is painted, at 1 to 8 s: each fits
+    alone, and only eight seconds fit them all. A clock per frame would let up
+    to 64 frames take the whole time each."""
+    from cadless.catalog import thumbnail
+
+    reads = iter(range(1_000))
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: float(next(reads)))
+    meshes, order, releases = _four_in_steps()
+
+    if drawn is None:
+        with pytest.raises(DrawingTooLarge, match="past its time"):
+            guide_frames(meshes, order, releases, size=64, most_seconds=seconds)
+    else:
+        assert len(guide_frames(meshes, order, releases, size=64, most_seconds=seconds)) == drawn
+
+
+def test_a_guide_past_its_time_while_fitting_its_frames_paints_none(monkeypatch):
+    """Fitting the window composes every frame, which costs as painting the
+    largest does: on the clock, a guide of many large frames stops there."""
+    from cadless import assembly_guide
+    from cadless.catalog import thumbnail
+
+    reads = iter(range(1_000))
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: float(next(reads)))
+    painted: list = []
+    monkeypatch.setattr(assembly_guide, "render_bytes", lambda *a, **k: painted.append(1))
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge, match="fitting its frames"):
+        guide_frames(meshes, order, releases, size=64, most_seconds=1.5)
+
+    assert painted == []
+
+
+def test_a_guide_stops_painting_past_its_time(monkeypatch):
+    """Its window fits within the time, and its painting does not."""
+    from cadless.catalog import thumbnail
+
+    reads = iter(range(1_000))
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: float(next(reads)))
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge, match="triangles into a frame, past its time"):
+        guide_frames(meshes, order, releases, size=64, most_seconds=4.5)
+
+
+def test_a_guide_s_clock_runs_while_it_works_out_its_parts_travel(monkeypatch):
+    """Every part's travel is worked out before any frame is fitted or painted,
+    and that is time the guide spends too."""
+    from cadless import assembly_guide
+    from cadless.catalog import thumbnail
+
+    reads = iter(range(1_000))
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: float(next(reads)))
+    travels = assembly_guide._travels
+
+    def slow(*args, **kwargs):
+        for _ in range(100):
+            next(reads)
+        return travels(*args, **kwargs)
+
+    monkeypatch.setattr(assembly_guide, "_travels", slow)
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge, match="past its time"):
+        guide_frames(meshes, order, releases, size=64, most_seconds=50.0)

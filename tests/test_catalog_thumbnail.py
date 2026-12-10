@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import struct
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -105,13 +106,22 @@ def test_load_mesh_reads_a_mesh_at_its_bound(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs /proc")
-def test_a_mesh_is_held_to_its_bound_by_what_is_read_not_by_its_listed_size(tmp_path):
+def test_a_mesh_is_held_to_its_bound_by_what_is_read_not_by_its_listed_size():
     # A file can hold more than its size says, as /proc's do: the bound is held
     # on the read itself, so at most a byte past it is read whatever was listed.
-    (tmp_path / "mesh.stl").symlink_to("/proc/self/status")
-
+    # Read by the reader itself, since a mesh is only ever read by its own name.
     with pytest.raises(ValueError, match="past 10 bytes"):
-        thumb.render_thumbnail(tmp_path / "mesh.stl", tmp_path / "out.png", most_bytes=10)
+        thumb._read(Path("/proc/self/status"), 10)
+
+
+def test_load_mesh_reads_no_link(tmp_path):
+    """A name in an export directory is the built code's to choose, and a link
+    there reads whatever it points at."""
+    target = _write_binary_stl(tmp_path / "tet.stl")
+    (tmp_path / "mesh.stl").symlink_to(target)
+
+    with pytest.raises(ValueError, match="mesh.stl is a link"):
+        thumb.load_mesh(tmp_path / "mesh.stl")
 
 
 def test_load_mesh_reads_no_more_than_a_byte_past_its_bound(tmp_path):
@@ -149,6 +159,193 @@ def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path, make):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, earlier)
+
+
+def _corners_alone(path: Path, corners: int) -> Path:
+    """A text mesh of corners and nothing else: the fewest bytes a triangle takes."""
+    if path.suffix == ".stl":
+        path.write_bytes(b"solid s\nfacet\n" + b"vertex 0 0 0\n" * corners)
+    else:
+        path.write_bytes(b"v 0 0 0\n" * corners)
+    return path
+
+
+def _one_face(path: Path, corners: int) -> Path:
+    """An OBJ face of ``corners`` corners, fan-triangulated into two fewer triangles."""
+    path.write_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2" + b" 3" * (corners - 2) + b"\n")
+    return path
+
+
+def test_an_ascii_stl_is_read_up_to_the_triangles_it_may_draw(tmp_path):
+    path = _corners_alone(tmp_path / "mesh.stl", 3 * 10)
+
+    assert thumb.load_mesh(path, most_drawn=10).shape == (10, 3, 3)
+
+
+@pytest.mark.parametrize("name", ["mesh.stl", "mesh.obj"])
+def test_a_text_mesh_is_read_no_further_than_the_triangles_it_may_draw_could_use(tmp_path, name):
+    """A few bytes of text make a corner, so the bytes a mesh is held to do not
+    hold what is built of them."""
+    path = _corners_alone(tmp_path / name, 3 * 10 + 1)
+
+    with pytest.raises(thumb.DrawingTooLarge, match="more than 10 triangles"):
+        thumb.load_mesh(path, most_drawn=10)
+
+
+def test_an_obj_face_is_read_up_to_the_triangles_it_may_draw(tmp_path):
+    assert thumb.load_mesh(_one_face(tmp_path / "mesh.obj", 12), most_drawn=10).shape == (
+        10,
+        3,
+        3,
+    )
+
+
+def test_an_obj_face_one_triangle_past_what_it_may_draw_is_refused(tmp_path):
+    with pytest.raises(thumb.DrawingTooLarge, match="more than 10 triangles"):
+        thumb.load_mesh(_one_face(tmp_path / "mesh.obj", 13), most_drawn=10)
+
+
+def test_an_obj_face_is_counted_before_it_is_built(tmp_path):
+    """One face line of corner after corner is a triangle per two bytes."""
+    path = _one_face(tmp_path / "mesh.obj", 400_000)
+    tracemalloc.start()
+    try:
+        with pytest.raises(thumb.DrawingTooLarge, match="more than 10 triangles"):
+            thumb.load_mesh(path, most_drawn=10)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 3 * path.stat().st_size
+
+
+def test_an_ascii_stl_is_read_into_no_more_than_what_it_makes(tmp_path):
+    path = _corners_alone(tmp_path / "mesh.stl", 3 * 20_000)
+    tracemalloc.start()
+    try:
+        tris = thumb.load_mesh(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert tris.shape == (20_000, 3, 3)
+    assert peak < path.stat().st_size + 3 * tris.nbytes
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("mesh.stl", b"solid s\nfacet\nvertex 0 0 " + b"x" * 100_000 + b"\n"),
+        ("mesh.stl", b"solid s\nfacet\nvertex 0 0\n"),
+        ("mesh.stl", b"solid s\nfacet\nvertex 0 0 0\n"),
+        ("mesh.obj", b"v 0 0 " + b"x" * 100_000 + b"\n"),
+        ("mesh.obj", b"v 0 0 0\nf 1 1 " + b"9" * 100_000 + b"\n"),
+        ("mesh.obj", b"v 0 0 0\nf 1 1 2\n"),
+        ("mesh.obj", b"v 0 0 0\nf 1 1 -2\n"),
+        ("mesh.stl", b"\0" * 80),
+    ],
+    ids=[
+        "stl-word",
+        "stl-short-corner",
+        "stl-one-corner",
+        "obj-word",
+        "obj-long-index",
+        "obj-index-past",
+        "obj-index-before",
+        "stl-short-header",
+    ],
+)
+def test_a_mesh_that_cannot_be_read_is_refused_in_words_of_its_own(tmp_path, name, text):
+    """The parser's own words quote the text it could not read, which is the
+    built code's to choose and reaches the person a critique is reported to."""
+    (tmp_path / name).write_bytes(text)
+
+    with pytest.raises(ValueError) as refused:
+        thumb.load_mesh(tmp_path / name)
+
+    assert str(refused.value) == f"{name} is not a mesh this can read"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of no mode")
+def test_a_mesh_that_cannot_be_opened_is_named_by_its_name_alone(tmp_path):
+    path = _write_binary_stl(tmp_path / "mesh.stl")
+    path.chmod(0)
+    try:
+        with pytest.raises(ValueError) as refused:
+            thumb.load_mesh(path)
+    finally:
+        path.chmod(0o600)
+
+    assert str(refused.value) == "mesh.stl cannot be read: Permission denied"
+
+
+def test_a_mesh_that_is_not_there_to_weigh_is_named_by_its_name_alone(tmp_path):
+    with pytest.raises(ValueError) as refused:
+        thumb.load_meshes([tmp_path / "absent.stl"], most_bytes=100)
+
+    assert str(refused.value) == "absent.stl cannot be read: No such file or directory"
+
+
+@pytest.mark.parametrize(
+    ("name", "line"),
+    [
+        ("mesh.obj", b"f\n"),
+        ("mesh.obj", b"f 1 2\n"),
+        ("mesh.obj", b"vt\n"),
+        ("mesh.stl", b"\n"),
+    ],
+    ids=["bare-face", "two-corner-face", "texture", "stl-blank"],
+)
+def test_lines_that_hold_nothing_read_are_passed_over_without_being_read(tmp_path, name, line):
+    """A few megabytes of lines that make no triangle cost seconds, read a line
+    at a time, under any bound on triangles, as they never reach it. The bound
+    here is a multiple of what the search takes, in CPU time, which a busy
+    machine does not lengthen."""
+    head = b"solid s\nfacet\n" if name == "mesh.stl" else b""
+    path = tmp_path / name
+    path.write_bytes(head + line * ((2 << 20) // len(line)))
+    spent = time.thread_time()
+
+    with pytest.raises(ValueError, match="no triangles"):
+        thumb.render_views(path, size=64, most_drawn=100)
+
+    assert time.thread_time() - spent < 0.5
+
+
+@pytest.mark.parametrize("ending", [b"\r", b"\r\n"], ids=["cr", "crlf"])
+def test_a_text_mesh_is_read_whatever_ends_its_lines(tmp_path, ending):
+    obj = tmp_path / "mesh.obj"
+    obj.write_bytes(_write_obj(tmp_path / "lf.obj").read_bytes().replace(b"\n", ending))
+    stl = tmp_path / "mesh.stl"
+    stl.write_bytes(_write_ascii_stl(tmp_path / "lf.stl").read_bytes().replace(b"\n", ending))
+
+    assert thumb.load_mesh(obj).shape == (3, 3, 3)
+    assert thumb.load_mesh(stl).shape == (4, 3, 3)
+
+
+def test_meshes_are_read_no_further_than_the_triangles_drawn_between_them(tmp_path):
+    first = _corners_alone(tmp_path / "first.stl", 3 * 6)
+    second = _corners_alone(tmp_path / "second.stl", 3 * 5)
+
+    with pytest.raises(thumb.DrawingTooLarge, match="more than 4 triangles"):
+        thumb.load_meshes([first, second], most_drawn=10)
+
+
+@pytest.mark.parametrize("render", ["views", "thumbnail"])
+def test_a_drawing_reads_no_further_than_its_bound(tmp_path, render):
+    path = _one_face(tmp_path / "mesh.obj", 400_000)
+    tracemalloc.start()
+    try:
+        with pytest.raises(thumb.DrawingTooLarge):
+            if render == "views":
+                thumb.render_views(path, size=64, most_drawn=100)
+            else:
+                thumb.render_thumbnail(path, tmp_path / "out.png", size=64, most_drawn=100)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 3 * path.stat().st_size
 
 
 def test_load_mesh_unknown_format_raises(tmp_path):
@@ -722,7 +919,7 @@ def test_render_views_refuses_more_parts_than_it_will_draw_together(tmp_path):
     applied after loading would raise about a missing file instead.
     """
     too_many = [tmp_path / f"model_p{i}.stl" for i in range(thumb.MAX_COMPOSITE_PARTS + 1)]
-    with pytest.raises(ValueError, match="too many parts"):
+    with pytest.raises(thumb.DrawingTooLarge, match="too many parts"):
         thumb.render_views(too_many, ("iso",), size=64)
 
 
@@ -766,6 +963,80 @@ def test_render_views_draws_meshes_within_its_bound(tmp_path):
     assert [name for name, _ in thumb.render_views(parts, ("iso",), size=64, most_bytes=held)] == [
         "iso"
     ]
+
+
+def _drawn(monkeypatch) -> list:
+    drawn: list = []
+    real = thumb.render_bytes
+    monkeypatch.setattr(
+        thumb, "render_bytes", lambda tris, *a, **k: drawn.append(len(tris)) or real(tris, *a, **k)
+    )
+    return drawn
+
+
+def test_render_views_draws_no_frame_past_its_bound_on_the_model(tmp_path, monkeypatch):
+    """Two cubes of 12 triangles each are 24 triangles to draw from: the second
+    is refused as it is read, past what the first left of the bound."""
+    parts, _ = _two_parts(tmp_path)
+    drawn = _drawn(monkeypatch)
+
+    with pytest.raises(thumb.DrawingTooLarge, match="12 triangles to draw, past 11"):
+        thumb.render_views(parts, ("iso", "front"), size=64, most_drawn=23)
+
+    assert drawn == []
+
+
+def test_render_views_holds_the_model_to_its_bound_not_every_view_of_it(tmp_path):
+    """Four views of the same 24 triangles hold 24 in memory: counted per view,
+    they were 96, which refused the critique of an ordinary build."""
+    parts, _ = _two_parts(tmp_path)
+    views = thumb.render_views(parts, thumb.DEFAULT_VIEWS, size=64, most_drawn=24)
+
+    assert [name for name, _ in views] == list(thumb.DEFAULT_VIEWS)
+
+
+def test_projected_window_is_the_window_of_every_drawing_together():
+    """Read one at a time, the drawings are still fitted as one: a guide's
+    frames share a window so a part keeps its size and its place."""
+    basis = thumb.isometric_basis()
+    drawings = [
+        np.asarray(_cube_tris(c, h)) for c, h in (((0.0, 0.0, 0.0), 5.0), ((40.0, 0.0, 9.0), 2.0))
+    ]
+    together = np.concatenate(drawings)
+
+    extent, centre = thumb.projected_window(iter(drawings), basis)
+
+    assert extent == pytest.approx(thumb.projected_extent(together, basis))
+    assert centre == pytest.approx(thumb.projected_centre(together, basis))
+
+
+def test_the_drawing_bounds_are_the_ones_the_pipeline_guide_states():
+    """Policy lock: whoever runs the API sizes it by what the guide says a
+    drawing may hold and take; changed in one place alone, the other misleads."""
+    stated = (Path(__file__).resolve().parents[1] / "docs" / "pipeline.md").read_text()
+
+    assert (thumb.DRAWN_MOST_TRIANGLES, thumb.DRAWN_MOST_SECONDS) == (200_000, 20.0)
+    assert "no more than 200,000 triangles" in stated
+    assert "no more than 20 CPU seconds" in stated
+
+
+def test_render_thumbnail_draws_nothing_past_its_bound_on_what_is_drawn(tmp_path):
+    stl = _write_binary_stl(tmp_path / "tet.stl")
+
+    with pytest.raises(thumb.DrawingTooLarge, match="past 3"):
+        thumb.render_thumbnail(stl, tmp_path / "out.png", most_drawn=3)
+
+    assert not (tmp_path / "out.png").exists()
+    assert thumb.render_thumbnail(stl, tmp_path / "out.png", most_drawn=4).exists()
+
+
+def test_render_item_thumbnail_holds_its_drawing_to_its_bound(tmp_path):
+    (tmp_path / "artifacts" / "01").mkdir(parents=True)
+    _write_binary_stl(tmp_path / "artifacts" / "01" / "model.stl")
+    manifest = _item_with(tmp_path, {"stl": "artifacts/01/model.stl"})
+
+    with pytest.raises(thumb.DrawingTooLarge):
+        thumb.render_item_thumbnail(tmp_path, manifest, most_drawn=3)
 
 
 def test_render_views_holds_one_mesh_to_its_bound(tmp_path):
@@ -829,3 +1100,78 @@ def test_thumbnail_path_and_a_lone_iso_view_agree(tmp_path):
     out = thumb.render_thumbnail(stl, tmp_path / "thumbnail.png", size=128)
     iso = dict(thumb.render_views(stl, ("iso",), size=128))["iso"]
     assert out.read_bytes() == iso
+
+
+def _ticking(monkeypatch) -> list:
+    """A CPU clock that reads one second later each time it is read."""
+    reads: list = []
+
+    def tick() -> float:
+        reads.append(len(reads))
+        return float(len(reads) - 1)
+
+    monkeypatch.setattr(thumb.time, "thread_time", tick)
+    return reads
+
+
+def test_render_views_holds_every_frame_to_one_time(tmp_path, monkeypatch):
+    """Two frames of 24 triangles each read the clock once each, at 1 s and at
+    2 s. Each fits a second and a half on its own; the two together do not."""
+    parts, _ = _two_parts(tmp_path)
+    _ticking(monkeypatch)
+
+    with pytest.raises(thumb.DrawingTooLarge, match="past its time"):
+        thumb.render_views(parts, ("iso", "front"), size=64, most_seconds=1.5)
+
+
+def test_render_views_draws_every_frame_within_its_time(tmp_path, monkeypatch):
+    parts, _ = _two_parts(tmp_path)
+    _ticking(monkeypatch)
+
+    views = thumb.render_views(parts, ("iso", "front"), size=64, most_seconds=2.0)
+
+    assert [name for name, _ in views] == ["iso", "front"]
+
+
+def test_one_frame_stops_part_way_past_its_time(tmp_path, monkeypatch):
+    """A frame can take its whole time alone, so the clock is read as it paints:
+    200 triangles would read it at 0, 64, 128 and 192 painted; the read at 128
+    is past 2.5 s."""
+    rng = np.random.default_rng(0)
+    stl = _write_binary_stl(tmp_path / "many.stl", rng.random((200, 3, 3)))
+    _ticking(monkeypatch)
+
+    with pytest.raises(thumb.DrawingTooLarge, match="128 triangles into a frame"):
+        thumb.render_views(stl, ("iso",), size=64, most_seconds=2.5)
+
+
+def test_render_thumbnail_stops_past_its_time_and_tries_no_other_renderer(tmp_path, monkeypatch):
+    stl = _write_binary_stl(tmp_path / "tet.stl")
+    tried: list = []
+    monkeypatch.setattr(
+        thumb, "RENDERERS", [thumb.render_software, lambda *a, **k: tried.append(a)]
+    )
+
+    with pytest.raises(thumb.DrawingTooLarge):
+        thumb.render_thumbnail(stl, tmp_path / "out.png", most_seconds=-1.0)
+
+    assert tried == []
+    assert not (tmp_path / "out.png").exists()
+
+
+def test_render_item_thumbnail_holds_its_drawing_to_its_time(tmp_path):
+    (tmp_path / "artifacts" / "01").mkdir(parents=True)
+    _write_binary_stl(tmp_path / "artifacts" / "01" / "model.stl")
+    manifest = _item_with(tmp_path, {"stl": "artifacts/01/model.stl"})
+
+    with pytest.raises(thumb.DrawingTooLarge):
+        thumb.render_item_thumbnail(tmp_path, manifest, most_seconds=-1.0)
+
+
+def test_meshes_weighed_before_reading_are_weighed_without_following_a_link(tmp_path):
+    """Followed to weigh it, a link that points nowhere raised before the reader
+    could refuse it, and a caller that reads a refusal as "not drawn" failed."""
+    (tmp_path / "model_p0.stl").symlink_to(tmp_path / "missing.stl")
+
+    with pytest.raises(ValueError, match="model_p0.stl is a link"):
+        thumb.load_meshes([tmp_path / "model_p0.stl"], most_bytes=1_000)

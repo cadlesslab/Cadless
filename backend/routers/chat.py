@@ -46,7 +46,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
-from backend.catalog_state import authoring_units, reject_if_catalog
+from backend.catalog_state import authoring_units, is_unverified_copy, reject_if_catalog
 from backend.deps import get_store
 from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
@@ -62,7 +62,7 @@ from cadless.agent import (
     ToolContext,
     heard_lengths,
 )
-from cadless.catalog.thumbnail import render_views
+from cadless.catalog.thumbnail import DRAWN_MOST_SECONDS, DRAWN_MOST_TRIANGLES, render_views
 from cadless.compaction import compact_history
 from cadless.config import settings
 from cadless.distill import auto_distill
@@ -201,8 +201,10 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
     colour, so without them a step between such faces is not in the picture the
     reviewer is asked about. The critic is told nothing about how a mesh becomes
     an image, so both travel with the renderer rather than through the critic's
-    settings. It reads the meshes in this process, which serves everyone, so it
-    is held to the pipeline's ``MESHES_MOST_BYTES`` rather than a bound of its own.
+    settings. It reads and draws the meshes in this process, which serves
+    everyone, so it is held to the pipeline's ``MESHES_MOST_BYTES`` rather than a
+    bound of its own, and to ``DRAWN_MOST_TRIANGLES`` and ``DRAWN_MOST_SECONDS``,
+    the bounds on drawing a build somebody else's code made.
     """
     return Pipeline(
         critic=VlmCritic(
@@ -211,6 +213,8 @@ def build_pipeline(should_stop: Callable[[], bool] | None = None) -> Pipeline:
                 size=settings.vlm_critique_view_size,
                 edges=True,
                 most_bytes=MESHES_MOST_BYTES,
+                most_drawn=DRAWN_MOST_TRIANGLES,
+                most_seconds=DRAWN_MOST_SECONDS,
             )
         ),
         guide_writer=GuideWriter(),
@@ -326,6 +330,8 @@ async def _current_model(
     The fourth is the version's measured size, and only where its scripts are
     written in millimetres: a turn's builds measure a script in its own unit, so a
     size in any other would contradict the code and every check the turn runs.
+    None for a version marked as a copy of a package's files, whose size is the
+    package's claim rather than a measurement.
 
     The fifth is the version itself, which bounds the earlier messages a
     requested size is read from (:func:`_earlier_lengths`), or ``None``.
@@ -337,7 +343,11 @@ async def _current_model(
     if not version or not version.code:
         return None, {}, False, None, None
     size = None
-    if version.bbox and await authoring_units(store, project) == "mm":
+    if (
+        version.bbox
+        and not is_unverified_copy(version)
+        and await authoring_units(store, project) == "mm"
+    ):
         size = version.bbox
     return (
         version.code,

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import zipfile
 from pathlib import Path
@@ -482,6 +483,39 @@ class TestOfferingToScaleItDown:
         # Inside the bed, with room left for a skirt.
         volume = printer_profile.build_volume({})
         assert seen["fit_to"] == print_fit.scaled_target(volume)
+
+    def test_a_scale_the_slicer_s_reach_limits_aims_at_the_model_s_own_box(
+        self, client, store, monkeypatch
+    ):
+        """Aimed at the room of a 2000 mm bed, the slicer would scale this model as
+        far as the room allows, which is past what it can fill."""
+        user_settings.save({"printer_bed_width": 2000.0, "printer_bed_depth": 2000.0})
+
+        async def go():
+            project = await store.create_project("deck")
+            version = await store.add_version(
+                project.id, "a deck", "result=1", ok=True, bbox=(1600.0, 1400.0, 10.0)
+            )
+            directory = Path(store.version_artifact_dir(version.id))
+            (directory / "model.stl").write_bytes(b"\x00" * 84)
+            await store.add_artifact(version.id, "stl", str(directory / "model.stl"))
+            return version.id
+
+        version_id = asyncio.run(go())
+        seen = {}
+
+        def fake(_mesh, out_path, *, fit_to=None, **_kwargs):
+            seen["fit_to"] = fit_to
+            Path(out_path).write_text("G28\n")
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", fake)
+        body = client.post(f"/printing/versions/{version_id}/slice?scale_to_fit=true").json()
+
+        assert body["scaled"] is True
+        box = seen["fit_to"]
+        assert math.hypot(box.width, box.depth) / 2 <= 1052
+        assert box.width / box.depth == pytest.approx(1600 / 1400)
 
     def test_a_scale_asked_of_a_bed_with_no_room_is_refused_unsliced(
         self, client, oversized_version, monkeypatch

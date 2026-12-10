@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import os
 import signal
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from cadless import config, printer_profile, slicing
+from cadless import binary_stl, config, printer_profile, slicing
 
 
 @pytest.fixture
@@ -752,3 +753,177 @@ class TestNoServerPathInWhatTheReaderIsTold:
         assert not outcome.ok
         assert "/opt" not in outcome.detail
         assert "prusa-slicer" in outcome.detail
+
+
+def _xy_middle(path: str) -> tuple[float, float]:
+    """The middle of a binary STL's footprint, as its file holds it."""
+    import numpy as np
+
+    data = Path(path).read_bytes()
+    count = int.from_bytes(data[80:84], "little")
+    facet = np.dtype([("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("attribute", "<u2")])
+    facets = np.frombuffer(data, dtype=facet, count=count, offset=84)
+    corners = facets["corners"].reshape(-1, 3)
+    low, high = corners.min(axis=0), corners.max(axis=0)
+    return float((low[0] + high[0]) / 2), float((low[1] + high[1]) / 2)
+
+
+class TestATurnedModelIsCentredFirst:
+    """Turned, the slicer turns a model about its file's origin, so one lying far
+    from it prints away from where it was centred, or off the bed. Given a copy
+    centred in its file, the turn leaves it in place."""
+
+    @pytest.fixture
+    def rail(self, tmp_path):
+        from tests.stl_boxes import box_stl
+
+        return box_stl(tmp_path / "rail.stl", (0, 0, 0), (1000, 100, 2))
+
+    @staticmethod
+    def _given(monkeypatch, answer=None) -> list[tuple[str, tuple[float, float] | None]]:
+        """What the slicer is handed, and the middle of its footprint where it is a
+        binary STL; the slicer then writes G-code, or does what ``answer`` does."""
+        given: list[tuple[str, tuple[float, float] | None]] = []
+
+        def run(argv, **kwargs):
+            path = argv[-1]
+            try:
+                given.append((path, _xy_middle(path)))
+            except ValueError:
+                given.append((path, None))
+            return (answer or _writes("G28\n"))(argv, **kwargs)
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        return given
+
+    @staticmethod
+    def _dirs(tmp_path) -> list[Path]:
+        return [entry for entry in tmp_path.iterdir() if entry.is_dir()]
+
+    def test_the_slicer_is_given_it_centred_in_its_file(self, installed, monkeypatch, rail, out):
+        given = self._given(monkeypatch)
+
+        assert slicing.slice_mesh(rail, out, rotate_degrees=90.0).ok
+
+        ((path, middle),) = given
+        assert path != rail and os.path.basename(path) == "rail.stl"
+        assert middle == pytest.approx((0.0, 0.0))
+
+    def test_the_copy_is_made_beside_the_g_code(self, installed, monkeypatch, rail, out):
+        given = self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        ((path, _),) = given
+        assert Path(path).parent.parent == Path(out).parent
+
+    def test_the_model_s_own_file_is_left_as_it_was(self, installed, monkeypatch, rail, out):
+        kept = Path(rail).read_bytes()
+        self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        assert Path(rail).read_bytes() == kept
+
+    def test_the_copy_is_removed_once_the_slicer_has_run(
+        self, installed, monkeypatch, rail, out, tmp_path
+    ):
+        self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        assert self._dirs(tmp_path) == []
+
+    @pytest.mark.parametrize("ending", ["refused", "timed out"])
+    def test_the_copy_is_removed_however_the_slicer_ends(
+        self, installed, monkeypatch, rail, out, tmp_path, ending
+    ):
+        def answer(argv, **_kwargs):
+            if ending == "timed out":
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, 1, "", "no")
+
+        self._given(monkeypatch, answer)
+
+        assert not slicing.slice_mesh(rail, out, rotate_degrees=90.0).ok
+        assert self._dirs(tmp_path) == []
+
+    def test_a_copy_cut_short_by_a_fault_is_removed(
+        self, installed, monkeypatch, rail, out, tmp_path
+    ):
+        passes: list[int] = []
+
+        def failing(handle, count):
+            """The footprint is read whole; the copy fails once it is begun."""
+            passes.append(count)
+            yield from binary_stl.facet_blocks(handle, count)
+            if len(passes) == 2:
+                raise RuntimeError("the disk went away")
+
+        monkeypatch.setattr(slicing, "facet_blocks", failing)
+        self._given(monkeypatch)
+
+        with pytest.raises(RuntimeError):
+            slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        assert self._dirs(tmp_path) == []
+
+    def test_a_mesh_that_ends_before_its_facets_is_given_as_it_is(
+        self, installed, monkeypatch, rail, out, tmp_path
+    ):
+        """Its length is read before it is, so a file that shrank in between is
+        found short while it is read."""
+        monkeypatch.setattr(slicing, "facet_count", lambda opening, length: 13)
+        given = self._given(monkeypatch)
+
+        assert slicing.slice_mesh(rail, out, rotate_degrees=90.0).ok
+
+        assert [path for path, _ in given] == [rail]
+        assert self._dirs(tmp_path) == []
+
+    def test_a_mesh_read_in_several_blocks_is_centred_as_a_whole(
+        self, installed, monkeypatch, rail, out
+    ):
+        """Each block's own middle is not the model's."""
+        monkeypatch.setattr(binary_stl, "BLOCK", 5)
+        given = self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        ((_, middle),) = given
+        assert middle == pytest.approx((0.0, 0.0))
+
+    def test_a_model_not_turned_is_given_as_it_is(self, installed, monkeypatch, rail, out):
+        given = self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out)
+
+        assert [path for path, _ in given] == [rail]
+
+    def test_an_ascii_stl_is_given_as_it_is(self, installed, monkeypatch, tmp_path, out):
+        """Long enough to hold a binary header, and read as one, it is not one."""
+        ascii_stl = tmp_path / "model.stl"
+        ascii_stl.write_text(
+            "solid model\n facet normal 0 0 1\n  outer loop\n"
+            + "   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n"
+            + "  endloop\n endfacet\nendsolid model\n"
+        )
+        given = self._given(monkeypatch)
+
+        slicing.slice_mesh(str(ascii_stl), out, rotate_degrees=90.0)
+
+        assert [path for path, _ in given] == [str(ascii_stl)]
+        assert self._dirs(tmp_path) == []
+
+    def test_a_mesh_holding_a_point_that_is_no_number_is_given_as_it_is(
+        self, installed, monkeypatch, rail, out, tmp_path
+    ):
+        data = bytearray(Path(rail).read_bytes())
+        data[84 + 12 : 84 + 16] = struct.pack("<f", float("nan"))
+        Path(rail).write_bytes(bytes(data))
+        given = self._given(monkeypatch)
+
+        slicing.slice_mesh(rail, out, rotate_degrees=90.0)
+
+        assert [path for path, _ in given] == [rail]
+        assert self._dirs(tmp_path) == []

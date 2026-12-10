@@ -27,8 +27,10 @@ wait for the store. An item imported before the import rebuilt is served only as
 an unverified preview until it is removed and imported again: from a route of
 its own (`/versions/{id}/preview`), for viewing only, after a format check and
 under size caps, never printed, copied or branched, and with no size reported as
-measured. A copy made of one by an earlier release keeps its package's files, as
-any project keeps its own, until each of its versions is run again.
+measured. A copy or branch an earlier release made of one is a preview the same
+way, version by version: each version it copied is marked once, at the first
+start, and so is each version a copy made whose original was gone by then, which
+nothing is left to vouch for. Running a version again ends its mark.
 
 The solid store exists (`cadless/solid_store.py`), keyed by leaf key, or by
 part key for one solid of a build of several. It files
@@ -285,6 +287,8 @@ Every change that writes, imports into or serves the store keeps all four.
        signature from a signer the configuration does not name counts for
        nothing;
      - a preview is served only from its own route;
+     - a copy an earlier release made of a preview, or of an original gone
+       since, is served as one until its version is run again;
      - a preview past its cap or of a bad format is refused;
      - a key, a verdict, a measured fact, a rebuild or a print never reads a
        preview.

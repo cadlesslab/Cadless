@@ -56,7 +56,7 @@ from cadless.assertions import (
 from cadless.config import Settings, settings
 from cadless.exporters import exported_parts
 from cadless.llm.types import ContentBlock
-from cadless.params import extract_params
+from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
 from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
 from cadless.validation import ValidationResult, validate_code
@@ -300,6 +300,21 @@ class GenerationResult:
 UNAVAILABLE_STAGE = "unavailable"
 
 
+def _gated(code: str) -> ValidationResult:
+    """The gate's verdict on ``code``, refusing as well a ``params`` block a version
+    could not record, so the repair is told why rather than the build failing to
+    be recorded once it has run.
+
+    Asked beside the gate rather than by it: the gate is the sandbox's first
+    layer and is copied as it is where this package is not.
+    """
+    verdict = validate_code(code)
+    unrecorded = unrecordable(extract_params(code))
+    if unrecorded is None:
+        return verdict
+    return ValidationResult(ok=False, reasons=[*verdict.reasons, unrecorded])
+
+
 class Pipeline:
     def __init__(
         self,
@@ -496,7 +511,7 @@ class Pipeline:
             if isinstance(code, CutOffScript | PatchFailed):
                 verdict = ValidationResult(ok=False, reasons=[code.reason])
             else:
-                verdict = validate_code(code)
+                verdict = _gated(code)
             if not verdict.ok:
                 last_error = "validation: " + "; ".join(verdict.reasons)
                 _emit_stage(on_progress, "validate", "error", n, last_error)
@@ -896,7 +911,13 @@ class Pipeline:
         never one that passed.
         """
         _emit_stage(on_progress, "critique", "begin", n)
+        # Read inside the guard, as all else here is: a stage that is never fatal
+        # cannot fail on what it imports either.
+        held: tuple[type[Exception], ...] = ()
         try:
+            from cadless.catalog.thumbnail import DrawingTooLarge, MeshesTooLarge  # noqa: PLC0415
+
+            held = (DrawingTooLarge, MeshesTooLarge)
             crit = self._critic.critique(intent, critique_subject(res.stl_path))
             # Publishing sits inside the guard as well. It reads the verdict's
             # captures, so a critic composed outside this tree that returns
@@ -907,7 +928,11 @@ class Pipeline:
             _emit_critique(on_progress, n, crit)
             return crit
         except Exception as exc:  # noqa: BLE001 — additive signal, never fatal
-            logger.warning("render critique unavailable, skipping: %s", exc, exc_info=True)
+            # A bound on bytes or on drawing held is an expected answer, so one
+            # line, as the guide's.
+            logger.warning(
+                "render critique unavailable, skipping: %s", exc, exc_info=not isinstance(exc, held)
+            )
             _emit_stage(on_progress, "critique", "error", n, f"critique unavailable: {exc}")
             return None
 
@@ -997,6 +1022,7 @@ class Pipeline:
         directory = Path(export_dir)
         try:
             from cadless.assembly_guide import guide_frames  # noqa: PLC0415
+            from cadless.catalog import thumbnail  # noqa: PLC0415
 
             # Through the shared reader rather than by spelling the part names
             # here: a second spelling drifts from the writer's quietly, and a
@@ -1008,7 +1034,19 @@ class Pipeline:
             if meshes is None:
                 _clear_guide_frames(export_dir)
                 return 0
-            drawn = guide_frames(meshes, order, releases)
+            try:
+                drawn = guide_frames(
+                    meshes,
+                    order,
+                    releases,
+                    most_drawn=thumbnail.DRAWN_MOST_TRIANGLES,
+                    most_seconds=thumbnail.DRAWN_MOST_SECONDS,
+                )
+            except thumbnail.DrawingTooLarge as exc:
+                # A bound held is an expected answer, so one line, as the read's.
+                logger.warning("assembly guide: drawing none: %s", exc)
+                _clear_guide_frames(export_dir)
+                return 0
             # Writing is inside the guard too. Reading and drawing are not the
             # only halves that can fail -- a full disk gives up part-way through
             # the set, and leaving that half-written would both lose the steps

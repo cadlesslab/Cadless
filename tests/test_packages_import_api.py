@@ -268,17 +268,50 @@ def test_import_refuses_code_the_gate_rejects_and_writes_nothing(client, tmp_pat
     assert imported_items() == []
 
 
-def test_a_package_whose_load_fails_leaves_nothing_received(client, tmp_path):
-    """Its files were left with no row: no listing showed the item, no removal
-    reached it, and no import could take its id again.
+def _first_version_refused(monkeypatch) -> None:
+    """The store refuses the first version an import writes, once every check an
+    import makes has passed and the item's row is made."""
+    real = Store.add_version
+    refused: list[bool] = []
 
-    The failure is a real one: ``params`` holding a set passes every check an
-    import makes, and the version's record cannot be written with it.
-    """
+    async def once(self, *args, **kwargs):
+        if not refused:
+            refused.append(True)
+            raise RuntimeError("the store refused the version")
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "add_version", once)
+
+
+def test_import_refuses_a_step_whose_params_a_version_cannot_record(client, tmp_path):
+    """Passed, it failed the load once the row was made, as a 500 naming nothing."""
     broken = "params = {'holes': {1, 2}}\n" + STEP_SOURCE
 
-    with pytest.raises(TypeError):
-        post(client, packaged(tmp_path / "broken", step_source=broken))
+    out = post(client, packaged(tmp_path, step_source=broken))
+
+    assert out.status_code == 400, out.text
+    detail = out.json()["detail"]
+    assert "steps/01.py" in detail and "'holes' holds a set" in detail, detail
+    assert imported_items() == []
+
+
+def test_import_refuses_a_step_the_parser_cannot_read_naming_it(client, tmp_path):
+    """Refused by the gate as a 400 naming the step, not raised as a 500 by what
+    is asked beside it."""
+    out = post(client, packaged(tmp_path, step_source="x = " + "-" * 6_000 + "1\n"))
+
+    assert out.status_code == 400, out.text
+    assert "steps/01.py" in out.json()["detail"]
+    assert imported_items() == []
+
+
+def test_a_package_whose_load_fails_leaves_nothing_received(client, tmp_path, monkeypatch):
+    """Its files were left with no row: no listing showed the item, no removal
+    reached it, and no import could take its id again."""
+    _first_version_refused(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="refused the version"):
+        post(client, packaged(tmp_path / "broken"))
 
     assert imported_items() == []
     assert post(client, packaged(tmp_path / "fixed")).status_code == 200
@@ -287,15 +320,15 @@ def test_a_package_whose_load_fails_leaves_nothing_received(client, tmp_path):
 def test_a_discard_that_fails_too_does_not_hide_what_stopped_the_load(
     client, tmp_path, monkeypatch, caplog
 ):
-    broken = "params = {'holes': {1, 2}}\n" + STEP_SOURCE
+    _first_version_refused(monkeypatch)
 
     def refused(_item_dir):
         raise OSError(30, "Read-only file system")
 
     monkeypatch.setattr(packages_router, "discard_item_dir", refused)
     with caplog.at_level(logging.ERROR, logger="backend.routers.packages"):
-        with pytest.raises(TypeError):
-            post(client, packaged(tmp_path, step_source=broken))
+        with pytest.raises(RuntimeError, match="refused the version"):
+            post(client, packaged(tmp_path))
 
     assert any("l-bracket" in r.getMessage() for r in caplog.records)
 
@@ -854,6 +887,68 @@ def test_overwrite_makes_room_for_an_item_that_is_already_here(tmp_path):
     # Replaced, not accumulated: one item on disk, not two directories fighting
     # over the same id.
     assert len(imported_items()) == 1
+
+
+def _replacing_and_failing_loads(tmp_path, monkeypatch, failing: dict[int, Exception]):
+    """Load a package, then replace it with another, the loads numbered in
+    ``failing`` raising what they map to: the first one's answer, and the ids
+    loaded after."""
+    original = packaged(tmp_path / "first")
+    replacement = packaged(tmp_path / "second", step_source=STEP_SOURCE.replace("10, 10", "20, 10"))
+    loads = itertools.count(1)
+    load = packages_router.load_house
+
+    async def some_fail(*args, **kwargs):
+        if (failure := failing.get(next(loads))) is not None:
+            raise failure
+        return await load(*args, **kwargs)
+
+    monkeypatch.setattr(packages_router, "load_house", some_fail)
+
+    async def go():
+        store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+        await store.init()
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
+        )
+        placing = {"store": store, "expected_digest": None}
+        first = await packages_router.place_package(
+            request, origin="first.cls", payload=original, **placing
+        )
+        with pytest.raises(TypeError):
+            await packages_router.place_package(
+                request, origin="second.cls", payload=replacement, overwrite=True, **placing
+            )
+        return first, await store.catalog_item_ids()
+
+    return asyncio.run(go())
+
+
+def _only_the_first_is_on_disk() -> bool:
+    (manifest,) = imported_items()
+    steps = sorted(manifest.parent.glob("**/*.py"))
+    return bool(steps) and all("Box(10, 10, 10)" in step.read_text() for step in steps)
+
+
+def test_a_replacement_that_fails_to_load_leaves_the_copy_it_replaced(tmp_path, monkeypatch):
+    """Set aside until the replacement is in place, and then discarded before
+    it was loaded: a load that failed left the owner with neither copy."""
+    failing = {2: TypeError("a manifest this loader cannot read")}
+
+    first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
+
+    assert _only_the_first_is_on_disk()
+    assert list(loaded.values()) == [first["id"]]
+
+
+def test_a_replaced_copy_that_cannot_be_loaded_again_is_still_put_back(tmp_path, monkeypatch):
+    """What stopped the replacement is what the caller is told."""
+    failing = {2: TypeError("a manifest this loader cannot read"), 3: OSError("no space left")}
+
+    _first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
+
+    assert _only_the_first_is_on_disk()
+    assert list(loaded.values()) == []
 
 
 def test_overwrite_does_not_reach_past_the_received_root(tmp_path):

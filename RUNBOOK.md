@@ -118,11 +118,14 @@ one at a time, and keeps only what that rebuild writes and measures.
   restarted — leaves its directory there, and each start removes those older
   than an hour; a younger one may be another API process's import in progress.
 - **Copies set aside.** A replacement moves the copy it replaces to
-  `.importing/replaced-*` until the new one is placed, then renames it
-  `removing-*` and deletes it, so what a failed delete leaves is removed by a
-  later start like any leftover. One still under `replaced-*` is from a
-  replacement cut short; one it could not put back after a failed placement is
-  moved to `.importing/unrestored-*`. Either can be the only copy of its item,
+  `.importing/replaced-*` until the new one is placed and loaded, then renames
+  it `removing-*` and deletes it, so what a failed delete leaves is removed by a
+  later start like any leftover. Where the new one is not placed, the copy is
+  put back as it was; where its old record cannot be cleared or the new one does
+  not load, it is put back and loaded again, as a new project, so copies made
+  from it no longer link back to it. One still under `replaced-*` is from a
+  replacement cut short; one it could not put back is moved to
+  `.importing/unrestored-*`. Either can be the only copy of its item,
   so no start removes them; each start logs those older than an hour. Move the
   item directory inside back under its domain's directory in
   `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
@@ -154,8 +157,18 @@ import's limits is refused where it used to be imported. An item imported by an
 earlier release is an unverified preview until it is removed and its package
 imported again: the catalog marks it, the viewer draws it from
 `/versions/{id}/preview` after a format check, and nothing downloads, prints,
-copies or branches it, or reports its size. A copy made of one by an earlier
-release keeps the package's files until each of its versions is run again.
+copies or branches it, or reports its size. A copy or branch an earlier release
+made of one is a preview the same way, version by version, and so is one whose
+original was already gone at the first start of this release, since nothing is
+left to say it was not one. Each version stays one until it is run again
+(`POST /versions/{id}/rerun`), which rebuilds it in the unit its catalog item
+was written in and is refused where the catalog cannot say which unit that
+is: for good once that item is removed, imported again or reloaded, once a
+copy between it and the item is deleted, or where it was already gone.
+Building it again makes a new version, which is the
+engine's own, and leaves the marked one as it is. The first start logs how
+many it marked. Where that is every copy of every item, bundled ones included,
+the received catalog could not be read at that start, and each needs a rerun.
 
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:

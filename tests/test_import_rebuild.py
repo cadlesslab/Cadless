@@ -204,6 +204,15 @@ def test_a_mesh_past_the_drawing_bound_is_imported_without_a_thumbnail(tmp_path,
     assert load_manifest(result.item_dir).thumbnail is None
 
 
+def test_a_mesh_past_the_bound_on_what_is_drawn_is_imported_without_a_thumbnail(monkeypatch):
+    """Held to no triangles, any rebuilt mesh is past it."""
+    monkeypatch.setattr(importer, "DRAWN_MOST_TRIANGLES", 0)
+
+    result = import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+
+    assert load_manifest(result.item_dir).thumbnail is None
+
+
 def test_a_mesh_the_drawing_fails_on_is_imported_without_a_thumbnail(tmp_path):
     rebuild = FakeRebuild(files={"model.obj": b"v 0 0 0\nf 99 1 1\n"})
 
@@ -771,15 +780,16 @@ def test_a_replacement_that_cannot_move_everything_aside_puts_back_what_it_moved
     }
 
 
-def test_a_replacement_placed_whose_old_record_could_not_be_cleared_says_it_is_not_loaded(
+def test_a_replacement_whose_old_record_could_not_be_cleared_keeps_the_copy_that_was_there(
     tmp_path, monkeypatch
 ):
     async def cannot_clear(*_args, **_kwargs):
         raise OSError("the disk said no")
 
-    refused, _ = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
+    refused, held = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
 
-    assert "put in place" in refused.detail and "not loaded" in refused.detail
+    assert "could not be cleared" in refused.detail and "not loaded" in refused.detail
+    assert held and not nothing_imported()
 
 
 def test_a_replacement_leaves_nothing_of_the_copy_it_replaced(tmp_path, monkeypatch):
@@ -991,3 +1001,13 @@ def test_a_real_rebuild_of_a_solid_with_a_face_missing_refuses_the_package(tmp_p
 
     assert nothing_imported()
     assert nothing_staged()
+
+
+def test_a_mesh_past_the_time_a_drawing_is_held_to_is_imported_without_a_thumbnail(
+    monkeypatch,
+):
+    monkeypatch.setattr(importer, "DRAWN_MOST_SECONDS", -1.0)
+
+    result = import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+
+    assert load_manifest(result.item_dir).thumbnail is None

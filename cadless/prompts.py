@@ -35,7 +35,7 @@ from cadless.llm.types import (
     TurnParams,
 )
 from cadless.params import extract_params
-from cadless.print_fit import mm_within, room
+from cadless.print_fit import SLICER_REACH_MM, mm, mm_within, reach, room
 from cadless.printer_profile import AssemblySpec, fmt, requested_phrase
 from cadless.script_patch import (
     BLOCK_END,
@@ -449,10 +449,16 @@ def _room(spec: AssemblySpec) -> str:
     round a part, and no taller than lets its last layer end within the build
     height. Each side is cut down rather than rounded, so a part built to it fits.
     Stated beside :func:`_fits` rather than in its place, so the printer is still
-    named by its own size.
+    named by its own size. Where the room reaches past
+    :data:`~cadless.print_fit.SLICER_REACH_MM`, that reach is stated with it.
     """
     space = room(spec.volume)
-    return f"{mm_within(space.width)} x {mm_within(space.depth)} x {mm_within(space.height)} mm"
+    taken = f"{mm_within(space.width)} x {mm_within(space.depth)} x {mm_within(space.height)} mm"
+    if reach(space.width, space.depth) <= SLICER_REACH_MM:
+        return taken
+    # Only a bed near the largest has a room past the reach, and told the room
+    # alone a part is built to it and refused by the check.
+    return f"{taken}, its corners no more than {mm(SLICER_REACH_MM)} mm from its middle,"
 
 
 def _requested(spec: AssemblySpec) -> str:

@@ -13,7 +13,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from backend.catalog_state import is_preview, reject_if_catalog
+from backend.catalog_state import is_unverified, reject_if_catalog
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from cadless.scoped_store import ScopedStore
@@ -55,5 +55,5 @@ async def revert(project_id: int, body: RevertRequest, store: ScopedStore = Depe
     return VersionOut.of(
         target,
         await store.list_artifacts(target.id),
-        unverified=await is_preview(store, project_id),
+        unverified=await is_unverified(store, target),
     )
