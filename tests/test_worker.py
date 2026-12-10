@@ -957,19 +957,26 @@ def test_an_export_directory_that_cannot_be_listed_fails_before_the_build_runs(t
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a directory whatever its mode")
-def test_a_build_that_cannot_write_its_files_names_them_but_not_where_they_are_kept(tmp_path):
+@pytest.mark.parametrize("kind", ["step", "glb"])
+def test_a_build_that_cannot_write_its_files_names_them_but_not_where_they_are_kept(
+    tmp_path, caplog, kind
+):
     # What a failed build says reaches the person who asked for it; where the
     # server keeps a build's files is the server's own.
-    shut = tmp_path / "server-only" / "out"
+    # A space in the server's own directory, as a path is cut only as far as its
+    # first space where nothing marks where it ends.
+    shut = tmp_path / "server only" / "out"
     shut.mkdir(parents=True)
     shut.chmod(0o500)
     try:
-        res = run_code(_BOX, export_dir=str(shut), kinds=["step"])
+        with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+            res = run_code(_BOX, export_dir=str(shut), kinds=[kind])
     finally:
         shut.chmod(0o700)
 
-    assert not res.ok and "model.step" in res.error
-    assert "server-only" not in res.error
+    assert not res.ok and f"model.{kind}" in res.error
+    assert "server only" not in res.error and "only/out" not in res.error, res.error
+    assert str(shut / f"model.{kind}") in caplog.text
 
 
 def test_a_child_that_ends_before_it_reports_names_no_server_directory(tmp_path, caplog):
