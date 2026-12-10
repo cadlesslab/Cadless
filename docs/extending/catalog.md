@@ -95,8 +95,9 @@ authoring units, so each step's go through `StepGeometry.in_authoring_units`
 with the domain's `export_scale`; copied as they are, an item in metres would
 come back a thousand times too large. A version copied from an item in metres
 before items were filed in millimetres, or from an item whose ledger entry
-predates content hashing, still carries the item's own units until it is
-re-run, and converting it before then would make it a thousand times too small.
+predates content hashing, still carries the item's own units until a re-run
+tells its scale from its line or its files, and converting it before then would
+make it a thousand times too small.
 
 A step's script is in those units too, so each version records the scale its
 files were made at, the loader recording each step's, and an edit of its code —
