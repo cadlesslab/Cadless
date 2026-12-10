@@ -73,7 +73,8 @@ export interface Version {
    * cannot count a part its build named that no file holds. Optional because a
    * server older than the count sends none. */
   parts_held?: number;
-  /** Set on a version of an item imported before imports were rebuilt: its
+  /** Set on a version of an item imported before imports were rebuilt, and on
+   * one marked as a copy an earlier release made of such an item: its
    * files are the package's own, served only from the preview route for
    * looking at, and its size is not sent. Optional because a server older than
    * the field sends none. */

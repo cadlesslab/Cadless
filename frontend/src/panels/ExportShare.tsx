@@ -128,9 +128,10 @@ export function ExportShare({ version }: { version: Version }) {
   if (version.unverified) {
     return (
       <p className="export-unverified" role="note" data-testid="export-unverified">
-        This item's files could not be shown to be ones this engine rebuilt, so it is an
-        unverified preview: it can be looked at, not downloaded or printed. An item imported by an
-        earlier release is rebuilt by removing it and importing its package again.
+        These files could not be shown to be ones this engine rebuilt, so this is an unverified
+        preview: it can be looked at, not downloaded or printed. An item imported by an earlier
+        release is rebuilt by removing it and importing its package again; a copy an earlier release
+        made of one becomes this engine's own when each of its versions is run again.
       </p>
     );
   }
