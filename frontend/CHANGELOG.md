@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.7.0...frontend-v1.8.0) (2026-12-10)
+
+
+### Features
+
+* browse the catalog by domain, then as one-line rows ([#166](https://github.com/cadlesslab/Cadless/issues/166)) ([4f43609](https://github.com/cadlesslab/Cadless/commit/4f436092ba990b08abb3bc0cb4c66f3242b0ec76))
+* show a refused chat turn's sentence, and let a build offer a way out ([#152](https://github.com/cadlesslab/Cadless/issues/152)) ([0f5d2cd](https://github.com/cadlesslab/Cadless/commit/0f5d2cd955c141da7ed82ea486b4499f929109e6))
+
+
+### Fixes
+
+* count a model's parts from every format in the export panel and the catalog ([#159](https://github.com/cadlesslab/Cadless/issues/159)) ([cf46c81](https://github.com/cadlesslab/Cadless/commit/cf46c8103797c5e4efff610202dc23dc7347a512))
+* show a copy an earlier release made of an unrebuilt import as a preview ([#161](https://github.com/cadlesslab/Cadless/issues/161)) ([fe075d2](https://github.com/cadlesslab/Cadless/commit/fe075d2efd8cc9b0066e3185653ea4dbcff17a1d))
+
 ## [1.7.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.6.1...frontend-v1.7.0) (2026-12-03)
 
 
