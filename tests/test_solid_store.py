@@ -1513,7 +1513,10 @@ def test_a_measurement_writes_and_removes_nothing_where_a_swapped_directory_lead
         with pytest.raises(OSError):
             _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
     else:
-        _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+        # The directory moved away from its name would be put in place with the copy.
+        with pytest.raises(SolidRefused, match="moved while the solid was measured"):
+            _put(solids, _source(tmp_path / "s", {"solid.brep": b"built"}))
+        assert solids.entry(KEY) is None
 
     assert taken_from == [sorted(LEVELS)]
     (led,) = list(elsewhere.rglob(LEVELS[0]))
@@ -3018,7 +3021,7 @@ def test_a_copy_whose_solid_grew_past_the_solid_cap_is_refused_unread(tmp_path, 
 
     monkeypatch.setattr(solids, "_take", taken_then_grown)
 
-    with pytest.raises(SolidRefused, match="past the cap of 16"):
+    with pytest.raises(SolidRefused, match="is 41 bytes, past the cap of 16"):
         _put(solids, _source(tmp_path / "s", {"solid.brep": b"the solid"}))
     assert solids.entry(KEY) is None
 

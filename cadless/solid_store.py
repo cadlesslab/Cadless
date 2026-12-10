@@ -372,12 +372,12 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     The solid goes as a kit of one part placing it where it stands: a solid is
     stored unplaced, its parts place it, so one stored placed is refused there
     rather than measured somewhere else. A solid past what a measurement may
-    send is refused before a kit is made of it. The kit is
-    written here rather than by the kernel's encoder, so the API never loads the
-    kernel to send it. The worker writes the solid's meshes at every level in
-    the same request, from the solid it measures, and they are taken into the
-    directory the store holds open and hands over: :func:`measure_solids` is
-    told it as a build's export directory.
+    send is refused before a kit is made of it. The kit is written here rather
+    than by the kernel's encoder, so the API never loads the kernel to send it.
+    The worker writes the solid's meshes at every level in the same request,
+    from the solid it measures, and they are taken into the directory the store
+    holds open and hands over: :func:`measure_solids` is told it as a build's
+    export directory.
 
     Raises :class:`SolidRefused` where no worker answers -- with no worker
     address there is none, and nothing is stored -- where the worker refuses
@@ -767,16 +767,19 @@ class SolidStore:
         the one finer than it. The meshes are written into a directory of
         their own inside the copy and taken from it as staged files are,
         each a plain file under its own name and the size cap, then copied in
-        beside the solid; the directory is removed whatever comes of it.
+        beside the solid; the name the directory was made under is removed
+        whatever comes of it, and the copy refused where that name, asked once
+        the meshes are taken, no longer holds it.
 
         All of it through ``claim``, the descriptor of the copy under ``.incoming``
         the put holds: the solid measured is read through it, and the meshes'
         directory is handed to the measurement as made there and held open. By
         path, ``.incoming`` swapped for a link would have another solid measured
         and recorded with this one, and the files there named as an earlier
-        build's removed, and the measurement's written, wherever the link leads. What is read is measured only where its
-        digest is ``copied``, the one the copy was written with: rewritten in
-        place since, it is another solid, which no link is needed to put there.
+        build's removed, and the measurement's written, wherever the link
+        leads. What is read is measured only where its digest is ``copied``,
+        the one the copy was written with: rewritten in place since, it is
+        another solid, which no link is needed to put there.
         """
         try:
             solid = staging.read_file(claim, SOLID, self.solid_cap)
@@ -804,7 +807,12 @@ class SolidStore:
                     f"the measurement made {[mesh.file for mesh in meshes]} of the solid, "
                     f"not every level of {list(LEVELS)}"
                 )
-            return measured, meshes, self._meshes_taken(made, claim, meshes)
+            taken = self._meshes_taken(made, claim, meshes)
+            if not _still_named(made, _MESHES_DIR, dir_fd=claim):
+                # Renamed away, the directory would be put in place with the copy
+                # under a name no record states, as removing its name leaves it.
+                raise SolidRefused("the meshes' directory was moved while the solid was measured")
+            return measured, meshes, taken
         finally:
             os.close(made)
             _discard(_MESHES_DIR, dir_fd=claim)

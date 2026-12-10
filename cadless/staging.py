@@ -214,9 +214,9 @@ def _open_taken(held: int, name: str, cap: int) -> BinaryIO:
     """``name`` in the held directory, opened for reading without following a link, and
     checked once open as a plain file with one link within ``cap``.
 
-    Checked before it is read through, and closed where it is refused: anything but a
-    plain file -- a directory planted under the name opens as well -- would otherwise
-    fail the reader's own open, leaving the descriptor open with no one to close it.
+    Checked before it is read through, and closed where it is refused: a directory
+    planted under the name opens as a file does, and would otherwise fail the reader's
+    own open, leaving the descriptor open with no one to close it.
     """
     try:
         source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
