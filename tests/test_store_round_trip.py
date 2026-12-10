@@ -20,6 +20,7 @@ from cadless import exporters, solid_store
 from cadless._worker_child import _summarise
 from cadless.assembly_tree import build_tree
 from cadless.config import settings
+from cadless.item_key import helpers_called, toolchain_identity
 from cadless.script_runtime import run_script
 from cadless.solid_bytes import decode, decode_kit, encode
 from cadless.solid_store import (
@@ -114,7 +115,13 @@ def _put(store: SolidStore, solid, tmp_path: Path, n: int):
     source = tmp_path / "built" / str(n)
     source.mkdir(parents=True)
     (source / "solid.brep").write_bytes(encode(solid))
-    return store.put(source, recipe=_RECIPE, params={"n": n}, types={"n": "int"})
+    return store.put(
+        source,
+        recipe=_RECIPE,
+        params={"n": n},
+        types={"n": "int"},
+        built_on=toolchain_identity(helpers_called(_RECIPE)),
+    )
 
 
 def test_the_sweep_has_steps_to_build():

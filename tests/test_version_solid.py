@@ -26,6 +26,7 @@ from backend.version_solid import keep_solid
 from cadless import solid_store
 from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY, Principal
+from cadless.item_key import helpers_called, toolchain_identity
 from cadless.members import node_count
 from cadless.pipeline import GenerationResult
 from cadless.scoped_store import ScopedStore
@@ -46,6 +47,16 @@ A, B = "user-a", "user-b"
 CODE = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 PARAMS = {"w": 10.0, "n": 2}
 TYPES = {"w": "float", "n": "int"}
+
+
+def _elsewhere(helpers: frozenset[str] = frozenset()) -> str:
+    """The toolchain the worker stood in for here builds on: another build123d's
+    than this process's, so only a route passing on what its build named stores."""
+    return ";".join(["build123d=build123d==0.0.1", *toolchain_identity(helpers).split(";")[1:]])
+
+
+#: The toolchain a build of ``CODE`` names, which the store here keys it with.
+BUILT_ON = _elsewhere(helpers_called(CODE))
 _FACTS = Measured(6.0, (1.0, 2.0, 3.0), True)
 #: How long a held measurement waits to be let go before it answers anyway: so
 #: a route that waits on it answers late, with its root kept, rather than never.
@@ -84,6 +95,7 @@ def solids(tmp_path, monkeypatch):
         staging_root=tmp_path / "data" / "worker-staging",
         cap=1 << 20,
         measure=measure,
+        toolchain=_elsewhere,
     )
     monkeypatch.setattr(SolidStore, "for_settings", classmethod(lambda cls, config=None: made))
     # A worker for the writer alone: a build asked of one would go to it.
@@ -139,7 +151,14 @@ def test_a_kept_solid_is_held_by_its_version_and_is_its_root(store, solids, tmp_
 
     key = asyncio.run(
         store.keep_version_solid(
-            version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+            version.id,
+            made,
+            source,
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            built_on=BUILT_ON,
+            owner=A,
         )
     )
 
@@ -156,7 +175,14 @@ def test_another_owner_s_version_is_refused_before_anything_is_stored(store, sol
     with pytest.raises(LookupError):
         asyncio.run(
             store.keep_version_solid(
-                version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=B
+                version.id,
+                made,
+                source,
+                recipe=CODE,
+                params=PARAMS,
+                types=TYPES,
+                built_on=BUILT_ON,
+                owner=B,
             )
         )
 
@@ -174,7 +200,14 @@ def test_a_version_its_owner_may_read_but_not_write_is_refused(store, solids, tm
     with pytest.raises(LookupError):
         asyncio.run(
             store.keep_version_solid(
-                shipped.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+                shipped.id,
+                made,
+                source,
+                recipe=CODE,
+                params=PARAMS,
+                types=TYPES,
+                built_on=BUILT_ON,
+                owner=A,
             )
         )
 
@@ -199,7 +232,14 @@ def _before_it_is_recorded(monkeypatch, step):
 def _kept_late(store, solids, version, source):
     made, _ = solids
     return store.keep_version_solid(
-        version.id, made, source, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+        version.id,
+        made,
+        source,
+        recipe=CODE,
+        params=PARAMS,
+        types=TYPES,
+        built_on=BUILT_ON,
+        owner=A,
     )
 
 
@@ -249,12 +289,14 @@ def test_a_keep_its_project_outlived_keeps_a_node_an_item_is_keyed_by(
 
 
 def _keep(store, version, run_dir, code=CODE, owner=A):
-    """Keep the solid in ``run_dir`` for ``version``, wait until it is stored, and return its root."""
+    """Keep the solid in ``run_dir`` for ``version``, built on the toolchain it is keyed
+    with, wait until it is stored, and return its root."""
 
     async def go():
         tasks = SolidTasks(store)
         scoped = ScopedStore(store, Principal(owner))
-        await keep_solid(tasks, scoped, version.id, run_dir, code)
+        named = _elsewhere(helpers_called(code))
+        await keep_solid(tasks, scoped, version.id, run_dir, code, built_on=named)
         await tasks.drain()
 
     asyncio.run(go())
@@ -393,11 +435,11 @@ def _current_when_kept(store, monkeypatch, module):
     seen = []
     real = module.keep_solid
 
-    async def spy(tasks, scoped, version_id, run_dir, code):
+    async def spy(tasks, scoped, version_id, run_dir, code, *, built_on):
         version = await store.get_version(version_id)
         project = await store.get_project(version.project_id)
         seen.append(project.current_version_id == version_id)
-        return await real(tasks, scoped, version_id, run_dir, code)
+        return await real(tasks, scoped, version_id, run_dir, code, built_on=built_on)
 
     monkeypatch.setattr(module, "keep_solid", spy)
     return seen
@@ -411,7 +453,9 @@ def _holds(store, version_id):
 def _built(intent, export_dir, on_progress=None, prior_code=None):
     (Path(export_dir) / "model.glb").write_bytes(b"glTF")
     (Path(export_dir) / "solid.brep").write_bytes(b"brep")
-    return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
+    return GenerationResult(
+        ok=True, intent=intent, code=CODE, volume=10.0, attempts=[], toolchain=BUILT_ON
+    )
 
 
 def test_a_generated_version_records_its_solid(client, store, solids, monkeypatch):
@@ -454,7 +498,7 @@ def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
     monkeypatch.setattr(gen, "generate_cad", built)
     settled = []
 
-    async def spy(tasks, scoped, version_id, run_dir, code):
+    async def spy(tasks, scoped, version_id, run_dir, code, *, built_on):
         version = await store.get_version(version_id)
         session = await store.get_or_create_session(version.project_id)
         replies = [m for m in await store.list_messages(session.id) if m.version_id == version_id]
@@ -471,6 +515,20 @@ def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
 _BOX = 'from build123d import *\nparams = {"size": 10}\nresult = Box(params["size"], 2, 3)\n'
 
 
+@pytest.fixture
+def on_the_worker(monkeypatch):
+    """A rebuild whose result names its toolchain as the worker's reply would: run in
+    this process, it names none."""
+    real = versions.rebuild
+
+    def rebuilt(code, **kwargs):
+        made = real(code, **kwargs)
+        made.result.toolchain = _elsewhere(helpers_called(code))
+        return made
+
+    monkeypatch.setattr(versions, "rebuild", rebuilt)
+
+
 def _a_box(store):
     async def seed():
         project = await store.create_project("P")
@@ -479,7 +537,9 @@ def _a_box(store):
     return asyncio.run(seed())
 
 
-def test_a_reparametrized_version_records_its_solid(client, store, solids, monkeypatch):
+def test_a_reparametrized_version_records_its_solid(
+    client, store, solids, on_the_worker, monkeypatch
+):
     version = _a_box(store)
     current = _current_when_kept(store, monkeypatch, versions)
 
@@ -492,7 +552,7 @@ def test_a_reparametrized_version_records_its_solid(client, store, solids, monke
 
 
 def test_a_change_of_params_answers_while_its_solid_is_still_being_stored(
-    client, store, solids, held
+    client, store, solids, held, on_the_worker
 ):
     _, release = held
     version = _a_box(store)
@@ -511,7 +571,12 @@ def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeyp
     current = _current_when_kept(store, monkeypatch, chat)
     staging = tmp_path / "staging"
     built = _run(staging / "turn", {"model.glb": b"glTF", "solid.brep": b"brep"})
-    payload = {"ok": True, "code": CODE, "thumbnail": str(built / "model.glb")}
+    payload = {
+        "ok": True,
+        "code": CODE,
+        "thumbnail": str(built / "model.glb"),
+        "toolchain": BUILT_ON,
+    }
 
     async def go():
         tasks = SolidTasks(store)
@@ -532,6 +597,7 @@ class _SolidPipeline(StubPipeline):
     def run(self, intent, export_dir=None, *args, **kwargs):
         result = super().run(intent, export_dir, *args, **kwargs)
         (Path(export_dir) / "solid.brep").write_bytes(b"brep")
+        result.toolchain = _elsewhere(helpers_called(result.code))
         return result
 
 
@@ -671,7 +737,12 @@ def test_a_solid_stored_once_its_project_was_deleted_is_let_go(store, solids, he
         tasks = SolidTasks(store)
         scoped = ScopedStore(store, Principal(A))
         await keep_solid(
-            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+            tasks,
+            scoped,
+            version.id,
+            _run(tmp_path / "r", {"solid.brep": b"b"}),
+            CODE,
+            built_on=BUILT_ON,
         )
         assert await asyncio.to_thread(measuring.wait, _HELD_S)
         assert await scoped.delete_project(version.project_id, released=tasks.let_go)
@@ -696,7 +767,12 @@ def test_closing_while_a_solid_is_measured_leaves_it_held_by_its_version(
         tasks = SolidTasks(store)
         scoped = ScopedStore(store, Principal(A))
         await keep_solid(
-            tasks, scoped, version.id, _run(tmp_path / "r", {"solid.brep": b"b"}), CODE
+            tasks,
+            scoped,
+            version.id,
+            _run(tmp_path / "r", {"solid.brep": b"b"}),
+            CODE,
+            built_on=BUILT_ON,
         )
         assert await asyncio.to_thread(measuring.wait, _HELD_S)
         closing = asyncio.ensure_future(tasks.close())
@@ -853,9 +929,32 @@ def _tree_kept(store, solids, version, sources, owner=A):
     made, _ = solids
     return asyncio.run(
         store.keep_version_tree(
-            version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=owner
+            version.id,
+            made,
+            sources,
+            _CAR,
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            built_on=BUILT_ON,
+            owner=owner,
         )
     )
+
+
+def test_a_build_of_several_parts_asks_the_worker_its_toolchain_once(store, solids, tmp_path):
+    made, _ = solids
+    asked = []
+
+    def naming(helpers):
+        asked.append(helpers)
+        return _elsewhere(helpers)
+
+    made.toolchain = naming
+
+    _tree_kept(store, solids, _version(store, A, parts=_CAR_PARTS), _sources(tmp_path))
+
+    assert len(asked) == 1
 
 
 def test_a_part_waits_its_turn_at_the_gate_however_long_lone_puts_hold_it(
@@ -872,7 +971,15 @@ def test_a_part_waits_its_turn_at_the_gate_however_long_lone_puts_hold_it(
         await gate.acquire()
         keeping = asyncio.ensure_future(
             store.keep_version_tree(
-                version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+                version.id,
+                made,
+                sources,
+                _CAR,
+                recipe=CODE,
+                params=PARAMS,
+                types=TYPES,
+                built_on=BUILT_ON,
+                owner=A,
             )
         )
         await asyncio.sleep(0.3)
@@ -901,6 +1008,7 @@ def test_one_build_s_parts_are_all_stored_before_the_next_build_s(store, solids,
                 recipe=CODE,
                 params=PARAMS,
                 types=TYPES,
+                built_on=BUILT_ON,
                 owner=A,
             ),
             store.keep_version_tree(
@@ -911,6 +1019,7 @@ def test_one_build_s_parts_are_all_stored_before_the_next_build_s(store, solids,
                 recipe=other_code,
                 params=other_params,
                 types=TYPES,
+                built_on=BUILT_ON,
                 owner=A,
             ),
         )
@@ -932,7 +1041,15 @@ def _held_turn_then_kept(store, solids, version, sources, held_for):
         await turn.gate.acquire()
         keeping = asyncio.ensure_future(
             store.keep_version_tree(
-                version.id, made, sources, _CAR, recipe=CODE, params=PARAMS, types=TYPES, owner=A
+                version.id,
+                made,
+                sources,
+                _CAR,
+                recipe=CODE,
+                params=PARAMS,
+                types=TYPES,
+                built_on=BUILT_ON,
+                owner=A,
             )
         )
         await asyncio.sleep(held_for)
@@ -964,6 +1081,7 @@ def _keeping(store, made, version, where):
             recipe=CODE,
             params=PARAMS,
             types=TYPES,
+            built_on=BUILT_ON,
             owner=A,
         )
     )
@@ -1000,6 +1118,7 @@ def test_a_build_past_those_already_waiting_is_refused_before_anything_is_stored
                     recipe=CODE,
                     params=PARAMS,
                     types=TYPES,
+                    built_on=BUILT_ON,
                     owner=A,
                 )
         turn.gate.release()
@@ -1245,6 +1364,7 @@ def test_a_part_another_keep_holds_is_kept_when_a_build_fails(store, solids, tmp
             recipe=CODE,
             params=PARAMS,
             types=TYPES,
+            built_on=BUILT_ON,
             part=0,
         )
     )
@@ -1440,6 +1560,7 @@ def _keep_layout(store, solids, tmp_path, layout):
             recipe=CODE,
             params=PARAMS,
             types=TYPES,
+            built_on=BUILT_ON,
             owner=A,
         )
     )

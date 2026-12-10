@@ -221,6 +221,10 @@ class GenerationResult:
     obj_path: str | None = None
     parameters: dict = field(default_factory=dict)
     attempts: list[Attempt] = field(default_factory=list)
+    #: The toolchain the build this result carries ran on, as the worker's reply
+    #: names it, which the store checks the solid's key against; ``None`` where
+    #: none was named.
+    toolchain: str | None = None
     #: The render review of the build this result carries, as
     #: ``{"matches": bool, "attempt": int}``, or ``None`` where that build was
     #: not reviewed — a verdict never outlives the attempt it was taken for.
@@ -731,6 +735,7 @@ class Pipeline:
                     obj_path=res.obj_path,
                     parameters=extract_params(code),
                     attempts=attempts,
+                    toolchain=res.toolchain,
                     critique=last_critique,
                     assembly=last_assembly,
                     guide=guide,

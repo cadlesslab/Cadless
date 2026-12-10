@@ -289,6 +289,10 @@ class _Walk:
             key = self.keys.get(keyed_by)
             if key is None:
                 key = self.keys[keyed_by] = self.key_of(item.recipe, params, types)[0]
+        # The store's, where the worker names no toolchain to key with: the
+        # closure is then unavailable, which no leaf of it is to blame for.
+        except SolidRefused:
+            raise
         # A params literal a recipe cannot hold -- a list for a name -- raises
         # outside the key's own refusals, as do params or types of no mapping.
         except (ItemKeyError, ValueError, TypeError) as refused:
@@ -377,18 +381,19 @@ async def build_closure(
     not built or not stored -- and :attr:`~cadless.worker.ExecResult.instances`
     each place one is put. Each leaf the worker built is stored with
     :func:`~cadless.solid_store.store_solid`; one that is not is named, and the
-    build stands. ``timeout`` is the closure's clock: keying its leaves,
-    reading the store and the build are all on it, and the build is given what
-    is left of it. Past it, the closure is timed out with nothing sent. Waiting
-    for a free worker is not on it: as for any build, that wait is bounded by
-    what is left of the clock but not taken from it. Storing what was built has
-    a clock as long again; a leaf whose storing has not begun by then is named,
-    and the next build of it stores it.
+    build stands. ``timeout`` is the closure's clock: keying its leaves, reading
+    the store and the build are all on it, and the build is given what is left
+    of it. Past it, the closure is timed out with nothing sent. Waiting for a
+    free worker is not on it: as for any build, that wait is bounded by what is
+    left of the clock but not taken from it. Asking the worker the toolchain to
+    key with is bounded by that question's own clock, so keying can end past the
+    closure's. Storing what was built has a clock as long again; a leaf whose
+    storing has not begun by then is named, and the next build of it stores it.
 
-    An entry that cannot be read is built again. With no worker, the closure
-    is unavailable; with more bytes of stored solids to send than a measurement
-    may, or a request larger than the worker reads, it is refused; either
-    before anything is sent.
+    An entry that cannot be read is built again. With no worker, or one that
+    names no toolchain to key the leaves with, the closure is unavailable; with
+    more bytes of stored solids to send than a measurement may, or a request
+    larger than the worker reads, it is refused; either before anything is sent.
 
     Raises :class:`ClosureRefused` where the closure cannot be built as given,
     before anything is read or sent.
@@ -403,6 +408,11 @@ async def build_closure(
         resolved = await asyncio.to_thread(resolve, items, root, key_of, deadline=deadline)
     except TimeoutError as ran_out:
         return ExecResult(ok=False, timed_out=True, error=str(ran_out))
+    except SolidRefused as unkeyed:
+        # The worker named no toolchain to key the leaves with.
+        return ExecResult(
+            ok=False, unavailable=True, error=f"the closure cannot be keyed: {unkeyed}"
+        )
     if not cfg.worker_url:
         return ExecResult(
             ok=False,
@@ -466,7 +476,9 @@ async def build_closure(
                 said = "built, but the closure's clock ran out before it was stored"
                 entries.append(_entry(leaf.key, False, None, said))
             else:
-                measured, error = await _stored(store, solids, out / leaf_file(n), leaf)
+                measured, error = await _stored(
+                    store, solids, out / leaf_file(n), leaf, reported[n].get("toolchain")
+                )
                 entries.append(_entry(leaf.key, False, measured, error))
     finally:
         await asyncio.to_thread(_remove_leaves, out)
@@ -508,9 +520,10 @@ def _entry(key: str, hit: bool, measured: Measured | None, error: str | None) ->
 
 
 async def _stored(
-    store: Store, solids: SolidStore, built: Path, leaf: ResolvedLeaf
+    store: Store, solids: SolidStore, built: Path, leaf: ResolvedLeaf, built_on: str | None
 ) -> tuple[Measured | None, str | None]:
-    """Store the leaf the worker built at ``built``: what was measured of it, or why it was not."""
+    """Store the leaf the worker built at ``built``, on the toolchain ``built_on`` its report
+    names: what was measured of it, or why it was not."""
     try:
         alone = await asyncio.to_thread(_set_apart, built)
     except OSError as failed:
@@ -520,10 +533,17 @@ async def _stored(
         return None, "built, but not taken out of staging"
     try:
         kept = await store_solid(
-            store, solids, alone, recipe=leaf.recipe, params=leaf.params, types=leaf.types
+            store,
+            solids,
+            alone,
+            recipe=leaf.recipe,
+            params=leaf.params,
+            types=leaf.types,
+            built_on=built_on,
         )
     except (ItemKeyError, SolidRefused) as refused:
-        logger.info("the leaf %s was built but not stored: %s", leaf.key, refused)
+        # Quoted: a refusal can repeat what the worker said.
+        logger.info("the leaf %s was built but not stored: %r", leaf.key, str(refused))
         return None, f"built, but not stored: {refused}"
     except Exception as failed:  # noqa: BLE001 - named on the leaf; the build stands
         logger.warning("the leaf %s could not be stored", leaf.key, exc_info=True)

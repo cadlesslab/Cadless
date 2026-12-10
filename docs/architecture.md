@@ -450,15 +450,15 @@ catalog content read-only.
   `unix:<path>` address. The worker image still listens on port 9000 by default,
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
-- The worker also takes `POST /measure` and `POST /items`, sent by
-  `measure_solids` (ADR-0011 rule 3) and `cadless/closure.py`. A kit
-  (`cadless.solid_bytes`: each solid once as OCCT binary BREP, each part's groups,
-  colour and placement) is put together, measured and exported by the build child
-  running no code, under a memory limit of its own and behind `/run`'s guards; a
-  body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused, read no further. A
-  closure's leaf the store lacks is sent as a recipe, gated by `validate_recipe`,
-  built alone one child at a time on the closure's clock, and handed back through
-  staging as `leaf_<n>.brep`. A worker's 404 for either reads as no worker.
+- The worker also takes `POST /measure`, `/items` and `/toolchain`, sent by
+  `measure_solids` (ADR-0011 rule 3), `cadless/closure.py` and the solid store.
+  A kit (`cadless.solid_bytes`) is put together, measured and exported by the
+  build child running no code, under its own memory limit and `/run`'s guards; a
+  body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused unparsed. A closure's
+  leaf the store lacks goes as a recipe, gated by `validate_recipe`, built one
+  child at a time on the closure's clock, and comes back through staging as
+  `leaf_<n>.brep`. `/toolchain` names, building nothing, the toolchain the store
+  keys with and a stored solid's build must name. Their 404 reads as no worker.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so

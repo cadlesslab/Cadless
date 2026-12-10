@@ -2167,14 +2167,15 @@ class Store:
         recipe: str,
         params: Mapping[str, Any],
         types: Mapping[str, str],
+        built_on: str | None,
         owner: Owner = UNSCOPED,
     ) -> str:
         """Store the solid ``version_id`` was built as, and make it the version's root.
 
-        ``source`` holds that solid, built from ``recipe`` with ``params``, as
-        :func:`cadless.solid_store.store_solid` takes it. The node is held for
-        the version, as ``version:<id>``, and its key recorded as the version's
-        ``root_key``; the key is returned.
+        ``source`` holds that solid, built from ``recipe`` with ``params`` on the
+        toolchain ``built_on``, as :func:`cadless.solid_store.store_solid` takes it. The
+        node is held for the version, as ``version:<id>``, and its key recorded as the
+        version's ``root_key``; the key is returned.
 
         Scoped where the node rows are not: storing is open to a request only
         for a version its owner may write, which is asked before anything is
@@ -2220,7 +2221,14 @@ class Store:
                 raise LookupError(f"version {version_id} or the node {stored.key} is gone")
 
         stored = await store_solid(
-            self, solids, source, recipe=recipe, params=params, types=types, then=record
+            self,
+            solids,
+            source,
+            recipe=recipe,
+            params=params,
+            types=types,
+            built_on=built_on,
+            then=record,
         )
         return stored.key
 
@@ -2234,19 +2242,19 @@ class Store:
         recipe: str,
         params: Mapping[str, Any],
         types: Mapping[str, str],
+        built_on: str | None,
         owner: Owner = UNSCOPED,
     ) -> str:
         """Store the build of several parts ``version_id`` was built as, and make it the version's root.
 
-        ``sources`` holds each distinct solid of the build, by its number, as
-        :func:`cadless.solid_store.store_solid` takes one, and ``parts`` its
-        layout, as :func:`cadless.members.kit_record` reads it. Each solid
-        is stored as a part of ``recipe`` by
+        ``sources`` holds each distinct solid of the build, by its number, built on the
+        toolchain ``built_on``, as :func:`cadless.solid_store.store_solid` takes one,
+        and ``parts`` its layout, as :func:`cadless.members.kit_record` reads it. Each
+        solid is stored as a part of ``recipe`` by
         :func:`cadless.solid_store.store_parts`, and the build's members nodes are
-        written over them as :func:`cadless.members.build_nodes` gives them,
-        with a row for each member. Every node is held for the version, as
-        ``version:<id>``, and the root's key recorded as its ``root_key``; the
-        key is returned.
+        written over them as :func:`cadless.members.build_nodes` gives them, with a row
+        for each member. Every node is held for the version, as ``version:<id>``, and
+        the root's key recorded as its ``root_key``; the key is returned.
 
         Scoped as :meth:`keep_version_solid` is. The members nodes, their rows,
         their holds and the root are written in one transaction that finds the
@@ -2300,7 +2308,14 @@ class Store:
 
         try:
             await store_parts(
-                self, solids, sources, recipe=recipe, params=params, types=types, then=hold
+                self,
+                solids,
+                sources,
+                recipe=recipe,
+                params=params,
+                types=types,
+                built_on=built_on,
+                then=hold,
             )
             # Off the event loop: a layout may hold thousands of groups.
             built = await asyncio.to_thread(build_nodes, parts, held)

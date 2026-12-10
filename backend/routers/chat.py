@@ -547,7 +547,14 @@ async def _persist_tool_version(
         await artifact_io.copy_and_register(store, version.id, src_dir)
     await store.set_current_version(project_id, version.id)
     if built:
-        await keep_solid(solid_tasks, store, version.id, src_dir, payload.get("code"))
+        await keep_solid(
+            solid_tasks,
+            store,
+            version.id,
+            src_dir,
+            payload.get("code"),
+            built_on=payload.get("toolchain"),
+        )
     return version.id
 
 
