@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 import cadless
+from cadless import reaper
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
 from cadless.item_key import helpers_called, toolchain_identity
@@ -42,7 +43,6 @@ from cadless.worker import (
     run_code,
     solids_request_cap,
 )
-from worker import reaper
 
 app = FastAPI(title="Cadless Worker", version=cadless.__version__)
 

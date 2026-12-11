@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import BinaryIO
 
 from cadless.artifact_kinds import (
     ASSEMBLY_FILES,
@@ -164,7 +165,7 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
     it is read; nothing of it is left in ``dest`` then.
     """
     source = _open_taken(held, name)
-    with open(source, "rb") as reader:
+    with _reading(source) as reader:
         _check(os.fstat(source), name, cap)
         target = dest / name
         written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -188,7 +189,7 @@ def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
     Nothing is written. Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
     source = _open_taken(held, name)
-    with open(source, "rb") as reader:
+    with _reading(source) as reader:
         _check(os.fstat(source), name, cap)
         size = 0
         digest = hashlib.sha256()
@@ -204,9 +205,42 @@ def read_file(held: int, name: str, cap: int) -> bytes:
     Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
     source = _open_taken(held, name)
-    with open(source, "rb") as reader:
+    with _reading(source) as reader:
         _check(os.fstat(source), name, cap)
         return b"".join(_chunks(reader, name, cap))
+
+
+def write_file(held: int, name: str, data: bytes) -> None:
+    """Write ``data`` into the held directory as ``name``, a file made new for it.
+
+    Made, never opened: whatever is at ``name`` already -- a link to anywhere, a
+    file -- is refused rather than written through or into. Nothing of it is left
+    where the write fails.
+
+    Raises :class:`StagingRefused` where ``name`` is there already, and ``OSError``
+    where it cannot be written.
+    """
+    try:
+        written = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=held
+        )
+    except FileExistsError:
+        raise StagingRefused(f"{name} is there already") from None
+    try:
+        with open(written, "wb") as writer:
+            writer.write(data)
+    except BaseException:
+        os.unlink(name, dir_fd=held)
+        raise
+
+
+def _reading(source: int) -> BinaryIO:
+    """``source`` as a file to read, closed where it cannot be one -- a directory."""
+    try:
+        return open(source, "rb")
+    except BaseException:
+        os.close(source)
+        raise
 
 
 def _open_taken(held: int, name: str) -> int:
@@ -286,34 +320,8 @@ def take_run(
     """
     held = hold(run_dir)
     try:
-        names, solid, leaves, part_solids, kit = [], False, [], [], False
-        # Counted as listed, so a directory of a million entries is refused
-        # without first being held whole.
-        with os.scandir(held) as entries:
-            for entry in entries:
-                if entry.name == SOLID_FILE:
-                    solid = not leaves_only
-                elif entry.name == KIT_FILE:
-                    kit = not leaves_only
-                elif leaf_number(entry.name) is not None:
-                    leaves.append(entry.name)
-                    if len(leaves) > MAX_PARTS:
-                        raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
-                elif part_solid_number(entry.name) is not None:
-                    if not leaves_only:
-                        part_solids.append(entry.name)
-                    if len(part_solids) > MAX_PARTS:
-                        raise StagingRefused(
-                            f"the build left part solids past the cap of {MAX_PARTS}"
-                        )
-                elif build_file(entry.name) and not leaves_only:
-                    names.append(entry.name)
-                    if len(names) > max_files:
-                        raise StagingRefused(f"the build left files past the cap of {max_files}")
-        names.sort()
-        total = check_held(held, names, cap)
-        if total > max_bytes:
-            raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
+        names, solid, leaves, part_solids, kit = _listed(held, max_files, leaves_only)
+        _check_files(held, names, cap, max_bytes)
         dest.mkdir(parents=True, exist_ok=True)
         for earlier in os.listdir(dest):
             if earlier_leaf(earlier) if leaves_only else _earlier_build_file(earlier):
@@ -351,6 +359,63 @@ def take_run(
     finally:
         os.close(held)
     return frozenset(kept)
+
+
+def check_run(directory: Path, *, cap: int, max_files: int, max_bytes: int) -> list[str]:
+    """Refuse what a build left in ``directory`` where :func:`take_run` would refuse
+    it before copying anything, and return the names of the build's files those
+    checks passed.
+
+    For a build that wrote straight into the directory its files are filed from,
+    with no staging between: held to the checks a build's files are taken by, so
+    it is refused in the same words whichever way it ran. Nothing is copied or
+    removed. Raises :class:`StagingRefused` as :func:`take_run` does.
+    """
+    held = hold(directory)
+    try:
+        names = _listed(held, max_files, leaves_only=False)[0]
+        _check_files(held, names, cap, max_bytes)
+    finally:
+        os.close(held)
+    return names
+
+
+def _listed(
+    held: int, max_files: int, leaves_only: bool
+) -> tuple[list[str], bool, list[str], list[str], bool]:
+    """The held directory's names a build writes, sorted, and whether it left a solid,
+    its leaves, its part solids and whether it left a layout, as :func:`take_run`
+    takes them."""
+    names, solid, leaves, part_solids, kit = [], False, [], [], False
+    # Counted as listed, so a directory of a million entries is refused
+    # without first being held whole.
+    with os.scandir(held) as entries:
+        for entry in entries:
+            if entry.name == SOLID_FILE:
+                solid = not leaves_only
+            elif entry.name == KIT_FILE:
+                kit = not leaves_only
+            elif leaf_number(entry.name) is not None:
+                leaves.append(entry.name)
+                if len(leaves) > MAX_PARTS:
+                    raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
+            elif part_solid_number(entry.name) is not None:
+                if not leaves_only:
+                    part_solids.append(entry.name)
+                if len(part_solids) > MAX_PARTS:
+                    raise StagingRefused(f"the build left part solids past the cap of {MAX_PARTS}")
+            elif build_file(entry.name) and not leaves_only:
+                names.append(entry.name)
+                if len(names) > max_files:
+                    raise StagingRefused(f"the build left files past the cap of {max_files}")
+    names.sort()
+    return names, solid, leaves, part_solids, kit
+
+
+def _check_files(held: int, names: list[str], cap: int, max_bytes: int) -> None:
+    total = check_held(held, names, cap)
+    if total > max_bytes:
+        raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
 
 
 def _take_all_or_none(

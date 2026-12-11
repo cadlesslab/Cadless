@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import sqlite3
+import struct
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -467,9 +471,10 @@ def test_a_rerun_of_a_version_of_ones_own_keeps_its_files_and_sizes(store, monke
     vid = run(go())
     scales = _rerun_writes(monkeypatch, "stl")
     with _client(store) as client:
-        client.post(f"/versions/{vid}/rerun")
+        rerun = client.post(f"/versions/{vid}/rerun")
         payload = client.get(f"/versions/{vid}").json()
 
+    assert rerun.status_code == 200
     assert scales == [1.0]
     assert payload["volume"] == 5.0
     assert {a["kind"] for a in payload["artifacts"]} == set(FILES)
@@ -586,6 +591,349 @@ def test_a_copy_whose_unit_cannot_be_read_is_not_run_again(store, marked, monkey
     assert built == []
     kept = run(store.get_version(marked))
     assert (kept.unverified_copy, kept.volume) == (True, 5.0)
+
+
+def _unmarked_copy(store: Store, item_id: str, served: bytes) -> tuple[int, int]:
+    """A copy of ``item_id`` this engine has settled as its own, serving ``served`` as
+    its STL: its item and its version."""
+
+    async def go():
+        item = await _item(store, item_id)
+        copy = await store.clone_project(item)
+        return item, (await store.list_versions(copy.id))[0].id
+
+    item, version = run(go())
+    (Path(store.version_artifact_dir(version)) / "model.stl").write_bytes(served)
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET unverified_copy=0 WHERE id=?", (version,))
+    con.commit()
+    con.close()
+    return item, version
+
+
+def _stl(width: float, depth: float, height: float) -> bytes:
+    """A binary STL of one triangle spanning ``width`` by ``depth`` by ``height``."""
+    corners = ((0.0, 0.0, 0.0), (width, 0.0, 0.0), (0.0, depth, height))
+    facet = struct.pack("<3f", 0.0, 0.0, 0.0) + b"".join(struct.pack("<3f", *c) for c in corners)
+    return b"\0" * 80 + struct.pack("<I", 1) + facet + b"\0\0"
+
+
+def _obj(width: float, depth: float, height: float) -> str:
+    """An OBJ of one triangle spanning ``width`` by ``depth`` by ``height``."""
+    return f"v 0 0 0\nv {width} 0 0\nv 0 {depth} {height}\nf 1 2 3\n"
+
+
+def _rerun_measures(monkeypatch, bbox: tuple[float, float, float]) -> list[float]:
+    """Have a rerun measure ``bbox`` and write an STL and an OBJ spanning it at the
+    scale it is asked to export at, as the exporters do; the scales it was asked for."""
+    scales: list[float] = []
+
+    def build(code, *, export_dir, export_scale=1.0):
+        scales.append(export_scale)
+        sides = [d * export_scale for d in bbox]
+        (Path(export_dir) / "model.stl").write_bytes(_stl(*sides))
+        (Path(export_dir) / "model.obj").write_text(_obj(*sides))
+        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=bbox)
+
+    monkeypatch.setattr("backend.routers.versions.run_code", build)
+    return scales
+
+
+def test_a_rerun_of_an_unmarked_copy_written_in_metres_is_built_at_the_catalog_s_size(
+    store, monkeypatch
+):
+    """Rebuilt at scale 1.0, its files came back a thousandth of what the catalog filed."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(3000.0, 3000.0, 1000.0))
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+
+
+def test_a_rerun_of_an_unmarked_copy_files_the_sizes_it_measured_in_millimetres(store, monkeypatch):
+    """Its sizes become what the rerun measured, in millimetres: a copy made before sizes
+    were kept in millimetres holds them in its item's unit."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(3000.0, 3000.0, 1000.0))
+    _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert payload["volume"] == pytest.approx(2e9)
+    assert payload["bbox"] == pytest.approx([3000.0, 3000.0, 1000.0])
+    assert {a["kind"] for a in payload["artifacts"]} == set(FILES) | {"obj"}
+
+
+def test_a_version_built_since_in_a_copy_written_in_metres_is_rerun_at_its_own_scale(
+    store, monkeypatch
+):
+    """A model generated in the copy is the engine's, built at 1.0: rebuilt at its
+    item's scale it came back a thousand times larger than its files."""
+    _written_in(store, "kit", "house")
+    item, _ = _unmarked_copy(store, "kit", _stl(3000.0, 3000.0, 1000.0))
+
+    async def go():
+        copy = next(p for p in await store.list_projects() if p.derived_from_project_id == item)
+        return (await _version(store, copy.id)).id
+
+    vid = run(go())
+    (Path(store.version_artifact_dir(vid)) / "model.stl").write_bytes(_stl(50.0, 50.0, 50.0))
+    scales = _rerun_measures(monkeypatch, (50.0, 50.0, 50.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0, 1.0]
+    assert payload["volume"] == 5.0
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(50.0, 50.0, 50.0)
+
+
+def test_a_copy_filed_in_metres_whose_item_is_gone_is_rebuilt_at_the_scale_of_its_files(
+    store, monkeypatch
+):
+    """Filed at (1, 2, 3), the size a build at 1.0 measures, as a copy made before sizes
+    were kept in millimetres was: only its files say they were made at 1000."""
+    _written_in(store, "kit", "house")
+    item, vid = _unmarked_copy(store, "kit", _stl(1000.0, 2000.0, 3000.0))
+    run(store.delete_project(item))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1.0, 1000.0]
+    assert payload["bbox"] == pytest.approx([1000.0, 2000.0, 3000.0])
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(1000.0, 2000.0, 3000.0)
+
+
+def test_a_failed_version_in_a_copy_written_in_metres_is_rerun_at_1(store, monkeypatch):
+    """It serves no files to say what it was made at, and the engine builds at 1.0."""
+    _written_in(store, "kit", "house")
+    item, _ = _unmarked_copy(store, "kit", _stl(3000.0, 3000.0, 1000.0))
+
+    async def go():
+        copy = next(p for p in await store.list_projects() if p.derived_from_project_id == item)
+        return (await store.add_version(copy.id, "s2", "result = 1\n", ok=False)).id
+
+    vid = run(go())
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1.0]
+
+
+def _filed(store: Store, version_id: int, bbox: tuple[float, ...] | None) -> None:
+    """File ``bbox`` as the version's size, or none."""
+    con = sqlite3.connect(store.db_path)
+    con.execute(
+        "UPDATE script_versions SET bbox_json=? WHERE id=?",
+        (None if bbox is None else json.dumps(bbox), version_id),
+    )
+    con.commit()
+    con.close()
+
+
+_FITS_NO_UNIT = [
+    pytest.param(_stl(5.0, 5.0, 5.0), (1.0, 2.0, 3.0), "no unit's scale", id="no unit's scale"),
+    pytest.param(
+        FILES["stl"], (5.0, 5.0, 5.0), "no unit's scale", id="unreadable, filed at no unit's"
+    ),
+    pytest.param(FILES["stl"], None, "could not measure the STL", id="unreadable, nothing filed"),
+]
+
+
+@pytest.mark.parametrize(("served", "filed", "why"), _FITS_NO_UNIT)
+def test_a_copy_whose_files_fit_no_unit_is_not_written(store, monkeypatch, served, filed, why):
+    """Files, or failing them a filed size, matching no unit's scale are not rewritten."""
+    _written_in(store, "kit", "house")
+    item, vid = _unmarked_copy(store, "kit", served)
+    _filed(store, vid, filed)
+    run(store.delete_project(item))
+    before = run(store.get_version(vid))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        refused = client.post(f"/versions/{vid}/rerun")
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"].endswith("so nothing was written.")
+    assert scales == [1.0]
+    assert (Path(store.version_artifact_dir(vid)) / "model.stl").read_bytes() == served
+    kept = run(store.get_version(vid))
+    assert (kept.volume, kept.bbox) == (before.volume, before.bbox)
+
+
+@pytest.mark.parametrize(("served", "filed", "why"), _FITS_NO_UNIT)
+def test_a_copy_whose_files_fit_no_unit_says_why_in_the_log(
+    store, monkeypatch, caplog, served, filed, why
+):
+    """The refusal names no reason, so the log does."""
+    _written_in(store, "kit", "house")
+    item, vid = _unmarked_copy(store, "kit", served)
+    _filed(store, vid, filed)
+    run(store.delete_project(item))
+    _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with caplog.at_level(logging.WARNING, logger="backend.routers.versions"):
+        with _client(store) as client:
+            assert client.post(f"/versions/{vid}/rerun").status_code == 409
+
+    assert why in caplog.text
+
+
+def _branch_of_a_deleted_project(store: Store, *, files: bool) -> int:
+    """The version of a branch whose source project was deleted after it was made."""
+
+    async def go():
+        source = await store.create_project("mine")
+        if files:
+            await _version(store, source.id)
+        else:
+            await store.add_version(source.id, "s1", "result = 1\n", ok=False)
+        branch = await store.clone_project(source.id)
+        await store.delete_project(source.id)
+        return (await store.list_versions(branch.id))[0].id
+
+    return run(go())
+
+
+def test_a_branch_whose_source_is_gone_is_rerun_as_before(store, monkeypatch):
+    """Its line cannot be followed either, and its files were made at 1.0."""
+    vid = _branch_of_a_deleted_project(store, files=True)
+    (Path(store.version_artifact_dir(vid)) / "model.stl").write_bytes(_stl(1.0, 2.0, 3.0))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1.0]
+    assert payload["volume"] == 5.0
+
+
+def test_a_copy_whose_stl_is_lost_is_rerun_at_the_scale_its_obj_shows(store, monkeypatch):
+    """A copy filed in its item's unit reads as 1.0 by its size: the OBJ it serves
+    says otherwise, and every file it serves is kept at the catalog's size."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    obj = Path(store.version_artifact_dir(vid)) / "model.obj"
+    obj.write_text(_obj(1000.0, 2000.0, 3000.0))
+    run(store.add_artifact(vid, "obj", str(obj)))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    assert obj.read_text() == _obj(1000.0, 2000.0, 3000.0)
+
+
+def test_an_stl_is_measured_across_every_block_it_is_read_in(tmp_path, monkeypatch):
+    """Its box runs from the first block read to the last."""
+    from backend.routers import versions
+
+    monkeypatch.setattr("cadless.binary_stl.BLOCK", 1)
+
+    def facet(*xs: float) -> bytes:
+        corners = b"".join(struct.pack("<3f", x, 0.0, 0.0) for x in xs)
+        return struct.pack("<3f", 0.0, 0.0, 0.0) + corners + b"\0\0"
+
+    facets = facet(0.0, 1.0, 0.5) + facet(3.0, 4.0, 3.5) + facet(6.0, 7.0, 6.5)
+    path = tmp_path / "model.stl"
+    path.write_bytes(b"\0" * 80 + struct.pack("<I", 3) + facets)
+
+    assert versions._stl_extent(path) == 7.0
+
+
+def _fifo(path: Path) -> None:
+    os.mkfifo(path)
+
+
+def _linked(path: Path) -> None:
+    (path.parent / "real.stl").write_bytes(_stl(1.0, 2.0, 3.0))
+    path.symlink_to(path.parent / "real.stl")
+
+
+def _long_line(path: Path) -> None:
+    path.write_text("v 0 0 0\n# " + "x" * 600 + "\nv 1 2 3\n")
+
+
+def _past_the_cap(path: Path) -> None:
+    path.write_text("v 0 0 0\nv 1 2 3\n" * 8)
+
+
+def _not_a_number(path: Path) -> None:
+    whole = _stl(1.0, 2.0, 3.0)
+    path.write_bytes(whole[:96] + struct.pack("<f", float("nan")) + whole[100:])
+
+
+@pytest.mark.parametrize(
+    ("kind", "make"),
+    [
+        pytest.param("stl", _linked, id="a link"),
+        pytest.param("stl", _fifo, id="a fifo"),
+        pytest.param("obj", _long_line, id="a line longer than an exporter writes"),
+        pytest.param("obj", _past_the_cap, id="larger than a rerun reads"),
+        pytest.param("stl", _not_a_number, id="a point that is not a number"),
+    ],
+)
+def test_a_mesh_a_rerun_should_not_read_is_not_measured(tmp_path, monkeypatch, kind, make):
+    """Refused at once, so another mesh or the filed size decides."""
+    from backend.routers import versions
+
+    if make is _past_the_cap:
+        monkeypatch.setattr(versions, "_MOST_OBJ_BYTES", 64)
+    path = tmp_path / f"model.{kind}"
+    make(path)
+    measured: list[float | None] = []
+    reader = threading.Thread(target=lambda: measured.append(versions._measured(kind, path)))
+    reader.start()
+    reader.join(5)
+    waited = reader.is_alive()
+    if waited:
+        with open(path, "wb"):  # let a reader waiting on a FIFO go
+            pass
+        reader.join(5)
+
+    assert not waited
+    assert measured == [None]
+
+
+@pytest.mark.parametrize("lost", ["unreadable", "gone"])
+def test_a_branch_whose_stl_cannot_be_read_is_rerun_at_the_scale_filed_for_it(
+    store, monkeypatch, lost
+):
+    """A rerun is how a lost file is written again, so its filed size stands in."""
+    vid = _branch_of_a_deleted_project(store, files=True)
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    if lost == "gone":
+        stl.unlink()
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1.0]
+    assert stl.read_bytes() == _stl(1.0, 2.0, 3.0)
+
+
+def test_a_failed_version_whose_source_is_gone_is_rerun(store, monkeypatch):
+    """It serves no files, so none can change size."""
+    vid = _branch_of_a_deleted_project(store, files=False)
+    _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert (Path(store.version_artifact_dir(vid)) / "model.stl").read_bytes() == _stl(1.0, 2.0, 3.0)
 
 
 def test_a_failed_rerun_of_a_marked_version_still_reports_it_unverified(store, marked, monkeypatch):

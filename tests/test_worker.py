@@ -18,8 +18,10 @@ import pytest
 from cadless import worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
+from cadless.staging import StagingRefused, take_run
 from cadless.worker import run_code
 from tests.busy_child import busy_on_every_processor
+from tests.detached import DETACH, running
 from tests.measuring import measures
 
 pytestmark = pytest.mark.build123d
@@ -372,9 +374,10 @@ def test_export_scale_scales_artifacts_not_geometry(tmp_path):
     # reader this used to call left with the authoring stack.
     from cadless.catalog.thumbnail import load_mesh
 
-    tris = load_mesh(res.stl_path).reshape(-1, 3)
-    span = tris.max(axis=0) - tris.min(axis=0)
-    assert span == pytest.approx((2000.0, 2000.0, 2000.0), rel=1e-3)
+    for path in (res.stl_path, res.obj_path):
+        tris = load_mesh(path).reshape(-1, 3)
+        span = tris.max(axis=0) - tris.min(axis=0)
+        assert span == pytest.approx((2000.0, 2000.0, 2000.0), rel=1e-3)
 
 
 # --- the assembly measurement, through the real child ---------------------
@@ -644,6 +647,11 @@ def _forged(monkeypatch, payload, returncode: int = 0) -> None:
     monkeypatch.setattr(worker, "subprocess", stand_in)
 
 
+def _child_of(cmd: list[str]) -> list[str]:
+    """The child's own command line, past its holder's where it runs held."""
+    return cmd[4:] if cmd[1:3] == ["-m", "cadless._held"] else cmd
+
+
 @pytest.mark.parametrize(
     "line",
     ["[1, 2]", "[" * 100_000 + "]" * 100_000, '{"ok": true, "volume": ' + "1" * 5_000 + "}"],
@@ -675,6 +683,133 @@ def test_a_success_from_a_child_that_did_not_exit_cleanly_is_a_failed_build(
     assert (res.ok, res.timed_out) == (False, timed_out)
 
 
+def test_a_build_whose_holder_ran_out_its_clock_ran_out_of_time(monkeypatch):
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    _forged(monkeypatch, {"ok": True, "volume": 1.0, "bbox": [1.0, 1.0, 1.0]}, 124)
+
+    res = run_code("result = 1\n", config=Settings(worker_url="", exec_timeout_secs=7))
+
+    assert (res.ok, res.timed_out) == (False, True)
+    assert res.error == "execution exceeded 7s wall-clock limit"
+
+
+def test_a_build_whose_holder_could_hold_nothing_is_unavailable_not_repaired(monkeypatch):
+    # Nothing was started, and no script could change that.
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    _forged(monkeypatch, {"ok": True, "volume": 1.0, "bbox": [1.0, 1.0, 1.0]}, 126)
+
+    res = run_code("result = 1\n")
+
+    assert (res.ok, res.unavailable) == (False, True)
+
+
+def test_a_build_whose_holder_could_not_stop_all_it_started_fails(monkeypatch):
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    _forged(monkeypatch, {"ok": True, "volume": 1.0, "bbox": [1.0, 1.0, 1.0]}, 125)
+
+    res = run_code("result = 1\n")
+
+    assert (res.ok, res.timed_out) == (False, False)
+    assert res.error == "what the build started could not all be held to it and stopped"
+
+
+def _clocked(monkeypatch) -> list:
+    """Have each child run's whole command line, and the clock it is run on, recorded."""
+    runs = []
+
+    def run(cmd, **kwargs):
+        runs.append((cmd, kwargs["timeout"]))
+        line = f"{SENTINEL} " + json.dumps({"ok": True, "volume": 1.0, "bbox": [1.0, 1.0, 1.0]})
+        return subprocess.CompletedProcess(cmd, 0, stdout=line + "\n", stderr="")
+
+    stand_in = types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+    monkeypatch.setattr(worker, "subprocess", stand_in)
+    return runs
+
+
+def test_a_build_s_child_runs_under_a_holder_keeping_the_build_s_clock(monkeypatch):
+    from cadless import reaper
+
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    runs = _clocked(monkeypatch)
+
+    run_code("result = 1\n", config=Settings(worker_url="", exec_timeout_secs=7))
+
+    ((cmd, timeout),) = runs
+    assert cmd[:3] == [sys.executable, "-m", "cadless._held"]
+    assert float(cmd[3]) == 7
+    assert _child_of(cmd)[1:3] == ["-m", "cadless._worker_child"]
+    # Past the holder's clock and the stop after it, so this one ends only a
+    # holder that cannot end.
+    assert timeout >= 7 + reaper.GRACE
+
+
+def test_a_build_s_child_runs_on_its_own_clock_where_nothing_holds_it(monkeypatch):
+    monkeypatch.setattr(worker, "_HOLDS", False)
+    runs = _clocked(monkeypatch)
+
+    run_code("result = 1\n", config=Settings(worker_url="", exec_timeout_secs=7))
+
+    ((cmd, timeout),) = runs
+    assert cmd[1:3] == ["-m", "cadless._worker_child"]
+    assert timeout == 7
+
+
+#: Stands in for the interpreter: run as a build's child, it first leaves a
+#: sleeper in a session of its own, as a daemon does, named in a file.
+_LEAVING = """#!/bin/sh
+if [ "$2" = "cadless._worker_child" ]; then
+    "{python}" -c '{detach}' "{named}" || exit 99
+    {then}
+fi
+exec "{python}" "$@"
+"""
+
+
+@pytest.fixture
+def leaving(tmp_path, monkeypatch):
+    """Have each build's child leave a sleeper, then do ``then``; the sleeper's pid file.
+
+    The sleeper is killed after, wherever it is left running.
+    """
+    named = tmp_path / "sleeper"
+
+    def leave(then: str = "") -> Path:
+        wrapper = tmp_path / "python"
+        wrapper.write_text(
+            _LEAVING.format(python=sys.executable, detach=DETACH, named=named, then=then)
+        )
+        wrapper.chmod(0o755)
+        monkeypatch.setattr(sys, "executable", str(wrapper))
+        return named
+
+    yield leave
+    if named.exists() and running(pid := int(named.read_text())):
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a build is held on Linux alone")
+def test_nothing_a_local_build_started_is_running_once_run_code_returns(leaving):
+    named = leaving()
+
+    run_code("result = 1\n", config=Settings(worker_url=""))
+
+    assert not running(int(named.read_text()))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a build is held on Linux alone")
+def test_a_local_build_past_its_clock_is_ended_by_its_holder_with_all_it_started(leaving):
+    named = leaving(then="exec sleep 300")
+    began = time.monotonic()
+
+    res = run_code("result = 1\n", config=Settings(worker_url="", exec_timeout_secs=5))
+
+    assert res.timed_out is True
+    # Its holder's clock ended it, not the one over the holder.
+    assert time.monotonic() - began < worker._HELD_SLACK_SECS
+    assert not running(int(named.read_text()))
+
+
 def _dying(monkeypatch, returncode: int | None, *, writes=(), line: str = "", at: int = 4) -> None:
     """Have the next child write ``writes`` into its export directory, then end with ``returncode``.
 
@@ -685,7 +820,7 @@ def _dying(monkeypatch, returncode: int | None, *, writes=(), line: str = "", at
 
     def run(cmd, **kwargs):
         for name in writes:
-            (Path(cmd[at]) / name).write_bytes(b"half written")
+            (Path(_child_of(cmd)[at]) / name).write_bytes(b"half written")
         if returncode is None:
             raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
         return subprocess.CompletedProcess(cmd, returncode, stdout=line, stderr="")
@@ -772,14 +907,32 @@ def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_ignored(tmp_
     assert done.returncode == -signal.SIGXFSZ
 
 
+#: Stands in for the interpreter: run as a build's child, it is the busy child;
+#: run as anything else, the holder among them, it is the interpreter.
+_BUSY_AS_THE_CHILD = """#!/bin/sh
+if [ "$2" = "cadless._worker_child" ]; then
+    exec "{child}" "$@"
+fi
+exec "{python}" "$@"
+"""
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
-def test_a_child_busy_on_every_processor_it_is_given_ends_on_the_clock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("holds", [True, False], ids=["held", "unheld"])
+def test_a_child_busy_on_every_processor_it_is_given_ends_on_the_clock(
+    tmp_path, monkeypatch, holds
+):
     # The clock is what a build is held to, and the CPU limit the backstop
     # behind it. A child's CPU time counts all of its threads: held to the clock
     # and a second, as if it ran one thread, a child on every processor ended on
-    # the CPU limit long before its clock.
+    # the CPU limit long before its clock. Only the child is the busy one: a
+    # holder standing in its place would keep no clock at all.
     child = busy_on_every_processor(tmp_path / "child")
-    monkeypatch.setattr(worker, "sys", types.SimpleNamespace(executable=str(child)))
+    interpreter = tmp_path / "python"
+    interpreter.write_text(_BUSY_AS_THE_CHILD.format(child=child, python=sys.executable))
+    interpreter.chmod(0o755)
+    monkeypatch.setattr(worker, "sys", types.SimpleNamespace(executable=str(interpreter)))
+    monkeypatch.setattr(worker, "_HOLDS", holds)
 
     res = worker._run_child([], wall=3.0, check=None, kinds=None, tmp=str(tmp_path))
 
@@ -2002,6 +2155,7 @@ def _spawning(monkeypatch) -> list:
     runs = []
 
     def run(cmd, **kwargs):
+        cmd = _child_of(cmd)
         # Its place is there and empty where kinds follow a run that made no request.
         asked = json.loads(Path(cmd[8]).read_text()) if len(cmd) > 8 and cmd[8] else None
         runs.append((cmd, asked))
@@ -2569,3 +2723,159 @@ def test_a_face_the_mesher_leaves_bare_fails_the_run_naming_the_part(
     assert payload["error"].startswith("post-process: ")
     assert "board: the mesher left a face of it without a mesh" in payload["error"]
     assert list((tmp_path / "out").iterdir()) == []
+
+
+def _plant(directory: Path, make: str, secret: Path) -> None:
+    made = directory / "model.stl"
+    if make == "pipe":
+        os.mkfifo(made)
+    else:
+        made.symlink_to(secret)
+
+
+@pytest.mark.parametrize("make", ["link", "pipe"])
+def test_a_local_build_leaving_what_staging_refuses_is_refused_as_a_worker_s_is(
+    tmp_path, monkeypatch, make, not_waited_on
+):
+    # Run here, a build writes straight into the directory its files are filed
+    # from, with no staging between.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("not the build's")
+    export = tmp_path / "export"
+    export.mkdir()
+
+    def child(argv, **kwargs):
+        _plant(Path(argv[1]), make, secret)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    cfg = Settings(worker_url="")
+    with not_waited_on():
+        res = run_code("result = 1", export_dir=str(export), config=cfg)
+    staged = tmp_path / "run"
+    staged.mkdir()
+    _plant(staged, make, secret)
+    with pytest.raises(StagingRefused) as as_a_worker_s:
+        take_run(
+            staged,
+            tmp_path / "taken",
+            cap=cfg.worker_file_max_bytes,
+            max_files=worker._MOST_FILES,
+            max_bytes=cfg.worker_run_max_bytes,
+            solid_cap=cfg.worker_measure_max_bytes,
+        )
+
+    assert (res.ok, res.error) == (False, f"the build's files were refused: {as_a_worker_s.value}")
+    assert not os.path.lexists(export / "model.stl")
+
+
+def test_a_local_build_into_a_directory_named_through_a_link_is_kept(tmp_path, monkeypatch):
+    # A caller may name its export directory through a link: that is not a link
+    # the build left.
+    real = tmp_path / "real"
+    real.mkdir()
+    named = tmp_path / "named"
+    named.symlink_to(real)
+
+    def child(argv, **kwargs):
+        (Path(argv[1]) / "model.stl").write_bytes(b"solid")
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    res = run_code("result = 1", export_dir=str(named), config=Settings(worker_url=""))
+
+    assert (res.ok, res.error) == (True, None)
+    assert (real / "model.stl").read_bytes() == b"solid"
+
+
+def _reporting(monkeypatch, written, **reported) -> None:
+    """Have the next local build write ``written`` into its directory and report ``reported``."""
+
+    def child(argv, **kwargs):
+        for name in written:
+            (Path(argv[1]) / name).write_bytes(b"solid")
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0), **reported)
+
+    monkeypatch.setattr(worker, "_run_child", child)
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["outside", "up and out", "never written", "below"],
+)
+def test_a_path_a_local_build_reports_is_dropped_unless_it_names_a_file_it_left_there(
+    tmp_path, monkeypatch, where
+):
+    # Three name a file the build left by its name, in another directory, and
+    # one names its directory with a name it left nothing under: neither half
+    # alone keeps a path.
+    export = tmp_path / "export"
+    (export / "below").mkdir(parents=True)
+    (export / "below" / "model.glb").write_bytes(b"glTF")
+    (tmp_path / "model.glb").write_bytes(b"glTF")
+    reported = {
+        "outside": tmp_path / "model.glb",
+        "up and out": export / ".." / "model.glb",
+        "never written": export / "model.obj",
+        "below": export / "below" / "model.glb",
+    }[where]
+    _reporting(
+        monkeypatch,
+        ["model.stl", "model.glb"],
+        stl_path=str(export / "model.stl"),
+        glb_path=str(reported),
+    )
+
+    res = run_code("result = 1", export_dir=str(export), config=Settings(worker_url=""))
+
+    assert res.ok is True
+    assert (res.stl_path, res.glb_path) == (str(export / "model.stl"), None)
+
+
+def test_a_path_is_kept_whether_it_names_the_directory_as_named_or_as_it_resolves(
+    tmp_path, monkeypatch
+):
+    real = tmp_path / "real"
+    real.mkdir()
+    named = tmp_path / "named"
+    named.symlink_to(real)
+    _reporting(
+        monkeypatch,
+        ["model.stl", "model.glb"],
+        stl_path=str(named / "model.stl"),
+        glb_path=str(real / "model.glb"),
+    )
+
+    res = run_code("result = 1", export_dir=str(named), config=Settings(worker_url=""))
+
+    assert (res.stl_path, res.glb_path) == (str(named / "model.stl"), str(real / "model.glb"))
+
+
+def test_a_local_build_with_no_export_directory_keeps_no_path(tmp_path, monkeypatch):
+    (tmp_path / "model.stl").write_bytes(b"solid")
+    _reporting(monkeypatch, [], stl_path=str(tmp_path / "model.stl"))
+
+    res = run_code("result = 1", config=Settings(worker_url=""))
+
+    assert (res.ok, res.stl_path) == (True, None)
+
+
+def test_a_local_build_past_the_run_s_byte_cap_is_refused_at_that_cap(tmp_path, monkeypatch):
+    # Each file within its own cap, the two past the run's: held to the run's cap,
+    # not the file's.
+    export = tmp_path / "export"
+    export.mkdir()
+
+    def child(argv, **kwargs):
+        for name in ("model.stl", "model.glb"):
+            (Path(argv[1]) / name).write_bytes(b"x" * 3000)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    cfg = Settings(worker_url="", worker_file_max_bytes=4096, worker_run_max_bytes=5000)
+    res = run_code("result = 1", export_dir=str(export), config=cfg)
+
+    assert (res.ok, res.error) == (
+        False,
+        "the build's files were refused: the build left 6000 bytes, past the cap of 5000",
+    )

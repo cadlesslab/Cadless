@@ -7,7 +7,6 @@ mesh parsing (binary/ascii STL, OBJ), the PNG output, and the renderer chain.
 
 import os
 import re
-import signal
 import struct
 import time
 import tracemalloc
@@ -139,26 +138,15 @@ def test_load_mesh_reads_no_more_than_a_byte_past_its_bound(tmp_path):
 
 
 @pytest.mark.parametrize("make", ["directory", "fifo"])
-def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path, make):
+def test_load_mesh_refuses_what_is_not_a_plain_file(tmp_path, make, not_waited_on):
     path = tmp_path / "mesh.stl"
     if make == "directory":
         path.mkdir()
     else:
         os.mkfifo(path)
 
-    def waited(*_):
-        raise TimeoutError("the mesh was waited on")
-
-    # A pipe with no writer is waited on for ever where it is opened to read
-    # it: the alarm turns that into a failure here rather than a stalled run.
-    earlier = signal.signal(signal.SIGALRM, waited)
-    signal.alarm(5)
-    try:
-        with pytest.raises(ValueError, match="not a plain file"):
-            thumb.load_mesh(path)
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, earlier)
+    with not_waited_on(), pytest.raises(ValueError, match="not a plain file"):
+        thumb.load_mesh(path)
 
 
 def _corners_alone(path: Path, corners: int) -> Path:

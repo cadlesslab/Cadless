@@ -14,11 +14,16 @@ module re-exports it for the callers that have always reached it through here.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+from cadless import staging
 from cadless.assembly_guide import MOTION_FILE
+from cadless.config import settings
 from cadless.exporters import ASSEMBLY_FILES, EXPORTERS, exported_parts
 from cadless.scoped_store import AnyStore
 
@@ -41,14 +46,14 @@ ASSEMBLY_KIND = "assembly"
 #: ``guide_f0.png``, ``guide_f1.png``. Numbered like the parts and parsed the same
 #: way, for the same reason: the order these are read in is the ordinal each is
 #: filed under, and a lexicographic sort would file frame ten as frame one.
-_GUIDE_STEM = re.compile(r"^guide_f(\d+)$")
+_GUIDE_STEM = re.compile(r"guide_f(0|[1-9][0-9]*)", re.ASCII)
 
 
 def guide_frames(src_dir: Path) -> list[Path]:
     """Every guide frame this build drew, in frame order."""
     numbered: list[tuple[int, Path]] = []
     for path in Path(src_dir).glob("guide_f*.png"):
-        found = _GUIDE_STEM.match(path.stem)
+        found = _GUIDE_STEM.fullmatch(path.stem)
         if found is not None:
             numbered.append((int(found.group(1)), path))
     return [path for _, path in sorted(numbered)]
@@ -62,12 +67,24 @@ def _copy_in(src: Path, dest: Path) -> list[tuple[str, Path]]:
     files of which a build has one.
     """
     copied: list[tuple[str, Path]] = []
+    # Each file is read through the held directory, never following a link, so a
+    # link a build left is refused rather than filed as what it points at.
+    held = staging.hold(src)
 
     def take(kind: str, path: Path) -> None:
-        target = dest / path.name
-        shutil.copy(path, target)
-        copied.append((kind, target))
+        staging.copy_file(held, path.name, dest, settings.worker_file_max_bytes)
+        copied.append((kind, dest / path.name))
 
+    try:
+        _take_each(src, take)
+    finally:
+        os.close(held)
+    return copied
+
+
+def _take_each(src: Path, take: Callable[[str, Path], None]) -> None:
+    """Hand ``take`` each file of the build in ``src`` with its kind, in the order
+    they are numbered."""
     for kind in EXPORTERS:
         for path in exported_parts(src, kind):
             take(kind, path)
@@ -81,14 +98,31 @@ def _copy_in(src: Path, dest: Path) -> list[tuple[str, Path]]:
     # 0. A build that left none registers none, rather than a row for a file
     # that is not there.
     motion = src / MOTION_FILE
-    if motion.is_file():
+    if os.path.lexists(motion):
         take(ASSEMBLY_KIND, motion)
     # The whole build as one file of each, on the same terms as the motion.
     for kind, name in ASSEMBLY_FILES.items():
         whole = src / name
-        if whole.is_file():
+        if os.path.lexists(whole):
             take(kind, whole)
-    return copied
+
+
+def refile(path: Path, dest: Path) -> Path:
+    """Copy ``path`` into ``dest`` in place of a file of its name there, read as
+    :func:`_copy_in` reads a build's files; return the copy.
+
+    Copied beside the file it replaces and then moved over it, so a copy that is
+    refused, or fails, leaves the earlier file served as it was.
+    """
+    held = staging.hold(path.parent)
+    beside = Path(tempfile.mkdtemp(dir=dest, prefix=".refile-"))
+    try:
+        staging.copy_file(held, path.name, beside, settings.worker_file_max_bytes)
+        os.replace(beside / path.name, dest / path.name)
+    finally:
+        os.close(held)
+        shutil.rmtree(beside, ignore_errors=True)
+    return dest / path.name
 
 
 async def copy_and_register(store: AnyStore, version_id: int, src_dir: str | Path) -> int:

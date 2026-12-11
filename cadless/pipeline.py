@@ -31,6 +31,7 @@ Consumers must ignore unknown event types and fields for forward compatibility.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cadless import binary_stl
 from cadless.assembly_check import (
     ASSEMBLY_CHECKS,
     PARTS_CHECKS,
@@ -60,6 +62,7 @@ from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
 from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
 from cadless.server_paths import told, told_logged
+from cadless.staging import StagingRefused, hold, write_file
 from cadless.validation import ValidationResult, validate_code
 from cadless.worker import ExecResult, run_code
 
@@ -1006,7 +1009,7 @@ class Pipeline:
 
             meshes = _exported_meshes(Path(export_dir))
             text = json.dumps(motion_payload(order, releases, meshes), allow_nan=False)
-            (Path(export_dir) / MOTION_FILE).write_text(text, encoding="utf-8")
+            _write_beside_the_exports(export_dir, {MOTION_FILE: text.encode("utf-8")})
         except Exception as exc:  # noqa: BLE001 — the motion, never the build
             logger.warning("assembly motion: could not write: %s", exc, exc_info=True)
             _clear_assembly_motion(export_dir)
@@ -1055,8 +1058,10 @@ class Pipeline:
             # only halves that can fail -- a full disk gives up part-way through
             # the set, and leaving that half-written would both lose the steps
             # and file frames no guide refers to.
-            for position, (_, png) in enumerate(drawn):
-                (directory / f"guide_f{position}.png").write_bytes(png)
+            _write_beside_the_exports(
+                directory,
+                {f"guide_f{position}.png": png for position, (_, png) in enumerate(drawn)},
+            )
         except Exception as exc:  # noqa: BLE001 — a picture, never the words
             logger.warning(
                 "assembly guide: drawing failed, keeping the steps: %s", exc, exc_info=True
@@ -1134,6 +1139,16 @@ def critique_subject(stl_path: str) -> str | list[str]:
     return [str(part) for part in found]
 
 
+#: What a candidate's export directory is named before its number.
+_CANDIDATE = "candidate-"
+
+
+def is_candidate_dir(name: str) -> bool:
+    """Whether ``name`` is one :func:`_candidate_dir` gives a candidate's directory."""
+    number = name.removeprefix(_CANDIDATE)
+    return number != name and number.isascii() and number.isdigit() and str(int(number)) == number
+
+
 def _candidate_dir(export_dir: str | None, idx: int) -> str | None:
     """Per-candidate export dir so fan-out artifacts never collide.
 
@@ -1142,7 +1157,7 @@ def _candidate_dir(export_dir: str | None, idx: int) -> str | None:
     """
     if export_dir is None:
         return None
-    cand = os.path.join(export_dir, f"candidate-{idx}")
+    cand = os.path.join(export_dir, f"{_CANDIDATE}{idx}")
     os.makedirs(cand, exist_ok=True)
     return cand
 
@@ -1301,6 +1316,23 @@ def _signature(res) -> GeometrySignature:
     )
 
 
+def _write_beside_the_exports(export_dir, files: dict[str, bytes]) -> None:
+    """Write ``files``, by name, into the export directory, each a file made new.
+
+    The directory is opened without following a link, and each file is made in
+    it rather than opened: a link a build left in either place would otherwise
+    have this process write wherever it points. The sweeps before this clear an
+    earlier build's files, so a name still taken is refused, as a directory that
+    is a link is.
+    """
+    held = hold(Path(export_dir))
+    try:
+        for name, data in files.items():
+            write_file(held, name, data)
+    finally:
+        os.close(held)
+
+
 def _clear_guide_frames(export_dir) -> None:
     """Drop any guide frames already in the export directory.
 
@@ -1313,18 +1345,9 @@ def _clear_guide_frames(export_dir) -> None:
     One file that will not go does not stop the rest: a partial sweep leaves
     fewer frames to be taken up by mistake than an abandoned one.
     """
-    if not export_dir:
-        return
-    try:
-        stale = list(Path(export_dir).glob("guide_f*.png"))
-    except Exception as exc:  # noqa: BLE001 — tidying, never the build
-        logger.warning("assembly guide: could not list previous frames: %s", exc, exc_info=True)
-        return
-    for frame in stale:
-        try:
-            frame.unlink()
-        except OSError as exc:
-            logger.warning("assembly guide: could not clear %s: %s", frame.name, exc)
+    _sweep_the_exports(
+        export_dir, lambda name: fnmatch.fnmatchcase(name, "guide_f*.png"), "assembly guide"
+    )
 
 
 def _clear_assembly_motion(export_dir) -> None:
@@ -1334,14 +1357,36 @@ def _clear_assembly_motion(export_dir) -> None:
     sweep above gives: this tidies so a later build cannot take up an earlier
     one's file, and failing to tidy must not fail the build doing it.
     """
-    if not export_dir:
-        return
     from cadless.assembly_guide import MOTION_FILE  # noqa: PLC0415
 
+    _sweep_the_exports(export_dir, lambda name: name == MOTION_FILE, "assembly motion")
+
+
+def _sweep_the_exports(export_dir, swept, what: str) -> None:
+    """Remove each name ``swept`` accepts from the export directory, logging what will not go.
+
+    The directory is opened without following a link, as the writes after a
+    sweep open it: a link in its place has nothing removed through it.
+    """
+    if not export_dir:
+        return
     try:
-        (Path(export_dir) / MOTION_FILE).unlink(missing_ok=True)
+        held = hold(Path(export_dir))
+    except StagingRefused as exc:
+        logger.warning("%s: could not clear the export directory: %s", what, exc)
+        return
+    try:
+        with os.scandir(held) as entries:
+            names = [entry.name for entry in entries if swept(entry.name)]
+        for name in names:
+            try:
+                os.unlink(name, dir_fd=held)
+            except OSError as exc:
+                logger.warning("%s: could not clear %s: %s", what, name, exc)
     except OSError as exc:
-        logger.warning("assembly motion: could not clear %s: %s", MOTION_FILE, exc)
+        logger.warning("%s: could not list the export directory: %s", what, exc)
+    finally:
+        os.close(held)
 
 
 #: The most part files a build's meshes are read from in this process, to
@@ -1352,7 +1397,7 @@ def _clear_assembly_motion(export_dir) -> None:
 #: parts takes time in the square of their number, so the motion of an order of
 #: more parts than this is not written at all.
 MESHES_MOST_PARTS = 64
-MESHES_MOST_BYTES = 84 + 50 * 200_000
+MESHES_MOST_BYTES = binary_stl.length_of(200_000)
 
 
 def _read_meshes(directory: Path, past: str) -> list | None:

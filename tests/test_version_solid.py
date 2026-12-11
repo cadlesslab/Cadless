@@ -510,7 +510,7 @@ def test_a_change_of_params_answers_while_its_solid_is_still_being_stored(
 def test_a_chat_built_version_records_its_solid(store, solids, tmp_path, monkeypatch):
     current = _current_when_kept(store, monkeypatch, chat)
     staging = tmp_path / "staging"
-    built = _run(staging / "turn", {"model.glb": b"glTF", "solid.brep": b"brep"})
+    built = _run(staging, {"model.glb": b"glTF", "solid.brep": b"brep"})
     payload = {"ok": True, "code": CODE, "thumbnail": str(built / "model.glb")}
 
     async def go():
@@ -1360,7 +1360,27 @@ def test_a_layout_past_its_size_is_refused_though_it_would_read(store, solids, t
     assert _keep(store, _version(store, A, parts=_CAR_PARTS), run) is None
 
     assert measured == []
-    assert f"past {MAX_LAYOUT_BYTES} bytes" in caplog.text
+    assert f"past the cap of {MAX_LAYOUT_BYTES}" in caplog.text
+
+
+def test_a_layout_set_apart_as_a_link_is_refused_not_followed(tmp_path):
+    # Set apart by name, so what is under it is whatever the build left there.
+    alone = _built_run(tmp_path / "alone")
+    (tmp_path / "kit.json").write_bytes((alone / "kit.json").read_bytes())
+    (alone / "kit.json").unlink()
+    (alone / "kit.json").symlink_to(tmp_path / "kit.json")
+
+    with pytest.raises(solid_store.SolidRefused, match="the build's layout was refused"):
+        version_solid._laid_out(alone)
+
+
+def test_a_layout_set_apart_as_a_pipe_is_refused_not_waited_on(tmp_path, not_waited_on):
+    alone = _built_run(tmp_path / "alone")
+    (alone / "kit.json").unlink()
+    os.mkfifo(alone / "kit.json")
+
+    with not_waited_on(), pytest.raises(solid_store.SolidRefused, match="not a plain file"):
+        version_solid._laid_out(alone)
 
 
 @pytest.mark.parametrize(

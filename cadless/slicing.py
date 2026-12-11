@@ -43,6 +43,7 @@ import numpy as np
 
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
+from cadless.plain_file import open_plain
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
 from cadless.server_paths import told
 from cadless.worker import _cpu_secs, _limit_resources, ended_on_signal
@@ -343,7 +344,7 @@ def _centred(mesh_path: str, into: str) -> str | None:
     """
     copy = os.path.join(into, os.path.basename(mesh_path))
     try:
-        with open(mesh_path, "rb") as given:
+        with open_plain(mesh_path) as given:
             opening = given.read(FACETS_AT)
             count = facet_count(opening, os.fstat(given.fileno()).st_size)
             if not count:
@@ -369,7 +370,8 @@ def _centred(mesh_path: str, into: str) -> str | None:
                     block["corners"] = corners
                     written.write(block.tobytes())
     except (OSError, ValueError):
-        # ValueError: the mesh ended before its header's count while being read.
+        # ValueError: the mesh is not a plain file, or it ended before its
+        # header's count while being read.
         _discard(copy)
         return None
     return copy
@@ -454,8 +456,16 @@ def slice_mesh(
     binary = find_slicer()
     if binary is None:
         return SliceOutcome(False, INSTALL_HINT, missing=True)
-    if not os.path.exists(mesh_path):
+    try:
+        open_plain(mesh_path).close()
+    except FileNotFoundError:
         return SliceOutcome(False, "The model file to print is missing from disk.")
+    except ValueError:
+        # Never handed to the slicer: it would read through a link, and wait on
+        # a pipe until ``timeout``.
+        return SliceOutcome(False, "The model file to print is not a plain file.")
+    except OSError:
+        return SliceOutcome(False, "The model file to print could not be opened.")
 
     part_path = out_path + PART_SUFFIX
     _discard_part(part_path)

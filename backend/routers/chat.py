@@ -71,7 +71,7 @@ from cadless.guide_writer import GuideWriter
 from cadless.llm.registry import build_provider  # monkeypatched in tests
 from cadless.llm.types import ContentBlock
 from cadless.params import extract_params
-from cadless.pipeline import MESHES_MOST_BYTES, Pipeline
+from cadless.pipeline import MESHES_MOST_BYTES, Pipeline, is_candidate_dir
 from cadless.rag import retrieve_grounding
 from cadless.scoped_store import ScopedStore
 from cadless.server_paths import told
@@ -488,6 +488,24 @@ def _earlier_lengths(rows: list, version: ScriptVersion | None) -> list[float]:
     return lengths
 
 
+def _built_in(staging: Path, thumbnail: object) -> Path | None:
+    """The directory ``thumbnail`` is in, where it is one a build of the turn writes
+    into: ``staging`` itself, or a candidate's directly inside it, neither a link.
+
+    Compared as named, never resolved: resolving follows a link left in the place
+    of one of them, to wherever it points, and every build of the turn is handed
+    its directory by these names.
+    """
+    if not isinstance(thumbnail, str) or not thumbnail:
+        return None
+    found = Path(thumbnail).parent
+    if found != staging and not (found.parent == staging and is_candidate_dir(found.name)):
+        return None
+    if staging.is_symlink() or found.is_symlink() or not found.is_dir():
+        return None
+    return found
+
+
 async def _persist_tool_version(
     store: ScopedStore,
     project_id: int,
@@ -515,9 +533,10 @@ async def _persist_tool_version(
     becoming a disconnected root.
 
     ``staging`` is the directory this turn's builds export into. The files are
-    copied from the directory the payload's thumbnail is in only when that lies
-    inside it: the path is the worker's report, and a directory taken from it on
-    trust is any directory the report names, another owner's version included.
+    copied from the directory the payload's thumbnail is in only when that is
+    one of the turn's own (:func:`_built_in`): the path is the build's report,
+    and a directory taken from it on trust is any directory the report names,
+    another owner's version included.
 
     The build's solid is kept in a task of ``solid_tasks``, which this returns
     without waiting for: it is called under the turn's write lock, and from a
@@ -541,9 +560,8 @@ async def _persist_tool_version(
         built_as_assembly=built_as_assembly,
         parts=payload.get("parts"),
     )
-    thumb = payload.get("thumbnail")
-    src_dir = Path(thumb).parent.resolve() if thumb else None
-    built = src_dir is not None and src_dir.is_relative_to(staging.resolve()) and src_dir.exists()
+    src_dir = _built_in(staging, payload.get("thumbnail"))
+    built = src_dir is not None
     if built:
         await artifact_io.copy_and_register(store, version.id, src_dir)
     await store.set_current_version(project_id, version.id)

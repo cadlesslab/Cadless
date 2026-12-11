@@ -220,7 +220,9 @@ for itself.
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
 
-- empty → run locally as `python -m cadless._worker_child` in a subprocess;
+- empty → run locally as `python -m cadless._worker_child` in a subprocess —
+  on Linux under `python -m cadless._held`, which stops what the build
+  started once it ends, within the limits [pipeline.md](../pipeline.md#execution) lists;
 - set → POST the job to `<worker_url>/run` and let the worker container run it;
   a `unix:<path>` address is reached over that socket.
 
@@ -400,11 +402,18 @@ The first three rows hold for any new *field*, not only a new export kind. `asse
 Every route that persists a build reads its artifacts off the export directory
 rather than off the result. Three of them do it through
 `backend/artifact_io.copy_and_register`; re-running a version reads the same
-directory through `exporters.exported_parts` and does its own copy, because it
-writes only kinds that are not already recorded. So a new kind is picked up from
+directory through `exporters.exported_parts` and refiles each through
+`artifact_io.refile`, because it registers only kinds that are not already
+recorded. So a new kind is picked up from
 disk on all of them, and an artifact is no longer generated and then dropped at
 the process boundary when `ExecResult` is missing its field. Declare the field
 anyway: it is what a caller holding a result rather than a directory reads.
+A path a build reports is kept only where it names a file of the build's that
+passed the checks on its files, directly in its export directory, on either
+path; any other reads `None`.
+Both routes read each file through the held directory, as staging takes a
+worker's (`staging.copy_file`), so a link a build left is refused rather than
+filed as what it points at.
 
 A build with more than one solid writes one file per solid, named
 `model_p{i}.{kind}` instead of `model.{kind}`. `cadless/exporters.part_name`

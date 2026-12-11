@@ -1,17 +1,18 @@
 """Stopping every process a build started, wherever it went.
 
-A build's clock stops the process the worker started for it, but that process
-can start others, and one that detaches -- a new session, a double fork -- leaves
-its process group and is reparented away from its parent. Here the worker is
-made a child subreaper, so whatever a build leaves orphaned is reparented to the
-worker itself and stays among its descendants however it detaches. After the
-build every descendant that was not there before it started is killed. With one
-build at a time, that is everything the build started.
+A build's clock stops the process started for it, but that process can start
+others, and one that detaches -- a new session, a double fork -- leaves its
+process group and is reparented away from its parent. Here the process that
+calls :func:`take_charge` is made a child subreaper, so whatever a build leaves
+orphaned is reparented to it and stays among its descendants however it
+detaches. After the build every descendant that was not there before it started
+is killed. So long as that process runs one build at a time, that is everything
+the build started.
 
 Rejected: killing the build's process group, which a detached process leaves;
 and killing every process in the container, which outside a container is every
 process the user owns. A control group or a process namespace per build would
-also hold, but each needs privileges the worker does not have.
+also hold, but each needs a privilege this cannot count on.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ _PR_SET_CHILD_SUBREAPER = 36
 #: first killed. A killed process takes a moment to end -- one holding a large
 #: kernel model longer -- and one still there after this is one that cannot be
 #: stopped.
-_GRACE = 10.0
+GRACE = 10.0
 
 
 class StoppedShort(RuntimeError):
@@ -51,7 +52,7 @@ def take_charge() -> None:
         prctl = ctypes.CDLL(None, use_errno=True).prctl
     except (AttributeError, OSError):
         # Not Linux: the call is not there at all. Raised as the refusal it
-        # amounts to, so the worker stops taking builds rather than failing each.
+        # amounts to, so a caller can refuse builds rather than fail each one.
         raise OSError(errno.ENOSYS, "this host has no prctl to hold what a build starts") from None
     for option, value, what in (
         (_PR_SET_CHILD_SUBREAPER, 1, "become a child subreaper"),
@@ -182,7 +183,7 @@ def stop_all_since(before: frozenset[tuple[int, int]]) -> None:
     period had passed.
     """
     me = os.getpid()
-    deadline = time.monotonic() + _GRACE
+    deadline = time.monotonic() + GRACE
     while True:
         started = {
             pid: (start, parent)
@@ -202,7 +203,7 @@ def stop_all_since(before: frozenset[tuple[int, int]]) -> None:
             # below and gone from the next look, however late.
             if not ended and time.monotonic() >= deadline:
                 raise StoppedShort(
-                    f"processes a build started were still running {_GRACE:g}s after they were killed"
+                    f"processes a build started were still running {GRACE:g}s after they were killed"
                 )
             _wait_for(handles, deadline)
         finally:

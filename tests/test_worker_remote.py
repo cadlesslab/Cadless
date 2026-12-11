@@ -35,7 +35,7 @@ class _Once:
 @pytest.fixture(autouse=True)
 def unreaped(monkeypatch):
     """The worker's reaper stood in for: no test here is about it, and it is Linux's alone."""
-    from worker import reaper
+    from cadless import reaper
 
     monkeypatch.setattr(reaper, "take_charge", lambda: None)
     monkeypatch.setattr(reaper, "running", frozenset)
