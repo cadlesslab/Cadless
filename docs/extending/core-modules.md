@@ -400,11 +400,15 @@ The first three rows hold for any new *field*, not only a new export kind. `asse
 Every route that persists a build reads its artifacts off the export directory
 rather than off the result. Three of them do it through
 `backend/artifact_io.copy_and_register`; re-running a version reads the same
-directory through `exporters.exported_parts` and does its own copy, because it
-writes only kinds that are not already recorded. So a new kind is picked up from
+directory through `exporters.exported_parts` and refiles each through
+`artifact_io.refile`, because it registers only kinds that are not already
+recorded. So a new kind is picked up from
 disk on all of them, and an artifact is no longer generated and then dropped at
 the process boundary when `ExecResult` is missing its field. Declare the field
 anyway: it is what a caller holding a result rather than a directory reads.
+Both routes read each file through the held directory, as staging takes a
+worker's (`staging.copy_file`), so a link a build left is refused rather than
+filed as what it points at.
 
 A build with more than one solid writes one file per solid, named
 `model_p{i}.{kind}` instead of `model.{kind}`. `cadless/exporters.part_name`

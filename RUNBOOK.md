@@ -170,6 +170,19 @@ Building it again makes a new version, which is the
 engine's own, and leaves the marked one as it is. The first start logs how
 many it marked. Where that is every copy of every item, bundled ones included,
 the received catalog could not be read at that start, and each needs a rerun.
+Any other version is rerun at the scale its files were made at, which its
+STL, or failing that its OBJ, shows against a rebuild in its line's unit, or
+its filed size does where neither can be read; one made at its item's scale
+files the sizes it measured, in millimetres. One that matches no unit's
+scale is refused with nothing written, and the log says why; one serving no
+files is rerun at 1.0. A copy an earlier release's rerun already rewrote at
+1.0 serves files made at 1.0, so it is rerun at 1.0 and stays that size,
+unless its STL and OBJ are both lost or unreadable, when its sizes, still
+the catalog's, bring it back. A copy filed before sizes were kept in
+millimetres whose STL and OBJ are both lost or unreadable is rerun at 1.0 as
+well, its filed size reading as 1.0, and the files it still serves are
+written at a thousandth of their size, as every rerun before this release
+wrote them.
 
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:

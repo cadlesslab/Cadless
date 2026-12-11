@@ -6,11 +6,16 @@ re-executed (re-run) to refresh its artifacts.
 
 from __future__ import annotations
 
+import logging
+import math
+import os
 import shutil
 import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -27,15 +32,18 @@ from backend.catalog_state import (
 from backend.deps import get_store
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
+from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.catalog.domains import MM_PER_UNIT
 from cadless.catalog.manifest import StepGeometry
 from cadless.exporters import EXPORTERS
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
+from cadless.plain_file import open_plain
 from cadless.scoped_store import ScopedStore
 from cadless.worker import run_code  # monkeypatchable in tests
 
 router = APIRouter(tags=["versions"])
+logger = logging.getLogger(__name__)
 
 
 class SetCurrentRequest(BaseModel):
@@ -117,13 +125,200 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
     ]
 
 
+_UNIT_UNREAD = (
+    "The unit this copy's catalog item was written in cannot be read: the copy can no "
+    "longer be traced to that item, or the catalog cannot be read. It was not run again; "
+    "building it again makes a new version that is this engine's own."
+)
+_NOT_AS_SERVED = (
+    "This model's files could not be matched to a rebuild at the scale of any unit it "
+    "could be written in, so nothing was written."
+)
+#: How far a served mesh's extent may stray from a rebuild's at the scale it was
+#: made at and still be it: meshes of one shape at one scale differ only by their
+#: tessellation, far less than the factor between two units.
+_SAME_SCALE = 0.1
+
+
+#: What a rerun reads of an OBJ at most. One is read only where no STL can be, and
+#: parsed as text, so one past this is left to the filed size rather than hold the
+#: rerun for seconds more.
+_MOST_OBJ_BYTES = 64 << 20
+
+#: Bytes of an OBJ parsed at a time.
+_OBJ_BLOCK = 1 << 22
+
+#: The longest line a rerun reads of an OBJ: far past the ``v x y z`` an exporter
+#: writes, and short enough that what is carried from one block to the next stays
+#: small.
+_LONGEST_OBJ_LINE = 512
+
+
+def _span(lows: np.ndarray, highs: np.ndarray) -> float:
+    """The longest side of the box from ``lows`` to ``highs``, of a mesh whose points
+    are all finite: one that is not is unreadable, so another mesh or the filed size
+    decides rather than a size no unit's scale could match."""
+    sides = highs - lows
+    if not np.isfinite(sides).all():
+        raise ValueError("it holds a point that is not finite")
+    return float(sides.max())
+
+
+def _stl_extent(path: str | Path) -> float:
+    """The longest side of the box the binary STL at ``path`` spans, read a block at
+    a time rather than mapped: a rerun of the same version may be writing it over,
+    and a mapped file cut short under its reader takes the process down with it,
+    where a read cut short is only a short read."""
+    with open_plain(path) as fh:
+        count = facet_count(fh.read(FACETS_AT), os.fstat(fh.fileno()).st_size)
+        if not count:
+            raise ValueError("it is not a binary STL holding triangles")
+        lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
+        for facets in facet_blocks(fh, count):
+            points = facets["corners"].reshape(-1, 3)
+            lows = np.minimum(lows, points.min(axis=0))
+            highs = np.maximum(highs, points.max(axis=0))
+    return _span(lows, highs)
+
+
+def _obj_extent(path: str | Path) -> float:
+    """The longest side of the box the OBJ at ``path``'s vertices span."""
+    lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
+    with open_plain(path) as fh:
+        if os.fstat(fh.fileno()).st_size > _MOST_OBJ_BYTES:
+            raise ValueError("it is larger than a rerun reads")
+        tail, read = b"", 0
+        while True:
+            block = fh.read(_OBJ_BLOCK)
+            read += len(block)
+            if read > _MOST_OBJ_BYTES:
+                raise ValueError("it is larger than a rerun reads")
+            lines = (tail + block).split(b"\n")
+            tail = lines.pop() if block else b""
+            if max(map(len, lines), default=0) > _LONGEST_OBJ_LINE or len(tail) > _LONGEST_OBJ_LINE:
+                raise ValueError("it holds a line longer than an exporter writes")
+            rows = [line[2:] for line in lines if line.startswith(b"v ")]
+            if rows:
+                values = np.array(b" ".join(rows).split(), dtype=float)
+                if values.size != 3 * len(rows):
+                    raise ValueError("its vertices are not three numbers each")
+                points = values.reshape(-1, 3)
+                lows = np.minimum(lows, points.min(axis=0))
+                highs = np.maximum(highs, points.max(axis=0))
+            if not block:
+                break
+    if lows[0] == np.inf:
+        raise ValueError("it holds no vertices")
+    return _span(lows, highs)
+
+
+#: The meshes a rerun measures, in the order it trusts them: both are written from
+#: the same scaled result, in the same frame.
+_EXTENTS = {"stl": _stl_extent, "obj": _obj_extent}
+
+
+def _measured(kind: str, path: str | Path) -> float | None:
+    """The extent of the mesh of ``kind`` at ``path``, or ``None``, logged, where it
+    cannot be read."""
+    try:
+        return _EXTENTS[kind](path)
+    except (OSError, ValueError) as exc:
+        logger.warning("a rerun could not measure the %s at %s: %s", kind.upper(), path, exc)
+        return None
+
+
+def _scale_of(was: float, now: float, scale: float) -> float | None:
+    """The unit's scale a mesh spanning ``was`` was exported at, beside one spanning
+    ``now`` exported at ``scale``, or ``None``, logged, where no unit's fits."""
+    found = was / now * scale if now > 0 else math.inf
+    fits = next(
+        (
+            s
+            for s in sorted(set(MM_PER_UNIT.values()))
+            if math.isclose(found, s, rel_tol=_SAME_SCALE)
+        ),
+        None,
+    )
+    if fits is None:
+        logger.warning("a rerun's files are at %.4g, which is no unit's scale", found)
+    return fits
+
+
+def _served_scale(
+    served: Sequence[Any],
+    rebuilt: Mapping[str, Sequence[Path]],
+    scale: float,
+    filed: Sequence[float] | None,
+) -> float | None:
+    """The scale the files ``served`` were exported at, judged against the meshes
+    just rebuilt at ``scale``: one of the units' scales, or ``None`` where no unit's
+    scale fits or nothing can be measured, each logged.
+
+    The first mesh measured on both sides decides. Where none is, the size ``filed``
+    for the version stands in for the served one: a rerun is how a lost file is
+    written again, and refusing for want of the very file it would restore would
+    leave the version unable to get it back. That size is in the frame its files
+    were made in for every version but two copies of an item in another unit: one
+    filed before sizes were kept in millimetres, which then reads as made at 1.0, as
+    every rerun took it before, and one an earlier rerun rewrote at 1.0 without
+    refiling, which reads as made at its item's scale and is written back to it."""
+    now_size = None
+    for kind in _EXTENTS:
+        now = rebuilt.get(kind)
+        now_here = _measured(kind, now[0]) if now else None
+        if now_here is None:
+            continue
+        now_size = now_size if now_size is not None else now_here
+        was = next((a.path for a in served if a.kind == kind), None)
+        was_here = _measured(kind, was) if was is not None else None
+        if was_here is not None:
+            return _scale_of(was_here, now_here, scale)
+    if now_size is None:
+        logger.warning("a rerun rebuilt no mesh it could measure")
+        return None
+    if not filed:
+        logger.warning("a rerun has neither a mesh it serves nor a filed size to go by")
+        return None
+    return _scale_of(max(filed), now_size, scale)
+
+
+async def _rebuilt_in(staging: Path, code: str, scale: float) -> tuple[Any, dict[str, list[Path]]]:
+    """Run ``code`` at ``scale`` into ``staging``: the result, and each kind's files.
+    Raises a 409 where the model rebuilds in several pieces.
+
+    Never the version's own directory. The export step clears a kind's earlier
+    files before writing that kind, so a rebuild landing there deletes what the
+    version is currently serving -- and where the rebuild comes back in more
+    pieces than the rows recorded, every one of those rows is left pointing at a
+    file that is gone while the response still reads ok.
+    """
+    staging.mkdir(parents=True)
+    res = await run_in_threadpool(run_code, code, export_dir=str(staging), export_scale=scale)
+    if not res.ok:
+        return res, {}
+    rebuilt = {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
+    if any(len(paths) > 1 for paths in rebuilt.values()):
+        # The row count before the run cannot see this one. A version built
+        # before a build could hold several files of a kind has exactly one row
+        # per kind whatever its geometry, so a model that was always several
+        # solids only declares itself here, after rebuilding.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This model rebuilds in several pieces. Re-running one is not "
+                "supported yet, so nothing was re-exported."
+            ),
+        )
+    return res, rebuilt
+
+
 @router.post("/versions/{version_id}/rerun", response_model=RerunResponse)
 async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)):
     version = await store.get_version(version_id)
     if not version:
         raise HTTPException(status_code=404, detail="version not found")
-    # Re-running would re-export in place at scale 1.0, clobbering baked
-    # artifacts produced at the domain export_scale (#31).
+    # Re-running would re-export in place, clobbering the item's baked
+    # artifacts (#31).
     await reject_if_catalog(store, version.project_id, "re-run its code")
     if not version.code:
         raise HTTPException(status_code=400, detail="version has no code to re-run")
@@ -143,54 +338,43 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
             ),
         )
 
-    # A copy's files and sizes are the catalog's, in millimetres, made from a
-    # script written in its item's unit. Rebuilt at scale 1.0, a script in metres
-    # comes back a thousand times smaller than it was filed, and the mark that
-    # kept it a preview is then cleared: so it is rebuilt at its lineage's scale,
-    # and not at all where that unit cannot be read, rather than at a guess. Said
-    # as lasting, since it mostly is: an item removed or imported again leaves
-    # its copies pointing at a row that never comes back.
-    scale = 1.0
-    if is_unverified_copy(version):
-        project = await store.get_project(version.project_id)
-        units = await authoring_units(store, project) if project is not None else None
-        if units is None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "The unit this copy's catalog item was written in cannot be read: the "
-                    "copy can no longer be traced to that item, or the catalog cannot be "
-                    "read. It was not run again; building it again makes a new version "
-                    "that is this engine's own."
-                ),
-            )
-        scale = MM_PER_UNIT[units]
+    # A copy's files are the catalog's, made from a script written in its item's
+    # unit; a version built since in the same project may be made at 1.0. Rebuilt
+    # at the other scale, a model in metres comes back a thousand times smaller
+    # or larger than the files it serves. A marked copy holds only the catalog's:
+    # it is rebuilt at its item's scale, and not at all where that unit cannot be
+    # read, rather than at a guess. Said as lasting, since it mostly is: an item
+    # removed or imported again leaves its copies pointing at a row that never
+    # comes back.
+    project = await store.get_project(version.project_id)
+    units = await authoring_units(store, project) if project is not None else None
+    marked = is_unverified_copy(version)
+    if units is None and marked:
+        raise HTTPException(status_code=409, detail=_UNIT_UNREAD)
+    # Any other version is rebuilt at the scale its served files were made at,
+    # which its meshes show against a rebuild's, or its filed size does where
+    # neither can be read. The first build is at its line's unit where that can
+    # be read, else at 1.0. One serving no files has none to keep, and
+    # one whose line is in millimetres has only the one scale.
+    scale = 1.0 if units is None or not (marked or recorded) else MM_PER_UNIT[units]
+    check = not marked and bool(recorded) and (units is None or scale != 1.0)
 
-    # Never export into the version's own directory. The export step clears a
-    # kind's earlier files before writing that kind, so a rebuild landing there
-    # deletes what this version is currently serving -- and where the rebuild
-    # comes back in more pieces than the rows recorded, every one of those rows
-    # is left pointing at a file that is gone while the response still reads ok.
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    staging.mkdir(parents=True, exist_ok=True)
     try:
-        res = await run_in_threadpool(
-            run_code, version.code, export_dir=str(staging), export_scale=scale
-        )
+        res, rebuilt = await _rebuilt_in(staging / "1", version.code, scale)
+        if res.ok and check:
+            served = await store.list_artifacts(version_id)
+            found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
+            if found is not None and found != scale:
+                scale = found
+                res, rebuilt = await _rebuilt_in(staging / "2", version.code, scale)
+                if res.ok:
+                    found = await run_in_threadpool(
+                        _served_scale, served, rebuilt, scale, version.bbox
+                    )
+            if res.ok and found != scale:
+                raise HTTPException(status_code=409, detail=_NOT_AS_SERVED)
         if res.ok:
-            rebuilt = {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
-            if any(len(paths) > 1 for paths in rebuilt.values()):
-                # The row count above cannot see this one. A version built before
-                # a build could hold several files of a kind has exactly one row
-                # per kind whatever its geometry, so a model that was always
-                # several solids only declares itself here, after rebuilding.
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "This model rebuilds in several pieces. Re-running one is not "
-                        "supported yet, so nothing was re-exported."
-                    ),
-                )
             # Re-read rather than reusing the list the guard above took. This one
             # decides whether a row is written, and pinning that decision to a
             # snapshot taken before a subprocess ran is the shape of bug that
@@ -202,22 +386,24 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                     continue
                 # Refreshed in place, as before -- re-running is for getting the
                 # files rebuilt, not only for filling in a kind that was missing.
-                target = dest / paths[0].name
-                shutil.copy(paths[0], target)
+                target = await run_in_threadpool(artifact_io.refile, paths[0], dest)
                 if kind not in existing:
                     await store.add_artifact(version_id, kind, str(target))
             written = {kind: str(dest / paths[0].name) for kind, paths in rebuilt.items() if paths}
-            if written and is_unverified_copy(version):
+            # A build measures in the script's unit, and a version keeps millimetres.
+            measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(scale)
+            if written and marked:
                 # A copy of a package's files is this engine's once they are
                 # rebuilt: its sizes become the ones just measured, and every
                 # file the rebuild did not write -- the package's own picture or
                 # motion, or a mesh filed under another name -- goes with the mark.
-                # A build measures in the script's unit, and a version keeps
-                # millimetres.
-                measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(scale)
                 await store.mark_rebuilt(
                     version_id, volume=measured.volume, bbox=measured.bbox, files=written
                 )
+            elif written and scale != 1.0:
+                # Filed again as measured: a copy made before sizes were kept in
+                # millimetres holds them in its item's unit.
+                await store.refile_sizes(version_id, volume=measured.volume, bbox=measured.bbox)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return RerunResponse(ok=res.ok, error=res.error, version=await _version_out(store, version_id))

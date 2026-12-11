@@ -8,7 +8,15 @@ import types
 import pytest
 
 from cadless import staging
-from cadless.staging import StagingRefused, build_file, open_run, remove_run, take_run
+from cadless.staging import (
+    StagingRefused,
+    build_file,
+    copy_file,
+    hold,
+    open_run,
+    remove_run,
+    take_run,
+)
 
 _CAP = 1024
 
@@ -784,3 +792,20 @@ def test_remove_run_leaves_no_descriptor_open_where_a_directory_cannot_be_made_i
     remove_run(run_dir)
 
     assert len(os.listdir("/proc/self/fd")) == open_before
+
+
+def test_a_directory_under_a_file_s_name_is_refused_with_nothing_left_open(tmp_path):
+    run, dest = tmp_path / "run", tmp_path / "dest"
+    run.mkdir()
+    dest.mkdir()
+    (run / "model.stl").mkdir()
+    held = hold(run)
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        with pytest.raises(IsADirectoryError):
+            copy_file(held, "model.stl", dest, 1024)
+        after = len(os.listdir("/proc/self/fd"))
+    finally:
+        os.close(held)
+
+    assert after == before

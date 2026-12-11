@@ -77,14 +77,14 @@ API's own `data` volume.
    returned rather than the socket opened there, is the stronger shape and is
    not what this does.
 
-   On the way to the slicer, a build's meshes are also read in the `api` process
-   by this repository's own code, with no rlimit or timeout, and each reader
-   refuses a file whose length disagrees with its header (`cadless/binary_stl.py`),
-   so what it parses is a fixed-size record array. A version built in parts reaches the slicer as
-   one plate, which `cadless/print_plate.py` reads, lays out and writes as a 3MF,
-   bounded by a triangle cap summed from the file sizes before anything is read.
-   A model sliced turned is first copied centred in its file by
-   `cadless/slicing.py`, a block of facets at a time, so what it holds does not
+   On the way to the slicer, a build's meshes are also read in the `api` process by
+   this repository's own code, with no rlimit or timeout. Each reader opens only a
+   plain file, never a link, without waiting on it (`cadless/plain_file.py`), and
+   refuses a length its header disagrees with (`cadless/binary_stl.py`), so what it
+   parses is a fixed-size record array. A version in parts reaches the slicer as one
+   plate, which `cadless/print_plate.py` reads and lays out, capped by triangles
+   summed from file sizes before any read; a turned model is first copied centred in
+   its file by `cadless/slicing.py`, a block at a time, so what it holds does not
    grow with the mesh. Each lives in a temporary directory, under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
@@ -336,22 +336,22 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    Everything else that succeeds is stored as a project version whose source
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
-   order of a set of shapes). The exception to a plain re-run of a version's own
-   code is a version in several pieces, or one that turns out to rebuild into
-   them: a single file per kind matches none of the pieces recorded, and
-   choosing between filing it as one more piece and leaving every recorded piece
-   stale would be inventing a contract rather than reading one. The second case
-   is knowable only after rebuilding — a version recorded before a build could
-   hold several files of a kind has one row per kind whatever its geometry — so
-   a rebuild runs into a staging directory and is discarded there. A version's
-   own artifacts are never the target of a build that may turn out not to match
-   them. A parameter change, from the chat or the parameter panel, is a new
-   version rather than a re-run: rebuilt once with no model and judged as a
-   build's last attempt is — held to every check when the turn asked for an
-   assembly or the model was built as one, and to an overall size pinned earlier
-   in the same turn, and refused when its parts fail or cannot be checked; any
-   other is kept with the verdict on it — and its findings go back to where the
-   edit was made.
+   order of a set of shapes). A marked copy re-runs at its item's scale and any
+   other version at the scale its files show, or it is refused. The exception to
+   a plain re-run of a version's own code is a version in several pieces, or one
+   that turns out to rebuild into them: a single file per kind matches none of
+   the pieces recorded, and choosing between filing it as one more piece and
+   leaving every recorded piece stale would be inventing a contract rather than
+   reading one. The second case is knowable only after rebuilding — a version
+   recorded before a build could hold several files of a kind has one row per
+   kind whatever its geometry — so a rebuild runs into a staging directory,
+   never over a version's own artifacts, and is discarded there. A parameter
+   change, from the chat or the parameter panel, is a new version rather than a
+   re-run: rebuilt once with no model and judged as a build's last attempt is —
+   held to every check when the turn asked for an assembly or the model was
+   built as one, and to an overall size pinned earlier in the same turn, and
+   refused when its parts fail or cannot be checked; any other is kept with the
+   verdict on it — and its findings go back to where the edit was made.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than
@@ -436,9 +436,9 @@ catalog content read-only.
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build
   writes, only plain files with one link, and within the caps on one file and on
-  a run; anything else fails the build, and a path the reply names that was not
-  taken is dropped. On either path a failed build leaves only a closure's
-  leaves. The catalog mount is separate and read-only at runtime.
+  a run; anything else fails the build, in-process too, and a path the reply
+  names not taken is dropped. On either path a failed build leaves only a
+  closure's leaves. The catalog mount is separate and read-only at runtime.
 - The worker service runs one build at a time and, as a child subreaper, kills
   every process a build started before it answers, so nothing a build left
   running writes staging after its files are taken. Runs are kept apart by that
@@ -588,9 +588,9 @@ catalog content read-only.
   volume are filed in millimetres too: a catalog item records them in its
   domain's authoring units, the loader converts them as it files each step, and
   an item filed unconverted by an earlier engine is converted where it is. A
-  copy made of one before then, or an item whose ledger entry predates content
-  hashing, keeps the unit it was filed in. A build that writes a version's back
-  into an item converts them to authoring units again
+  copy made of one before then keeps its filed unit until it is re-run; an item
+  whose ledger entry predates content hashing keeps its own. A build that writes
+  a version's back into an item converts them to authoring units again
   (`StepGeometry.in_authoring_units`). The grid and axes size from the model.
 - `docs/pipeline.md` is the detailed source for repair, progress, thread, and
   process sequencing; this document intentionally does not duplicate it.

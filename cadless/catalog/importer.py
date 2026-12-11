@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic_core import PydanticSerializationError
 
+from cadless import binary_stl
 from cadless.catalog.domains import get_domain
 from cadless.catalog.manifest import (
     CatalogManifest,
@@ -79,7 +80,7 @@ IMPORTED_DIRNAME = "imported-catalog"
 # The largest rebuilt mesh an import reads to draw a picture of: a binary STL
 # of as many triangles as a drawing may hold. It is read in this process, and
 # written by a stranger's code; past this the item is kept without a picture.
-DRAWN_MOST_BYTES = 84 + 50 * DRAWN_MOST_TRIANGLES
+DRAWN_MOST_BYTES = binary_stl.length_of(DRAWN_MOST_TRIANGLES)
 # Long enough for any id a person would write, short enough that the directory
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128

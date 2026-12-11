@@ -44,6 +44,7 @@ from cadless.server_paths import TOLD_MOST, told, told_logged
 from cadless.staging import (
     StagingRefused,
     build_files_in,
+    check_run,
     hold,
     open_run,
     read_file,
@@ -534,6 +535,10 @@ def run_code(
             # What the child wrote there could not be told from what it did
             # not, so none of it could be removed were the build to fail.
             return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
+        # Resolved before the child runs, as a caller may name the directory
+        # through a link: a link put in its place while the build runs is then
+        # met, and refused, rather than followed.
+        real = Path(os.path.realpath(export_dir)) if export_dir else None
         ran = _run_child(
             [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
             wall=wall,
@@ -542,9 +547,28 @@ def run_code(
             tmp=tmp,
             config=cfg,
         )
+        if ran.ok and real is not None:
+            ran = _held_as_taken(ran, real, cfg)
         if not ran.ok:
             remove_written_since(export_dir, before)
         return _held_to_its_order(ran, check)
+
+
+def _held_as_taken(result: ExecResult, export_dir: Path, cfg: Settings) -> ExecResult:
+    """``result``, or the refusal :func:`_taken` gives a delegated build, where what a
+    build run in this process left in ``export_dir`` is what staging would refuse.
+
+    Run in this process -- the API's with no worker, or a worker's own -- the build
+    writes straight into the directory its files are filed from, with no staging
+    between to refuse what it left: held to the checks staging makes of a
+    delegated build's files, it fails here, in the same words, and its files are
+    removed.
+    """
+    try:
+        check_run(export_dir, **_run_caps(cfg))
+    except StagingRefused as refused:
+        return ExecResult(ok=False, error=f"the build's files were refused: {refused}")
+    return result
 
 
 def measure_solids(
@@ -1485,6 +1509,15 @@ _FILE_FIELDS = tuple(field.name for field in fields(ExecResult) if field.name.en
 _MOST_FILES = MAX_PARTS * len(PART_KINDS) + len(ASSEMBLY_FILES)
 
 
+def _run_caps(cfg: Settings) -> dict[str, int]:
+    """The caps a build's files are held to, one set for both ways a build runs."""
+    return {
+        "cap": cfg.worker_file_max_bytes,
+        "max_files": _MOST_FILES,
+        "max_bytes": cfg.worker_run_max_bytes,
+    }
+
+
 def _taken(
     result: ExecResult, run_dir: Path | None, export_dir: str | None, cfg: Settings
 ) -> ExecResult:
@@ -1503,9 +1536,7 @@ def _taken(
         taken = take_run(
             run_dir,
             dest,
-            cap=cfg.worker_file_max_bytes,
-            max_files=_MOST_FILES,
-            max_bytes=cfg.worker_run_max_bytes,
+            **_run_caps(cfg),
             leaves_only=not result.ok,
             # A solid past this is one the store refuses to measure.
             solid_cap=cfg.worker_measure_max_bytes,
