@@ -7,8 +7,11 @@ versions or in several items is one entry. An entry is a directory,
 exported from it and its record; the database's rows index it.
 
 - **The key is computed here, never taken.** The store keys the recipe and its
-  typed params with this engine's toolchain itself, so no caller chooses the key
-  a solid is filed under (ADR-0011 rule 2); the bytes filed are still the
+  typed params with the toolchain :attr:`SolidStore.toolchain` names for its
+  helpers -- the worker's, asked of it, where one builds, and only where it is
+  this process's own -- so neither a caller nor a worker chooses the key a solid
+  is filed under (ADR-0011 rule 2); what a build says it ran on
+  is only checked against that toolchain, and the bytes filed are still the
   caller's. A recipe the key library refuses is not stored.
 - **The first write wins.** An entry is written whole and flushed under
   ``.incoming/``, then renamed into place, so a reader never sees half of one and
@@ -78,7 +81,7 @@ from cadless.item_key import (
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import Blob, NodeInUse, Store
-from cadless.worker import measure_solids
+from cadless.worker import ToolchainUnnamed, accepted_toolchain, measure_solids, named_toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -364,6 +367,13 @@ def kit_of(solid: bytes) -> dict:
     return {"name": "", "solids": [solid], "parts": [part | {"location": list(_UNMOVED)}]}
 
 
+def _worker_toolchain(helpers: frozenset[str], cfg: Settings) -> str:
+    """The toolchain the worker names for ``helpers``, taken only where it is this
+    process's own (:func:`accepted_toolchain`): a store keys with no toolchain a
+    worker chooses."""
+    return accepted_toolchain(named_toolchain(helpers, cfg), helpers)
+
+
 def on_the_worker(config: Settings | None = None) -> Measure:
     """A :data:`Measure` that sends the stored solid to the worker alone and reads what it measured.
 
@@ -450,12 +460,17 @@ class SolidStore:
         cap: int,
         measure: Measure,
         solid_cap: int | None = None,
+        toolchain: Callable[[frozenset[str]], str] = toolchain_identity,
     ):
         self._asked, self._staging = Path(root), Path(staging_root)
         self.root = self._outside_staging()
         self.cap = cap
         self.solid_cap = cap if solid_cap is None else min(cap, solid_cap)
         self.measure = measure
+        #: The toolchain a recipe calling a set of helpers is built on, which it
+        #: is keyed with: the worker's, asked of it, where one builds, and only
+        #: where it is this process's own.
+        self.toolchain = toolchain
 
     @classmethod
     def for_settings(cls, config: Settings | None = None) -> SolidStore:
@@ -466,6 +481,9 @@ class SolidStore:
             cap=cfg.worker_file_max_bytes,
             measure=on_the_worker(cfg),
             solid_cap=cfg.worker_measure_max_bytes,
+            toolchain=functools.partial(_worker_toolchain, cfg=cfg)
+            if cfg.worker_url
+            else toolchain_identity,
         )
 
     def _outside_staging(self) -> Path:
@@ -501,19 +519,26 @@ class SolidStore:
     ) -> tuple[str, str]:
         """The key ``recipe`` built with ``params`` is stored under, and the toolchain it names.
 
-        ``toolchains``, where given, holds the toolchain already read for each
-        set of helpers, and one read for a set it lacks is kept in it. Reading
-        one hashes the engine's files, so a caller keying many leaves together
-        passes one, for no longer than it may take those files to stand still.
+        The toolchain is :attr:`toolchain`'s for the recipe's helpers: the one it
+        is built on. ``toolchains``, where given, holds the toolchain already read
+        for each set of helpers, and one read for a set it lacks is kept in it.
+        Reading one hashes the engine's files, so a caller keying many leaves
+        together passes one, for no longer than it may take those files to stand
+        still.
 
-        Raises ``ItemKeyError`` where the recipe cannot be keyed.
+        Raises ``ItemKeyError`` where the recipe cannot be keyed, and
+        :class:`SolidRefused` where the worker names no toolchain to key it with,
+        or another than this process's.
         """
         helpers = helpers_called(recipe)
         toolchain = None if toolchains is None else toolchains.get(helpers)
         if toolchain is None:
-            # TECH-DEBT: the key names this process's toolchain, not the worker's the
-            # solid was built on / key with a toolchain the worker reports and the API verifies
-            toolchain = toolchain_identity(helpers)
+            try:
+                toolchain = self.toolchain(helpers)
+            except ToolchainUnnamed as unnamed:
+                raise SolidRefused(
+                    f"there is no toolchain to key the recipe with: {unnamed}"
+                ) from None
             if toolchains is not None:
                 toolchains[helpers] = toolchain
         return leaf_key(recipe, params, types, toolchain), toolchain
@@ -584,16 +609,20 @@ class SolidStore:
         recipe: str,
         params: Mapping[str, object],
         types: Mapping[str, str],
+        built_on: str | None,
     ) -> Stored:
         """Store the solid in ``source`` under the key of ``recipe`` built with ``params``.
 
         ``source`` holds ``solid.brep``, which is all that is taken of it: the
         meshes stored with the solid are the ones its measurement makes of the
         store's own copy, never a build's, which are at an export scale no key
-        names.
+        names. ``built_on`` is the toolchain the build that made the solid names,
+        which must be the one its key names.
 
         Raises ``ItemKeyError`` where the recipe cannot be keyed;
-        :class:`SolidRefused` where ``source`` holds no solid, where its way
+        :class:`SolidRefused` where ``built_on`` names no toolchain or not the one
+        the key names, where :attr:`toolchain` names none for the recipe, where
+        ``source`` holds no solid, where its way
         passes through the worker's staging or cannot be resolved, where it or
         the solid is anything but what a build writes or past the store's cap on
         a solid, where the solid does not
@@ -608,7 +637,10 @@ class SolidStore:
         digest it records; and ``OSError`` where a file cannot be read or the
         store cannot be written. Nothing is stored then.
         """
-        return self._put(source, *self.key_of(recipe, params, types))
+        named = _named(built_on)
+        key, toolchain = self.key_of(recipe, params, types)
+        _keyed_as_built(named, toolchain)
+        return self._put(source, key, toolchain)
 
     def _put(self, source: Path, key: str, toolchain: str) -> Stored:
         prepared = self._prepare(source, key, toolchain)
@@ -1262,6 +1294,36 @@ async def _removed(path: Path) -> None:
     await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, _discard, path))
 
 
+def _named(built_on: str | None) -> str:
+    """``built_on``, refused, :class:`SolidRefused`, where the build named no toolchain.
+
+    Asked before the solid is keyed: keying asks the worker, and no answer it
+    gives could match.
+    """
+    if built_on is None:
+        raise SolidRefused(
+            "the build named no toolchain the solid could be keyed with; nothing was stored"
+        )
+    return built_on
+
+
+def _keyed_as_built(built_on: str, toolchain: str) -> None:
+    """Refuse, :class:`SolidRefused`, unless the solid was built on the toolchain it is keyed with.
+
+    A solid filed under a key naming another toolchain than the one that built it
+    would be found for a build it never came from: a worker whose toolchain
+    changed between the build and the question, or another worker answering it. A
+    build's reply is the worker's word, so this holds a worker to what it said, not
+    to the truth: one that lies can name the toolchain the key names whatever it
+    built on, as it already chooses the bytes that are stored.
+    """
+    if built_on != toolchain:
+        raise SolidRefused(
+            f"the build ran on {built_on}, not on {toolchain}, "
+            "which the solid would be keyed with; nothing was stored"
+        )
+
+
 async def store_solid(
     store: Store,
     solids: SolidStore,
@@ -1270,11 +1332,20 @@ async def store_solid(
     recipe: str,
     params: Mapping[str, object],
     types: Mapping[str, str],
+    built_on: str | None,
     then: Callable[[Stored], Awaitable[object]] | None = None,
     part: int | None = None,
     patient: bool = False,
+    toolchains: dict[frozenset[str], str] | None = None,
 ) -> Stored:
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
+
+    ``built_on`` is the toolchain the build's reply names, which must be the one
+    the solid is keyed with: a solid is stored only under the key of what built
+    it, so one built on another toolchain, or by a build that named none, is
+    refused, :class:`SolidRefused`, with nothing stored. ``toolchains`` is
+    :meth:`SolidStore.key_of`'s, for a caller storing several solids of one
+    recipe, so the worker is asked its toolchain once.
 
     Files first: an entry whose rows a crash left unwritten is recorded by the
     next put of the same leaf, which finds its files already stored. The copy is
@@ -1311,7 +1382,11 @@ async def store_solid(
     of its distinct solids, under :func:`~cadless.item_key.part_key` of the
     recipe's leaf key, its node recording which it is.
     """
-    leaf, toolchain = await asyncio.to_thread(solids.key_of, recipe, params, types)
+    named = _named(built_on)
+    leaf, toolchain = await asyncio.to_thread(
+        solids.key_of, recipe, params, types, toolchains=toolchains
+    )
+    _keyed_as_built(named, toolchain)
     key = leaf if part is None else part_key(leaf, part)
     gate = _one_at_a_time()
     if patient:
@@ -1341,9 +1416,13 @@ async def store_parts(
     recipe: str,
     params: Mapping[str, object],
     types: Mapping[str, str],
+    built_on: str | None,
     then: Callable[[Stored], Awaitable[object]],
 ) -> None:
     """Store each of ``sources`` as the part of ``recipe`` its place names, as :func:`store_solid` does.
+
+    ``built_on`` is the toolchain the build names, checked for each part as
+    :func:`store_solid` checks it.
 
     One build at a time in the running loop, its parts in turn: so at most one
     part of any build waits at the gate beside other puts, and a put queued
@@ -1374,6 +1453,7 @@ async def store_parts(
         turn.waiting -= 1
     try:
         deadline = asyncio.timeout(_PARTS_SECS)
+        toolchains: dict[frozenset[str], str] = {}
         async with deadline:
             for number, source in enumerate(sources):
                 await store_solid(
@@ -1383,9 +1463,11 @@ async def store_parts(
                     recipe=recipe,
                     params=params,
                     types=types,
+                    built_on=built_on,
                     then=then,
                     part=number,
                     patient=True,
+                    toolchains=toolchains,
                 )
     except TimeoutError:
         if not deadline.expired():

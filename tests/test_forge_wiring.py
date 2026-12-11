@@ -528,6 +528,18 @@ def test_a_regeneration_carries_the_size_the_turn_pinned():
     assert pipe.run_assemblies[1] == dataclasses.replace(_SPEC, requested_mm=_BOARD)
 
 
+def test_the_toolchain_a_build_ran_on_is_carried_for_the_chat_and_not_shown_to_the_model():
+    built = dataclasses.replace(
+        _cand("result = Box(1,1,1)", volume=1.0), toolchain="the worker's toolchain"
+    )
+    ctx = ToolContext(pipeline=RacePipeline([built]))
+
+    block, payload = _agent()._execute_one(_gen_block(), ctx)
+
+    assert payload["toolchain"] == "the worker's toolchain"
+    assert "toolchain" not in json.loads(block.content)
+
+
 def test_a_regeneration_is_marked_for_the_chat_and_not_shown_to_the_model():
     ctx = _editing(_one_build())
 

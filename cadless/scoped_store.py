@@ -211,6 +211,7 @@ class ScopedStore:
         recipe: str,
         params: Mapping[str, Any],
         types: Mapping[str, str],
+        built_on: str | None,
     ) -> str:
         return await self._store.keep_version_solid(
             version_id,
@@ -219,6 +220,7 @@ class ScopedStore:
             recipe=recipe,
             params=params,
             types=types,
+            built_on=built_on,
             owner=self._owner,
         )
 
@@ -232,6 +234,7 @@ class ScopedStore:
         recipe: str,
         params: Mapping[str, Any],
         types: Mapping[str, str],
+        built_on: str | None,
     ) -> str:
         return await self._store.keep_version_tree(
             version_id,
@@ -241,6 +244,7 @@ class ScopedStore:
             recipe=recipe,
             params=params,
             types=types,
+            built_on=built_on,
             owner=self._owner,
         )
 

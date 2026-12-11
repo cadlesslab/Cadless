@@ -100,8 +100,11 @@ def _source(path, files):
 
 
 def _put(solids, source, **changes):
+    """Put ``source`` as built on the toolchain the store keys its recipe with, unless
+    ``built_on`` is given."""
     asked = {"recipe": BOX, "params": PARAMS, "types": TYPES} | changes
-    return solids.put(source, **asked)
+    built_on = solids.toolchain(helpers_called(asked["recipe"]))
+    return solids.put(source, **({"built_on": built_on} | asked))
 
 
 def _held(solids, key=KEY):
@@ -792,7 +795,15 @@ def test_an_entry_not_as_its_record_states_is_refused_not_trusted(solids, tmp_pa
 
 def _store_solid(store, solids, source, recipe=BOX):
     return asyncio.run(
-        store_solid(store, solids, source, recipe=recipe, params=PARAMS, types=TYPES)
+        store_solid(
+            store,
+            solids,
+            source,
+            recipe=recipe,
+            params=PARAMS,
+            types=TYPES,
+            built_on=toolchain_identity(helpers_called(recipe)),
+        )
     )
 
 
@@ -886,7 +897,7 @@ def test_a_body_that_was_only_a_docstring_records_none_of_it(store, solids, tmp_
 
 def test_a_recipe_no_text_of_which_keys_to_its_key_is_refused(store, solids, tmp_path, monkeypatch):
     other = "e" * 64
-    monkeypatch.setattr(solids, "key_of", lambda recipe, params, types: (other, TOOLCHAIN))
+    monkeypatch.setattr(solids, "key_of", lambda recipe, params, types, **_: (other, TOOLCHAIN))
 
     with pytest.raises(SolidRefused):
         _store_solid(store, solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
@@ -1296,15 +1307,76 @@ def test_the_rows_of_a_solid_are_removed_only_once_its_files_are_taken_away(
     assert asyncio.run(store.get_node(KEY)) is None
 
 
-def test_the_key_names_this_engine_s_toolchain_not_one_a_caller_states(
+def test_the_key_names_the_toolchain_the_store_is_given_not_this_engine_s(
     solids, tmp_path, monkeypatch
 ):
     other = ";".join(["build123d=build123d==0.0.1", *TOOLCHAIN.split(";")[1:]])
-    monkeypatch.setattr(solid_store, "toolchain_identity", lambda helpers: other)
+    monkeypatch.setattr(solids, "toolchain", lambda helpers: other)
 
     stored = _put(solids, _source(tmp_path / "s", {"solid.brep": b"b"}))
 
     assert stored.key == leaf_key(BOX, PARAMS, TYPES, other) != KEY
+
+
+#: A toolchain in the form one is written in, that the store here keys nothing with.
+_ELSEWHERE_BUILT = ";".join(["build123d=build123d==0.0.1", *TOOLCHAIN.split(";")[1:]])
+
+
+@pytest.mark.parametrize("built_on", [_ELSEWHERE_BUILT, None], ids=["another", "none named"])
+def test_a_solid_built_on_another_toolchain_than_its_key_names_is_refused(
+    store, solids, tmp_path, built_on
+):
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    with pytest.raises(SolidRefused, match="nothing was stored"):
+        asyncio.run(
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=built_on
+            )
+        )
+
+    assert solids.entry(KEY) is None
+    assert asyncio.run(store.get_node(KEY)) is None
+
+
+def test_a_build_that_named_no_toolchain_is_refused_before_the_worker_is_asked(
+    store, solids, tmp_path, monkeypatch
+):
+    def asked(helpers):
+        raise AssertionError("the worker was asked a toolchain no answer could match")
+
+    monkeypatch.setattr(solids, "toolchain", asked)
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    with pytest.raises(SolidRefused, match="named no toolchain"):
+        asyncio.run(
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=None
+            )
+        )
+
+
+@pytest.mark.parametrize("built_on", [_ELSEWHERE_BUILT, None], ids=["another", "none named"])
+def test_a_bare_put_of_a_solid_built_on_another_toolchain_is_refused(solids, tmp_path, built_on):
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+
+    with pytest.raises(SolidRefused, match="nothing was stored"):
+        _put(solids, source, built_on=built_on)
+
+    assert solids.entry(KEY) is None
+
+
+def test_a_bare_put_of_a_build_that_named_no_toolchain_asks_the_worker_nothing(
+    solids, tmp_path, monkeypatch
+):
+    def asked(helpers):
+        raise AssertionError("the worker was asked a toolchain no answer could match")
+
+    source = _source(tmp_path / "s", {"solid.brep": b"b"})
+    monkeypatch.setattr(solids, "toolchain", asked)
+
+    with pytest.raises(SolidRefused, match="named no toolchain"):
+        solids.put(source, recipe=BOX, params=PARAMS, types=TYPES, built_on=None)
 
 
 @pytest.mark.parametrize("write", ["put", "store", "retire", "retire files", "sweep"])
@@ -1409,7 +1481,9 @@ def test_a_cancelled_store_keeps_the_key_s_lock_until_its_files_and_rows_are_wri
 
     async def go():
         storing = asyncio.create_task(
-            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+            )
         )
         await asyncio.to_thread(writing.wait, 5)
         for _ in range(cancels):
@@ -1465,7 +1539,9 @@ def test_the_key_s_lock_outlasts_a_task_cancelled_outright_while_its_thread_writ
     def work():
         if write == "retire":
             return retire_solid(store, solids, KEY)
-        return store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+        return store_solid(
+            store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+        )
 
     async def go():
         writer = asyncio.create_task(work())
@@ -1530,6 +1606,7 @@ def test_stores_of_different_keys_measure_one_at_a_time(store, solids, tmp_path,
                     recipe=BOX,
                     params={"w": float(n), "n": 2},
                     types=TYPES,
+                    built_on=TOOLCHAIN,
                 )
                 for n in range(3)
             )
@@ -1557,7 +1634,9 @@ def test_a_put_kept_waiting_past_the_gate_s_wait_is_refused(store, solids, tmp_p
     def put(n):
         source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
         params = {"w": float(n), "n": 2}
-        return store_solid(store, solids, source, recipe=BOX, params=params, types=TYPES)
+        return store_solid(
+            store, solids, source, recipe=BOX, params=params, types=TYPES, built_on=TOOLCHAIN
+        )
 
     async def go():
         first = asyncio.create_task(put(1))
@@ -1592,7 +1671,9 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
     def put(n):
         source = _source(tmp_path / f"s{n}", {"solid.brep": f"b{n}".encode()})
         params = {"w": float(n), "n": 2}
-        return store_solid(store, solids, source, recipe=BOX, params=params, types=TYPES)
+        return store_solid(
+            store, solids, source, recipe=BOX, params=params, types=TYPES, built_on=TOOLCHAIN
+        )
 
     async def go():
         first = asyncio.create_task(put(1))
@@ -1621,6 +1702,7 @@ def test_the_gate_of_a_closed_loop_is_let_go(store, solids, tmp_path):
                         recipe=BOX,
                         params={"w": float(n), "n": 2},
                         types=TYPES,
+                        built_on=TOOLCHAIN,
                     )
                     for n in range(2)
                 )
@@ -1649,7 +1731,9 @@ def test_a_copy_given_up_before_it_was_placed_is_removed(store, solids, tmp_path
 
     async def go():
         writer = asyncio.create_task(
-            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+            )
         )
         await asyncio.to_thread(waiting.wait, 5)
         await asyncio.sleep(0.05)
@@ -1754,7 +1838,9 @@ def test_a_store_that_fails_after_its_caller_has_gone_says_so(
 
     async def go():
         storing = asyncio.create_task(
-            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+            )
         )
         await asyncio.to_thread(writing.wait, 5)
         storing.cancel()
@@ -2085,7 +2171,15 @@ def test_storing_and_retiring_wait_for_the_key_s_lock(store, solids, tmp_path, c
         async with solid_store._locked(solids, KEY):
             if call == "store":
                 task = asyncio.create_task(
-                    store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+                    store_solid(
+                        store,
+                        solids,
+                        source,
+                        recipe=BOX,
+                        params=PARAMS,
+                        types=TYPES,
+                        built_on=TOOLCHAIN,
+                    )
                 )
             else:
                 task = asyncio.create_task(retire_solid(store, solids, KEY))
@@ -2254,7 +2348,9 @@ def _stored_with_every_task_cancelled(
         asyncio.get_running_loop().set_default_executor(pool)
         _then_hold_back(solids, monkeypatch, held_back_after, pool)
         writer = asyncio.create_task(
-            store_solid(store, solids, source, recipe=BOX, params=PARAMS, types=TYPES)
+            store_solid(
+                store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+            )
         )
         try:
             await asyncio.wait_for(pool.held_back.wait(), 5)
@@ -2403,7 +2499,9 @@ def test_no_item_is_keyed_by_a_solid_while_a_write_cancelled_outright_still_acts
         if write == "retire":
             return retire_solid(store, solids, KEY)
         second = _source(tmp_path / "b", {"solid.brep": b"second"})
-        return store_solid(store, solids, second, recipe=BOX, params=PARAMS, types=TYPES)
+        return store_solid(
+            store, solids, second, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+        )
 
     async def go():
         writer = asyncio.create_task(work())
@@ -3031,6 +3129,7 @@ def test_a_solid_a_put_finds_while_it_is_collected_is_kept(store, solids, tmp_pa
             recipe=_leaf(1),
             params=PARAMS,
             types=TYPES,
+            built_on=TOOLCHAIN,
         )
         return found
 

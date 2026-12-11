@@ -38,7 +38,7 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
-from cadless.item_key import is_toolchain
+from cadless.item_key import helpers_called, is_toolchain, toolchain_identity
 from cadless.print_fit import _dimensions, _finite
 from cadless.server_paths import TOLD_MOST, paths_in, told
 from cadless.staging import (
@@ -124,7 +124,7 @@ class ExecResult:
     # "volume", "bbox", "error"}`` -- ``hit`` where the store already held
     # it, so nothing ran for it, the volume and box as the store measured it,
     # and why it was not built or not stored. From the worker, only the key,
-    # the hit and the error are read.
+    # the hit, the error and the toolchain a leaf was built on are read.
     solids: list[dict] | None = None
     # A closure's build only: per placed part, in part order, ``{"index",
     # "name", "path", "solid", "pose"}``, its leaf by key and where it is
@@ -290,11 +290,14 @@ _KEY = re.compile(r"[0-9a-f]{64}")
 
 
 def _leaves_reported(value: object) -> list[dict] | None:
-    """The leaves a closure's build reports, each ``{"key", "hit", "error"}``, or ``None``.
+    """The leaves a closure's build reports, each ``{"key", "hit", "error", "toolchain"}``,
+    or ``None``.
 
     ``None`` for the whole list where any entry is not one: an entry read as
     something else would put a leaf's outcome under another's key. What it
-    says of a leaf is cut short.
+    says of a leaf is cut short. A toolchain not in the form the key library
+    writes is read as none named, as a worker of an earlier release names none:
+    that leaf is then not stored, rather than the whole report lost.
     """
     if not isinstance(value, list) or not 0 < len(value) <= MAX_PARTS:
         return None
@@ -307,8 +310,14 @@ def _leaves_reported(value: object) -> list[dict] | None:
             return None
         if error is not None and _text(error) is None:
             return None
+        named = entry.get("toolchain")
         read.append(
-            {"key": key, "hit": hit, "error": None if error is None else error[:_SAID_OF_A_LEAF]}
+            {
+                "key": key,
+                "hit": hit,
+                "error": None if error is None else error[:_SAID_OF_A_LEAF],
+                "toolchain": named if is_toolchain(named) else None,
+            }
         )
     return read
 
@@ -625,6 +634,129 @@ def measure_solids(
     return result if levels else replace(result, levels=None)
 
 
+def built_on(code: str, named: dict[frozenset[str], str] | None = None) -> str | None:
+    """The toolchain this process builds ``code`` on, as a leaf key names it, for a
+    build reply to name.
+
+    Named where the build ran, rather than by whoever keys it: the two agree only
+    where both are built from one tree. ``None``, said on stderr, where it cannot
+    be named: the build stands. ``named``, where given, holds the toolchain already
+    named for each set of helpers, and one named for a set it lacks is kept in it:
+    naming one hashes the engine's files, and a closure names each leaf it built.
+    """
+    try:
+        helpers = helpers_called(code)
+        toolchain = named.get(helpers) if named is not None else None
+        if toolchain is None:
+            toolchain = toolchain_identity(helpers)
+    # Any failure, not only the key library's refusal of its own install:
+    # reading that install's metadata can fail in ways the library does not
+    # name, and a build that finished is not lost to its name.
+    except Exception as exc:  # noqa: BLE001 - the build stands, unkeyed
+        print(
+            f"cadless worker: cannot name the toolchain a build ran on: {exc!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if named is not None:
+        named[helpers] = toolchain
+    return toolchain
+
+
+class ToolchainUnnamed(RuntimeError):
+    """The worker named no toolchain to key with: none, or another than this process's own."""
+
+
+#: How long the worker is given to name its toolchain: it hashes the engine's
+#: files, and builds nothing.
+_TOOLCHAIN_SECS = 30.0
+
+#: The most of the worker's answer read for its toolchain: an answer past it
+#: names none.
+_TOOLCHAIN_REPLY_MAX = 4 * 1024
+
+#: The most of why the worker could not be asked that is told: it can carry
+#: what the worker said, which is as long as the worker chose.
+_UNNAMED_SAID = 200
+
+
+def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str:
+    """The toolchain the worker builds a recipe calling ``helpers`` on, as a leaf key
+    names it.
+
+    The worker's word as it is, which a caller keying with it holds to its own
+    (:func:`accepted_toolchain`): asking still catches a worker of another tree, or
+    one that cannot build the helpers, before anything is built. Raises
+    :class:`ToolchainUnnamed` where the worker cannot be reached, is of a release
+    with no such question, refuses the helpers, or answers with no toolchain.
+
+    Sent outside the slot a build holds (:func:`_delegate`), so a store does not
+    wait behind a build. Over a socket, something a build left at its path can
+    answer then; whatever it names, a solid is stored only where the reply of the
+    build that made it names the same toolchain.
+    """
+    cfg = cfg or settings
+    deadline = time.monotonic() + _TOOLCHAIN_SECS
+    cutoffs: list[threading.Timer] = []
+    try:
+        # Over a socket the host is a placeholder the request needs, never looked up.
+        base = "http://worker" if cfg.worker_url.startswith(_SOCKET) else cfg.worker_url.rstrip("/")
+        req = urllib.request.Request(
+            base + "/toolchain",
+            data=json.dumps({"helpers": sorted(helpers)}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _send(req, cfg, _TOOLCHAIN_SECS, deadline, cutoffs) as resp:
+            reply = json.loads(_read_bounded(resp, deadline, _TOOLCHAIN_REPLY_MAX).decode())
+    # Only the status: the reason that comes with it is the worker's to write.
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolchainUnnamed(
+                "the worker is of a release that cannot do this: HTTP 404"
+            ) from None
+        raise ToolchainUnnamed(f"the worker did not name its toolchain: HTTP {exc.code}") from None
+    except Exception as exc:  # noqa: BLE001 - any failure to ask is the worker naming none
+        said = repr(exc)[:_UNNAMED_SAID]
+        raise ToolchainUnnamed(f"the worker did not name its toolchain: {said}") from None
+    finally:
+        for cutoff in cutoffs:
+            cutoff.cancel()
+    named = reply.get("toolchain") if isinstance(reply, dict) else None
+    if not is_toolchain(named):
+        raise ToolchainUnnamed("the worker's answer names no toolchain")
+    return named
+
+
+def accepted_toolchain(named: str, helpers: frozenset[str]) -> str:
+    """``named``, a toolchain a worker names for a recipe calling ``helpers``, where it
+    is the one this process builds that recipe on.
+
+    The worker's word alone would let a worker of another tree, or one that lies,
+    choose the key a solid or a step is filed under: the form the key library
+    checks bounds only how a toolchain is written. This process's own toolchain is
+    the one thing here a worker cannot choose. Raises :class:`ToolchainUnnamed`,
+    naming the parts that differ, where ``named`` is any other, and ``ItemKeyError``
+    where this process cannot name its own.
+    """
+    own = toolchain_identity(helpers)
+    if named == own:
+        return named
+    # Only this process's own part names are told, so nothing the worker chose
+    # is repeated; one written with other parts than these differs in its form.
+    theirs = dict(part.partition("=")[::2] for part in named.split(";"))
+    differ = [
+        name
+        for name, value in (part.partition("=")[::2] for part in own.split(";"))
+        if theirs.get(name) != value
+    ] or ["its form"]
+    raise ToolchainUnnamed(
+        "the worker builds on another toolchain than this API's: "
+        f"{', '.join(differ)} {'differs' if len(differ) == 1 else 'differ'}"
+    )
+
+
 def run_items(
     build: dict,
     *,
@@ -772,10 +904,11 @@ def build_items_locally(
         len(solid["brep"]) * 3 // 4 for solid in build["solids"] if solid.get("recipe") is None
     )
     sent, reported, built, ran_out = [], [], {}, False
+    named: dict[frozenset[str], str] = {}
     for n, solid in enumerate(build["solids"]):
         if solid.get("recipe") is None:
             sent.append(solid["brep"])
-            reported.append({"key": solid["key"], "hit": True, "error": None})
+            reported.append({"key": solid["key"], "hit": True, "error": None, "toolchain": None})
             continue
         left = deadline - time.monotonic()
         if left <= 0:
@@ -799,6 +932,7 @@ def build_items_locally(
                 "key": solid["key"],
                 "hit": False,
                 "error": None if isinstance(made, bytes) else made[:_SAID_OF_A_LEAF],
+                "toolchain": built_on(solid["recipe"], named) if isinstance(made, bytes) else None,
             }
         )
     failed = [entry for entry in reported if entry["error"] is not None]

@@ -68,11 +68,11 @@ async def go():
         logging.getLogger("httpx").info("a library's own line")
         alone.mkdir()
         (alone / "solid.brep").write_bytes(b"a one-part build's solid")
-        await _stored(Refusing(), 7, alone, "result = 1")
+        await _stored(Refusing(), 7, alone, "result = 1", None)
         built = alone.parent / "leaf.brep"
         built.write_bytes(b"a solid")
         leaf = closure.ResolvedLeaf("the-leaf-key", "leaf", "result = 1", {}, {})
-        await closure._stored(None, None, built, leaf)
+        await closure._stored(None, None, built, leaf, None, {})
 
 
 asyncio.run(go())
@@ -112,7 +112,7 @@ def test_a_refused_solid_is_in_the_output_of_the_shipped_command(shipped):
 
 
 def test_a_refused_leaf_is_in_the_output_of_the_shipped_command(shipped):
-    expected = "the leaf the-leaf-key was built but not stored: the worker made no meshes"
+    expected = "the leaf the-leaf-key was built but not stored: 'the worker made no meshes"
     assert expected in shipped
 
 
