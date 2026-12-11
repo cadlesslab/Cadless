@@ -175,6 +175,10 @@ is what it gives up.
 `ExecResult` carries `ok` / `error` / `timed_out`, the geometry summary
 (`volume`, `bbox`, `part_count`, `manifold`, `valid`, `min_wall_thickness`),
 the four artifact paths, and a `repair_context` the loop feeds back to the model.
+`error`, and each leaf's in `solids`, is cut where the result is made, whoever
+makes it: shortened past a bound, then each absolute path in it cut to its last
+part, since it reaches the person who asked; the first few paths cut are logged
+for whoever runs the server.
 `valid` says whether every solid of the result would be read back to be measured
 again -- valid to the kernel's checker and enclosing a volume, the test
 `solid_bytes.decode` holds a solid to -- and is `None` where the result holds no

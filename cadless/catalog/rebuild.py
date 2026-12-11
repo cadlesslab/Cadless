@@ -223,7 +223,7 @@ def rebuild_steps(
         )
         res = outcome.result
         if res.unavailable:
-            # The worker's reason can name where this machine keeps its files,
+            # Why the worker gave nothing is how this machine runs its builds,
             # and the refusal goes to whoever sent the package: logged, not sent.
             logger.warning("step %d of an import could not be rebuilt: %s", index, res.error)
             raise RebuildUnavailable(
@@ -241,7 +241,9 @@ def rebuild_steps(
                     f"step {index} did not rebuild within {wall:g} s",
                     too_large=wall < settings.bake_exec_timeout_secs,
                 )
-            raise RebuildRefused(f"step {index} no longer builds: {_told(outcome.error, settings)}")
+            raise RebuildRefused(
+                f"step {index} no longer builds: {outcome.error or 'the build failed'}"
+            )
         if res.valid is False:
             # Kept, it would be refused the first time it is measured again.
             raise RebuildRefused(f"step {index} builds a solid that is not a valid closed solid")
@@ -308,28 +310,6 @@ def _written(step_dir: Path) -> dict[str, Path]:
         else:
             path.unlink()
     return files
-
-
-def _told(error: str | None, settings: Settings) -> str:
-    """A build's error as its sender may read it.
-
-    The sender fixes their code by it, so it is passed on, but a build that
-    failed writing its files names where they were going: under this machine's
-    data and staging directories, which are nobody else's business.
-    """
-    text = error or "the build failed"
-    # Every absolute spelling, since the run directory is named as resolved:
-    # through any link, and from the working directory when configured relative.
-    roots = {
-        str(spelling)
-        for root in (settings.worker_staging_root, settings.data_dir)
-        for spelling in (Path(root).absolute(), Path(root).resolve())
-    }
-    # Longest first: a shorter root can appear inside a longer one, and replaced
-    # first it would leave the rest of the longer one in the text.
-    for root in sorted(roots, key=len, reverse=True):
-        text = text.replace(root, "…")
-    return text
 
 
 def _key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
