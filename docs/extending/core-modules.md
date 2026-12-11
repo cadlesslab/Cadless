@@ -177,9 +177,13 @@ is what it gives up.
 the four artifact paths, and a `repair_context` the loop feeds back to the model.
 `error`, and each leaf's in `solids`, is cut where the result is made, whoever
 makes it: shortened past a bound, then each path in it that can be the server's
-cut to its last part and each key in a shape a provider's takes, a bearer token
-and a URL's password, named as one, since it reaches the person who asked; the
-first few paths cut are logged for whoever runs the server. `told` and
+cut to its last part, one written with escaped slashes too, and each key named
+as one -- one the server holds in an environment variable named as a
+credential, whatever its shape, one in a shape a provider's takes, whole or
+masked, a bearer token, a URL's password, and one a URL's query or fragment
+gives under a name a key usually goes by -- since it reaches the person who
+asked; the first few paths cut are logged for whoever runs the server, once its
+keys are named. `told` and
 `told_logged` in `cadless/server_paths.py` make that cut, and a failure's words
 go through one of them where they become a person's to read: a turn's and a
 generation's, streamed and stored; a tool's exception, which the model reads
