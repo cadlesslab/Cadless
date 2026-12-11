@@ -46,8 +46,14 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
-from backend.catalog_state import authoring_units, is_unverified_copy, reject_if_catalog
+from backend.catalog_state import (
+    authoring_units,
+    built_scale,
+    is_unverified_copy,
+    reject_if_catalog,
+)
 from backend.deps import get_store
+from backend.routers.versions import ScaleUnmeasured, scale_to_build
 from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
 from backend.turns import INTERRUPTED_NOTE, RunningTurn, TurnRegistry
@@ -75,7 +81,7 @@ from cadless.pipeline import MESHES_MOST_BYTES, Pipeline
 from cadless.rag import retrieve_grounding
 from cadless.scoped_store import ScopedStore
 from cadless.server_paths import told
-from cadless.store import ScriptVersion
+from cadless.store import Project, ScriptVersion
 from cadless.vlm_critique import VlmCritic
 
 logger = logging.getLogger(__name__)
@@ -317,6 +323,24 @@ def _blind_role(provider) -> str | None:
     return None
 
 
+def _measured_scale(
+    bridge: Callable[..., Any],
+    store: ScopedStore,
+    project: Project,
+    version: ScriptVersion,
+) -> float | None:
+    """The scale :func:`scale_to_build` tells for ``version``, run on the loop from
+    the turn's thread; a build that fails to measure it is said as the edit's
+    failure, since it says nothing of the model's unit."""
+    try:
+        return bridge(scale_to_build(store, project, version))
+    except ScaleUnmeasured as exc:
+        raise ValueError(
+            "a build of this model's own code, made to measure the scale its files "
+            "were made at, failed, so nothing was built from it; tell the user"
+        ) from exc
+
+
 async def _current_model(
     store: ScopedStore, project_id: int
 ) -> tuple[str | None, dict, bool, tuple[float, float, float] | None, ScriptVersion | None]:
@@ -329,8 +353,8 @@ async def _current_model(
     that loads the current version.
 
     The fourth is the version's measured size, and only where its scripts are
-    written in millimetres: a turn's builds measure a script in its own unit, so a
-    size in any other would contradict the code and every check the turn runs.
+    written in millimetres: a copy of an item in another unit may hold the size an
+    earlier release filed in that unit, which cannot be read as millimetres.
     None for a version marked as a copy of a package's files, whose size is the
     package's claim rather than a measurement.
 
@@ -527,6 +551,8 @@ async def _persist_tool_version(
         return None
     metrics = payload.get("metrics") or {}
     bbox = metrics.get("bbox")
+    scale = payload.get("export_scale", 1.0)
+    # Filed as given: they are in millimetres where the model is told them.
     version = await store.add_version(
         project_id,
         intent,
@@ -540,6 +566,7 @@ async def _persist_tool_version(
         plan_step=plan_step,
         built_as_assembly=built_as_assembly,
         parts=payload.get("parts"),
+        export_scale=scale,
     )
     thumb = payload.get("thumbnail")
     src_dir = Path(thumb).parent.resolve() if thumb else None
@@ -713,6 +740,20 @@ async def chat(
         # loser candidate rows hang off the model the turn started from.
         project = await store.get_project(project_id)
         parent_version_id = project.current_version_id if project else None
+        # The scale the current model's files were made at, which an edit of its
+        # code is built at again; a turn with no model starts at the engine's 1.0.
+        # Where only a build of that code can show it, the build waits for the
+        # turn's first one from the code (``measure_scale``).
+        scale = (
+            1.0
+            if project is None or current is None
+            else await built_scale(store, project, current)
+        )
+        measure_scale = (
+            None
+            if scale is not None or project is None or current is None
+            else partial(_measured_scale, bridge, store, project, current)
+        )
         # Stream fresh-generation codegen tokens to the client live as the model
         # writes the build123d code: the agent pushes each delta here, and we map it
         # to a ``codegen_delta`` SSE event onto the same queue the UI events use.
@@ -720,6 +761,8 @@ async def chat(
             pipeline=pipeline,
             current_code=code,
             current_params=params,
+            export_scale=scale,
+            measure_scale=measure_scale,
             start_size_mm=current_size,
             stated_mm=said_before,
             export_dir=str(staging),

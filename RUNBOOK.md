@@ -151,25 +151,76 @@ From backend 2.1.0:
   and 2.1.0 the worker.
 
 ### Importing a package rebuilds it
-An import runs every step of a package again on the build worker and keeps only
-what that rebuild writes and measures ([Importing packages](#importing-packages)).
-An engine with no `CADLESS_WORKER_URL` refuses imports, and a package past the
-import's limits is refused where it used to be imported. An item imported by an
-earlier release is an unverified preview until it is removed and its package
-imported again: the catalog marks it, the viewer draws it from
-`/versions/{id}/preview` after a format check, and nothing downloads, prints,
-copies or branches it, or reports its size. A copy or branch an earlier release
-made of one is a preview the same way, version by version, and so is one whose
-original was already gone at the first start of this release, since nothing is
-left to say it was not one. Each version stays one until it is run again
-(`POST /versions/{id}/rerun`), which rebuilds it in the unit its catalog item
-was written in and is refused where the catalog cannot say which unit that
-is: for good once that item is removed, imported again or reloaded, once a
-copy between it and the item is deleted, or where it was already gone.
-Building it again makes a new version, which is the
-engine's own, and leaves the marked one as it is. The first start logs how
-many it marked. Where that is every copy of every item, bundled ones included,
-the received catalog could not be read at that start, and each needs a rerun.
+An import runs every step of a package again on the build worker and keeps
+only what that rebuild writes and measures ([Importing
+packages](#importing-packages)). An engine with no `CADLESS_WORKER_URL`
+refuses imports, and a package past the import's limits is refused where it
+used to be imported. An item imported by an earlier release is an unverified
+preview until it is removed and its package imported again: the catalog marks
+it, the viewer draws it from `/versions/{id}/preview` after a format check,
+and nothing downloads, prints, copies or branches it, or reports its size. A
+copy or branch an earlier release made of one is a preview the same way,
+version by version, and so is one whose original was already gone at the first
+start of this release, since nothing is left to say it was not one. Each
+version stays one until it is run again (`POST /versions/{id}/rerun`), which
+rebuilds it at the scale its script was built at, as any version (below).
+Where that cannot be worked out, one holding the code of one of its catalog
+item's versions is rebuilt in the unit that item was written in; one holding
+other code -- a model built since in a copy that kept no times, marked with
+the rest -- goes by its files, as any other version does. A marked version is
+refused where its item's unit cannot be read: for good once that item is
+removed, imported again or reloaded, once a copy between it and the item is
+deleted, or where it was already gone.
+Building it again makes a new version, which is the engine's own, and leaves
+the marked one as it is. The first start logs how many it marked. Where that
+is every copy of every item, bundled ones included, the received catalog could
+not be read at that start, and each needs a rerun. Any other version is rerun
+at the scale its script was built at, as an edit is built (below), wherever
+that can be worked out: a copy an earlier release's rerun rewrote at 1.0 gets
+its catalog size back, and a copy filed before sizes were kept in millimetres
+is rebuilt at its item's scale whatever meshes it still serves. Where it
+cannot, the rerun goes by its files: the scale its STL, or failing that its
+OBJ, shows against a rebuild in its line's unit, or its filed size does where
+neither can be read. One that matches no unit's scale is refused with nothing
+written, and the log says why; one serving no files is rerun at 1.0. A version
+rebuilt at its item's scale, or at another scale than the files it served were
+made at, files the sizes it measured, in millimetres.
+
+An edit of a version -- new parameters, a chat turn's edit, a refinement -- is
+built at the scale the version was made at, which each version now records.
+One from before is read from its line: a catalog item's own and a version
+copied from it at the item's unit, one built since at 1.0, a branch's seed at
+its source's. Each start records that for every such version whose line is
+still there, before the catalog is loaded again, and a copy or a branch
+records it for what it copies as it is made, so deleting an original later
+changes nothing -- wherever anything is recorded: nothing is while the catalog
+ledger cannot be read, or while neither it nor the database names any item.
+The first start of this release walks every version filed before, so it takes
+longer the more there are.
+
+Where the line cannot tell it -- the item's unit cannot be read, a copy kept
+no times, or the version a copy or a branch came from is gone or shares its
+time with another -- the version's own files tell it, as a rerun reads them,
+beside a build of its code at 1.0, a model in pieces measured whole. What they
+show is recorded, unless the catalog ledger cannot be read at the time, and
+the log says so; the edit's own new version records the scale it was built at,
+as every edit's does. A start that finds the ledger damaged sets it aside, and
+an item the new ledger does not hold reads as removed, so its copies' files
+tell their scale from then on. On a database from before items were marked on
+their rows, that start records nothing, since nothing names any item yet, and
+marks each item's earlier load it can; an item's project it cannot take -- one
+a person changed, one loaded from an edition whose words have changed since,
+one received rather than shipped, or one loaded twice -- stays a project of
+one's own, and it and its copies are built in millimetres, as before this
+release, and recorded so from the next start. Restore a damaged ledger before
+the first start on it. A chat turn measures it at its first build from that
+model's code, not when it starts. Where they cannot tell it -- the version is
+marked unverified, whose files may be a package's and whose code may not be
+its item's, it holds no mesh and no size, or its files fit no unit's scale --
+or the recorded scale is no unit's, the edit is refused with nothing written,
+and describing the model in the chat builds a new one. Where the build that
+measures it fails, the edit is refused saying so, and is measured again when
+next asked.
 
 ### Builds delegated to a worker: staging, one build at a time
 From the release that gives the worker a staging directory of its own:

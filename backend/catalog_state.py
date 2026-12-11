@@ -21,15 +21,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from fastapi import HTTPException
 
-from cadless.catalog.domains import find_domain
+from cadless.catalog.domains import MM_PER_UNIT, find_domain
 from cadless.catalog.importer import preview_items
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.scoped_store import ScopedStore
-from cadless.store import Project, ScriptVersion
+from cadless.store import Project, ScriptVersion, Store
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,61 @@ async def catalog_metadata(store: ScopedStore) -> dict[str, dict]:
     return await asyncio.to_thread(ledger_for(store).entries)
 
 
-async def authoring_units(store: ScopedStore, project: Project) -> str | None:
+async def read_catalog(store: ScopedStore | Store) -> dict[str, dict] | None:
+    """The catalog ledger's entries, or ``None``, logged, where it cannot be read."""
+    try:
+        return await catalog_metadata(store)
+    except (LedgerUnreadable, OSError, ValueError):
+        # ValueError: bytes that are not text fail before the JSON parse that
+        # turns a bad file into LedgerUnreadable.
+        logger.warning("the catalog ledger cannot be read", exc_info=True)
+        return None
+
+
+async def _line_end(store: ScopedStore | Store, project: Project) -> Project | None:
+    """The project ``project``'s line ends at: the catalog item it was copied or
+    branched from, however many times over, or the one nothing was copied or
+    branched from. ``None`` where the line breaks or loops."""
+    seen: set[int] = set()
+    while project.catalog_item_id is None:
+        if project.id in seen:
+            return None
+        seen.add(project.id)
+        source_id = project.derived_from_project_id
+        if source_id is None and project.branched_from_version_id is not None:
+            origin = await store.get_version(project.branched_from_version_id)
+            if origin is None:
+                return None
+            source_id = origin.project_id
+        if source_id is None:
+            return project
+        source = await store.get_project(source_id)
+        if source is None:
+            return None
+        project = source
+    return project
+
+
+async def holds_its_items_code(
+    store: ScopedStore | Store, project: Project, version: ScriptVersion
+) -> bool:
+    """Whether ``version``, in ``project``, holds the code of one of the versions of
+    the catalog item ``project``'s line goes back to.
+
+    What a mark leaves open: it says a version's files may be a package's, not
+    that its code is its item's; the code is what says which marked versions
+    are. False also where the line breaks, loops or reaches no item, where it
+    cannot be told.
+    """
+    end = await _line_end(store, project)
+    if end is None or end.catalog_item_id is None:
+        return False
+    return any(v.code == version.code for v in await store.list_versions(end.id))
+
+
+async def authoring_units(
+    store: ScopedStore | Store, project: Project, *, catalog: Mapping[str, dict] | None = None
+) -> str | None:
     """The unit ``project``'s scripts are written in, or ``None`` where it cannot be read.
 
     A project nothing was copied or branched from was written by the engine, in
@@ -68,38 +123,139 @@ async def authoring_units(store: ScopedStore, project: Project) -> str | None:
     copies come from, or a branch whose writes stopped between its seed and its
     origin while the origin was still written last. With no pointer to follow,
     each looks like a project nothing was copied from.
+
+    ``catalog`` is the ledger's entries where the caller has read them already.
     """
-    seen: set[int] = set()
-    while project.catalog_item_id is None:
-        if project.id in seen:
-            return None
-        seen.add(project.id)
-        source_id = project.derived_from_project_id
-        if source_id is None and project.branched_from_version_id is not None:
-            origin = await store.get_version(project.branched_from_version_id)
-            if origin is None:
-                return None
-            source_id = origin.project_id
-        if source_id is None:
-            return "mm"
-        source = await store.get_project(source_id)
-        if source is None:
-            return None
-        project = source
-    try:
-        entry = (await catalog_metadata(store)).get(project.catalog_item_id)
-    except (LedgerUnreadable, OSError, ValueError):
-        # ValueError: bytes that are not text fail before the JSON parse that
-        # turns a bad file into LedgerUnreadable.
-        logger.warning(
-            "catalog ledger unreadable; no unit for %s, so its copies show no size",
-            project.catalog_item_id,
-            exc_info=True,
-        )
+    end = await _line_end(store, project)
+    if end is None:
         return None
+    if end.catalog_item_id is None:
+        return "mm"
+    entries = catalog if catalog is not None else await read_catalog(store)
+    if entries is None:
+        return None
+    entry = entries.get(end.catalog_item_id)
     key = entry.get("domain") if isinstance(entry, dict) else None
     domain = find_domain(key) if isinstance(key, str) else None
     return domain.authoring_units if domain is not None else None
+
+
+def scale_unread(outcome: str) -> str:
+    """The refusal of a build from code whose scale is not told, with ``outcome``,
+    what was therefore not done, and what to do instead."""
+    return (
+        "This version's script cannot be built again: the unit it is written in "
+        "cannot be worked out from the catalog item, the version it came from or "
+        f"its own files. {outcome} Describe the model in the chat to build a new one."
+    )
+
+
+async def built_scale(
+    store: ScopedStore | Store,
+    project: Project,
+    version: ScriptVersion,
+    *,
+    catalog: Mapping[str, dict] | None = None,
+) -> float | None:
+    """The scale a build of ``version``'s script is made at, script unit to
+    millimetres: the scale its files were exported at, unless an earlier release
+    rewrote a copied version's at 1.0.
+
+    As recorded where it was, and only as one of the units' scales: any other would
+    build the model that many times over. Before it was recorded, every build the
+    engine made was exported at 1.0, and the loader filed a catalog item's own
+    versions at its domain's scale; a copy or a branch can hold either. A copy keeps
+    the time of each version it copies, so a copied version is followed back to the
+    one row of its source with that time, until the catalog item, whose steps are at
+    its unit's scale, or the project the version was built in. A branch's seed --
+    its first version, holding the code of the one it was branched from -- is
+    followed back to that one. ``None`` where that cannot be told: the item's unit
+    cannot be read, a copy kept no times, or the row a version was copied or
+    branched from is gone or not the only one of its time. ``catalog`` is as
+    :func:`authoring_units` takes it.
+    """
+    if (
+        version.export_scale is None
+        and await authoring_units(store, project, catalog=catalog) == "mm"
+    ):
+        return 1.0
+    seen: set[int] = set()
+    while version.export_scale is None:
+        if version.id in seen:
+            return None
+        seen.add(version.id)
+        if project.catalog_item_id is not None:
+            units = await authoring_units(store, project, catalog=catalog)
+            return None if units is None else MM_PER_UNIT.get(units)
+        versions = await store.list_versions(project.id)
+        if project.derived_from_project_id is not None:
+            # The versions a copy copied are older than it; one with none older
+            # kept no times, and cannot say which of its versions it wrote.
+            if not any(v.created_at < project.created_at for v in versions):
+                return None
+            if version.created_at >= project.created_at:
+                return 1.0
+            source = await store.get_project(project.derived_from_project_id)
+            same = (
+                []
+                if source is None
+                else [
+                    v
+                    for v in await store.list_versions(source.id)
+                    if v.created_at == version.created_at
+                ]
+            )
+            if len(same) != 1:
+                return None
+            project, version = source, same[0]
+            continue
+        seed = min((v.id for v in versions), default=None)
+        if project.branched_from_version_id is None or version.id != seed:
+            return 1.0
+        source_version = await store.get_version(project.branched_from_version_id)
+        origin = (
+            await store.get_project(source_version.project_id)
+            if source_version is not None
+            else None
+        )
+        if source_version is None or origin is None:
+            return None
+        if version.code != source_version.code:
+            # A branch stopped before its seed was written has none: its first
+            # version is a model built in it, as any other there is.
+            return 1.0
+        project, version = origin, source_version
+    return version.export_scale if version.export_scale in MM_PER_UNIT.values() else None
+
+
+async def settle_scales(store: ScopedStore | Store, projects: Iterable[Project]) -> int:
+    """Record the scale :func:`built_scale` tells for each version of ``projects``
+    that has none recorded, while the line it follows is still there: a version
+    copied or branched before scales were recorded is told by the row it came from,
+    and once that row is deleted the line no longer tells it. Returns how many were
+    recorded; one whose scale cannot be told is left unrecorded.
+
+    Nothing is recorded where the ledger cannot be read, or where neither it nor
+    the database names any item, since a record is never replaced: a line reaching
+    a catalog item would read as no unit, and on a database that names its items
+    in the ledger alone, as millimetres until a start marks them on their rows.
+    The ledger is read once, and what is found is written in one go.
+
+    For a copy an earlier rerun rewrote at 1.0 this is its line's scale rather than
+    the one its files are at.
+    """
+    catalog = await read_catalog(store)
+    if catalog is None or not (catalog or await store.catalog_item_ids()):
+        return 0
+    scales: dict[int, float] = {}
+    for project in projects:
+        for version in await store.list_versions(project.id):
+            if version.export_scale is not None:
+                continue
+            scale = await built_scale(store, project, version, catalog=catalog)
+            if scale is not None:
+                scales[version.id] = scale
+    return await store.set_version_scales(scales)
 
 
 async def is_catalog_project(store: ScopedStore, project_id: int) -> bool:

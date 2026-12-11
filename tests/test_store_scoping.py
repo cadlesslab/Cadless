@@ -369,6 +369,38 @@ def test_add_artifact_refuses_another_owners_version(two_owners, tmp_path):
         run(go())
 
 
+def test_refile_sizes_refuses_another_owners_version(two_owners):
+    from cadless.identity import Principal
+    from cadless.scoped_store import ScopedStore
+
+    s, _a, b, _ = two_owners
+    as_a = ScopedStore(s, Principal(A))
+
+    async def go():
+        before = await s.get_version(b.version_id, owner=B)
+        with pytest.raises(LookupError):
+            await as_a.refile_sizes(b.version_id, volume=1.0, bbox=(1.0, 1.0, 1.0))
+        after = await s.get_version(b.version_id, owner=B)
+        return before, after
+
+    before, after = run(go())
+    assert (after.volume, after.bbox) == (before.volume, before.bbox)
+
+
+def test_set_version_scale_refuses_another_owners_version(two_owners):
+    from cadless.identity import Principal
+    from cadless.scoped_store import ScopedStore
+
+    s, _a, b, _ = two_owners
+    as_a = ScopedStore(s, Principal(A))
+
+    async def go():
+        recorded = await as_a.set_version_scale(b.version_id, 1000.0)
+        return recorded, (await s.get_version(b.version_id, owner=B)).export_scale
+
+    assert run(go()) == (False, None)
+
+
 def test_set_current_version_refuses_another_owners_project(two_owners):
     s, _a, b, _ = two_owners
 
