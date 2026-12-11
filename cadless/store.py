@@ -1640,6 +1640,28 @@ class Store:
                 with contextlib.suppress(FileNotFoundError):
                     Path(r["path"]).unlink()
 
+    async def refile_sizes(
+        self,
+        version_id: int,
+        *,
+        volume: float | None,
+        bbox: Sequence[float] | None,
+        owner: Owner = UNSCOPED,
+    ) -> None:
+        """File ``version_id``'s volume and size, in millimetres, as a rebuild of it
+        just measured them. Raises :class:`LookupError` when this owner has no such
+        version."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE script_versions SET volume=?, bbox_json=?"
+                f" WHERE id=? AND project_id IN (SELECT id FROM projects WHERE {pred})",
+                (volume, json.dumps(list(bbox)) if bbox else None, version_id, *owner_params),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"no version {version_id} for this owner")
+            await db.commit()
+
     async def list_versions(
         self, project_id: int, *, owner: Owner = UNSCOPED
     ) -> list[ScriptVersion]:
