@@ -1027,15 +1027,17 @@ def test_a_writer_that_fails_costs_the_guide_and_keeps_the_motion(monkeypatch, t
 def test_a_motion_that_cannot_be_written_costs_the_motion_and_not_the_guide(monkeypatch, tmp_path):
     # A full disk fails part-way through a write. What is left would be filed
     # against the version as its motion, and read back as broken JSON.
-    real = Path.write_text
+    from cadless import pipeline
 
-    def full_disk(self, data, *args, **kwargs):
-        if self.name == MOTION:
-            real(self, data[: len(data) // 2], *args, **kwargs)
+    real = pipeline.write_file
+
+    def full_disk(held, name, data):
+        if name == MOTION:
+            real(held, name, data[: len(data) // 2])
             raise OSError("no space left on device")
-        return real(self, data, *args, **kwargs)
+        return real(held, name, data)
 
-    monkeypatch.setattr(Path, "write_text", full_disk)
+    monkeypatch.setattr(pipeline, "write_file", full_disk)
     result, _ = _run(FakeGen(), _sound(), monkeypatch, export_dir=tmp_path)
     monkeypatch.undo()
     assert result.guide is not None
@@ -1080,6 +1082,45 @@ def test_the_motion_carries_how_far_each_exported_part_travels(tmp_path):
     travel = _motion(tmp_path)["travel"]
     assert travel[0] == 0.0
     assert -30 + travel[1] * 90 > 10
+
+
+def test_a_motion_is_not_written_through_a_link_left_in_its_place(tmp_path):
+    export = tmp_path / "export"
+    export.mkdir()
+    target = tmp_path / "not-the-build-s.json"
+    target.write_text("untouched")
+    (export / MOTION).symlink_to(target)
+
+    Pipeline._write_motion(export, [0, 1], [[], [0.0, 0.0, 1.0]])
+
+    assert target.read_text() == "untouched"
+
+
+def test_a_motion_is_not_written_into_an_export_directory_that_is_a_link(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    export = tmp_path / "export"
+    export.symlink_to(elsewhere)
+
+    Pipeline._write_motion(export, [0, 1], [[], [0.0, 0.0, 1.0]])
+
+    assert not (elsewhere / MOTION).exists()
+
+
+def test_an_export_directory_that_is_a_link_has_nothing_swept_through_it(tmp_path):
+    from cadless import pipeline
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    for name in (MOTION, "guide_f0.png"):
+        (elsewhere / name).write_text("not the build's")
+    export = tmp_path / "export"
+    export.symlink_to(elsewhere)
+
+    pipeline._clear_assembly_motion(export)
+    pipeline._clear_guide_frames(export)
+
+    assert sorted(p.name for p in elsewhere.iterdir()) == [MOTION, "guide_f0.png"]
 
 
 def test_parts_that_cannot_be_read_cost_the_travel_and_not_the_motion(tmp_path):

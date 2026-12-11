@@ -331,7 +331,7 @@ def test_a_closure_request_past_the_cap_on_solids_is_refused(staging, monkeypatc
 
 
 def test_the_service_settles_each_leaf_child_and_the_build(staging, monkeypatch):
-    from worker import reaper
+    from cadless import reaper
 
     stops = []
     monkeypatch.setattr(reaper, "take_charge", lambda: None)

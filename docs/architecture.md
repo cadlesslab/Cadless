@@ -406,8 +406,7 @@ catalog content read-only.
 - **DO** validate untrusted model or package source at its ingress, where the
   reasons reach whoever can act on them, and run scripts through `run_code`,
   whose child runs them with `script_runtime.run_script`. **DON'T** `exec` a
-  script anywhere else, or call build123d or the worker child directly from an
-  HTTP handler.
+  script elsewhere, or call build123d or the worker child directly from a router.
 - **DO** keep HTTP validation and transport in `backend/` and geometry logic in
   `cadless/`. **DON'T** move reusable engine behavior into a router.
 - **DO** persist source alongside geometry. **DON'T** treat a baked mesh as the
@@ -463,6 +462,7 @@ catalog content read-only.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
   it holds no part of ADR-0011 rule 1, and a package import refuses to run there.
+  On Linux a holder (`cadless/_held.py`) stops what the child starts, within limits.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
   worker at once (one unless set, `0` for no cap). A `unix:` address is held to
   one whatever it says, in the one API process compose runs, and a second longer

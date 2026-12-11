@@ -210,6 +210,30 @@ def read_file(held: int, name: str, cap: int) -> bytes:
         return b"".join(_chunks(reader, name, cap))
 
 
+def write_file(held: int, name: str, data: bytes) -> None:
+    """Write ``data`` into the held directory as ``name``, a file made new for it.
+
+    Made, never opened: whatever is at ``name`` already -- a link to anywhere, a
+    file -- is refused rather than written through or into. Nothing of it is left
+    where the write fails.
+
+    Raises :class:`StagingRefused` where ``name`` is there already, and ``OSError``
+    where it cannot be written.
+    """
+    try:
+        written = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=held
+        )
+    except FileExistsError:
+        raise StagingRefused(f"{name} is there already") from None
+    try:
+        with open(written, "wb") as writer:
+            writer.write(data)
+    except BaseException:
+        os.unlink(name, dir_fd=held)
+        raise
+
+
 def _reading(source: int) -> BinaryIO:
     """``source`` as a file to read, closed where it cannot be one -- a directory."""
     try:
@@ -337,9 +361,10 @@ def take_run(
     return frozenset(kept)
 
 
-def check_run(directory: Path, *, cap: int, max_files: int, max_bytes: int) -> None:
+def check_run(directory: Path, *, cap: int, max_files: int, max_bytes: int) -> list[str]:
     """Refuse what a build left in ``directory`` where :func:`take_run` would refuse
-    it before copying anything.
+    it before copying anything, and return the names of the build's files those
+    checks passed.
 
     For a build that wrote straight into the directory its files are filed from,
     with no staging between: held to the checks a build's files are taken by, so
@@ -352,6 +377,7 @@ def check_run(directory: Path, *, cap: int, max_files: int, max_bytes: int) -> N
         _check_files(held, names, cap, max_bytes)
     finally:
         os.close(held)
+    return names
 
 
 def _listed(

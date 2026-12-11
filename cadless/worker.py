@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import os
 import re
 import signal
@@ -25,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from cadless import _held, reaper
 from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
@@ -48,6 +50,8 @@ from cadless.staging import (
     remove_written_since,
     take_run,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -73,8 +77,9 @@ class ExecResult:
     timed_out: bool = False
     # No result came back, for a reason that is not the script's: no worker slot
     # came free in time, the worker could not be reached, a gateway answered in
-    # its place, or what came back was not a result. Changing the code cannot
-    # help, so it is never repaired.
+    # its place, what came back was not a result, or, run locally, its holder
+    # could hold or start nothing. Changing the code cannot help, so it is
+    # never repaired.
     unavailable: bool = False
     # Set with ``unavailable`` where the build waited all it may for a worker
     # busy with other builds: no slot came free, or the worker kept answering
@@ -480,28 +485,43 @@ def run_code(
             tmp=tmp,
             config=cfg,
         )
-        if ran.ok and real is not None:
-            ran = _held_as_taken(ran, real, cfg)
+        if ran.ok:
+            ran = _held_as_taken(ran, export_dir, real, cfg)
         if not ran.ok:
             remove_written_since(export_dir, before)
         return _held_to_its_order(ran, check)
 
 
-def _held_as_taken(result: ExecResult, export_dir: Path, cfg: Settings) -> ExecResult:
-    """``result``, or the refusal :func:`_taken` gives a delegated build, where what a
-    build run in this process left in ``export_dir`` is what staging would refuse.
+def _held_as_taken(
+    result: ExecResult, export_dir: str | None, real: Path | None, cfg: Settings
+) -> ExecResult:
+    """``result`` as :func:`_taken` would hand on a delegated build's, of a build that
+    ran in this process into ``export_dir``, which resolves to ``real``.
 
     Run in this process -- the API's with no worker, or a worker's own -- the build
     writes straight into the directory its files are filed from, with no staging
     between to refuse what it left: held to the checks staging makes of a
     delegated build's files, it fails here, in the same words, and its files are
-    removed.
+    removed. A reported path is kept only where it names one of the files those
+    checks passed, directly in the export directory as the caller named it or as
+    it resolves; every other path is dropped, a run with no directory keeping
+    none, since whatever it names is not the build's to hand on.
     """
+    if real is None:
+        return replace(result, **dict.fromkeys(_FILE_FIELDS))
     try:
-        check_run(export_dir, **_run_caps(cfg))
+        names = set(check_run(real, **_run_caps(cfg)))
     except StagingRefused as refused:
         return ExecResult(ok=False, error=f"the build's files were refused: {refused}")
-    return result
+    named = {Path(export_dir), real}
+
+    def kept(reported: str | None) -> str | None:
+        if reported is None:
+            return None
+        path = Path(reported)
+        return reported if path.parent in named and path.name in names else None
+
+    return replace(result, **{field: kept(getattr(result, field)) for field in _FILE_FIELDS})
 
 
 def measure_solids(
@@ -858,6 +878,18 @@ def _build_leaf(
             return f"its solid cannot be sent with the closure: {refused}", False
 
 
+#: Whether a build's child runs held by :mod:`cadless._held`, which stops all it
+#: starts: Linux's, where a process can hold what its descendants orphan.
+_HOLDS = sys.platform == "linux"
+
+#: How long past a build's clock the holder is given to end: its own clock ends
+#: the build, stopping what it started takes up to the reaper's grace, and the
+#: rest is for its own start and the child's kill on a loaded host. Past this
+#: the holder is taken to be stuck and is killed, which is what a clock of the
+#: child's own would do to the child.
+_HELD_SLACK_SECS = reaper.GRACE + 20.0
+
+
 def _run_child(
     args: list[str],
     *,
@@ -899,6 +931,16 @@ def _run_child(
     # that fits it exactly.
     file_bytes = None if config is None else config.worker_file_max_bytes + 1
     preexec = _limit_resources(cpu, file_bytes) if os.name == "posix" else None
+    timeout = wall
+    if _HOLDS:
+        # Run through a process that holds what the build starts and keeps its
+        # clock, since a kill from here would end that process and leave what
+        # the build detached running. This clock is only for one that cannot.
+        cmd = [sys.executable, "-m", "cadless._held", str(wall), *cmd]
+        timeout = wall + _HELD_SLACK_SECS
+    ran_out = ExecResult(
+        ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
+    )
     try:
         proc = subprocess.run(
             cmd,
@@ -907,13 +949,26 @@ def _run_child(
             # The kernel's own C code writes to these pipes too, past Python's
             # encoding, so a byte that is not UTF-8 is replaced rather than raised.
             errors="replace",
-            timeout=wall,
+            timeout=timeout,
             preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
             env=_child_environment(None if config is None else config.worker_run_max_bytes),
         )
     except subprocess.TimeoutExpired:
+        return ran_out
+    if _HOLDS and proc.returncode == _held.RAN_OUT:
+        return ran_out
+    if _HOLDS and proc.returncode in (_held.SHORT, _held.UNHELD):
+        # Its reason goes to the log alone: it can name this host's paths.
+        logger.warning("a build's holder ended with %d: %s", proc.returncode, proc.stderr[-500:])
+        if proc.returncode == _held.UNHELD:
+            # Nothing was started, and no script could change that.
+            return ExecResult(
+                ok=False,
+                unavailable=True,
+                error="a build could not be started under its holder on this host",
+            )
         return ExecResult(
-            ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
+            ok=False, error="what the build started could not all be held to it and stopped"
         )
 
     payload = _parse_payload(proc.stdout)

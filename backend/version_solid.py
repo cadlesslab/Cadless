@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -34,6 +35,7 @@ from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
 from cadless.solid_store import SolidRefused, SolidStore
+from cadless.staging import StagingRefused, hold, read_file
 
 logger = logging.getLogger(__name__)
 
@@ -152,10 +154,16 @@ def _laid_out(alone: Path) -> tuple[list[dict], list[Path]]:
     or where the solids set apart are not each solid it places, once: a build
     stored with a part missing, or with one nothing places, is not the build.
     """
-    with (alone / KIT_FILE).open("rb") as fh:
-        data = fh.read(MAX_LAYOUT_BYTES + 1)
-    if len(data) > MAX_LAYOUT_BYTES:
-        raise SolidRefused(f"the build's layout is past {MAX_LAYOUT_BYTES} bytes")
+    # Read as a build's files are taken, since, set apart by name, it is still
+    # whatever the build left under that name.
+    try:
+        held = hold(alone)
+        try:
+            data = read_file(held, KIT_FILE, MAX_LAYOUT_BYTES)
+        finally:
+            os.close(held)
+    except StagingRefused as refused:
+        raise SolidRefused(f"the build's layout was refused: {refused}") from None
     try:
         sent = json.loads(data)
     except ValueError as error:

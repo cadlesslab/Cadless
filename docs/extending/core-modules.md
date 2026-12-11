@@ -207,7 +207,9 @@ for itself.
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
 
-- empty → run locally as `python -m cadless._worker_child` in a subprocess;
+- empty → run locally as `python -m cadless._worker_child` in a subprocess —
+  on Linux under `python -m cadless._held`, which stops what the build
+  started once it ends, within the limits [pipeline.md](../pipeline.md#execution) lists;
 - set → POST the job to `<worker_url>/run` and let the worker container run it;
   a `unix:<path>` address is reached over that socket.
 
@@ -393,6 +395,9 @@ recorded. So a new kind is picked up from
 disk on all of them, and an artifact is no longer generated and then dropped at
 the process boundary when `ExecResult` is missing its field. Declare the field
 anyway: it is what a caller holding a result rather than a directory reads.
+A path a build reports is kept only where it names a file of the build's that
+passed the checks on its files, directly in its export directory, on either
+path; any other reads `None`.
 Both routes read each file through the held directory, as staging takes a
 worker's (`staging.copy_file`), so a link a build left is refused rather than
 filed as what it points at.

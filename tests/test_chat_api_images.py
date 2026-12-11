@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -643,6 +644,71 @@ def test_a_tool_result_s_files_are_taken_only_from_the_turn_s_staging(store, tmp
         return await store.list_artifacts(vid)
 
     assert asyncio.run(go()) == []
+
+
+def _filed(store, staging: Path, thumbnail: Path) -> list:
+    """What a turn files of a tool result whose thumbnail is ``thumbnail``."""
+
+    async def go():
+        await store.init()
+        p = await store.create_project("P")
+        payload = {"ok": True, "code": "result = 1", "thumbnail": str(thumbnail)}
+        vid = await chat._persist_tool_version(
+            store, p.id, "x", payload, staging=staging, solid_tasks=SolidTasks(store)
+        )
+        return await store.list_artifacts(vid)
+
+    return asyncio.run(go())
+
+
+def _built(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "model.glb").write_bytes(b"glTF")
+    return directory / "model.glb"
+
+
+def test_a_tool_result_s_files_are_taken_from_a_candidate_s_directory_in_the_staging(
+    store, tmp_path
+):
+    # Named as the race names one, so the two spellings cannot drift apart.
+    from cadless.pipeline import _candidate_dir
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    assert _filed(store, staging, _built(Path(_candidate_dir(str(staging), 3)))) != []
+
+
+@pytest.mark.parametrize("name", ["elsewhere", "0", "candidate-00", "candidate-x", "candidate-"])
+def test_a_tool_result_s_files_are_not_taken_from_another_directory_inside_the_staging(
+    store, tmp_path, name
+):
+    # Only the directories the turn's builds are handed write there.
+    staging = tmp_path / "staging"
+
+    assert _filed(store, staging, _built(staging / name)) == []
+
+
+def test_a_tool_result_s_files_are_not_taken_from_a_candidate_s_directory_that_is_a_link(
+    store, tmp_path
+):
+    staging = tmp_path / "staging"
+    built = _built(staging / "elsewhere")
+    (staging / "candidate-0").symlink_to(built.parent)
+
+    assert _filed(store, staging, staging / "candidate-0" / "model.glb") == []
+
+
+@pytest.mark.parametrize("below", ["", "candidate-0"])
+def test_a_tool_result_s_files_are_not_taken_from_a_staging_directory_that_is_a_link(
+    store, tmp_path, below
+):
+    elsewhere = tmp_path / "elsewhere"
+    _built(elsewhere / below)
+    staging = tmp_path / "staging"
+    staging.symlink_to(elsewhere)
+
+    assert _filed(store, staging, staging / below / "model.glb") == []
 
 
 class _WantingPartsPipeline(StubPipeline):

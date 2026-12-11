@@ -809,3 +809,41 @@ def test_a_directory_under_a_file_s_name_is_refused_with_nothing_left_open(tmp_p
         os.close(held)
 
     assert after == before
+
+
+def _written(directory, name, data):
+    held = staging.hold(directory)
+    try:
+        staging.write_file(held, name, data)
+    finally:
+        os.close(held)
+
+
+def test_a_file_written_into_a_held_directory_holds_what_was_written(tmp_path):
+    _written(tmp_path, "assembly.json", b"{}")
+
+    assert (tmp_path / "assembly.json").read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("left", ["link", "file"])
+def test_a_name_already_taken_is_refused_rather_than_written_through_or_into(tmp_path, left):
+    target = tmp_path / "target"
+    target.write_bytes(b"untouched")
+    export = tmp_path / "export"
+    export.mkdir()
+    if left == "link":
+        (export / "assembly.json").symlink_to(target)
+    else:
+        (export / "assembly.json").write_bytes(b"untouched")
+
+    with pytest.raises(StagingRefused):
+        _written(export, "assembly.json", b"written")
+
+    assert (export / "assembly.json").read_bytes() == b"untouched"
+
+
+def test_a_write_that_fails_leaves_nothing_under_its_name(tmp_path):
+    with pytest.raises(TypeError):
+        _written(tmp_path, "assembly.json", object())
+
+    assert not os.path.lexists(tmp_path / "assembly.json")

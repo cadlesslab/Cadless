@@ -11,7 +11,7 @@ from build123d import Box, Location, Pos
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from cadless import closure, solid_store, worker
+from cadless import closure, reaper, solid_store, worker
 from cadless.assembly_tree import bake
 from cadless.closure import ClosureRefused, Leaf, Members, Placement, build_closure, resolve
 from cadless.config import Settings
@@ -21,7 +21,7 @@ from cadless.solid_store import LEVELS, Measured, SolidStore, Stored
 from cadless.store import Store
 from tests.live_server import LiveServer
 from tests.measuring import measures
-from worker import reaper, service
+from worker import service
 
 #: A leaf: a box as wide as its one param.
 BOX = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(params['w'], 1, 1)\n"
