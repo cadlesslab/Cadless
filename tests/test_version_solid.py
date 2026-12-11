@@ -408,7 +408,7 @@ def _holds(store, version_id):
     return root is not None and asyncio.run(store.node_holders(root)) == [f"version:{version_id}"]
 
 
-def _built(intent, export_dir, on_progress=None, prior_code=None):
+def _built(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
     (Path(export_dir) / "model.glb").write_bytes(b"glTF")
     (Path(export_dir) / "solid.brep").write_bytes(b"brep")
     return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
@@ -447,7 +447,7 @@ def test_a_generation_is_done_while_its_solid_is_still_being_stored(
 def test_a_generated_version_s_turn_is_settled_before_its_solid_is_kept(
     client, store, solids, monkeypatch
 ):
-    def built(intent, export_dir, on_progress=None, prior_code=None):
+    def built(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
         (Path(export_dir) / "solid.brep").write_bytes(b"brep")
         return GenerationResult(ok=True, intent=intent, code=CODE, volume=10.0, attempts=[])
 

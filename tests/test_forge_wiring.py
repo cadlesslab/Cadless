@@ -49,6 +49,7 @@ class RacePipeline:
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         self.run_calls.append((intent, prior_code))
         self.run_assemblies.append(assembly)

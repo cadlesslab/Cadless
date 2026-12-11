@@ -154,6 +154,26 @@ async def _settle_copies(store: Store) -> None:
         )
 
 
+async def _settle_scales(store: Store) -> None:
+    """Record the scale of each version written before scales were recorded, while
+    the line it is told by is there to follow.
+
+    After the copies are settled, which copies the ledger's item mapping onto the
+    rows, and before the catalog autoload, which may replace the rows a line names.
+    Logged and never raised: a scale left unrecorded costs the edit that needs it,
+    not the service.
+    """
+    from backend.catalog_state import settle_scales
+
+    try:
+        recorded = await settle_scales(store, await store.list_projects())
+    except Exception:  # left unrecorded, as every one was before
+        logger.exception("could not record the scale of the versions earlier releases wrote")
+        return
+    if recorded:
+        logger.info("recorded the scale %d version(s) are built at", recorded)
+
+
 async def _remove_import_leftovers() -> None:
     """Delete what imports cut short by an earlier process left in their staging.
 
@@ -348,6 +368,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         if settings.settle_interrupted_on_start:
             await _settle_interrupted(store, before=started)
         await _settle_copies(store)
+        await _settle_scales(store)
         await _report_orphans(store)
         await _remove_import_leftovers()
         await _sweep_solid_store()

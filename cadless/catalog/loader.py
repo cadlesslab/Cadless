@@ -329,6 +329,9 @@ async def load_house(
                 parameters=extract_params(code),
                 parent_version_id=parent,
                 parts=_part_record(step.parts),
+                # Its files were made at its domain's scale, which an edit of a
+                # copy of it is built at again.
+                export_scale=_mm_per_unit(manifest),
             )
             for kind, keys in step.artifact_parts().items():
                 copied = await asyncio.to_thread(
