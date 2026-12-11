@@ -436,9 +436,9 @@ catalog content read-only.
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build
   writes, only plain files with one link, and within the caps on one file and on
-  a run; anything else fails the build, and a path the reply names that was not
-  taken is dropped. On either path a failed build leaves only a closure's
-  leaves. The catalog mount is separate and read-only at runtime.
+  a run; anything else fails the build, in-process too, and a path the reply
+  names not taken is dropped. On either path a failed build leaves only a
+  closure's leaves. The catalog mount is separate and read-only at runtime.
 - The worker service runs one build at a time and, as a child subreaper, kills
   every process a build started before it answers, so nothing a build left
   running writes staging after its files are taken. Runs are kept apart by that

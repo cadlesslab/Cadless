@@ -478,8 +478,16 @@ def slice_mesh(
     binary = find_slicer()
     if binary is None:
         return SliceOutcome(False, INSTALL_HINT, missing=True)
-    if not os.path.exists(mesh_path):
+    try:
+        open_plain(mesh_path).close()
+    except FileNotFoundError:
         return SliceOutcome(False, "The model file to print is missing from disk.")
+    except ValueError:
+        # Never handed to the slicer: it would read through a link, and wait on
+        # a pipe until ``timeout``.
+        return SliceOutcome(False, "The model file to print is not a plain file.")
+    except OSError:
+        return SliceOutcome(False, "The model file to print could not be opened.")
 
     part_path = out_path + PART_SUFFIX
     _discard_part(part_path)

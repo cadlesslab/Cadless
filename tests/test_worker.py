@@ -16,6 +16,7 @@ import pytest
 from cadless import worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
+from cadless.staging import StagingRefused, take_run
 from cadless.worker import run_code
 from tests.measuring import measures
 
@@ -2428,3 +2429,87 @@ def test_a_face_the_mesher_leaves_bare_fails_the_run_naming_the_part(
     assert payload["error"].startswith("post-process: ")
     assert "board: the mesher left a face of it without a mesh" in payload["error"]
     assert list((tmp_path / "out").iterdir()) == []
+
+
+def _plant(directory: Path, make: str, secret: Path) -> None:
+    made = directory / "model.stl"
+    if make == "pipe":
+        os.mkfifo(made)
+    else:
+        made.symlink_to(secret)
+
+
+@pytest.mark.parametrize("make", ["link", "pipe"])
+def test_a_local_build_leaving_what_staging_refuses_is_refused_as_a_worker_s_is(
+    tmp_path, monkeypatch, make, not_waited_on
+):
+    # Run here, a build writes straight into the directory its files are filed
+    # from, with no staging between.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("not the build's")
+    export = tmp_path / "export"
+    export.mkdir()
+
+    def child(argv, **kwargs):
+        _plant(Path(argv[1]), make, secret)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    cfg = Settings(worker_url="")
+    with not_waited_on():
+        res = run_code("result = 1", export_dir=str(export), config=cfg)
+    staged = tmp_path / "run"
+    staged.mkdir()
+    _plant(staged, make, secret)
+    with pytest.raises(StagingRefused) as as_a_worker_s:
+        take_run(
+            staged,
+            tmp_path / "taken",
+            cap=cfg.worker_file_max_bytes,
+            max_files=worker._MOST_FILES,
+            max_bytes=cfg.worker_run_max_bytes,
+            solid_cap=cfg.worker_measure_max_bytes,
+        )
+
+    assert (res.ok, res.error) == (False, f"the build's files were refused: {as_a_worker_s.value}")
+    assert not os.path.lexists(export / "model.stl")
+
+
+def test_a_local_build_into_a_directory_named_through_a_link_is_kept(tmp_path, monkeypatch):
+    # A caller may name its export directory through a link: that is not a link
+    # the build left.
+    real = tmp_path / "real"
+    real.mkdir()
+    named = tmp_path / "named"
+    named.symlink_to(real)
+
+    def child(argv, **kwargs):
+        (Path(argv[1]) / "model.stl").write_bytes(b"solid")
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    res = run_code("result = 1", export_dir=str(named), config=Settings(worker_url=""))
+
+    assert (res.ok, res.error) == (True, None)
+    assert (real / "model.stl").read_bytes() == b"solid"
+
+
+def test_a_local_build_past_the_run_s_byte_cap_is_refused_at_that_cap(tmp_path, monkeypatch):
+    # Each file within its own cap, the two past the run's: held to the run's cap,
+    # not the file's.
+    export = tmp_path / "export"
+    export.mkdir()
+
+    def child(argv, **kwargs):
+        for name in ("model.stl", "model.glb"):
+            (Path(argv[1]) / name).write_bytes(b"x" * 3000)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    cfg = Settings(worker_url="", worker_file_max_bytes=4096, worker_run_max_bytes=5000)
+    res = run_code("result = 1", export_dir=str(export), config=cfg)
+
+    assert (res.ok, res.error) == (
+        False,
+        "the build's files were refused: the build left 6000 bytes, past the cap of 5000",
+    )

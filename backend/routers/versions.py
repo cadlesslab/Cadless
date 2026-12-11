@@ -386,8 +386,7 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                     continue
                 # Refreshed in place, as before -- re-running is for getting the
                 # files rebuilt, not only for filling in a kind that was missing.
-                target = dest / paths[0].name
-                shutil.copy(paths[0], target)
+                target = await run_in_threadpool(artifact_io.refile, paths[0], dest)
                 if kind not in existing:
                     await store.add_artifact(version_id, kind, str(target))
             written = {kind: str(dest / paths[0].name) for kind, paths in rebuilt.items() if paths}

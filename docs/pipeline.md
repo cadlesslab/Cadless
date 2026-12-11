@@ -213,7 +213,10 @@ it answers, however the process detached. A worker that could not stop
 everything exits at once, answering nothing, so its container is started afresh
 and what the build left ends with it. The in-process path above runs the child as a subprocess of the
 API, in its container and with the whole data directory, so it does not hold
-[ADR-0011](./adr/0011-item-store-trust.md) rule 1.
+[ADR-0011](./adr/0011-item-store-trust.md) rule 1. What such a build leaves is
+held, once it ends, to the checks staging makes of a worker's files before
+taking any, and refused in the same words; its files are then filed without
+following a link.
 
 **Measured again** (`measure_solids` → `POST /measure`). The seam through which a
 verdict that is to be stored is measured from its solids rather than taken from
