@@ -156,8 +156,21 @@ class FakeRebuild:
         for name, blob in files.items():
             (Path(export_dir) / name).write_bytes(blob)
         parts = [{"index": i, "name": name} for i, name in enumerate(self.parts or ())]
-        res = ExecResult(ok=True, volume=self.volume, bbox=self.bbox, parts=parts or None)
+        res = ExecResult(
+            ok=True,
+            volume=self.volume,
+            bbox=self.bbox,
+            parts=parts or None,
+            toolchain=self.toolchain_for(code),
+        )
         return Rebuild(res, True, None, None, None)
+
+    @staticmethod
+    def toolchain_for(code: str) -> str | None:
+        """The toolchain this stand-in names for ``code``: the worker service's own."""
+        from worker.service import _toolchain  # noqa: PLC0415 - as above
+
+        return _toolchain(code)
 
     @staticmethod
     def bytes_for(code: str, kind: str) -> bytes:

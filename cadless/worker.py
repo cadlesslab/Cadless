@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -25,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL
+from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL, _processors
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
@@ -36,6 +37,7 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
+from cadless.item_key import is_toolchain
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import (
     StagingRefused,
@@ -131,6 +133,11 @@ class ExecResult:
     # rather than by a path, so nothing here moves it. Read as the worker sent
     # it; the store holds each level to what it stores.
     levels: list[dict] | None = None
+    # A build on the worker only: the toolchain the worker built it on, as
+    # ``cadless.item_key.toolchain_identity`` names it there, for a caller that
+    # keys what was built. ``None`` from a worker that does not say, or says it
+    # in another form than the key library writes, and from a build run here.
+    toolchain: str | None = None
 
 
 def _repair_context_from_payload(
@@ -159,6 +166,7 @@ def _read_result(
     *,
     leaves: bool = False,
     levels: bool = True,
+    toolchain: bool = False,
 ) -> ExecResult:
     """The result a child printed or the worker service sent, every field checked.
 
@@ -175,7 +183,9 @@ def _read_result(
     ``leaves`` reads what a closure's build says of its leaves, for the reply
     to a closure alone: a ``solids`` list any other build sends is not read.
     ``levels`` reads the coarser meshes a measurement says it wrote; a reply to
-    any other route is not read for them.
+    any other route is not read for them. ``toolchain`` reads the toolchain a
+    build's worker says it ran on, for the reply to a build alone, and only in
+    the form the key library writes: text in any other is read as ``None``.
     """
     if payload.get("ok") is not True:
         return ExecResult(
@@ -208,6 +218,7 @@ def _read_result(
         assembly_step_path=_text(payload.get("assembly_step_path")),
         solids=_leaves_reported(payload.get("solids")) if leaves else None,
         levels=_records(payload.get("levels")) if levels else None,
+        toolchain=named if toolchain and is_toolchain(named := payload.get("toolchain")) else None,
     )
 
 
@@ -269,6 +280,18 @@ def _flag(value: object) -> bool | None:
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _cpu_secs(wall: float) -> int:
+    """The CPU limit for a child on the clock ``wall``: the clock and a second, on each processor.
+
+    The clock is what a child is held to, and the CPU limit only the backstop
+    behind it, so the clock has to be reached first. A child's CPU time counts
+    every thread it runs, and one running on each processor it is given spends
+    it that many times faster than the clock runs: held to the clock and a
+    second, as if it ran one thread, such a child ended on the CPU limit first.
+    """
+    return max(1, math.ceil((wall + 1) * _processors()))
 
 
 def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
@@ -853,7 +876,7 @@ def _run_child(
     after is already on the disk. ``memory_limited`` says the child holds itself
     to a memory limit, which changes what a signal that ended it says.
     """
-    cpu = max(1, int(wall) + 1)  # CPU limit slightly above wall-clock
+    cpu = _cpu_secs(wall)
     cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
     if check is not None:
         # A file rather than an argument: a request grows with the number of
@@ -1400,6 +1423,7 @@ def _exchanged(
         _repair_context_from_payload(rc, "last_traceback") if isinstance(rc, dict) else None,
         leaves=route == "/items",
         levels=route == "/measure",
+        toolchain=route == "/run",
     )
     return result, True
 

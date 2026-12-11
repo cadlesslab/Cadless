@@ -44,7 +44,7 @@ import numpy as np
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
-from cadless.worker import _limit_resources, ended_on_signal
+from cadless.worker import _cpu_secs, _limit_resources, ended_on_signal
 
 #: Names the binary goes by. Debian ships ``prusa-slicer``; the upstream builds
 #: and the macOS bundle use the capitalised form.
@@ -507,11 +507,11 @@ def slice_mesh(
             text=True,
             timeout=timeout,
             check=False,
-            # The mesh is untrusted input to a large C++ parser. A wall-clock
-            # timeout alone does not stop it burning a core, or filling the disk
-            # in the time it has: it runs under a CPU and a file-size limit, the
-            # latter at the slicer's own cap.
-            preexec_fn=_limit_resources(int(timeout), file_bytes=cap + 1),  # noqa: PLW1509
+            # The mesh is untrusted input to a large C++ parser. The clock ends
+            # it, and a CPU limit past what it can spend in that time backs the
+            # clock; a file-size limit at the slicer's own cap stops it filling
+            # the disk in the time it has.
+            preexec_fn=_limit_resources(_cpu_secs(timeout), file_bytes=cap + 1),  # noqa: PLW1509
         )
     except subprocess.TimeoutExpired:
         _discard_part(part_path)
