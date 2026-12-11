@@ -22,7 +22,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.catalog_state import COPY_REFUSAL, built_scale, is_unverified_copy, ledger_for
+from backend.catalog_state import (
+    COPY_REFUSAL,
+    authoring_units,
+    built_scale,
+    is_unverified_copy,
+    ledger_for,
+)
 from backend.routers import chat as chat_routes
 from backend.routers import printing as printing_routes
 from cadless import user_settings
@@ -638,6 +644,149 @@ def _rerun_measures(monkeypatch, bbox: tuple[float, float, float]) -> list[float
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     return scales
+
+
+def _a_copy_that_kept_no_times_of_a_metres_item(
+    store: Store, *, serving: bool = True, copied_serving: bool = True, second: str | None = None
+) -> tuple[int, int]:
+    """A copy of an item written in metres, made before copies kept their versions'
+    times: the version it copied, holding the item's code, and a 30 by 30 by 10 mm
+    cube built in it since, serving its STL where ``serving``. Both are marked.
+
+    The copied version serves the item's files where ``copied_serving``. Where
+    ``second`` is given, the item has a second version holding that code, and the
+    copied version holds it, serving nothing."""
+    _written_in(store, "old-kit", "house")
+    _received("old-kit")
+
+    async def go():
+        item = await _item(store, "old-kit")
+        if second is not None:
+            await store.add_version(item, "s2", second, ok=True)
+        copy = await store.create_project("old-kit (copy)")
+        if copied_serving and second is None:
+            copied = await _version(store, copy.id)
+        else:
+            code = second if second is not None else "result = 1\n"
+            copied = await store.add_version(
+                copy.id, "s1", code, ok=True, volume=5.0, bbox=(1.0, 2.0, 3.0)
+            )
+        cube = await store.add_version(
+            copy.id, "a cube", "result = cube(30, 30, 10)\n", ok=True, bbox=(30.0, 30.0, 10.0)
+        )
+        return item, copy.id, copied.id, cube.id
+
+    item, copy, copied, cube = run(go())
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (item, copy))
+    con.commit()
+    con.close()
+    _as_an_earlier_release_left(store, copy)
+    _settle(store)
+    if serving:
+        _serving(store, cube, ("model.stl", _stl(30.0, 30.0, 10.0)))
+    assert _marks(store, copy) == [True, True]
+    return copied, cube
+
+
+def test_a_model_built_in_a_marked_copy_is_not_rerun_at_its_item_s_unit(store, monkeypatch):
+    """The mark says the files may be a package's, not that the code is the item's."""
+    _, cube = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    scales = _rerun_measures(monkeypatch, (30.0, 30.0, 10.0))
+
+    with _client(store) as client:
+        client.post(f"/versions/{cube}/rerun")
+        payload = client.get(f"/versions/{cube}").json()
+
+    assert scales[-1] == 1.0
+    assert payload["bbox"] == pytest.approx([30.0, 30.0, 10.0])
+
+
+def test_a_model_built_in_a_marked_copy_serving_no_files_is_rerun_at_1(store, monkeypatch):
+    """Its code is not its item's, so it is read as any version is, and one serving
+    no files is built at 1.0."""
+    _, cube = _a_copy_that_kept_no_times_of_a_metres_item(store, serving=False)
+    scales = _rerun_measures(monkeypatch, (30.0, 30.0, 10.0))
+
+    with _client(store) as client:
+        client.post(f"/versions/{cube}/rerun")
+
+    assert scales == [1.0]
+
+
+@pytest.mark.parametrize(("which", "why"), [("copied", "item gone"), ("cube", "ledger unreadable")])
+def test_a_marked_version_whose_item_s_unit_cannot_be_read_is_not_run_again(
+    store, monkeypatch, which, why
+):
+    """Whatever code it holds: where the unit cannot be read the line may no longer
+    reach the item, and then nothing tells whose code the version holds."""
+    copied, cube = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    vid = copied if which == "copied" else cube
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        if why == "item gone":
+            copy = run(store.get_project(run(store.get_version(vid)).project_id))
+            run(store.delete_project(copy.derived_from_project_id))
+        else:
+            ledger_for(store).path.write_text("{not json")
+        refused = client.post(f"/versions/{vid}/rerun")
+
+    assert refused.status_code == 409
+    assert scales == []
+    assert run(store.get_version(vid)).unverified_copy is True
+
+
+@pytest.mark.parametrize(
+    "copy", ["of its first version", "of its second version"], ids=["first", "second"]
+)
+def test_a_marked_copy_of_its_item_s_code_serving_no_files_is_rerun_at_its_item_s_unit(
+    store, monkeypatch, copy
+):
+    """With no file to show a scale, the code says it: any of the item's versions'
+    is written in the item's unit."""
+    second = "result = 2\n" if copy == "of its second version" else None
+    copied, _ = _a_copy_that_kept_no_times_of_a_metres_item(
+        store, copied_serving=False, second=second
+    )
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        assert client.post(f"/versions/{copied}/rerun").status_code == 200
+
+    assert scales == [1000.0]
+
+
+def test_a_project_nothing_was_copied_or_branched_from_is_written_in_millimetres(store):
+    own = run(store.create_project("own"))
+
+    assert run(authoring_units(store, own)) == "mm"
+
+
+def test_a_line_that_comes_back_on_itself_has_no_unit_to_read(store):
+    """Followed round and round it reaches no item, and nothing says it began as
+    the engine's own."""
+    first, second = run(store.create_project("first")), run(store.create_project("second"))
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (second.id, first.id))
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (first.id, second.id))
+    con.commit()
+    con.close()
+
+    assert run(authoring_units(store, run(store.get_project(first.id)))) is None
+
+
+def test_a_marked_copy_of_its_item_s_code_is_rerun_at_its_item_s_unit(store, monkeypatch):
+    """With no times kept there is no line to read its scale by, and its files are a
+    package's: the code it holds is what says the item's unit is its own."""
+    copied, _ = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        answered = client.post(f"/versions/{copied}/rerun")
+
+    assert answered.status_code == 200
+    assert scales == [1000.0]
 
 
 def test_a_rerun_of_an_unmarked_copy_written_in_metres_is_built_at_the_catalog_s_size(

@@ -151,23 +151,26 @@ From backend 2.1.0:
   and 2.1.0 the worker.
 
 ### Importing a package rebuilds it
-An import runs every step of a package again on the build worker and keeps only
-what that rebuild writes and measures ([Importing packages](#importing-packages)).
-An engine with no `CADLESS_WORKER_URL` refuses imports, and a package past the
-import's limits is refused where it used to be imported. An item imported by an
-earlier release is an unverified preview until it is removed and its package
-imported again: the catalog marks it, the viewer draws it from
-`/versions/{id}/preview` after a format check, and nothing downloads, prints,
-copies or branches it, or reports its size. A copy or branch an earlier release
-made of one is a preview the same way, version by version, and so is one whose
-original was already gone at the first start of this release, since nothing is
-left to say it was not one. Each version stays one until it is run again
-(`POST /versions/{id}/rerun`), which rebuilds it at the scale its script was
-built at, as any version (below), or where that cannot be worked out in the
-unit its catalog item was written in, and is refused where its item's unit
-cannot be read: for good once that item is removed, imported again or
-reloaded, once a copy between it and the item is deleted, or where it was
-already gone.
+An import runs every step of a package again on the build worker and keeps
+only what that rebuild writes and measures ([Importing
+packages](#importing-packages)). An engine with no `CADLESS_WORKER_URL`
+refuses imports, and a package past the import's limits is refused where it
+used to be imported. An item imported by an earlier release is an unverified
+preview until it is removed and its package imported again: the catalog marks
+it, the viewer draws it from `/versions/{id}/preview` after a format check,
+and nothing downloads, prints, copies or branches it, or reports its size. A
+copy or branch an earlier release made of one is a preview the same way,
+version by version, and so is one whose original was already gone at the first
+start of this release, since nothing is left to say it was not one. Each
+version stays one until it is run again (`POST /versions/{id}/rerun`), which
+rebuilds it at the scale its script was built at, as any version (below).
+Where that cannot be worked out, one holding the code of one of its catalog
+item's versions is rebuilt in the unit that item was written in; one holding
+other code -- a model built since in a copy that kept no times, marked with
+the rest -- goes by its files, as any other version does. A marked version is
+refused where its item's unit cannot be read: for good once that item is
+removed, imported again or reloaded, once a copy between it and the item is
+deleted, or where it was already gone.
 Building it again makes a new version, which is the engine's own, and leaves
 the marked one as it is. The first start logs how many it marked. Where that
 is every copy of every item, bundled ones included, the received catalog could

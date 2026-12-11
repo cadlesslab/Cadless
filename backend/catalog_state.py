@@ -63,6 +63,47 @@ async def read_catalog(store: ScopedStore | Store) -> dict[str, dict] | None:
         return None
 
 
+async def _line_end(store: ScopedStore | Store, project: Project) -> Project | None:
+    """The project ``project``'s line ends at: the catalog item it was copied or
+    branched from, however many times over, or the one nothing was copied or
+    branched from. ``None`` where the line breaks or loops."""
+    seen: set[int] = set()
+    while project.catalog_item_id is None:
+        if project.id in seen:
+            return None
+        seen.add(project.id)
+        source_id = project.derived_from_project_id
+        if source_id is None and project.branched_from_version_id is not None:
+            origin = await store.get_version(project.branched_from_version_id)
+            if origin is None:
+                return None
+            source_id = origin.project_id
+        if source_id is None:
+            return project
+        source = await store.get_project(source_id)
+        if source is None:
+            return None
+        project = source
+    return project
+
+
+async def holds_its_items_code(
+    store: ScopedStore | Store, project: Project, version: ScriptVersion
+) -> bool:
+    """Whether ``version``, in ``project``, holds the code of one of the versions of
+    the catalog item ``project``'s line goes back to.
+
+    What a mark leaves open: it says a version's files may be a package's, not
+    that its code is its item's; the code is what says which marked versions
+    are. False also where the line breaks, loops or reaches no item, where it
+    cannot be told.
+    """
+    end = await _line_end(store, project)
+    if end is None or end.catalog_item_id is None:
+        return False
+    return any(v.code == version.code for v in await store.list_versions(end.id))
+
+
 async def authoring_units(
     store: ScopedStore | Store, project: Project, *, catalog: Mapping[str, dict] | None = None
 ) -> str | None:
@@ -85,27 +126,15 @@ async def authoring_units(
 
     ``catalog`` is the ledger's entries where the caller has read them already.
     """
-    seen: set[int] = set()
-    while project.catalog_item_id is None:
-        if project.id in seen:
-            return None
-        seen.add(project.id)
-        source_id = project.derived_from_project_id
-        if source_id is None and project.branched_from_version_id is not None:
-            origin = await store.get_version(project.branched_from_version_id)
-            if origin is None:
-                return None
-            source_id = origin.project_id
-        if source_id is None:
-            return "mm"
-        source = await store.get_project(source_id)
-        if source is None:
-            return None
-        project = source
+    end = await _line_end(store, project)
+    if end is None:
+        return None
+    if end.catalog_item_id is None:
+        return "mm"
     entries = catalog if catalog is not None else await read_catalog(store)
     if entries is None:
         return None
-    entry = entries.get(project.catalog_item_id)
+    entry = entries.get(end.catalog_item_id)
     key = entry.get("domain") if isinstance(entry, dict) else None
     domain = find_domain(key) if isinstance(key, str) else None
     return domain.authoring_units if domain is not None else None

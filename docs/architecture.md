@@ -337,14 +337,14 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
    order of a set of shapes). Edits build at the version's scale, else the files',
-   or refuse; a re-run too, but a marked copy's at its item's. The exception to a
-   plain re-run of a version's own code is a version in several pieces, or one
-   that turns out to rebuild into them: a single file per kind matches none of
-   the pieces recorded, and choosing between filing it as one more piece and
-   leaving every recorded piece stale would be inventing a contract rather than
-   reading one. The second case is knowable only after rebuilding — a version
-   recorded before a build could hold several files of a kind has one row per
-   kind whatever its geometry — so a rebuild runs into a staging directory,
+   or refuse; a re-run too, but a marked version of item code at its item's. The
+   exception to a plain re-run of a version's own code is a version in several
+   pieces, or one that turns out to rebuild into them: a single file per kind
+   matches none of the pieces recorded, and choosing between filing it as one more
+   piece and leaving every recorded piece stale would be inventing a contract
+   rather than reading one. The second case is knowable only after rebuilding — a
+   version recorded before a build could hold several files of a kind has one row
+   per kind whatever its geometry — so a rebuild runs into a staging directory,
    never over a version's own artifacts, and is discarded there. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —

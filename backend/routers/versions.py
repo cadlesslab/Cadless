@@ -26,6 +26,7 @@ from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import (
     authoring_units,
     built_scale,
+    holds_its_items_code,
     is_preview,
     is_unverified,
     is_unverified_copy,
@@ -481,16 +482,21 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
     # A copy's files are the catalog's, made from a script written in its item's
     # unit; a version built since in the same project may be made at 1.0.
     # Rebuilt at the other scale, a model in metres comes back a thousand times
-    # smaller or larger than the files it serves. A marked copy is taken to hold
-    # only the catalog's: it is rebuilt at its item's scale, and not at all
-    # where that unit cannot be read, rather than at a guess. Said as lasting,
-    # since it mostly is: an item removed or imported again leaves its copies
-    # pointing at a row that never comes back.
+    # smaller or larger than the files it serves. A marked version holding its
+    # item's code is taken to be the catalog's: it is rebuilt at its item's
+    # scale. One holding other code is read as any other version is, since the
+    # mark says its files may be a package's, not that its code is. Any marked
+    # version is refused where its item's unit cannot be read, rather than built
+    # at a guess: the line may no longer reach the item, and then nothing tells
+    # whose code it holds. Said as lasting, since it mostly is: an item removed
+    # or imported again leaves its copies pointing at a row that never comes
+    # back.
     project = await store.get_project(version.project_id)
     units = await authoring_units(store, project) if project is not None else None
     marked = is_unverified_copy(version)
     if units is None and marked:
         raise HTTPException(status_code=409, detail=_UNIT_UNREAD)
+    as_item = marked and await holds_its_items_code(store, project, version)
     # Rebuilt at the scale its code was built at where that can be told, whatever
     # its files show: a rerun before reruns read their scale rewrote a copy's at
     # 1.0, and a copy filed before sizes were kept in millimetres reads as 1.0 by
@@ -504,8 +510,8 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
     if known is not None:
         scale, check = known, False
     else:
-        scale = 1.0 if units is None or not (marked or recorded) else MM_PER_UNIT[units]
-        check = not marked and bool(recorded) and (units is None or scale != 1.0)
+        scale = 1.0 if units is None or not (as_item or recorded) else MM_PER_UNIT[units]
+        check = not as_item and bool(recorded) and (units is None or scale != 1.0)
 
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
     try:
@@ -516,7 +522,8 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         if res.ok and known is not None and not marked:
             # Built at the scale its line says, not at the one its files show; they
             # are measured all the same, since sizes filed beside files made at
-            # another scale are as far off as the files were.
+            # another scale are as far off as the files were. A marked one files
+            # the sizes it measured whatever its files show.
             served = await store.list_artifacts(version_id)
             found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
             stale = found is not None and found != scale
