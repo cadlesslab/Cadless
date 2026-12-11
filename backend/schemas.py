@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from pydantic import BaseModel, Field
 
 from cadless.artifact_kinds import parts_held
@@ -121,6 +123,23 @@ class MessageOut(BaseModel):
         )
 
 
+def _servable(params: dict) -> dict:
+    """``params`` as a reply can carry them.
+
+    A version kept before a lone surrogate in its params was refused holds one,
+    and a reply is UTF-8: served as kept, it failed the whole reply, every
+    version listed beside it included. Each such character is served as ``?``,
+    so two keys that differ only by one are served as one; what is kept is left
+    as it is.
+    """
+    written = json.dumps(params, ensure_ascii=False)
+    try:
+        written.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.loads(written.encode("utf-8", "replace"))
+    return params
+
+
 class PartOut(BaseModel):
     # The part number its files are served under, and the name its build gave it.
     index: int
@@ -191,7 +210,7 @@ class VersionOut(BaseModel):
             volume=None if unverified else v.volume,
             bbox=None if unverified else v.bbox,
             created_at=v.created_at,
-            parameters=v.parameters,
+            parameters=_servable(v.parameters),
             parent_version_id=v.parent_version_id,
             plan_step=v.plan_step,
             built_as_assembly=v.built_as_assembly,

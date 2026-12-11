@@ -44,7 +44,8 @@ import numpy as np
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
-from cadless.worker import _limit_resources, ended_on_signal
+from cadless.server_paths import no_paths
+from cadless.worker import _cpu_secs, _limit_resources, ended_on_signal
 
 #: Names the binary goes by. Debian ships ``prusa-slicer``; the upstream builds
 #: and the macOS bundle use the capitalised form.
@@ -299,7 +300,7 @@ def _warning_from(done: subprocess.CompletedProcess) -> str:
     for stream in (done.stdout or "", done.stderr or ""):
         found = _advice_in(stream)
         if found:
-            return _no_paths(found)
+            return no_paths(found)
     return ""
 
 
@@ -311,30 +312,7 @@ def _what_it_said(done: subprocess.CompletedProcess) -> str:
     one place for the next person to change and one to forget.
     """
     said = (done.stderr or done.stdout or "").strip().splitlines()
-    return _no_paths(" ".join(line.strip() for line in said[-3:]))
-
-
-#: An absolute path. In quotes, as an exception quotes one, it is the whole of
-#: what they hold, spaces and all. Otherwise it is a slash that does not come
-#: straight after a word, dot, tilde, hyphen or another slash -- or one straight
-#: after a colon, unless it opens a URL's "//" -- running to the next
-#: whitespace, quote, comma or closing bracket, so a path with a space in it
-#: outside quotes is cut only up to the space. "1/2", "./a", "~/a" and a URL
-#: are left alone.
-_SERVER_PATH = re.compile(
-    r"""(?<=')/[^']+(?=')|(?<=")/[^"]+(?=")"""
-    r"""|(?:(?<=:)(?!//)|(?<![\w.~:/-]))/[^\s'",)\]]+"""
-)
-
-
-def _no_paths(text: str) -> str:
-    """``text`` with each absolute path cut to its last part.
-
-    What the slicer and the system say reaches the person printing, and both
-    name a file by where it sits on the server. The last part still says which
-    file; the rest says where the server keeps it, which is the server's own.
-    """
-    return _SERVER_PATH.sub(lambda m: m.group(0).rstrip("/").rsplit("/", 1)[-1], text)
+    return no_paths(" ".join(line.strip() for line in said[-3:]))
 
 
 def _discard(path: str) -> None:
@@ -445,7 +423,7 @@ def slice_mesh(
     """Slice ``mesh_path`` into ``out_path``.
 
     Both are made absolute first, so a path the slicer echoes is one
-    :func:`_no_paths` cuts: a data directory given relative to where the server
+    :func:`~cadless.server_paths.no_paths` cuts: a data directory given relative to where the server
     started would otherwise reach the reader whole.
 
     Failure is returned rather than raised, matching the printer client: a
@@ -507,11 +485,11 @@ def slice_mesh(
             text=True,
             timeout=timeout,
             check=False,
-            # The mesh is untrusted input to a large C++ parser. A wall-clock
-            # timeout alone does not stop it burning a core, or filling the disk
-            # in the time it has: it runs under a CPU and a file-size limit, the
-            # latter at the slicer's own cap.
-            preexec_fn=_limit_resources(int(timeout), file_bytes=cap + 1),  # noqa: PLW1509
+            # The mesh is untrusted input to a large C++ parser. The clock ends
+            # it, and a CPU limit past what it can spend in that time backs the
+            # clock; a file-size limit at the slicer's own cap stops it filling
+            # the disk in the time it has.
+            preexec_fn=_limit_resources(_cpu_secs(timeout), file_bytes=cap + 1),  # noqa: PLW1509
         )
     except subprocess.TimeoutExpired:
         _discard_part(part_path)
@@ -519,14 +497,14 @@ def slice_mesh(
     except OSError as exc:  # the binary vanished between the check and the run
         _discard_part(part_path)
         return SliceOutcome(
-            False, f"The slicer could not be started: {_no_paths(str(exc))}", missing=True
+            False, f"The slicer could not be started: {no_paths(str(exc))}", missing=True
         )
     except subprocess.SubprocessError as exc:
         # Its limits could not be set: a process already held to a lower hard
         # limit cannot raise it for the child.
         _discard_part(part_path)
         return SliceOutcome(
-            False, f"The slicer could not be started under its limits: {_no_paths(str(exc))}"
+            False, f"The slicer could not be started under its limits: {no_paths(str(exc))}"
         )
     finally:
         # The whole directory, so a copy cut short by any fault goes with it.
@@ -572,7 +550,7 @@ def slice_mesh(
     except OSError as exc:
         _discard_part(part_path)
         return SliceOutcome(
-            False, f"The sliced file could not be put in place: {_no_paths(str(exc))}"
+            False, f"The sliced file could not be put in place: {no_paths(str(exc))}"
         )
 
     # After the rename, never before: a fingerprint sitting beside a job that

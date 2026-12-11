@@ -156,8 +156,21 @@ class FakeRebuild:
         for name, blob in files.items():
             (Path(export_dir) / name).write_bytes(blob)
         parts = [{"index": i, "name": name} for i, name in enumerate(self.parts or ())]
-        res = ExecResult(ok=True, volume=self.volume, bbox=self.bbox, parts=parts or None)
+        res = ExecResult(
+            ok=True,
+            volume=self.volume,
+            bbox=self.bbox,
+            parts=parts or None,
+            toolchain=self.toolchain_for(code),
+        )
         return Rebuild(res, True, None, None, None)
+
+    @staticmethod
+    def toolchain_for(code: str) -> str | None:
+        """The toolchain this stand-in names for ``code``: the worker service's own."""
+        from worker.service import _toolchain  # noqa: PLC0415 - as above
+
+        return _toolchain(code)
 
     @staticmethod
     def bytes_for(code: str, kind: str) -> bytes:
@@ -173,6 +186,32 @@ class FakeRebuild:
         header = f"rebuilt stl of {digest}".encode().ljust(80, b" ")
         triangle = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
         return header + struct.pack("<I", 1) + triangle
+
+
+STEP_SOURCE = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
+
+
+def write_item(root: Path, name: str = "l-bracket", *, step_source: str = STEP_SOURCE) -> Path:
+    """One mechanical catalog item, wherever it is asked for."""
+    item = root / name
+    (item / "steps").mkdir(parents=True)
+    (item / "artifacts" / "01").mkdir(parents=True)
+    (item / "steps" / "01.py").write_text(step_source)
+    (item / "artifacts" / "01" / "model.stl").write_bytes(b"solid\n")
+    (item / "manifest.json").write_text(
+        json.dumps(
+            {
+                "id": name,
+                "name": name.replace("-", " ").title(),
+                "domain": "mechanical",
+                "tags": ["bracket"],
+                "steps": [{"index": 1, "instruction": "A bracket.", "code": "steps/01.py"}],
+            },
+            indent=2,
+        )
+    )
+    (item / "source.json").write_text(json.dumps({"license": "MIT"}, indent=2))
+    return item
 
 
 def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:

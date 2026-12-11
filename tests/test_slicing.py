@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from cadless import binary_stl, config, printer_profile, slicing
+from tests.busy_child import busy_on_every_processor
 
 
 @pytest.fixture
@@ -596,6 +597,22 @@ class TestTheGCodeCap:
         assert not [p for p in os.listdir(os.path.dirname(out)) if p.startswith("print")]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+def test_a_slicer_busy_on_every_processor_it_is_given_ends_on_the_clock(
+    monkeypatch, mesh, out, tmp_path
+):
+    # The slicer runs threads of its own. Its CPU limit was its clock, as if it
+    # ran one thread, so busy on every processor it ran out of CPU time long
+    # before the clock.
+    slicer = busy_on_every_processor(tmp_path / "slicer")
+    monkeypatch.setattr(slicing, "find_slicer", lambda: str(slicer))
+
+    outcome = slicing.slice_mesh(mesh, out, timeout=3)
+
+    assert not outcome.ok
+    assert "did not finish" in outcome.detail
+
+
 class TestReadingStats:
     def test_an_unreadable_file_yields_nothing(self, tmp_path):
         assert slicing.read_stats(str(tmp_path / "absent.gcode")) == {}
@@ -717,30 +734,6 @@ class TestNoServerPathInWhatTheReaderIsTold:
         assert "runtime-db" not in outcome.detail
         assert "failed: model.stl" in outcome.detail
         assert "print.gcode.part" in outcome.detail
-
-    @pytest.mark.parametrize(
-        ("said", "told"),
-        [
-            ("Error:/data/v0/x.stl", "Error:x.stl"),
-            ("see https://help.example/a/b", "see https://help.example/a/b"),
-            ("/data/x.stl,/data/y.stl", "x.stl,y.stl"),
-            ("(see /data/v0/)", "(see v0)"),
-            ("see ~/x/y and ../c/d", "see ~/x/y and ../c/d"),
-            ("denied: '/srv/My Data/x.stl'", "denied: 'x.stl'"),
-            ("a / b, 1/2 of it", "a / b, 1/2 of it"),
-        ],
-        ids=[
-            "after a colon",
-            "a url",
-            "a list",
-            "in brackets",
-            "a relative path",
-            "quoted, with a space",
-            "no path",
-        ],
-    )
-    def test_what_is_cut_and_what_is_kept(self, said, told):
-        assert slicing._no_paths(said) == told
 
     def test_a_slicer_that_could_not_be_started_names_no_server_path(
         self, installed, monkeypatch, mesh, out
