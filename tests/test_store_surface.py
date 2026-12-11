@@ -41,6 +41,11 @@ UNSCOPED_BY_DESIGN = {
     # because a catalogue item is the build's — so a route able to call it could
     # hand its own project to every principal by declaring it one.
     "set_catalog_item_id",
+    # Marks the project a database from before the catalogue mark loaded an item
+    # as, for the loader, and so files it under the build: a route able to call it
+    # could hand a project shaped as a load to every principal, and tell whether
+    # one with given words exists.
+    "take_earlier_load",
     # Rewrites a catalogue item's recorded sizes in place, for the loader. The
     # rows are the build's, so a route able to call it could change the sizes
     # every principal reads.

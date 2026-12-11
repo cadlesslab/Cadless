@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aiosqlite
 from pydantic import ValidationError
@@ -366,6 +366,15 @@ class Blob:
     bytes: int
     sha256: str
     lod: str = ""
+
+
+class EarlierLoads(NamedTuple):
+    """What :meth:`Store.take_earlier_load` found of a catalogue item's name: the
+    projects shaped as its load, and the local person's other unmarked projects
+    of the name, which it passed over."""
+
+    shaped: list[int]
+    passed: list[int]
 
 
 @dataclass(frozen=True)
@@ -879,6 +888,86 @@ class Store:
                 )
             ).fetchall()
         return {r["id"]: r["catalog_item_id"] for r in rows}
+
+    async def take_earlier_load(
+        self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
+    ) -> EarlierLoads:
+        """Mark as catalogue item ``item_id`` the one project named ``name`` shaped
+        exactly as the loader writes ``steps``, and return every project so shaped,
+        with the local person's other unmarked projects of that name, passed over.
+
+        ``steps`` is each step's instruction with the user's and the assistant's words
+        the loader replays beside it. A project is so shaped where it is unmarked,
+        neither cloned nor branched from another project, the local person's (the owner
+        column's migration gave every unmarked row to them), with no record a plugin
+        keeps against it, one version to each step whose prompt is that step's
+        instruction, the last current, and a chat that is the replay word for word. A
+        new version, a chat turn, a revert or a plugin's record breaks the shape: each
+        says somebody did something with the project, and a plugin's says it whatever
+        the chat says, which is the one thing a person's words could be made to match.
+        Artifacts are not compared. Where more than one is so shaped, none is marked.
+        The look and the mark are one transaction, so nothing written between them is
+        marked with it.
+
+        Marking files the project under the build, as :meth:`set_catalog_item_id`
+        does, and is unscoped and absent from the request-facing view for the
+        reason that is.
+        """
+        if not steps:
+            return EarlierLoads([], [])
+        replay = [
+            message
+            for _, user, assistant in steps
+            for message in (("user", user), ("assistant", assistant))
+        ]
+        found: list[int] = []
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            projects = await (
+                await db.execute(
+                    "SELECT id, current_version_id FROM projects WHERE name = ? "
+                    "AND catalog_item_id IS NULL AND derived_from_project_id IS NULL "
+                    "AND branched_from_version_id IS NULL AND owner = ? "
+                    "AND NOT EXISTS (SELECT 1 FROM project_plugin_data d "
+                    "WHERE d.project_id = projects.id) ORDER BY id",
+                    (name, LOCAL.key),
+                )
+            ).fetchall()
+            for project in projects:
+                versions = await (
+                    await db.execute(
+                        "SELECT id, prompt FROM script_versions WHERE project_id = ? ORDER BY id",
+                        (project["id"],),
+                    )
+                ).fetchall()
+                messages = await (
+                    await db.execute(
+                        "SELECT m.role, m.content FROM chat_messages m "
+                        "JOIN chat_sessions s ON s.id = m.session_id "
+                        "WHERE s.project_id = ? ORDER BY m.seq, m.id",
+                        (project["id"],),
+                    )
+                ).fetchall()
+                if (
+                    [version["prompt"] for version in versions] == [step[0] for step in steps]
+                    and project["current_version_id"] == versions[-1]["id"]
+                    and [(m["role"], m["content"]) for m in messages] == replay
+                ):
+                    found.append(project["id"])
+            named = await (
+                await db.execute(
+                    "SELECT id FROM projects WHERE name = ? AND catalog_item_id IS NULL "
+                    "AND owner = ? ORDER BY id",
+                    (name, LOCAL.key),
+                )
+            ).fetchall()
+            if len(found) == 1:
+                await db.execute(
+                    "UPDATE projects SET catalog_item_id=?, owner=? WHERE id=?",
+                    (item_id, SYSTEM_KEY, found[0]),
+                )
+            await db.commit()
+        return EarlierLoads(found, [row["id"] for row in named if row["id"] not in found])
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
         """Point an existing project row at a catalog item (or clear it).
