@@ -11,6 +11,7 @@ import math
 import os
 import shutil
 import uuid
+from array import array
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.catalog.domains import MM_PER_UNIT
 from cadless.catalog.manifest import StepGeometry
 from cadless.exporters import EXPORTERS
+from cadless.mesh_text import coordinates, obj_vertices
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
 from cadless.plain_file import open_plain
@@ -181,30 +183,52 @@ def _stl_extent(path: str | Path) -> float:
     return _span(lows, highs)
 
 
+#: Bytes of a block looked over at a time for a line too long, so that what is held
+#: to find one does not grow with the number of lines in the block.
+_LINE_SLICE = 1 << 16
+
+
+def _holds_a_long_line(text: bytes) -> bool:
+    """Whether a line of ``text``, ending at \\n, \\r\\n or \\r as an OBJ's are read,
+    is longer than :data:`_LONGEST_OBJ_LINE`.
+
+    Looked for a slice at a time, each running on past the next by the longest line
+    allowed, so that more than that of a line too long lies in the slice it starts in.
+    """
+    held = np.frombuffer(text, dtype=np.uint8)
+    for start in range(0, held.size, _LINE_SLICE):
+        part = held[start : start + _LINE_SLICE + _LONGEST_OBJ_LINE]
+        ends = np.flatnonzero((part == ord("\n")) | (part == ord("\r")))
+        if np.diff(ends, prepend=-1, append=part.size).max() > _LONGEST_OBJ_LINE + 1:
+            return True
+    return False
+
+
 def _obj_extent(path: str | Path) -> float:
-    """The longest side of the box the OBJ at ``path``'s vertices span."""
+    """The longest side of the box the OBJ at ``path``'s vertices span, read a block
+    at a time: each block up to its last line ending, the rest carried to the next."""
     lows, highs = np.full(3, np.inf), np.full(3, -np.inf)
     with open_plain(path) as fh:
         if os.fstat(fh.fileno()).st_size > _MOST_OBJ_BYTES:
             raise ValueError("it is larger than a rerun reads")
-        tail, read = b"", 0
+        carried, read = b"", 0
         while True:
             block = fh.read(_OBJ_BLOCK)
             read += len(block)
             if read > _MOST_OBJ_BYTES:
                 raise ValueError("it is larger than a rerun reads")
-            lines = (tail + block).split(b"\n")
-            tail = lines.pop() if block else b""
-            if max(map(len, lines), default=0) > _LONGEST_OBJ_LINE or len(tail) > _LONGEST_OBJ_LINE:
+            text = carried + block
+            cut = max(text.rfind(b"\n"), text.rfind(b"\r")) + 1 if block else len(text)
+            text, carried = text[:cut], text[cut:]
+            if len(carried) > _LONGEST_OBJ_LINE or _holds_a_long_line(text):
                 raise ValueError("it holds a line longer than an exporter writes")
-            rows = [line[2:] for line in lines if line.startswith(b"v ")]
-            if rows:
-                values = np.array(b" ".join(rows).split(), dtype=float)
-                if values.size != 3 * len(rows):
-                    raise ValueError("its vertices are not three numbers each")
-                points = values.reshape(-1, 3)
-                lows = np.minimum(lows, points.min(axis=0))
-                highs = np.maximum(highs, points.max(axis=0))
+            points = array("d")
+            for line in obj_vertices(text):
+                points.extend(coordinates(line))
+            if points:
+                held = np.frombuffer(points, dtype=np.float64).reshape(-1, 3)
+                lows = np.minimum(lows, held.min(axis=0))
+                highs = np.maximum(highs, held.max(axis=0))
             if not block:
                 break
     if lows[0] == np.inf:
