@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.2.1](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.0...backend-v2.2.1) (2026-12-11)
+
+
+### Fixes
+
+* keep server paths out of the failures a person reads ([#176](https://github.com/cadlesslab/Cadless/issues/176)) ([fcd0531](https://github.com/cadlesslab/Cadless/commit/fcd05318dfd3384e4f0cd59d0ae7b5d16c34b4fe))
+* key an imported step with the toolchain the worker built it on ([#181](https://github.com/cadlesslab/Cadless/issues/181)) ([83cba95](https://github.com/cadlesslab/Cadless/commit/83cba954297688b743acb1994b8ca3b268e529f5))
+* mark a catalog item's earlier load instead of loading a second copy ([#169](https://github.com/cadlesslab/Cadless/issues/169)) ([56256c9](https://github.com/cadlesslab/Cadless/commit/56256c98a3aa24d433910f62f90e2c2b48c9ad89))
+* name a failed build's file, not where the server keeps it ([#170](https://github.com/cadlesslab/Cadless/issues/170)) ([569c932](https://github.com/cadlesslab/Cadless/commit/569c932c74f5542d2a03ecf487ce67390795e812))
+* reach a child's clock before its CPU limit, on every processor ([#174](https://github.com/cadlesslab/Cadless/issues/174)) ([868c8ca](https://github.com/cadlesslab/Cadless/commit/868c8ca9bd1d9ba5339e5a6a52e30948d4e00025))
+* refuse a params block a version records but cannot give back ([#175](https://github.com/cadlesslab/Cadless/issues/175)) ([fa1a5f0](https://github.com/cadlesslab/Cadless/commit/fa1a5f05c757e6086f89ca374a2fde96c367d1ac))
+
+
+### Improvements
+
+* hold a build child's linear algebra to one thread ([#180](https://github.com/cadlesslab/Cadless/issues/180)) ([91f11fd](https://github.com/cadlesslab/Cadless/commit/91f11fdc8bef9ce1dd481a1e911f361a59251a08))
+
 ## [2.2.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.1.0...backend-v2.2.0) (2026-12-10)
 
 
