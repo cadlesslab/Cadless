@@ -270,12 +270,74 @@ def test_a_clone_that_fails_once_begun_leaves_nothing_behind(tmp_path, monkeypat
         arm.write_bytes(bytes([1]) * 84)
         before = [p.id for p in await s.list_projects()]
 
-        def failing(src, dst):
+        def failing(source, held, name):
             raise OSError("the disk is full")
 
-        monkeypatch.setattr(module.shutil, "copyfile", failing)
+        monkeypatch.setattr(module, "copy_new", failing)
         with pytest.raises(OSError):
             await s.clone_project(pid)
         assert [p.id for p in await s.list_projects()] == before
 
     run(go())
+
+
+def test_a_clone_does_not_write_through_a_link_in_its_new_version_s_place(tmp_path, monkeypatch):
+    """A file copied into a new version is made there, not written into wherever a
+    link already at its name points."""
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        p = await s.create_project("House X")
+        v1 = await s.add_version(p.id, "slab", "result = 1", ok=True, volume=1.0, bbox=(1, 1, 1))
+        glb = Path(s.version_artifact_dir(v1.id)) / "model.glb"
+        glb.write_bytes(b"GLB-ONE")
+        await s.add_artifact(v1.id, "glb", str(glb))
+        made = s.version_artifact_dir
+
+        def planted(version_id):
+            directory = made(version_id)
+            name = Path(directory) / "model.glb"
+            if version_id != v1.id and not name.is_symlink():
+                name.symlink_to(secret)
+            return directory
+
+        monkeypatch.setattr(s, "version_artifact_dir", planted)
+        with pytest.raises(FileExistsError):
+            await s.clone_project(p.id)
+
+    run(go())
+    assert secret.read_bytes() == b"kept"
+
+
+def test_a_clone_does_not_copy_into_a_link_in_place_of_its_new_version_s_directory(
+    tmp_path, monkeypatch
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        p = await s.create_project("House X")
+        v1 = await s.add_version(p.id, "slab", "result = 1", ok=True, volume=1.0, bbox=(1, 1, 1))
+        glb = Path(s.version_artifact_dir(v1.id)) / "model.glb"
+        glb.write_bytes(b"GLB-ONE")
+        await s.add_artifact(v1.id, "glb", str(glb))
+        made = s.version_artifact_dir
+
+        def swapped(version_id):
+            directory = Path(made(version_id))
+            if version_id != v1.id and not directory.is_symlink():
+                directory.rename(tmp_path / f"moved-{version_id}")
+                directory.symlink_to(elsewhere)
+            return str(directory)
+
+        monkeypatch.setattr(s, "version_artifact_dir", swapped)
+        with pytest.raises(OSError):
+            await s.clone_project(p.id)
+
+    asyncio.run(go())
+    assert list(elsewhere.iterdir()) == []

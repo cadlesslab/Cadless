@@ -984,3 +984,87 @@ def test_a_mesh_that_is_not_a_plain_file_is_not_centred_or_waited_on(tmp_path, m
         centred = slicing._centred(str(mesh), str(tmp_path / "out"))
 
     assert centred is None
+
+
+def test_a_link_where_the_centred_copy_goes_is_not_written_through(tmp_path):
+    from tests.stl_boxes import box_stl
+
+    mesh = box_stl(tmp_path / "part.stl", (0, 0, 0), (10, 10, 10))
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "part.stl").symlink_to(secret)
+
+    assert slicing._centred(str(mesh), str(tmp_path / "out")) is None
+    assert secret.read_bytes() == b"kept"
+
+
+def test_a_link_in_place_of_the_centred_copy_s_directory_has_nothing_removed(tmp_path):
+    from tests.stl_boxes import box_stl
+
+    mesh = box_stl(tmp_path / "part.stl", (0, 0, 0), (10, 10, 10))
+    (tmp_path / "elsewhere").mkdir()
+    victim = tmp_path / "elsewhere" / "part.stl"
+    victim.write_bytes(b"not the copy")
+    (tmp_path / "out").symlink_to(tmp_path / "elsewhere")
+
+    assert slicing._centred(str(mesh), str(tmp_path / "out")) is None
+    assert victim.read_bytes() == b"not the copy"
+
+
+def test_a_centred_copy_that_fails_while_written_is_not_left(tmp_path, monkeypatch):
+    from tests.stl_boxes import box_stl
+
+    mesh = box_stl(tmp_path / "part.stl", (0, 0, 0), (10, 10, 10))
+    (tmp_path / "out").mkdir()
+    read, reads = slicing.facet_blocks, []
+
+    def ends_early_the_second_time(given, count):
+        reads.append(count)
+        if len(reads) == 2:
+            raise ValueError("the mesh ended before its count")
+        return read(given, count)
+
+    monkeypatch.setattr(slicing, "facet_blocks", ends_early_the_second_time)
+
+    assert slicing._centred(str(mesh), str(tmp_path / "out")) is None
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_centred_copy_that_fails_while_written_takes_nothing_back_through_a_link(
+    tmp_path, monkeypatch
+):
+    from tests.stl_boxes import box_stl
+
+    mesh = box_stl(tmp_path / "part.stl", (0, 0, 0), (10, 10, 10))
+    out, moved, elsewhere = tmp_path / "out", tmp_path / "moved", tmp_path / "elsewhere"
+    out.mkdir()
+    elsewhere.mkdir()
+    victim = elsewhere / "part.stl"
+    victim.write_bytes(b"not the copy")
+    read, reads = slicing.facet_blocks, []
+
+    def swap_and_fail(given, count):
+        reads.append(count)
+        if len(reads) == 2:
+            out.rename(moved)
+            out.symlink_to(elsewhere)
+            raise ValueError("the mesh ended before its count")
+        return read(given, count)
+
+    monkeypatch.setattr(slicing, "facet_blocks", swap_and_fail)
+
+    assert slicing._centred(str(mesh), str(out)) is None
+    assert victim.read_bytes() == b"not the copy"
+    assert list(moved.iterdir()) == []
+
+
+def test_a_link_in_place_of_the_centred_copy_s_empty_directory_is_not_written_into(tmp_path):
+    from tests.stl_boxes import box_stl
+
+    mesh = box_stl(tmp_path / "part.stl", (0, 0, 0), (10, 10, 10))
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "out").symlink_to(tmp_path / "elsewhere")
+
+    assert slicing._centred(str(mesh), str(tmp_path / "out")) is None
+    assert list((tmp_path / "elsewhere").iterdir()) == []

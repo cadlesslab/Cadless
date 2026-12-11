@@ -43,6 +43,7 @@ import numpy as np
 
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.config import settings
+from cadless.held_files import create, held_dir
 from cadless.plain_file import open_plain
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
 from cadless.server_paths import told
@@ -359,20 +360,29 @@ def _centred(mesh_path: str, into: str) -> str | None:
                 high = np.maximum(high, footprint.max(axis=0))
             middle = (low + high) / 2
             given.seek(FACETS_AT)
-            with open(copy, "wb") as written:
-                written.write(opening)
-                for block in facet_blocks(given, count):
-                    # Every corner is moved by the one middle, so a corner two
-                    # facets share stays one point; in double precision, so it
-                    # is rounded to single only once.
-                    corners = block["corners"].astype(np.float64)
-                    corners[..., :2] -= middle
-                    block["corners"] = corners
-                    written.write(block.tobytes())
+            name = os.path.basename(copy)
+            with held_dir(into) as held:
+                made = create(held, name)
+                try:
+                    with made as written:
+                        written.write(opening)
+                        for block in facet_blocks(given, count):
+                            # Every corner is moved by the one middle, so a
+                            # corner two facets share stays one point; in double
+                            # precision, so it is rounded to single only once.
+                            corners = block["corners"].astype(np.float64)
+                            corners[..., :2] -= middle
+                            block["corners"] = corners
+                            written.write(block.tobytes())
+                except BaseException:
+                    # Taken back through the directory held, never by its path,
+                    # which a link put in the directory's place would follow.
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=held)
+                    raise
     except (OSError, ValueError):
         # ValueError: the mesh is not a plain file, or it ended before its
         # header's count while being read.
-        _discard(copy)
         return None
     return copy
 

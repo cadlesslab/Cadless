@@ -281,3 +281,16 @@ def test_only_the_writer_s_own_spelling_of_a_part_or_a_frame_is_filed(tmp_path):
 
     assert [p.name for p in exported_parts(tmp_path, "stl")] == ["model_p0.stl", "model_p1.stl"]
     assert [p.name for p in guide_frames(tmp_path)] == ["guide_f0.png"]
+
+
+def test_a_rerun_s_file_is_not_refiled_into_a_link_in_place_of_its_directory(tmp_path):
+    build, elsewhere = tmp_path / "build", tmp_path / "elsewhere"
+    build.mkdir()
+    elsewhere.mkdir()
+    (build / "model.stl").write_bytes(b"rebuilt")
+    (tmp_path / "dest").symlink_to(elsewhere)
+
+    with pytest.raises(OSError):
+        refile(build / "model.stl", tmp_path / "dest")
+
+    assert list(elsewhere.iterdir()) == []

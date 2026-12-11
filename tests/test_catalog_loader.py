@@ -1638,3 +1638,74 @@ def test_a_clear_that_fails_too_does_not_hide_what_stopped_the_load(tmp_path, mo
 
     # The log is the only record that a row was left behind.
     assert any("h1" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+
+
+def test_a_baked_file_is_not_copied_through_a_link_at_its_name(tmp_path):
+    """Made new in the version's directory: a link already at its name is refused,
+    not written through."""
+    from cadless.catalog.loader import _copy_artifact
+
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    baked = tmp_path / "model.step"
+    baked.write_bytes(b"STEP")
+    version_dir = tmp_path / "version"
+    version_dir.mkdir()
+    (version_dir / "model.step").symlink_to(secret)
+
+    class _Versions:
+        def version_artifact_dir(self, version_id):
+            return str(version_dir)
+
+    with pytest.raises(FileExistsError):
+        _copy_artifact(_Versions(), 1, baked, "model.step")
+    assert secret.read_bytes() == b"kept"
+
+
+def test_a_kind_taken_back_out_is_not_removed_through_a_link_in_place_of_its_directory(
+    tmp_path, monkeypatch
+):
+    from cadless.catalog import loader as loader_module
+
+    house = _write_parts_item(tmp_path / "cat", "parts", {"glb": b"glb-0", "glb:1": None})
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "model_p0.glb").write_bytes(b"not the item's")
+    real_copy = loader_module._copy_artifact
+
+    def copy_then_swap_the_directory(store, version_id, src, filename):
+        dst = real_copy(store, version_id, src, filename)
+        if dst is None:
+            directory = Path(store.version_artifact_dir(version_id))
+            directory.rename(tmp_path / "moved")
+            directory.symlink_to(elsewhere)
+        return dst
+
+    monkeypatch.setattr(loader_module, "_copy_artifact", copy_then_swap_the_directory)
+
+    async def go():
+        s = _store(tmp_path)
+        await s.init()
+        with pytest.raises(OSError):
+            await load_house(s, Ledger(tmp_path / "ledger.json"), house)
+
+    run(go())
+    assert (elsewhere / "model_p0.glb").read_bytes() == b"not the item's"
+
+
+def test_a_baked_file_is_not_copied_into_a_link_in_place_of_the_version_s_directory(tmp_path):
+    from cadless.catalog.loader import _copy_artifact
+
+    baked = tmp_path / "model.step"
+    baked.write_bytes(b"STEP")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "version").symlink_to(elsewhere)
+
+    class _Versions:
+        def version_artifact_dir(self, version_id):
+            return str(tmp_path / "version")
+
+    with pytest.raises(OSError):
+        _copy_artifact(_Versions(), 1, baked, "model.step")
+    assert list(elsewhere.iterdir()) == []

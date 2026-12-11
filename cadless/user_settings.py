@@ -27,6 +27,7 @@ import os
 from typing import Any
 
 from cadless.config import settings
+from cadless.held_files import held_dir, replace
 from cadless.model_profiles import PROFILES
 from cadless.printer_profile import PRINTER_PROFILE_LIMITS, saved_height
 from cadless.printing import AddressRefused, refuse_public_literal
@@ -287,9 +288,11 @@ def load() -> dict[str, Any]:
 def _write(data: dict[str, Any]) -> None:
     path = _settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
-    tmp.replace(path)  # atomic on POSIX
+    # The data directory is the operator's to place, a link of theirs included,
+    # so it is resolved once and held, and no name in it is followed. Readable
+    # by its owner alone: it can hold provider keys.
+    with held_dir(path.parent.resolve()) as held:
+        replace(held, path.name, json.dumps(data, indent=2, sort_keys=True).encode(), 0o600)
 
 
 def _current_plain() -> dict[str, Any]:

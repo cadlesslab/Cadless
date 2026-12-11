@@ -762,3 +762,56 @@ class TestPrinterAddress:
         user_settings.save({"printer_address": "192.168.1.50"})
         user_settings.clear("printer_address")
         assert not user_settings.load().get("printer_address")
+
+
+def test_a_link_at_the_name_settings_were_once_staged_under_is_not_written_through(
+    tmp_path, monkeypatch
+):
+    """Settings were staged under a fixed name, which a link could sit at; they are
+    now staged under a name new to each write."""
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    (tmp_path / "settings.json.tmp").symlink_to(secret)
+
+    user_settings._write({"llm_provider": "bedrock"})
+
+    assert secret.read_bytes() == b"kept"
+    assert not (tmp_path / "settings.json").is_symlink()
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"llm_provider": "bedrock"}
+
+
+def test_settings_in_a_data_directory_the_operator_linked_are_written(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "data").symlink_to(real)
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+
+    user_settings._write({"llm_provider": "bedrock"})
+
+    assert json.loads((real / "settings.json").read_text()) == {"llm_provider": "bedrock"}
+
+
+def test_settings_are_readable_by_their_owner_alone(tmp_path, monkeypatch):
+    """They can hold provider keys."""
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+
+    user_settings._write({"llm_provider": "bedrock"})
+
+    assert (tmp_path / "settings.json").stat().st_mode & 0o077 == 0
+
+
+def test_a_link_at_the_settings_name_is_replaced_not_written_through(tmp_path, monkeypatch):
+    """The file can hold provider keys, so whatever a link there points at keeps
+    what it holds, and the settings take the link's place, their owner's alone."""
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    (tmp_path / "settings.json").symlink_to(secret)
+
+    user_settings._write({"llm_provider": "bedrock"})
+
+    assert secret.read_bytes() == b"kept"
+    written = tmp_path / "settings.json"
+    assert not written.is_symlink()
+    assert written.stat().st_mode & 0o077 == 0

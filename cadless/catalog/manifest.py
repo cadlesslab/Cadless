@@ -321,7 +321,7 @@ def load_manifest(house_dir: Path) -> CatalogManifest:
     manifest_path = house_dir / "manifest.json"
     if not manifest_path.exists():
         raise ValueError(f"no manifest.json in {house_dir}")
-    manifest = CatalogManifest.model_validate(json.loads(manifest_path.read_text()))
+    manifest = CatalogManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
     if find_domain(manifest.domain) is None:
         raise ValueError(
             f"unregistered catalog domain {manifest.domain!r} in {manifest_path} "

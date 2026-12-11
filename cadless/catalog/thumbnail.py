@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw
 
 from cadless.binary_stl import COUNT, FACET, FACETS_AT, HEADER
 from cadless.catalog.manifest import CatalogManifest, step_artifact_path
+from cadless.held_files import held_dir, replace
 from cadless.mesh_text import coordinates, face_corners, is_face, obj_lines, stl_vertices
 from cadless.plain_file import open_plain
 
@@ -479,7 +480,12 @@ def render_software(
     share one scale instead of each filling its own.
     """
     drawn = render_bytes(tris, size, basis=basis, extent=extent, deadline=deadline)
-    Path(out_path).write_bytes(drawn)
+    # The directory is the caller's, which may be one an operator named, a link
+    # of theirs included, so it is resolved once and held; the picture's name
+    # in it is replaced, never followed.
+    out = Path(out_path)
+    with held_dir(out.parent.resolve()) as held:
+        replace(held, out.name, drawn)
 
 
 def render_bytes(

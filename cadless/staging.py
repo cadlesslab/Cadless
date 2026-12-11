@@ -34,6 +34,7 @@ from cadless.artifact_kinds import (
     part_solid_number,
 )
 from cadless.assembly_tree import MAX_LAYOUT_BYTES, MAX_PARTS
+from cadless.held_files import create, hold_dir, write_new
 
 logger = logging.getLogger(__name__)
 
@@ -124,12 +125,12 @@ def hold(directory: Path) -> int:
     Raises :class:`StagingRefused` where the directory is gone or is a link.
     """
     try:
-        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return hold_dir(directory)
     except FileNotFoundError:
         raise StagingRefused("the build's directory is gone") from None
     except OSError as refused:
         # A directory replaced by a link is not followed: opened without
-        # following, it answers ENOTDIR or ELOOP depending on what it points at.
+        # following, it answers ENOTDIR or ELOOP depending on the platform.
         raise StagingRefused(
             f"the build's directory could not be opened as one: {refused.strerror}"
         ) from None
@@ -164,26 +165,36 @@ def copy_file(held: int, name: str, dest: Path | int, cap: int) -> tuple[int, st
 
     Raises :class:`StagingRefused` where it has become a link or gone, is not a
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
-    it is read; nothing of it is left in ``dest`` then.
+    it is read; nothing of it is left in ``dest`` then. Raises ``OSError`` where
+    ``dest`` cannot be held -- a link stands in its place -- or ``name`` is taken
+    there.
     """
     with _open_taken(held, name, cap) as reader:
-        at = dest if isinstance(dest, int) else None
-        target = name if at is not None else dest / name
-        written = os.open(
-            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=at
-        )
+        if isinstance(dest, int):
+            return _copy_into(reader, name, dest, cap)
+        # Into ``dest`` held, not wherever a link in its place points.
+        into = hold_dir(dest)
         try:
-            with open(written, "wb") as writer:
-                copied = 0
-                digest = hashlib.sha256()
-                for chunk in _chunks(reader, name, cap):
-                    copied += len(chunk)
-                    writer.write(chunk)
-                    digest.update(chunk)
-        except BaseException:
-            with suppress(FileNotFoundError):
-                os.unlink(target, dir_fd=at)
-            raise
+            return _copy_into(reader, name, into, cap)
+        finally:
+            os.close(into)
+
+
+def _copy_into(reader: BinaryIO, name: str, into: int, cap: int) -> tuple[int, str]:
+    """:func:`copy_file`'s copy, made new in the directory ``into`` holds."""
+    made = create(into, name, 0o644)
+    try:
+        with made as writer:
+            copied = 0
+            digest = hashlib.sha256()
+            for chunk in _chunks(reader, name, cap):
+                copied += len(chunk)
+                writer.write(chunk)
+                digest.update(chunk)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=into)
+        raise
     return copied, digest.hexdigest()
 
 
@@ -217,21 +228,13 @@ def write_file(held: int, name: str, data: bytes) -> None:
     file -- is refused rather than written through or into. Nothing of it is left
     where the write fails.
 
-    Raises :class:`StagingRefused` where ``name`` is there already, and ``OSError``
-    where it cannot be written.
+    Raises :class:`StagingRefused` where ``name`` is there already, ``ValueError``
+    where it is not one entry's name, and ``OSError`` where it cannot be written.
     """
     try:
-        written = os.open(
-            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=held
-        )
+        write_new(held, name, data, 0o644)
     except FileExistsError:
         raise StagingRefused(f"{name} is there already") from None
-    try:
-        with open(written, "wb") as writer:
-            writer.write(data)
-    except BaseException:
-        os.unlink(name, dir_fd=held)
-        raise
 
 
 def _open_taken(held: int, name: str, cap: int) -> BinaryIO:
@@ -304,7 +307,9 @@ def take_run(
     becomes a row the api keeps, and a build can name as many as it likes. Each
     file is checked again once it is open, and a file that changed between the
     two looks -- which takes something still writing staging -- is refused, and
-    the files copied before it are removed again.
+    the files copied before it are removed again. Raises ``OSError`` where
+    ``dest`` cannot be held -- a link stands in its place -- before anything in
+    it is cleared.
 
     The solid a build leaves for the solid store, the leaves a closure built
     and the distinct solids a build of several parts leaves, are taken last, on
@@ -330,15 +335,25 @@ def take_run(
     try:
         names, solid, leaves, part_solids, kit = _listed(held, max_files, leaves_only)
         _check_files(held, names, cap, max_bytes)
-        if not isinstance(dest, int):
+        if isinstance(dest, int):
+            into, ours = dest, False
+        else:
             dest.mkdir(parents=True, exist_ok=True)
-        for earlier in os.listdir(dest):
+            # Held once, and every file cleared, copied and taken back through
+            # it, so a link put in its place, or above it, then or later, has
+            # nothing written or removed where it points.
+            into, ours = hold_dir(dest), True
+    except BaseException:
+        os.close(held)
+        raise
+    try:
+        for earlier in os.listdir(into):
             if earlier_leaf(earlier) if leaves_only else _earlier_build_file(earlier):
-                _unlink(dest, earlier)
+                _unlink(into, earlier)
         copied, kept = 0, []
         try:
             for name in names:
-                size, _ = copy_file(held, name, dest, cap)
+                size, _ = copy_file(held, name, into, cap)
                 copied += size
                 kept.append(name)
                 if copied > max_bytes:
@@ -347,7 +362,7 @@ def take_run(
                     )
             extras = [SOLID_FILE] if solid and len(names) < max_files else []
             for name in [*extras, *sorted(leaves, key=leaf_number)]:
-                size = _take_if_it_fits(held, name, dest, min(cap, solid_cap, max_bytes - copied))
+                size = _take_if_it_fits(held, name, into, min(cap, solid_cap, max_bytes - copied))
                 if size is not None:
                     copied += size
                     kept.append(name)
@@ -358,14 +373,16 @@ def take_run(
                 # copied only to be refused once it is.
                 taking = [(name, min(cap, solid_cap)) for name in laid_out]
                 taking.append((KIT_FILE, min(cap, MAX_LAYOUT_BYTES)))
-                copied += _take_all_or_none(held, taking, dest, max_bytes - copied, kept)
+                copied += _take_all_or_none(held, taking, into, max_bytes - copied, kept)
             elif kit or laid_out:
                 logger.info("the build's part solids were left in staging: not a whole set")
         except BaseException:
             for name in kept:
-                _unlink(dest, name, missing_ok=True)
+                _unlink(into, name, missing_ok=True)
             raise
     finally:
+        if ours:
+            os.close(into)
         os.close(held)
     return frozenset(kept)
 
