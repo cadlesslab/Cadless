@@ -66,6 +66,7 @@ from cadless.catalog.thumbnail import (
     render_item_thumbnail,
 )
 from cadless.config import Settings, settings
+from cadless.server_paths import told_logged
 
 # Where this machine's side of a failed import goes. Nothing signs in to import
 # a package, so every word of a refusal is public — and the paths under the data
@@ -728,7 +729,9 @@ def _staged(
         try:
             load_manifest(staging)
         except ValueError as exc:
-            raise CatalogImportError(f"the rebuilt item would not load: {exc}") from exc
+            # Read where it was staged, so it can name the server's directories.
+            said = told_logged(str(exc), logger, "a rebuilt item would not load")
+            raise CatalogImportError(f"the rebuilt item would not load: {said}") from exc
     except RebuildRefused as exc:
         refusal = CatalogImportTooLarge if exc.too_large else CatalogImportError
         raise refusal(f"this package was not imported: {exc}") from exc

@@ -188,6 +188,105 @@ def test_generate_failure_persists_error_turn(client, store, monkeypatch):
     assert assistant.version_id == data["version"]["id"]
 
 
+def test_a_failure_naming_a_server_directory_is_kept_without_it(client, store, monkeypatch):
+    def denied(intent, export_dir, on_progress=None, prior_code=None):
+        raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
+
+    monkeypatch.setattr(gen, "generate_cad", denied)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with pytest.raises(PermissionError):
+        client.post(f"/projects/{pid}/generate", json={"prompt": "a cube"})
+
+    _, msgs = _messages_for_project(store, pid)
+    assert msgs[-1].error == "[Errno 13] Permission denied: '161'"
+
+
+_STORED_BEFORE = "[Errno 13] Permission denied: '/srv/data/artifacts/161'"
+
+
+# A failed version, and its turn where asked, as stored before errors were cut.
+def _kept_the_old_way(store, pid, *, with_messages):
+    import asyncio
+
+    async def _go():
+        await store.add_version(pid, "a cube", "bad", False, _STORED_BEFORE)
+        if with_messages:
+            sess = await store.get_or_create_session(pid)
+            await store.add_message(sess.id, "user", "a cube")
+            reply = await store.add_message(sess.id, "assistant", None, status="pending")
+            await store.update_message(reply.id, status="error", error=_STORED_BEFORE)
+
+    asyncio.run(_go())
+
+
+def test_an_error_stored_naming_a_server_directory_is_served_without_it(client, store):
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _kept_the_old_way(store, pid, with_messages=True)
+
+    reply = client.get(f"/projects/{pid}/messages").json()[-1]
+    assert reply["error"] == "[Errno 13] Permission denied: '161'"
+    (version,) = client.get(f"/projects/{pid}/versions").json()
+    assert version["error"] == "[Errno 13] Permission denied: '161'"
+
+
+def test_a_transcript_made_of_versions_is_served_without_a_server_directory(client, store):
+    # A project from before turns were stored has its transcript made of its
+    # versions, apart from the turns' own serving.
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _kept_the_old_way(store, pid, with_messages=False)
+
+    reply = client.get(f"/projects/{pid}/messages").json()[-1]
+    assert reply["error"] == "[Errno 13] Permission denied: '161'"
+
+
+def test_a_failed_tool_s_result_stored_naming_a_server_directory_is_served_without_it(
+    client, store
+):
+    import asyncio
+
+    from cadless.llm.types import ContentBlock
+
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    async def keep():
+        sess = await store.get_or_create_session(pid)
+        reply = await store.add_message(sess.id, "assistant", None, status="pending")
+        block = ContentBlock.of_tool_result(
+            tool_use_id="tu-1", content=f"PermissionError: {_STORED_BEFORE}", is_error=True
+        )
+        await store.update_message(reply.id, status="ok", blocks=[block])
+
+    asyncio.run(keep())
+    (block,) = client.get(f"/projects/{pid}/messages").json()[-1]["blocks"]
+    assert block["content"] == "PermissionError: [Errno 13] Permission denied: '161'"
+
+
+def test_a_failed_build_s_stored_result_is_served_readable_with_its_error_cut(client, store):
+    # The transcript reads it back as an object, for the build's findings: cut
+    # whole past the bound, it would no longer be one.
+    import asyncio
+    import json
+
+    from cadless.llm.types import ContentBlock
+
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    code = "result = None\n" * 500
+    kept = {"ok": False, "error": _STORED_BEFORE, "code": code, "assembly": {"ok": False}}
+
+    async def keep():
+        sess = await store.get_or_create_session(pid)
+        reply = await store.add_message(sess.id, "assistant", None, status="pending")
+        block = ContentBlock.of_tool_result(
+            tool_use_id="tu-1", content=json.dumps(kept), is_error=True
+        )
+        await store.update_message(reply.id, status="ok", blocks=[block])
+
+    asyncio.run(keep())
+    (block,) = client.get(f"/projects/{pid}/messages").json()[-1]["blocks"]
+    assert json.loads(block["content"]) == {**kept, "error": "[Errno 13] Permission denied: '161'"}
+
+
 def test_refine_user_message_uses_delta_prompt(client, store, monkeypatch):
     monkeypatch.setattr(gen, "generate_cad", _fake_success)
     pid = client.post("/projects", json={"name": "P"}).json()["id"]

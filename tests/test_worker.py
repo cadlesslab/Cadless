@@ -1046,7 +1046,7 @@ def test_what_a_build_says_is_logged_no_longer_than_the_paths_it_names(caplog):
     with caplog.at_level(logging.WARNING, logger="cadless.worker"):
         worker.ExecResult(ok=False, error=said)
 
-    (logged,) = [r.args[0] for r in caplog.records if r.name == "cadless.worker"]
+    (logged,) = [r.args[1] for r in caplog.records if r.name == "cadless.worker"]
     assert logged[0] == "/srv/" + "x" * 195
     assert logged[1:] == [f"/srv/{n}" for n in range(9)]
 

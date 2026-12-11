@@ -10,6 +10,7 @@ debounce, block assembly) is what's under test, not build123d geometry.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import tracemalloc
@@ -299,6 +300,49 @@ def test_identical_repeated_tool_calls_are_debounced():
     tool_results = [b for b in result.blocks if b.kind == "tool_result"]
     assert len(tool_results) == 2
     assert any(b.is_error for b in tool_results)
+
+
+class _DeniedPipeline(SpyPipeline):
+    """A pipeline whose run raises what a run raises where the artifacts
+    directory cannot be written."""
+
+    def run(self, intent, export_dir=None, **_):
+        raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
+
+
+def test_a_tool_that_raises_naming_a_server_directory_is_told_without_it():
+    # The stored block, the stream and the model are all told the same text,
+    # so the model is never shown a directory to repeat.
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("done"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+    events = list(agent.stream_turn(user_text="cube", context=_context(_DeniedPipeline())))
+
+    said = "PermissionError: [Errno 13] Permission denied: '161'"
+    (streamed,) = [e.data for e in events if e.kind == "tool_result"]
+    assert streamed["error"] == said
+    result = next(e for e in events if e.kind == "turn_end").data["result"]
+    (kept,) = [b for b in result.blocks if b.kind == "tool_result"]
+    assert kept.content == said
+    assert "/srv/data" not in repr(provider.calls[1]["messages"])
+
+
+def test_the_directory_a_tool_s_failure_loses_is_logged(caplog):
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("done"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+    with caplog.at_level(logging.WARNING, logger="cadless.agent"):
+        list(agent.stream_turn(user_text="cube", context=_context(_DeniedPipeline())))
+
+    assert "/srv/data/artifacts/161" in caplog.text
 
 
 # --- (d) set_parameters uses reparametrize, no model/pipeline call ----------
