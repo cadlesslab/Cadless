@@ -7,6 +7,7 @@ receive it; a refusal is checked for the sentence and for leaving nothing behind
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 import zipfile
@@ -449,6 +450,38 @@ def test_an_unreadable_part_is_refused_by_name(tmp_path, content, said):
     assert not out.exists()
 
 
+def test_a_part_that_is_a_pipe_is_refused_without_waiting_on_it(tmp_path, not_waited_on):
+    good = _box(tmp_path / "good.stl", (0, 0, 0), (10, 10, 10))
+    pipe = tmp_path / "pipe.stl"
+    os.mkfifo(pipe)
+    out = tmp_path / "plate.3mf"
+
+    with not_waited_on():
+        why = print_plate.make_plate([good, str(pipe)], ["good", "wing"], BED, str(out))
+
+    assert why is not None and why.startswith("The mesh of wing is not a binary STL")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("target", ["a mesh past the limit", "nothing"])
+def test_a_part_reached_through_a_link_is_refused(tmp_path, monkeypatch, target):
+    """A link where a part's mesh should be is refused rather than followed, to be
+    read or to be weighed: it would reach whatever it points at."""
+    # The box holds 12 triangles: weighed through the link, it is refused as too
+    # large, and a link to nothing is refused as unreadable.
+    monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 5)
+    real = tmp_path / "real.stl"
+    if target != "nothing":
+        _box(real, (0, 0, 0), (10, 10, 10))
+    (tmp_path / "linked.stl").symlink_to(real)
+    out = tmp_path / "plate.3mf"
+
+    why = print_plate.make_plate([str(tmp_path / "linked.stl")], ["lid"], BED, str(out))
+
+    assert why is not None and why.startswith("The mesh of lid is not a binary STL")
+    assert not out.exists()
+
+
 def test_parts_past_the_triangle_limit_are_refused_before_reading(tmp_path, monkeypatch):
     monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 20)
     # Unreadable and first: reached only if the meshes are read before the count.
@@ -467,7 +500,7 @@ def test_parts_past_the_triangle_limit_are_refused_before_reading(tmp_path, monk
 def test_parts_past_the_limit_as_read_are_refused(tmp_path, monkeypatch):
     """A file replaced after its size was taken is held to the cap as read."""
     monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 20)
-    monkeypatch.setattr(print_plate.os.path, "getsize", lambda _path: 0)
+    monkeypatch.setattr(print_plate, "_listed_triangles", lambda _path: 0)
     paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (10, 10, 10)) for i in range(2)]
     out = tmp_path / "plate.3mf"
 

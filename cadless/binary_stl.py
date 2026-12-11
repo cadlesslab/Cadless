@@ -28,6 +28,11 @@ FACET = np.dtype([("normal", "<f4", (3,)), ("corners", "<f4", (3, 3)), ("attribu
 BLOCK = 65_536
 
 
+def length_of(count: int) -> int:
+    """The length in bytes of a binary STL holding ``count`` facets."""
+    return FACETS_AT + count * FACET.itemsize
+
+
 def facet_count(opening: bytes, length: int) -> int | None:
     """The facet count a file of ``length`` bytes opening with ``opening`` holds,
     or ``None`` where it is not a binary STL: too short for a header, or a length
@@ -35,7 +40,7 @@ def facet_count(opening: bytes, length: int) -> int | None:
     if len(opening) < FACETS_AT:
         return None
     (count,) = COUNT.unpack_from(opening, HEADER)
-    return count if length == FACETS_AT + count * FACET.itemsize else None
+    return count if length == length_of(count) else None
 
 
 def facet_blocks(handle: BinaryIO, count: int) -> Iterator[np.ndarray]:

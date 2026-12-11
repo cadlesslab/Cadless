@@ -15,11 +15,7 @@ path wherever a GL context is unavailable.
 
 from __future__ import annotations
 
-import errno
 import io
-import os
-import re
-import stat
 import struct
 import time
 from array import array
@@ -29,7 +25,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from cadless.binary_stl import COUNT, FACET, FACETS_AT, HEADER
 from cadless.catalog.manifest import CatalogManifest, step_artifact_path
+from cadless.mesh_text import coordinates, face_corners, is_face, obj_lines, stl_vertices
+from cadless.plain_file import open_plain
 
 # A renderer takes (triangles (n,3,3) float64, out_path, size) and writes a PNG.
 # Where the caller bounds the drawing's time it is also handed ``deadline=``, a
@@ -111,15 +110,6 @@ _THUMBNAIL_REL = "artifacts/thumbnail.png"
 _SUPERSAMPLE = 2  # draw at 2x then downscale for cheap antialiasing
 _MARGIN = 0.08  # bbox-fit margin as a fraction of the canvas
 _BASE_RGB = np.array([116, 150, 185], dtype=np.float64)  # steel blue-gray
-
-# 50-byte binary STL facet record: normal, 3 vertices, attribute byte count.
-_STL_FACET = np.dtype(
-    [
-        ("normal", "<f4", (3,)),
-        ("verts", "<f4", (3, 3)),
-        ("attr", "<u2"),
-    ]
-)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,21 +206,13 @@ def _listed(path: Path) -> int:
 
 
 def _read(path: Path, most_bytes: int | None) -> bytes:
-    # Opened without waiting, so a pipe or a device is refused rather than read
-    # or waited on: only a plain file holds a mesh. Nor through a link: a name
-    # in an export directory is the built code's to choose, and a link there
-    # reads whatever it points at. A file that cannot be opened is named by its
-    # name, as every refusal here is: the error's own words carry where it is.
+    # A file that cannot be opened is named by its name, as every refusal here
+    # is: the error's own words carry where it is.
     try:
-        held = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        held = open_plain(path)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"{path.name} is a link, not a plain file") from None
         raise ValueError(f"{path.name} cannot be read: {exc.strerror}") from None
-    if not stat.S_ISREG(os.fstat(held).st_mode):
-        os.close(held)
-        raise ValueError(f"{path.name} is not a plain file")
-    with os.fdopen(held, "rb") as mesh:
+    with held as mesh:
         data = mesh.read() if most_bytes is None else mesh.read(most_bytes + 1)
     if most_bytes is not None and len(data) > most_bytes:
         raise ValueError(f"{path.name} is past {most_bytes} bytes, too large to draw")
@@ -241,37 +223,8 @@ def _past(most_drawn: int) -> DrawingTooLarge:
     return DrawingTooLarge(f"more than {most_drawn} triangles to draw")
 
 
-# The text formats are read only on the lines that hold what is read -- a corner,
-# or a face of three corners or more -- found by one search over the whole file,
-# so a line that holds nothing costs no more than the search; read a line at a
-# time, a file of empty lines cost seconds. A line found is read a word at a time,
-# with the numbers kept in flat arrays: split whole, a file made lists and objects
-# many times its own size, and a face line of one corner after another as many
-# words as it has corners before any could be counted, and nothing is copied out
-# of the file to be read. Lines end at \n, \r\n or \r. The search opens on a line
-# ending, which is what lets it skip ahead quickly, so the first line, which has
-# none before it, is matched on its own.
-_WORD = re.compile(rb"\S+")
-# A corner's three coordinates are taken by the search itself, and a corner line
-# without three is found too, as one with none, so that it is refused.
-_XYZ = rb"(?:[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+))?"
-_STL_CORNER = rb"[ \t]*vertex(?=[ \t\r\n]|\Z)" + _XYZ
-_OBJ_LINE = rb"[ \t]*(?:v(?=[ \t\r\n]|\Z)" + _XYZ + rb"|f[ \t]+(\S+[ \t]+\S+[ \t]+\S[^\r\n]*))"
-_STL_FIRST, _STL_REST = re.compile(_STL_CORNER), re.compile(rb"[\r\n]" + _STL_CORNER)
-_OBJ_FIRST, _OBJ_REST = re.compile(_OBJ_LINE), re.compile(rb"[\r\n]" + _OBJ_LINE)
-
-
-def _lines(first: re.Pattern, rest: re.Pattern, data: bytes):
-    """Each line of ``data`` that ``first``, or ``rest`` after a line ending, matches."""
-    opening = first.match(data)
-    if opening is not None:
-        yield opening
-    yield from rest.finditer(data)
-
-
-def _words(data: bytes, line: re.Match, group: int):
-    """The words of one group of a line found, read where they lie in ``data``."""
-    return _WORD.finditer(data, line.start(group), line.end(group))
+# The text formats' numbers are kept in flat arrays: held as lists of numbers, a
+# file made objects many times its own size.
 
 
 def _load_stl(data: bytes, most_drawn: int | None) -> np.ndarray:
@@ -279,34 +232,33 @@ def _load_stl(data: bytes, most_drawn: int | None) -> np.ndarray:
     # headers may also start with "solid", so require the keyword too.
     if data[:5].lower() == b"solid" and b"facet" in data:
         corners = array("d")
-        for line in _lines(_STL_FIRST, _STL_REST, data):
+        for line in stl_vertices(data):
             if most_drawn is not None and len(corners) >= 9 * most_drawn:
                 raise _past(most_drawn)
-            corners.extend(_coordinates(line))
+            corners.extend(coordinates(line))
         return np.frombuffer(corners, dtype=np.float64).reshape(-1, 3, 3)
-    if len(data) < 84:
+    if len(data) < FACETS_AT:
         raise ValueError("shorter than an STL header")
-    (count,) = struct.unpack_from("<I", data, 80)
+    (count,) = COUNT.unpack_from(data, HEADER)
     hold_drawn(count, most_drawn)
-    facets = np.frombuffer(data, dtype=_STL_FACET, count=count, offset=84)
-    return facets["verts"].astype(np.float64)
+    facets = np.frombuffer(data, dtype=FACET, count=count, offset=FACETS_AT)
+    return facets["corners"].astype(np.float64)
 
 
 def _load_obj(data: bytes, most_drawn: int | None) -> np.ndarray:
     verts = array("d")
     tris = array("q")
-    for line in _lines(_OBJ_FIRST, _OBJ_REST, data):
-        if line.start(4) < 0:
+    for line in obj_lines(data):
+        if not is_face(line):
             # No more corners than the triangles drawn could use.
             if most_drawn is not None and len(verts) >= 9 * most_drawn:
                 raise _past(most_drawn)
-            verts.extend(_coordinates(line))
+            verts.extend(coordinates(line))
         else:
-            # "f v", "f v/vt", "f v/vt/vn", "f v//vn"; negative = relative.
             # Fan-triangulated as the corners are read, so a face is counted
             # before it is built.
             count = len(verts) // 3
-            corners = (_corner(word.group(), count) for word in _words(data, line, 4))
+            corners = face_corners(data, line, count)
             first = next(corners, None)
             previous = next(corners, None)
             for corner in corners:
@@ -318,21 +270,6 @@ def _load_obj(data: bytes, most_drawn: int | None) -> np.ndarray:
         return np.empty((0, 3, 3), dtype=np.float64)
     points = np.frombuffer(verts, dtype=np.float64).reshape(-1, 3)
     return points[np.frombuffer(tris, dtype=np.int64).reshape(-1, 3)]
-
-
-def _coordinates(line: re.Match) -> tuple[float, float, float]:
-    x, y, z = line.group(1, 2, 3)
-    if x is None:
-        raise ValueError("a corner short of three coordinates")
-    return float(x), float(y), float(z)
-
-
-def _corner(word: bytes, count: int) -> int:
-    index = int(word.split(b"/", 1)[0])
-    index = index - 1 if index > 0 else count + index
-    if not 0 <= index < count:
-        raise ValueError("a face names a corner the file has not given")
-    return index
 
 
 # --------------------------------------------------------------------------- #

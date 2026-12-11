@@ -202,6 +202,11 @@ class ScopedStore:
             version_id, volume=volume, bbox=bbox, files=files, owner=self._owner
         )
 
+    async def refile_sizes(
+        self, version_id: int, *, volume: float | None, bbox: Sequence[float] | None
+    ) -> None:
+        await self._store.refile_sizes(version_id, volume=volume, bbox=bbox, owner=self._owner)
+
     async def keep_version_solid(
         self,
         version_id: int,
