@@ -74,6 +74,7 @@ from cadless.params import extract_params
 from cadless.pipeline import MESHES_MOST_BYTES, Pipeline
 from cadless.rag import retrieve_grounding
 from cadless.scoped_store import ScopedStore
+from cadless.server_paths import told
 from cadless.store import ScriptVersion
 from cadless.vlm_critique import VlmCritic
 
@@ -1004,6 +1005,8 @@ async def chat(
             # all, so the API key is one attribute access away; the message and
             # the traceback carry neither.
             logger.exception("chat turn failed for project %s", project_id)
+            # Logged whole above; a person is told it without the server's paths.
+            said = told(str(exc))
             # Auto-revert policy: an aborted/failed turn must never leave
             # current pointing at a failed/partial version — guarantee last OK.
             # Under the write lock, since a write whose wait timed out in the
@@ -1013,12 +1016,12 @@ async def chat(
                 await store.update_message(
                     assistant.id,
                     status="error",
-                    error=str(exc),
+                    error=said,
                     blocks=[*produced_blocks, *critique_blocks],
                     version_id=fallback_id,
                 )
                 settled = turn.settled = True
-            emit({"event": "error", "detail": str(exc)})
+            emit({"event": "error", "detail": said})
         except BaseException:
             interrupted = True
             raise
