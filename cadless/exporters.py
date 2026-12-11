@@ -444,7 +444,9 @@ def _write_glb(
         for leaf in _leaves(shape):
             if leaf.wrapped is not None and _has_a_bare_face(leaf.wrapped):
                 named = leaf.label or "a shape"
-                raise RuntimeError(f"{named}: a face of it carries no mesh to write {path} from")
+                raise RuntimeError(
+                    f"{named}: a face of it carries no mesh to write {str(path)!r} from"
+                )
     _quiet_occt()
     placed = shape.location
     shape.location = placed * Location((0, 0, 0), (1, 0, 0), -90)
@@ -466,7 +468,7 @@ def _write_glb(
             BRepTools.Clean_s(shape.wrapped)
         shape.location = placed
     if not written:
-        raise RuntimeError(f"the glTF writer did not write {path}")
+        raise RuntimeError(f"the glTF writer did not write {str(path)!r}")
 
 
 def _write_step(shape, path: str, *, instanced: bool = False) -> None:
@@ -500,7 +502,7 @@ def _write_step(shape, path: str, *, instanced: bool = False) -> None:
     Interface_Static.SetIVal_s("write.precision.mode", _STEP_PRECISION_AVERAGE)
     writer.Transfer(doc, STEPControl_StepModelType.STEPControl_AsIs)
     if writer.Write(path) != IFSelect_ReturnStatus.IFSelect_RetDone:
-        raise RuntimeError(f"the STEP writer did not write {path}")
+        raise RuntimeError(f"the STEP writer did not write {str(path)!r}")
 
 
 def export_step(result, out_dir: str, name: str = "model") -> str:
@@ -605,14 +607,14 @@ def glb_triangles(path: str | os.PathLike) -> int:
     with open(path, "rb") as fh:
         head = fh.read(_GLB_HEADER.size + _GLB_CHUNK.size)
         if len(head) < _GLB_HEADER.size + _GLB_CHUNK.size:
-            raise ValueError(f"{path} is too short to be a binary glTF")
+            raise ValueError(f"{str(path)!r} is too short to be a binary glTF")
         magic, _version, _length = _GLB_HEADER.unpack_from(head)
         size, kind = _GLB_CHUNK.unpack_from(head, _GLB_HEADER.size)
         if magic != b"glTF" or kind != b"JSON":
-            raise ValueError(f"{path} is no binary glTF")
+            raise ValueError(f"{str(path)!r} is no binary glTF")
         text = fh.read(size)
     if len(text) != size:
-        raise ValueError(f"{path} ends inside its own JSON")
+        raise ValueError(f"{str(path)!r} ends inside its own JSON")
     try:
         document = json.loads(text)
         accessors = document.get("accessors", [])
@@ -620,11 +622,11 @@ def glb_triangles(path: str | os.PathLike) -> int:
         for mesh in document.get("meshes", []):
             for primitive in mesh["primitives"]:
                 if primitive.get("mode", _TRIANGLES) != _TRIANGLES:
-                    raise ValueError(f"{path} draws something other than triangles")
+                    raise ValueError(f"{str(path)!r} draws something other than triangles")
                 at = primitive.get("indices", primitive["attributes"]["POSITION"])
                 total += accessors[at]["count"] // 3
     except (KeyError, IndexError, TypeError, AttributeError) as unread:
-        raise ValueError(f"{path} does not read as a glTF's meshes: {unread!r}") from None
+        raise ValueError(f"{str(path)!r} does not read as a glTF's meshes: {unread!r}") from None
     return total
 
 
@@ -716,7 +718,7 @@ def export_stl(
         writer = StlAPI_Writer()
         writer.ASCIIMode = False
         if not writer.Write(result.wrapped, path):
-            raise RuntimeError(f"the STL writer did not write {path}")
+            raise RuntimeError(f"the STL writer did not write {str(path)!r}")
         return path
     _export_stl(
         _to_cut_anew(result),

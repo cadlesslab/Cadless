@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,6 +21,14 @@ BOX = 'params = {"w": 10.0, "n": 2}\nresult = Box(params["w"], 1, 1)\n'
 
 def _settings(**changes) -> Settings:
     return Settings(worker_url="http://worker:9000", **changes)
+
+
+# A toolchain the worker could report, other than this process's own: another
+# runtime, as a worker built from another tree has. Not another Python, which the
+# key library refuses to key on this one.
+WORKER = re.sub(
+    r"runtime=[0-9a-f]+", "runtime=" + "1" * 64, toolchain_identity(helpers_called(BOX))
+)
 
 
 class _Builder:
@@ -44,7 +53,7 @@ class _Builder:
         res = (
             self.results.pop(0)
             if self.results
-            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))
+            else ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=WORKER)
         )
         return Rebuild(res, res.ok, res.error, None, None)
 
@@ -265,34 +274,9 @@ def test_a_step_s_build_error_is_passed_on_without_where_this_machine_keeps_its_
             [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
         )
 
-    assert str(data) not in str(refused.value)
-    assert "No space left on device" in str(refused.value)
-
-
-@pytest.mark.parametrize("spelled", ["relative", "symlinked"])
-def test_a_build_error_naming_a_resolved_data_directory_is_passed_on_without_it(
-    tmp_path, monkeypatch, spelled
-):
-    """The worker names the directory it resolved, which is not the one the
-    settings spell when that one is relative or reached through a link."""
-    real = tmp_path / "real-data"
-    real.mkdir()
-    if spelled == "relative":
-        monkeypatch.chdir(tmp_path)
-        data = Path("real-data")
-    else:
-        data = tmp_path / "linked-data"
-        data.symlink_to(real)
-    staged = real.resolve() / "worker-staging" / "run-1" / "model.stl"
-    error = f"OSError: [Errno 28] No space left on device: '{staged}'"
-    builder = _Builder(results=[ExecResult(ok=False, error=error)])
-
-    with pytest.raises(RebuildRefused) as refused:
-        rebuild_steps(
-            [BOX], tmp_path, scale=1.0, settings=_settings(data_dir=data), rebuild=builder
-        )
-
-    assert str(tmp_path) not in str(refused.value)
+    assert str(refused.value) == (
+        "step 1 no longer builds: OSError: [Errno 28] No space left on device: 'model.stl'"
+    )
 
 
 def test_a_worker_that_cannot_take_the_build_is_unavailable_not_a_refusal(tmp_path):
@@ -303,15 +287,15 @@ def test_a_worker_that_cannot_take_the_build_is_unavailable_not_a_refusal(tmp_pa
 
 
 def test_the_worker_s_reason_for_not_taking_a_build_is_not_passed_on(tmp_path):
-    """It can name where this machine keeps its files, and the refusal goes to
-    whoever sent the package."""
-    reason = "could not copy /srv/data/.importing/run-1/model.stl: [Errno 28]"
+    """It is how this machine runs its builds, and the refusal goes to whoever
+    sent the package."""
+    reason = "the queue on build-host-7 is full"
     builder = _Builder(results=[ExecResult(ok=False, unavailable=True, error=reason)])
 
     with pytest.raises(RebuildUnavailable) as refused:
         rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
 
-    assert "/srv/data" not in str(refused.value)
+    assert "build-host-7" not in str(refused.value)
 
 
 def test_the_budget_shortens_the_last_clock_and_stops_the_next_step(tmp_path):
@@ -369,11 +353,42 @@ def test_volume_box_and_part_names_are_the_rebuild_s(tmp_path):
 
 
 def test_a_step_is_keyed_with_each_param_typed_as_its_literal_is_written(tmp_path):
+    # The worker's toolchain is not this process's, so keying with this one would show.
+    assert WORKER != toolchain_identity(helpers_called(BOX))
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
-    toolchain = toolchain_identity(helpers_called(BOX))
-    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, toolchain)
+    expected = leaf_key(BOX, {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}, WORKER)
     assert (step.key, step.unkeyed) == (expected, None)
+
+
+def test_a_step_whose_worker_names_no_toolchain_is_rebuilt_unkeyed(tmp_path):
+    built = ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0))
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=[built])
+    )
+
+    assert step.key is None
+    assert "did not name, in the form the key library writes" in step.unkeyed
+    assert step.files
+
+
+def test_one_script_rebuilt_on_two_toolchains_is_keyed_for_each(tmp_path):
+    other = WORKER.replace("runtime=" + "1" * 64, "runtime=" + "2" * 64)
+    results = [
+        ExecResult(ok=True, volume=2.0, bbox=(1.0, 2.0, 3.0), toolchain=toolchain)
+        for toolchain in (WORKER, other)
+    ]
+
+    first, second = rebuild_steps(
+        [BOX, BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder(results=results)
+    )
+
+    params, types = {"w": 10.0, "n": 2}, {"w": "float", "n": "int"}
+    assert (first.key, second.key) == (
+        leaf_key(BOX, params, types, WORKER),
+        leaf_key(BOX, params, types, other),
+    )
 
 
 @pytest.mark.parametrize(

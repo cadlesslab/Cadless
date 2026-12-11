@@ -40,7 +40,7 @@ from cadless.catalog.importer import imported_catalog_root
 from cadless.catalog.pack import MAX_UNCOMPRESSED_BYTES, digest_of
 from cadless.config import settings
 from cadless.store import Store
-from tests.cls_fixtures import packed, rebuild_without_a_worker
+from tests.cls_fixtures import STEP_SOURCE, packed, rebuild_without_a_worker, write_item
 from tests.zip_records import rewritten
 
 
@@ -50,7 +50,6 @@ def _rebuilt_by_a_stand_in(monkeypatch):
     return rebuild_without_a_worker(monkeypatch)
 
 
-STEP_SOURCE = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
 BANNED_SOURCE = "import os\n\nresult = os.getcwd()\n"
 
 
@@ -66,29 +65,6 @@ def client(tmp_path):
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
     with TestClient(create_app(store=store)) as c:
         yield c
-
-
-def write_item(root: Path, name: str = "l-bracket", *, step_source: str = STEP_SOURCE) -> Path:
-    """One mechanical catalog item, wherever it is asked for."""
-    item = root / name
-    (item / "steps").mkdir(parents=True)
-    (item / "artifacts" / "01").mkdir(parents=True)
-    (item / "steps" / "01.py").write_text(step_source)
-    (item / "artifacts" / "01" / "model.stl").write_bytes(b"solid\n")
-    (item / "manifest.json").write_text(
-        json.dumps(
-            {
-                "id": name,
-                "name": name.replace("-", " ").title(),
-                "domain": "mechanical",
-                "tags": ["bracket"],
-                "steps": [{"index": 1, "instruction": "A bracket.", "code": "steps/01.py"}],
-            },
-            indent=2,
-        )
-    )
-    (item / "source.json").write_text(json.dumps({"license": "MIT"}, indent=2))
-    return item
 
 
 def packaged(tmp_path: Path, name: str = "l-bracket", *, step_source: str = STEP_SOURCE) -> bytes:
@@ -993,3 +969,24 @@ def test_overwrite_does_not_reach_past_the_received_root(tmp_path):
     assert refused.value.status_code == 403, refused.value.detail
     # Refused with the bundled item still on disk, untouched.
     assert (bundled / "manifest.json").exists()
+
+
+def test_an_item_that_would_not_load_is_refused_without_where_it_was_staged(
+    client, tmp_path, monkeypatch, caplog
+):
+    # The read-back names the directory it read, which is the server's.
+    staged: list[str] = []
+
+    def unloadable(item_dir):
+        staged.append(str(item_dir))
+        raise ValueError(f"no manifest.json in {item_dir}")
+
+    monkeypatch.setattr(catalog_importer, "load_manifest", unloadable)
+    with caplog.at_level(logging.WARNING, logger="cadless.catalog.importer"):
+        r = post(client, packaged(tmp_path))
+
+    assert r.status_code == 400
+    said = r.json()["detail"]
+    assert said.startswith("the rebuilt item would not load: no manifest.json in ")
+    assert "/" not in said
+    assert staged[0] in caplog.text

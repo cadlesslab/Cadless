@@ -920,6 +920,22 @@ def test_a_writer_that_fails_costs_the_guide_and_not_the_build(monkeypatch):
     assert any(e.get("status") == "error" for e in errors)
 
 
+def test_a_guide_that_cannot_be_written_says_why_without_where_the_server_keeps_a_file(
+    monkeypatch,
+):
+    class _DeniedWriter:
+        def write(self, *a, **kw):
+            raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161/guide.json")
+
+    _, events = _run(FakeGen(), _sound(), monkeypatch, guide_writer=_DeniedWriter())
+    (said,) = [
+        e["error"]
+        for e in events
+        if e.get("event") == "stage" and e.get("phase") == "guide" and e.get("error")
+    ]
+    assert said == "guide unavailable: [Errno 13] Permission denied: 'guide.json'"
+
+
 def test_the_writer_is_given_the_measured_order_and_joints(monkeypatch):
     seen = {}
 

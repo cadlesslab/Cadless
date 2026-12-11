@@ -2,6 +2,7 @@
 import the OCCT kernel."""
 
 import json
+import logging
 import marshal
 import math
 import os
@@ -19,6 +20,7 @@ from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
 from cadless.staging import StagingRefused, take_run
 from cadless.worker import run_code
+from tests.busy_child import busy_on_every_processor
 from tests.detached import DETACH, running
 from tests.measuring import measures
 
@@ -905,6 +907,39 @@ def test_a_child_past_its_file_size_ends_on_it_whatever_its_starter_ignored(tmp_
     assert done.returncode == -signal.SIGXFSZ
 
 
+#: Stands in for the interpreter: run as a build's child, it is the busy child;
+#: run as anything else, the holder among them, it is the interpreter.
+_BUSY_AS_THE_CHILD = """#!/bin/sh
+if [ "$2" = "cadless._worker_child" ]; then
+    exec "{child}" "$@"
+fi
+exec "{python}" "$@"
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the CPU limit's signals are Linux's")
+@pytest.mark.parametrize("holds", [True, False], ids=["held", "unheld"])
+def test_a_child_busy_on_every_processor_it_is_given_ends_on_the_clock(
+    tmp_path, monkeypatch, holds
+):
+    # The clock is what a build is held to, and the CPU limit the backstop
+    # behind it. A child's CPU time counts all of its threads: held to the clock
+    # and a second, as if it ran one thread, a child on every processor ended on
+    # the CPU limit long before its clock. Only the child is the busy one: a
+    # holder standing in its place would keep no clock at all.
+    child = busy_on_every_processor(tmp_path / "child")
+    interpreter = tmp_path / "python"
+    interpreter.write_text(_BUSY_AS_THE_CHILD.format(child=child, python=sys.executable))
+    interpreter.chmod(0o755)
+    monkeypatch.setattr(worker, "sys", types.SimpleNamespace(executable=str(interpreter)))
+    monkeypatch.setattr(worker, "_HOLDS", holds)
+
+    res = worker._run_child([], wall=3.0, check=None, kinds=None, tmp=str(tmp_path))
+
+    assert res.timed_out
+    assert "exceeded 3s" in res.error
+
+
 @pytest.mark.skipif(os.name != "posix", reason="the limits are POSIX's")
 def test_a_child_under_the_limits_writes_no_core():
     # Its environment holds what the process that started it was given.
@@ -1072,6 +1107,130 @@ def test_an_export_directory_that_cannot_be_listed_fails_before_the_build_runs(t
 
     assert not res.ok and "cannot be listed" in res.error
     assert list(shut.iterdir()) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a directory whatever its mode")
+@pytest.mark.parametrize("kind", ["step", "glb"])
+def test_a_build_that_cannot_write_its_files_names_them_but_not_where_they_are_kept(
+    tmp_path, caplog, kind
+):
+    # What a failed build says reaches the person who asked for it; where the
+    # server keeps a build's files is the server's own.
+    # A space in the server's own directory, as a path is cut only as far as its
+    # first space where nothing marks where it ends.
+    shut = tmp_path / "server only" / "out"
+    shut.mkdir(parents=True)
+    shut.chmod(0o500)
+    try:
+        with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+            res = run_code(_BOX, export_dir=str(shut), kinds=[kind])
+    finally:
+        shut.chmod(0o700)
+
+    assert not res.ok and f"model.{kind}" in res.error
+    assert "server only" not in res.error and "only/out" not in res.error, res.error
+    assert str(shut / f"model.{kind}") in caplog.text
+
+
+def test_a_child_that_ends_before_it_reports_names_no_server_directory(tmp_path, caplog):
+    # What a child that ends before it can report wrote last is its traceback,
+    # through the server's install and the build's staging. The person is told
+    # which file; the server's log, where.
+    gone = tmp_path / "server-only" / "model.py"
+    with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+        res = worker._run_child(
+            [str(gone), "", "1", ""], wall=60, check=None, kinds=None, tmp=str(tmp_path)
+        )
+
+    assert not res.ok and "model.py" in res.error
+    assert "/" not in res.error, res.error
+    assert str(gone) in caplog.text
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        '  File "/srv/' + "d" * 600 + '/child.py", line 3\nOSError: gone',
+        "x" * 5000 + '\n  File "/srv/' + "d" * 4100 + '/child.py", line 3\nOSError: gone',
+    ],
+    ids=["shorter-than-what-is-read", "longer-than-what-is-read"],
+)
+def test_a_child_s_last_words_open_on_no_part_of_a_path(written):
+    """Shortened before it is cut, the end of what a child wrote can open part-way
+    through a path, which is then no path to cut."""
+    told = worker._last_words(written)
+
+    assert "/" not in told, told
+    assert told.endswith("gone")
+
+
+def test_a_child_s_last_line_longer_than_what_is_read_is_not_told():
+    assert worker._last_words("x" * 100 + "\nOSError: /srv/" + "d" * 5000 + "/c gone") == ""
+
+
+@pytest.mark.parametrize(
+    "said",
+    [" /a" * 2_000_000, "'/" + "a" * 24_000_000],
+    ids=["many-paths", "a-quote-never-closed"],
+)
+def test_a_failure_of_any_length_is_told_at_the_cost_of_a_short_one(said, caplog):
+    """What a build raises is as long as it chose, and the cut costs in proportion."""
+    spent = time.thread_time()
+    with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+        res = worker.ExecResult(ok=False, error=said)
+
+    assert time.thread_time() - spent < 0.1
+    assert len(res.error) <= 4000 and res.error.endswith(" …")
+    assert worker.ExecResult(ok=False, error=res.error).error == res.error
+
+
+def test_a_result_is_cut_where_it_is_made_and_the_paths_cut_are_logged(caplog):
+    with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+        res = worker.ExecResult(ok=False, error="could not write '/srv/stage/1/model.step'")
+
+    assert res.error == "could not write 'model.step'"
+    assert "/srv/stage/1/model.step" in caplog.text
+
+
+def test_what_a_build_says_is_logged_no_longer_than_the_paths_it_names(caplog):
+    """The words are the build's to choose and as long as it likes; what the
+    operator needs of them is where the server's files are."""
+    said = "/srv/" + "x" * 1000 + " " + " ".join(f"/srv/{n}" for n in range(50))
+    with caplog.at_level(logging.WARNING, logger="cadless.worker"):
+        worker.ExecResult(ok=False, error=said)
+
+    (logged,) = [r.args[1] for r in caplog.records if r.name == "cadless.worker"]
+    assert logged[0] == "/srv/" + "x" * 195
+    assert logged[1:] == [f"/srv/{n}" for n in range(9)]
+
+
+def test_a_leaf_s_failure_is_cut_as_the_build_s_is():
+    res = worker.ExecResult(
+        ok=False,
+        solids=[
+            {"key": "a", "error": "built, but not stored: '/srv/solids/a/leaf_0.step'"},
+            {"key": "b", "error": None},
+            {"key": "c", "error": ["/srv/solids/c/leaf_1.step"]},
+        ],
+    )
+
+    assert res.solids == [
+        {"key": "a", "error": "built, but not stored: 'leaf_0.step'"},
+        {"key": "b", "error": None},
+        {"key": "c", "error": "['leaf_1.step']"},
+    ]
+
+
+def test_a_failure_a_worker_reports_names_no_server_directory():
+    # A worker on another host, or on an earlier release, says what it says.
+    said = {
+        "ok": False,
+        "error": "post-process: RuntimeError: did not write /srv/stage/1/model.step",
+    }
+
+    res = worker._read_result(said, None)
+
+    assert res.error == "post-process: RuntimeError: did not write model.step"
 
 
 def test_a_budget_with_no_size_limit_to_lower_still_counts_the_run_s_cap(monkeypatch, tmp_path):

@@ -35,6 +35,7 @@ from cadless.item_key import (
     canonical_pose,
     canonical_recipe,
     helpers_called,
+    is_toolchain,
     item_key,
     jcs,
     leaf_key,
@@ -1013,6 +1014,7 @@ _NOT_HASHED = {
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
     "_held": "holds a build's processes and ends with its child's code; it shapes nothing",
     "reaper": "stops the processes a build leaves; it shapes nothing",
+    "server_paths": "cuts where the server keeps a file out of what a failure says",
 }
 
 
@@ -1449,6 +1451,27 @@ def test_the_toolchain_must_hold_no_helpers_a_recipe_does_not_call() -> None:
 def test_a_toolchain_that_is_not_toolchain_text_is_refused(toolchain: object) -> None:
     with pytest.raises(ItemKeyError, match="toolchain"):
         leaf_key(PLATE, PLATE_PARAMS, PLATE_TYPES, toolchain)
+
+
+@pytest.mark.parametrize(
+    "toolchain",
+    [
+        pytest.param("garbage;" + TOOLCHAIN, id="a-part-before"),
+        pytest.param(TOOLCHAIN + ";zzz=1", id="a-part-after"),
+        pytest.param(TOOLCHAIN.replace("python=", "python=3.1;python="), id="a-part-twice"),
+        pytest.param(TOOLCHAIN.replace("0.11.1", "0.11.1\n"), id="a-control-character"),
+        pytest.param(TOOLCHAIN.replace("ab" * 32, "ab" * 31), id="a-short-digest"),
+    ],
+)
+def test_a_toolchain_not_in_the_form_toolchain_identity_writes_is_refused(toolchain: str) -> None:
+    # Each names this Python and agrees with the recipe on helpers: only its form is wrong.
+    with pytest.raises(ItemKeyError, match="form"):
+        leaf_key(PLATE, PLATE_PARAMS, PLATE_TYPES, toolchain)
+
+
+def test_the_form_a_toolchain_is_read_in_is_the_one_toolchain_identity_writes() -> None:
+    assert is_toolchain(toolchain_identity())
+    assert is_toolchain(toolchain_identity(helpers_called(JOINED)))
 
 
 MEMBERS = {

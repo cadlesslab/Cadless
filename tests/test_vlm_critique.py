@@ -619,6 +619,22 @@ class _BrokenCritic:
 
 
 @pytest.mark.build123d
+def test_a_critique_that_cannot_be_taken_says_why_without_where_the_server_keeps_a_file(
+    tmp_path,
+):
+    events: list[dict] = []
+    critic = _BrokenCritic(FileNotFoundError(2, "No such file", "/srv/data/artifacts/161/view.png"))
+    cfg = Settings(vlm_critique_enabled=True, repair_max_attempts=3)
+
+    Pipeline(generator=AlwaysGood(), config=cfg, critic=critic).run(
+        "a cube", export_dir=str(tmp_path), on_progress=events.append
+    )
+
+    (said,) = [e["error"] for e in events if e.get("phase") == "critique" and e.get("error")]
+    assert said == "critique unavailable: [Errno 2] No such file: 'view.png'"
+
+
+@pytest.mark.build123d
 @pytest.mark.parametrize(
     "exc",
     [ImagesUnsupported("fake"), RuntimeError("the provider is unreachable")],

@@ -58,6 +58,45 @@ def test_reparametrize_unknown_param_400(client, store):
     assert "unknown parameter" in r.json()["detail"]
 
 
+@pytest.mark.parametrize("value", ["NaN", "Infinity"])
+def test_reparametrize_a_number_that_is_not_finite_400(client, store, value):
+    # Spliced into the script, it is no literal: the script read back has no
+    # params, and the build fails on the name instead.
+    _pid, vid = _seed(store)
+    r = client.post(
+        f"/versions/{vid}/reparametrize",
+        content=f'{{"params": {{"size": {value}}}}}',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 400
+    assert "entry 'size' holds a number that is not finite" in r.json()["detail"]
+
+
+def test_reparametrize_a_name_with_a_lone_surrogate_400(client, store):
+    # Named in a refusal as unknown, it is one no reply can carry: the
+    # refusal itself failed, as a 500.
+    _pid, vid = _seed(store)
+    r = client.post(
+        f"/versions/{vid}/reparametrize",
+        content='{"params": {"\\ud800": 5}}',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 400
+    assert "keyed by a string with a lone surrogate" in r.json()["detail"]
+
+
+def test_reparametrize_a_deeply_nested_value_400(client, store):
+    # Refused as no number, string or boolean before anything walks into it.
+    _pid, vid = _seed(store)
+    r = client.post(
+        f"/versions/{vid}/reparametrize",
+        content='{"params": {"size": ' + "[" * 900 + "]" * 900 + "}}",
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 400
+    assert "override values must be numbers, strings, or booleans: size" in r.json()["detail"]
+
+
 def test_reparametrize_version_without_params_400(client, store):
     _pid, vid = _seed(store, code="from build123d import *\nresult = Box(1,1,1)\n", params={})
     r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"size": 5}})

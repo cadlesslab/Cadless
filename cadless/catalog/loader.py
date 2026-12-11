@@ -34,7 +34,7 @@ from cadless.catalog.manifest import (
     thumbnail_path,
 )
 from cadless.params import extract_params, unrecordable
-from cadless.scoped_store import AnyStore, system_view
+from cadless.scoped_store import AnyStore, BuildStore, system_view
 from cadless.store import Store
 
 logger = logging.getLogger(__name__)
@@ -159,8 +159,63 @@ def _copy_thumbnail(
     return _copy_artifact(store, version_id, thumbnail_path(item, manifest), "thumbnail.png")
 
 
+def _replayed(step: CatalogStep) -> tuple[str, str]:
+    """The user's and the assistant's words the loader replays beside ``step``:
+    its re-authored transcript where it carries one, else the legacy placeholder."""
+    if step.transcript is not None:
+        return step.transcript.user_prompt, step.transcript.assistant_message
+    return step.instruction, f"Built step {step.index}: {step.instruction}"
+
+
+async def _take_earlier_load(store: BuildStore, manifest: CatalogManifest) -> int | None:
+    """Mark the project a database from before ``catalog_item_id`` loaded this
+    item as, and return it; ``None`` where there is none.
+
+    Nothing else ties that project to its item, so loading the item would add a
+    second, marked copy beside it, and the first would stay an ordinary editable
+    project. A project is taken only where it is shaped exactly as the loader
+    writes one (:meth:`~cadless.store.Store.take_earlier_load`); one somebody
+    built on, talked to or reverted no longer is. The code is not compared, so
+    one loaded from an earlier edition whose words are unchanged is taken too.
+    Two so shaped are refused rather than guessed between: the item is not
+    loaded beside them, and is marked once all but one are gone. Where none is,
+    the local person's unmarked projects of its name are named as it is loaded
+    beside them: one can be a load of an edition whose words were changed since,
+    which nothing tells from a project of their own.
+    """
+    steps = [(step.instruction, *_replayed(step)) for step in manifest.steps]
+    loads = await store.take_earlier_load(manifest.name, steps, manifest.id)
+    found = loads.shaped
+    if len(found) > 1:
+        raise ValueError(
+            f"{manifest.id!r} was loaded as projects {', '.join(map(str, found))} before "
+            "catalog items were marked, and none was taken; remove all but one, and the "
+            "next start marks the one left"
+        )
+    if not found:
+        if loads.passed:
+            logger.warning(
+                "%r is loaded beside project(s) %s of its name, none of which replays this "
+                "edition's words as a load of it from before catalog items were marked "
+                "would. Where one is such a load, it stays an ordinary editable project; "
+                "delete it to keep one copy",
+                manifest.id,
+                ", ".join(map(str, loads.passed)),
+            )
+        return None
+    logger.info(
+        "marked project %d as %r, loaded before catalog items were marked", found[0], manifest.id
+    )
+    return found[0]
+
+
 async def load_house(
-    store: AnyStore, ledger: Ledger, house_dir: Path, *, reload: bool = False
+    store: AnyStore,
+    ledger: Ledger,
+    house_dir: Path,
+    *,
+    reload: bool = False,
+    adopt_earlier: bool = False,
 ) -> int | None:
     """Insert one house; return the new project id, or ``None`` if skipped.
 
@@ -180,6 +235,14 @@ async def load_house(
     of the four call sites is what stops the same item being private when it
     arrived one way and shared when it arrived another. What a user makes *from*
     one is theirs, because customising is a clone.
+
+    ``adopt_earlier`` marks the project a database from before catalog items were
+    marked loaded the item as, rather than adding a second
+    (:func:`_take_earlier_load`). It is for a start of the app, and for the
+    catalog it ships: a load a person asks for -- an import, the command line --
+    leaves an unmarked project alone, whatever it looks like, and so does a
+    start's load of an item received, which the person's own project, published
+    and imported back, is shaped exactly as a load of.
     """
     store = system_view(store)
     house_dir = Path(house_dir)
@@ -195,6 +258,8 @@ async def load_house(
     # import the whole catalog again, leaving the first copy behind as an ordinary
     # editable project.
     loaded_as = await store.project_id_for_catalog_item(manifest.id)
+    if loaded_as is None and adopt_earlier:
+        loaded_as = await _take_earlier_load(store, manifest)
     content_hash: str | None = None
     if loaded_as is not None and not reload:
         stored = await asyncio.to_thread(_stored_content_hash, ledger, manifest.id)
@@ -271,14 +336,7 @@ async def load_house(
                 )
                 for dst in copied:
                     await store.add_artifact(version.id, kind, dst)
-            # Replay a realistic conversation when the step carries a re-authored
-            # transcript; otherwise fall back to the legacy placeholder.
-            if step.transcript is not None:
-                user_text = step.transcript.user_prompt
-                assistant_text = step.transcript.assistant_message
-            else:
-                user_text = step.instruction
-                assistant_text = f"Built step {step.index}: {step.instruction}"
+            user_text, assistant_text = _replayed(step)
             await store.add_message(session.id, "user", user_text)
             await store.add_message(
                 session.id,
@@ -462,8 +520,11 @@ async def load_all(
     catalog_dir: Path,
     *,
     reload: bool = False,
+    adopt_earlier: bool = False,
 ) -> dict[str, int | None]:
     """Load every item in a directory; return each one's new project id or None.
+
+    ``adopt_earlier`` reaches :func:`load_house`.
 
     One unreadable item costs only itself. `discover_houses` counts any
     directory holding a manifest, and items arrive from outside now as well as
@@ -477,7 +538,9 @@ async def load_all(
     for house_id in discover_houses(catalog_dir):
         item_dir = Path(catalog_dir) / house_id
         try:
-            results[house_id] = await load_house(store, ledger, item_dir, reload=reload)
+            results[house_id] = await load_house(
+                store, ledger, item_dir, reload=reload, adopt_earlier=adopt_earlier
+            )
         except Exception:
             logger.exception("catalog item could not be loaded: %s", item_dir)
             results[house_id] = None

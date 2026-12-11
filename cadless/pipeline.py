@@ -61,6 +61,7 @@ from cadless.llm.types import ContentBlock
 from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
 from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
+from cadless.server_paths import told, told_logged
 from cadless.staging import StagingRefused, hold, write_file
 from cadless.validation import ValidationResult, validate_code
 from cadless.worker import ExecResult, run_code
@@ -305,8 +306,9 @@ UNAVAILABLE_STAGE = "unavailable"
 
 def _gated(code: str) -> ValidationResult:
     """The gate's verdict on ``code``, refusing as well a ``params`` block a version
-    could not record, so the repair is told why rather than the build failing to
-    be recorded once it has run.
+    could not record or give back, so the repair is told why rather than the
+    build failing to be recorded, or being read back as something else, once it
+    has run.
 
     Asked beside the gate rather than by it: the gate is the sandbox's first
     layer and is copied as it is where this package is not.
@@ -868,7 +870,9 @@ class Pipeline:
                 return GenerationResult(
                     ok=False,
                     intent=intent,
-                    error=f"candidate {idx} raised: {exc!r}",
+                    error=told_logged(
+                        f"candidate {idx} raised: {exc!r}", logger, "a candidate failed"
+                    ),
                 )
 
         with ThreadPoolExecutor(max_workers=count) as pool:
@@ -936,7 +940,7 @@ class Pipeline:
             logger.warning(
                 "render critique unavailable, skipping: %s", exc, exc_info=not isinstance(exc, held)
             )
-            _emit_stage(on_progress, "critique", "error", n, f"critique unavailable: {exc}")
+            _emit_stage(on_progress, "critique", "error", n, told(f"critique unavailable: {exc}"))
             return None
 
     def _guide(
@@ -1226,7 +1230,7 @@ def _write_guide(
         # raises, and left there they are filed against a version whose guide is
         # absent.
         _clear_guide_frames(export_dir)
-        _emit_stage(on_progress, "guide", "error", n, f"guide unavailable: {exc}")
+        _emit_stage(on_progress, "guide", "error", n, told(f"guide unavailable: {exc}"))
         return None
 
 
