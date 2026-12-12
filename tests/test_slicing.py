@@ -948,3 +948,20 @@ class TestATurnedModelIsCentredFirst:
 
         assert [path for path, _ in given] == [rail]
         assert self._dirs(tmp_path) == []
+
+
+@pytest.mark.parametrize("make", ["pipe", "link"])
+def test_a_mesh_that_is_not_a_plain_file_is_not_centred_or_waited_on(tmp_path, make, not_waited_on):
+    from tests.stl_boxes import box_stl
+
+    mesh = tmp_path / "part.stl"
+    if make == "pipe":
+        os.mkfifo(mesh)
+    else:
+        mesh.symlink_to(box_stl(tmp_path / "real.stl", (0, 0, 0), (10, 10, 10)))
+    (tmp_path / "out").mkdir()
+
+    with not_waited_on():
+        centred = slicing._centred(str(mesh), str(tmp_path / "out"))
+
+    assert centred is None

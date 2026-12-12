@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cadless import binary_stl
 from cadless.assembly_check import (
     ASSEMBLY_CHECKS,
     PARTS_CHECKS,
@@ -1352,7 +1353,7 @@ def _clear_assembly_motion(export_dir) -> None:
 #: parts takes time in the square of their number, so the motion of an order of
 #: more parts than this is not written at all.
 MESHES_MOST_PARTS = 64
-MESHES_MOST_BYTES = 84 + 50 * 200_000
+MESHES_MOST_BYTES = binary_stl.length_of(200_000)
 
 
 def _read_meshes(directory: Path, past: str) -> list | None:
