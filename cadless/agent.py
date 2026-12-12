@@ -60,6 +60,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from cadless.assembly_check import requested_slack
+from cadless.catalog.manifest import StepGeometry
 from cadless.config import Settings, settings
 from cadless.llm.provider import ChatProvider, ImagesUnsupported
 from cadless.llm.types import (
@@ -486,6 +487,16 @@ class ToolContext:
     reparametrize: ReparametrizeFn | None = None
     current_code: str | None = None
     current_params: dict = field(default_factory=dict)
+    # The scale the current code is built at, script unit to millimetres: an
+    # edit is built at it again, since it keeps the script's unit, and a fresh
+    # model, which the engine writes in millimetres, at 1.0. ``None`` where it
+    # cannot be told, and then nothing is built from the current code.
+    export_scale: float | None = 1.0
+    # Where ``export_scale`` is ``None`` because only a build can show it, what
+    # tells it: called at the first build from the current code rather than when
+    # the turn starts, so a turn that builds nothing from that code pays for no
+    # build to measure it. It may raise ``ValueError`` saying why it could not.
+    measure_scale: Callable[[], float | None] | None = None
     # The measured overall size of the model the turn starts on, along X, Y and Z
     # in millimetres, or ``None`` where it is not known in them. Shown in the
     # context block because the code alone gives a resize nothing but one feature's
@@ -599,7 +610,25 @@ class ToolContext:
             overrides,
             export_dir=self.export_dir,
             assembly=_sized(self.assembly or self.inherited_assembly, self.requested_mm),
+            export_scale=_known_scale(self),
         )
+
+
+def _known_scale(context: ToolContext) -> float:
+    """The scale a build from ``context``'s current code is made at, refused where
+    it cannot be told rather than guessed: a guess can build it at another unit's
+    scale. Measured here where it waits on a measurement, once: one that raises is
+    tried again at the next build."""
+    if context.export_scale is None and context.measure_scale is not None:
+        context.export_scale = context.measure_scale()
+        context.measure_scale = None
+    if context.export_scale is None:
+        raise ValueError(
+            "the unit this model's script is written in cannot be worked out, so "
+            "nothing is built from its code; tell the user, and offer to generate a "
+            "new model"
+        )
+    return context.export_scale
 
 
 def _default_reparametrize(
@@ -608,6 +637,7 @@ def _default_reparametrize(
     *,
     export_dir: str | None = None,
     assembly: AssemblySpec | None = None,
+    export_scale: float = 1.0,
 ) -> dict:
     """Deterministic, LLM-free re-run using the existing ``params`` primitive.
 
@@ -621,7 +651,7 @@ def _default_reparametrize(
     from cadless.pipeline import rebuild
 
     new_code = apply_param_overrides(code, overrides)
-    rb = rebuild(new_code, export_dir=export_dir, assembly=assembly)
+    rb = rebuild(new_code, export_dir=export_dir, assembly=assembly, export_scale=export_scale)
     res = rb.result
     return {
         "ok": rb.ok,
@@ -767,6 +797,26 @@ def _reparam_summary(out: dict) -> dict:
         "parts": out.get("parts"),
         "last_stage": out.get("last_stage"),
     }
+
+
+def _in_millimetres(payload: dict, scale: float) -> dict:
+    """``payload`` with its metrics in millimetres, from a build made at ``scale``.
+
+    A build measures in its script's unit, while the model is told sizes, and sizes
+    the next edit by them, in millimetres, and the chat files them as told: told in
+    metres, a second resize in the same turn would be a thousand times off.
+    """
+    metrics = payload.get("metrics") or {}
+    bbox = metrics.get("bbox")
+    measured = StepGeometry(
+        volume=metrics.get("volume"), bbox=tuple(bbox) if bbox else None
+    ).in_millimetres(scale)
+    payload["metrics"] = {
+        **metrics,
+        "volume": measured.volume,
+        "bbox": list(measured.bbox) if measured.bbox else None,
+    }
+    return payload
 
 
 def _normalize_questions(raw: Any) -> list[dict]:
@@ -1601,6 +1651,9 @@ class Agent:
                     # Whether this generation regenerates the model the turn was
                     # editing, so the chat records it as what that model was.
                     "regenerates": bool(payload.get("regenerates")),
+                    # The scale this build was made at, for the chat to record
+                    # with the version and to file its sizes in millimetres by.
+                    "export_scale": payload.get("export_scale", 1.0),
                 }
                 # Forge race set: carry the losing candidates through so
                 # the chat layer can persist them as non-current candidate rows. It
@@ -1831,6 +1884,10 @@ class Agent:
                     )
                     payload = _result_summary(res)
                     self._adopt(context, res.code, res.parameters, res.bbox)
+                # A fresh model is the engine's own, written in millimetres.
+                payload["export_scale"] = 1.0
+                if payload.get("code"):
+                    context.export_scale = 1.0
                 if payload.get("code") and not regenerating:
                     # A fresh model replaces the one the turn started on, so what
                     # that one was built as no longer describes the model a later
@@ -1848,6 +1905,7 @@ class Agent:
                 res = context.pipeline.run(
                     args.get("change", ""),
                     export_dir=context.export_dir,
+                    export_scale=_known_scale(context),
                     prior_code=context.current_code,
                     # Routed exactly as a fresh generation is. An edit can build
                     # the wrong shape just as readily, so its critique needs the
@@ -1880,16 +1938,20 @@ class Agent:
                         context.assembly or context.inherited_assembly, context.requested_mm
                     ),
                 )
-                payload = _result_summary(res)
-                self._adopt(context, res.code, res.parameters, res.bbox)
+                payload = _in_millimetres(_result_summary(res), context.export_scale)
+                payload["export_scale"] = context.export_scale
+                self._adopt(context, res.code, res.parameters, payload["metrics"]["bbox"])
             elif name == SET_PARAMETERS:
                 if not context.current_code:
                     raise ValueError("no current model to re-parametrize")
                 context.edited_this_turn = True
                 out = context.reparametrize(context.current_code, args.get("params", {}))
-                payload = _reparam_summary(out)
+                payload = _in_millimetres(_reparam_summary(out), context.export_scale)
+                payload["export_scale"] = context.export_scale
                 if out.get("ok"):
-                    self._adopt(context, out.get("code"), out.get("parameters"), out.get("bbox"))
+                    self._adopt(
+                        context, out.get("code"), out.get("parameters"), payload["metrics"]["bbox"]
+                    )
             else:
                 block = ContentBlock.of_tool_result(
                     tool_use_id=tu.id or "",
@@ -1911,10 +1973,13 @@ class Agent:
         # persist, but it holds non-JSON GenerationResult objects and is internal —
         # keep it out of the tool_result content the model sees. The part list
         # rides the same way, for the chat layer to store with the version: one
-        # entry per part would otherwise grow every turn the model reads. So does
-        # the regeneration mark, which is the chat layer's to record.
+        # entry per part would otherwise grow every turn the model reads. So do
+        # the regeneration mark and the scale the build was made at, which are the
+        # chat layer's to record.
         model_view = {
-            k: v for k, v in payload.items() if k not in ("forge", "parts", "regenerates")
+            k: v
+            for k, v in payload.items()
+            if k not in ("forge", "parts", "regenerates", "export_scale")
         }
         block = ContentBlock.of_tool_result(
             tool_use_id=tu.id or "",
@@ -1992,8 +2057,8 @@ class Agent:
     ) -> None:
         """Make the just-built model the 'current' one for subsequent tools.
 
-        Its box becomes the size a resize acts on where the turn knows sizes in
-        millimetres, which only ``start_size_mm`` says.
+        Its box, in millimetres, becomes the size a resize acts on where the turn
+        started from a size, which only ``start_size_mm`` gives.
         """
         if code:
             context.current_code = code

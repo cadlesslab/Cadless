@@ -73,7 +73,7 @@ def client(store):
         yield c
 
 
-def _fake_generate(intent, export_dir, on_progress=None, prior_code=None):
+def _fake_generate(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
     if on_progress:
         on_progress({"event": "start", "intent": intent, "max_tries": 3})
         on_progress({"event": "stage", "phase": "build", "status": "ok", "attempt": 1})
@@ -134,7 +134,7 @@ def test_sse_stream_persists_chat_turn(client, store, monkeypatch):
 
 
 def test_sse_stream_marks_turn_error_on_unexpected_exception(client, store, monkeypatch):
-    def _boom(intent, export_dir, on_progress=None, prior_code=None):
+    def _boom(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(gen, "generate_cad", _boom)
@@ -151,7 +151,7 @@ def test_sse_stream_marks_turn_error_on_unexpected_exception(client, store, monk
     assert "kaboom" in (msgs[1].error or "")
 
 
-def _denied(intent, export_dir, on_progress=None, prior_code=None):
+def _denied(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
     # What a run raises where the artifacts directory cannot be written.
     raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
 

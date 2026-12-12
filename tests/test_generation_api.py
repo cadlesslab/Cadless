@@ -23,7 +23,7 @@ def client(store):
         yield c
 
 
-def _fake_success(intent, export_dir, on_progress=None, prior_code=None):
+def _fake_success(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
     # write real artifact files into export_dir like the worker would
     (Path(export_dir) / "model.step").write_text("ISO-10303")
     (Path(export_dir) / "model.glb").write_bytes(b"glTF\x00\x00\x00")
@@ -43,7 +43,7 @@ def _fake_success(intent, export_dir, on_progress=None, prior_code=None):
     )
 
 
-def _fake_failure(intent, export_dir, on_progress=None, prior_code=None):
+def _fake_failure(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
     return GenerationResult(ok=False, intent=intent, code="bad", error="boom", attempts=[])
 
 
@@ -69,7 +69,7 @@ def test_generate_stores_the_parts_and_the_whole_assembly(client, store, monkeyp
         {"index": 1, "name": "lid", "path": [], "color": None},
     ]
 
-    def fake_assembly(intent, export_dir, on_progress=None, prior_code=None):
+    def fake_assembly(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
         for n in range(2):
             (Path(export_dir) / f"model_p{n}.stl").write_bytes(bytes([n]) * 84)
         (Path(export_dir) / "assembly.glb").write_bytes(b"glTF-whole")
@@ -189,7 +189,7 @@ def test_generate_failure_persists_error_turn(client, store, monkeypatch):
 
 
 def test_a_failure_naming_a_server_directory_is_kept_without_it(client, store, monkeypatch):
-    def denied(intent, export_dir, on_progress=None, prior_code=None):
+    def denied(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
         raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
 
     monkeypatch.setattr(gen, "generate_cad", denied)
@@ -310,7 +310,7 @@ def test_generate_unknown_project_404(client, monkeypatch):
 def test_refine_passes_prior_code_and_records_lineage(client, store, monkeypatch):
     seen = {}
 
-    def _fake_refine(intent, export_dir, on_progress=None, prior_code=None):
+    def _fake_refine(intent, export_dir, on_progress=None, prior_code=None, export_scale=1.0):
         seen["intent"] = intent
         seen["prior_code"] = prior_code
         return _fake_success(intent, export_dir, on_progress, prior_code)
