@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import logging
 import math
 import re
 import threading
@@ -71,7 +72,10 @@ from cadless.llm.types import (
 from cadless.params import apply_param_overrides, extract_params
 from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline
 from cadless.printer_profile import AssemblySpec, fmt, requested_lengths
+from cadless.server_paths import told_logged
 from cadless.system_prompt import SYSTEM_PROMPT
+
+logger = logging.getLogger(__name__)
 
 # --- tool registry ----------------------------------------------------------
 
@@ -1894,12 +1898,15 @@ class Agent:
                 )
                 return block, {"ok": False, "error": f"unknown tool: {name!r}"}
         except Exception as exc:  # surface tool failure to the model, keep looping
+            # Cut once, here: the stored block, the stream and the model all read
+            # this text, so the model is never shown a directory to repeat.
+            said = told_logged(f"{type(exc).__name__}: {exc}", logger, "a tool failed")
             block = ContentBlock.of_tool_result(
                 tool_use_id=tu.id or "",
-                content=f"{type(exc).__name__}: {exc}",
+                content=said,
                 is_error=True,
             )
-            return block, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            return block, {"ok": False, "error": said}
         # The forge race set rides on the payload for the chat layer to
         # persist, but it holds non-JSON GenerationResult objects and is internal —
         # keep it out of the tool_result content the model sees. The part list

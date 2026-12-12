@@ -815,7 +815,8 @@ def verify_steps(package: ClsPackage) -> list[StepRefusal]:
     for path, source in sorted(package.steps().items()):
         reasons = list(validate_code(source).reasons)
         # Beside the gate rather than in it, as the pipeline asks it: a block a
-        # version cannot record builds, and then fails the import as a 500.
+        # version cannot record or give back builds, and then fails the import,
+        # or is read back as something else.
         unrecorded = unrecordable(extract_params(source))
         if unrecorded is not None:
             reasons.append(unrecorded)

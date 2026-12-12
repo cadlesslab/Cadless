@@ -104,7 +104,8 @@ one at a time, and keeps only what that rebuild writes and measures.
 - **Refused (400):** a manifest that names no steps, so nothing in it could be
   rebuilt, and a package carrying code under `steps/` that no step of its
   manifest names, both refused before any code is read. A step that no longer
-  builds, with the build's error less this machine's data and staging paths. That
+  builds, with each path in the build's error cut to its file name; the
+  directories are in the server's log. That
   includes a step whose result is a sketch or anything else with no volume
   (`degenerate solid (volume <= 0)`). Also a rebuilt item that would not load as
   the catalog loads it (`the rebuilt item would not load: ...`), such as one

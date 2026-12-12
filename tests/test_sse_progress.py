@@ -1,5 +1,6 @@
 """Pipeline progress hook + SSE streaming tests."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from backend.app import create_app
 from cadless.config import Settings
 from cadless.pipeline import STAGE_PHASES, GenerationResult, Pipeline
 from cadless.store import Store
+from tests.chat_api_helpers import _events
 
 BANNED = "import os\nfrom build123d import *\nresult = Box(1,1,1)\n"
 GOOD_PARAMS = (
@@ -147,6 +149,75 @@ def test_sse_stream_marks_turn_error_on_unexpected_exception(client, store, monk
     assert [m.role for m in msgs] == ["user", "assistant"]
     assert msgs[1].status == "error"
     assert "kaboom" in (msgs[1].error or "")
+
+
+def _denied(intent, export_dir, on_progress=None, prior_code=None):
+    # What a run raises where the artifacts directory cannot be written.
+    raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
+
+
+def test_a_failure_naming_a_server_directory_is_streamed_and_kept_without_it(
+    client, store, monkeypatch
+):
+    monkeypatch.setattr(gen, "generate_cad", _denied)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with client.stream("GET", f"/projects/{pid}/generate/stream", params={"prompt": "a cube"}) as r:
+        events = _events("".join(r.iter_text()))
+
+    (error,) = [e for e in events if e["event"] == "error"]
+    assert error["detail"] == "[Errno 13] Permission denied: '161'"
+    assert _messages_for_project(store, pid)[-1].error == "[Errno 13] Permission denied: '161'"
+
+
+def test_a_failure_cut_for_the_stream_is_logged_whole(client, monkeypatch, caplog):
+    # What the person is told no longer names the directory, so the log is the
+    # one place the operator reads where the run failed.
+    monkeypatch.setattr(gen, "generate_cad", _denied)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with caplog.at_level(logging.ERROR, logger=gen.logger.name):
+        with client.stream(
+            "GET", f"/projects/{pid}/generate/stream", params={"prompt": "a cube"}
+        ) as r:
+            "".join(r.iter_text())
+
+    (record,) = [r for r in caplog.records if r.name == gen.logger.name]
+    assert "/srv/data/artifacts/161" in str(record.exc_info[1])
+
+
+# Where a run's files are set apart, as a place that cannot be written.
+class _Unwritable:
+    def __init__(self, where):
+        self.where = str(where)
+
+    def __truediv__(self, part):
+        return _Unwritable(f"{self.where}/{part}")
+
+    def __fspath__(self):
+        return self.where
+
+    def mkdir(self, **_):
+        raise PermissionError(13, "Permission denied", self.where)
+
+
+def test_a_run_that_cannot_set_its_files_apart_settles_without_naming_where(
+    client, store, monkeypatch
+):
+    # Made outside the handling that settles the turn, so the reply stayed
+    # pending and only the stream said why, with the directory.
+    monkeypatch.setattr(gen, "Path", _Unwritable)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    with client.stream("GET", f"/projects/{pid}/generate/stream", params={"prompt": "a cube"}) as r:
+        events = _events("".join(r.iter_text()))
+
+    (error,) = [e for e in events if e["event"] == "error"]
+    assert error["detail"].startswith("[Errno 13] Permission denied: '")
+    assert "_staging" not in error["detail"]
+    reply = _messages_for_project(store, pid)[-1]
+    assert reply.status == "error"
+    assert reply.error == error["detail"]
 
 
 def test_sse_unknown_project_404(client):

@@ -24,6 +24,7 @@ import hashlib
 import importlib.util
 import math
 import platform
+import re
 import sys
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -41,6 +42,7 @@ __all__ = [
     "canonical_pose",
     "canonical_recipe",
     "helpers_called",
+    "is_toolchain",
     "item_key",
     "jcs",
     "leaf_key",
@@ -570,6 +572,29 @@ _KERNEL = (("build123d", "build123d"), ("ocp", "OCP"))
 _PACKAGE_DIR = Path(__file__).absolute().parent
 
 
+# The form toolchain_identity writes, part for part: each distribution's name and
+# version as package metadata spells them, digests as lowercase hex. Text in any
+# other form names no build of this engine, whoever sends it, and each part is
+# bounded, so reading text that is not one stops within its first few parts.
+_DISTRIBUTION = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}==[A-Za-z0-9][A-Za-z0-9.+!_-]{0,127}"
+_DIGEST = r"[0-9a-f]{64}"
+_TOOLCHAIN_FORM = re.compile(
+    "".join(f"{part}={_DISTRIBUTION};" for part, _ in _KERNEL)
+    + r"python=[0-9]{1,4}\.[0-9]{1,4};platform=[A-Za-z0-9._-]{1,128};"
+    + f"runtime={_DIGEST};helpers=(?:{_DIGEST}|-);fonts=-"
+)
+
+
+@_refused_when_too_deep
+def is_toolchain(text: object) -> bool:
+    """Whether ``text`` is in the form ``toolchain_identity`` writes.
+
+    Only the form is checked: that a build ran on the toolchain named is the
+    word of whoever names it, such as a build worker.
+    """
+    return isinstance(text, str) and _TOOLCHAIN_FORM.fullmatch(text) is not None
+
+
 @_refused_when_too_deep
 def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     """What builds a leaf on this machine, as the text a leaf key covers.
@@ -700,7 +725,8 @@ def leaf_key(
     ``helpers`` part, or that part disagrees with ``source`` about whether it
     calls a helper (so one leaf has one key); when its ``python`` part is not the
     running interpreter's major.minor, since the canonical recipe is that
-    interpreter's ``ast.unparse``; and when the recipe draws text, since the font
+    interpreter's ``ast.unparse``; when it is not in the form
+    ``toolchain_identity`` writes; and when the recipe draws text, since the font
     it would be drawn in is in no part of the key.
     """
     recipe, names = _canonical_recipe(source)
@@ -737,7 +763,8 @@ def _draws_text(source: str) -> bool:
 
 
 def _toolchain(toolchain: object, source: str) -> bytes:
-    # ``toolchain`` as UTF-8, once it is checked against what ``source`` calls.
+    # ``toolchain`` as UTF-8, once it is checked against what ``source`` calls
+    # and against the form toolchain_identity writes.
     if not isinstance(toolchain, str) or "\x00" in toolchain:
         raise ItemKeyError(f"a toolchain is text from toolchain_identity, not {_shown(toolchain)}")
     try:
@@ -758,6 +785,10 @@ def _toolchain(toolchain: object, source: str) -> bytes:
         raise ItemKeyError(
             "the toolchain's helpers part disagrees with the recipe about whether it "
             "calls a helper; pass toolchain_identity(helpers_called(source))"
+        )
+    if not is_toolchain(toolchain):
+        raise ItemKeyError(
+            f"the toolchain {_shown(toolchain)} is not in the form toolchain_identity writes"
         )
     return encoded
 

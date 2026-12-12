@@ -16,7 +16,7 @@ import binascii
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from backend.deps import get_store
-from backend.schemas import MessageOut
+from backend.schemas import MessageOut, served_error
 from cadless.config import settings
 from cadless.llm.types import ContentBlock
 from cadless.scoped_store import ScopedStore
@@ -57,7 +57,7 @@ def _legacy_transcript(versions: list[ScriptVersion]) -> list[MessageOut]:
                 role="assistant",
                 content=None,
                 status="ok" if v.ok else "error",
-                error=v.error,
+                error=served_error(v.error),
                 version_id=v.id,
                 created_at=v.created_at,
                 blocks=_text_blocks(None),

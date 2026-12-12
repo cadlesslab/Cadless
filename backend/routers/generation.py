@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -28,8 +29,10 @@ from backend.sse import SSE_HEADERS
 from backend.version_solid import keep_solid
 from cadless.pipeline import generate_cad  # monkeypatched in tests
 from cadless.scoped_store import ScopedStore
+from cadless.server_paths import told
 from cadless.store import ScriptVersion
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["generation"])
 
 
@@ -87,8 +90,10 @@ async def persist_generation(
     assistant = await store.add_message(session.id, "assistant", None, status="pending")
 
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    staging.mkdir(parents=True, exist_ok=True)
     try:
+        # Inside: a run that cannot set its files apart is a failed turn, and the
+        # turn is settled below rather than left pending.
+        staging.mkdir(parents=True, exist_ok=True)
         result = await run_in_threadpool(
             functools.partial(
                 generate_cad, intent, str(staging), on_progress=on_progress, prior_code=prior_code
@@ -119,7 +124,7 @@ async def persist_generation(
     except Exception as exc:  # noqa: BLE001
         # Unexpected failure before a version was persisted: settle the dangling
         # pending turn to error so a reload shows the failure (SSE `error` path).
-        await store.update_message(assistant.id, status="error", error=str(exc))
+        await store.update_message(assistant.id, status="error", error=told(str(exc)))
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -237,7 +242,12 @@ async def generate_stream(
                 }
             )
         except Exception as exc:  # noqa: BLE001
-            on_progress({"event": "error", "detail": str(exc)})
+            # Logged whole: what a person is told of it, streamed and stored, no
+            # longer says where the run failed. Never add exc.request or exc.body
+            # to this call: a provider SDK's error keeps the outgoing request on
+            # the exception, headers and all.
+            logger.exception("generation failed for project %s", project_id)
+            on_progress({"event": "error", "detail": told(str(exc))})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)  # sentinel
 
