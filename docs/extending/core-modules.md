@@ -176,18 +176,21 @@ is what it gives up.
 (`volume`, `bbox`, `part_count`, `manifold`, `valid`, `min_wall_thickness`),
 the four artifact paths, and a `repair_context` the loop feeds back to the model.
 `error`, and each leaf's in `solids`, is cut where the result is made, whoever
-makes it: shortened past a bound, then each absolute path in it cut to its last
-part, since it reaches the person who asked; the first few paths cut are logged
-for whoever runs the server. `told` and `told_logged` in `cadless/server_paths.py`
-make that cut, and a failure's words go through one of them where they become a
-person's to read: a turn's and a generation's, streamed and stored; a tool's
-exception, which the model reads too; a forge candidate's; a critique's or a
-guide's that could not be made; the slicer's; and an import's, where the item it
-rebuilt would not load from where it was staged. A stored `error`, and the
-`error` of a failed tool's stored result, are cut again where a transcript or a
-version is served, so one kept before the cut existed is read without the
-server's directories; the rest of that result, and every other stored block's
-text, is served as kept.
+makes it: shortened past a bound, then each path in it that can be the server's
+cut to its last part and each key in a shape a provider's takes, a bearer token
+and a URL's password, named as one, since it reaches the person who asked; the
+first few paths cut are logged for whoever runs the server. `told` and
+`told_logged` in `cadless/server_paths.py` make that cut, and a failure's words
+go through one of them where they become a person's to read: a turn's and a
+generation's, streamed and stored; a tool's exception, which the model reads
+too; a forge candidate's; a critique's or a guide's that could not be made; the
+slicer's; and an import's, where the item it rebuilt would not load from where
+it was staged. A stored `error`, and the `error` of a failed tool's stored
+result, are cut again where a transcript or a version is served, so one kept
+before the cut existed is read without the server's directories. A build's
+result names the GLB it wrote by its file's name alone, to the model and where
+it is served; the rest of that result, and every other stored block's text, is
+served as kept.
 `valid` says whether every solid of the result would be read back to be measured
 again -- valid to the kernel's checker and enclosing a volume, the test
 `solid_bytes.decode` holds a solid to -- and is `None` where the result holds no

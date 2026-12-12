@@ -57,6 +57,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import PurePath
 from typing import Any
 
 from cadless.assembly_check import requested_slack
@@ -1916,6 +1917,11 @@ class Agent:
         model_view = {
             k: v for k, v in payload.items() if k not in ("forge", "parts", "regenerates")
         }
+        # The chat layer finds the build's files by where the thumbnail is; the
+        # model is told only its name, since where the server keeps it is the
+        # server's own and the model can repeat what it reads.
+        if isinstance(model_view.get("thumbnail"), str):
+            model_view["thumbnail"] = PurePath(model_view["thumbnail"]).name
         block = ContentBlock.of_tool_result(
             tool_use_id=tu.id or "",
             content=json.dumps(model_view),
