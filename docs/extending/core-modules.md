@@ -319,6 +319,19 @@ worker of a release without the route. Both refuse a request larger than the
 worker reads (`solids_request_cap`) before sending it: sent, the worker would
 cut it off, which reads as no worker. What it reports of a leaf is cut short.
 
+```python
+named_toolchain(helpers, cfg=None) -> str
+```
+
+**The worker names the toolchain it builds on**, at `/toolchain`, building
+nothing: `toolchain_identity` of the helpers sent, refusing with 422 a helper it
+does not hold. A store set up for a worker keys every solid with it, and stores
+one only where the build that made it names the same toolchain: `/run`'s reply
+for a build, and each leaf of the `/items` report for a closure. Where the
+worker has no such route or names none, `named_toolchain` raises
+`ToolchainUnnamed` and nothing is keyed or stored, so a changed worker keeps the
+route, and both replies naming its toolchain.
+
 **The closed-recipe rules a leaf is held to.** The worker applies
 `validate_recipe` (`cadless/validation.py`) to the code a leaf's child runs, with
 its params written in, before the child starts: the code gate, one canonical

@@ -116,7 +116,9 @@ async def persist_generation(
             await artifact_io.copy_and_register(store, version.id, staging)
             await store.set_current_version(project_id, version.id)
             await store.update_message(assistant.id, status="ok", version_id=version.id)
-            await keep_solid(solid_tasks, store, version.id, staging, result.code)
+            await keep_solid(
+                solid_tasks, store, version.id, staging, result.code, built_on=result.toolchain
+            )
         else:
             await store.update_message(
                 assistant.id, status="error", error=result.error, version_id=version.id

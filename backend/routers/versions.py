@@ -284,7 +284,12 @@ async def reparametrize_version(
             await artifact_io.copy_and_register(store, new_version.id, staging)
             await store.set_current_version(version.project_id, new_version.id)
             await keep_solid(
-                request.app.state.solid_tasks, store, new_version.id, staging, new_code
+                request.app.state.solid_tasks,
+                store,
+                new_version.id,
+                staging,
+                new_code,
+                built_on=rb.result.toolchain,
             )
     finally:
         shutil.rmtree(staging, ignore_errors=True)

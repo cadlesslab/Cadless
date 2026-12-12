@@ -197,9 +197,11 @@ one over a network). The
 API delegates with `POST /run` to `worker/service.py`, which calls the same
 `run_code` locally inside the worker container. Its reply to a build that
 succeeded names the toolchain the worker built on, `toolchain_identity` of the
-script's helpers computed there; an import keys each rebuilt step with it,
-read only in the form that function writes. The worker forces
-`worker_url=""` for its own runs, so it can never delegate to itself.
+script's helpers computed there, read only in the form that function writes: an
+import keys each rebuilt step with it, and a version's solid is stored only
+where it is the toolchain the solid store keys with, which `POST /toolchain`
+names. The worker forces `worker_url=""` for its own runs, so it can never
+delegate to itself.
 
 The worker is never sent the run directory. `run_code` makes a fresh directory
 for the build under `settings.worker_staging_root`, the one part of storage the

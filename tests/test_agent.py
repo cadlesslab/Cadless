@@ -1611,6 +1611,18 @@ def test_a_parameter_edit_carries_the_rebuild_s_part_names(monkeypatch):
     assert agent_mod._reparam_summary(out)["parts"] == parts
 
 
+def test_a_parameter_edit_carries_the_toolchain_its_rebuild_ran_on(monkeypatch):
+    from cadless import agent as agent_mod
+    from cadless.worker import ExecResult
+
+    built = ExecResult(ok=True, toolchain="the worker's toolchain")
+    monkeypatch.setattr("cadless.pipeline.run_code", lambda code, **_kwargs: built)
+
+    out = agent_mod._default_reparametrize("params = {'size': 10}\nresult = 1\n", {"size": 20})
+
+    assert agent_mod._reparam_summary(out)["toolchain"] == "the worker's toolchain"
+
+
 def test_a_parameter_edit_the_worker_could_not_take_says_so(monkeypatch):
     from cadless import agent as agent_mod
     from cadless.worker import ExecResult

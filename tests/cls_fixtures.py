@@ -167,10 +167,10 @@ class FakeRebuild:
 
     @staticmethod
     def toolchain_for(code: str) -> str | None:
-        """The toolchain this stand-in names for ``code``: the worker service's own."""
-        from worker.service import _toolchain  # noqa: PLC0415 - as above
+        """The toolchain this stand-in names for ``code``: as the worker names it."""
+        from cadless.worker import built_on  # noqa: PLC0415 - as above
 
-        return _toolchain(code)
+        return built_on(code)
 
     @staticmethod
     def bytes_for(code: str, kind: str) -> bytes:

@@ -554,15 +554,45 @@ def _earlier_run(req: _Code) -> dict:
     raise AssertionError("an earlier worker took an items request")
 
 
-def test_a_worker_that_does_not_build_items_is_unavailable(data, store, tmp_path):
+def _earlier_worker(data):
     live = _serving(_EARLIER)
+    cfg = Settings(
+        worker_url=f"http://127.0.0.1:{live.port}",
+        data_dir=data,
+        worker_staging_dir=data / "worker-staging",
+    )
+    return live, cfg
+
+
+def test_a_closure_whose_worker_names_no_toolchain_is_unavailable_with_nothing_sent(
+    data, store, tmp_path
+):
+    live, cfg = _earlier_worker(data)
     try:
-        cfg = Settings(
-            worker_url=f"http://127.0.0.1:{live.port}",
-            data_dir=data,
-            worker_staging_dir=data / "worker-staging",
-        )
         result = _build(_TWO_BOXES, cfg, store, tmp_path)
+    finally:
+        live.stop()
+
+    assert result.unavailable
+    assert result.error.startswith("the closure cannot be keyed")
+    assert "the worker is of a release that cannot do this" in result.error
+
+
+def test_a_worker_that_does_not_build_items_is_unavailable(data, store, tmp_path):
+    live, cfg = _earlier_worker(data)
+    try:
+        result = asyncio.run(
+            build_closure(
+                _TWO_BOXES,
+                "root",
+                store=store,
+                solids=_stood_in_for(cfg),
+                export_dir=str(tmp_path / "out"),
+                kinds=["stl"],
+                timeout=120,
+                config=cfg,
+            )
+        )
     finally:
         live.stop()
 
@@ -613,7 +643,7 @@ def test_a_closure_whose_request_is_past_what_the_worker_reads_is_refused_unsent
             items,
             "root",
             store=store,
-            solids=SolidStore.for_settings(cfg),
+            solids=_stood_in_for(cfg),
             export_dir=str(tmp_path / "out"),
             config=cfg,
         )
@@ -672,6 +702,14 @@ def _worker_reports(monkeypatch, said, *, writes=True):
     monkeypatch.setattr(closure, "run_items", run_items)
 
 
+def _stood_in_for(cfg):
+    """The store ``cfg`` sets up, keying with this process's toolchain: the one the
+    worker stood in for here reports its leaves built on."""
+    solids = SolidStore.for_settings(cfg)
+    solids.toolchain = toolchain_identity
+    return solids
+
+
 def _one_box(data, store, tmp_path, items=None, timeout=None):
     cfg = Settings(worker_url="http://worker:9000", data_dir=data)
     items = items or {"root": _placed(Placement("a", "box")), "box": Leaf(BOX)}
@@ -680,7 +718,7 @@ def _one_box(data, store, tmp_path, items=None, timeout=None):
             items,
             "root",
             store=store,
-            solids=SolidStore.for_settings(cfg),
+            solids=_stood_in_for(cfg),
             export_dir=str(tmp_path / "out"),
             config=cfg,
             timeout=timeout,
@@ -689,7 +727,15 @@ def _one_box(data, store, tmp_path, items=None, timeout=None):
 
 
 def _built(build):
-    return [{"key": solid["key"], "hit": False, "error": None} for solid in build["solids"]]
+    return [
+        {
+            "key": solid["key"],
+            "hit": False,
+            "error": None,
+            "toolchain": toolchain_identity(helpers_called(solid["recipe"])),
+        }
+        for solid in build["solids"]
+    ]
 
 
 def _sends_nothing(*args, **kwargs):
@@ -796,7 +842,7 @@ def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
     _worker_reports(monkeypatch, _built)
     stored = []
 
-    async def slow(store, solids, alone, *, recipe, params, types):
+    async def slow(store, solids, alone, *, recipe, params, types, built_on):
         await asyncio.sleep(1.2)
         stored.append(params["w"])
         return Stored(_key_of(recipe, params, types)[0], True, (), Measured(1.0, (1, 1, 1), True))
@@ -817,6 +863,22 @@ def test_leaves_built_past_the_clock_for_storing_them_are_named_not_stored(
         None,
         "built, but the closure's clock ran out before it was stored",
     ]
+
+
+def test_a_leaf_the_worker_built_on_another_toolchain_is_named_not_stored(
+    data, store, tmp_path, monkeypatch
+):
+    elsewhere = ";".join(["build123d=build123d==0.0.1", *toolchain_identity().split(";")[1:]])
+    _worker_reports(
+        monkeypatch, lambda build: [{**leaf, "toolchain": elsewhere} for leaf in _built(build)]
+    )
+
+    result = _one_box(data, store, tmp_path)
+
+    assert result.ok
+    [leaf] = result.solids
+    assert leaf["error"].startswith(f"built, but not stored: the build ran on {elsewhere}, not on")
+    assert SolidStore.for_settings(Settings(data_dir=data)).entry(leaf["key"]) is None
 
 
 def test_a_leaf_that_cannot_be_set_apart_to_store_is_named(data, store, tmp_path, monkeypatch):
