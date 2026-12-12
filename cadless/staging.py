@@ -154,10 +154,12 @@ def check_held(held: int, names: Iterable[str], cap: int) -> int:
     return total
 
 
-def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
+def copy_file(held: int, name: str, dest: Path | int, cap: int) -> tuple[int, str]:
     """Copy ``name`` out of the held directory into ``dest``, checking it again once open.
 
-    Returns the size and the sha256 of the bytes written, which are what was read.
+    ``dest`` is a directory, or a descriptor of one held open, which the copy is
+    then made in. Returns the size and the sha256 of the bytes written, which are
+    what was read.
 
     Raises :class:`StagingRefused` where it has become a link or gone, is not a
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
@@ -166,8 +168,11 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
     source = _open_taken(held, name)
     with open(source, "rb") as reader:
         _check(os.fstat(source), name, cap)
-        target = dest / name
-        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        at = dest if isinstance(dest, int) else None
+        target = name if at is not None else dest / name
+        written = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=at
+        )
         try:
             with open(written, "wb") as writer:
                 copied = 0
@@ -177,7 +182,8 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
                     writer.write(chunk)
                     digest.update(chunk)
         except BaseException:
-            target.unlink(missing_ok=True)
+            with suppress(FileNotFoundError):
+                os.unlink(target, dir_fd=at)
             raise
     return copied, digest.hexdigest()
 
