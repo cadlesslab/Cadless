@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, model_validator
 import cadless
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
+from cadless.item_key import helpers_called, toolchain_identity
 from cadless.worker import (
     SOLIDS_ROUTES,
     build_items_locally,
@@ -350,7 +351,7 @@ def _sent(req: BaseModel) -> dict:
 
 @app.post("/run")
 def run(req: RunRequest, request: Request) -> dict:
-    return _guarded(
+    reply = _guarded(
         req.export_dir,
         req.timeout,
         request,
@@ -363,6 +364,31 @@ def run(req: RunRequest, request: Request) -> dict:
             **_sent(req),
         ),
     )
+    # Named for a build that succeeded alone: nothing keys a failure.
+    if reply.get("ok") is True:
+        reply["toolchain"] = _toolchain(req.code)
+    return reply
+
+
+def _toolchain(code: str) -> str | None:
+    """The toolchain this worker builds ``code`` on, as a leaf key names it.
+
+    Named here, where the build ran, rather than by whoever keys it: the two
+    agree only where both are built from one tree. ``None``, said on stderr,
+    where it cannot be named: the build stands.
+    """
+    try:
+        return toolchain_identity(helpers_called(code))
+    # Any failure, not only the key library's refusal of its own install:
+    # reading that install's metadata can fail in ways the library does not
+    # name, and a build that finished is not lost to its name.
+    except Exception as exc:  # noqa: BLE001 - the build stands, unkeyed
+        print(
+            f"cadless worker: cannot name the toolchain a build ran on: {exc!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
 
 
 #: A part's name or a group's, as long as a build's may be.

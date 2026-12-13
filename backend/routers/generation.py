@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -20,16 +21,20 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
-from backend.catalog_state import is_unverified, reject_if_catalog
+from backend.catalog_state import is_unverified, reject_if_catalog, scale_unread
 from backend.deps import get_store
+from backend.routers.versions import ScaleUnmeasured, scale_to_build
 from backend.schemas import VersionOut
 from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
 from backend.version_solid import keep_solid
+from cadless.catalog.manifest import StepGeometry
 from cadless.pipeline import generate_cad  # monkeypatched in tests
 from cadless.scoped_store import ScopedStore
+from cadless.server_paths import told
 from cadless.store import ScriptVersion
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["generation"])
 
 
@@ -70,6 +75,7 @@ async def persist_generation(
     prior_code: str | None = None,
     parent_version_id: int | None = None,
     built_as_assembly: bool = False,
+    export_scale: float = 1.0,
 ) -> tuple[ScriptVersion, int]:
     """Run the pipeline (in a worker thread) and persist version + artifacts.
 
@@ -79,6 +85,9 @@ async def persist_generation(
     a local tempdir: a delegated build's files are copied into it out of staging,
     and the version's artifacts are filed from it. The build's solid is kept in a
     task of ``solid_tasks``, which this returns without waiting for.
+
+    ``export_scale`` is the scale ``prior_code`` was built at, which a refinement
+    keeps, since it keeps the script's unit; a fresh model is the engine's, at 1.0.
     """
     # Persist the in-flight conversation turn up-front so a reload mid-generation
     # shows the pending turn (the assistant message settles to ok/error below).
@@ -87,25 +96,35 @@ async def persist_generation(
     assistant = await store.add_message(session.id, "assistant", None, status="pending")
 
     staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    staging.mkdir(parents=True, exist_ok=True)
     try:
+        # Inside: a run that cannot set its files apart is a failed turn, and the
+        # turn is settled below rather than left pending.
+        staging.mkdir(parents=True, exist_ok=True)
         result = await run_in_threadpool(
             functools.partial(
-                generate_cad, intent, str(staging), on_progress=on_progress, prior_code=prior_code
+                generate_cad,
+                intent,
+                str(staging),
+                on_progress=on_progress,
+                prior_code=prior_code,
+                export_scale=export_scale,
             )
         )
+        # A build measures in its script's unit, and a version keeps millimetres.
+        measured = StepGeometry(volume=result.volume, bbox=result.bbox).in_millimetres(export_scale)
         version = await store.add_version(
             project_id,
             intent,
             result.code,
             result.ok,
             result.error,
-            result.volume,
-            result.bbox,
+            measured.volume,
+            measured.bbox,
             parameters=result.parameters,
             parent_version_id=parent_version_id,
             built_as_assembly=built_as_assembly,
             parts=result.parts,
+            export_scale=export_scale,
         )
         if result.ok:
             await artifact_io.copy_and_register(store, version.id, staging)
@@ -119,7 +138,7 @@ async def persist_generation(
     except Exception as exc:  # noqa: BLE001
         # Unexpected failure before a version was persisted: settle the dangling
         # pending turn to error so a reload shows the failure (SSE `error` path).
-        await store.update_message(assistant.id, status="error", error=str(exc))
+        await store.update_message(assistant.id, status="error", error=told(str(exc)))
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -128,8 +147,9 @@ async def persist_generation(
 
 async def _resolve_refinement(
     store: ScopedStore, project_id: int, prior_version_id: int
-) -> tuple[str, bool]:
-    """Validate the refinement source and return its code and assembly-ness.
+) -> tuple[str, bool, float]:
+    """Validate the refinement source and return its code, its assembly-ness and
+    the scale it was built at, which the refinement is built at again.
 
     The second value travels with the code because a refinement produces a new
     version of the same model: dropping it there would leave a model still in
@@ -141,7 +161,14 @@ async def _resolve_refinement(
         raise HTTPException(status_code=404, detail="prior version not found")
     if not prior.code:
         raise HTTPException(status_code=400, detail="prior version has no code to refine")
-    return prior.code, prior.built_as_assembly
+    project = await store.get_project(project_id)
+    try:
+        scale = None if project is None else await scale_to_build(store, project, prior)
+    except ScaleUnmeasured as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if scale is None:
+        raise HTTPException(status_code=409, detail=scale_unread("It was not refined."))
+    return prior.code, prior.built_as_assembly, scale
 
 
 @router.post("/projects/{project_id}/generate", response_model=GenerateResponse)
@@ -155,9 +182,9 @@ async def generate(
         raise HTTPException(status_code=404, detail="project not found")
     await reject_if_catalog(store, project_id, "generate new versions")
     intent, prior_code, parent_id = body.prompt, None, None
-    inherited_assembly = False
+    inherited_assembly, scale = False, 1.0
     if body.prior_version_id is not None:
-        prior_code, inherited_assembly = await _resolve_refinement(
+        prior_code, inherited_assembly, scale = await _resolve_refinement(
             store, project_id, body.prior_version_id
         )
         intent, parent_id = body.delta_prompt, body.prior_version_id
@@ -169,6 +196,7 @@ async def generate(
         prior_code=prior_code,
         parent_version_id=parent_id,
         built_as_assembly=inherited_assembly,
+        export_scale=scale,
     )
     artifacts = await store.list_artifacts(version.id)
     return GenerateResponse(
@@ -196,13 +224,13 @@ async def generate_stream(
         raise HTTPException(status_code=404, detail="project not found")
     await reject_if_catalog(store, project_id, "generate new versions")
     intent, prior_code, parent_id = prompt, None, None
-    inherited_assembly = False
+    inherited_assembly, scale = False, 1.0
     if prior_version_id is not None:
         if not delta_prompt:
             raise HTTPException(
                 status_code=422, detail="delta_prompt is required when prior_version_id is set"
             )
-        prior_code, inherited_assembly = await _resolve_refinement(
+        prior_code, inherited_assembly, scale = await _resolve_refinement(
             store, project_id, prior_version_id
         )
         intent, parent_id = delta_prompt, prior_version_id
@@ -227,6 +255,7 @@ async def generate_stream(
                 prior_code=prior_code,
                 parent_version_id=parent_id,
                 built_as_assembly=inherited_assembly,
+                export_scale=scale,
             )
             on_progress(
                 {
@@ -237,7 +266,12 @@ async def generate_stream(
                 }
             )
         except Exception as exc:  # noqa: BLE001
-            on_progress({"event": "error", "detail": str(exc)})
+            # Logged whole: what a person is told of it, streamed and stored, no
+            # longer says where the run failed. Never add exc.request or exc.body
+            # to this call: a provider SDK's error keeps the outgoing request on
+            # the exception, headers and all.
+            logger.exception("generation failed for project %s", project_id)
+            on_progress({"event": "error", "detail": told(str(exc))})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)  # sentinel
 

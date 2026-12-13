@@ -16,6 +16,7 @@ import pytest
 
 from cadless import worker
 from cadless.config import Settings, settings
+from cadless.item_key import ItemKeyError
 from cadless.solid_bytes import encode_kit
 from cadless.staging import open_run
 from cadless.worker import measure_solids, run_code
@@ -868,6 +869,107 @@ def test_worker_service_can_serialise_a_result_carrying_measurements(monkeypatch
         r = c.post("/run", json={"code": "result = 1", "check_assembly": True})
     assert r.status_code == 200
     assert r.json()["assembly"]["order"] == [0, 1]
+
+
+def test_worker_service_names_the_toolchain_it_built_on(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import worker.service as service
+    from cadless.item_key import helpers_called, toolchain_identity
+    from cadless.worker import ExecResult
+
+    code = "result = split_and_join(Box(1, 1, 1))\n"
+    monkeypatch.setattr(
+        service, "run_code", lambda code, **kw: ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1))
+    )
+    with TestClient(service.app) as c:
+        r = c.post("/run", json={"code": code})
+
+    assert r.status_code == 200
+    assert r.json()["toolchain"] == toolchain_identity(helpers_called(code))
+
+
+def test_worker_service_names_no_toolchain_for_a_build_that_failed(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import worker.service as service
+    from cadless.worker import ExecResult
+
+    monkeypatch.setattr(service, "run_code", lambda code, **kw: ExecResult(ok=False, error="no"))
+    monkeypatch.setattr(service, "toolchain_identity", lambda helpers=(): NAMED)
+    with TestClient(service.app) as c:
+        r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
+
+    assert (r.status_code, r.json()["ok"], r.json()["toolchain"]) == (200, False, None)
+
+
+@pytest.mark.parametrize("error", [ItemKeyError("refused"), OSError("unreadable")], ids=str)
+def test_worker_service_keeps_a_build_whose_toolchain_it_cannot_name(monkeypatch, capsys, error):
+    from fastapi.testclient import TestClient
+
+    import worker.service as service
+    from cadless.worker import ExecResult
+
+    def unnamed(helpers=()):
+        raise error
+
+    monkeypatch.setattr(
+        service, "run_code", lambda code, **kw: ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1))
+    )
+    monkeypatch.setattr(service, "toolchain_identity", unnamed)
+    with TestClient(service.app) as c:
+        r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
+
+    assert (r.status_code, r.json()["ok"], r.json()["toolchain"]) == (200, True, None)
+    assert f"cannot name the toolchain a build ran on: {error!r}" in capsys.readouterr().err
+
+
+# A toolchain in the form the key library writes, for a reader that checks no more.
+NAMED = (
+    "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;"
+    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=-"
+)
+
+
+@pytest.mark.parametrize(
+    ("sent", "read"),
+    [
+        (NAMED, NAMED),
+        (NAMED.replace("0.11.1", "1" * 128), NAMED.replace("0.11.1", "1" * 128)),
+        (NAMED + ";zzz=1", None),
+        (NAMED.replace("0.11.1", "1" * 129), None),
+        ("x" * 2**20, None),
+        (7, None),
+    ],
+    ids=[
+        "in its form",
+        "a part at its most",
+        "in another",
+        "a part past its most",
+        "far past",
+        "not text",
+    ],
+)
+def test_run_code_remote_reads_the_toolchain_the_worker_names(monkeypatch, sent, read):
+    body = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], "toolchain": sent}
+
+    assert _reply(monkeypatch, json.dumps(body)).toolchain == read
+
+
+def test_a_toolchain_is_not_read_by_default():
+    from cadless.worker import _read_result
+
+    payload = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], "toolchain": NAMED}
+
+    assert _read_result(payload, None).toolchain is None
+
+
+def test_a_toolchain_on_a_measurement_s_reply_is_not_read(monkeypatch, tmp_path):
+    _worker_writing(monkeypatch, {}, reply={"toolchain": NAMED})
+
+    res = measure_solids(_ONE_SOLID, export_dir=str(tmp_path / "run"), config=_remote())
+
+    assert res.ok and res.toolchain is None
 
 
 # --- a reply that is no reading ------------------------------------------------

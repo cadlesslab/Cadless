@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aiosqlite
 from pydantic import ValidationError
@@ -101,7 +101,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     parts_json TEXT,
     created_at TEXT NOT NULL,
     root_key TEXT,
-    unverified_copy INTEGER
+    unverified_copy INTEGER,
+    export_scale REAL
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +290,11 @@ class ScriptVersion:
     # are the package's and not this engine's. ``None`` where an earlier release
     # wrote the version and nothing has settled it yet, which counts as one.
     unverified_copy: bool | None = None
+    # The scale a build of its script is made at, script unit to millimetres, and
+    # the one its files were exported at when it was made: a script copied from
+    # an item written in metres is still in metres. ``None`` where it was not
+    # recorded.
+    export_scale: float | None = None
 
 
 @dataclass
@@ -366,6 +372,15 @@ class Blob:
     bytes: int
     sha256: str
     lod: str = ""
+
+
+class EarlierLoads(NamedTuple):
+    """What :meth:`Store.take_earlier_load` found of a catalogue item's name: the
+    projects shaped as its load, and the local person's other unmarked projects
+    of the name, which it passed over."""
+
+    shaped: list[int]
+    passed: list[int]
 
 
 @dataclass(frozen=True)
@@ -733,6 +748,10 @@ class Store:
                 "SELECT id FROM projects WHERE derived_from_project_id IS NULL"
                 " AND branched_from_version_id IS NULL)"
             )
+        if "export_scale" not in cols:
+            # NULL on every earlier row: no release before this one recorded the
+            # scale a build was exported at.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN export_scale REAL")
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -879,6 +898,86 @@ class Store:
                 )
             ).fetchall()
         return {r["id"]: r["catalog_item_id"] for r in rows}
+
+    async def take_earlier_load(
+        self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
+    ) -> EarlierLoads:
+        """Mark as catalogue item ``item_id`` the one project named ``name`` shaped
+        exactly as the loader writes ``steps``, and return every project so shaped,
+        with the local person's other unmarked projects of that name, passed over.
+
+        ``steps`` is each step's instruction with the user's and the assistant's words
+        the loader replays beside it. A project is so shaped where it is unmarked,
+        neither cloned nor branched from another project, the local person's (the owner
+        column's migration gave every unmarked row to them), with no record a plugin
+        keeps against it, one version to each step whose prompt is that step's
+        instruction, the last current, and a chat that is the replay word for word. A
+        new version, a chat turn, a revert or a plugin's record breaks the shape: each
+        says somebody did something with the project, and a plugin's says it whatever
+        the chat says, which is the one thing a person's words could be made to match.
+        Artifacts are not compared. Where more than one is so shaped, none is marked.
+        The look and the mark are one transaction, so nothing written between them is
+        marked with it.
+
+        Marking files the project under the build, as :meth:`set_catalog_item_id`
+        does, and is unscoped and absent from the request-facing view for the
+        reason that is.
+        """
+        if not steps:
+            return EarlierLoads([], [])
+        replay = [
+            message
+            for _, user, assistant in steps
+            for message in (("user", user), ("assistant", assistant))
+        ]
+        found: list[int] = []
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            projects = await (
+                await db.execute(
+                    "SELECT id, current_version_id FROM projects WHERE name = ? "
+                    "AND catalog_item_id IS NULL AND derived_from_project_id IS NULL "
+                    "AND branched_from_version_id IS NULL AND owner = ? "
+                    "AND NOT EXISTS (SELECT 1 FROM project_plugin_data d "
+                    "WHERE d.project_id = projects.id) ORDER BY id",
+                    (name, LOCAL.key),
+                )
+            ).fetchall()
+            for project in projects:
+                versions = await (
+                    await db.execute(
+                        "SELECT id, prompt FROM script_versions WHERE project_id = ? ORDER BY id",
+                        (project["id"],),
+                    )
+                ).fetchall()
+                messages = await (
+                    await db.execute(
+                        "SELECT m.role, m.content FROM chat_messages m "
+                        "JOIN chat_sessions s ON s.id = m.session_id "
+                        "WHERE s.project_id = ? ORDER BY m.seq, m.id",
+                        (project["id"],),
+                    )
+                ).fetchall()
+                if (
+                    [version["prompt"] for version in versions] == [step[0] for step in steps]
+                    and project["current_version_id"] == versions[-1]["id"]
+                    and [(m["role"], m["content"]) for m in messages] == replay
+                ):
+                    found.append(project["id"])
+            named = await (
+                await db.execute(
+                    "SELECT id FROM projects WHERE name = ? AND catalog_item_id IS NULL "
+                    "AND owner = ? ORDER BY id",
+                    (name, LOCAL.key),
+                )
+            ).fetchall()
+            if len(found) == 1:
+                await db.execute(
+                    "UPDATE projects SET catalog_item_id=?, owner=? WHERE id=?",
+                    (item_id, SYSTEM_KEY, found[0]),
+                )
+            await db.commit()
+        return EarlierLoads(found, [row["id"] for row in named if row["id"] not in found])
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
         """Point an existing project row at a catalog item (or clear it).
@@ -1186,6 +1285,7 @@ class Store:
             parts=source.parts,
             owner=mine,
             unverified_copy=source.unverified_copy is not False,
+            export_scale=source.export_scale,
         )
         await self.set_current_version(project.id, seed.id, owner=mine)
         return await self.get_project(project.id, owner=mine)
@@ -1276,6 +1376,7 @@ class Store:
                     owner=mine,
                     created_at=v.created_at,
                     unverified_copy=v.unverified_copy is not False,
+                    export_scale=v.export_scale,
                 )
                 id_map[v.id] = new_v.id
                 pieces = _held_in_pieces(artifacts[v.id])
@@ -1338,6 +1439,7 @@ class Store:
         owner: Owner = UNSCOPED,
         created_at: str | None = None,
         unverified_copy: bool = False,
+        export_scale: float | None = None,
     ) -> ScriptVersion:
         """Append a version to a project.
 
@@ -1345,6 +1447,10 @@ class Store:
         copies was built, so the copy's versions and messages keep their order.
         ``unverified_copy`` is given by a copy of a version that holds one, so a
         copy passes the mark on rather than clearing it.
+        ``export_scale`` is the scale the version's files were exported at.
+
+        The version returned holds ``parameters`` as they were recorded, keys as
+        text and tuples as lists, so it reads as the version read back does.
 
         Raises :class:`LookupError` when this owner has no such project, rather
         than writing into somebody else's. It is a raise and not a ``None``
@@ -1370,8 +1476,8 @@ class Store:
                 "INSERT INTO script_versions"
                 "(project_id,prompt,code,ok,error,volume,bbox_json,parameters_json,"
                 "parent_version_id,candidate_of_version_id,plan_step,built_as_assembly,"
-                "parts_json,created_at,unverified_copy)"
-                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+                "parts_json,created_at,unverified_copy,export_scale)"
+                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                 f" WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND {pred})",
                 (
                     project_id,
@@ -1389,6 +1495,7 @@ class Store:
                     json.dumps(parts) if parts is not None else None,
                     ts,
                     int(unverified_copy),
+                    export_scale,
                     project_id,
                     *owner_params,
                 ),
@@ -1407,13 +1514,14 @@ class Store:
                 volume,
                 bbox,
                 ts,
-                params,
+                json.loads(params_json) if params_json else {},
                 parent_version_id,
                 candidate_of_version_id,
                 plan_step,
                 built_as_assembly,
                 parts,
                 unverified_copy=unverified_copy,
+                export_scale=export_scale,
             )
 
     async def settle_copies(self, previews: Callable[[list[str]], Iterable[str]]) -> int:
@@ -1547,6 +1655,55 @@ class Store:
             if r["path"] not in written:
                 with contextlib.suppress(FileNotFoundError):
                     Path(r["path"]).unlink()
+
+    async def refile_sizes(
+        self,
+        version_id: int,
+        *,
+        volume: float | None,
+        bbox: Sequence[float] | None,
+        owner: Owner = UNSCOPED,
+    ) -> None:
+        """File ``version_id``'s volume and size, in millimetres, as a rebuild of it
+        just measured them. Raises :class:`LookupError` when this owner has no such
+        version."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE script_versions SET volume=?, bbox_json=?"
+                f" WHERE id=? AND project_id IN (SELECT id FROM projects WHERE {pred})",
+                (volume, json.dumps(list(bbox)) if bbox else None, version_id, *owner_params),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"no version {version_id} for this owner")
+            await db.commit()
+
+    async def set_version_scale(
+        self, version_id: int, scale: float, *, owner: Owner = UNSCOPED
+    ) -> bool:
+        """Record ``scale`` as the one ``version_id``'s script is built at, where none
+        is recorded yet: ``False`` where one already was, or this owner has no such
+        version. A recorded scale is never replaced."""
+        return await self.set_version_scales({version_id: scale}, owner=owner) == 1
+
+    async def set_version_scales(
+        self, scales: Mapping[int, float], *, owner: Owner = UNSCOPED
+    ) -> int:
+        """:meth:`set_version_scale` for each ``version id -> scale`` in one
+        transaction; how many were recorded."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        recorded = 0
+        async with self._connect() as db:
+            for version_id, scale in scales.items():
+                cur = await db.execute(
+                    "UPDATE script_versions SET export_scale=?"
+                    " WHERE id=? AND export_scale IS NULL"
+                    f" AND project_id IN (SELECT id FROM projects WHERE {pred})",
+                    (scale, version_id, *owner_params),
+                )
+                recorded += cur.rowcount
+            await db.commit()
+        return recorded
 
     async def list_versions(
         self, project_id: int, *, owner: Owner = UNSCOPED
@@ -2896,6 +3053,7 @@ def _version(r) -> ScriptVersion:
         parts_record(json.loads(r["parts_json"])) if r["parts_json"] else None,
         r["root_key"],
         None if r["unverified_copy"] is None else bool(r["unverified_copy"]),
+        r["export_scale"],
     )
 
 

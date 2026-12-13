@@ -4,9 +4,11 @@ Pure string/AST manipulation — no build123d, no Bedrock.
 """
 
 import asyncio
+import json
 
 import pytest
 
+from backend.schemas import VersionOut
 from cadless.params import apply_param_overrides, extract_params, unrecordable
 from cadless.store import Store
 
@@ -77,6 +79,7 @@ _RECORDABLE = [
     {"holes": [1, 2], "pairs": ((1, 2), (3, 4)), "by": {"a": 1, 2: [3.0]}},
     {"by": {1.5: 1, None: 2, True: 3, _LONG - 1: 4}},
 ]
+_GIVEN_BACK = "which a version cannot give back: write"
 _UNRECORDABLE = [
     ({"holes": {1, 2}}, "entry 'holes' holds a set, which a version cannot record: write"),
     ({"tag": b"x"}, "'tag' holds bytes"),
@@ -93,6 +96,42 @@ _UNRECORDABLE = [
     ({-_PAST_ANY: 1}, "keyed by an integer of more than 640 digits"),
     ({"by": {_PAST_ANY: 1}}, "'by' holds a key that is an integer of more than 640 digits"),
     ({(_PAST_ANY, 1): 2}, "keyed by a tuple"),
+    ({"s": "\ud800"}, f"'s' holds a string with a lone surrogate, {_GIVEN_BACK}"),
+    ({"s": ["a", "\udfff"]}, "'s' holds a string with a lone surrogate"),
+    ({"by": {"k": "\ud800"}}, "'by' holds a string with a lone surrogate"),
+    (
+        {"by": {"\ud800": 1}},
+        "'by' holds a key that is a string with a lone surrogate, which a version cannot "
+        "give back: write the character itself, not its surrogate escapes",
+    ),
+    ({"\ud800": 1}, "keyed by a string with a lone surrogate, which a version cannot give back"),
+    ({"a": float("inf")}, f"'a' holds a number that is not finite, {_GIVEN_BACK}"),
+    ({"a": float("-inf")}, "'a' holds a number that is not finite"),
+    (
+        {"a": float("nan")},
+        "'a' holds a number that is not finite, which a version cannot give back: write it "
+        "as a finite number",
+    ),
+    ({"a": [1, (2, float("inf"))]}, "'a' holds a number that is not finite"),
+    # Written back into a script as the names `inf` and `nan`, which no literal is.
+    (
+        {"by": {float("inf"): 1}},
+        "'by' holds a key that is a number that is not finite, which a version cannot give "
+        "back: write it as a finite number",
+    ),
+    ({float("-inf"): 1}, "keyed by a number that is not finite, which a version cannot give back"),
+    # Each key is recorded as text, so one entry of each pair is lost.
+    (
+        {"by": {1: "a", "1": "b"}},
+        "'by' holds the keys 1 and '1', which a version cannot tell apart: key them so they "
+        "differ as text",
+    ),
+    ({"by": {None: 1, "null": 2}}, "'by' holds the keys None and 'null'"),
+    ({"by": [{True: 1, "true": 2}]}, "'by' holds the keys True and 'true'"),
+    (
+        {2.5: "a", "2.5": "b"},
+        "keyed by 2.5 and '2.5', which a version cannot tell apart: name them so they differ",
+    ),
 ]
 
 
@@ -103,19 +142,45 @@ def test_unrecordable_names_what_a_version_cannot_record(params, said):
 
 @pytest.mark.parametrize("params", _RECORDABLE + [params for params, _ in _UNRECORDABLE])
 def test_unrecordable_answers_as_a_version_s_record_does(params, tmp_path):
-    """What it names is what a version cannot be recorded with."""
+    """What it names is what a version cannot record or give back: recorded
+    whole, answered as a read gives it, served as it was read, and written back
+    into a script as it was."""
 
     async def record():
         store = Store(db_path=tmp_path / "db.sqlite")
         await store.init()
         project = await store.create_project("p")
         try:
-            await store.add_version(project.id, "x", "result = 1\n", True, parameters=params)
+            v = await store.add_version(project.id, "x", "result = 1\n", True, parameters=params)
         except (TypeError, ValueError):
             return False
-        return True
+        kept = (await store.get_version(v.id)).parameters
+        if v.parameters != kept or _entries(kept) != _entries(params):
+            return False
+        try:
+            served = VersionOut.of(await store.get_version(v.id), unverified=False)
+            return json.loads(served.model_dump_json())["parameters"] == kept
+        except ValueError:
+            return False
 
-    assert (unrecordable(params) is None) is asyncio.run(record())
+    assert (unrecordable(params) is None) is (asyncio.run(record()) and _written_back(params))
+
+
+def _entries(value: object) -> int:
+    if isinstance(value, dict):
+        return len(value) + sum(_entries(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return sum(_entries(item) for item in value)
+    return 0
+
+
+def _written_back(params: dict) -> bool:
+    # As an override writes a block back: the block's repr, read as a literal.
+    try:
+        script = f"params = {params!r}\n"
+    except ValueError:  # an integer too long to be written
+        return False
+    return extract_params(script) == params
 
 
 @pytest.mark.parametrize("params", [{"n": _LONG}, {"n": [-_LONG]}, {"by": {_LONG: 1}}])

@@ -11,14 +11,16 @@ leaves a build that port.
 
 The package import holds rule 2 for the package format that exists today, whose
 steps are whole scripts with no per-part recipe and no poses, all but its limit
-on starving other builds and the toolchain its keys name. It rebuilds every step
+on starving other builds. It rebuilds every step
 on the worker, one at a time, under caps on its steps, their code, their parts
 and what it keeps, and a time budget for the whole import, keeps only what that
 rebuild wrote and measured, refuses a step whose solid the kernel's checker
 finds not valid or that encloses no volume, as measuring it again would, where
 the worker reports it, keys
-each step from its script with this engine's
-toolchain, which is the worker's only where both are built from one tree, and
+each step from its script with the toolchain the worker says it built the step
+on, leaving a step unkeyed where the worker names none in the form the key
+library writes, or the library refuses the one it names (a toolchain on
+another Python than the API's), and
 refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
@@ -86,7 +88,7 @@ project was deleted while it was being stored. A node records its recipe
 without the script's comments, and without its docstrings unless a body opens
 with two strings, as dropping the first would leave the second out of the key;
 so no writer's comments stay in a node another version still holds. So a
-build is under rule 2, with the import's caveat on the toolchain its
+build is under rule 2, with the store's caveat above on the toolchain its
 key names, and under rule 3's scale, its meshes included.
 
 Only a node no one holds and no node places is collected, and only once it has
@@ -125,8 +127,8 @@ Scoping roots to their owner, or letting only trusted builds write shared
 entries, would close it.
 
 A closure of items is built by key (`cadless/closure.py`), though nothing calls
-it yet. The API keys every leaf it reaches, with the import's caveat on the
-toolchain, reads each the store holds, and sends the worker that solid's bytes
+it yet. The API keys every leaf it reaches, with the store's caveat above on
+the toolchain, reads each the store holds, and sends the worker that solid's bytes
 and every other leaf's recipe with its typed params; no label in a closure is
 taken for a key, and no name, colour or placement the worker would refuse is
 sent. The worker, which mounts only staging, gates each recipe by the
