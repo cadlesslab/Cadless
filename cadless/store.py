@@ -101,7 +101,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     parts_json TEXT,
     created_at TEXT NOT NULL,
     root_key TEXT,
-    unverified_copy INTEGER
+    unverified_copy INTEGER,
+    export_scale REAL
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +290,11 @@ class ScriptVersion:
     # are the package's and not this engine's. ``None`` where an earlier release
     # wrote the version and nothing has settled it yet, which counts as one.
     unverified_copy: bool | None = None
+    # The scale a build of its script is made at, script unit to millimetres, and
+    # the one its files were exported at when it was made: a script copied from
+    # an item written in metres is still in metres. ``None`` where it was not
+    # recorded.
+    export_scale: float | None = None
 
 
 @dataclass
@@ -742,6 +748,10 @@ class Store:
                 "SELECT id FROM projects WHERE derived_from_project_id IS NULL"
                 " AND branched_from_version_id IS NULL)"
             )
+        if "export_scale" not in cols:
+            # NULL on every earlier row: no release before this one recorded the
+            # scale a build was exported at.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN export_scale REAL")
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -1275,6 +1285,7 @@ class Store:
             parts=source.parts,
             owner=mine,
             unverified_copy=source.unverified_copy is not False,
+            export_scale=source.export_scale,
         )
         await self.set_current_version(project.id, seed.id, owner=mine)
         return await self.get_project(project.id, owner=mine)
@@ -1365,6 +1376,7 @@ class Store:
                     owner=mine,
                     created_at=v.created_at,
                     unverified_copy=v.unverified_copy is not False,
+                    export_scale=v.export_scale,
                 )
                 id_map[v.id] = new_v.id
                 pieces = _held_in_pieces(artifacts[v.id])
@@ -1427,6 +1439,7 @@ class Store:
         owner: Owner = UNSCOPED,
         created_at: str | None = None,
         unverified_copy: bool = False,
+        export_scale: float | None = None,
     ) -> ScriptVersion:
         """Append a version to a project.
 
@@ -1434,6 +1447,7 @@ class Store:
         copies was built, so the copy's versions and messages keep their order.
         ``unverified_copy`` is given by a copy of a version that holds one, so a
         copy passes the mark on rather than clearing it.
+        ``export_scale`` is the scale the version's files were exported at.
 
         The version returned holds ``parameters`` as they were recorded, keys as
         text and tuples as lists, so it reads as the version read back does.
@@ -1462,8 +1476,8 @@ class Store:
                 "INSERT INTO script_versions"
                 "(project_id,prompt,code,ok,error,volume,bbox_json,parameters_json,"
                 "parent_version_id,candidate_of_version_id,plan_step,built_as_assembly,"
-                "parts_json,created_at,unverified_copy)"
-                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+                "parts_json,created_at,unverified_copy,export_scale)"
+                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                 f" WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND {pred})",
                 (
                     project_id,
@@ -1481,6 +1495,7 @@ class Store:
                     json.dumps(parts) if parts is not None else None,
                     ts,
                     int(unverified_copy),
+                    export_scale,
                     project_id,
                     *owner_params,
                 ),
@@ -1506,6 +1521,7 @@ class Store:
                 built_as_assembly,
                 parts,
                 unverified_copy=unverified_copy,
+                export_scale=export_scale,
             )
 
     async def settle_copies(self, previews: Callable[[list[str]], Iterable[str]]) -> int:
@@ -1661,6 +1677,33 @@ class Store:
             if cur.rowcount == 0:
                 raise LookupError(f"no version {version_id} for this owner")
             await db.commit()
+
+    async def set_version_scale(
+        self, version_id: int, scale: float, *, owner: Owner = UNSCOPED
+    ) -> bool:
+        """Record ``scale`` as the one ``version_id``'s script is built at, where none
+        is recorded yet: ``False`` where one already was, or this owner has no such
+        version. A recorded scale is never replaced."""
+        return await self.set_version_scales({version_id: scale}, owner=owner) == 1
+
+    async def set_version_scales(
+        self, scales: Mapping[int, float], *, owner: Owner = UNSCOPED
+    ) -> int:
+        """:meth:`set_version_scale` for each ``version id -> scale`` in one
+        transaction; how many were recorded."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        recorded = 0
+        async with self._connect() as db:
+            for version_id, scale in scales.items():
+                cur = await db.execute(
+                    "UPDATE script_versions SET export_scale=?"
+                    " WHERE id=? AND export_scale IS NULL"
+                    f" AND project_id IN (SELECT id FROM projects WHERE {pred})",
+                    (scale, version_id, *owner_params),
+                )
+                recorded += cur.rowcount
+            await db.commit()
+        return recorded
 
     async def list_versions(
         self, project_id: int, *, owner: Owner = UNSCOPED
@@ -3010,6 +3053,7 @@ def _version(r) -> ScriptVersion:
         parts_record(json.loads(r["parts_json"])) if r["parts_json"] else None,
         r["root_key"],
         None if r["unverified_copy"] is None else bool(r["unverified_copy"]),
+        r["export_scale"],
     )
 
 
