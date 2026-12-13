@@ -40,12 +40,12 @@ def test_a_vertex_line_reads_the_same_to_the_thumbnail_and_the_rerun(tmp_path, l
     if point == "refused":
         with pytest.raises(ValueError):
             load_mesh(drawn)
-        assert versions._measured("obj", measured) is None
+        assert versions._measured("obj", [measured]) is None
         return
     corner = (0, 0, 0) if point is None else point
     assert load_mesh(drawn)[0][0].tolist() == pytest.approx(list(corner))
     box = np.array([(0, 0, 0), (1, 1, 1), *([] if point is None else [point])], dtype=float)
-    assert versions._measured("obj", measured) == pytest.approx(float(np.ptp(box, axis=0).max()))
+    assert versions._measured("obj", [measured]) == pytest.approx(float(np.ptp(box, axis=0).max()))
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"], ids=["LF", "CRLF", "CR"])
@@ -58,14 +58,14 @@ def test_an_obj_is_measured_the_same_wherever_its_blocks_are_cut(
     path.write_bytes(ending.join([*lines, b"v 1e1 2 3 # last"]) + ending)
     monkeypatch.setattr(versions, "_OBJ_BLOCK", block)
 
-    assert versions._measured("obj", path) == pytest.approx(15.25)
+    assert versions._measured("obj", [path]) == pytest.approx(15.25)
 
 
 def test_an_obj_s_last_line_is_read_with_no_line_ending_after_it(tmp_path):
     path = tmp_path / "model.obj"
     path.write_bytes(b"v 0 0 0\nv 1 2 3")
 
-    assert versions._measured("obj", path) == pytest.approx(3.0)
+    assert versions._measured("obj", [path]) == pytest.approx(3.0)
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r"], ids=["LF", "CR"])
@@ -73,7 +73,7 @@ def test_an_obj_longer_than_its_longest_line_is_read_line_by_line(tmp_path, endi
     path = tmp_path / "model.obj"
     path.write_bytes(ending.join([b"v 0 0 0"] * 100 + [b"v 1 2 3"]) + ending)
 
-    assert versions._measured("obj", path) == pytest.approx(3.0)
+    assert versions._measured("obj", [path]) == pytest.approx(3.0)
 
 
 def _lines_of(length: int) -> bytes:
@@ -92,7 +92,7 @@ def test_a_line_too_long_is_found_wherever_it_opens_against_the_slices(
     path.write_bytes(_lines_of(opens) + b"#" * 513 + b"\nv 1 2 3\n")
     monkeypatch.setattr(versions, "_LINE_SLICE", 256)
 
-    assert versions._measured("obj", path) is None
+    assert versions._measured("obj", [path]) is None
 
 
 def test_a_line_past_the_bound_is_refused_at_the_block_that_shows_it(tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_a_line_past_the_bound_is_refused_at_the_block_that_shows_it(tmp_path, m
 
     monkeypatch.setattr(versions, "open_plain", counted)
 
-    assert versions._measured("obj", path) is None
+    assert versions._measured("obj", [path]) is None
     assert len(read) == 1
 
 
@@ -124,7 +124,7 @@ def test_a_line_is_read_up_to_the_longest_an_exporter_writes(
     if cut:  # the block ends with the line, before its ending
         monkeypatch.setattr(versions, "_OBJ_BLOCK", 8 + length)
 
-    assert versions._measured("obj", path) == measured
+    assert versions._measured("obj", [path]) == measured
 
 
 @pytest.mark.parametrize(
@@ -138,4 +138,4 @@ def test_a_bare_v_is_refused_by_both_readers_however_it_ends(tmp_path, text):
 
     with pytest.raises(ValueError):
         load_mesh(path)
-    assert versions._measured("obj", path) is None
+    assert versions._measured("obj", [path]) is None
