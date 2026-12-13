@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import io
+import json
+import math
 import reprlib
 
 PARAMS_VARIABLE = "params"
@@ -66,7 +68,8 @@ _SHOWN = reprlib.Repr(maxstring=80)
 
 
 def unrecordable(params: dict) -> str | None:
-    """Why a version cannot record ``params``, naming the entry, or ``None``.
+    """Why a version cannot record ``params``, or cannot give it back as it was
+    written, naming the entry, or ``None``.
 
     A version records its params as JSON, which holds numbers, strings, booleans,
     ``None``, lists -- a tuple is recorded as one -- and dicts keyed by any of the
@@ -75,38 +78,105 @@ def unrecordable(params: dict) -> str | None:
     failing every load of an item that held it. The entry is named by its key,
     which is shown only once it is known to be one a version records: a key
     that is not can be one no text can be made of.
+
+    The record also takes what a version cannot give back. A lone surrogate is
+    written as an escape, and no UTF-8 reply holds it. A number that is not
+    finite is written as ``Infinity`` or ``NaN``, which no JSON reply allows, and
+    back into a script as a name no literal is. Two keys that are one once made
+    text, ``1`` and ``"1"``, are recorded as one entry. Recorded, such a block is
+    one every reader of the version then fails on or reads as something else,
+    so it is refused with the rest.
     """
     for name, value in params.items():
         if not _recordable_key(name):
-            return f"`{PARAMS_VARIABLE}` is keyed by {_kind(name)}, which a version cannot record"
+            return f"`{PARAMS_VARIABLE}` is keyed by {_kind(name)}, which {_cannot(_kind(name))}"
         what = _unrecordable_in(value)
         if what is not None:
-            if what.startswith("a key"):
+            if what.endswith(_SURROGATE):
+                advice = "write the character itself, not its surrogate escapes"
+            elif what.endswith(_NOT_FINITE):
+                advice = "write it as a finite number"
+            elif what.startswith(_MERGED):
+                advice = "key them so they differ as text"
+            elif what.startswith("a key"):
                 advice = "key it by a string"
             elif what.startswith("an integer"):
                 advice = "write it in 640 digits or fewer, or as a string"
             else:
                 advice = "write it as a list, a number, a string or a boolean"
             return (
-                f"`{PARAMS_VARIABLE}` entry {_SHOWN.repr(name)} holds {what}, which a "
-                f"version cannot record: {advice}"
+                f"`{PARAMS_VARIABLE}` entry {_SHOWN.repr(name)} holds {what}, which "
+                f"{_cannot(what)}: {advice}"
             )
+    merged = _merged_keys(params)
+    if merged is not None:
+        return (
+            f"`{PARAMS_VARIABLE}` is keyed by {merged.removeprefix(_MERGED)}, which "
+            f"{_cannot(merged)}: name them so they differ as text"
+        )
     return None
 
 
+_SURROGATE = "a string with a lone surrogate"
+_NOT_FINITE = "a number that is not finite"
+_MERGED = "the keys "
+
+
+def _cannot(what: str) -> str:
+    """What a version cannot do with ``what``: record it, tell it apart, or give
+    it back as it was written."""
+    if what.startswith(_MERGED):
+        return "a version cannot tell apart"
+    if what.endswith(_SURROGATE) or what.endswith(_NOT_FINITE):
+        return "a version cannot give back"
+    return "a version cannot record"
+
+
+def _merged_keys(keys) -> str | None:
+    """Two of ``keys``, all ones a version records, that it records as one, or ``None``.
+
+    A key is recorded as text, so ``1`` and ``"1"`` become one key and one entry
+    is lost.
+    """
+    seen: dict[str, object] = {}
+    for key in keys:
+        text = key if isinstance(key, str) else json.dumps(key)
+        if text in seen:
+            return f"{_MERGED}{_SHOWN.repr(seen[text])} and {_SHOWN.repr(key)}"
+        seen[text] = key
+    return None
+
+
+def _encodes(text: str) -> bool:
+    """Whether ``text`` encodes as UTF-8, which a string fails to only by a lone surrogate."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _recordable_key(key: object) -> bool:
-    """Whether a version records a dict keyed by ``key``."""
+    """Whether a version records a dict keyed by ``key`` and gives it back."""
     if isinstance(key, int):
         return abs(key) < _HUGE_INTEGER
-    return key is None or isinstance(key, str | float)
+    if isinstance(key, str):
+        return _encodes(key)
+    if isinstance(key, float):
+        return math.isfinite(key)
+    return key is None
 
 
 def _unrecordable_in(value: object) -> str | None:
-    """What in ``value`` a version cannot record, or ``None``."""
+    """What in ``value`` a version cannot record or give back, or ``None``."""
     if isinstance(value, int):
         return None if abs(value) < _HUGE_INTEGER else _kind(value)
-    if value is None or isinstance(value, str | float):
+    if value is None:
         return None
+    if isinstance(value, str):
+        return None if _encodes(value) else _SURROGATE
+    if isinstance(value, float):
+        return None if math.isfinite(value) else _NOT_FINITE
     if isinstance(value, list | tuple):
         return next((what for item in value if (what := _unrecordable_in(item))), None)
     if isinstance(value, dict):
@@ -115,7 +185,7 @@ def _unrecordable_in(value: object) -> str | None:
                 return f"a key that is {_kind(key)}"
             if (what := _unrecordable_in(item)) is not None:
                 return what
-        return None
+        return _merged_keys(value)
     return _kind(value)
 
 
@@ -123,6 +193,10 @@ def _kind(value: object) -> str:
     """``value``'s kind, as a refusal names it."""
     if isinstance(value, int):
         return "an integer of more than 640 digits"
+    if isinstance(value, str):
+        return _SURROGATE
+    if isinstance(value, float):
+        return _NOT_FINITE
     named = {set: "a set", bytes: "bytes", complex: "a complex number", tuple: "a tuple"}
     if type(value) in named:
         return named[type(value)]
@@ -135,8 +209,9 @@ def apply_param_overrides(code: str, overrides: dict) -> str:
 
     The substitution preserves the rest of the script verbatim. Raises
     ``ValueError`` if the script has no literal ``params`` dict, if an override
-    names a parameter the script doesn't declare, or if an override value is not
-    a number, string, or boolean, or is one :func:`unrecordable` refuses.
+    names a parameter the script doesn't declare or by a name :func:`unrecordable`
+    refuses, or if an override value is not a number, string, or boolean, or is
+    one :func:`unrecordable` refuses.
     """
     tree = ast.parse(code)
     node = _find_params_assignment(tree)
@@ -146,6 +221,11 @@ def apply_param_overrides(code: str, overrides: dict) -> str:
     if not isinstance(current, dict):
         raise ValueError("`params` is not a literal dict")
 
+    # The names first, by their kind alone: the refusals below name what they
+    # refuse, and a name holding a lone surrogate is one no reply can carry.
+    unrecorded = unrecordable(dict.fromkeys(overrides))
+    if unrecorded is not None:
+        raise ValueError(unrecorded)
     unknown = [k for k in overrides if k not in current]
     if unknown:
         raise ValueError("unknown parameter(s): " + ", ".join(sorted(unknown)))
@@ -154,6 +234,8 @@ def apply_param_overrides(code: str, overrides: dict) -> str:
         raise ValueError(
             "override values must be numbers, strings, or booleans: " + ", ".join(sorted(bad))
         )
+    # The values last, once each is known to be one: nested as deep as a request
+    # likes, a value would be walked into further than any stack goes.
     unrecorded = unrecordable(overrides)
     if unrecorded is not None:
         raise ValueError(unrecorded)

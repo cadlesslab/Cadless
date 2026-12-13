@@ -533,6 +533,28 @@ def _run_python(probe: str, env: dict[str, str] | None = None) -> str:
     return run.stdout
 
 
+# A probe's own count of its threads, as /proc reports it.
+_THREADS = (
+    "from pathlib import Path\n"
+    "def threads():\n"
+    "    status = Path('/proc/self/status').read_text().splitlines()\n"
+    "    return next(int(l.split()[1]) for l in status if l.startswith('Threads:'))\n"
+)
+
+# The linear algebra starts a thread for each processor the process may run
+# on, so on one there is nothing to hold, and the count is read from /proc.
+_HOLDS_THREADS = pytest.mark.skipif(
+    sys.platform != "linux" or len(os.sched_getaffinity(0)) < 2,
+    reason="counts threads under /proc, and needs more than one processor to hold",
+)
+
+
+def _unheld() -> dict[str, str]:
+    """This environment without the variables that hold the linear algebra's threads."""
+    unset = {"OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS"}
+    return {name: value for name, value in os.environ.items() if name not in unset}
+
+
 @measures
 def test_a_solid_whose_bytes_ask_for_more_memory_than_measuring_has_is_refused_within_it():
     # A count inside an entry, which no count of sections can see past, asks
@@ -590,14 +612,10 @@ def test_a_measurement_starts_the_kernel_s_threads_before_it_is_held_to_its_memo
             plate -= Pos(-15 + 4 * x, -10 + 5 * y, 0) * Cylinder(1, 3)
     kit = tmp_path / "kit.json"
     kit.write_text(json.dumps(_wired(encode_kit(build_tree(plate)))))
-    probe = (
-        "from pathlib import Path\n"
+    probe = _THREADS + (
         "from OCP.OSD import OSD_ThreadPool\n"
         "OSD_ThreadPool.DefaultPool_s(32)\n"
         "from cadless import _worker_child as child\n"
-        "def threads():\n"
-        "    status = Path('/proc/self/status').read_text().splitlines()\n"
-        "    return next(int(l.split()[1]) for l in status if l.startswith('Threads:'))\n"
         "seen = []\n"
         "limit = child._limit_memory\n"
         "child._limit_memory = lambda budget: (seen.append(threads()), limit(budget))\n"
@@ -650,33 +668,42 @@ def test_a_measurement_runs_as_many_threads_as_the_processors_it_is_given(tmp_pa
 
 
 @measures
-@pytest.mark.skipif(
-    sys.platform == "linux" and len(os.sched_getaffinity(0)) < 2,
-    reason="on one processor the linear algebra starts no threads of its own to hold",
-)
+@_HOLDS_THREADS
 def test_a_measurement_given_one_processor_holds_one_thread_when_it_is_limited(tmp_path):
     # The linear algebra the kernel's Python loads starts threads of its own,
-    # as many as the machine has processors, unless the environment says
-    # otherwise: here it says nothing.
+    # one for each processor the process may run on, unless the environment
+    # says otherwise: here it says nothing.
     kit = tmp_path / "kit.json"
     kit.write_text(json.dumps(_wired(encode_kit(build_tree(Box(1, 1, 1))))))
-    probe = (
-        "from pathlib import Path\n"
+    probe = _THREADS + (
         "from cadless import _worker_child as child\n"
         "child._processors = lambda: 1\n"
-        "def threads():\n"
-        "    status = Path('/proc/self/status').read_text().splitlines()\n"
-        "    return next(int(l.split()[1]) for l in status if l.startswith('Threads:'))\n"
         "seen = []\n"
         "limit = child._limit_memory\n"
         "child._limit_memory = lambda budget: (seen.append(threads()), limit(budget))\n"
         f"child.main(['child', child.MEASURE, {str(kit)!r}, '', '1.0', str(2**29), '120'])\n"
         "print('THREADS', seen[0])\n"
     )
-    unset = {"OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS"}
-    env = {name: value for name, value in os.environ.items() if name not in unset}
 
-    assert _run_python(probe, env).split("THREADS ")[1].split()[0] == "1"
+    assert _run_python(probe, _unheld()).split("THREADS ")[1].split()[0] == "1"
+
+
+@_HOLDS_THREADS
+def test_a_build_child_holds_its_linear_algebra_to_one_thread(tmp_path):
+    # As for a measurement: a build does not ask enough of the linear algebra
+    # to use the pools it would start, a thread for each processor it may run on.
+    code = tmp_path / "model.py"
+    code.write_text("from build123d import *\nresult = Box(1, 1, 1)\n")
+    probe = _THREADS + (
+        "from cadless import _worker_child as child\n"
+        "seen = []\n"
+        "finish = child._finish\n"
+        "child._finish = lambda result, **asked: (seen.append(threads()), finish(result, **asked))[1]\n"
+        f"child.main(['child', {str(code)!r}])\n"
+        "print('THREADS', seen[0])\n"
+    )
+
+    assert _run_python(probe, _unheld()).split("THREADS ")[1].split()[0] == "1"
 
 
 @pytest.mark.parametrize(

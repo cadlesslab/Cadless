@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+
 from pydantic import BaseModel, Field
 
 from cadless.artifact_kinds import parts_held
 from cadless.assembly_tree import unnamed
 from cadless.exporters import EXPORTERS
 from cadless.llm.types import ContentBlock
+from cadless.server_paths import told
 from cadless.store import Artifact, ChatMessage, Project, ScriptVersion
 
 
@@ -79,6 +82,15 @@ class ArtifactOut(BaseModel):
         return cls(kind=a.kind, bytes=a.bytes, part=a.part)
 
 
+def served_error(error: str | None) -> str | None:
+    """A stored error as it is served, with where the server keeps a file cut out.
+
+    Cut when served, too: a row kept before errors were cut where they are made
+    still names the server's directories.
+    """
+    return None if error is None else told(error)
+
+
 class MessageOut(BaseModel):
     id: int
     seq: int
@@ -99,26 +111,70 @@ class MessageOut(BaseModel):
         blocks = list(m.blocks)
         if not blocks and m.content:
             blocks = [ContentBlock.of_text(m.content)]
-        # An attached image keeps its shape but sheds its payload: the transcript
-        # is re-fetched on every reload, and inlining the base64 would grow that
-        # response by every picture in the session. ``kind`` and ``media_type``
-        # are all the UI needs to know it should ask for the bytes, which it does
-        # against the message's attachment endpoint.
-        blocks = [
-            b.model_copy(update={"data": None}) if b.kind == "image" and b.data else b
-            for b in blocks
-        ]
+        blocks = [_served_block(b) for b in blocks]
         return cls(
             id=m.id,
             seq=m.seq,
             role=m.role,
             content=m.content,
             status=m.status,
-            error=m.error,
+            error=served_error(m.error),
             version_id=m.version_id,
             created_at=m.created_at,
             blocks=blocks,
         )
+
+
+def _servable(params: dict) -> dict:
+    """``params`` as a reply can carry them.
+
+    A version kept before a lone surrogate in its params was refused holds one,
+    and a reply is UTF-8: served as kept, it failed the whole reply, every
+    version listed beside it included. Each such character is served as ``?``,
+    so two keys that differ only by one are served as one; what is kept is left
+    as it is.
+    """
+    written = json.dumps(params, ensure_ascii=False)
+    try:
+        written.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.loads(written.encode("utf-8", "replace"))
+    return params
+
+
+def _served_block(b: ContentBlock) -> ContentBlock:
+    """``b`` as a transcript serves it.
+
+    An attached image keeps its shape but sheds its payload: the transcript is
+    re-fetched on every reload, and inlining the base64 would grow that response
+    by every picture in the session. ``kind`` and ``media_type`` are all the UI
+    needs to know it should ask for the bytes, which it does against the
+    message's attachment endpoint.
+
+    A failed tool's result holds a failure's words, cut as a stored error is.
+    A failed build's is an object the transcript reads back, its code and
+    findings beside its ``error``: only that is cut, and the rest is served as
+    kept, since cutting the whole could leave it unreadable and a path in the
+    code can be what was asked. Any other block is a reply, code or a prompt.
+    """
+    if b.kind == "image" and b.data:
+        return b.model_copy(update={"data": None})
+    if b.kind == "tool_result" and b.is_error and isinstance(b.content, str):
+        return b.model_copy(update={"content": _served_failure(b.content)})
+    return b
+
+
+def _served_failure(content: str) -> str:
+    """A failed tool's stored result, its failure's words cut."""
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return told(content)
+    if not isinstance(result, dict):
+        return told(content)
+    if not isinstance(result.get("error"), str):
+        return content
+    return json.dumps({**result, "error": told(result["error"])})
 
 
 class PartOut(BaseModel):
@@ -187,11 +243,11 @@ class VersionOut(BaseModel):
             prompt=v.prompt,
             code=v.code,
             ok=v.ok,
-            error=v.error,
+            error=served_error(v.error),
             volume=None if unverified else v.volume,
             bbox=None if unverified else v.bbox,
             created_at=v.created_at,
-            parameters=v.parameters,
+            parameters=_servable(v.parameters),
             parent_version_id=v.parent_version_id,
             plan_step=v.plan_step,
             built_as_assembly=v.built_as_assembly,
