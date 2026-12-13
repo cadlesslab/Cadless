@@ -188,6 +188,32 @@ class FakeRebuild:
         return header + struct.pack("<I", 1) + triangle
 
 
+STEP_SOURCE = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
+
+
+def write_item(root: Path, name: str = "l-bracket", *, step_source: str = STEP_SOURCE) -> Path:
+    """One mechanical catalog item, wherever it is asked for."""
+    item = root / name
+    (item / "steps").mkdir(parents=True)
+    (item / "artifacts" / "01").mkdir(parents=True)
+    (item / "steps" / "01.py").write_text(step_source)
+    (item / "artifacts" / "01" / "model.stl").write_bytes(b"solid\n")
+    (item / "manifest.json").write_text(
+        json.dumps(
+            {
+                "id": name,
+                "name": name.replace("-", " ").title(),
+                "domain": "mechanical",
+                "tags": ["bracket"],
+                "steps": [{"index": 1, "instruction": "A bracket.", "code": "steps/01.py"}],
+            },
+            indent=2,
+        )
+    )
+    (item / "source.json").write_text(json.dumps({"license": "MIT"}, indent=2))
+    return item
+
+
 def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:
     """Have every import in the test that passes no ``rebuild`` of its own
     rebuild through a :class:`FakeRebuild`."""

@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from cadless import binary_stl, config, printer_profile, slicing
+from cadless.server_paths import TOLD_MOST
 from tests.busy_child import busy_on_every_processor
 
 
@@ -735,29 +736,32 @@ class TestNoServerPathInWhatTheReaderIsTold:
         assert "failed: model.stl" in outcome.detail
         assert "print.gcode.part" in outcome.detail
 
-    @pytest.mark.parametrize(
-        ("said", "told"),
-        [
-            ("Error:/data/v0/x.stl", "Error:x.stl"),
-            ("see https://help.example/a/b", "see https://help.example/a/b"),
-            ("/data/x.stl,/data/y.stl", "x.stl,y.stl"),
-            ("(see /data/v0/)", "(see v0)"),
-            ("see ~/x/y and ../c/d", "see ~/x/y and ../c/d"),
-            ("denied: '/srv/My Data/x.stl'", "denied: 'x.stl'"),
-            ("a / b, 1/2 of it", "a / b, 1/2 of it"),
-        ],
-        ids=[
-            "after a colon",
-            "a url",
-            "a list",
-            "in brackets",
-            "a relative path",
-            "quoted, with a space",
-            "no path",
-        ],
-    )
-    def test_what_is_cut_and_what_is_kept(self, said, told):
-        assert slicing._no_paths(said) == told
+    def test_a_refusal_of_any_length_is_told_bounded(self, installed, monkeypatch, mesh, out):
+        # What the slicer writes is as long as it likes; what the reader is told is not.
+        said = "Loading of a model file failed: /data/projects/7/v3/model.stl " + "x" * 100_000
+        monkeypatch.setattr(
+            slicing.subprocess,
+            "run",
+            lambda argv, **k: subprocess.CompletedProcess(argv, 1, "", said),
+        )
+        outcome = slicing.slice_mesh(mesh, out)
+        assert outcome.detail.startswith("The slicer refused this model: Loading of a model")
+        assert len(outcome.detail) <= len("The slicer refused this model: ") + TOLD_MOST
+        assert "failed: model.stl" in outcome.detail
+
+    def test_advice_of_any_length_is_told_bounded(self, installed, monkeypatch, mesh, out):
+        said = "print warning: Detected print stability issues:\n\n" + "Low bed adhesion " * 10_000
+
+        def run(argv, **_kwargs):
+            with open(_output_path(argv), "w") as handle:
+                handle.write("G28\n")
+            return subprocess.CompletedProcess(argv, 0, said, "")
+
+        monkeypatch.setattr(slicing.subprocess, "run", run)
+        outcome = slicing.slice_mesh(mesh, out)
+        assert outcome.ok is True
+        assert outcome.warning.startswith("Detected print stability issues")
+        assert len(outcome.warning) <= TOLD_MOST
 
     def test_a_slicer_that_could_not_be_started_names_no_server_path(
         self, installed, monkeypatch, mesh, out

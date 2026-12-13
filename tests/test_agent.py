@@ -10,6 +10,7 @@ debounce, block assembly) is what's under test, not build123d geometry.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import tracemalloc
@@ -157,6 +158,7 @@ class SpyPipeline:
     def __init__(self, guide=None) -> None:
         self.calls: list[tuple[str, str | None]] = []
         self.groundings: list[str | None] = []
+        self.scales: list[float] = []
         self.guide = guide
 
     def run(
@@ -169,10 +171,12 @@ class SpyPipeline:
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         from cadless.pipeline import GenerationResult
 
         self.calls.append((intent, prior_code))
+        self.scales.append(export_scale)
         self.groundings.append(grounding)
         return GenerationResult(
             ok=True,
@@ -299,6 +303,49 @@ def test_identical_repeated_tool_calls_are_debounced():
     tool_results = [b for b in result.blocks if b.kind == "tool_result"]
     assert len(tool_results) == 2
     assert any(b.is_error for b in tool_results)
+
+
+class _DeniedPipeline(SpyPipeline):
+    """A pipeline whose run raises what a run raises where the artifacts
+    directory cannot be written."""
+
+    def run(self, intent, export_dir=None, **_):
+        raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
+
+
+def test_a_tool_that_raises_naming_a_server_directory_is_told_without_it():
+    # The stored block, the stream and the model are all told the same text,
+    # so the model is never shown a directory to repeat.
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("done"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+    events = list(agent.stream_turn(user_text="cube", context=_context(_DeniedPipeline())))
+
+    said = "PermissionError: [Errno 13] Permission denied: '161'"
+    (streamed,) = [e.data for e in events if e.kind == "tool_result"]
+    assert streamed["error"] == said
+    result = next(e for e in events if e.kind == "turn_end").data["result"]
+    (kept,) = [b for b in result.blocks if b.kind == "tool_result"]
+    assert kept.content == said
+    assert "/srv/data" not in repr(provider.calls[1]["messages"])
+
+
+def test_the_directory_a_tool_s_failure_loses_is_logged(caplog):
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("done"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+    with caplog.at_level(logging.WARNING, logger="cadless.agent"):
+        list(agent.stream_turn(user_text="cube", context=_context(_DeniedPipeline())))
+
+    assert "/srv/data/artifacts/161" in caplog.text
 
 
 # --- (d) set_parameters uses reparametrize, no model/pipeline call ----------
@@ -1128,6 +1175,7 @@ class FailingPipeline:
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         from cadless.pipeline import Attempt, GenerationResult
 
@@ -1365,6 +1413,7 @@ def test_distinct_failing_stages_do_not_escalate():
             images=(),
             on_reading=None,
             assembly=None,
+            export_scale=1.0,
         ):
             self.calls.append((intent, prior_code))
             return next(pipelines).run(
@@ -1622,11 +1671,15 @@ def _spec():
 
 
 def _record_default_edits(monkeypatch) -> list[tuple]:
-    """Stand in for the model-free rebuild behind the context's default edit."""
+    """Stand in for the model-free rebuild behind the context's default edit; the
+    scales it was asked to build at are kept in ``_record_default_edits.scales``."""
     calls: list[tuple] = []
+    scales: list[float] = []
+    _record_default_edits.scales = scales
 
-    def fake(code, overrides, *, export_dir=None, assembly=None):
+    def fake(code, overrides, *, export_dir=None, assembly=None, export_scale=1.0):
         calls.append((export_dir, assembly))
+        scales.append(export_scale)
         return {"ok": True, "code": code, "parameters": overrides}
 
     monkeypatch.setattr("cadless.agent._default_reparametrize", fake)
@@ -2232,3 +2285,103 @@ def test_the_stream_tells_the_chat_which_generation_is_a_regeneration():
 
     results = [e.data for e in events if e.kind == "tool_result"]
     assert [r.get("regenerates") for r in results] == [False, True]
+
+
+# --- the scale a turn builds at ----------------------------------------------
+
+
+def _one_tool(name: str, tool_input: dict) -> ScriptedProvider:
+    return ScriptedProvider(
+        [_tool_turn(tool_use_id="tu-1", name=name, tool_input=tool_input), _text_turn("done")]
+    )
+
+
+def test_an_edit_is_built_at_the_scale_of_the_code_it_edits():
+    pipeline = SpyPipeline()
+    ctx = _context(pipeline=pipeline)
+    ctx.export_scale = 1000.0
+
+    Agent(provider=_one_tool("edit_model", {"change": "wider"}), model="fake-model").run_turn(
+        user_text="wider", context=ctx
+    )
+
+    assert pipeline.scales == [1000.0]
+
+
+def test_a_parameter_edit_is_built_at_the_scale_of_the_code_it_edits(monkeypatch):
+    _record_default_edits(monkeypatch)
+    ctx = _context()
+    ctx.export_scale = 1000.0
+
+    Agent(
+        provider=_one_tool("set_parameters", {"params": {"size": 20}}), model="fake-model"
+    ).run_turn(user_text="make it 20", context=ctx)
+
+    assert _record_default_edits.scales == [1000.0]
+
+
+def test_a_fresh_model_is_built_at_1_and_an_edit_of_it_after():
+    pipeline = SpyPipeline()
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _tool_turn(tool_use_id="tu-2", name="edit_model", tool_input={"change": "wider"}),
+            _text_turn("done"),
+        ]
+    )
+    ctx = _context(pipeline=pipeline)
+    ctx.export_scale = 1000.0
+
+    Agent(provider=provider, model="fake-model").run_turn(user_text="a cube", context=ctx)
+
+    assert pipeline.scales == [1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "told"),
+    [
+        ("edit_model", {"change": "wider"}, [10000.0, 10000.0, 10000.0]),
+        ("set_parameters", {"params": {"size": 20}}, [4000.0, 3000.0, 1000.0]),
+    ],
+)
+def test_an_edit_tells_the_model_and_the_turn_its_size_in_millimetres(
+    monkeypatch, tool, args, told
+):
+    """A build measures in its script's unit; the model is told sizes in millimetres,
+    and resizes the next edit by them."""
+
+    def rebuilt(code, overrides, *, export_dir=None, assembly=None, export_scale=1.0):
+        return {"ok": True, "code": code, "parameters": overrides, "bbox": (4.0, 3.0, 1.0)}
+
+    monkeypatch.setattr("cadless.agent._default_reparametrize", rebuilt)
+    ctx = _context(pipeline=SpyPipeline())
+    ctx.export_scale = 1000.0
+    ctx.start_size_mm = (1.0, 1.0, 1.0)
+
+    result = Agent(provider=_one_tool(tool, args), model="fake-model").run_turn(
+        user_text="change it", context=ctx
+    )
+
+    shown = next(b for b in result.blocks if b.kind == "tool_result")
+    assert json.loads(shown.content)["metrics"]["bbox"] == told
+    assert list(ctx.measured_mm) == told
+
+
+def test_nothing_is_built_from_code_whose_scale_cannot_be_told(monkeypatch):
+    _record_default_edits(monkeypatch)
+    pipeline = SpyPipeline()
+    ctx = _context(pipeline=pipeline)
+    ctx.export_scale = None
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="edit_model", tool_input={"change": "wider"}),
+            _tool_turn(
+                tool_use_id="tu-2", name="set_parameters", tool_input={"params": {"size": 2}}
+            ),
+            _text_turn("done"),
+        ]
+    )
+
+    Agent(provider=provider, model="fake-model").run_turn(user_text="wider", context=ctx)
+
+    assert (pipeline.scales, _record_default_edits.scales) == ([], [])

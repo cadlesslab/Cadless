@@ -32,7 +32,16 @@ from typing import TYPE_CHECKING, Any
 
 from cadless.identity import SYSTEM_KEY, Principal
 from cadless.llm.types import ContentBlock
-from cadless.store import Artifact, ChatMessage, ChatSession, KBEntry, Project, ScriptVersion, Store
+from cadless.store import (
+    Artifact,
+    ChatMessage,
+    ChatSession,
+    EarlierLoads,
+    KBEntry,
+    Project,
+    ScriptVersion,
+    Store,
+)
 
 if TYPE_CHECKING:
     from cadless.solid_store import SolidStore
@@ -148,6 +157,8 @@ class ScopedStore:
         plan_step: int | None = None,
         built_as_assembly: bool = False,
         parts: list[dict] | None = None,
+        *,
+        export_scale: float | None = None,
     ) -> ScriptVersion:
         return await self._store.add_version(
             project_id,
@@ -164,6 +175,7 @@ class ScopedStore:
             built_as_assembly,
             parts,
             owner=self._owner,
+            export_scale=export_scale,
         )
 
     async def list_versions(self, project_id: int) -> list[ScriptVersion]:
@@ -192,6 +204,17 @@ class ScopedStore:
         await self._store.mark_rebuilt(
             version_id, volume=volume, bbox=bbox, files=files, owner=self._owner
         )
+
+    async def refile_sizes(
+        self, version_id: int, *, volume: float | None, bbox: Sequence[float] | None
+    ) -> None:
+        await self._store.refile_sizes(version_id, volume=volume, bbox=bbox, owner=self._owner)
+
+    async def set_version_scale(self, version_id: int, scale: float) -> bool:
+        return await self._store.set_version_scale(version_id, scale, owner=self._owner)
+
+    async def set_version_scales(self, scales: Mapping[int, float]) -> int:
+        return await self._store.set_version_scales(scales, owner=self._owner)
 
     async def keep_version_solid(
         self,
@@ -355,12 +378,12 @@ class BuildStore(ScopedStore):
     """The store as the build itself, with the powers a request must not have.
 
     ``create_project`` and ``set_catalog_item_id`` make a row that belongs to the
-    installation and is read by every principal. Neither belongs on
-    :class:`ScopedStore`: a route that could reach them could hand its own
-    project to everybody, or mint a project that refuses every mutation, cannot
-    be deleted through the project route, and cannot be reached through the
-    catalogue route either. ``set_catalog_geometry`` rewrites such rows, which a
-    route could otherwise use to change what everybody reads.
+    installation and is read by every principal, as ``take_earlier_load`` does to a
+    project it finds. None of them belongs on :class:`ScopedStore`: a route that could
+    reach them could hand its own project to everybody, or mint a project that refuses
+    every mutation, cannot be deleted through the project route, and cannot be reached
+    through the catalogue route either. ``set_catalog_geometry`` rewrites such rows,
+    which a route could otherwise use to change what everybody reads.
 
     Kept as a subclass rather than a flag so the difference is visible in the
     type, and so `tests/test_store_surface.py` keeps measuring the request-facing
@@ -374,6 +397,11 @@ class BuildStore(ScopedStore):
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
         return await self._store.set_catalog_item_id(project_id, item_id)
+
+    async def take_earlier_load(
+        self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
+    ) -> EarlierLoads:
+        return await self._store.take_earlier_load(name, steps, item_id)
 
     async def set_catalog_geometry(
         self,

@@ -59,6 +59,7 @@ from cadless.llm.types import ContentBlock
 from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
 from cadless.prompts import CodeGenerator, CutOffScript, PatchFailed
+from cadless.server_paths import told, told_logged
 from cadless.validation import ValidationResult, validate_code
 from cadless.worker import ExecResult, run_code
 
@@ -871,7 +872,9 @@ class Pipeline:
                 return GenerationResult(
                     ok=False,
                     intent=intent,
-                    error=f"candidate {idx} raised: {exc!r}",
+                    error=told_logged(
+                        f"candidate {idx} raised: {exc!r}", logger, "a candidate failed"
+                    ),
                 )
 
         with ThreadPoolExecutor(max_workers=count) as pool:
@@ -939,7 +942,7 @@ class Pipeline:
             logger.warning(
                 "render critique unavailable, skipping: %s", exc, exc_info=not isinstance(exc, held)
             )
-            _emit_stage(on_progress, "critique", "error", n, f"critique unavailable: {exc}")
+            _emit_stage(on_progress, "critique", "error", n, told(f"critique unavailable: {exc}"))
             return None
 
     def _guide(
@@ -1217,7 +1220,7 @@ def _write_guide(
         # raises, and left there they are filed against a version whose guide is
         # absent.
         _clear_guide_frames(export_dir)
-        _emit_stage(on_progress, "guide", "error", n, f"guide unavailable: {exc}")
+        _emit_stage(on_progress, "guide", "error", n, told(f"guide unavailable: {exc}"))
         return None
 
 
@@ -1271,7 +1274,7 @@ def rebuild(
     )
     if not res.ok:
         return Rebuild(res, False, res.error, None, None)
-    verdict, report = _judge_parts(res, assembly, 1)
+    verdict, report = _judge_parts(res, assembly, 1, export_scale)
     signal = report.repair_signal() if report is not None else None
     if signal is not None and assembly is not None:
         # Swept rather than left: the export directory is shared by a turn's builds,

@@ -263,6 +263,22 @@ def test_provider_exception_emits_error_and_settles_pending(client, store, monke
     assert msgs[1].status != "pending"
 
 
+def test_a_turn_failure_naming_a_server_directory_is_streamed_and_kept_without_it(
+    client, store, monkeypatch
+):
+    class DeniedProvider(FakeChatProvider):
+        def stream_turn(self, **kwargs):
+            raise PermissionError(13, "Permission denied", "/srv/data/artifacts/161")
+            yield  # pragma: no cover
+
+    _install(monkeypatch, DeniedProvider())
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    (error,) = [e for e in _stream_chat(client, pid) if e["event"] == "error"]
+    assert error["detail"] == "[Errno 13] Permission denied: '161'"
+    assert _messages(store, pid)[-1].error == "[Errno 13] Permission denied: '161'"
+
+
 def test_provider_exception_is_logged_server_side(client, store, monkeypatch, caplog):
     """The stream must not be the only place a failed turn is visible.
 

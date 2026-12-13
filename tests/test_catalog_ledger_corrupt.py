@@ -9,7 +9,10 @@ have imported the whole catalog a second time.
 
 So the mark moved onto the project row (``projects.catalog_item_id``) and the
 ledger kept what the catalog panel displays. These pin both halves: what a bad
-ledger no longer costs, and what it still does.
+ledger no longer costs, and what it still does. A database from before the mark
+had only the ledger to say which project each item was loaded as, so the start
+that finds that project without it, and the loads that must not, are pinned
+here too.
 """
 
 from __future__ import annotations
@@ -20,10 +23,12 @@ import shutil
 import sqlite3
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import _autoload_catalog, create_app
+from cadless.catalog.cli import main as catalog_cli
 from cadless.catalog.importer import imported_domain_dir
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.catalog.loader import (
@@ -33,8 +38,11 @@ from cadless.catalog.loader import (
     load_house,
 )
 from cadless.config import settings
+from cadless.identity import LOCAL
 from cadless.store import Store
 from tests.catalog_helpers import load_catalog_item
+from tests.cls_fixtures import packed, rebuild_without_a_worker
+from tests.cls_fixtures import write_item as write_package_item
 
 # Half of an entry: what a crash partway through a write leaves behind.
 TRUNCATED = '{"cat-1": {"project_id": 1, "step_c'
@@ -451,23 +459,333 @@ def test_backfill_is_a_no_op_on_a_ledger_written_since_the_column(store, tmp_pat
     assert asyncio.run(store.catalog_item_ids()) == {pid: "cat-1"}
 
 
-def test_startup_refuses_to_guess_when_neither_source_can_answer(store, tmp_path, caplog):
-    """A pre-column db plus an unreadable ledger: the one case with no answer.
+def _before_the_column(store: Store, pid: int) -> None:
+    """Shape a loaded item's row as a database from before the column holds it:
+    unmarked, and given to the one person the owner column's migration gave such
+    rows to."""
+    asyncio.run(store.set_catalog_item_id(pid, None))
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE projects SET owner = ? WHERE id = ?", (LOCAL.key, pid))
 
-    Calling them all ordinary projects would unlock every catalog item, and
-    loading would add a second copy of each. It does neither, and says so.
-    """
+
+def _earlier_load(store: Store, tmp_path: Path) -> int:
+    """The item, loaded as a database from before the column holds it."""
     pid = load_catalog_item(store, tmp_path / "cat")
-    asyncio.run(store.set_catalog_item_id(pid, None))  # pre-column shape
-    corrupt_ledger(store)
+    _before_the_column(store, pid)
+    return pid
 
+
+def _another_load(store: Store, tmp_path: Path) -> int:
+    """The item loaded again beside an earlier load, which nothing marked stopped."""
+    ledger = Ledger(ledger_path(store))
+    pid = asyncio.run(load_house(store, ledger, tmp_path / "cat" / "cat-1"))
+    _before_the_column(store, pid)
+    return pid
+
+
+def _start_unreadable(store: Store, tmp_path: Path) -> None:
+    corrupt_ledger(store)
+    shutil.copytree(tmp_path / "cat", settings.domain_catalog_dir("house"), dirs_exist_ok=True)
     asyncio.run(_autoload_catalog(store))
 
-    assert asyncio.run(store.catalog_item_ids()) == {}  # nothing guessed
+
+def _start(store: Store) -> None:
+    """A later start of the app, on what the last one left."""
+    asyncio.run(_autoload_catalog(store))
+
+
+def _sql(store: Store, statement: str, *args) -> None:
+    with sqlite3.connect(store.db_path) as db:
+        db.execute(statement, args)
+
+
+def test_startup_marks_an_earlier_load_when_neither_source_can_answer(store, tmp_path, caplog):
+    """A pre-column db plus an unreadable ledger. Start-up used to skip the catalog
+    and name a remedy that loaded a second copy of each item; the row each item was
+    loaded as is found and marked instead, and nothing is added."""
+    pid = _earlier_load(store, tmp_path)
+
+    _start_unreadable(store, tmp_path)
+
+    assert asyncio.run(store.catalog_item_ids()) == {pid: "cat-1"}
     assert len(asyncio.run(store.list_projects())) == 1  # nothing duplicated
-    assert not ledger_path(store).exists()  # moved aside
     assert list(ledger_path(store).parent.glob("catalog-ledger.json.corrupt-*"))
-    assert "will not guess" in caplog.text
+    assert "marked 1 catalog item(s)" in caplog.text and "'cat-1'" in caplog.text
+    assert "python -m cadless.catalog reload --part <id> --catalog-dir" in caplog.text
+
+
+def test_a_later_start_marks_an_earlier_load_the_first_could_not_read(store, tmp_path):
+    """The start that sets an unreadable ledger aside is not the only one to look:
+    an item it could not read would otherwise be loaded a second time by the next."""
+    pid = _earlier_load(store, tmp_path)
+    corrupt_ledger(store)
+    shutil.copytree(tmp_path / "cat", settings.domain_catalog_dir("house"), dirs_exist_ok=True)
+    manifest = settings.domain_catalog_dir("house") / "cat-1" / "manifest.json"
+    readable = manifest.read_text()
+    manifest.write_text("{not json")
+    _start(store)
+    assert asyncio.run(store.catalog_item_ids()) == {}
+
+    manifest.write_text(readable)
+    _start(store)
+
+    assert asyncio.run(store.catalog_item_ids()) == {pid: "cat-1"}
+    assert len(asyncio.run(store.list_projects())) == 1
+
+
+def test_a_start_names_no_item_as_taken_that_an_earlier_start_marked(store, caplog):
+    """Every start looks for earlier loads, and an item already marked when it
+    began was not marked by it: named, it would be sent to a reload it needs not."""
+    root = settings.domain_catalog_dir("house")
+    load_catalog_item(store, root)
+    _start(store)
+    caplog.clear()
+
+    _start(store)
+
+    assert list(asyncio.run(store.catalog_item_ids()).values()) == ["cat-1"]
+    assert "an earlier release" not in caplog.text
+
+
+def test_startup_with_nothing_loaded_before_loads_the_catalog_and_takes_nothing(
+    store, tmp_path, caplog
+):
+    asyncio.run(store.init())
+    load_catalog_item(Store(db_path=tmp_path / "x.sqlite"), tmp_path / "cat")
+
+    _start_unreadable(store, tmp_path)
+
+    assert list(asyncio.run(store.catalog_item_ids()).values()) == ["cat-1"]
+    assert "marked" not in caplog.text
+
+
+def _reload(store: Store, tmp_path: Path) -> int:
+    return catalog_cli(
+        ["reload", "--part", "cat-1", "--catalog-dir", str(tmp_path / "cat")],
+        store=store,
+        ledger=Ledger(ledger_path(store)),
+    )
+
+
+def test_the_remedy_start_up_names_leaves_one_read_only_copy(store, tmp_path):
+    """It used to load a second, marked copy beside the first, which stayed an
+    ordinary editable project: nothing tied the old row to its item."""
+    _earlier_load(store, tmp_path)
+    _start_unreadable(store, tmp_path)
+
+    assert _reload(store, tmp_path) == 0
+
+    projects = asyncio.run(store.list_projects())
+    assert [p.name for p in projects] == ["Read Only Item"]
+    assert asyncio.run(store.catalog_item_ids()) == {projects[0].id: "cat-1"}
+
+
+def test_an_earlier_load_of_an_item_that_has_changed_since_is_taken(store, tmp_path):
+    """Its steps' code was rewritten after it was loaded, its words were not: the
+    row is still its load, and reloading it is how it catches up."""
+    pid = _earlier_load(store, tmp_path)
+    (tmp_path / "cat" / "cat-1" / "steps" / "02.py").write_text("result = 20\n")
+
+    _start_unreadable(store, tmp_path)
+
+    assert asyncio.run(store.catalog_item_ids()) == {pid: "cat-1"}
+    assert _reload(store, tmp_path) == 0
+    (project,) = asyncio.run(store.list_projects())
+    assert asyncio.run(store.list_versions(project.id))[-1].code == "result = 20\n"
+
+
+def test_load_house_leaves_an_unmarked_row_alone_unless_asked(store, tmp_path):
+    pid = _earlier_load(store, tmp_path)
+
+    asyncio.run(load_house(store, Ledger(ledger_path(store)), tmp_path / "cat" / "cat-1"))
+
+    marks = asyncio.run(store.catalog_item_ids())
+    assert pid not in marks and list(marks.values()) == ["cat-1"]
+
+
+def test_the_catalog_command_leaves_an_unmarked_row_alone(store, tmp_path):
+    """A load a person asks for is theirs to have asked for, beside what is there."""
+    pid = _earlier_load(store, tmp_path)
+
+    assert (
+        catalog_cli(
+            ["load", "--part", "cat-1", "--catalog-dir", str(tmp_path / "cat")],
+            store=store,
+            ledger=Ledger(ledger_path(store)),
+        )
+        == 0
+    )
+
+    marks = asyncio.run(store.catalog_item_ids())
+    assert pid not in marks and list(marks.values()) == ["cat-1"]
+
+
+def test_an_import_leaves_an_unmarked_row_alone(store, client, tmp_path, monkeypatch):
+    rebuild_without_a_worker(monkeypatch)
+    item = write_package_item(tmp_path / "authored")
+    pid = asyncio.run(load_house(store, Ledger(ledger_path(store)), item))
+    _before_the_column(store, pid)
+
+    r = client.post(
+        "/packages/import",
+        content=packed(item),
+        headers={"content-type": "application/octet-stream"},
+    )
+
+    assert r.status_code == 200 and r.json()["project_id"] != pid
+    row = asyncio.run(store.get_project(pid))
+    assert row is not None and row.catalog_item_id is None
+
+
+def _move_on(store: Store, pid: int, prompt: str) -> None:
+    """The version a chat turn leaves, without the turn beside it, or the one the
+    parameter panel's re-parametrise leaves, which has none: made current either
+    way. ``prompt`` is the last step's for the panel, whose versions keep it."""
+
+    async def go() -> None:
+        last = (await store.list_versions(pid))[-1]
+        new = await store.add_version(pid, prompt, "result = 3\n", True, parent_version_id=last.id)
+        await store.set_current_version(pid, new.id)
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    "made_theirs",
+    [
+        pytest.param(lambda s, pid: _move_on(s, pid, "make it taller"), id="built-on"),
+        pytest.param(lambda s, pid: _move_on(s, pid, "s2"), id="reparametrised"),
+        pytest.param(
+            lambda s, pid: asyncio.run(
+                s.set_current_version(pid, asyncio.run(s.list_versions(pid))[0].id)
+            ),
+            id="reverted",
+        ),
+        pytest.param(
+            lambda s, pid: _sql(
+                s,
+                "UPDATE chat_messages SET content = 'Here is your part.' WHERE role = 'assistant'",
+            ),
+            id="talked-to",
+        ),
+        pytest.param(
+            lambda s, pid: asyncio.run(s.record_plugin_data(pid, "a-plugin", {"kept": True})),
+            id="kept-by-a-plugin",
+        ),
+    ],
+)
+def test_an_earlier_load_somebody_used_stays_theirs(store, tmp_path, made_theirs):
+    """Before the column a catalog item could be edited, and one used since is no
+    longer the item's to take back. A plugin's record says so whatever the chat
+    says, which is the one thing a person's own words could be made to match."""
+    pid = _earlier_load(store, tmp_path)
+    made_theirs(store, pid)
+
+    _start_unreadable(store, tmp_path)
+
+    marks = asyncio.run(store.catalog_item_ids())
+    assert pid not in marks and list(marks.values()) == ["cat-1"]
+
+
+def test_the_take_holds_the_store_against_other_writers_while_it_looks(
+    store, tmp_path, monkeypatch
+):
+    """A write between the look and the mark -- a version added, a chat turn --
+    would be marked with the project it changed, which the look had passed."""
+    pid = _earlier_load(store, tmp_path)
+    steps = [("s1", "s1", "Built step 1: s1"), ("s2", "s2", "Built step 2: s2")]
+    seen: list[str] = []
+    real = aiosqlite.Connection.execute
+
+    async def looking(self, sql, *args, **kwargs):
+        if sql.startswith("SELECT") and "script_versions" in sql and not seen:
+            other = sqlite3.connect(store.db_path, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+                seen.append("another writer went first")
+            except sqlite3.OperationalError as refused:
+                seen.append(str(refused))
+            finally:
+                other.close()
+        return await real(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(aiosqlite.Connection, "execute", looking)
+    found = asyncio.run(store.take_earlier_load("Read Only Item", steps, "cat-1"))
+    monkeypatch.undo()
+
+    assert found.shaped == [pid]
+    assert seen == ["database is locked"]
+
+
+def test_a_copy_somebody_made_of_an_earlier_load_stays_theirs(store, tmp_path):
+    pid = _earlier_load(store, tmp_path)
+    copy = asyncio.run(store.clone_project(pid, name="Read Only Item"))
+
+    _start_unreadable(store, tmp_path)
+
+    assert asyncio.run(store.catalog_item_ids()) == {pid: "cat-1"}
+    assert copy.id not in asyncio.run(store.catalog_item_ids())
+
+
+@pytest.mark.parametrize(
+    "made_other",
+    [
+        pytest.param(
+            lambda s, pid, first: _sql(
+                s,
+                "UPDATE projects SET branched_from_version_id = ? WHERE id = ?",
+                asyncio.run(s.list_versions(first))[0].id,
+                pid,
+            ),
+            id="branched",
+        ),
+        pytest.param(
+            lambda s, pid, first: _sql(
+                s, "UPDATE projects SET owner = 'principal:another' WHERE id = ?", pid
+            ),
+            id="another-principal-s",
+        ),
+    ],
+)
+def test_a_row_shaped_as_a_load_that_is_not_one_is_not_counted(store, tmp_path, made_other):
+    """A second load beside the first would be refused as two; shaped as one but
+    branched from a project, or held by somebody else, it is not a load at all."""
+    first = _earlier_load(store, tmp_path)
+    other = _another_load(store, tmp_path)
+    made_other(store, other, first)
+
+    _start_unreadable(store, tmp_path)
+
+    assert asyncio.run(store.catalog_item_ids()).get(first) == "cat-1"
+    assert other not in asyncio.run(store.catalog_item_ids())
+
+
+def test_two_earlier_loads_of_an_item_are_refused_at_every_start_rather_than_joined(
+    store, tmp_path, caplog
+):
+    first = _earlier_load(store, tmp_path)
+    other = _another_load(store, tmp_path)
+
+    _start_unreadable(store, tmp_path)
+    _start(store)
+
+    assert asyncio.run(store.catalog_item_ids()) == {}
+    assert len(asyncio.run(store.list_projects())) == 2
+    assert f"projects {first}, {other}" in caplog.text
+
+
+def test_the_refusal_s_remedy_leaves_the_one_kept_marked(store, tmp_path, caplog):
+    first = _earlier_load(store, tmp_path)
+    other = _another_load(store, tmp_path)
+    _start_unreadable(store, tmp_path)
+    assert "remove all but one, and the next start marks the one left" in caplog.text
+
+    asyncio.run(store.delete_project(other))
+    _start(store)
+
+    assert asyncio.run(store.catalog_item_ids()) == {first: "cat-1"}
+    assert len(asyncio.run(store.list_projects())) == 1
 
 
 def test_startup_carries_on_when_the_db_already_knows(store, tmp_path, caplog):
@@ -480,3 +798,47 @@ def test_startup_carries_on_when_the_db_already_knows(store, tmp_path, caplog):
     assert list(asyncio.run(store.catalog_item_ids()).values()) == ["cat-1"]
     assert len(asyncio.run(store.list_projects())) == 1
     assert list(ledger_path(store).parent.glob("catalog-ledger.json.corrupt-*"))
+
+
+def test_a_received_item_shaped_as_its_owner_s_project_leaves_the_project_theirs(store):
+    """A person's own project, published and imported back, is shaped exactly as a
+    load of its package. A start that finds the package received with no row loads
+    it beside the project, rather than taking the project from them."""
+
+    async def theirs() -> int:
+        await store.init()
+        project = await store.create_project("L Bracket")
+        version = await store.add_version(project.id, "A bracket.", "result = 1\n", True)
+        await store.set_current_version(project.id, version.id)
+        session = await store.get_or_create_session(project.id)
+        await store.add_message(session.id, "user", "A bracket.")
+        await store.add_message(session.id, "assistant", "Built step 1: A bracket.")
+        return project.id
+
+    pid = asyncio.run(theirs())
+    _sql(store, "UPDATE projects SET owner = ? WHERE id = ?", LOCAL.key, pid)
+    write_package_item(imported_domain_dir("mechanical"))
+
+    _start(store)
+
+    rows = sorted((p.id, p.catalog_item_id, p.owner) for p in asyncio.run(store.list_projects()))
+    assert rows[0] == (pid, None, LOCAL.key)
+    assert [row[1] for row in rows[1:]] == ["l-bracket"]
+
+
+def test_an_earlier_load_of_an_edition_whose_words_changed_is_named_as_it_is_passed(
+    store, tmp_path, caplog
+):
+    """Its edition has a transcript now, so it replays other words than the row
+    holds: the row is not taken, and the start says which row it loaded beside."""
+    pid = _earlier_load(store, tmp_path)
+    manifest = tmp_path / "cat" / "cat-1" / "manifest.json"
+    written = json.loads(manifest.read_text())
+    for step in written["steps"]:
+        step["transcript"] = {"user_prompt": "Make it.", "assistant_message": "Made."}
+    manifest.write_text(json.dumps(written))
+
+    _start_unreadable(store, tmp_path)
+
+    assert pid not in asyncio.run(store.catalog_item_ids())
+    assert f"'cat-1' is loaded beside project(s) {pid} of its name" in caplog.text

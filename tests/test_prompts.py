@@ -23,6 +23,7 @@ from cadless.prompts import (
     refine_diff_ratio,
 )
 from cadless.script_patch import parse_blocks
+from cadless.server_paths import TOLD_MOST
 
 
 def test_extract_fenced_python():
@@ -112,6 +113,48 @@ def test_build_repair_message_with_structured_context_is_line_anchored():
     assert "BRep_API: command not done" in msg
     assert "result = Cylinder(5, 10) - Box(20, 20, 20)" in msg
     assert "Traceback (most recent call last)" in msg
+
+
+def test_build_repair_message_names_no_server_directory_in_its_traceback():
+    """What the model is shown it can write into what a person reads; the
+    script's own frames, which a repair is made from, name none."""
+    from cadless.worker import RepairContext
+
+    ctx = RepairContext(
+        error_type="PermissionError",
+        message="[Errno 13] Permission denied: '/srv/data/stage/model.step'",
+        offending_line="result = f()",
+        last_traceback=(
+            "Traceback (most recent call last):\n"
+            '  File "/srv/cadless/_worker_child.py", line 158, in main\n'
+            '  File "<generated>", line 3, in <module>\n'
+            "ValueError: bad"
+        ),
+    )
+
+    msg = build_repair_message("a part", "result = f()\n", "ignored", context=ctx)
+
+    assert '  File "_worker_child.py", line 158, in main' in msg
+    assert '  File "<generated>", line 3, in <module>' in msg
+    assert "Permission denied: 'model.step'" in msg
+    assert "/srv/" not in msg
+
+
+def test_build_repair_message_tells_a_failure_of_any_length_within_a_bound():
+    """What a script raises is as long as it chose, and every repair prompt that
+    carries it is paid for."""
+    from cadless.worker import RepairContext
+
+    ctx = RepairContext(
+        error_type="ValueError",
+        message=" /a" * 10_000,
+        offending_line=None,
+        last_traceback="Traceback (most recent call last):\n" + "  frame\n" * 10_000,
+    )
+
+    failure = build_repair_message("a part", "result = f()\n", "ignored", context=ctx)
+
+    assert len(failure) < 2 * TOLD_MOST + 2000
 
 
 class _FakeProvider:

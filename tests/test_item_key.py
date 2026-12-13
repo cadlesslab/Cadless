@@ -1012,6 +1012,7 @@ _NOT_HASHED = {
     "staging": "moves the files a build wrote, or refuses them; a key names the solid",
     "artifact_kinds": "names the files a build writes; a key names the solid",
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
+    "server_paths": "cuts where the server keeps a file out of what a failure says",
 }
 
 
