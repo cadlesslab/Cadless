@@ -1269,7 +1269,7 @@ def rebuild(
     )
     if not res.ok:
         return Rebuild(res, False, res.error, None, None)
-    verdict, report = _judge_parts(res, assembly, 1)
+    verdict, report = _judge_parts(res, assembly, 1, export_scale)
     signal = report.repair_signal() if report is not None else None
     if signal is not None and assembly is not None:
         # Swept rather than left: the export directory is shared by a turn's builds,

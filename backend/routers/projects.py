@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
-from backend.catalog_state import reject_if_catalog, reject_if_preview
+from backend.catalog_state import reject_if_catalog, reject_if_preview, settle_scales
 from backend.deps import get_store
 from backend.schemas import ProjectCreate, ProjectOut, ProjectRename
 from backend.unstoppable import to_completion
 from cadless.scoped_store import ScopedStore
 from cadless.store import PieceMissing, Project
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -61,6 +65,17 @@ async def create_project(body: ProjectCreate, store: ScopedStore = Depends(get_s
     return ProjectOut.of(await store.create_project(body.name))
 
 
+async def _record_scales(store: ScopedStore, project: Project) -> None:
+    """Record the scale of each version a copy or a branch just made, while the
+    one it came from is there to tell it. Logged and never raised: the project is
+    made either way, and a scale left unrecorded costs the edit that needs it, not
+    this request."""
+    try:
+        await settle_scales(store, [project])
+    except Exception:  # noqa: BLE001 - the project exists whatever this hits
+        logger.exception("could not record the scales of project %d's versions", project.id)
+
+
 @router.post("/{project_id}/clone", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
 async def clone_project(
     project_id: int, body: CloneRequest, store: ScopedStore = Depends(get_store)
@@ -88,6 +103,7 @@ async def clone_project(
         ) from None
     if clone is None:
         raise HTTPException(status_code=404, detail="project not found")
+    await _record_scales(store, clone)
     return await _project_out(store, clone)
 
 
@@ -163,4 +179,5 @@ async def branch_project(
     if source is None or source.project_id != project_id:
         raise HTTPException(status_code=404, detail="version not found")
     branched = await store.branch_project(body.version_id, name=body.name)
+    await _record_scales(store, branched)
     return ProjectOut.of(branched)

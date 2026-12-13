@@ -143,6 +143,7 @@ class StubPipeline:
         # surface — without it the route's retrieval fails into its best-effort
         # branch and the turn silently loses grounding.
         self.config = settings
+        self.scales: list[float] = []
 
     def run(
         self,
@@ -154,7 +155,9 @@ class StubPipeline:
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
+        self.scales.append(export_scale)
         self.groundings.append(grounding)
         self.images.append(list(images))
         self.assemblies.append(assembly)
@@ -261,6 +264,7 @@ class ForgePipeline(StubPipeline):
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         self.run_count += 1
         return super().run(
@@ -332,6 +336,7 @@ class SequencedPipeline:
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         ok, error = self._results[min(self._i, len(self._results) - 1)]
         self._i += 1

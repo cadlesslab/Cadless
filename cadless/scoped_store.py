@@ -157,6 +157,8 @@ class ScopedStore:
         plan_step: int | None = None,
         built_as_assembly: bool = False,
         parts: list[dict] | None = None,
+        *,
+        export_scale: float | None = None,
     ) -> ScriptVersion:
         return await self._store.add_version(
             project_id,
@@ -173,6 +175,7 @@ class ScopedStore:
             built_as_assembly,
             parts,
             owner=self._owner,
+            export_scale=export_scale,
         )
 
     async def list_versions(self, project_id: int) -> list[ScriptVersion]:
@@ -201,6 +204,17 @@ class ScopedStore:
         await self._store.mark_rebuilt(
             version_id, volume=volume, bbox=bbox, files=files, owner=self._owner
         )
+
+    async def refile_sizes(
+        self, version_id: int, *, volume: float | None, bbox: Sequence[float] | None
+    ) -> None:
+        await self._store.refile_sizes(version_id, volume=volume, bbox=bbox, owner=self._owner)
+
+    async def set_version_scale(self, version_id: int, scale: float) -> bool:
+        return await self._store.set_version_scale(version_id, scale, owner=self._owner)
+
+    async def set_version_scales(self, scales: Mapping[int, float]) -> int:
+        return await self._store.set_version_scales(scales, owner=self._owner)
 
     async def keep_version_solid(
         self,
