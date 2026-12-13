@@ -85,6 +85,7 @@ def test_generate_streams_codegen_delta_frames(client, store, monkeypatch):
             images=(),
             on_reading=None,
             assembly=None,
+            export_scale=1.0,
         ):
             if on_progress:  # emit codegen tokens the way the real pipeline now does
                 on_progress({"event": "codegen", "text": "from build123d import *\n"})

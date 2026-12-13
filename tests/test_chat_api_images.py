@@ -419,6 +419,7 @@ class _CritiquingPipeline(StubPipeline):
         images=(),
         on_reading=None,
         assembly=None,
+        export_scale=1.0,
     ):
         result = super().run(
             intent,
@@ -428,6 +429,7 @@ class _CritiquingPipeline(StubPipeline):
             grounding=grounding,
             images=images,
             on_reading=on_reading,
+            export_scale=export_scale,
         )
         for attempt, (matches, feedback) in enumerate(((False, "too tall"), (True, "")), start=1):
             on_progress(
