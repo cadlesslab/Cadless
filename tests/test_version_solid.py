@@ -72,10 +72,12 @@ def solids(tmp_path, monkeypatch):
     measured = []
 
     def measure(solid, into):
-        measured.append(solid.read_bytes())
+        measured.append(solid)
         meshes = []
         for level, file in enumerate(LEVELS):
-            (into / file).write_bytes(b"#" * (len(LEVELS) - level))
+            written = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=into)
+            with open(written, "wb") as out:
+                out.write(b"#" * (len(LEVELS) - level))
             meshes.append(Mesh(level, file, 0.1 * (level + 1), 0.1, 1, "stand-in"))
         return Measurement(_FACTS, tuple(meshes))
 
@@ -1077,7 +1079,7 @@ def test_a_build_not_stored_within_its_bound_lets_go_of_every_part(
     measure = made.measure
 
     def slow(solid, into):
-        if solid.read_bytes() == b"wheel":
+        if solid == b"wheel":
             time.sleep(1.0)
         return measure(solid, into)
 
@@ -1183,7 +1185,7 @@ def _refusing(solids, monkeypatch, refused: bytes):
     original = made.measure
 
     def measure(solid, into):
-        if solid.read_bytes() == refused:
+        if solid == refused:
             raise SolidRefused("cannot measure it")
         return original(solid, into)
 

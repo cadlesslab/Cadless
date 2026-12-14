@@ -550,7 +550,7 @@ def run_code(
 def measure_solids(
     kit: dict,
     *,
-    export_dir: str | None = None,
+    export_dir: str | int | None = None,
     scale: float = 1.0,
     check: CheckRequest | dict | None = None,
     kinds: list[str] | tuple[str, ...] | None = None,
@@ -563,7 +563,9 @@ def measure_solids(
     each solid once, and per part its name, groups, colour and where it places
     its solid. The worker puts the parts together again as the build had them,
     measures them as a build's are measured and writes their files from the same
-    solids; the files are taken into ``export_dir`` as a build's are.
+    solids; the files are taken into ``export_dir`` as a build's are: a
+    directory, or a descriptor of one held open, which the files reported are
+    then named in by their names alone.
 
     ``scale`` is the factor the engine built those solids at, from its own
     record of the build -- never from what a package says of itself. What the
@@ -1097,7 +1099,7 @@ def _asked_of(body: dict, check: CheckRequest | None, kinds: tuple[str, ...] | N
 
 
 def _delegate(
-    route: str, body: dict, export_dir: str | None, cfg: Settings, wall: float
+    route: str, body: dict, export_dir: str | int | None, cfg: Settings, wall: float
 ) -> ExecResult:
     """Hand the job at ``route`` to the worker once one of its slots is free, and the worker with it.
 
@@ -1151,7 +1153,7 @@ class _Busy(Exception):
 def _run_remote(
     route: str,
     body: dict,
-    export_dir: str | None,
+    export_dir: str | int | None,
     cfg: Settings,
     wall: float,
     *,
@@ -1176,7 +1178,8 @@ def _run_remote(
     clock take past the cap.
     """
     run_dir = None
-    if export_dir:
+    # A descriptor asks for files whatever its number; a path, where it names one.
+    if isinstance(export_dir, int) or export_dir:
         try:
             run_dir = open_run(cfg.worker_staging_root)
         except OSError as exc:
@@ -1486,7 +1489,7 @@ _MOST_FILES = MAX_PARTS * len(PART_KINDS) + len(ASSEMBLY_FILES)
 
 
 def _taken(
-    result: ExecResult, run_dir: Path | None, export_dir: str | None, cfg: Settings
+    result: ExecResult, run_dir: Path | None, export_dir: str | int | None, cfg: Settings
 ) -> ExecResult:
     """``result`` with the build's files taken out of staging and its paths moved onto them.
 
@@ -1494,11 +1497,13 @@ def _taken(
     directory that was taken; it then names the copy. Every other path is
     dropped, a run with no directory keeping none, since whatever it names was
     not copied and is not the api's to read. A build that failed has only a
-    closure's leaves taken.
+    closure's leaves taken. Taken into a descriptor of a directory held open, a
+    copy is named by its name alone: the descriptor is the directory's only name
+    here that cannot have been swapped for another.
     """
     if run_dir is None:
         return replace(result, **dict.fromkeys(_FILE_FIELDS))
-    dest = Path(export_dir)
+    dest = export_dir if isinstance(export_dir, int) else Path(export_dir)
     try:
         taken = take_run(
             run_dir,
@@ -1523,7 +1528,9 @@ def _taken(
         if reported is None:
             return None
         path = Path(reported)
-        return str(dest / path.name) if path.parent == run_dir and path.name in taken else None
+        if path.parent != run_dir or path.name not in taken:
+            return None
+        return path.name if isinstance(dest, int) else str(dest / path.name)
 
     return replace(result, **{field: moved(getattr(result, field)) for field in _FILE_FIELDS})
 

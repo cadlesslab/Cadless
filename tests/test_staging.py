@@ -32,6 +32,23 @@ def _write(path, data=b"solid"):
     return path
 
 
+_INTO = ["a path", "a held directory"]
+
+
+@contextlib.contextmanager
+def _handed(dest, into):
+    """``dest`` as a take is handed it: its path, or a descriptor of it held open."""
+    if into == "a path":
+        yield dest
+        return
+    dest.mkdir(exist_ok=True)
+    held = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield held
+    finally:
+        os.close(held)
+
+
 def test_a_build_s_files_are_copied_and_named(run):
     run_dir, dest = run
     for name in ("model_p0.stl", "model_p1.stl", "assembly.glb"):
@@ -172,6 +189,25 @@ def test_a_file_past_the_cap_is_refused(run):
         _take(run_dir, dest)
 
 
+@pytest.mark.parametrize("read", ["copy_file", "digest_file", "read_file"])
+def test_a_directory_under_a_file_s_name_is_refused_and_closed(tmp_path, read):
+    """A directory planted under the name opens as a file does; it is refused as not a
+    plain file, and the descriptor opened on it closed, however often it is planted."""
+    held_dir = tmp_path / "held"
+    (held_dir / "solid.brep").mkdir(parents=True)
+    (tmp_path / "dest").mkdir()
+    held = os.open(held_dir, os.O_RDONLY | os.O_DIRECTORY)
+    args = (tmp_path / "dest",) if read == "copy_file" else ()
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            with pytest.raises(StagingRefused, match="not a plain file"):
+                getattr(staging, read)(held, "solid.brep", *args, _CAP)
+        assert len(os.listdir("/proc/self/fd")) == before
+    finally:
+        os.close(held)
+
+
 def test_a_file_at_the_cap_is_taken(run):
     run_dir, dest = run
     _write(run_dir / "model.stl", b"x" * _CAP)
@@ -228,6 +264,33 @@ def test_an_earlier_build_s_files_are_cleared_and_the_api_s_own_kept(run):
         "assembly.json": b"the api's own",
         "guide_f0.png": b"the api's own",
     }
+
+
+def test_a_run_taken_into_a_held_directory_is_taken_there_wherever_its_path_now_leads(
+    run, tmp_path
+):
+    """Handed a directory held open, everything is done through it: its path since
+    swapped for another directory holding another earlier build's files, that one is
+    left as it was, and the earlier files cleared and the build's written are the held
+    one's."""
+    run_dir, dest = run
+    dest.mkdir()
+    _write(dest / "model_p0.stl", b"earlier")
+    _write(run_dir / "model.stl", b"this build")
+    held = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dest.rename(tmp_path / "moved")
+        dest.mkdir()
+        _write(dest / "model_p1.stl", b"another's")
+
+        assert _take(run_dir, held) == {"model.stl"}
+    finally:
+        os.close(held)
+
+    assert {p.name: p.read_bytes() for p in (tmp_path / "moved").iterdir()} == {
+        "model.stl": b"this build"
+    }
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == {"model_p1.stl": b"another's"}
 
 
 def test_a_build_s_solid_is_taken_last_with_its_files(run):
@@ -330,13 +393,16 @@ def test_a_build_s_part_solids_are_taken_last_with_its_layout_outside_its_count(
     ],
     ids=["past-what-the-files-leave-in-all", "past-a-file-s-cap"],
 )
-def test_part_solids_are_taken_all_or_none(run, caps):
+@pytest.mark.parametrize("into", _INTO)
+def test_part_solids_are_taken_all_or_none(run, caps, into):
     # A build is stored part by part only whole: a part missing would store a
-    # tree with a hole in it.
+    # tree with a hole in it. Those copied before it are removed again from the
+    # directory taken into, held open or not.
     run_dir, dest = run
     _laid_out(run_dir, b"solid 0", b"solid 1, too large", kit=b"{}")
 
-    assert _take(run_dir, dest, **caps) == {"model_p0.stl"}
+    with _handed(dest, into) as handed:
+        assert _take(run_dir, handed, **caps) == {"model_p0.stl"}
     assert [path.name for path in dest.iterdir()] == ["model_p0.stl"]
 
 
@@ -691,7 +757,12 @@ def test_a_build_that_leaves_more_bytes_than_the_cap_in_all_is_refused_before_an
     assert not dest.exists()
 
 
-def test_a_build_whose_files_grow_past_the_cap_in_all_while_taken_is_refused(run, monkeypatch):
+@pytest.mark.parametrize("into", _INTO)
+def test_a_build_whose_files_grow_past_the_cap_in_all_while_taken_is_refused(
+    run, monkeypatch, into
+):
+    # What was copied before the refusal is removed again from the directory
+    # taken into, held open or not.
     run_dir, dest = run
     for number in range(2):
         _write(run_dir / f"model_p{number}.stl", b"x" * 10)
@@ -703,8 +774,11 @@ def test_a_build_whose_files_grow_past_the_cap_in_all_while_taken_is_refused(run
 
     _before_each_copy(monkeypatch, grow_the_last)
 
-    with pytest.raises(StagingRefused, match="past the cap of 25 in all"):
-        _take(run_dir, dest, max_bytes=25)
+    with (
+        _handed(dest, into) as handed,
+        pytest.raises(StagingRefused, match="past the cap of 25 in all"),
+    ):
+        _take(run_dir, handed, max_bytes=25)
     assert list(dest.iterdir()) == []
 
 
