@@ -517,6 +517,18 @@ def _pipeline_with_exec(monkeypatch, exec_result, outputs):
     return gen
 
 
+def test_a_generation_carries_the_toolchain_its_build_ran_on(monkeypatch):
+    from cadless.worker import ExecResult
+
+    built = ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), toolchain="the worker's toolchain")
+    gen = _pipeline_with_exec(monkeypatch, built, [GOOD])
+
+    result = Pipeline(generator=gen).run("x")
+
+    assert result.ok, result.error
+    assert result.toolchain == "the worker's toolchain"
+
+
 def test_run_forwards_export_scale_to_worker(monkeypatch):
     """Pipeline.run passes export_scale through to run_code (issue #30)."""
     from cadless import pipeline as pipeline_mod

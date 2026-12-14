@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import PurePath
 
 from pydantic import BaseModel, Field
 
@@ -155,13 +156,28 @@ def _served_block(b: ContentBlock) -> ContentBlock:
     A failed build's is an object the transcript reads back, its code and
     findings beside its ``error``: only that is cut, and the rest is served as
     kept, since cutting the whole could leave it unreadable and a path in the
-    code can be what was asked. Any other block is a reply, code or a prompt.
+    code can be what was asked. A build's result stored before the model was
+    told only the GLB's name says where the server kept it: that is served as
+    the name. Any other block is a reply, code or a prompt.
     """
     if b.kind == "image" and b.data:
         return b.model_copy(update={"data": None})
     if b.kind == "tool_result" and b.is_error and isinstance(b.content, str):
-        return b.model_copy(update={"content": _served_failure(b.content)})
+        return b.model_copy(update={"content": _served_result(_served_failure(b.content))})
+    if b.kind == "tool_result" and isinstance(b.content, str):
+        return b.model_copy(update={"content": _served_result(b.content)})
     return b
+
+
+def _served_result(content: str) -> str:
+    """A tool's stored result, its build's model named by its file alone."""
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(result, dict) or not isinstance(result.get("thumbnail"), str):
+        return content
+    return json.dumps({**result, "thumbnail": PurePath(result["thumbnail"]).name})
 
 
 def _served_failure(content: str) -> str:

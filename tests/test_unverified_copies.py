@@ -330,6 +330,31 @@ def test_marking_a_version_rebuilt_keeps_what_was_rebuilt_and_its_measures(store
     assert not Path(thumbnail).exists()
 
 
+def test_a_file_a_row_names_by_a_relative_path_is_the_one_its_rebuild_names(
+    store, tmp_path, monkeypatch
+):
+    """A row stored while the data directory was named relative to where the
+    server ran names the same file as the rebuild's absolute path to it."""
+    _received("old-kit")
+    copy = _copy(store, "old-kit")
+    _settle(store)
+    vid = run(store.list_versions(copy))[0].id
+    rebuilt = {kind: run(store.get_artifact(vid, kind)).path for kind in ("stl", "glb")}
+    monkeypatch.chdir(tmp_path)
+    con = sqlite3.connect(store.db_path)
+    with con:
+        for path in rebuilt.values():
+            con.execute(
+                "UPDATE artifacts SET path=? WHERE path=?",
+                (str(Path(path).relative_to(tmp_path)), path),
+            )
+    con.close()
+
+    run(store.mark_rebuilt(vid, volume=9.0, bbox=(3.0, 3.0, 1.0), files=rebuilt))
+
+    assert all(Path(path).exists() for path in rebuilt.values())
+
+
 def test_a_version_built_without_saying_whether_it_was_copied_reads_as_unverified():
     version = ScriptVersion(1, 1, "s1", "result = 1\n", True, None, None, None, "t")
 
@@ -445,7 +470,9 @@ def _rerun_writes(monkeypatch, *kinds: str) -> list[float]:
         scales.append(export_scale)
         for kind in kinds:
             (Path(export_dir) / f"model.{kind}").write_bytes(FILES.get(kind, b"rebuilt"))
-        return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=9.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     return scales
@@ -493,7 +520,9 @@ def test_a_rerun_lets_go_of_a_package_file_filed_under_another_name(store, marke
 
     def build(code, *, export_dir, export_scale=1.0, **_asked):
         (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 84)
-        return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=9.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     with _client(store) as client:
@@ -539,7 +568,9 @@ def test_a_rerun_lets_go_of_a_package_kind_it_did_not_write(store, marked, monke
 def test_a_rerun_reports_the_size_of_the_files_it_wrote(store, marked, monkeypatch):
     def build(code, *, export_dir, export_scale=1.0, **_asked):
         (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 184)
-        return SimpleNamespace(ok=True, error=None, volume=9.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=9.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     with _client(store) as client:
@@ -560,7 +591,9 @@ def test_a_rerun_of_a_copy_written_in_metres_files_its_sizes_in_millimetres(
     def build(code, *, export_dir, export_scale=1.0, **_asked):
         scales.append(export_scale)
         (Path(export_dir) / "model.stl").write_bytes(b"\x01" * 84)
-        return SimpleNamespace(ok=True, error=None, volume=240.0, bbox=(10.0, 8.0, 3.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=240.0, bbox=(10.0, 8.0, 3.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     with _client(store) as client:
@@ -634,7 +667,7 @@ def _rerun_measures(monkeypatch, bbox: tuple[float, float, float]) -> list[float
         sides = [d * export_scale for d in bbox]
         (Path(export_dir) / "model.stl").write_bytes(_stl(*sides))
         (Path(export_dir) / "model.obj").write_text(_obj(*sides))
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=bbox)
+        return SimpleNamespace(ok=True, error=None, toolchain=None, volume=2.0, bbox=bbox)
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     return scales
@@ -1068,8 +1101,8 @@ def _edit_measures(monkeypatch, bbox: tuple[float, float, float]) -> list[float]
     def build(code, *, export_dir, export_scale=1.0, **_asked):
         scales.append(export_scale)
         (Path(export_dir) / "model.stl").write_bytes(_stl(*(d * export_scale for d in bbox)))
-        res = SimpleNamespace(volume=2.0, bbox=bbox, parts=None)
-        return SimpleNamespace(ok=True, error=None, result=res, assembly=None)
+        res = SimpleNamespace(volume=2.0, bbox=bbox, parts=None, toolchain=None)
+        return SimpleNamespace(ok=True, error=None, toolchain=None, result=res, assembly=None)
 
     monkeypatch.setattr("backend.routers.versions.rebuild", build)
     return scales
@@ -1661,7 +1694,7 @@ def _in_pieces(monkeypatch, *pieces: tuple[float, float, float]) -> list[float]:
         for n, sides in enumerate(pieces, 1):
             piece = _stl(*(d * export_scale for d in sides))
             (Path(export_dir) / f"model_p{n}.stl").write_bytes(piece)
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=pieces[-1])
+        return SimpleNamespace(ok=True, error=None, toolchain=None, volume=2.0, bbox=pieces[-1])
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     return scales
@@ -1977,7 +2010,9 @@ def test_an_assembly_s_measuring_build_is_given_an_assembly_s_time(store, monkey
     def build(code, *, export_dir, export_scale=1.0, assembly_turn=False, **_asked):
         asked.append(assembly_turn)
         (Path(export_dir) / "model.stl").write_bytes(_stl(3.0 * export_scale, 3.0, 1.0))
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=2.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     _edited_at(store, monkeypatch, vid)
@@ -2001,7 +2036,9 @@ def test_a_rerun_of_an_assembly_is_given_an_assembly_s_time(store, monkeypatch):
     def build(code, *, export_dir, export_scale=1.0, assembly_turn=False, **_asked):
         asked.append(assembly_turn)
         (Path(export_dir) / "model.stl").write_bytes(_stl(3.0, 3.0, 1.0))
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=2.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     with _client(store) as client:
@@ -2024,7 +2061,9 @@ def test_a_rerun_s_second_build_of_an_assembly_is_given_an_assembly_s_time(store
         asked.append((export_scale, assembly_turn))
         sides = [d * export_scale for d in (3.0, 3.0, 1.0)]
         (Path(export_dir) / "model.stl").write_bytes(_stl(*sides))
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=2.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", build)
     with _client(store) as client:
@@ -2055,7 +2094,9 @@ def test_a_chat_turn_measures_again_at_its_next_build_after_a_measure_fails(stor
                 ok=False, error="the worker is not there", volume=None, bbox=None
             )
         (Path(export_dir) / "model.stl").write_bytes(_stl(3.0, 3.0, 1.0))
-        return SimpleNamespace(ok=True, error=None, volume=2.0, bbox=(3.0, 3.0, 1.0))
+        return SimpleNamespace(
+            ok=True, error=None, toolchain=None, volume=2.0, bbox=(3.0, 3.0, 1.0)
+        )
 
     monkeypatch.setattr("backend.routers.versions.run_code", once_failing)
     project = run(store.get_version(vid)).project_id

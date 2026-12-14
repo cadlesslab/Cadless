@@ -39,6 +39,14 @@ class Settings(BaseSettings):
     # it. `report` measures and logs; `off` does not look.
     sweep_on_start: str = "report"
 
+    # Read as absolute paths, so every file the server names under them is named
+    # by where it is: a failure a person reads is cut of each absolute path in
+    # it, and a path given relative to where the server runs would be told whole.
+    @field_validator("data_dir", "worker_staging_dir")
+    @classmethod
+    def _absolute(cls, value: Path | None) -> Path | None:
+        return None if value is None else value.absolute()
+
     @field_validator("sweep_on_start")
     @classmethod
     def _known_sweep_mode(cls, value: str) -> str:

@@ -57,6 +57,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import PurePath
 from typing import Any
 
 from cadless.assembly_check import requested_slack
@@ -665,6 +666,7 @@ def _default_reparametrize(
         "stl_path": res.stl_path,
         "obj_path": res.obj_path,
         "parts": res.parts,
+        "toolchain": res.toolchain,
         "assembly": rb.assembly,
         "guide": rb.guide,
         # Only a build that got no result back carries a stage: an edit has no
@@ -750,6 +752,9 @@ def _result_summary(result: GenerationResult) -> dict:
         # For the chat layer to store with the version; kept out of the tool
         # result the model reads, as ``forge`` is.
         "parts": result.parts,
+        # For the chat layer's store to check the solid's key against; kept out
+        # the same way.
+        "toolchain": result.toolchain,
     }
 
 
@@ -795,6 +800,7 @@ def _reparam_summary(out: dict) -> dict:
         },
         "thumbnail": out.get("glb_path"),
         "parts": out.get("parts"),
+        "toolchain": out.get("toolchain"),
         "last_stage": out.get("last_stage"),
     }
 
@@ -1648,6 +1654,9 @@ class Agent:
                     # show its findings to the reader as well as to the model.
                     "assembly": payload.get("assembly"),
                     "parts": payload.get("parts"),
+                    # The toolchain the build ran on, which the chat's store
+                    # checks the solid's key against.
+                    "toolchain": payload.get("toolchain"),
                     # Whether this generation regenerates the model the turn was
                     # editing, so the chat records it as what that model was.
                     "regenerates": bool(payload.get("regenerates")),
@@ -1975,12 +1984,18 @@ class Agent:
         # rides the same way, for the chat layer to store with the version: one
         # entry per part would otherwise grow every turn the model reads. So do
         # the regeneration mark and the scale the build was made at, which are the
-        # chat layer's to record.
+        # chat layer's to record, and the toolchain the build ran on, which is the
+        # store's.
         model_view = {
             k: v
             for k, v in payload.items()
-            if k not in ("forge", "parts", "regenerates", "export_scale")
+            if k not in ("forge", "parts", "regenerates", "export_scale", "toolchain")
         }
+        # The chat layer finds the build's files by where the thumbnail is; the
+        # model is told only its name, since where the server keeps it is the
+        # server's own and the model can repeat what it reads.
+        if isinstance(model_view.get("thumbnail"), str):
+            model_view["thumbnail"] = PurePath(model_view["thumbnail"]).name
         block = ContentBlock.of_tool_result(
             tool_use_id=tu.id or "",
             content=json.dumps(model_view),

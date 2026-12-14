@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from cadless import worker
 from cadless.assembly_tree import bake
 from cadless.config import Settings
+from cadless.item_key import helpers_called, toolchain_identity
 from cadless.solid_bytes import decode, encode
 from cadless.staging import open_run
 from cadless.worker import build_items_locally
@@ -23,6 +24,8 @@ _STORED, _BUILT = "a" * 64, "b" * 64
 
 #: A leaf's recipe: a box as wide as its one param.
 _RECIPE = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(params['w'], 1, 1)\n"
+#: The toolchain a built leaf is reported as built on: this process's, as the worker's.
+_BUILT_ON = toolchain_identity(helpers_called(_RECIPE))
 
 #: Where a part places its solid when it places it where it is.
 _HERE = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -74,13 +77,31 @@ def test_a_stored_leaf_and_one_to_build_are_put_together(staging):
     result = reply.json()
     assert result["ok"], result["error"]
     assert result["solids"] == [
-        {"key": _STORED, "hit": True, "error": None},
-        {"key": _BUILT, "hit": False, "error": None},
+        {"key": _STORED, "hit": True, "error": None, "toolchain": None},
+        {"key": _BUILT, "hit": False, "error": None, "toolchain": _BUILT_ON},
     ]
     assert [part["name"] for part in result["parts"]] == ["p0", "p1"]
     # Only the leaf built comes back for the store, as its params made it.
     assert sorted(path.name for path in run_dir.glob("leaf_*")) == ["leaf_1.brep"]
     assert decode((run_dir / "leaf_1.brep").read_bytes()).volume == pytest.approx(4.0)
+
+
+#: A leaf calling an engine helper, which the toolchain it is built on names.
+_JOINED = (
+    "from build123d import *\nparams = {'w': 30.0}\n"
+    "a, b = split_and_join(Box(params['w'], 10, 10), Plane.YZ, Axis.Z, 0.2)\nresult = a\n"
+)
+
+
+@measures
+def test_a_leaf_calling_a_helper_is_reported_built_on_the_toolchain_naming_it(staging):
+    reply, _ = _run(staging, [_to_build(recipe=_JOINED, params={"w": 30.0})])
+
+    result = reply.json()
+    assert result["ok"], result["error"]
+    [leaf] = result["solids"]
+    assert leaf["toolchain"] == toolchain_identity(helpers_called(_JOINED))
+    assert leaf["toolchain"] != _BUILT_ON
 
 
 @measures
@@ -108,7 +129,7 @@ def test_a_recipe_the_closed_recipe_rules_refuse_fails_its_leaf_alone(staging):
     assert result["error"].startswith("1 of the closure's leaves were not built: cccccccccccc:")
     refused, built = result["solids"]
     assert refused["error"].startswith("the recipe is refused: sets are not allowed")
-    assert built == {"key": _BUILT, "hit": False, "error": None}
+    assert built == {"key": _BUILT, "hit": False, "error": None, "toolchain": _BUILT_ON}
     # The leaf that built still comes back for the store; nothing was put together.
     assert sorted(path.name for path in run_dir.iterdir()) == ["leaf_1.brep"]
 
@@ -253,7 +274,7 @@ def test_a_leaf_whose_child_took_its_output_away_fails_alone(tmp_path, monkeypat
     result = _build(tmp_path, [_to_build(), _stored()])
 
     assert result.solids[0]["error"].startswith("its solid cannot be sent with the closure")
-    assert result.solids[1] == {"key": _STORED, "hit": True, "error": None}
+    assert result.solids[1] == {"key": _STORED, "hit": True, "error": None, "toolchain": None}
 
 
 def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch):

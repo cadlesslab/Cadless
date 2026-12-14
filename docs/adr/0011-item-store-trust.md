@@ -18,10 +18,9 @@ rebuild wrote and measured, refuses a step whose solid the kernel's checker
 finds not valid or that encloses no volume, as measuring it again would, where
 the worker reports it, keys
 each step from its script with the toolchain the worker says it built the step
-on, leaving a step unkeyed where the worker names none in the form the key
-library writes, or the library refuses the one it names (a toolchain on
-another Python than the API's), and
-refuses a package when there is no worker. On
+on, taken only where it is the API's own toolchain for that script, leaving a
+step unkeyed where the worker names none in the form the key library writes,
+or another than the API's, and refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
 is refused once its own clock runs out waiting. A kit's item key and signatures
@@ -37,16 +36,23 @@ nothing is left to vouch for. Running a version again ends its mark.
 The solid store exists (`cadless/solid_store.py`), keyed by leaf key, or by
 part key for one solid of a build of several. It files
 a solid only under the key it computes from the recipe and params it is given
-and this engine's toolchain, which is the worker's only where both are built
-from one tree. It never stores over a sound entry it holds; one whose files are
-not as its record states is replaced by the next store of its leaf, unless a
-stored item is keyed by it, when the store is refused and the item has to be
-retired first, as for a retirement. A record that is gone, a directory, a link,
-too large, unparsable, recording no measurement, or recording meshes that are
-not a level's or not its files is damage; one that fails to be read otherwise
-fails the store and replaces nothing. It takes files as rule 1 takes them out of
-staging, a solid held to what a measurement may send before it is copied, but
-only from the API's own copy: a source whose path, followed link by
+and the toolchain the worker names for the recipe's helpers, asked of it before
+the solid is stored (`POST /toolchain`) and taken only where it is the API's own
+`toolchain_identity` for those helpers, and only where the build's reply names
+that same toolchain: a solid built on another, or by a build or a worker that
+names none or another than the API's, is refused, and nothing is stored. So no
+worker chooses a key, whatever it answers: one built from another tree than the
+API's has nothing keyed or stored, and one that lies still chooses only what is
+stored under the API's own key: the bytes, and what is recorded of them
+(rule 2). It never stores over a sound entry it holds; one whose
+files are not as its record states is replaced by the next store of its leaf,
+unless a stored item is keyed by it, when the store is refused and the item has
+to be retired first, as for a retirement. A record that is gone, a directory, a
+link, too large, unparsable, recording no measurement, or recording meshes that
+are not a level's or not its files is damage; one that fails to be read
+otherwise fails the store and replaces nothing. It takes files as rule 1 takes
+them out of staging, a solid held to what a measurement may send before it is
+copied, but only from the API's own copy: a source whose path, followed link by
 link, passes through staging is refused, as is one it cannot follow. It refuses
 a root that overlaps staging. Whether the solid is the recipe's is the caller's
 word. Before an entry is put in place, one that replaces a damaged entry
@@ -88,8 +94,8 @@ project was deleted while it was being stored. A node records its recipe
 without the script's comments, and without its docstrings unless a body opens
 with two strings, as dropping the first would leave the second out of the key;
 so no writer's comments stay in a node another version still holds. So a
-build is under rule 2, with the store's caveat above on the toolchain its
-key names, and under rule 3's scale, its meshes included.
+build is under rule 2, its key naming the toolchain it was built on, and under
+rule 3's scale, its meshes included.
 
 Only a node no one holds and no node places is collected, and only once it has
 gone unused for `CADLESS_SOLID_STORE_GRACE_SECS`, an hour by default. One with
@@ -127,19 +133,21 @@ Scoping roots to their owner, or letting only trusted builds write shared
 entries, would close it.
 
 A closure of items is built by key (`cadless/closure.py`), though nothing calls
-it yet. The API keys every leaf it reaches, with the store's caveat above on
-the toolchain, reads each the store holds, and sends the worker that solid's bytes
-and every other leaf's recipe with its typed params; no label in a closure is
-taken for a key, and no name, colour or placement the worker would refuse is
-sent. The worker, which mounts only staging, gates each recipe by the
-closed-recipe rules (what they refuse, and what they cannot, is in
-`docs/extending/core-modules.md`), builds it in a child of its own, keeps it
-only as one solid read once that child is stopped, and puts the whole together
-as it measures a kit, so a closure whose leaves are all stored runs no recipe.
-Each leaf it built comes back through staging and is stored as the worker
-measured it; one that is not stored is named, and the build stands. A closure of
-members is not keyed or stored: the members document is a build's parts, and
-no document yet names a closure's leaves.
+it yet. The API keys every leaf it reaches with the toolchain the worker names,
+where it is the API's own, and builds nothing where it names none or another;
+it reads each the store holds, and sends
+the worker that solid's bytes and every other leaf's recipe with its typed
+params; no label in a closure is taken for a key, and no name, colour or
+placement the worker would refuse is sent. The worker, which mounts only
+staging, gates each recipe by the closed-recipe rules (what they refuse, and
+what they cannot, is in `docs/extending/core-modules.md`), builds it in a child
+of its own, keeps it only as one solid read once that child is stopped, and puts
+the whole together as it measures a kit, so a closure whose leaves are all
+stored runs no recipe. Each leaf it built comes back through staging, its report
+naming the toolchain it was built on, and is stored as the worker measured it
+where that is the one it was keyed with; one that is not stored is named, and
+the build stands. A closure of members is not keyed or stored: the members
+document is a build's parts, and no document yet names a closure's leaves.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a
