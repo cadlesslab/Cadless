@@ -130,6 +130,33 @@ def test_a_chat_built_version_keeps_its_part_names_out_of_the_model_s_view(
     assert all("parts" not in result for result in results)
 
 
+def test_a_chat_built_model_is_named_to_the_model_by_its_file_not_where_it_is_kept(
+    client, store, monkeypatch
+):
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="generate_model", tool_input={"spec": "a cube"}),
+            _text_turn("Built it."),
+        ]
+    )
+    _install(monkeypatch, provider, pipeline=StubPipeline())
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+
+    events = _stream_chat(client, pid)
+
+    tresult = next(e for e in events if e["event"] == "tool_result")
+    # The chat still finds the build's files by the path the tool reported.
+    assert client.get(f"/versions/{tresult['version_id']}/artifacts/glb").status_code == 200
+    [result] = [
+        json.loads(block.content)
+        for call in provider.calls
+        for message in call["messages"]
+        for block in message.content
+        if block.kind == "tool_result"
+    ]
+    assert result["thumbnail"] == "model.glb"
+
+
 def test_tool_turn_streams_tool_events_with_nested_stage_progress(client, store, monkeypatch):
     provider = ScriptedProvider(
         [

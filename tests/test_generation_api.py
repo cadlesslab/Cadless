@@ -287,6 +287,37 @@ def test_a_failed_build_s_stored_result_is_served_readable_with_its_error_cut(cl
     assert json.loads(block["content"]) == {**kept, "error": "[Errno 13] Permission denied: '161'"}
 
 
+@pytest.mark.parametrize("failed", [False, True], ids=["built", "failed"])
+def test_a_build_s_stored_result_naming_where_its_model_was_kept_is_served_by_its_name(
+    client, store, failed
+):
+    # Stored before the model was told only the name: the transcript still holds
+    # where the server kept the build's model.
+    import asyncio
+    import json
+
+    from cadless.llm.types import ContentBlock
+
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    kept = {
+        "ok": not failed,
+        "code": "result = 1\n",
+        "thumbnail": "/srv/data/_staging/ab12/model.glb",
+    }
+
+    async def keep():
+        sess = await store.get_or_create_session(pid)
+        reply = await store.add_message(sess.id, "assistant", None, status="pending")
+        block = ContentBlock.of_tool_result(
+            tool_use_id="tu-1", content=json.dumps(kept), is_error=failed
+        )
+        await store.update_message(reply.id, status="ok", blocks=[block])
+
+    asyncio.run(keep())
+    (block,) = client.get(f"/projects/{pid}/messages").json()[-1]["blocks"]
+    assert json.loads(block["content"]) == {**kept, "thumbnail": "model.glb"}
+
+
 def test_refine_user_message_uses_delta_prompt(client, store, monkeypatch):
     monkeypatch.setattr(gen, "generate_cad", _fake_success)
     pid = client.post("/projects", json={"name": "P"}).json()["id"]
