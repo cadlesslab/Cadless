@@ -34,7 +34,8 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
-from cadless.binary_stl import FACET, FACETS_AT, facet_count
+from cadless.binary_stl import FACET, FACETS_AT, facet_count, length_of
+from cadless.plain_file import open_plain
 from cadless.print_fit import (
     SKIRT_REACH_MM,
     SLACK_MM,
@@ -157,17 +158,32 @@ def _rows(
 
 
 def _most_bytes() -> int:
-    return FACETS_AT + MOST_TRIANGLES * FACET.itemsize
+    return length_of(MOST_TRIANGLES)
+
+
+def _listed_triangles(path: str) -> int:
+    """The triangles a binary STL as long as ``path`` would hold. A link is weighed
+    itself, not what it points at: the read refuses a link, and weighing its target
+    could refuse the plate first, as too large or as unreadable."""
+    return max(0, (os.lstat(path).st_size - FACETS_AT) // FACET.itemsize)
 
 
 def read_stl(path: str, name: str) -> PartMesh:
     """Read one binary STL, refusing what is not one in a sentence naming ``name``.
 
-    Never reads past what :data:`MOST_TRIANGLES` allows. A file whose length
-    disagrees with the triangle count in its header is not read as anything, so
-    neither an ASCII STL nor a truncated binary one gets through.
+    Never reads more than a byte past what :data:`MOST_TRIANGLES` allows. A file
+    whose length disagrees with the triangle count in its header is not read as
+    anything, so neither an ASCII STL nor a truncated binary one gets through. A
+    link, or anything but a plain file, is refused as not one without being
+    waited on.
     """
-    with open(path, "rb") as handle:
+    try:
+        handle = open_plain(path)
+    except ValueError:
+        raise PlateError(
+            f"The mesh of {name} is not a binary STL, so it cannot go on a plate."
+        ) from None
+    with handle:
         data = handle.read(_most_bytes() + 1)
     if len(data) > _most_bytes():
         raise PlateError(
@@ -330,7 +346,7 @@ def make_plate(
         for number, name in enumerate(names, start=1)
     ]
     try:
-        total = sum(max(0, (os.path.getsize(path) - FACETS_AT) // FACET.itemsize) for path in paths)
+        total = sum(_listed_triangles(path) for path in paths)
         if total > MOST_TRIANGLES:
             raise PlateError(
                 f"The parts' meshes hold {total:,} triangles together; one plate takes at "

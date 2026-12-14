@@ -49,8 +49,11 @@ from cadless.config import settings
 #: ends up with. A name the reader cannot parse is a part
 #: either dropped or filed under another part's number, and neither failure says
 #: anything at the time. So both halves live here, together, rather than as a
-#: format in one place and a pattern that has to match it in another.
-_PART_STEM = re.compile(r"^model_p(\d+)$")
+#: format in one place and a pattern that has to match it in another. Only the
+#: writer's own spelling is read -- ASCII digits, no leading zero, nothing after
+#: -- so no two names claim one part, and a name the writer never writes is no
+#: part at all.
+_PART_STEM = re.compile(r"model_p(0|[1-9][0-9]*)", re.ASCII)
 
 
 def part_name(index: int, total: int) -> str:
@@ -67,7 +70,7 @@ def part_name(index: int, total: int) -> str:
 
 def part_index(stem: str) -> int | None:
     """The part number carried by an exported file's stem, or ``None``."""
-    match = _PART_STEM.match(stem)
+    match = _PART_STEM.fullmatch(stem)
     return int(match.group(1)) if match else None
 
 

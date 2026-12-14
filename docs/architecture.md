@@ -77,14 +77,14 @@ API's own `data` volume.
    returned rather than the socket opened there, is the stronger shape and is
    not what this does.
 
-   On the way to the slicer, a build's meshes are also read in the `api` process
-   by this repository's own code, with no rlimit or timeout, and each reader
-   refuses a file whose length disagrees with its header (`cadless/binary_stl.py`),
-   so what it parses is a fixed-size record array. A version built in parts reaches the slicer as
-   one plate, which `cadless/print_plate.py` reads, lays out and writes as a 3MF,
-   bounded by a triangle cap summed from the file sizes before anything is read.
-   A model sliced turned is first copied centred in its file by
-   `cadless/slicing.py`, a block of facets at a time, so what it holds does not
+   On the way to the slicer, a build's meshes are also read in the `api` process by
+   this repository's own code, with no rlimit or timeout. Each reader opens only a
+   plain file, never a link, without waiting on it (`cadless/plain_file.py`), and
+   refuses a length its header disagrees with (`cadless/binary_stl.py`), so what it
+   parses is a fixed-size record array. A version in parts reaches the slicer as one
+   plate, which `cadless/print_plate.py` reads and lays out, capped by triangles
+   summed from file sizes before any read; a turned model is first copied centred in
+   its file by `cadless/slicing.py`, a block at a time, so what it holds does not
    grow with the mesh. Each lives in a temporary directory, under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
@@ -406,8 +406,7 @@ catalog content read-only.
 - **DO** validate untrusted model or package source at its ingress, where the
   reasons reach whoever can act on them, and run scripts through `run_code`,
   whose child runs them with `script_runtime.run_script`. **DON'T** `exec` a
-  script anywhere else, or call build123d or the worker child directly from an
-  HTTP handler.
+  script elsewhere, or call build123d or the worker child directly from a router.
 - **DO** keep HTTP validation and transport in `backend/` and geometry logic in
   `cadless/`. **DON'T** move reusable engine behavior into a router.
 - **DO** persist source alongside geometry. **DON'T** treat a baked mesh as the
@@ -436,9 +435,9 @@ catalog content read-only.
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build
   writes, only plain files with one link, and within the caps on one file and on
-  a run; anything else fails the build, and a path the reply names that was not
-  taken is dropped. On either path a failed build leaves only a closure's
-  leaves. The catalog mount is separate and read-only at runtime.
+  a run; anything else fails the build, in-process too, and a path the reply
+  names not taken is dropped. On either path a failed build leaves only a
+  closure's leaves. The catalog mount is separate and read-only at runtime.
 - The worker service runs one build at a time and, as a child subreaper, kills
   every process a build started before it answers, so nothing a build left
   running writes staging after its files are taken. Runs are kept apart by that
@@ -463,6 +462,7 @@ catalog content read-only.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
   it holds no part of ADR-0011 rule 1, and a package import refuses to run there.
+  On Linux a holder (`cadless/_held.py`) stops what the child starts, within limits.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
   worker at once (one unless set, `0` for no cap). A `unix:` address is held to
   one whatever it says, in the one API process compose runs, and a second longer

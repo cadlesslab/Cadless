@@ -12,6 +12,10 @@ several modules import directly for the values they assert against.
 Every test also gets a data directory of its own, so nothing a test starts
 works on a directory a local run of the API uses.
 
+And a guard for a test of something that must not wait: a pipe with no writer
+is waited on for ever where it is opened to read it, so a reader that waits on
+one would stall the run rather than fail it.
+
 It also registers the chat API tests' shared harness for assertion rewriting:
 the harness asserts on the responses it streams, and pytest rewrites only test
 modules unless told, so without this a failing assert there would report no
@@ -20,7 +24,10 @@ values.
 
 from __future__ import annotations
 
+import contextlib
+import signal
 import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -50,3 +57,28 @@ def sockets():
     """A directory whose paths are short enough to bind a socket at on any platform."""
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cw") as where:
         yield Path(where)
+
+
+@pytest.fixture
+def not_waited_on() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """A context, made per call, in which waiting fails the test rather than
+    stalling the run.
+
+    It raises ``AssertionError`` rather than an ``OSError``: a reader catching what
+    an open raises would take an ``OSError`` for a file it could not open.
+    """
+
+    @contextlib.contextmanager
+    def held() -> Iterator[None]:
+        def waited(*_: object) -> None:
+            raise AssertionError("it was waited on")
+
+        earlier = signal.signal(signal.SIGALRM, waited)
+        signal.alarm(5)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, earlier)
+
+    return held
