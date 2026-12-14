@@ -1612,7 +1612,10 @@ class Store:
         :class:`LookupError` when this owner has no such version.
         """
         sizes = {kind: Path(path).stat().st_size for kind, path in files.items()}
-        written = set(files.values())
+        # As files, not spellings: a row stored while the data directory was
+        # named relative to where the server ran names a rebuilt file another
+        # way, and read as another file it would be deleted.
+        written = {_file_key(path) for path in files.values()}
         pred, owner_params = _owner_sql(owner, write=True)
         mine = f"SELECT id FROM projects WHERE {pred}"
         async with self._connect() as db:
@@ -1652,7 +1655,7 @@ class Store:
             )
             await db.commit()
         for r in gone:
-            if r["path"] not in written:
+            if _file_key(r["path"]) not in written:
                 with contextlib.suppress(FileNotFoundError):
                     Path(r["path"]).unlink()
 
