@@ -54,7 +54,6 @@ import os
 import re
 import shutil
 import stat
-import tempfile
 import threading
 import time
 import uuid
@@ -275,10 +274,12 @@ class Measurement:
     meshes: tuple[Mesh, ...]
 
 
-#: Measures the solid at a path, the store's own copy, writes its meshes into
-#: the directory at the second, and returns what it measured and wrote; raises
-#: :class:`SolidRefused` where it will not, or cannot.
-Measure = Callable[[Path, Path], Measurement]
+#: Measures a solid, the bytes of the store's own copy, writes its meshes into
+#: the directory the second holds open, and returns what it measured and wrote;
+#: raises :class:`SolidRefused` where it will not, or cannot. Neither is a path:
+#: a directory above the copy swapped for a link would have a path lead the
+#: measurement to another solid, and its meshes elsewhere.
+Measure = Callable[[bytes, int], Measurement]
 
 
 @dataclass(frozen=True)
@@ -325,9 +326,10 @@ class _Prepared:
     #: did it, so it is removed even where the swap's awaiter was cancelled.
     set_aside: Path | None = None
 
-    def place(self, final: Path) -> bool:
-        """Rename the copy into place as ``final``, unless an entry already stands there."""
-        if not _placed(self.incoming, final):
+    def place(self, prefix: int) -> bool:
+        """Rename the copy into ``prefix``, a descriptor of the key's prefix directory,
+        unless an entry already stands under the key there."""
+        if not _placed(self.incoming, self.claim, self.key, prefix):
             return False
         self.incoming = None
         return True
@@ -349,7 +351,7 @@ class _Prepared:
         """Let the claim go and remove the copy unless it was placed, in this thread; once."""
         incoming = self.unclaim()
         if incoming is not None:
-            _discard(incoming)
+            _discard_in_holder(incoming)
 
 
 #: Where a measurement of a stored solid places it: where it stands, as stored.
@@ -369,12 +371,13 @@ def on_the_worker(config: Settings | None = None) -> Measure:
 
     The solid goes as a kit of one part placing it where it stands: a solid is
     stored unplaced, its parts place it, so one stored placed is refused there
-    rather than measured somewhere else. Its size is asked before it is read,
-    so a solid past what a measurement may send is refused unread. The kit is
-    written here rather than by the kernel's encoder, so the API never loads the
-    kernel to send it. The worker writes the solid's meshes at every level in
-    the same request, from the solid it measures, into the directory the store
-    hands over: :func:`measure_solids` is told it as a build's export directory.
+    rather than measured somewhere else. A solid past what a measurement may
+    send is refused before a kit is made of it. The kit is written here rather
+    than by the kernel's encoder, so the API never loads the kernel to send it.
+    The worker writes the solid's meshes at every level in the same request,
+    from the solid it measures, and they are taken into the directory the store
+    holds open and hands over: :func:`measure_solids` is told it as a build's
+    export directory.
 
     Raises :class:`SolidRefused` where no worker answers -- with no worker
     address there is none, and nothing is stored -- where the worker refuses
@@ -383,16 +386,16 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     """
     cfg = config or settings
 
-    def measure(solid: Path, into: Path) -> Measurement:
-        size = solid.stat().st_size
+    def measure(solid: bytes, into: int) -> Measurement:
+        size = len(solid)
         if size > cfg.worker_measure_max_bytes:
             raise SolidRefused(
                 f"the solid is {size} bytes, past the {cfg.worker_measure_max_bytes} "
                 "a measurement may send"
             )
         got = measure_solids(
-            kit_of(solid.read_bytes()),
-            export_dir=str(into),
+            kit_of(solid),
+            export_dir=into,
             kinds=["glb"],
             config=cfg,
             levels=True,
@@ -550,12 +553,16 @@ class SolidStore:
         if found is None:
             return None
         try:
-            files, measured, _meshes = _read_meta(found, key)
             directory = staging.hold(found)
-        except (SolidRefused, StagingRefused, OSError) as unread:
+        except (StagingRefused, OSError) as unread:
             logger.warning("the entry stored under %s cannot be read: %s", key, unread)
             return None
         try:
+            try:
+                files, measured, _meshes = _read_meta(directory, key)
+            except (SolidRefused, OSError) as unread:
+                logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+                return None
             try:
                 size = staging.check_held(directory, [SOLID], self.cap)
             except StagingRefused as unread:
@@ -598,9 +605,11 @@ class SolidStore:
         the solid is anything but what a build writes or past the store's cap on
         a solid, where the solid does not
         measure, where its meshes are not every level, each no larger than the
-        one finer than it, where the sound entry it found under the key is
-        retired before it is done, or where the store's root no longer resolves
-        where it did; :class:`EntryDamaged`, one of those, where the entry
+        one finer than it, where something already stands where the copy's
+        record is written, where the copy is moved before it is put in place,
+        where the sound entry it found under the key is retired before it is
+        done, or where the store's root no longer resolves where it did;
+        :class:`EntryDamaged`, one of those, where the entry
         already stored under the key is damaged -- its record gone, a directory,
         a link, too large, unparsable, naming another key, a file an entry does
         not hold or no solid, no solid's facts, or meshes that are not a level's
@@ -613,7 +622,11 @@ class SolidStore:
     def _put(self, source: Path, key: str, toolchain: str) -> Stored:
         prepared = self._prepare(source, key, toolchain)
         try:
-            return self._place(prepared)
+            prefix = self._held_prefix(key)
+            try:
+                return self._place(prefix, prepared)
+            finally:
+                os.close(prefix)
         finally:
             prepared.release()
 
@@ -635,20 +648,25 @@ class SolidStore:
             return _Prepared(key, digest=self._digest_of(source))
         incoming, claim = self._claim_incoming()
         try:
-            solid = self._take(source, incoming)
-            measured, meshes, meshed = self._measured(incoming)
+            solid = self._take(source, claim)
+            measured, meshes, meshed = self._measured(claim, _digest(solid, SOLID))
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
-            _write_meta(incoming, key, toolchain, files, measured, meshes)
+            _write_meta(claim, key, toolchain, files, measured, meshes)
         except BaseException:
-            _discard(incoming)
+            _discard_in_holder(incoming)
             os.close(claim)
             raise
         return _Prepared(key, _digest(files, SOLID), incoming, claim, files, measured, meshes)
 
-    def _place(self, prepared: _Prepared) -> Stored:
+    def _place(self, prefix: int, prepared: _Prepared) -> Stored:
         """Put ``prepared`` in place, or answer with the sound entry that stands in its place.
+
+        Through ``prefix``, a descriptor of the key's prefix directory, opened
+        without following a link: by path, a writer of the data directory who
+        swapped the prefix for a link since it was opened would have the copy put
+        where the link leads, or an entry planted there taken for this one.
 
         Under the key's lock where :func:`store_solid` took it. A copy renamed
         into place is the entry; one that finds another put there first, or an
@@ -659,13 +677,11 @@ class SolidStore:
         was made ready against has been retired since, as nothing was copied to
         take its place.
         """
-        key, final = prepared.key, self._dir(prepared.key)
-        if prepared.incoming is not None:
-            self._prefix(key)
-            if prepared.place(final):
-                return Stored(key, True, prepared.files, prepared.measured, prepared.meshes)
+        key = prepared.key
+        if prepared.incoming is not None and prepared.place(prefix):
+            return Stored(key, True, prepared.files, prepared.measured, prepared.meshes)
         try:
-            found = os.lstat(final)
+            found = os.lstat(key, dir_fd=prefix)
         except FileNotFoundError:
             found = None
         if found is None and prepared.incoming is None:
@@ -674,7 +690,7 @@ class SolidStore:
                 f"the entry stored under {key} was retired while this put was made ready"
             )
         try:
-            kept, measured, meshes = _kept(final, key)
+            kept, measured, meshes = _kept(key, key, dir_fd=prefix)
         except EntryDamaged:
             prepared.damaged = found
             raise
@@ -705,52 +721,80 @@ class SolidStore:
         that dies lets its lock go with it. A directory a sweep took before it was
         claimed is given up for a new one.
         """
-        while True:
-            incoming = self.root / _INCOMING / uuid.uuid4().hex
-            incoming.mkdir(parents=True)
-            try:
-                claim = os.open(incoming, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                continue
-            try:
-                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Asked of its name, not its link count: a removed directory
-                # still open counts no links on Linux but keeps them on macOS.
-                if _still_named(claim, incoming):
-                    # Asked again once it is made: a link put in place since the
-                    # last asking would have made it in staging, and the build's
-                    # files would follow it there.
-                    try:
-                        self._writable()
-                    except SolidRefused:
-                        _remove_empty(incoming)
-                        raise
-                    return incoming, claim
-            except BlockingIOError:
-                pass  # a sweep holds it, and is removing it
-            except BaseException:
+        holder = _held_directory(self.root / _INCOMING)
+        try:
+            while True:
+                name = uuid.uuid4().hex
+                os.mkdir(name, dir_fd=holder)
+                try:
+                    claim = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=holder
+                    )
+                except FileNotFoundError:
+                    continue
+                try:
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Asked of its name, not its link count: a removed directory
+                    # still open counts no links on Linux but keeps them on macOS.
+                    if _still_named(claim, name, dir_fd=holder):
+                        # Asked again once it is made: a link put in place since the
+                        # last asking would have made it in staging, and the build's
+                        # files would follow it there.
+                        try:
+                            self._writable()
+                        except SolidRefused:
+                            _remove_empty(name, dir_fd=holder)
+                            raise
+                        return self.root / _INCOMING / name, claim
+                except BlockingIOError:
+                    pass  # a sweep holds it, and is removing it
+                except BaseException:
+                    os.close(claim)
+                    raise
                 os.close(claim)
-                raise
-            os.close(claim)
+        finally:
+            os.close(holder)
 
     def _measured(
-        self, incoming: Path
+        self, claim: int, copied: str | None
     ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
-        """What :attr:`measure` made of the solid in ``incoming``: its facts, meshes and their files.
+        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes and their files.
 
         Refused unless the facts read as a solid's and the meshes as every one
         of :data:`LEVELS`, finest first, each no larger than the one finer than
         it in triangles or in bytes: so an entry is never put in place with a
         record it would itself refuse to read back, or a coarse mesh larger than
         the one finer than it. The meshes are written into a directory of
-        their own inside ``incoming`` and taken from it as staged files are,
+        their own inside the copy and taken from it as staged files are,
         each a plain file under its own name and the size cap, then copied in
-        beside the solid; the directory is removed whatever comes of it.
+        beside the solid; the name the directory was made under is removed
+        whatever comes of it, and the copy refused where that name, asked once
+        the meshes are taken, no longer holds it.
+
+        All of it through ``claim``, the descriptor of the copy under ``.incoming``
+        the put holds: the solid measured is read through it, and the meshes'
+        directory is handed to the measurement as made there and held open. By
+        path, ``.incoming`` swapped for a link would have another solid measured
+        and recorded with this one, and the files there named as an earlier
+        build's removed, and the measurement's written, wherever the link
+        leads. What is read is measured only where its digest is ``copied``,
+        the one the copy was written with: rewritten in place since, it is
+        another solid, which no link is needed to put there.
         """
-        into = incoming / _MESHES_DIR
-        into.mkdir()
         try:
-            got = self.measure(incoming / SOLID, into)
+            solid = staging.read_file(claim, SOLID, self.solid_cap)
+        except StagingRefused as refused:
+            raise SolidRefused(f"the solid cannot be measured: {refused}") from None
+        if hashlib.sha256(solid).hexdigest() != copied:
+            raise SolidRefused("the solid cannot be measured: it changed after it was copied")
+        os.mkdir(_MESHES_DIR, dir_fd=claim)
+        try:
+            made = os.open(_MESHES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=claim)
+        except BaseException:
+            _discard(_MESHES_DIR, dir_fd=claim)
+            raise
+        try:
+            got = self.measure(solid, made)
             if not isinstance(got, Measurement):
                 raise SolidRefused(f"the measurement returned {type(got).__name__}, not facts")
             try:
@@ -763,23 +807,25 @@ class SolidStore:
                     f"the measurement made {[mesh.file for mesh in meshes]} of the solid, "
                     f"not every level of {list(LEVELS)}"
                 )
-            return measured, meshes, self._meshes_taken(into, incoming, meshes)
+            taken = self._meshes_taken(made, claim, meshes)
+            if not _still_named(made, _MESHES_DIR, dir_fd=claim):
+                # Renamed away, the directory would be put in place with the copy
+                # under a name no record states, as removing its name leaves it.
+                raise SolidRefused("the meshes' directory was moved while the solid was measured")
+            return measured, meshes, taken
         finally:
-            _discard(into)
+            os.close(made)
+            _discard(_MESHES_DIR, dir_fd=claim)
 
     def _meshes_taken(
-        self, into: Path, incoming: Path, meshes: tuple[Mesh, ...]
+        self, made: int, claim: int, meshes: tuple[Mesh, ...]
     ) -> tuple[StoredFile, ...]:
         try:
-            held = staging.hold(into)
-            try:
-                staging.check_held(held, list(LEVELS), self.cap)
-                taken = tuple(
-                    StoredFile(mesh.file, *staging.copy_file(held, mesh.file, incoming, self.cap))
-                    for mesh in meshes
-                )
-            finally:
-                os.close(held)
+            staging.check_held(made, list(LEVELS), self.cap)
+            taken = tuple(
+                StoredFile(mesh.file, *staging.copy_file(made, mesh.file, claim, self.cap))
+                for mesh in meshes
+            )
         except StagingRefused as refused:
             raise SolidRefused(f"a mesh of the solid cannot be stored: {refused}") from None
         pairs = itertools.pairwise(zip(taken, meshes, strict=True))
@@ -807,7 +853,7 @@ class SolidStore:
         :meth:`retire` and :meth:`put`, which take none, may have placed a sound
         entry since, which stands as any first write does.
         """
-        key, final = prepared.key, self._dir(prepared.key)
+        key = prepared.key
         try:
             there = os.lstat(key, dir_fd=prefix)
         except FileNotFoundError:
@@ -815,9 +861,9 @@ class SolidStore:
         damaged = prepared.damaged
         if there is not None and damaged is not None and os.path.samestat(there, damaged):
             prepared.set_aside = self._take_away(key, prefix=prefix)
-        if prepared.place(final):
+        if prepared.place(prefix):
             return Stored(key, True, prepared.files, prepared.measured, prepared.meshes)
-        return Stored(key, False, *_kept(final, key))
+        return Stored(key, False, *_kept(key, key, dir_fd=prefix))
 
     def _prefix(self, key: str) -> Path:
         """The directory the entry under ``key`` sits in, made and flushed where it was not there."""
@@ -830,6 +876,12 @@ class SolidStore:
             return prefix
         _sync(self.root)
         return prefix
+
+    def _held_prefix(self, key: str) -> int:
+        """The directory the entry under ``key`` sits in, made where it was not there,
+        and opened without following a link: one a writer of the data directory swapped
+        for a link is refused, not written through."""
+        return os.open(self._prefix(key), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
     def _resolved_outside_staging(self, source: Path) -> Path:
         """``source`` resolved link by link, refused where its way passes through staging.
@@ -899,17 +951,16 @@ class SolidStore:
             raise SolidRefused(f"{source} changed while it was opened")
         return held
 
-    def _take(self, source: Path, incoming: Path) -> tuple[StoredFile, ...]:
-        """The solid in ``source``, copied into ``incoming``: the one file a caller's is taken."""
+    def _take(self, source: Path, claim: int) -> tuple[StoredFile, ...]:
+        """The solid in ``source``, copied into the directory ``claim`` holds: the one file
+        a caller's is taken."""
         try:
             held = self._opened(source)
             try:
                 if SOLID not in os.listdir(held):
                     raise SolidRefused(f"there is no {SOLID} to store")
                 staging.check_held(held, [SOLID], self.solid_cap)
-                return (
-                    StoredFile(SOLID, *staging.copy_file(held, SOLID, incoming, self.solid_cap)),
-                )
+                return (StoredFile(SOLID, *staging.copy_file(held, SOLID, claim, self.solid_cap)),)
             finally:
                 os.close(held)
         except StagingRefused as refused:
@@ -937,16 +988,17 @@ class SolidStore:
         finally:
             os.close(prefix)
         if gone is not None:
-            _discard(gone)
+            _discard_in_holder(gone)
         return gone is not None
 
     def _take_away(self, key: str, *, prefix: int) -> Path | None:
         """Set aside whatever stands under ``key``, and return where; ``None`` where nothing did.
 
-        Through ``prefix``, a descriptor of the key's prefix directory. By path, a
-        writer of the data directory who swapped the prefix for a link since it was
-        opened would have the rename set aside, and the caller remove, the
-        same-named entry where the link leads.
+        Through ``prefix``, a descriptor of the key's prefix directory, into
+        ``.retired`` opened without following a link. By path, a writer of the data
+        directory who swapped either for a link would have the rename set aside, and
+        the caller remove, the same-named entry where the link leads, or move this
+        one there.
         """
         self._dir(key)  # refuses what is not a key: it is looked up as one name inside prefix
         self._writable()
@@ -954,18 +1006,20 @@ class SolidStore:
             os.lstat(key, dir_fd=prefix)
         except FileNotFoundError:
             return None
-        gone = self.root / _RETIRED / uuid.uuid4().hex
-        gone.parent.mkdir(exist_ok=True)
+        name = uuid.uuid4().hex
+        retired = _held_directory(self.root / _RETIRED)
         try:
             # Its age counts from now, set before it is set aside: renamed with
             # the entry's own, a sweep would read it as long abandoned the moment
             # it landed.
             os.utime(key, dir_fd=prefix, follow_symlinks=False)
-            os.rename(key, gone, src_dir_fd=prefix)
+            os.rename(key, name, src_dir_fd=prefix, dst_dir_fd=retired)
         except FileNotFoundError:
             return None  # another retirement took it first
+        finally:
+            os.close(retired)
         os.fsync(prefix)
-        return gone
+        return self.root / _RETIRED / name
 
     def sweep(self, *, grace: float) -> list[Path]:
         """Remove what a put or a retirement cut short left behind, and return it.
@@ -1004,26 +1058,35 @@ class SolidStore:
 
         The first to ask is written down as that one: any other reads the
         entries it has no rows for as unrecorded, though they are another's.
-        Written whole under ``.incoming`` and linked into place, which refuses a
-        name already taken, so two asking at once agree on one, a mark cut short
-        names no one, and a crash leaves only what a sweep removes.
+        Written whole under ``.incoming``, opened without following a link, and
+        linked into place, which refuses a name already taken, so two asking at
+        once agree on one, a mark cut short names no one, and a crash leaves only
+        what a sweep removes.
         """
         self._writable()
         mark = self.root / _RECORDED_BY
         named = _mark_read(mark)
         if named is None:
-            incoming = self.root / _INCOMING
-            incoming.mkdir(parents=True, exist_ok=True)
-            fd, written = tempfile.mkstemp(dir=incoming, prefix=f"{_RECORDED_BY}-")
+            holder = _held_directory(self.root / _INCOMING)
+            written = f"{_RECORDED_BY}-{uuid.uuid4().hex}"
             try:
-                with os.fdopen(fd, "w") as out:
-                    out.write(database)
-                    out.flush()
-                    os.fsync(out.fileno())
-                with contextlib.suppress(FileExistsError):
-                    os.link(written, mark)
+                fd = os.open(
+                    written,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=holder,
+                )
+                try:
+                    with os.fdopen(fd, "w") as out:
+                        out.write(database)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    with contextlib.suppress(FileExistsError):
+                        os.link(written, mark, src_dir_fd=holder, follow_symlinks=False)
+                finally:
+                    os.unlink(written, dir_fd=holder)
             finally:
-                os.unlink(written)
+                os.close(holder)
             _sync(self.root)
             named = _mark_read(mark)
         return named == database
@@ -1130,6 +1193,8 @@ async def _locked(solids: SolidStore, key: str) -> AsyncIterator[int]:
     never takes a second key's lock: where the two keys share a prefix it would
     wait on itself.
     """
+    # Made in a thread, but opened here: opened there, a waiter cancelled
+    # meanwhile would leave it open, with no one to close it.
     prefix = await asyncio.to_thread(solids._prefix, key)
     held = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1259,7 +1324,7 @@ async def _removed(path: Path) -> None:
     path is left. Where the process ends before the job runs, the sweep removes
     what it left.
     """
-    await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, _discard, path))
+    await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, _discard_in_holder, path))
 
 
 async def store_solid(
@@ -1449,7 +1514,7 @@ async def _files_and_rows(
     try:
         async with _locked(solids, key) as lock:
             try:
-                stored = await _in_thread(lock, solids._place, prepared)
+                stored = await _in_thread(lock, solids._place, prepared, at_lock=True)
             except EntryDamaged as damaged:
                 if prepared.incoming is None:
                     # Found sound when the put was made ready, so nothing was
@@ -1778,18 +1843,24 @@ def _digest(files: tuple[StoredFile, ...], name: str) -> str | None:
 
 
 def _write_meta(
-    entry: Path,
+    entry: int,
     key: str,
     toolchain: str,
     files: tuple[StoredFile, ...],
     measured: Measured,
     meshes: tuple[Mesh, ...],
 ) -> None:
-    """Write the entry's record, and flush it and its files before it is renamed into place.
+    """Write the record of the entry directory ``entry`` is open on, and flush it and its
+    files before it is renamed into place.
 
     Flushed because the rename is what makes the entry the one kept for good: an
     entry renamed with its bytes still unwritten would be kept, short, in place
-    of every later build of the same leaf.
+    of every later build of the same leaf. The record is made, never opened, and
+    each file is opened without following a link: a link planted under the
+    record's name would have the record written over what it leads to, and one
+    under a file's name that file flushed in its place. Raises
+    :class:`SolidRefused` where something already stands under the record's
+    name, and ``OSError`` where a link stands under a file's.
     """
     meta = {
         "definitions": DEFINITIONS_VERSION,
@@ -1799,18 +1870,48 @@ def _write_meta(
         "measured": measured.written(),
         "meshes": [mesh.written() for mesh in meshes],
     }
-    (entry / _META).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    try:
+        written = os.open(
+            _META, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=entry
+        )
+    except FileExistsError:
+        raise SolidRefused(f"something stands where the record of {key} is written") from None
+    with open(written, "w", encoding="utf-8") as out:
+        out.write(json.dumps(meta, sort_keys=True))
     for name in (*(f.name for f in files), _META):
-        with (entry / name).open("rb") as fh:
-            os.fsync(fh.fileno())
-    _sync(entry)
+        held = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+        try:
+            os.fsync(held)
+        finally:
+            os.close(held)
+    os.fsync(entry)
 
 
 _Recorded = tuple[tuple[StoredFile, ...], Measured, tuple[Mesh, ...]]
 
 
-def _kept(entry: Path, key: str) -> _Recorded:
-    """The entry's files, facts and meshes, once each file is found as its record states.
+def _kept(entry: str | Path, key: str, *, dir_fd: int | None = None) -> _Recorded:
+    """The entry ``entry`` names, relative to ``dir_fd`` where it is given, as
+    :func:`_kept_held` reads it, once it is opened without following a link.
+
+    Raises :class:`EntryDamaged` too where nothing stands there, or a link or
+    anything but a directory does.
+    """
+    try:
+        held = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise
+        raise EntryDamaged(f"no entry stands under {key}: {error.strerror}") from None
+    try:
+        return _kept_held(held, key)
+    finally:
+        os.close(held)
+
+
+def _kept_held(entry: int, key: str) -> _Recorded:
+    """The files, facts and meshes of the entry directory ``entry`` is open on, once
+    each file is found as its record states.
 
     Raises :class:`EntryDamaged` where its record is gone, a directory, a link,
     too large or unparsable, names another key, a file an entry does not hold or
@@ -1826,8 +1927,9 @@ def _kept(entry: Path, key: str) -> _Recorded:
     return files, measured, meshes
 
 
-def _read_meta(entry: Path, key: str) -> _Recorded:
-    """The entry's files, what was measured of its solid and its meshes, as its record holds them.
+def _read_meta(entry: int, key: str) -> _Recorded:
+    """The files, what was measured of the solid and the meshes of the entry directory
+    ``entry`` is open on, as its record holds them.
 
     A record of no facts, or of facts that are not a solid's, is damage: nothing
     is put in place unmeasured, so the entry was not put there as it stands. One
@@ -1837,7 +1939,7 @@ def _read_meta(entry: Path, key: str) -> _Recorded:
     no put of this store writes one.
     """
     try:
-        held = os.open(entry / _META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        held = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
         try:
             with open(held, "rb", closefd=False) as reader:
                 raw = reader.read(_META_MOST_BYTES + 1)
@@ -1878,10 +1980,11 @@ def _read_meta(entry: Path, key: str) -> _Recorded:
     return files, measured, meshes
 
 
-def _as_recorded(entry: Path, recorded: StoredFile) -> bool:
-    """Whether ``recorded`` names a plain file in ``entry`` of the size and digest it states."""
+def _as_recorded(entry: int, recorded: StoredFile) -> bool:
+    """Whether ``recorded`` names a plain file of the size and digest it states in the
+    entry directory ``entry`` is open on."""
     try:
-        held = os.open(entry / recorded.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        held = os.open(recorded.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ELOOP):
             return False
@@ -1896,24 +1999,47 @@ def _as_recorded(entry: Path, recorded: StoredFile) -> bool:
         os.close(held)
 
 
-def _placed(incoming: Path, final: Path) -> bool:
-    """Rename ``incoming`` into place as ``final``, unless an entry already stands there."""
+def _placed(incoming: Path, claim: int, key: str, prefix: int) -> bool:
+    """Rename ``incoming``, which ``claim`` is open on, into ``prefix`` as ``key``,
+    unless an entry already stands there.
+
+    Taken from ``.incoming`` opened without following a link, and only where the
+    name there, asked just before, is still the directory claimed: renamed by
+    path, ``.incoming`` swapped for a link would have what stands where it leads
+    put in place. Raises :class:`SolidRefused` where the name no longer holds the
+    copy, and ``OSError`` where ``.incoming`` is a link.
+    """
+    holder = os.open(incoming.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.rename(incoming, final)
-    except OSError as taken:
-        if taken.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-            raise
-        return False
-    _sync(final.parent)
+        if not _still_named(claim, incoming.name, dir_fd=holder):
+            raise SolidRefused(f"the copy made for {key} was moved before it was put in place")
+        try:
+            os.rename(incoming.name, key, src_dir_fd=holder, dst_dir_fd=prefix)
+        except OSError as taken:
+            if taken.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            return False
+    finally:
+        os.close(holder)
+    os.fsync(prefix)
     return True
 
 
-def _still_named(held: int, path: Path) -> bool:
-    """Whether ``path``, its last link not followed, still names what ``held`` is open on."""
+def _still_named(held: int, path: str | Path, *, dir_fd: int | None = None) -> bool:
+    """Whether ``path``, relative to ``dir_fd`` where it is given and its last link not
+    followed, still names what ``held`` is open on."""
     try:
-        return os.path.samestat(os.fstat(held), os.lstat(path))
+        return os.path.samestat(os.fstat(held), os.lstat(path, dir_fd=dir_fd))
     except FileNotFoundError:
         return False
+
+
+def _held_directory(path: Path) -> int:
+    """``path``, one of the store's own directories, made where it was not there and
+    opened without following a link: one a writer of the data directory swapped for a
+    link is refused, ``OSError``, rather than written through."""
+    path.mkdir(parents=True, exist_ok=True)
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
 def _sync(directory: Path) -> None:
@@ -1924,12 +2050,29 @@ def _sync(directory: Path) -> None:
         os.close(held)
 
 
-def _remove_empty(directory: Path) -> None:
-    """Remove ``directory`` only while it is empty: it may stand where a build writes."""
+def _remove_empty(directory: str | Path, *, dir_fd: int | None = None) -> None:
+    """Remove ``directory``, relative to ``dir_fd`` where it is given, only while it is
+    empty: it may stand where a build writes."""
     try:
-        os.rmdir(directory)
+        os.rmdir(directory, dir_fd=dir_fd)
     except OSError as error:
         logger.warning("could not remove %s from the solid store: %s", directory, error)
+
+
+def _discard_in_holder(path: Path) -> None:
+    """Remove ``path``, which the store set aside in one of its own directories,
+    through that directory opened without following a link: by path, one a writer of
+    the data directory swapped for a link would have the same-named entry where it
+    leads removed. Logged, and left for no one, where that directory is refused."""
+    try:
+        holder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        logger.warning("could not remove %s from the solid store: %s", path, error)
+        return
+    try:
+        _discard(path.name, dir_fd=holder)
+    finally:
+        os.close(holder)
 
 
 def _discard(path: Path | str, *, dir_fd: int | None = None) -> None:
