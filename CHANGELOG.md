@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.2.2](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.1...backend-v2.2.2) (2026-12-14)
+
+
+### Fixes
+
+* build an edit of a version at the scale its files were made at ([#182](https://github.com/cadlesslab/Cadless/issues/182)) ([dd5c5f4](https://github.com/cadlesslab/Cadless/commit/dd5c5f4916ff09d9c9186d140d143895af98f4a4))
+* hold a local build to its export directory ([#194](https://github.com/cadlesslab/Cadless/issues/194)) ([d51541c](https://github.com/cadlesslab/Cadless/commit/d51541c4406472f6b3e3b5bc494399bfa7aa2a92))
+* measure a stored solid through the directories the store holds ([#189](https://github.com/cadlesslab/Cadless/issues/189)) ([d0c9bb2](https://github.com/cadlesslab/Cadless/commit/d0c9bb29ebdf7858f64e8feececb92f37c2bcec9))
+* name a key the server holds, a query's key and an escaped path ([#192](https://github.com/cadlesslab/Cadless/issues/192)) ([4ba48de](https://github.com/cadlesslab/Cadless/commit/4ba48dec4f89b25a249e34baa5b33228468c28a0))
+* read an OBJ's vertices one way, for the rerun and the thumbnail ([#193](https://github.com/cadlesslab/Cadless/issues/193)) ([a50673c](https://github.com/cadlesslab/Cadless/commit/a50673cd6441d55a1a82f2b774f08e25eabdb927))
+* take a worker's toolchain only where it is the API's own ([#190](https://github.com/cadlesslab/Cadless/issues/190)) ([b603f84](https://github.com/cadlesslab/Cadless/commit/b603f84dbc8f7510ec25e41203b3dcddb0090f92))
+
 ## [2.2.1](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.0...backend-v2.2.1) (2026-12-11)
 
 
