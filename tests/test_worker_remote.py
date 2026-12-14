@@ -611,7 +611,8 @@ def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
 
     res = _closure(tmp_path)
 
-    assert res.solids == leaves
+    # A worker of an earlier release names no toolchain for a leaf it built.
+    assert res.solids == [{**leaf, "toolchain": None} for leaf in leaves]
 
 
 def test_a_failed_build_s_files_are_not_taken_and_the_run_directory_is_left(monkeypatch, tmp_path):
@@ -896,7 +897,7 @@ def test_worker_service_names_no_toolchain_for_a_build_that_failed(monkeypatch):
     from cadless.worker import ExecResult
 
     monkeypatch.setattr(service, "run_code", lambda code, **kw: ExecResult(ok=False, error="no"))
-    monkeypatch.setattr(service, "toolchain_identity", lambda helpers=(): NAMED)
+    monkeypatch.setattr(worker, "toolchain_identity", lambda helpers=(): NAMED)
     with TestClient(service.app) as c:
         r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
 
@@ -916,7 +917,7 @@ def test_worker_service_keeps_a_build_whose_toolchain_it_cannot_name(monkeypatch
     monkeypatch.setattr(
         service, "run_code", lambda code, **kw: ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1))
     )
-    monkeypatch.setattr(service, "toolchain_identity", unnamed)
+    monkeypatch.setattr(worker, "toolchain_identity", unnamed)
     with TestClient(service.app) as c:
         r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
 

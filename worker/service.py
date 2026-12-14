@@ -34,10 +34,11 @@ from pydantic import BaseModel, Field, model_validator
 import cadless
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
 from cadless.config import Settings
-from cadless.item_key import helpers_called, toolchain_identity
+from cadless.item_key import HELPER_SOURCES, ItemKeyError, toolchain_identity
 from cadless.worker import (
     SOLIDS_ROUTES,
     build_items_locally,
+    built_on,
     measure_locally,
     run_code,
     solids_request_cap,
@@ -75,7 +76,8 @@ class _Bounded:
     """Refuse a request that can carry solids past the cap, reading no more of it than the cap.
 
     A measurement, or a closure's build, which carries its stored solids: one
-    cap for both, since each is solids sent with their parts.
+    cap for both, since each is solids sent with their parts. A question of the
+    toolchain is held to a cap of its own, sized from every helper's name.
 
     The body is parsed whole before the route sees it, so a cap there would come
     after the memory was spent. A length it declares past the cap is refused
@@ -88,12 +90,15 @@ class _Bounded:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in SOLIDS_ROUTES:
+        if scope["type"] != "http" or scope["path"] not in (*SOLIDS_ROUTES, "/toolchain"):
             await self.app(scope, receive, send)
             return
-        cap = solids_request_cap(Settings())
+        if scope["path"] == "/toolchain":
+            cap, carrying = _TOOLCHAIN_REQUEST_MAX, "naming helpers"
+        else:
+            cap, carrying = solids_request_cap(Settings()), "carrying solids"
         refused = JSONResponse(
-            {"detail": f"a request carrying solids is at most {cap} bytes"}, status_code=413
+            {"detail": f"a request {carrying} is at most {cap} bytes"}, status_code=413
         )
         length = dict(scope["headers"]).get(b"content-length", b"")
         if length.isdigit() and int(length) > cap:
@@ -366,29 +371,37 @@ def run(req: RunRequest, request: Request) -> dict:
     )
     # Named for a build that succeeded alone: nothing keys a failure.
     if reply.get("ok") is True:
-        reply["toolchain"] = _toolchain(req.code)
+        reply["toolchain"] = built_on(req.code)
     return reply
 
 
-def _toolchain(code: str) -> str | None:
-    """The toolchain this worker builds ``code`` on, as a leaf key names it.
+class ToolchainRequest(BaseModel):
+    """The helpers a recipe calls, whose toolchain the API keys it with."""
 
-    Named here, where the build ran, rather than by whoever keys it: the two
-    agree only where both are built from one tree. ``None``, said on stderr,
-    where it cannot be named: the build stands.
+    # No more names than this worker holds helpers: the API sends each once.
+    helpers: Annotated[
+        list[Annotated[str, Field(max_length=NAME_MAX)]], Field(max_length=len(HELPER_SOURCES))
+    ]
+
+
+#: The most of a question of the toolchain read: every helper's name, and room.
+_TOOLCHAIN_REQUEST_MAX = 1024 + len(HELPER_SOURCES) * (NAME_MAX + 4)
+
+
+@app.post("/toolchain")
+def toolchain(req: ToolchainRequest):
+    """The toolchain this worker builds a recipe calling ``req.helpers`` on, as a leaf key
+    names it.
+
+    A route of its own, so a solid can be keyed with this worker's toolchain, the
+    only one that agrees with what it builds, without building anything. So it is
+    answered beside a build. Refused, 422, where the key library refuses: a helper
+    this worker does not hold, or an install it cannot name.
     """
     try:
-        return toolchain_identity(helpers_called(code))
-    # Any failure, not only the key library's refusal of its own install:
-    # reading that install's metadata can fail in ways the library does not
-    # name, and a build that finished is not lost to its name.
-    except Exception as exc:  # noqa: BLE001 - the build stands, unkeyed
-        print(
-            f"cadless worker: cannot name the toolchain a build ran on: {exc!r}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
+        return {"toolchain": toolchain_identity(frozenset(req.helpers))}
+    except ItemKeyError as refused:
+        return JSONResponse({"detail": str(refused)}, status_code=422)
 
 
 #: A part's name or a group's, as long as a build's may be.
