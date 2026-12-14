@@ -8,8 +8,12 @@ pole and an apex too, which no catalog step need hold.
 """
 
 import base64
+import contextlib
 import json
 import math
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -79,11 +83,24 @@ def _facts(solid) -> Measured:
     return Measured(summary["volume"], tuple(summary["bbox"]), summary["manifold"])
 
 
-def _in_this_process(solid: Path, into: Path) -> Measurement:
+@contextlib.contextmanager
+def _written_into(held: int):
+    """A directory to write in by path, its files then copied into the one ``held`` holds
+    open, as the worker client takes a run's files into the one the store hands it."""
+    with tempfile.TemporaryDirectory() as there:
+        yield there
+        for name in os.listdir(there):
+            made = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=held)
+            with open(Path(there) / name, "rb") as source, open(made, "wb") as copy:
+                shutil.copyfileobj(source, copy)
+
+
+def _in_this_process(solid: bytes, into: int) -> Measurement:
     """Measured and meshed as the worker's measure child does both, with no child."""
-    shape = decode_kit(kit_of(solid.read_bytes()))
-    exporters.export_glb(shape, str(into))
-    levels = exporters.export_levels(shape, str(into))
+    shape = decode_kit(kit_of(solid))
+    with _written_into(into) as there:
+        exporters.export_glb(shape, there)
+        levels = exporters.export_levels(shape, there)
     return Measurement(_facts(shape), tuple(Mesh.read(level) for level in levels))
 
 
@@ -154,18 +171,19 @@ def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, levels=False
     """``measure_solids`` as a worker answers it.
 
     With the HTTP, the worker's request model and its one-job guard between them
-    left out.
+    left out, and the run's files copied into the directory the store holds open.
     """
     sent = kit | {"solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]]}
-    return measure_locally(
-        sent,
-        export_dir=export_dir,
-        scale=1.0,
-        check=None,
-        kinds=kinds,
-        config=config,
-        levels=levels,
-    )
+    with _written_into(export_dir) as there:
+        return measure_locally(
+            sent,
+            export_dir=there,
+            scale=1.0,
+            check=None,
+            kinds=kinds,
+            config=config,
+            levels=levels,
+        )
 
 
 @pytest.mark.parametrize(

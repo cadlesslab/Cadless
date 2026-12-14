@@ -1695,6 +1695,30 @@ def test_a_stored_solid_s_levels_are_asked_for_and_taken_out_of_staging(monkeypa
 _ONE_SOLID = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
 
 
+@pytest.mark.parametrize("numbered", ["as opened", "zero"])
+def test_files_taken_into_a_held_directory_are_reported_by_name(monkeypatch, tmp_path, numbered):
+    """A directory held open is taken into whatever its descriptor's number -- 0, which
+    reads as false, included -- and what is reported in it is named by name alone."""
+    _worker_writing(monkeypatch, {"glb_path": ("model.glb", b"glb")})
+    into = tmp_path / "into"
+    into.mkdir()
+    held = os.open(into, os.O_RDONLY | os.O_DIRECTORY)
+    stdin = os.dup(0)
+    try:
+        if numbered == "zero":
+            os.dup2(held, 0)
+        res = measure_solids(
+            _ONE_SOLID, export_dir=0 if numbered == "zero" else held, config=_remote()
+        )
+    finally:
+        os.dup2(stdin, 0)
+        os.close(stdin)
+        os.close(held)
+
+    assert res.ok and res.glb_path == "model.glb"
+    assert {p.name: p.read_bytes() for p in into.iterdir()} == {"model.glb": b"glb"}
+
+
 def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tmp_path):
     levels = [{"level": n, "file": name} for n, name in enumerate(("model.glb", "lod1.glb"))]
     _worker_writing(monkeypatch, {}, reply={"levels": levels})
