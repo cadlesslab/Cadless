@@ -176,18 +176,25 @@ is what it gives up.
 (`volume`, `bbox`, `part_count`, `manifold`, `valid`, `min_wall_thickness`),
 the four artifact paths, and a `repair_context` the loop feeds back to the model.
 `error`, and each leaf's in `solids`, is cut where the result is made, whoever
-makes it: shortened past a bound, then each absolute path in it cut to its last
-part, since it reaches the person who asked; the first few paths cut are logged
-for whoever runs the server. `told` and `told_logged` in `cadless/server_paths.py`
-make that cut, and a failure's words go through one of them where they become a
-person's to read: a turn's and a generation's, streamed and stored; a tool's
-exception, which the model reads too; a forge candidate's; a critique's or a
-guide's that could not be made; the slicer's; and an import's, where the item it
-rebuilt would not load from where it was staged. A stored `error`, and the
-`error` of a failed tool's stored result, are cut again where a transcript or a
-version is served, so one kept before the cut existed is read without the
-server's directories; the rest of that result, and every other stored block's
-text, is served as kept.
+makes it: shortened past a bound, then each path in it that can be the server's
+cut to its last part, one written with escaped slashes too, and each key named
+as one -- one the server holds in an environment variable named as a
+credential, whatever its shape, one in a shape a provider's takes, whole or
+masked, a bearer token, a URL's password, and one a URL's query or fragment
+gives under a name a key usually goes by -- since it reaches the person who
+asked; the first few paths cut are logged for whoever runs the server, once its
+keys are named. `told` and
+`told_logged` in `cadless/server_paths.py` make that cut, and a failure's words
+go through one of them where they become a person's to read: a turn's and a
+generation's, streamed and stored; a tool's exception, which the model reads
+too; a forge candidate's; a critique's or a guide's that could not be made; the
+slicer's; and an import's, where the item it rebuilt would not load from where
+it was staged. A stored `error`, and the `error` of a failed tool's stored
+result, are cut again where a transcript or a version is served, so one kept
+before the cut existed is read without the server's directories. A build's
+result names the GLB it wrote by its file's name alone, to the model and where
+it is served; the rest of that result, and every other stored block's text, is
+served as kept.
 `valid` says whether every solid of the result would be read back to be measured
 again -- valid to the kernel's checker and enclosing a volume, the test
 `solid_bytes.decode` holds a solid to -- and is `None` where the result holds no
@@ -220,7 +227,9 @@ for itself.
 There are **two execution paths behind that one function**, selected by
 `config.worker_url`:
 
-- empty → run locally as `python -m cadless._worker_child` in a subprocess;
+- empty → run locally as `python -m cadless._worker_child` in a subprocess —
+  on Linux under `python -m cadless._held`, which stops what the build
+  started once it ends, within the limits [pipeline.md](../pipeline.md#execution) lists;
 - set → POST the job to `<worker_url>/run` and let the worker container run it;
   a `unix:<path>` address is reached over that socket.
 
@@ -290,7 +299,11 @@ the finer one. Asked of more than one part, or with no glb or no directory to
 write, the measurement is refused.
 The solid store holds a solid to `worker_measure_max_bytes` as it takes it,
 before copying it, so it keeps none it could not send to be measured again; its
-meshes are held to `worker_file_max_bytes`.
+meshes are held to `worker_file_max_bytes`. It sends the solid as read through
+the copy it holds, and has the meshes taken into a directory it holds open,
+given as `export_dir` by its descriptor -- the files are then reported by name
+alone -- so neither a directory above the copy nor the meshes' directory itself,
+swapped for a link, leads what is measured or what is written anywhere else.
 The solid store names each mesh of a solid by its key, a leaf's or a part's,
 its level, its linear deflection (relative to each edge's size) and angular
 deflection (in radians), and `exporters.mesher()`: the kernel parts of the
@@ -318,6 +331,31 @@ Like `measure_solids` it answers unavailable with no worker, and so does a
 worker of a release without the route. Both refuse a request larger than the
 worker reads (`solids_request_cap`) before sending it: sent, the worker would
 cut it off, which reads as no worker. What it reports of a leaf is cut short.
+
+```python
+named_toolchain(helpers, cfg=None) -> str
+```
+
+**The worker names the toolchain it builds on**, at `/toolchain`, building
+nothing: `toolchain_identity` of the helpers sent, refusing with 422 a helper it
+does not hold. A store set up for a worker keys every solid with it, where it is
+the API's own (below), and stores one only where the build that made it names
+the same toolchain: `/run`'s reply for a build, and each leaf of the `/items`
+report for a closure. Where the worker has no such route or names none,
+`named_toolchain` raises `ToolchainUnnamed` and nothing is keyed or stored, so a
+changed worker keeps the route, and both replies naming its toolchain.
+
+```python
+accepted_toolchain(named, helpers) -> str
+```
+
+**A worker's toolchain is taken only where it is the API's own.** The store
+keys, and an import keys a rebuilt step, with what the worker names only where
+it equals this process's `toolchain_identity` for the recipe's helpers;
+`accepted_toolchain` raises `ToolchainUnnamed`, naming the parts that differ,
+for any other. The form alone would let a worker of another tree, or one that
+lies, choose the key a solid is filed under, so the API and the worker are built
+from one tree for anything to be keyed.
 
 **The closed-recipe rules a leaf is held to.** The worker applies
 `validate_recipe` (`cadless/validation.py`) to the code a leaf's child runs, with
@@ -400,11 +438,18 @@ The first three rows hold for any new *field*, not only a new export kind. `asse
 Every route that persists a build reads its artifacts off the export directory
 rather than off the result. Three of them do it through
 `backend/artifact_io.copy_and_register`; re-running a version reads the same
-directory through `exporters.exported_parts` and does its own copy, because it
-writes only kinds that are not already recorded. So a new kind is picked up from
+directory through `exporters.exported_parts` and refiles each through
+`artifact_io.refile`, because it registers only kinds that are not already
+recorded. So a new kind is picked up from
 disk on all of them, and an artifact is no longer generated and then dropped at
 the process boundary when `ExecResult` is missing its field. Declare the field
 anyway: it is what a caller holding a result rather than a directory reads.
+A path a build reports is kept only where it names a file of the build's that
+passed the checks on its files, directly in its export directory, on either
+path; any other reads `None`.
+Both routes read each file through the held directory, as staging takes a
+worker's (`staging.copy_file`), so a link a build left is refused rather than
+filed as what it points at.
 
 A build with more than one solid writes one file per solid, named
 `model_p{i}.{kind}` instead of `model.{kind}`. `cadless/exporters.part_name`

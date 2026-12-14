@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -34,6 +35,7 @@ from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
 from cadless.solid_store import SolidRefused, SolidStore
+from cadless.staging import StagingRefused, hold, read_file
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,13 @@ _SET_APART_IN = "_staging"
 
 
 async def keep_solid(
-    tasks: SolidTasks, store: AnyStore, version_id: int, run_dir: Path, code: str | None
+    tasks: SolidTasks,
+    store: AnyStore,
+    version_id: int,
+    run_dir: Path,
+    code: str | None,
+    *,
+    built_on: str | None,
 ) -> None:
     """Set apart what the build in ``run_dir`` left for the store, and store it as ``version_id``'s root in a task.
 
@@ -56,7 +64,8 @@ async def keep_solid(
 
     ``code`` is what the version was built from, keyed with its params typed as
     their literals are written: a generated script declares no types, and runs
-    with what its literals say.
+    with what its literals say. ``built_on`` is the toolchain the build's reply
+    names, which the solid is stored only if it is keyed with.
 
     ``store`` is ``AnyStore`` because that is what the function accepts and what
     its own test hands it; a route hands it its scoped view, and the import check
@@ -74,10 +83,12 @@ async def keep_solid(
         logger.warning("version %d's solid could not be set apart: %s", version_id, failed)
         return
     if alone is not None:
-        tasks.start(_stored(store, version_id, alone, code))
+        tasks.start(_stored(store, version_id, alone, code, built_on))
 
 
-async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> str | None:
+async def _stored(
+    store: AnyStore, version_id: int, alone: Path, code: str, built_on: str | None
+) -> str | None:
     """Store the solid or solids set apart in ``alone`` as ``version_id``'s root; its key, or ``None``."""
     try:
         params = extract_params(code)
@@ -89,6 +100,7 @@ async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> s
                 recipe=code,
                 params=params,
                 types=literal_types(params),
+                built_on=built_on,
             )
         parts, sources = await asyncio.to_thread(_laid_out, alone)
         return await store.keep_version_tree(
@@ -99,6 +111,7 @@ async def _stored(store: AnyStore, version_id: int, alone: Path, code: str) -> s
             recipe=code,
             params=params,
             types=literal_types(params),
+            built_on=built_on,
         )
     except (ItemKeyError, SolidRefused, LookupError) as refused:
         # Quoted: a refusal can repeat what the worker said.
@@ -152,10 +165,16 @@ def _laid_out(alone: Path) -> tuple[list[dict], list[Path]]:
     or where the solids set apart are not each solid it places, once: a build
     stored with a part missing, or with one nothing places, is not the build.
     """
-    with (alone / KIT_FILE).open("rb") as fh:
-        data = fh.read(MAX_LAYOUT_BYTES + 1)
-    if len(data) > MAX_LAYOUT_BYTES:
-        raise SolidRefused(f"the build's layout is past {MAX_LAYOUT_BYTES} bytes")
+    # Read as a build's files are taken, since, set apart by name, it is still
+    # whatever the build left under that name.
+    try:
+        held = hold(alone)
+        try:
+            data = read_file(held, KIT_FILE, MAX_LAYOUT_BYTES)
+        finally:
+            os.close(held)
+    except StagingRefused as refused:
+        raise SolidRefused(f"the build's layout was refused: {refused}") from None
     try:
         sent = json.loads(data)
     except ValueError as error:

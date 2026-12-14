@@ -9,6 +9,7 @@ raising anything.
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,15 @@ from fastapi.testclient import TestClient
 
 import cadless.exporters
 from backend.app import create_app
-from backend.artifact_io import GUIDE_KIND, copy_and_register, exported_parts, guide_frames
+from backend.artifact_io import (
+    GUIDE_KIND,
+    copy_and_register,
+    exported_parts,
+    guide_frames,
+    refile,
+)
 from cadless.exporters import EXPORTERS
+from cadless.staging import StagingRefused
 from cadless.store import Store
 
 
@@ -207,3 +215,69 @@ def test_a_build_with_no_assembly_motion_registers_none(store, tmp_path):
     _, rows = _copy_in(store, src)
 
     assert [a for a in rows if a.kind == "assembly"] == []
+
+
+@pytest.mark.parametrize(
+    ("name", "points_at"),
+    # A part, and the motion, linked to a device that is no plain file either:
+    # neither is skipped, as though nothing were there, nor filed.
+    [("model.stl", "secret.txt"), ("assembly.json", "/dev/null")],
+)
+def test_a_link_where_a_build_s_file_should_be_is_not_filed_through(
+    store, tmp_path, name, points_at
+):
+    src = tmp_path / "staging"
+    src.mkdir()
+    (tmp_path / "secret.txt").write_text("not the build's")
+    (src / name).symlink_to(tmp_path / points_at)
+
+    async def _run() -> tuple[int, list]:
+        project = await store.create_project("P")
+        version = await store.add_version(project.id, "a shelf", "result=1", ok=True)
+        with pytest.raises(StagingRefused, match=rf"^{re.escape(name)} "):
+            await copy_and_register(store, version.id, src)
+        return version.id, await store.list_artifacts(version.id)
+
+    version_id, rows = asyncio.run(_run())
+
+    assert rows == []
+    assert not any(Path(store.version_artifact_dir(version_id)).iterdir())
+
+
+def test_a_rerun_s_file_is_refiled_in_place_of_the_earlier_one(tmp_path):
+    build, dest = tmp_path / "build", tmp_path / "dest"
+    build.mkdir()
+    dest.mkdir()
+    (dest / "model.stl").write_bytes(b"earlier")
+    (build / "model.stl").write_bytes(b"rebuilt")
+
+    assert refile(build / "model.stl", dest).read_bytes() == b"rebuilt"
+
+
+def test_a_rerun_s_link_is_not_refiled_through_and_the_earlier_file_stays(tmp_path):
+    build, dest = tmp_path / "build", tmp_path / "dest"
+    build.mkdir()
+    dest.mkdir()
+    (dest / "model.stl").write_bytes(b"earlier")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("not the build's")
+    (build / "model.stl").symlink_to(secret)
+
+    with pytest.raises(StagingRefused, match=r"^model\.stl "):
+        refile(build / "model.stl", dest)
+
+    assert [p.name for p in dest.iterdir()] == ["model.stl"]
+    assert (dest / "model.stl").read_bytes() == b"earlier"
+
+
+def test_only_the_writer_s_own_spelling_of_a_part_or_a_frame_is_filed(tmp_path):
+    # A leading zero, another script's digit or a trailing newline would read as
+    # a part the writer already wrote, or as one it never writes.
+    for name in ("model_p0.stl", "model_p1.stl", "model_p01.stl", "model_p\u0661.stl"):
+        (tmp_path / name).write_bytes(b"part")
+    (tmp_path / "model_p1\n.stl").write_bytes(b"part")
+    for name in ("guide_f0.png", "guide_f00.png", "guide_f1\n.png"):
+        (tmp_path / name).write_bytes(b"frame")
+
+    assert [p.name for p in exported_parts(tmp_path, "stl")] == ["model_p0.stl", "model_p1.stl"]
+    assert [p.name for p in guide_frames(tmp_path)] == ["guide_f0.png"]

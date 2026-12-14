@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import BinaryIO
 
 from cadless.artifact_kinds import (
     ASSEMBLY_FILES,
@@ -154,20 +155,23 @@ def check_held(held: int, names: Iterable[str], cap: int) -> int:
     return total
 
 
-def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
+def copy_file(held: int, name: str, dest: Path | int, cap: int) -> tuple[int, str]:
     """Copy ``name`` out of the held directory into ``dest``, checking it again once open.
 
-    Returns the size and the sha256 of the bytes written, which are what was read.
+    ``dest`` is a directory, or a descriptor of one held open, which the copy is
+    then made in. Returns the size and the sha256 of the bytes written, which are
+    what was read.
 
     Raises :class:`StagingRefused` where it has become a link or gone, is not a
     plain file with one link within ``cap`` once open, or grows past ``cap`` while
     it is read; nothing of it is left in ``dest`` then.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
-        target = dest / name
-        written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with _open_taken(held, name, cap) as reader:
+        at = dest if isinstance(dest, int) else None
+        target = name if at is not None else dest / name
+        written = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=at
+        )
         try:
             with open(written, "wb") as writer:
                 copied = 0
@@ -177,7 +181,8 @@ def copy_file(held: int, name: str, dest: Path, cap: int) -> tuple[int, str]:
                     writer.write(chunk)
                     digest.update(chunk)
         except BaseException:
-            target.unlink(missing_ok=True)
+            with suppress(FileNotFoundError):
+                os.unlink(target, dir_fd=at)
             raise
     return copied, digest.hexdigest()
 
@@ -187,9 +192,7 @@ def digest_file(held: int, name: str, cap: int) -> tuple[int, str]:
 
     Nothing is written. Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
+    with _open_taken(held, name, cap) as reader:
         size = 0
         digest = hashlib.sha256()
         for chunk in _chunks(reader, name, cap):
@@ -203,16 +206,44 @@ def read_file(held: int, name: str, cap: int) -> bytes:
 
     Raises :class:`StagingRefused` as :func:`copy_file` does.
     """
-    source = _open_taken(held, name)
-    with open(source, "rb") as reader:
-        _check(os.fstat(source), name, cap)
+    with _open_taken(held, name, cap) as reader:
         return b"".join(_chunks(reader, name, cap))
 
 
-def _open_taken(held: int, name: str) -> int:
-    """``name`` in the held directory, opened for reading without following a link."""
+def write_file(held: int, name: str, data: bytes) -> None:
+    """Write ``data`` into the held directory as ``name``, a file made new for it.
+
+    Made, never opened: whatever is at ``name`` already -- a link to anywhere, a
+    file -- is refused rather than written through or into. Nothing of it is left
+    where the write fails.
+
+    Raises :class:`StagingRefused` where ``name`` is there already, and ``OSError``
+    where it cannot be written.
+    """
     try:
-        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+        written = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=held
+        )
+    except FileExistsError:
+        raise StagingRefused(f"{name} is there already") from None
+    try:
+        with open(written, "wb") as writer:
+            writer.write(data)
+    except BaseException:
+        os.unlink(name, dir_fd=held)
+        raise
+
+
+def _open_taken(held: int, name: str, cap: int) -> BinaryIO:
+    """``name`` in the held directory, opened for reading without following a link, and
+    checked once open as a plain file with one link within ``cap``.
+
+    Checked before it is read through, and closed where it is refused: a directory
+    planted under the name opens as a file does, and would otherwise fail the reader's
+    own open, leaving the descriptor open with no one to close it.
+    """
+    try:
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
     except OSError as refused:
         # Not followed: a file swapped for a link since the first look is no
         # longer the build's to take, nor is one that has gone, nor one the
@@ -223,6 +254,12 @@ def _open_taken(held: int, name: str) -> int:
             raise StagingRefused(f"{name} was removed while it was taken") from None
         if refused.errno in (errno.EACCES, errno.EPERM):
             raise StagingRefused(f"{name} could not be read") from None
+        raise
+    try:
+        _check(os.fstat(source), name, cap)
+        return open(source, "rb")
+    except BaseException:
+        os.close(source)
         raise
 
 
@@ -238,7 +275,7 @@ def _chunks(reader, name: str, cap: int) -> Iterator[bytes]:
 
 def take_run(
     run_dir: Path,
-    dest: Path,
+    dest: Path | int,
     *,
     cap: int,
     max_files: int,
@@ -247,6 +284,11 @@ def take_run(
     leaves_only: bool = False,
 ) -> frozenset[str]:
     """Copy a build's files out of ``run_dir`` into ``dest``, and return their names.
+
+    ``dest`` is a directory, made where it is not there, or a descriptor of one
+    held open, which everything here is then done in: listed, cleared and written
+    through the descriptor, so the directory, or one above it, swapped for a link
+    leads nothing here anywhere else.
 
     Every other name a build writes is checked before anything is copied, so a
     refused run leaves ``dest`` as it was. Then the files an earlier build left in
@@ -286,38 +328,13 @@ def take_run(
     """
     held = hold(run_dir)
     try:
-        names, solid, leaves, part_solids, kit = [], False, [], [], False
-        # Counted as listed, so a directory of a million entries is refused
-        # without first being held whole.
-        with os.scandir(held) as entries:
-            for entry in entries:
-                if entry.name == SOLID_FILE:
-                    solid = not leaves_only
-                elif entry.name == KIT_FILE:
-                    kit = not leaves_only
-                elif leaf_number(entry.name) is not None:
-                    leaves.append(entry.name)
-                    if len(leaves) > MAX_PARTS:
-                        raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
-                elif part_solid_number(entry.name) is not None:
-                    if not leaves_only:
-                        part_solids.append(entry.name)
-                    if len(part_solids) > MAX_PARTS:
-                        raise StagingRefused(
-                            f"the build left part solids past the cap of {MAX_PARTS}"
-                        )
-                elif build_file(entry.name) and not leaves_only:
-                    names.append(entry.name)
-                    if len(names) > max_files:
-                        raise StagingRefused(f"the build left files past the cap of {max_files}")
-        names.sort()
-        total = check_held(held, names, cap)
-        if total > max_bytes:
-            raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
-        dest.mkdir(parents=True, exist_ok=True)
+        names, solid, leaves, part_solids, kit = _listed(held, max_files, leaves_only)
+        _check_files(held, names, cap, max_bytes)
+        if not isinstance(dest, int):
+            dest.mkdir(parents=True, exist_ok=True)
         for earlier in os.listdir(dest):
             if earlier_leaf(earlier) if leaves_only else _earlier_build_file(earlier):
-                (dest / earlier).unlink()
+                _unlink(dest, earlier)
         copied, kept = 0, []
         try:
             for name in names:
@@ -346,15 +363,84 @@ def take_run(
                 logger.info("the build's part solids were left in staging: not a whole set")
         except BaseException:
             for name in kept:
-                (dest / name).unlink(missing_ok=True)
+                _unlink(dest, name, missing_ok=True)
             raise
     finally:
         os.close(held)
     return frozenset(kept)
 
 
+def check_run(directory: Path, *, cap: int, max_files: int, max_bytes: int) -> list[str]:
+    """Refuse what a build left in ``directory`` where :func:`take_run` would refuse
+    it before copying anything, and return the names of the build's files those
+    checks passed.
+
+    For a build that wrote straight into the directory its files are filed from,
+    with no staging between: held to the checks a build's files are taken by, so
+    it is refused in the same words whichever way it ran. Nothing is copied or
+    removed. Raises :class:`StagingRefused` as :func:`take_run` does.
+    """
+    held = hold(directory)
+    try:
+        names = _listed(held, max_files, leaves_only=False)[0]
+        _check_files(held, names, cap, max_bytes)
+    finally:
+        os.close(held)
+    return names
+
+
+def _listed(
+    held: int, max_files: int, leaves_only: bool
+) -> tuple[list[str], bool, list[str], list[str], bool]:
+    """The held directory's names a build writes, sorted, and whether it left a solid,
+    its leaves, its part solids and whether it left a layout, as :func:`take_run`
+    takes them."""
+    names, solid, leaves, part_solids, kit = [], False, [], [], False
+    # Counted as listed, so a directory of a million entries is refused
+    # without first being held whole.
+    with os.scandir(held) as entries:
+        for entry in entries:
+            if entry.name == SOLID_FILE:
+                solid = not leaves_only
+            elif entry.name == KIT_FILE:
+                kit = not leaves_only
+            elif leaf_number(entry.name) is not None:
+                leaves.append(entry.name)
+                if len(leaves) > MAX_PARTS:
+                    raise StagingRefused(f"the build left leaves past the cap of {MAX_PARTS}")
+            elif part_solid_number(entry.name) is not None:
+                if not leaves_only:
+                    part_solids.append(entry.name)
+                if len(part_solids) > MAX_PARTS:
+                    raise StagingRefused(f"the build left part solids past the cap of {MAX_PARTS}")
+            elif build_file(entry.name) and not leaves_only:
+                names.append(entry.name)
+                if len(names) > max_files:
+                    raise StagingRefused(f"the build left files past the cap of {max_files}")
+    names.sort()
+    return names, solid, leaves, part_solids, kit
+
+
+def _check_files(held: int, names: list[str], cap: int, max_bytes: int) -> None:
+    total = check_held(held, names, cap)
+    if total > max_bytes:
+        raise StagingRefused(f"the build left {total} bytes, past the cap of {max_bytes}")
+
+
+def _unlink(dest: Path | int, name: str, *, missing_ok: bool = False) -> None:
+    """Remove ``name`` from ``dest``, a directory or a descriptor of one held open."""
+    try:
+        if isinstance(dest, int):
+            os.unlink(name, dir_fd=dest)
+        else:
+            (dest / name).unlink()
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+
+
 def _take_all_or_none(
-    held: int, names: list[tuple[str, int]], dest: Path, room: int, kept: list[str]
+    held: int, names: list[tuple[str, int]], dest: Path | int, room: int, kept: list[str]
 ) -> int:
     """Copy every one of ``names`` into ``dest``, adding each to ``kept``, or none; return the bytes.
 
@@ -369,7 +455,7 @@ def _take_all_or_none(
         if size is None:
             # Kept as each is taken, so a raise between them still has them removed.
             for taken, _ in names[:place]:
-                (dest / taken).unlink(missing_ok=True)
+                _unlink(dest, taken, missing_ok=True)
                 kept.remove(taken)
             return 0
         copied += size
@@ -377,7 +463,7 @@ def _take_all_or_none(
     return copied
 
 
-def _take_if_it_fits(held: int, name: str, dest: Path, room: int) -> int | None:
+def _take_if_it_fits(held: int, name: str, dest: Path | int, room: int) -> int | None:
     """Copy ``name`` into ``dest`` where it is within ``room`` and return its size; say why where it is left."""
     try:
         check_held(held, [name], room)

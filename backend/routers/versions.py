@@ -533,8 +533,7 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                     continue
                 # Refreshed in place, as before -- re-running is for getting the
                 # files rebuilt, not only for filling in a kind that was missing.
-                target = dest / paths[0].name
-                shutil.copy(paths[0], target)
+                target = await run_in_threadpool(artifact_io.refile, paths[0], dest)
                 if kind not in existing:
                     await store.add_artifact(version_id, kind, str(target))
             written = {kind: str(dest / paths[0].name) for kind, paths in rebuilt.items() if paths}
@@ -636,7 +635,12 @@ async def reparametrize_version(
             await artifact_io.copy_and_register(store, new_version.id, staging)
             await store.set_current_version(version.project_id, new_version.id)
             await keep_solid(
-                request.app.state.solid_tasks, store, new_version.id, staging, new_code
+                request.app.state.solid_tasks,
+                store,
+                new_version.id,
+                staging,
+                new_code,
+                built_on=rb.result.toolchain,
             )
     finally:
         shutil.rmtree(staging, ignore_errors=True)

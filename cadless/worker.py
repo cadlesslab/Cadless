@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from cadless import _held, reaper
 from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL, _processors
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
@@ -38,12 +39,13 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
-from cadless.item_key import is_toolchain
+from cadless.item_key import helpers_called, is_toolchain, toolchain_identity
 from cadless.print_fit import _dimensions, _finite
 from cadless.server_paths import TOLD_MOST, told, told_logged
 from cadless.staging import (
     StagingRefused,
     build_files_in,
+    check_run,
     hold,
     open_run,
     read_file,
@@ -78,8 +80,9 @@ class ExecResult:
     timed_out: bool = False
     # No result came back, for a reason that is not the script's: no worker slot
     # came free in time, the worker could not be reached, a gateway answered in
-    # its place, or what came back was not a result. Changing the code cannot
-    # help, so it is never repaired.
+    # its place, what came back was not a result, or, run locally, its holder
+    # could hold or start nothing. Changing the code cannot help, so it is
+    # never repaired.
     unavailable: bool = False
     # Set with ``unavailable`` where the build waited all it may for a worker
     # busy with other builds: no slot came free, or the worker kept answering
@@ -124,7 +127,7 @@ class ExecResult:
     # "volume", "bbox", "error"}`` -- ``hit`` where the store already held
     # it, so nothing ran for it, the volume and box as the store measured it,
     # and why it was not built or not stored. From the worker, only the key,
-    # the hit and the error are read.
+    # the hit, the error and the toolchain a leaf was built on are read.
     solids: list[dict] | None = None
     # A closure's build only: per placed part, in part order, ``{"index",
     # "name", "path", "solid", "pose"}``, its leaf by key and where it is
@@ -278,11 +281,14 @@ _KEY = re.compile(r"[0-9a-f]{64}")
 
 
 def _leaves_reported(value: object) -> list[dict] | None:
-    """The leaves a closure's build reports, each ``{"key", "hit", "error"}``, or ``None``.
+    """The leaves a closure's build reports, each ``{"key", "hit", "error", "toolchain"}``,
+    or ``None``.
 
     ``None`` for the whole list where any entry is not one: an entry read as
     something else would put a leaf's outcome under another's key. What it
-    says of a leaf is cut short.
+    says of a leaf is cut short. A toolchain not in the form the key library
+    writes is read as none named, as a worker of an earlier release names none:
+    that leaf is then not stored, rather than the whole report lost.
     """
     if not isinstance(value, list) or not 0 < len(value) <= MAX_PARTS:
         return None
@@ -295,8 +301,14 @@ def _leaves_reported(value: object) -> list[dict] | None:
             return None
         if error is not None and _text(error) is None:
             return None
+        named = entry.get("toolchain")
         read.append(
-            {"key": key, "hit": hit, "error": None if error is None else error[:_SAID_OF_A_LEAF]}
+            {
+                "key": key,
+                "hit": hit,
+                "error": None if error is None else error[:_SAID_OF_A_LEAF],
+                "toolchain": named if is_toolchain(named) else None,
+            }
         )
     return read
 
@@ -534,6 +546,10 @@ def run_code(
             # What the child wrote there could not be told from what it did
             # not, so none of it could be removed were the build to fail.
             return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
+        # Resolved before the child runs, as a caller may name the directory
+        # through a link: a link put in its place while the build runs is then
+        # met, and refused, rather than followed.
+        real = Path(os.path.realpath(export_dir)) if export_dir else None
         ran = _run_child(
             [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
             wall=wall,
@@ -542,15 +558,49 @@ def run_code(
             tmp=tmp,
             config=cfg,
         )
+        if ran.ok:
+            ran = _held_as_taken(ran, export_dir, real, cfg)
         if not ran.ok:
             remove_written_since(export_dir, before)
         return _held_to_its_order(ran, check)
 
 
+def _held_as_taken(
+    result: ExecResult, export_dir: str | None, real: Path | None, cfg: Settings
+) -> ExecResult:
+    """``result`` as :func:`_taken` would hand on a delegated build's, of a build that
+    ran in this process into ``export_dir``, which resolves to ``real``.
+
+    Run in this process -- the API's with no worker, or a worker's own -- the build
+    writes straight into the directory its files are filed from, with no staging
+    between to refuse what it left: held to the checks staging makes of a
+    delegated build's files, it fails here, in the same words, and its files are
+    removed. A reported path is kept only where it names one of the files those
+    checks passed, directly in the export directory as the caller named it or as
+    it resolves; every other path is dropped, a run with no directory keeping
+    none, since whatever it names is not the build's to hand on.
+    """
+    if real is None:
+        return replace(result, **dict.fromkeys(_FILE_FIELDS))
+    try:
+        names = set(check_run(real, **_run_caps(cfg)))
+    except StagingRefused as refused:
+        return ExecResult(ok=False, error=f"the build's files were refused: {refused}")
+    named = {Path(export_dir), real}
+
+    def kept(reported: str | None) -> str | None:
+        if reported is None:
+            return None
+        path = Path(reported)
+        return reported if path.parent in named and path.name in names else None
+
+    return replace(result, **{field: kept(getattr(result, field)) for field in _FILE_FIELDS})
+
+
 def measure_solids(
     kit: dict,
     *,
-    export_dir: str | None = None,
+    export_dir: str | int | None = None,
     scale: float = 1.0,
     check: CheckRequest | dict | None = None,
     kinds: list[str] | tuple[str, ...] | None = None,
@@ -563,7 +613,9 @@ def measure_solids(
     each solid once, and per part its name, groups, colour and where it places
     its solid. The worker puts the parts together again as the build had them,
     measures them as a build's are measured and writes their files from the same
-    solids; the files are taken into ``export_dir`` as a build's are.
+    solids; the files are taken into ``export_dir`` as a build's are: a
+    directory, or a descriptor of one held open, which the files reported are
+    then named in by their names alone.
 
     ``scale`` is the factor the engine built those solids at, from its own
     record of the build -- never from what a package says of itself. What the
@@ -611,6 +663,129 @@ def measure_solids(
     )
     # A measurement not asked for its levels has none, whatever its reply says.
     return result if levels else replace(result, levels=None)
+
+
+def built_on(code: str, named: dict[frozenset[str], str] | None = None) -> str | None:
+    """The toolchain this process builds ``code`` on, as a leaf key names it, for a
+    build reply to name.
+
+    Named where the build ran, rather than by whoever keys it: the two agree only
+    where both are built from one tree. ``None``, said on stderr, where it cannot
+    be named: the build stands. ``named``, where given, holds the toolchain already
+    named for each set of helpers, and one named for a set it lacks is kept in it:
+    naming one hashes the engine's files, and a closure names each leaf it built.
+    """
+    try:
+        helpers = helpers_called(code)
+        toolchain = named.get(helpers) if named is not None else None
+        if toolchain is None:
+            toolchain = toolchain_identity(helpers)
+    # Any failure, not only the key library's refusal of its own install:
+    # reading that install's metadata can fail in ways the library does not
+    # name, and a build that finished is not lost to its name.
+    except Exception as exc:  # noqa: BLE001 - the build stands, unkeyed
+        print(
+            f"cadless worker: cannot name the toolchain a build ran on: {exc!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if named is not None:
+        named[helpers] = toolchain
+    return toolchain
+
+
+class ToolchainUnnamed(RuntimeError):
+    """The worker named no toolchain to key with: none, or another than this process's own."""
+
+
+#: How long the worker is given to name its toolchain: it hashes the engine's
+#: files, and builds nothing.
+_TOOLCHAIN_SECS = 30.0
+
+#: The most of the worker's answer read for its toolchain: an answer past it
+#: names none.
+_TOOLCHAIN_REPLY_MAX = 4 * 1024
+
+#: The most of why the worker could not be asked that is told: it can carry
+#: what the worker said, which is as long as the worker chose.
+_UNNAMED_SAID = 200
+
+
+def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str:
+    """The toolchain the worker builds a recipe calling ``helpers`` on, as a leaf key
+    names it.
+
+    The worker's word as it is, which a caller keying with it holds to its own
+    (:func:`accepted_toolchain`): asking still catches a worker of another tree, or
+    one that cannot build the helpers, before anything is built. Raises
+    :class:`ToolchainUnnamed` where the worker cannot be reached, is of a release
+    with no such question, refuses the helpers, or answers with no toolchain.
+
+    Sent outside the slot a build holds (:func:`_delegate`), so a store does not
+    wait behind a build. Over a socket, something a build left at its path can
+    answer then; whatever it names, a solid is stored only where the reply of the
+    build that made it names the same toolchain.
+    """
+    cfg = cfg or settings
+    deadline = time.monotonic() + _TOOLCHAIN_SECS
+    cutoffs: list[threading.Timer] = []
+    try:
+        # Over a socket the host is a placeholder the request needs, never looked up.
+        base = "http://worker" if cfg.worker_url.startswith(_SOCKET) else cfg.worker_url.rstrip("/")
+        req = urllib.request.Request(
+            base + "/toolchain",
+            data=json.dumps({"helpers": sorted(helpers)}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _send(req, cfg, _TOOLCHAIN_SECS, deadline, cutoffs) as resp:
+            reply = json.loads(_read_bounded(resp, deadline, _TOOLCHAIN_REPLY_MAX).decode())
+    # Only the status: the reason that comes with it is the worker's to write.
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolchainUnnamed(
+                "the worker is of a release that cannot do this: HTTP 404"
+            ) from None
+        raise ToolchainUnnamed(f"the worker did not name its toolchain: HTTP {exc.code}") from None
+    except Exception as exc:  # noqa: BLE001 - any failure to ask is the worker naming none
+        said = repr(exc)[:_UNNAMED_SAID]
+        raise ToolchainUnnamed(f"the worker did not name its toolchain: {said}") from None
+    finally:
+        for cutoff in cutoffs:
+            cutoff.cancel()
+    named = reply.get("toolchain") if isinstance(reply, dict) else None
+    if not is_toolchain(named):
+        raise ToolchainUnnamed("the worker's answer names no toolchain")
+    return named
+
+
+def accepted_toolchain(named: str, helpers: frozenset[str]) -> str:
+    """``named``, a toolchain a worker names for a recipe calling ``helpers``, where it
+    is the one this process builds that recipe on.
+
+    The worker's word alone would let a worker of another tree, or one that lies,
+    choose the key a solid or a step is filed under: the form the key library
+    checks bounds only how a toolchain is written. This process's own toolchain is
+    the one thing here a worker cannot choose. Raises :class:`ToolchainUnnamed`,
+    naming the parts that differ, where ``named`` is any other, and ``ItemKeyError``
+    where this process cannot name its own.
+    """
+    own = toolchain_identity(helpers)
+    if named == own:
+        return named
+    # Only this process's own part names are told, so nothing the worker chose
+    # is repeated; one written with other parts than these differs in its form.
+    theirs = dict(part.partition("=")[::2] for part in named.split(";"))
+    differ = [
+        name
+        for name, value in (part.partition("=")[::2] for part in own.split(";"))
+        if theirs.get(name) != value
+    ] or ["its form"]
+    raise ToolchainUnnamed(
+        "the worker builds on another toolchain than this API's: "
+        f"{', '.join(differ)} {'differs' if len(differ) == 1 else 'differ'}"
+    )
 
 
 def run_items(
@@ -760,10 +935,11 @@ def build_items_locally(
         len(solid["brep"]) * 3 // 4 for solid in build["solids"] if solid.get("recipe") is None
     )
     sent, reported, built, ran_out = [], [], {}, False
+    named: dict[frozenset[str], str] = {}
     for n, solid in enumerate(build["solids"]):
         if solid.get("recipe") is None:
             sent.append(solid["brep"])
-            reported.append({"key": solid["key"], "hit": True, "error": None})
+            reported.append({"key": solid["key"], "hit": True, "error": None, "toolchain": None})
             continue
         left = deadline - time.monotonic()
         if left <= 0:
@@ -787,6 +963,7 @@ def build_items_locally(
                 "key": solid["key"],
                 "hit": False,
                 "error": None if isinstance(made, bytes) else made[:_SAID_OF_A_LEAF],
+                "toolchain": built_on(solid["recipe"], named) if isinstance(made, bytes) else None,
             }
         )
     failed = [entry for entry in reported if entry["error"] is not None]
@@ -901,6 +1078,18 @@ def _build_leaf(
             return f"its solid cannot be sent with the closure: {refused}", False
 
 
+#: Whether a build's child runs held by :mod:`cadless._held`, which stops all it
+#: starts: Linux's, where a process can hold what its descendants orphan.
+_HOLDS = sys.platform == "linux"
+
+#: How long past a build's clock the holder is given to end: its own clock ends
+#: the build, stopping what it started takes up to the reaper's grace, and the
+#: rest is for its own start and the child's kill on a loaded host. Past this
+#: the holder is taken to be stuck and is killed, which is what a clock of the
+#: child's own would do to the child.
+_HELD_SLACK_SECS = reaper.GRACE + 20.0
+
+
 def _run_child(
     args: list[str],
     *,
@@ -942,6 +1131,16 @@ def _run_child(
     # that fits it exactly.
     file_bytes = None if config is None else config.worker_file_max_bytes + 1
     preexec = _limit_resources(cpu, file_bytes) if os.name == "posix" else None
+    timeout = wall
+    if _HOLDS:
+        # Run through a process that holds what the build starts and keeps its
+        # clock, since a kill from here would end that process and leave what
+        # the build detached running. This clock is only for one that cannot.
+        cmd = [sys.executable, "-m", "cadless._held", str(wall), *cmd]
+        timeout = wall + _HELD_SLACK_SECS
+    ran_out = ExecResult(
+        ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
+    )
     try:
         proc = subprocess.run(
             cmd,
@@ -950,13 +1149,26 @@ def _run_child(
             # The kernel's own C code writes to these pipes too, past Python's
             # encoding, so a byte that is not UTF-8 is replaced rather than raised.
             errors="replace",
-            timeout=wall,
+            timeout=timeout,
             preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
             env=_child_environment(None if config is None else config.worker_run_max_bytes),
         )
     except subprocess.TimeoutExpired:
+        return ran_out
+    if _HOLDS and proc.returncode == _held.RAN_OUT:
+        return ran_out
+    if _HOLDS and proc.returncode in (_held.SHORT, _held.UNHELD):
+        # Its reason goes to the log alone: it can name this host's paths.
+        logger.warning("a build's holder ended with %d: %s", proc.returncode, proc.stderr[-500:])
+        if proc.returncode == _held.UNHELD:
+            # Nothing was started, and no script could change that.
+            return ExecResult(
+                ok=False,
+                unavailable=True,
+                error="a build could not be started under its holder on this host",
+            )
         return ExecResult(
-            ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
+            ok=False, error="what the build started could not all be held to it and stopped"
         )
 
     payload = _parse_payload(proc.stdout)
@@ -1097,7 +1309,7 @@ def _asked_of(body: dict, check: CheckRequest | None, kinds: tuple[str, ...] | N
 
 
 def _delegate(
-    route: str, body: dict, export_dir: str | None, cfg: Settings, wall: float
+    route: str, body: dict, export_dir: str | int | None, cfg: Settings, wall: float
 ) -> ExecResult:
     """Hand the job at ``route`` to the worker once one of its slots is free, and the worker with it.
 
@@ -1151,7 +1363,7 @@ class _Busy(Exception):
 def _run_remote(
     route: str,
     body: dict,
-    export_dir: str | None,
+    export_dir: str | int | None,
     cfg: Settings,
     wall: float,
     *,
@@ -1176,7 +1388,8 @@ def _run_remote(
     clock take past the cap.
     """
     run_dir = None
-    if export_dir:
+    # A descriptor asks for files whatever its number; a path, where it names one.
+    if isinstance(export_dir, int) or export_dir:
         try:
             run_dir = open_run(cfg.worker_staging_root)
         except OSError as exc:
@@ -1485,8 +1698,17 @@ _FILE_FIELDS = tuple(field.name for field in fields(ExecResult) if field.name.en
 _MOST_FILES = MAX_PARTS * len(PART_KINDS) + len(ASSEMBLY_FILES)
 
 
+def _run_caps(cfg: Settings) -> dict[str, int]:
+    """The caps a build's files are held to, one set for both ways a build runs."""
+    return {
+        "cap": cfg.worker_file_max_bytes,
+        "max_files": _MOST_FILES,
+        "max_bytes": cfg.worker_run_max_bytes,
+    }
+
+
 def _taken(
-    result: ExecResult, run_dir: Path | None, export_dir: str | None, cfg: Settings
+    result: ExecResult, run_dir: Path | None, export_dir: str | int | None, cfg: Settings
 ) -> ExecResult:
     """``result`` with the build's files taken out of staging and its paths moved onto them.
 
@@ -1494,18 +1716,18 @@ def _taken(
     directory that was taken; it then names the copy. Every other path is
     dropped, a run with no directory keeping none, since whatever it names was
     not copied and is not the api's to read. A build that failed has only a
-    closure's leaves taken.
+    closure's leaves taken. Taken into a descriptor of a directory held open, a
+    copy is named by its name alone: the descriptor is the directory's only name
+    here that cannot have been swapped for another.
     """
     if run_dir is None:
         return replace(result, **dict.fromkeys(_FILE_FIELDS))
-    dest = Path(export_dir)
+    dest = export_dir if isinstance(export_dir, int) else Path(export_dir)
     try:
         taken = take_run(
             run_dir,
             dest,
-            cap=cfg.worker_file_max_bytes,
-            max_files=_MOST_FILES,
-            max_bytes=cfg.worker_run_max_bytes,
+            **_run_caps(cfg),
             leaves_only=not result.ok,
             # A solid past this is one the store refuses to measure.
             solid_cap=cfg.worker_measure_max_bytes,
@@ -1523,7 +1745,9 @@ def _taken(
         if reported is None:
             return None
         path = Path(reported)
-        return str(dest / path.name) if path.parent == run_dir and path.name in taken else None
+        if path.parent != run_dir or path.name not in taken:
+            return None
+        return path.name if isinstance(dest, int) else str(dest / path.name)
 
     return replace(result, **{field: moved(getattr(result, field)) for field in _FILE_FIELDS})
 

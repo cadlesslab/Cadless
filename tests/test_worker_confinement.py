@@ -18,9 +18,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import worker.service as service
+from cadless import reaper
 from cadless.staging import open_run
 from cadless.worker import ExecResult
-from worker import reaper
 
 #: The real one, before the fixture below stands in for it in every test.
 _END_THIS_PROCESS = service._end_this_process
@@ -807,7 +807,7 @@ import uvicorn
 
 import worker.service as service
 from cadless.worker import ExecResult
-from worker import reaper
+from cadless import reaper
 
 path, case = sys.argv[1], sys.argv[2]
 reaper.take_charge = lambda: None

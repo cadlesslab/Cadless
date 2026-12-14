@@ -35,7 +35,7 @@ class _Once:
 @pytest.fixture(autouse=True)
 def unreaped(monkeypatch):
     """The worker's reaper stood in for: no test here is about it, and it is Linux's alone."""
-    from worker import reaper
+    from cadless import reaper
 
     monkeypatch.setattr(reaper, "take_charge", lambda: None)
     monkeypatch.setattr(reaper, "running", frozenset)
@@ -611,7 +611,8 @@ def test_the_leaves_a_closure_s_worker_reports_are_read_whether_it_built_or_not(
 
     res = _closure(tmp_path)
 
-    assert res.solids == leaves
+    # A worker of an earlier release names no toolchain for a leaf it built.
+    assert res.solids == [{**leaf, "toolchain": None} for leaf in leaves]
 
 
 def test_a_failed_build_s_files_are_not_taken_and_the_run_directory_is_left(monkeypatch, tmp_path):
@@ -896,7 +897,7 @@ def test_worker_service_names_no_toolchain_for_a_build_that_failed(monkeypatch):
     from cadless.worker import ExecResult
 
     monkeypatch.setattr(service, "run_code", lambda code, **kw: ExecResult(ok=False, error="no"))
-    monkeypatch.setattr(service, "toolchain_identity", lambda helpers=(): NAMED)
+    monkeypatch.setattr(worker, "toolchain_identity", lambda helpers=(): NAMED)
     with TestClient(service.app) as c:
         r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
 
@@ -916,7 +917,7 @@ def test_worker_service_keeps_a_build_whose_toolchain_it_cannot_name(monkeypatch
     monkeypatch.setattr(
         service, "run_code", lambda code, **kw: ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1))
     )
-    monkeypatch.setattr(service, "toolchain_identity", unnamed)
+    monkeypatch.setattr(worker, "toolchain_identity", unnamed)
     with TestClient(service.app) as c:
         r = c.post("/run", json={"code": "result = Box(1, 1, 1)\n"})
 
@@ -1693,6 +1694,30 @@ def test_a_stored_solid_s_levels_are_asked_for_and_taken_out_of_staging(monkeypa
 
 
 _ONE_SOLID = {"name": "", "solids": [b"brep"], "parts": [{"name": "a", "solid": 0}]}
+
+
+@pytest.mark.parametrize("numbered", ["as opened", "zero"])
+def test_files_taken_into_a_held_directory_are_reported_by_name(monkeypatch, tmp_path, numbered):
+    """A directory held open is taken into whatever its descriptor's number -- 0, which
+    reads as false, included -- and what is reported in it is named by name alone."""
+    _worker_writing(monkeypatch, {"glb_path": ("model.glb", b"glb")})
+    into = tmp_path / "into"
+    into.mkdir()
+    held = os.open(into, os.O_RDONLY | os.O_DIRECTORY)
+    stdin = os.dup(0)
+    try:
+        if numbered == "zero":
+            os.dup2(held, 0)
+        res = measure_solids(
+            _ONE_SOLID, export_dir=0 if numbered == "zero" else held, config=_remote()
+        )
+    finally:
+        os.dup2(stdin, 0)
+        os.close(stdin)
+        os.close(held)
+
+    assert res.ok and res.glb_path == "model.glb"
+    assert {p.name: p.read_bytes() for p in into.iterdir()} == {"model.glb": b"glb"}
 
 
 def test_the_levels_a_worker_wrote_are_read_by_the_names_it_gave(monkeypatch, tmp_path):

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from cadless import pipeline
 from cadless.assembly_guide import STEP_FRAME_MIN_PARTS
 from cadless.config import Settings
 from cadless.pipeline import Pipeline
@@ -131,20 +132,36 @@ def test_frames_that_cannot_be_written_cost_the_pictures_and_not_the_steps(tmp_p
     for frame in tmp_path.glob("guide_f*.png"):
         frame.unlink()
 
-    real, calls = Path.write_bytes, {"n": 0}
+    real, calls = pipeline.write_file, {"n": 0}
 
-    def flaky(self, data):
+    def flaky(held, name, data):
         calls["n"] += 1
         if calls["n"] > 1:
             raise OSError("no space left on device")
-        return real(self, data)
+        return real(held, name, data)
 
-    monkeypatch.setattr(Path, "write_bytes", flaky)
+    monkeypatch.setattr(pipeline, "write_file", flaky)
 
     assert Pipeline._draw_guide(str(tmp_path), order, releases) == 0
     assert calls["n"] == 2  # one written, the next refused
     monkeypatch.undo()
     assert list(tmp_path.glob("guide_f*.png")) == []
+
+
+def test_frames_are_not_written_through_a_link_left_in_their_place(tmp_path):
+    export = tmp_path / "export"
+    first = _build(2, export)
+    assert first.guide is not None
+    order, releases = first.assembly["order"], first.assembly["releases"]
+    target = tmp_path / "not-the-build-s.png"
+    target.write_bytes(b"untouched")
+    for frame in export.glob("guide_f*.png"):
+        frame.unlink()
+    (export / "guide_f0.png").symlink_to(target)
+
+    Pipeline._draw_guide(str(export), order, releases)
+
+    assert target.read_bytes() == b"untouched"
 
 
 def test_a_single_part_build_writes_no_guide_and_no_drawings(tmp_path):

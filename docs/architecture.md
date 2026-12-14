@@ -406,8 +406,7 @@ catalog content read-only.
 - **DO** validate untrusted model or package source at its ingress, where the
   reasons reach whoever can act on them, and run scripts through `run_code`,
   whose child runs them with `script_runtime.run_script`. **DON'T** `exec` a
-  script anywhere else, or call build123d or the worker child directly from an
-  HTTP handler.
+  script elsewhere, or call build123d or the worker child directly from a router.
 - **DO** keep HTTP validation and transport in `backend/` and geometry logic in
   `cadless/`. **DON'T** move reusable engine behavior into a router.
 - **DO** persist source alongside geometry. **DON'T** treat a baked mesh as the
@@ -436,9 +435,9 @@ catalog content read-only.
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build
   writes, only plain files with one link, and within the caps on one file and on
-  a run; anything else fails the build, and a path the reply names that was not
-  taken is dropped. On either path a failed build leaves only a closure's
-  leaves. The catalog mount is separate and read-only at runtime.
+  a run; anything else fails the build, in-process too, and a path the reply
+  names not taken is dropped. On either path a failed build leaves only a
+  closure's leaves. The catalog mount is separate and read-only at runtime.
 - The worker service runs one build at a time and, as a child subreaper, kills
   every process a build started before it answers, so nothing a build left
   running writes staging after its files are taken. Runs are kept apart by that
@@ -450,19 +449,20 @@ catalog content read-only.
   `unix:<path>` address. The worker image still listens on port 9000 by default,
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
-- The worker also takes `POST /measure` and `POST /items`, sent by
-  `measure_solids` (ADR-0011 rule 3) and `cadless/closure.py`. A kit
-  (`cadless.solid_bytes`: each solid once as OCCT binary BREP, each part's groups,
-  colour and placement) is put together, measured and exported by the build child
-  running no code, under a memory limit of its own and behind `/run`'s guards; a
-  body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused, read no further. A
-  closure's leaf the store lacks is sent as a recipe, gated by `validate_recipe`,
-  built alone one child at a time on the closure's clock, and handed back through
-  staging as `leaf_<n>.brep`. A worker's 404 for either reads as no worker.
+- The worker also takes `POST /measure`, `/items` and `/toolchain`, sent by
+  `measure_solids` (ADR-0011 rule 3), `cadless/closure.py` and the solid store.
+  A kit (`cadless.solid_bytes`) is put together, measured and exported by the
+  build child running no code, under its own memory limit and `/run`'s guards; a
+  body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused unparsed. A closure's
+  leaf the store lacks goes as a recipe, gated by `validate_recipe`, built one
+  child at a time on the closure's clock, and comes back through staging as
+  `leaf_<n>.brep`. `/toolchain` names the toolchain a solid is keyed with where
+  it is the API's own, and its build must name. Their 404 reads as no worker.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
   it holds no part of ADR-0011 rule 1, and a package import refuses to run there.
+  On Linux a holder (`cadless/_held.py`) stops what the child starts, within limits.
 - `CADLESS_WORKER_MAX_BUILDS` caps how many builds each API process hands that
   worker at once (one unless set, `0` for no cap). A `unix:` address is held to
   one whatever it says, in the one API process compose runs, and a second longer
