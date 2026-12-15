@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.2.3](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.2...backend-v2.2.3) (2026-12-15)
+
+
+### Fixes
+
+* rerun a marked version at its item's unit only for its item's code ([#195](https://github.com/cadlesslab/Cadless/issues/195)) ([9fac907](https://github.com/cadlesslab/Cadless/commit/9fac9078fe9df0197d79be2d55b0bab535ef1033))
+* rerun a version at the scale its code was built at, where told ([#183](https://github.com/cadlesslab/Cadless/issues/183)) ([97803e2](https://github.com/cadlesslab/Cadless/commit/97803e295a30afb44671f684d9dcafd31c640e2e))
+* write the engine's own stored files without following a link ([#196](https://github.com/cadlesslab/Cadless/issues/196)) ([e4cce72](https://github.com/cadlesslab/Cadless/commit/e4cce72a8159ee4aff9b8f281452655fdad2b824))
+
 ## [2.2.2](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.1...backend-v2.2.2) (2026-12-14)
 
 
