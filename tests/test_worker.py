@@ -2832,7 +2832,7 @@ def test_a_path_a_local_build_reports_is_dropped_unless_it_names_a_file_it_left_
     assert (res.stl_path, res.glb_path) == (str(export / "model.stl"), None)
 
 
-def test_a_path_is_kept_whether_it_names_the_directory_as_named_or_as_it_resolves(
+def test_a_path_reported_under_the_resolved_directory_is_kept_under_the_directory_as_named(
     tmp_path, monkeypatch
 ):
     real = tmp_path / "real"
@@ -2848,7 +2848,7 @@ def test_a_path_is_kept_whether_it_names_the_directory_as_named_or_as_it_resolve
 
     res = run_code("result = 1", export_dir=str(named), config=Settings(worker_url=""))
 
-    assert (res.stl_path, res.glb_path) == (str(named / "model.stl"), str(real / "model.glb"))
+    assert (res.stl_path, res.glb_path) == (str(named / "model.stl"), str(named / "model.glb"))
 
 
 def test_a_local_build_with_no_export_directory_keeps_no_path(tmp_path, monkeypatch):

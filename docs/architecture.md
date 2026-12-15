@@ -278,11 +278,11 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
 5. The worker executes build123d and writes the export kinds the run asked for
    (STEP, GLB, STL, and OBJ, all four unless the caller named fewer) into a
    staging directory the API made for that build, which the API copies out once
-   into its own run directory before anything reads them — one file per kind,
-   or one per solid where the build produced several. It reads the result as the tree build123d makes
-   (`cadless/assembly_tree.py`): the parts are the result's solids in the order
-   `solids()` returns them, which is the order every part file is numbered by,
-   and each is named from the label of the leaf it came from, or `part<i>`.
+   into its own run directory, held open by descriptor (`backend/run_dir.py`),
+   before anything reads them — one file per kind, or one per solid where the
+   build produced several. It reads the result as build123d's tree
+   (`cadless/assembly_tree.py`): parts are its solids in `solids()` order, which
+   numbers the part files, each named from its leaf's label or `part<i>`.
    A build of several parts writes each part with its placement baked into its
    geometry. Its parts are grouped by the solid each places — one shape placed
    again, the same way round, by a location that only moves and turns it is one

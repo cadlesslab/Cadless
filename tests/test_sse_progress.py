@@ -186,31 +186,21 @@ def test_a_failure_cut_for_the_stream_is_logged_whole(client, monkeypatch, caplo
     assert "/srv/data/artifacts/161" in str(record.exc_info[1])
 
 
-# Where a run's files are set apart, as a place that cannot be written.
-class _Unwritable:
-    def __init__(self, where):
-        self.where = str(where)
-
-    def __truediv__(self, part):
-        return _Unwritable(f"{self.where}/{part}")
-
-    def __fspath__(self):
-        return self.where
-
-    def mkdir(self, **_):
-        raise PermissionError(13, "Permission denied", self.where)
-
-
-def test_a_run_that_cannot_set_its_files_apart_settles_without_naming_where(
-    client, store, monkeypatch
-):
+def test_a_run_that_cannot_set_its_files_apart_settles_without_naming_where(client, store):
     # Made outside the handling that settles the turn, so the reply stayed
     # pending and only the stream said why, with the directory.
-    monkeypatch.setattr(gen, "Path", _Unwritable)
+    staging = Path(store.artifacts_dir) / "_staging"
+    staging.mkdir(parents=True)
+    staging.chmod(0o500)
     pid = client.post("/projects", json={"name": "P"}).json()["id"]
 
-    with client.stream("GET", f"/projects/{pid}/generate/stream", params={"prompt": "a cube"}) as r:
-        events = _events("".join(r.iter_text()))
+    try:
+        with client.stream(
+            "GET", f"/projects/{pid}/generate/stream", params={"prompt": "a cube"}
+        ) as r:
+            events = _events("".join(r.iter_text()))
+    finally:
+        staging.chmod(0o700)
 
     (error,) = [e for e in events if e["event"] == "error"]
     assert error["detail"].startswith("[Errno 13] Permission denied: '")

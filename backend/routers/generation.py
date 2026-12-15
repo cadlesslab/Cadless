@@ -11,19 +11,16 @@ import asyncio
 import functools
 import json
 import logging
-import shutil
-import uuid
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
-from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.catalog_state import is_unverified, reject_if_catalog, scale_unread
 from backend.deps import get_store
 from backend.routers.versions import ScaleUnmeasured, scale_to_build
+from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
@@ -95,55 +92,54 @@ async def persist_generation(
     await store.add_message(session.id, "user", intent)
     assistant = await store.add_message(session.id, "assistant", None, status="pending")
 
-    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
     try:
         # Inside: a run that cannot set its files apart is a failed turn, and the
         # turn is settled below rather than left pending.
-        staging.mkdir(parents=True, exist_ok=True)
-        result = await run_in_threadpool(
-            functools.partial(
-                generate_cad,
+        with made_run(store.artifacts_dir) as staging:
+            result = await in_thread(
+                functools.partial(
+                    generate_cad,
+                    intent,
+                    str(staging),
+                    on_progress=on_progress,
+                    prior_code=prior_code,
+                    export_scale=export_scale,
+                )
+            )
+            # A build measures in its script's unit, and a version keeps millimetres.
+            measured = StepGeometry(volume=result.volume, bbox=result.bbox).in_millimetres(
+                export_scale
+            )
+            version = await store.add_version(
+                project_id,
                 intent,
-                str(staging),
-                on_progress=on_progress,
-                prior_code=prior_code,
+                result.code,
+                result.ok,
+                result.error,
+                measured.volume,
+                measured.bbox,
+                parameters=result.parameters,
+                parent_version_id=parent_version_id,
+                built_as_assembly=built_as_assembly,
+                parts=result.parts,
                 export_scale=export_scale,
             )
-        )
-        # A build measures in its script's unit, and a version keeps millimetres.
-        measured = StepGeometry(volume=result.volume, bbox=result.bbox).in_millimetres(export_scale)
-        version = await store.add_version(
-            project_id,
-            intent,
-            result.code,
-            result.ok,
-            result.error,
-            measured.volume,
-            measured.bbox,
-            parameters=result.parameters,
-            parent_version_id=parent_version_id,
-            built_as_assembly=built_as_assembly,
-            parts=result.parts,
-            export_scale=export_scale,
-        )
-        if result.ok:
-            await artifact_io.copy_and_register(store, version.id, staging)
-            await store.set_current_version(project_id, version.id)
-            await store.update_message(assistant.id, status="ok", version_id=version.id)
-            await keep_solid(
-                solid_tasks, store, version.id, staging, result.code, built_on=result.toolchain
-            )
-        else:
-            await store.update_message(
-                assistant.id, status="error", error=result.error, version_id=version.id
-            )
+            if result.ok:
+                await artifact_io.copy_and_register(store, version.id, staging)
+                await store.set_current_version(project_id, version.id)
+                await store.update_message(assistant.id, status="ok", version_id=version.id)
+                await keep_solid(
+                    solid_tasks, store, version.id, staging, result.code, built_on=result.toolchain
+                )
+            else:
+                await store.update_message(
+                    assistant.id, status="error", error=result.error, version_id=version.id
+                )
     except Exception as exc:  # noqa: BLE001
         # Unexpected failure before a version was persisted: settle the dangling
         # pending turn to error so a reload shows the failure (SSE `error` path).
         await store.update_message(assistant.id, status="error", error=told(str(exc)))
         raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
     return version, result.attempt_count
 
 

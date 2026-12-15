@@ -9,8 +9,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import shutil
-import uuid
 from array import array
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -19,7 +17,6 @@ from typing import Any
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from starlette.concurrency import run_in_threadpool
 
 from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
@@ -35,6 +32,7 @@ from backend.catalog_state import (
     scale_unread,
 )
 from backend.deps import get_store
+from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
@@ -329,11 +327,10 @@ def _served_scale(
 async def _built_in(
     staging: Path, code: str, scale: float, *, assembly_turn: bool = False
 ) -> tuple[Any, dict[str, list[Path]]]:
-    """Run ``code`` at ``scale`` into ``staging``, made here: the result, and each
-    kind's files, none where the run failed. ``assembly_turn`` gives it the time an
-    assembly's build is given."""
-    staging.mkdir(parents=True)
-    res = await run_in_threadpool(
+    """Run ``code`` at ``scale`` into ``staging``: the result, and each kind's files,
+    none where the run failed. ``assembly_turn`` gives it the time an assembly's
+    build is given."""
+    res = await in_thread(
         run_code,
         code,
         export_dir=str(staging),
@@ -391,8 +388,7 @@ async def scale_to_build(
             "version %d's scale cannot be measured: it holds no mesh or size", version.id
         )
         return None
-    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    try:
+    with made_run(store.artifacts_dir) as staging:
         # As long as an edit of it is given: a measure cut short refuses the edit.
         res, rebuilt = await _built_in(
             staging, version.code, 1.0, assembly_turn=bool(version.built_as_assembly)
@@ -407,9 +403,7 @@ async def scale_to_build(
                 "This version's scale is measured from a build of its own code, and "
                 "that build failed, so nothing was built from it."
             )
-        found = await run_in_threadpool(_served_scale, served, rebuilt, 1.0, version.bbox)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        found = await in_thread(_served_scale, served, rebuilt, 1.0, version.bbox)
     if found is None:
         return None
     if catalog is None:
@@ -428,8 +422,8 @@ async def scale_to_build(
 async def _rebuilt_in(
     staging: Path, code: str, scale: float, *, assembly_turn: bool = False
 ) -> tuple[Any, dict[str, list[Path]]]:
-    """Run ``code`` at ``scale`` into ``staging``: the result, and each kind's files.
-    Raises a 409 where the model rebuilds in several pieces. ``assembly_turn`` is
+    """Run ``code`` at ``scale`` into ``staging``, made here: the result, and each
+    kind's files. Raises a 409 where the model rebuilds in several pieces. ``assembly_turn`` is
     as :func:`_built_in` takes it.
 
     Never the version's own directory. The export step clears a kind's earlier
@@ -438,6 +432,8 @@ async def _rebuilt_in(
     pieces than the rows recorded, every one of those rows is left pointing at a
     file that is gone while the response still reads ok.
     """
+    # Made here, and refused where something is at the name already.
+    staging.mkdir()
     res, rebuilt = await _built_in(staging, code, scale, assembly_turn=assembly_turn)
     if any(len(paths) > 1 for paths in rebuilt.values()):
         # The row count before the run cannot see this one. A version built
@@ -516,8 +512,7 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         scale = 1.0 if units is None or not (as_item or told) else MM_PER_UNIT[units]
         check = not as_item and told and (units is None or scale != 1.0)
 
-    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    try:
+    with made_run(store.artifacts_dir) as staging:
         res, rebuilt = await _rebuilt_in(
             staging / "1", version.code, scale, assembly_turn=bool(version.built_as_assembly)
         )
@@ -528,11 +523,11 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
             # another scale are as far off as the files were. A marked one files
             # the sizes it measured whatever its files show.
             served = await store.list_artifacts(version_id)
-            found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
+            found = await in_thread(_served_scale, served, rebuilt, scale, version.bbox)
             stale = found is not None and found != scale
         if res.ok and check:
             served = await store.list_artifacts(version_id)
-            found = await run_in_threadpool(_served_scale, served, rebuilt, scale, version.bbox)
+            found = await in_thread(_served_scale, served, rebuilt, scale, version.bbox)
             if found is not None and found != scale:
                 scale = found
                 res, rebuilt = await _rebuilt_in(
@@ -542,9 +537,7 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                     assembly_turn=bool(version.built_as_assembly),
                 )
                 if res.ok:
-                    found = await run_in_threadpool(
-                        _served_scale, served, rebuilt, scale, version.bbox
-                    )
+                    found = await in_thread(_served_scale, served, rebuilt, scale, version.bbox)
             if res.ok and found != scale:
                 # One serving no files has none its rebuild failed to match.
                 refusal = _NOT_AS_SERVED if recorded else _RERUN_SCALE_UNREAD
@@ -561,7 +554,7 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                     continue
                 # Refreshed in place, as before -- re-running is for getting the
                 # files rebuilt, not only for filling in a kind that was missing.
-                target = await run_in_threadpool(artifact_io.refile, paths[0], dest)
+                target = await in_thread(artifact_io.refile, paths[0], dest)
                 if kind not in existing:
                     await store.add_artifact(version_id, kind, str(target))
             written = {kind: str(dest / paths[0].name) for kind, paths in rebuilt.items() if paths}
@@ -580,8 +573,6 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
                 # millimetres holds them in its item's unit, and one whose files
                 # were made at another scale holds sizes made with them.
                 await store.refile_sizes(version_id, volume=measured.volume, bbox=measured.bbox)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
     return RerunResponse(ok=res.ok, error=res.error, version=await _version_out(store, version_id))
 
 
@@ -626,11 +617,9 @@ async def reparametrize_version(
     # held to every check against the printer saved now, any other to the parts
     # checks alone.
     spec = await assembly_spec_for(version.built_as_assembly)
-    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
-    staging.mkdir(parents=True, exist_ok=True)
-    try:
+    with made_run(store.artifacts_dir) as staging:
         # Motion only: a guide is read in the chat, and this edit has no turn.
-        rb = await run_in_threadpool(
+        rb = await in_thread(
             rebuild,
             new_code,
             export_dir=str(staging),
@@ -671,8 +660,6 @@ async def reparametrize_version(
                 new_code,
                 built_on=rb.result.toolchain,
             )
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
     return ReparametrizeResponse(
         ok=rb.ok,
         error=rb.error,

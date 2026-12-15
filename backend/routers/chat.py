@@ -32,8 +32,6 @@ import base64
 import binascii
 import json
 import logging
-import shutil
-import uuid
 from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
@@ -54,6 +52,7 @@ from backend.catalog_state import (
 )
 from backend.deps import get_store
 from backend.routers.versions import ScaleUnmeasured, scale_to_build
+from backend.run_dir import HeldRun, hand_over
 from backend.solid_tasks import SolidTasks
 from backend.sse import SSE_HEADERS
 from backend.turns import INTERRUPTED_NOTE, RunningTurn, TurnRegistry
@@ -74,6 +73,7 @@ from cadless.config import settings
 from cadless.distill import auto_distill
 from cadless.forge import persist_losers
 from cadless.guide_writer import GuideWriter
+from cadless.held_files import is_named
 from cadless.llm.registry import build_provider  # monkeypatched in tests
 from cadless.llm.types import ContentBlock
 from cadless.params import extract_params
@@ -525,7 +525,10 @@ def _built_in(staging: Path, thumbnail: object) -> Path | None:
     found = Path(thumbnail).parent
     if found != staging and not (found.parent == staging and is_candidate_dir(found.name)):
         return None
-    if staging.is_symlink() or found.is_symlink() or not found.is_dir():
+    # A held run's own name is a link to it, and the one link not refused: a
+    # candidate's directory under it is an entry of the run, and checked.
+    linked = [p for p in {staging, found} if not (p == staging and is_named(p))]
+    if any(p.is_symlink() for p in linked) or not found.is_dir():
         return None
     return found
 
@@ -671,7 +674,9 @@ async def chat(
     # Counted as running from here, ahead of a lead-up that can take a model call,
     # so a stop asked for meanwhile reaches it.
     turns.register(turn)
-    staging = Path(store.artifacts_dir) / "_staging" / uuid.uuid4().hex
+    # Made inside the lead-up below, where a failure is settled; removed by
+    # whichever of the turn's task and its thread finishes last.
+    held_run: HeldRun | None = None
 
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
@@ -700,9 +705,12 @@ async def chat(
         if turn.finished.is_set():
             work.close()
             return None
-        return asyncio.run_coroutine_threadsafe(
-            _unless_settled(turn, work, keeps_version=keeps_version), loop
-        ).result(timeout=_BRIDGE_TIMEOUT_S)
+        # In the turn's run, so the work holds it open past a timeout here.
+        handed = hand_over(held_run, _unless_settled(turn, work, keeps_version=keeps_version), loop)
+        if handed is None:
+            work.close()
+            return None
+        return handed.result(timeout=_BRIDGE_TIMEOUT_S)
 
     # The reviewer's rounds, going two ways at once. Every round streams to the
     # client verbatim — the payload is already the shape it reads, and
@@ -731,7 +739,8 @@ async def chat(
     # Everything from here to the launch can fail while the reply row exists and
     # the turn's own clean-up has not started, so a failure is settled here.
     try:
-        staging.mkdir(parents=True, exist_ok=True)
+        held_run = HeldRun(store.artifacts_dir)
+        staging = held_run.path
         # Session hygiene: fold older turns of a long transcript into a
         # rolling synopsis so the agent's context stays bounded. The durable code
         # source of truth stays the persisted script_versions chain — this only
@@ -802,7 +811,8 @@ async def chat(
         )
         agent = Agent(provider=provider)
     except BaseException as exc:
-        shutil.rmtree(staging, ignore_errors=True)
+        if held_run is not None:
+            held_run.close_when_idle()
         turns.discard(turn)
         interrupted = isinstance(exc, asyncio.CancelledError)
         # A fixed line rather than the exception's text: the reply is served to
@@ -1022,7 +1032,7 @@ async def chat(
                     # The task gave up waiting and has already gone, so the
                     # staging directory is this thread's to remove.
                     if turn.finished.is_set():
-                        shutil.rmtree(staging, ignore_errors=True)
+                        held_run.close_when_idle()
 
             await run_in_threadpool(drive_to_its_end)
             # A stopped turn says so whatever its last build did: the user ended it,
@@ -1136,7 +1146,7 @@ async def chat(
                 # Never behind an await: a second cancel must not skip these.
                 turn.finished.set()
                 if turn.drive_done.is_set():
-                    shutil.rmtree(staging, ignore_errors=True)
+                    held_run.close_when_idle()
                 else:
                     # The thread outlives the task. Its reply is settled, so it
                     # should start nothing more: no model call, no build.

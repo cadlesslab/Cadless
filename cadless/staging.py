@@ -18,7 +18,7 @@ import os
 import stat
 import uuid
 from collections.abc import Iterable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
@@ -34,7 +34,7 @@ from cadless.artifact_kinds import (
     part_solid_number,
 )
 from cadless.assembly_tree import MAX_LAYOUT_BYTES, MAX_PARTS
-from cadless.held_files import create, hold_dir, write_new
+from cadless.held_files import create, hold_dir, is_named, write_new
 
 logger = logging.getLogger(__name__)
 
@@ -506,19 +506,11 @@ def build_files_in(directory: str | None) -> dict[str, tuple[int, int, int]]:
     """
     if not directory:
         return {}
-    found = {}
     try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if not _earlier_build_file(entry.name) or earlier_leaf(entry.name):
-                    continue
-                with suppress(FileNotFoundError):
-                    seen = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISDIR(seen.st_mode):
-                        found[entry.name] = (seen.st_ino, seen.st_size, seen.st_mtime_ns)
+        with _directory_of(directory) as listed:
+            return _files_in(listed)
     except (FileNotFoundError, NotADirectoryError):
         return {}
-    return found
 
 
 def remove_written_since(directory: str | None, before: dict[str, tuple[int, int, int]]) -> None:
@@ -528,18 +520,59 @@ def remove_written_since(directory: str | None, before: dict[str, tuple[int, int
     kill cut short among them, and whoever lists the directory would take them as
     one. Only what it wrote: a directory is reused across runs, and what an
     earlier one left that this one did not touch is that run's, not this one's.
+    Listed and removed through one hold of the directory where it is held, so a
+    link put in place of it, or of one between it and the held one, leads
+    nothing removed elsewhere.
     """
+    if not directory:
+        return
     try:
-        after = build_files_in(directory)
+        with _directory_of(directory) as listed:
+            after = _files_in(listed)
+            for name, mark in after.items():
+                if before.get(name) != mark:
+                    try:
+                        if isinstance(listed, int):
+                            os.unlink(name, dir_fd=listed)
+                        else:
+                            Path(listed, name).unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as left:
+                        logger.warning(
+                            "%s, written by a build that failed, was left: %s", name, left
+                        )
+    except (FileNotFoundError, NotADirectoryError):
+        return
     except OSError as unread:
         logger.warning("what a build that failed wrote in %s was left: %s", directory, unread)
+
+
+@contextmanager
+def _directory_of(directory: str) -> Iterator[int | str]:
+    """A held directory's descriptor, or any other directory's path as given: one a
+    caller names through a link of its own is listed through it."""
+    if not is_named(directory):
+        yield directory
         return
-    for name, mark in after.items():
-        if before.get(name) != mark:
-            try:
-                Path(directory, name).unlink(missing_ok=True)
-            except OSError as left:
-                logger.warning("%s, written by a build that failed, was left: %s", name, left)
+    held = hold_dir(directory)
+    try:
+        yield held
+    finally:
+        os.close(held)
+
+
+def _files_in(listed: int | str) -> dict[str, tuple[int, int, int]]:
+    found = {}
+    with os.scandir(listed) as entries:
+        for entry in entries:
+            if not _earlier_build_file(entry.name) or earlier_leaf(entry.name):
+                continue
+            with suppress(FileNotFoundError):
+                seen = entry.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(seen.st_mode):
+                    found[entry.name] = (seen.st_ino, seen.st_size, seen.st_mtime_ns)
+    return found
 
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -583,8 +616,12 @@ def _identity(held: int) -> tuple[int, int]:
     return found.st_dev, found.st_ino
 
 
-def _remove_tree(run_dir: Path) -> None:
+def _remove_tree(run_dir: Path | str, dir_fd: int | None = None) -> None:
     """Remove ``run_dir`` and everything under it, by descriptor and without recursing.
+
+    ``run_dir`` is a name in the directory ``dir_fd`` is open on, where one is
+    given, so that a link put in place of that directory, or of one above it,
+    leads the removal nowhere.
 
     A build can leave a tree deeper than the interpreter recurses or than a path
     can name, and directories it has made unreadable; a removal that raised on
@@ -598,7 +635,7 @@ def _remove_tree(run_dir: Path) -> None:
     leaving the rest in place. Within staging nothing is checked further: such
     a build can already write and remove anything there itself.
     """
-    here = _enter(run_dir)
+    here = _enter(run_dir, dir_fd)
     # Each name entered, with the directory it was entered from.
     entered: list[tuple[str, tuple[int, int]]] = []
     try:
@@ -630,7 +667,24 @@ def _remove_tree(run_dir: Path) -> None:
                 break
     finally:
         os.close(here)
-    os.rmdir(run_dir)
+    os.rmdir(run_dir, dir_fd=dir_fd)
+
+
+def remove_held_run(held: int, name: str) -> None:
+    """Remove the directory ``name`` in the one ``held`` is open on, and what is in it.
+
+    Logged and not raised, as :func:`remove_run` is, and for its reasons. A link
+    at ``name`` is removed rather than followed.
+    """
+    try:
+        if stat.S_ISLNK(os.stat(name, dir_fd=held, follow_symlinks=False).st_mode):
+            os.unlink(name, dir_fd=held)
+        else:
+            _remove_tree(name, held)
+    except FileNotFoundError:
+        return
+    except OSError:
+        logger.warning("could not remove the staging directory %s", name, exc_info=True)
 
 
 def remove_run(run_dir: Path) -> None:

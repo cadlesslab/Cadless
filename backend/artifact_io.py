@@ -13,7 +13,6 @@ module re-exports it for the callers that have always reached it through here.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 import shutil
@@ -21,6 +20,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from backend.run_dir import in_thread
 from cadless import staging
 from cadless.assembly_guide import MOTION_FILE
 from cadless.config import settings
@@ -149,7 +149,7 @@ async def copy_and_register(store: AnyStore, version_id: int, src_dir: str | Pat
     ``tests/test_store_surface.py``, which covers this module by name.
     """
     dest = Path(store.version_artifact_dir(version_id))
-    copied = await asyncio.to_thread(_copy_in, Path(src_dir), dest)
+    copied = await in_thread(_copy_in, Path(src_dir), dest)
     for kind, target in copied:
         await store.add_artifact(version_id, kind, str(target))
     return len(copied)
