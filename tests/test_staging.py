@@ -4,6 +4,7 @@ import contextlib
 import os
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,8 @@ from cadless import staging
 from cadless.staging import (
     StagingRefused,
     build_file,
+    copy_file,
+    hold,
     open_run,
     remove_run,
     take_run,
@@ -902,3 +905,151 @@ def test_a_write_that_fails_leaves_nothing_under_its_name(tmp_path):
         _written(tmp_path, "assembly.json", object())
 
     assert not os.path.lexists(tmp_path / "assembly.json")
+
+
+def test_a_destination_replaced_by_a_link_is_not_copied_into(tmp_path):
+    run, elsewhere = tmp_path / "run", tmp_path / "elsewhere"
+    run.mkdir()
+    elsewhere.mkdir()
+    (run / "model.stl").write_bytes(b"solid")
+    (tmp_path / "dest").symlink_to(elsewhere)
+    held = hold(run)
+    try:
+        with pytest.raises(OSError):
+            copy_file(held, "model.stl", tmp_path / "dest", 1024)
+    finally:
+        os.close(held)
+
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_destination_replaced_by_a_link_has_nothing_cleared_from_where_it_points(tmp_path):
+    run, elsewhere = tmp_path / "run", tmp_path / "elsewhere"
+    run.mkdir()
+    elsewhere.mkdir()
+    (run / "model.stl").write_bytes(b"solid")
+    (elsewhere / "model.stl").write_bytes(b"earlier")
+    (tmp_path / "dest").symlink_to(elsewhere)
+
+    with pytest.raises(OSError):
+        _take(run, tmp_path / "dest")
+
+    assert (elsewhere / "model.stl").read_bytes() == b"earlier"
+
+
+def test_a_destination_swapped_for_a_link_while_taking_has_nothing_taken_back_where_it_points(
+    tmp_path, monkeypatch
+):
+    run, elsewhere = tmp_path / "run", tmp_path / "elsewhere"
+    run.mkdir()
+    elsewhere.mkdir()
+    for name in ("model.stl", "model.step"):
+        (run / name).write_bytes(b"solid")
+        (elsewhere / name).write_bytes(b"not this build's")
+    real_copy, copies = staging.copy_file, []
+
+    def copy_then_swap(held, name, into, cap):
+        if copies:
+            dest = tmp_path / "dest"
+            dest.rename(tmp_path / "moved")
+            dest.symlink_to(elsewhere)
+            raise StagingRefused("refused once the destination moved")
+        copies.append(name)
+        return real_copy(held, name, into, cap)
+
+    monkeypatch.setattr(staging, "copy_file", copy_then_swap)
+
+    with pytest.raises(StagingRefused):
+        _take(run, tmp_path / "dest")
+
+    assert {p.name: p.read_bytes() for p in elsewhere.iterdir()} == {
+        "model.stl": b"not this build's",
+        "model.step": b"not this build's",
+    }
+
+
+def test_part_solids_go_where_dest_was_held_when_a_link_is_swapped_in_for_it(
+    run, tmp_path, monkeypatch
+):
+    run_dir, dest = run
+    _laid_out(run_dir, b"solid 0", b"solid 1", kit=b"{}")
+    moved, elsewhere = tmp_path / "moved", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "solid_0.brep").write_bytes(b"not this build's")
+    real_copy = staging.copy_file
+
+    def swap_on_second_part(held, name, into, cap):
+        if name == "solid_1.brep":
+            dest.rename(moved)
+            dest.symlink_to(elsewhere)
+        return real_copy(held, name, into, cap)
+
+    monkeypatch.setattr(staging, "copy_file", swap_on_second_part)
+
+    taken = _take(run_dir, dest)
+
+    assert {"solid_0.brep", "solid_1.brep", "kit.json"} <= taken
+    assert [p.name for p in elsewhere.iterdir()] == ["solid_0.brep"]
+    assert (elsewhere / "solid_0.brep").read_bytes() == b"not this build's"
+    assert {p.name for p in moved.iterdir()} == set(taken)
+
+
+def test_a_link_swapped_in_above_dest_before_the_first_copy_takes_none_of_the_files(
+    tmp_path, monkeypatch
+):
+    run, base, other = tmp_path / "run", tmp_path / "base", tmp_path / "other"
+    run.mkdir()
+    (base / "dest").mkdir(parents=True)
+    (other / "dest").mkdir(parents=True)
+    for name in ("model.stl", "model.step"):
+        (run / name).write_bytes(b"solid")
+    real_copy, copies = staging.copy_file, []
+
+    def swap_above_then_refuse(held, name, into, cap):
+        copies.append(name)
+        if len(copies) == 1:
+            base.rename(tmp_path / "moved")
+            base.symlink_to(other)
+            return real_copy(held, name, into, cap)
+        raise StagingRefused("refused after the swap")
+
+    monkeypatch.setattr(staging, "copy_file", swap_above_then_refuse)
+
+    with pytest.raises(StagingRefused):
+        _take(run, base / "dest")
+
+    assert list((other / "dest").iterdir()) == []
+    assert list((tmp_path / "moved" / "dest").iterdir()) == []
+
+
+def test_a_link_swapped_in_above_dest_as_it_is_held_has_nothing_cleared_or_taken_there(
+    tmp_path, monkeypatch
+):
+    run, base, other = tmp_path / "run", tmp_path / "base", tmp_path / "other"
+    run.mkdir()
+    (base / "dest").mkdir(parents=True)
+    (other / "dest").mkdir(parents=True)
+    (run / "model.stl").write_bytes(b"solid")
+    (run / "solid.brep").write_bytes(b"brep")
+    (base / "dest" / "model.stl").write_bytes(b"an earlier build's")
+    (other / "dest" / "model.stl").write_bytes(b"not this build's")
+    real_hold = staging.hold_dir
+
+    def hold_then_swap(directory):
+        held = real_hold(directory)
+        if Path(directory) == base / "dest" and not base.is_symlink():
+            base.rename(tmp_path / "moved")
+            base.symlink_to(other)
+        return held
+
+    monkeypatch.setattr(staging, "hold_dir", hold_then_swap)
+
+    _take(run, base / "dest")
+
+    assert {p.name: p.read_bytes() for p in (other / "dest").iterdir()} == {
+        "model.stl": b"not this build's"
+    }
+    assert {p.name: p.read_bytes() for p in (tmp_path / "moved" / "dest").iterdir()} == {
+        "model.stl": b"solid",
+        "solid.brep": b"brep",
+    }

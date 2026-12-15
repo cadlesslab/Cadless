@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import shutil
+import os
 from pathlib import Path
 
 from cadless import exporters
@@ -33,6 +33,7 @@ from cadless.catalog.manifest import (
     step_code_path,
     thumbnail_path,
 )
+from cadless.held_files import copy_new, held_dir
 from cadless.params import extract_params, unrecordable
 from cadless.scoped_store import AnyStore, BuildStore, system_view
 from cadless.store import Store
@@ -110,9 +111,10 @@ def _copy_artifact(store: AnyStore, version_id: int, src: Path, filename: str) -
     """
     if not src.exists():
         return None
-    dst = Path(store.version_artifact_dir(version_id)) / filename
-    shutil.copyfile(src, dst)
-    return str(dst)
+    directory = store.version_artifact_dir(version_id)
+    with held_dir(directory) as held:
+        copy_new(src, held, filename)
+    return str(Path(directory) / filename)
 
 
 def _part_record(names: list[str] | None) -> list[dict] | None:
@@ -146,8 +148,12 @@ def _copy_step_kind(
         name = _WHOLE_BUILD_NAMES.get(kind) or f"{exporters.part_name(i, len(keys))}.{kind}"
         dst = _copy_artifact(store, version_id, step_artifact_path(item, step, key), name)
         if dst is None:
-            for done in copied:
-                Path(done).unlink()
+            if copied:
+                # Taken back through the version's directory held, as each was
+                # copied in, never by a path a link in its place would follow.
+                with held_dir(store.version_artifact_dir(version_id)) as held:
+                    for done in copied:
+                        os.unlink(Path(done).name, dir_fd=held)
             return []
         copied.append(dst)
     return copied

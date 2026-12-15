@@ -35,6 +35,7 @@ from pydantic import ValidationError
 
 from cadless.assembly_tree import parts_record
 from cadless.config import Settings, settings
+from cadless.held_files import copy_new, held_dir
 from cadless.identity import (
     LOCAL,
     SYSTEM_KEY,
@@ -1391,8 +1392,13 @@ class Store:
                         # where no two can share a name, so the pieces of a kind
                         # land apart. Files kept in subfolders would need a
                         # part-aware destination here.
-                        dst = Path(self.version_artifact_dir(new_v.id)) / src.name
-                        shutil.copyfile(src, dst)
+                        # Made new in the version's directory, held, so a link
+                        # already at the name is refused rather than written
+                        # through.
+                        directory = self.version_artifact_dir(new_v.id)
+                        with held_dir(directory) as held:
+                            copy_new(src, held, src.name)
+                        dst = Path(directory) / src.name
                         await self.add_artifact(new_v.id, a.kind, str(dst), owner=mine)
             src_session = await self.get_or_create_session(project_id, owner=owner)
             new_session = await self.get_or_create_session(clone.id, owner=mine)

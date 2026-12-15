@@ -10,6 +10,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from cadless.catalog import ledger as ledger_module
 from cadless.catalog.ledger import Ledger
 
@@ -336,3 +338,51 @@ def test_a_filesystem_without_locking_still_gets_its_write(tmp_path, monkeypatch
     assert led.get("recorded anyway") is not None
     assert took < 1.0, f"spun for {took:g}s on a lock nobody could take"
     assert "no file locking" in caplog.text, caplog.text
+
+
+def test_a_link_at_the_name_the_ledger_was_once_staged_under_is_not_written_through(tmp_path):
+    """The ledger was staged under a name of the process's, which a link could
+    sit at; it is now staged under a name new to each write."""
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    path = tmp_path / "ledger.json"
+    path.with_name(f"{path.name}.writing.{os.getpid()}").symlink_to(secret)
+
+    Ledger(path).record("h", 3)
+
+    assert secret.read_bytes() == b"kept"
+    assert not path.is_symlink()
+    assert Ledger(path).get("h")["step_count"] == 3
+
+
+def test_a_ledger_in_a_data_directory_the_operator_linked_is_written(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "data").symlink_to(real)
+    path = tmp_path / "data" / "ledger.json"
+
+    Ledger(path).record("h", 3)
+
+    assert Ledger(real / "ledger.json").get("h")["step_count"] == 3
+
+
+def test_a_link_at_the_ledger_s_lock_is_not_followed(tmp_path):
+    path = tmp_path / "ledger.json"
+    path.with_name(f"{path.name}.lock").symlink_to(tmp_path / "elsewhere")
+
+    with pytest.raises(OSError):
+        Ledger(path).record("h", 3)
+
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_the_ledger_s_lock_is_made_as_the_umask_allows(tmp_path):
+    """A second user the data directory's group lets in can still take it."""
+    path = tmp_path / "ledger.json"
+    before = os.umask(0o002)
+    try:
+        Ledger(path).record("h", 3)
+    finally:
+        os.umask(before)
+
+    assert path.with_name(f"{path.name}.lock").stat().st_mode & 0o777 == 0o664

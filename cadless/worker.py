@@ -39,6 +39,7 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
+from cadless.held_files import hold_dir, write_new
 from cadless.item_key import helpers_called, is_toolchain, toolchain_identity
 from cadless.print_fit import _dimensions, _finite
 from cadless.server_paths import TOLD_MOST, told, told_logged
@@ -992,14 +993,30 @@ def build_items_locally(
             config=config.model_copy(update={"exec_timeout_secs": left}),
         )
     if export_dir:
+        _write_leaves(export_dir, built, reported)
+    return replace(result, solids=reported)
+
+
+def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]) -> None:
+    """Write each built leaf's solid into ``export_dir`` for the api, or say why not.
+
+    Into ``export_dir`` held, not wherever a link in its place points; and each
+    file made new, since one already there was not written by this build.
+    """
+    try:
+        held = hold_dir(export_dir)
+    except OSError as refused:
+        for n in built:
+            reported[n]["error"] = f"built, but not written for the api: {refused}"
+        return
+    try:
         for n, data in built.items():
             try:
-                # Exclusively: a file already there was not written by this build.
-                with open(os.path.join(export_dir, leaf_file(n)), "xb") as fh:
-                    fh.write(data)
+                write_new(held, leaf_file(n), data)
             except OSError as failed_write:
                 reported[n]["error"] = f"built, but not written for the api: {failed_write}"
-    return replace(result, solids=reported)
+    finally:
+        os.close(held)
 
 
 #: The one kind a leaf's child is asked for: it has to be asked for some, and
@@ -1387,9 +1404,14 @@ def _run_remote(
     here as it is sent, this is what refuses one that only its directory and
     clock take past the cap.
     """
-    run_dir = None
+    run_dir, real = None, None
     # A descriptor asks for files whatever its number; a path, where it names one.
     if isinstance(export_dir, int) or export_dir:
+        if not isinstance(export_dir, int):
+            # Resolved before the worker is asked, as run_code resolves it before
+            # its child runs: a caller may name the directory through a link,
+            # and one put in its place after this is then met, and refused.
+            real = Path(os.path.realpath(export_dir))
         try:
             run_dir = open_run(cfg.worker_staging_root)
         except OSError as exc:
@@ -1425,7 +1447,7 @@ def _run_remote(
         if not answered:
             _settle(cfg)
             return result
-        return _taken(result, run_dir, export_dir, cfg)
+        return _taken(result, run_dir, export_dir, cfg, real)
     finally:
         if run_dir is not None:
             remove_run(run_dir)
@@ -1708,7 +1730,11 @@ def _run_caps(cfg: Settings) -> dict[str, int]:
 
 
 def _taken(
-    result: ExecResult, run_dir: Path | None, export_dir: str | int | None, cfg: Settings
+    result: ExecResult,
+    run_dir: Path | None,
+    export_dir: str | int | None,
+    cfg: Settings,
+    real: Path | None = None,
 ) -> ExecResult:
     """``result`` with the build's files taken out of staging and its paths moved onto them.
 
@@ -1718,11 +1744,13 @@ def _taken(
     not copied and is not the api's to read. A build that failed has only a
     closure's leaves taken. Taken into a descriptor of a directory held open, a
     copy is named by its name alone: the descriptor is the directory's only name
-    here that cannot have been swapped for another.
+    here that cannot have been swapped for another. Taken into a directory
+    named, it goes into ``real``, where the name was resolved, and is named
+    under the name as given, as the caller reads what it gave against it.
     """
     if run_dir is None:
         return replace(result, **dict.fromkeys(_FILE_FIELDS))
-    dest = export_dir if isinstance(export_dir, int) else Path(export_dir)
+    dest = export_dir if isinstance(export_dir, int) else (real or Path(export_dir))
     try:
         taken = take_run(
             run_dir,
@@ -1747,7 +1775,7 @@ def _taken(
         path = Path(reported)
         if path.parent != run_dir or path.name not in taken:
             return None
-        return path.name if isinstance(dest, int) else str(dest / path.name)
+        return path.name if isinstance(dest, int) else str(Path(export_dir) / path.name)
 
     return replace(result, **{field: moved(getattr(result, field)) for field in _FILE_FIELDS})
 

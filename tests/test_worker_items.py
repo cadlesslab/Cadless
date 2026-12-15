@@ -322,6 +322,25 @@ def test_a_leaf_file_already_there_is_not_written_over(tmp_path, monkeypatch):
     assert (tmp_path / "leaf_0.brep").read_bytes() == b"planted"
 
 
+def test_a_run_directory_that_is_a_link_is_not_written_through(tmp_path, monkeypatch):
+    """Built leaves are written into the directory the api made, not wherever a
+    link in its place points."""
+    _fake_leaves(monkeypatch, [])
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: worker.ExecResult(ok=True))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    run_dir = tmp_path / "run"
+    run_dir.symlink_to(elsewhere)
+    build = {"name": "", "solids": [_to_build()], "parts": _parts(1)}
+
+    result = build_items_locally(
+        build, export_dir=str(run_dir), check=None, kinds=None, config=Settings(worker_url="")
+    )
+
+    assert result.solids[0]["error"].startswith("built, but not written for the api")
+    assert list(elsewhere.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     "body",
     [

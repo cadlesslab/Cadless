@@ -1010,6 +1010,7 @@ _NOT_HASHED = {
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
     "staging": "moves the files a build wrote, or refuses them; a key names the solid",
+    "held_files": "writes bytes already built, as they are; it shapes nothing",
     "artifact_kinds": "names the files a build writes; a key names the solid",
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
     "_held": "holds a build's processes and ends with its child's code; it shapes nothing",

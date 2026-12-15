@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import IO
 
 from cadless.config import Settings, settings
+from cadless.held_files import held_dir, open_to_append, replace
 
 try:  # POSIX only, like the worker's rlimits — see `cadless/worker.py`.
     import fcntl
@@ -121,7 +122,12 @@ def _across_processes(lock_path: Path, timeout: float) -> Iterator[None]:
     # Opened append-only and never written to: the mode creates the file without
     # truncating a holder's, and nothing needs its contents. The descriptor is
     # what carries the lock, so it stays open for the whole critical section.
-    with open(lock_path, "a") as handle:
+    # Not through a link at its name, in the data directory resolved as the
+    # ledger's own writes resolve it.
+    with (
+        held_dir(lock_path.parent.resolve()) as held,
+        open_to_append(held, lock_path.name) as handle,
+    ):
         if not _held(handle, lock_path, timeout):
             yield
             return
@@ -228,15 +234,17 @@ class Ledger:
         # editable one. This also survives a crash mid-write: the live file is
         # either the previous ledger or the next, never half of either.
         #
-        # Named per process. The lock above orders writers wherever there is
-        # locking to be had, but a mount without it — and any platform without
-        # `fcntl` — falls back to writing unordered, and one shared name there is
-        # worse than a lost entry: the first `os.replace` takes the file the
-        # second is about to move, and that one dies on a path nothing holds,
-        # inside a load nothing is expecting to fail.
-        staged = self.path.with_name(f"{self.path.name}.writing.{os.getpid()}")
-        staged.write_text(json.dumps(data, indent=2))
-        os.replace(staged, self.path)
+        # Written under a name new to this write and renamed onto the ledger's,
+        # so a link at the ledger's name is replaced rather than followed. New to
+        # each write because the lock above orders writers only where there is
+        # locking to be had: a mount without it, and any platform without
+        # `fcntl`, falls back to writing unordered, and there writers must not
+        # refuse one another, nor a file a crash left behind refuse every write
+        # after it. The data directory is the operator's to place, a link of
+        # theirs included, so it is resolved once and held, and no name in it is
+        # followed.
+        with held_dir(self.path.parent.resolve()) as held:
+            replace(held, self.path.name, json.dumps(data, indent=2).encode())
 
     def get(self, house_id: str) -> dict | None:
         return self._read().get(house_id)

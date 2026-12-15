@@ -25,6 +25,7 @@ from cadless import staging
 from cadless.assembly_guide import MOTION_FILE
 from cadless.config import settings
 from cadless.exporters import ASSEMBLY_FILES, EXPORTERS, exported_parts
+from cadless.held_files import held_dir
 from cadless.scoped_store import AnyStore
 
 #: The kind guide frames are filed under. Deliberately **not** an ``EXPORTERS``
@@ -112,16 +113,21 @@ def refile(path: Path, dest: Path) -> Path:
     :func:`_copy_in` reads a build's files; return the copy.
 
     Copied beside the file it replaces and then moved over it, so a copy that is
-    refused, or fails, leaves the earlier file served as it was.
+    refused, or fails, leaves the earlier file served as it was. Moved into
+    ``dest`` held, so a link in its place takes nothing.
     """
     held = staging.hold(path.parent)
-    beside = Path(tempfile.mkdtemp(dir=dest, prefix=".refile-"))
     try:
-        staging.copy_file(held, path.name, beside, settings.worker_file_max_bytes)
-        os.replace(beside / path.name, dest / path.name)
+        with held_dir(dest) as into:
+            beside = Path(tempfile.mkdtemp(dir=dest, prefix=".refile-"))
+            try:
+                staging.copy_file(held, path.name, beside, settings.worker_file_max_bytes)
+                with held_dir(beside) as made:
+                    os.replace(path.name, path.name, src_dir_fd=made, dst_dir_fd=into)
+            finally:
+                shutil.rmtree(beside, ignore_errors=True)
     finally:
         os.close(held)
-        shutil.rmtree(beside, ignore_errors=True)
     return dest / path.name
 
 

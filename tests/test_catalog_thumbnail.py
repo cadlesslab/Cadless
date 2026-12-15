@@ -1163,3 +1163,27 @@ def test_meshes_weighed_before_reading_are_weighed_without_following_a_link(tmp_
 
     with pytest.raises(ValueError, match="model_p0.stl is a link"):
         thumb.load_meshes([tmp_path / "model_p0.stl"], most_bytes=1_000)
+
+
+def test_a_link_where_the_picture_goes_is_replaced_not_written_through(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    out = tmp_path / "thumbnail.png"
+    out.symlink_to(secret)
+
+    thumb.render_software(np.asarray(_box_tris((1.0, 1.0, 1.0))), out, 32)
+
+    assert secret.read_bytes() == b"kept"
+    assert not out.is_symlink()
+    assert out.read_bytes().startswith(b"\x89PNG")
+
+
+def test_a_picture_is_drawn_into_a_directory_its_caller_linked(tmp_path):
+    """The directory is the caller's to place, an operator's link included."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "out").symlink_to(real)
+
+    thumb.render_software(np.asarray(_box_tris((1.0, 1.0, 1.0))), tmp_path / "out" / "a.png", 32)
+
+    assert (real / "a.png").read_bytes().startswith(b"\x89PNG")

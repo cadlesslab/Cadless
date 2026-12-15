@@ -67,6 +67,7 @@ from cadless.catalog.thumbnail import (
     render_item_thumbnail,
 )
 from cadless.config import Settings, settings
+from cadless.held_files import held_dir, write_new
 from cadless.server_paths import told_logged
 
 # Where this machine's side of a failed import goes. Nothing signs in to import
@@ -717,12 +718,16 @@ def _staged(
         document = _serialised(manifest)
         provenance = _provenance(package, manifest.id, origin, recorded)
         provenance["rebuilt"] = _rebuild_record(rebuilt)
-        (staging / "source.json").write_text(json.dumps(provenance, indent=2) + "\n")
-        # Last: a directory holding a manifest is an item, so writing it earlier
-        # would publish a half-built one to anything that scans while we work.
-        # What is written is the manifest as checked, not as received — anything
-        # this side did not validate has no business being obeyed later.
-        (staging / "manifest.json").write_text(document)
+        # Both through staging held once, so a link put in its place between
+        # them takes neither.
+        with held_dir(staging) as held:
+            write_new(held, "source.json", (json.dumps(provenance, indent=2) + "\n").encode())
+            # Last: a directory holding a manifest is an item, so writing it
+            # earlier would publish a half-built one to anything that scans while
+            # we work. What is written is the manifest as checked, not as
+            # received — anything this side did not validate has no business
+            # being obeyed later.
+            write_new(held, "manifest.json", document.encode())
         # Read back as the catalog reads it, before it is put where the catalog
         # looks. The manifest now names what the rebuild wrote, and a motion
         # that does not play over the parts drawn would otherwise leave an item

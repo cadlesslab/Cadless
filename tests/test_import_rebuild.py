@@ -1011,3 +1011,42 @@ def test_a_mesh_past_the_time_a_drawing_is_held_to_is_imported_without_a_thumbna
     result = import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
 
     assert load_manifest(result.item_dir).thumbnail is None
+
+
+@pytest.mark.parametrize("name", ["source.json", "manifest.json"])
+def test_an_import_s_own_records_are_not_written_through_a_link(tmp_path, monkeypatch, name):
+    """Made new in staging: a link already at the name is refused, not written
+    through."""
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"kept")
+    drawn = importer._drawn
+
+    def planting(manifest, staging):
+        (staging / name).symlink_to(secret)
+        return drawn(manifest, staging)
+
+    monkeypatch.setattr(importer, "_drawn", planting)
+
+    with pytest.raises(importer.CatalogImportUnavailable):
+        import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+    assert secret.read_bytes() == b"kept"
+
+
+def test_an_import_s_own_records_are_not_written_into_a_link_in_place_of_staging(
+    tmp_path, monkeypatch
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    drawn = importer._drawn
+
+    def swapping(manifest, staging):
+        done = drawn(manifest, staging)
+        staging.rename(tmp_path / "moved")
+        staging.symlink_to(elsewhere)
+        return done
+
+    monkeypatch.setattr(importer, "_drawn", swapping)
+
+    with pytest.raises(importer.CatalogImportUnavailable):
+        import_package(read_cls(carried()), origin="a file", rebuild=FakeRebuild())
+    assert list(elsewhere.iterdir()) == []

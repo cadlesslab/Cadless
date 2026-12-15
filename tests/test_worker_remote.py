@@ -1756,3 +1756,29 @@ def test_levels_that_are_not_a_list_of_records_are_read_as_none(monkeypatch, tmp
     )
 
     assert res.levels is None
+
+
+def test_an_export_directory_named_through_a_link_takes_the_build_s_files(monkeypatch, tmp_path):
+    """As it does without a worker: the caller's link is followed, once."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "out").symlink_to(real)
+    _worker_writing(monkeypatch, {"stl_path": ("model.stl", b"stl")})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "out"), config=_remote())
+
+    assert res.ok
+    assert (real / "model.stl").read_bytes() == b"stl"
+
+
+def test_a_build_into_a_directory_named_through_a_link_is_named_as_given(monkeypatch, tmp_path):
+    """The caller reads what it gave: the chat route matches a file's directory
+    against the one it named."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "out").symlink_to(real)
+    _worker_writing(monkeypatch, {"glb_path": ("model.glb", b"glb")})
+
+    res = run_code("result = 1", export_dir=str(tmp_path / "out"), config=_remote())
+
+    assert Path(res.glb_path) == tmp_path / "out" / "model.glb"
