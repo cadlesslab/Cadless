@@ -162,38 +162,41 @@ From backend 2.1.0:
   and 2.1.0 the worker.
 
 ### Importing a package rebuilds it
-An import runs every step of a package again on the build worker and keeps only
-what that rebuild writes and measures ([Importing packages](#importing-packages)).
-An engine with no `CADLESS_WORKER_URL` refuses imports, and a package past the
-import's limits is refused where it used to be imported. An item imported by an
-earlier release is an unverified preview until it is removed and its package
-imported again: the catalog marks it, the viewer draws it from
-`/versions/{id}/preview` after a format check, and nothing downloads, prints,
-copies or branches it, or reports its size. A copy or branch an earlier release
-made of one is a preview the same way, version by version, and so is one whose
-original was already gone at the first start of this release, since nothing is
-left to say it was not one. Each version stays one until it is run again
-(`POST /versions/{id}/rerun`), which rebuilds it in the unit its catalog item
-was written in and is refused where the catalog cannot say which unit that
-is: for good once that item is removed, imported again or reloaded, once a
-copy between it and the item is deleted, or where it was already gone.
-Building it again makes a new version, which is the
-engine's own, and leaves the marked one as it is. The first start logs how
-many it marked. Where that is every copy of every item, bundled ones included,
-the received catalog could not be read at that start, and each needs a rerun.
-Any other version is rerun at the scale its files were made at, which its
-STL, or failing that its OBJ, shows against a rebuild in its line's unit, or
-its filed size does where neither can be read; one made at its item's scale
-files the sizes it measured, in millimetres. One that matches no unit's
-scale is refused with nothing written, and the log says why; one serving no
-files is rerun at 1.0. A copy an earlier release's rerun already rewrote at
-1.0 serves files made at 1.0, so it is rerun at 1.0 and stays that size,
-unless its STL and OBJ are both lost or unreadable, when its sizes, still
-the catalog's, bring it back. A copy filed before sizes were kept in
-millimetres whose STL and OBJ are both lost or unreadable is rerun at 1.0 as
-well, its filed size reading as 1.0, and the files it still serves are
-written at a thousandth of their size, as every rerun before this release
-wrote them.
+An import runs every step of a package again on the build worker and keeps
+only what that rebuild writes and measures ([Importing
+packages](#importing-packages)). An engine with no `CADLESS_WORKER_URL`
+refuses imports, and a package past the import's limits is refused where it
+used to be imported. An item imported by an earlier release is an unverified
+preview until it is removed and its package imported again: the catalog marks
+it, the viewer draws it from `/versions/{id}/preview` after a format check,
+and nothing downloads, prints, copies or branches it, or reports its size. A
+copy or branch an earlier release made of one is a preview the same way,
+version by version, and so is one whose original was already gone at the first
+start of this release, since nothing is left to say it was not one. Each
+version stays one until it is run again (`POST /versions/{id}/rerun`), which
+rebuilds it at the scale its script was built at, as any version (below).
+Where that cannot be worked out, one holding the code of one of its catalog
+item's versions is rebuilt in the unit that item was written in; one holding
+other code -- a model built since in a copy that kept no times, marked with
+the rest -- goes by its files, as any other version does. A marked version is
+refused where its item's unit cannot be read: for good once that item is
+removed, imported again or reloaded, once a copy between it and the item is
+deleted, or where it was already gone.
+Building it again makes a new version, which is the engine's own, and leaves
+the marked one as it is. The first start logs how many it marked. Where that
+is every copy of every item, bundled ones included, the received catalog could
+not be read at that start, and each needs a rerun. Any other version is rerun
+at the scale its script was built at, as an edit is built (below), wherever
+that can be worked out: a copy an earlier release's rerun rewrote at 1.0 gets
+its catalog size back, and a copy filed before sizes were kept in millimetres
+is rebuilt at its item's scale whatever meshes it still serves. Where it
+cannot, the rerun goes by its files: the scale its STL, or failing that its
+OBJ, shows against a rebuild in its line's unit, or its filed size does where
+neither can be read; one serving no files goes by its filed size alone. One
+that matches no unit's scale is refused with nothing written, and the log says
+why; one with neither files nor a filed size is rerun at 1.0. A version
+rebuilt at its item's scale, or at another scale than the files it served were
+made at, files the sizes it measured, in millimetres.
 
 An edit of a version -- new parameters, a chat turn's edit, a refinement -- is
 built at the scale the version was made at, which each version now records.

@@ -336,15 +336,15 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    Everything else that succeeds is stored as a project version whose source
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
-   order of a set of shapes). Edits build at the version's scale; a marked copy
-   re-runs at its item's, others at their files', or are refused. The exception
-   to a plain re-run of a version's own code is a version in several pieces, or
-   one that turns out to rebuild into them: a single file per kind matches none
-   of the pieces recorded, and choosing between filing it as one more piece and
-   leaving every recorded piece stale would be inventing a contract rather than
-   reading one. The second case is knowable only after rebuilding — a version
-   recorded before a build could hold several files of a kind has one row per
-   kind whatever its geometry — so a rebuild runs into a staging directory,
+   order of a set of shapes). Edits build at the version's scale, else the files',
+   or refuse; a re-run too, but a marked version of item code at its item's. The
+   exception to a plain re-run of a version's own code is a version in several
+   pieces, or one that turns out to rebuild into them: a single file per kind
+   matches none of the pieces recorded, and choosing between filing it as one more
+   piece and leaving every recorded piece stale would be inventing a contract
+   rather than reading one. The second case is knowable only after rebuilding — a
+   version recorded before a build could hold several files of a kind has one row
+   per kind whatever its geometry — so a rebuild runs into a staging directory,
    never over a version's own artifacts, and is discarded there. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —
@@ -590,8 +590,8 @@ catalog content read-only.
   loader converts an item's sizes from its domain's units, in place where an
   earlier engine filed them unconverted; an item whose ledger entry predates
   content hashing, any copy of it, and a copy made before then keep the item's
-  unit until re-run. Writing a version's back into an item converts them again
-  (`StepGeometry.in_authoring_units`). The grid and axes size from the model.
+  unit until a re-run tells their scale. Writing a version's back into an item
+  converts them again (`StepGeometry.in_authoring_units`). The grid and axes size from the model.
 - `docs/pipeline.md` is the detailed source for repair, progress, thread, and
   process sequencing; this document intentionally does not duplicate it.
 

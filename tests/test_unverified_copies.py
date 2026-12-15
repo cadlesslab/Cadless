@@ -22,7 +22,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.catalog_state import COPY_REFUSAL, built_scale, is_unverified_copy, ledger_for
+from backend.catalog_state import (
+    COPY_REFUSAL,
+    authoring_units,
+    built_scale,
+    is_unverified_copy,
+    ledger_for,
+)
 from backend.routers import chat as chat_routes
 from backend.routers import printing as printing_routes
 from cadless import user_settings
@@ -673,6 +679,170 @@ def _rerun_measures(monkeypatch, bbox: tuple[float, float, float]) -> list[float
     return scales
 
 
+def _a_copy_that_kept_no_times_of_a_metres_item(
+    store: Store, *, serving: bool = True, copied_serving: bool = True, second: str | None = None
+) -> tuple[int, int]:
+    """A copy of an item written in metres, made before copies kept their versions'
+    times: the version it copied, holding the item's code, and a 30 by 30 by 10 mm
+    cube built in it since, serving its STL where ``serving``. Both are marked.
+
+    The copied version serves the item's files where ``copied_serving``. Where
+    ``second`` is given, the item has a second version holding that code, and the
+    copied version holds it, serving nothing."""
+    _written_in(store, "old-kit", "house")
+    _received("old-kit")
+
+    async def go():
+        item = await _item(store, "old-kit")
+        if second is not None:
+            await store.add_version(item, "s2", second, ok=True)
+        copy = await store.create_project("old-kit (copy)")
+        if copied_serving and second is None:
+            copied = await _version(store, copy.id)
+        else:
+            code = second if second is not None else "result = 1\n"
+            copied = await store.add_version(
+                copy.id, "s1", code, ok=True, volume=5.0, bbox=(1.0, 2.0, 3.0)
+            )
+        cube = await store.add_version(
+            copy.id, "a cube", "result = cube(30, 30, 10)\n", ok=True, bbox=(30.0, 30.0, 10.0)
+        )
+        return item, copy.id, copied.id, cube.id
+
+    item, copy, copied, cube = run(go())
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (item, copy))
+    con.commit()
+    con.close()
+    _as_an_earlier_release_left(store, copy)
+    _settle(store)
+    if serving:
+        _serving(store, cube, ("model.stl", _stl(30.0, 30.0, 10.0)))
+    assert _marks(store, copy) == [True, True]
+    return copied, cube
+
+
+def test_a_model_built_in_a_marked_copy_is_not_rerun_at_its_item_s_unit(store, monkeypatch):
+    """The mark says the files may be a package's, not that the code is the item's."""
+    _, cube = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    scales = _rerun_measures(monkeypatch, (30.0, 30.0, 10.0))
+
+    with _client(store) as client:
+        client.post(f"/versions/{cube}/rerun")
+        payload = client.get(f"/versions/{cube}").json()
+
+    assert scales[-1] == 1.0
+    assert payload["bbox"] == pytest.approx([30.0, 30.0, 10.0])
+
+
+def test_a_model_built_in_a_marked_copy_serving_no_files_is_rerun_at_1(store, monkeypatch):
+    """Its code is not its item's, so it is read as any version is: one serving no
+    files goes by the size filed for it, which a build at 1.0 matches."""
+    _, cube = _a_copy_that_kept_no_times_of_a_metres_item(store, serving=False)
+    scales = _rerun_measures(monkeypatch, (30.0, 30.0, 10.0))
+
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{cube}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales[-1] == 1.0
+    stl = Path(store.version_artifact_dir(cube)) / "model.stl"
+    assert stl.read_bytes() == _stl(30.0, 30.0, 10.0)
+
+
+def test_a_model_built_in_a_marked_copy_with_neither_files_nor_a_size_is_rerun_at_1(
+    store, monkeypatch
+):
+    """Nothing filed corrects a first build: its code not being its item's is all
+    that keeps it from being built at its item's unit."""
+    _, cube = _a_copy_that_kept_no_times_of_a_metres_item(store, serving=False)
+    _filed(store, cube, None)
+    scales = _rerun_measures(monkeypatch, (30.0, 30.0, 10.0))
+
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{cube}/rerun")
+        payload = client.get(f"/versions/{cube}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1.0]
+    assert payload["bbox"] == pytest.approx([30.0, 30.0, 10.0])
+
+
+@pytest.mark.parametrize(("which", "why"), [("copied", "item gone"), ("cube", "ledger unreadable")])
+def test_a_marked_version_whose_item_s_unit_cannot_be_read_is_not_run_again(
+    store, monkeypatch, which, why
+):
+    """Whatever code it holds: where the unit cannot be read the line may no longer
+    reach the item, and then nothing tells whose code the version holds."""
+    copied, cube = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    vid = copied if which == "copied" else cube
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        if why == "item gone":
+            copy = run(store.get_project(run(store.get_version(vid)).project_id))
+            run(store.delete_project(copy.derived_from_project_id))
+        else:
+            ledger_for(store).path.write_text("{not json")
+        refused = client.post(f"/versions/{vid}/rerun")
+
+    assert refused.status_code == 409
+    assert scales == []
+    assert run(store.get_version(vid)).unverified_copy is True
+
+
+@pytest.mark.parametrize(
+    "copy", ["of its first version", "of its second version"], ids=["first", "second"]
+)
+def test_a_marked_copy_of_its_item_s_code_serving_no_files_is_rerun_at_its_item_s_unit(
+    store, monkeypatch, copy
+):
+    """With no file to show a scale, the code says it: any of the item's versions'
+    is written in the item's unit."""
+    second = "result = 2\n" if copy == "of its second version" else None
+    copied, _ = _a_copy_that_kept_no_times_of_a_metres_item(
+        store, copied_serving=False, second=second
+    )
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        assert client.post(f"/versions/{copied}/rerun").status_code == 200
+
+    assert scales == [1000.0]
+
+
+def test_a_project_nothing_was_copied_or_branched_from_is_written_in_millimetres(store):
+    own = run(store.create_project("own"))
+
+    assert run(authoring_units(store, own)) == "mm"
+
+
+def test_a_line_that_comes_back_on_itself_has_no_unit_to_read(store):
+    """Followed round and round it reaches no item, and nothing says it began as
+    the engine's own."""
+    first, second = run(store.create_project("first")), run(store.create_project("second"))
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (second.id, first.id))
+    con.execute("UPDATE projects SET derived_from_project_id=? WHERE id=?", (first.id, second.id))
+    con.commit()
+    con.close()
+
+    assert run(authoring_units(store, run(store.get_project(first.id)))) is None
+
+
+def test_a_marked_copy_of_its_item_s_code_is_rerun_at_its_item_s_unit(store, monkeypatch):
+    """With no times kept there is no line to read its scale by, and its files are a
+    package's: the code it holds is what says the item's unit is its own."""
+    copied, _ = _a_copy_that_kept_no_times_of_a_metres_item(store)
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+
+    with _client(store) as client:
+        answered = client.post(f"/versions/{copied}/rerun")
+
+    assert answered.status_code == 200
+    assert scales == [1000.0]
+
+
 def test_a_rerun_of_an_unmarked_copy_written_in_metres_is_built_at_the_catalog_s_size(
     store, monkeypatch
 ):
@@ -722,7 +892,7 @@ def test_a_version_built_since_in_a_copy_written_in_metres_is_rerun_at_its_own_s
         payload = client.get(f"/versions/{vid}").json()
 
     assert rerun.status_code == 200
-    assert scales == [1000.0, 1.0]
+    assert scales == [1.0]
     assert payload["volume"] == 5.0
     stl = Path(store.version_artifact_dir(vid)) / "model.stl"
     assert stl.read_bytes() == _stl(50.0, 50.0, 50.0)
@@ -854,10 +1024,12 @@ def test_a_branch_whose_source_is_gone_is_rerun_as_before(store, monkeypatch):
 
 
 def test_a_copy_whose_stl_is_lost_is_rerun_at_the_scale_its_obj_shows(store, monkeypatch):
-    """A copy filed in its item's unit reads as 1.0 by its size: the OBJ it serves
-    says otherwise, and every file it serves is kept at the catalog's size."""
+    """A copy filed in its item's unit whose item is gone reads as 1.0 by its size:
+    the OBJ it serves says otherwise, and every file it serves is kept at the
+    catalog's size."""
     _written_in(store, "kit", "house")
-    _, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    item, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    run(store.delete_project(item))
     obj = Path(store.version_artifact_dir(vid)) / "model.obj"
     obj.write_text(_obj(1000.0, 2000.0, 3000.0))
     run(store.add_artifact(vid, "obj", str(obj)))
@@ -866,7 +1038,7 @@ def test_a_copy_whose_stl_is_lost_is_rerun_at_the_scale_its_obj_shows(store, mon
         rerun = client.post(f"/versions/{vid}/rerun")
 
     assert rerun.status_code == 200
-    assert scales == [1000.0]
+    assert scales == [1.0, 1000.0]
     assert obj.read_text() == _obj(1000.0, 2000.0, 3000.0)
 
 
@@ -2119,3 +2291,214 @@ def test_a_chat_turn_measures_again_at_its_next_build_after_a_measure_fails(stor
         True,
         False,
     )
+
+
+def test_a_copy_an_earlier_rerun_shrank_is_rerun_at_its_item_s_scale(store, monkeypatch):
+    """Rewritten at 1.0 by a rerun before reruns read their scale, its files show
+    1.0; it was copied from its item, so it is rebuilt at the catalog's size."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(1.0, 2.0, 3.0))
+    _sql_bbox(store, vid, (1000.0, 2000.0, 3000.0))
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(1000.0, 2000.0, 3000.0)
+
+
+def test_a_copy_filed_in_its_item_s_unit_serving_no_mesh_is_rerun_at_its_item_s_scale(
+    store, monkeypatch
+):
+    """Filed before sizes were kept in millimetres, its size reads as 1.0, and it
+    serves no mesh to say otherwise; it was copied from its item."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", FILES["stl"])
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    assert payload["bbox"] == pytest.approx([1000.0, 2000.0, 3000.0])
+
+
+def _sql_bbox(store: Store, vid: int, bbox: tuple[float, float, float]) -> None:
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET bbox_json=? WHERE id=?", (json.dumps(list(bbox)), vid))
+    con.commit()
+    con.close()
+
+
+def test_a_copy_that_kept_no_times_is_rerun_at_the_scale_its_files_show(store, monkeypatch):
+    """Its line cannot say which of its versions it copied, so its files decide:
+    built first at its item's scale, then again at theirs."""
+    _written_in(store, "kit", "house")
+    _, vid = _unmarked_copy(store, "kit", _stl(1.0, 2.0, 3.0))
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET created_at='9999' WHERE id=?", (vid,))
+    con.commit()
+    con.close()
+    scales = _rerun_measures(monkeypatch, (1.0, 2.0, 3.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1000.0, 1.0])
+
+
+def test_a_fresh_branch_of_a_metres_item_is_rerun_at_its_item_s_scale(store, monkeypatch):
+    _written_in(store, "kit", "house")
+
+    async def go():
+        item = await store.create_project("kit", catalog_item_id="kit")
+        step = await store.add_version(
+            item.id, "s1", _METRES, ok=True, bbox=(3000.0, 3000.0, 1000.0), parameters={"w": 3.0}
+        )
+        branch = await store.branch_project(step.id)
+        return (await store.list_versions(branch.id))[0].id
+
+    seed = run(go())
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{seed}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1000.0])
+
+
+def test_a_version_serving_files_made_at_another_scale_has_its_sizes_filed_again(
+    store, monkeypatch
+):
+    """Built at 1.0 but serving files and sizes made at its item's scale, as a
+    rerun before this release could leave one: rebuilt at 1.0, its sizes are filed
+    again with the files written now."""
+    vid = _built_since(store, _metres_seed(store))
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    stl.write_bytes(_stl(3000.0, 3000.0, 1000.0))
+    run(store.add_artifact(vid, "stl", str(stl)))
+    _sql_bbox(store, vid, (3000.0, 3000.0, 1000.0))
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert (rerun.status_code, scales) == (200, [1.0])
+    assert run(store.get_version(vid)).bbox == (3.0, 3.0, 1.0)
+
+
+def test_a_branch_s_seed_serving_no_files_whose_line_is_gone_is_rerun_at_its_filed_size(
+    store, monkeypatch
+):
+    """Filed at (3000, 3000, 1000) from a script in metres, with no files to show it
+    and no line to read: its filed size tells the scale, as an edit's does."""
+    seed = _metres_seed(store)
+
+    async def go():
+        branch = await store.branch_project(seed)
+        return (await store.list_versions(branch.id))[0].id
+
+    vid = run(go())
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET unverified_copy=0 WHERE id=?", (vid,))
+    con.commit()
+    con.close()
+    copy = run(store.get_project(run(store.get_version(seed)).project_id))
+    run(store.delete_project(copy.derived_from_project_id))
+    assert run(store.list_artifacts(vid)) == []
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+        payload = client.get(f"/versions/{vid}").json()
+
+    assert rerun.status_code == 200
+    assert scales == [1.0, 1000.0]
+    assert payload["bbox"] == pytest.approx([3000.0, 3000.0, 1000.0])
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(3000.0, 3000.0, 1000.0)
+
+
+def test_a_branch_s_seed_serving_no_files_whose_copied_row_is_gone_is_rerun_at_its_unit(
+    store, monkeypatch
+):
+    """Its item still says metres, but no row says what its code was built at: built
+    at its item's unit, checked against its filed size, and an edit after agrees."""
+    seed = _metres_seed(store)
+
+    async def go():
+        branch = await store.branch_project(seed)
+        return (await store.list_versions(branch.id))[0].id
+
+    vid = run(go())
+    copy = run(store.get_project(run(store.get_version(seed)).project_id))
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET unverified_copy=0 WHERE id=?", (vid,))
+    con.execute(
+        "UPDATE script_versions SET created_at='2000-01-01T00:00:00' WHERE project_id=?",
+        (copy.derived_from_project_id,),
+    )
+    con.commit()
+    con.close()
+    scales = _rerun_measures(monkeypatch, (3.0, 3.0, 1.0))
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 200
+    assert scales == [1000.0]
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(3000.0, 3000.0, 1000.0)
+    assert _edited_at(store, monkeypatch, vid) == [1000.0]
+
+
+def test_a_second_build_that_does_not_match_the_files_either_is_refused(store, monkeypatch):
+    """Its files say 1000, and the build at 1000 measures another size again: nothing
+    is written rather than a model at neither scale."""
+    _written_in(store, "kit", "house")
+    item, vid = _unmarked_copy(store, "kit", _stl(1000.0, 2000.0, 3000.0))
+    run(store.delete_project(item))
+    scales: list[float] = []
+
+    def build(code, *, export_dir, export_scale=1.0, **_asked):
+        scales.append(export_scale)
+        grown = 1.0 if len(scales) == 1 else 2.0
+        sides = [d * export_scale * grown for d in (1.0, 2.0, 3.0)]
+        (Path(export_dir) / "model.stl").write_bytes(_stl(*sides))
+        return SimpleNamespace(ok=True, error=None, toolchain=None, volume=6.0, bbox=(1, 2, 3))
+
+    monkeypatch.setattr("backend.routers.versions.run_code", build)
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 409
+    assert scales == [1.0, 1000.0]
+    stl = Path(store.version_artifact_dir(vid)) / "model.stl"
+    assert stl.read_bytes() == _stl(1000.0, 2000.0, 3000.0)
+
+
+def test_a_version_serving_no_files_whose_rebuild_cannot_be_measured_is_refused_as_unread(
+    store, monkeypatch
+):
+    """It has no files for a rebuild to fail to match: its scale is what is unread."""
+    seed = _metres_seed(store)
+
+    async def go():
+        branch = await store.branch_project(seed)
+        return (await store.list_versions(branch.id))[0].id
+
+    vid = run(go())
+    con = sqlite3.connect(store.db_path)
+    con.execute("UPDATE script_versions SET unverified_copy=0 WHERE id=?", (vid,))
+    con.commit()
+    con.close()
+    copy = run(store.get_project(run(store.get_version(seed)).project_id))
+    run(store.delete_project(copy.derived_from_project_id))
+
+    def no_mesh(code, *, export_dir, export_scale=1.0, **_asked):
+        return SimpleNamespace(ok=True, error=None, toolchain=None, volume=1.0, bbox=(1, 1, 1))
+
+    monkeypatch.setattr("backend.routers.versions.run_code", no_mesh)
+    with _client(store) as client:
+        rerun = client.post(f"/versions/{vid}/rerun")
+
+    assert rerun.status_code == 409
+    assert "cannot be built again" in rerun.json()["detail"]
