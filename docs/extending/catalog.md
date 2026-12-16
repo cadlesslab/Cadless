@@ -300,9 +300,9 @@ each file once.
 A manifest above is **schema 1**: one item and a ladder of whole scripts. A
 **schema-2** item (`cadless/catalog/item.py`) is one node of a tree: its body is
 either one solid built by a recipe, or members, each another item placed by
-reference to its key. The engine reads, checks and stores schema-2 items; it does
-not build or open one yet, so `load_house` and `python -m cadless.catalog load`
-refuse one with that reason and schema-1 items are untouched.
+reference to its key. The engine reads, checks and stores schema-2 items; nothing
+opens or builds one as a project yet, so `load_house` and `python -m cadless.catalog
+load` refuse one with that reason and schema-1 items are untouched.
 
 ```json
 {"schema": 2, "id": "kit", "name": "Kit", "domain": "mechanical", "units": "mm",
@@ -315,6 +315,19 @@ refuse one with that reason and schema-1 items are untouched.
     "at": [0, 0, 0, 0, 0, 0, 1], "pattern": null}]},
  "key": "<item key>"}
 ```
+
+A schema-1 item can be a member of a schema-2 one without being rewritten:
+`cadless.catalog.opaque.opaque_item` reads it as the schema-2 item whose body is
+one solid built by its last step's script, with that script's `params` literal as
+its declared params and its last step's box as its envelope. It is keyed by the
+item key like any solid item, which a parent names it by, not by the content hash
+the ledger keeps, which moves with the manifest's record of its baked files. Its
+box is in its document, so a box measured again moves its key. It is placed as a unit and never opened. It is
+refused, saying why, where it cannot be one solid in millimetres: a last step
+declaring more than one body, a domain authored in another unit, or a `params`
+literal holding a list or a mapping. `cadless.catalog.tree.closure_of` turns a tree
+of schema-2 items into the items `cadless/closure.py` keys and builds, each pattern
+copy placed under its own name.
 
 `load_manifest` reads `manifest.json`, or `item.json` where there is none. A
 `manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,
