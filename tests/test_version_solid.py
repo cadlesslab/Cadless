@@ -1645,7 +1645,8 @@ def test_a_part_solid_that_is_a_link_is_not_set_apart(tmp_path):
     (run / "solid_0.brep").unlink()
     (run / "solid_0.brep").symlink_to(tmp_path / "elsewhere")
 
-    alone = version_solid._set_apart(run, tmp_path / "apart")
+    parent, _, alone = version_solid._set_apart(run, tmp_path / "artifacts")
+    os.close(parent)
 
     assert sorted(p.name for p in alone.iterdir()) == ["kit.json", "solid_1.brep"]
     assert (run / "solid_0.brep").is_symlink()

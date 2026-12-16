@@ -42,9 +42,79 @@ _AS_OPEN_MAKES = 0o666
 _NAME_KEPT = 200
 
 
+#: Where this process's descriptors can be named: a path through it reaches the
+#: very directory a descriptor is open on, whatever that directory's own path
+#: has come to lead to since.
+_BY_DESCRIPTOR = "/proc/self/fd/"
+#: The descriptors handed out by :func:`name_of`, and so the only ones a path
+#: under ``_BY_DESCRIPTOR`` is taken to name here: any other such path is opened
+#: as the path it is.
+_NAMED: set[int] = set()
+
+
+def name_of(held: int) -> str | None:
+    """A path that reaches the directory ``held`` is open on, or ``None`` on a host with no such path.
+
+    For a directory others can write above: whatever is put in place of it or of
+    one above it, a path ending here still reaches the directory held, and
+    :func:`hold_dir` takes it as a copy of ``held`` rather than opening it anew.
+    Good until :func:`forget` is called, which the caller does before closing
+    ``held``, as the number is then free for another file.
+    """
+    if not os.path.isdir(_BY_DESCRIPTOR):
+        return None
+    _NAMED.add(held)
+    return f"{_BY_DESCRIPTOR}{held}"
+
+
+def forget(held: int) -> None:
+    """End what :func:`name_of` handed out for ``held``."""
+    _NAMED.discard(held)
+
+
+def is_named(directory: str | Path | None) -> bool:
+    """Whether ``directory`` is a path :func:`name_of` handed out and has not taken
+    back, or a path under one."""
+    return directory is not None and _named(directory) is not None
+
+
+def _named(directory: str | Path) -> tuple[int, list[str]] | None:
+    """The descriptor a path under ``_BY_DESCRIPTOR`` names, and the entries below
+    it; ``None`` for any other path, and for one stepping out with ``..``."""
+    text = os.fspath(directory)
+    rest = text.removeprefix(_BY_DESCRIPTOR)
+    if rest == text:
+        return None
+    number, _, below = rest.partition("/")
+    if not (number.isascii() and number.isdigit()) or int(number) not in _NAMED:
+        return None
+    entries = [entry for entry in below.split("/") if entry not in ("", ".")]
+    if ".." in entries:
+        return None
+    return int(number), entries
+
+
 def hold_dir(directory: str | Path) -> int:
-    """``directory`` open, not followed where it is a link; the caller closes it."""
-    return os.open(directory, _DIRECTORY)
+    """``directory`` open, not followed where it is a link; the caller closes it.
+
+    A path :func:`name_of` handed out is a copy of the descriptor it names: the
+    path itself is a link to it, which opening without following would refuse. A
+    path under one is opened an entry at a time from there, none followed.
+    """
+    named = _named(directory)
+    if named is None:
+        return os.open(directory, _DIRECTORY)
+    number, entries = named
+    held = os.dup(number)
+    try:
+        for entry in entries:
+            below = os.open(entry, _DIRECTORY, dir_fd=held)
+            os.close(held)
+            held = below
+    except BaseException:
+        os.close(held)
+        raise
+    return held
 
 
 @contextmanager

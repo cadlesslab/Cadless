@@ -15,10 +15,10 @@ import asyncio
 import json
 import logging
 import os
-import shutil
-import tempfile
+import uuid
 from pathlib import Path
 
+from backend.run_dir import held_name, in_thread, staging_of
 from backend.solid_tasks import SolidTasks
 from cadless.artifact_kinds import (
     KIT_FILE,
@@ -29,20 +29,18 @@ from cadless.artifact_kinds import (
 )
 from cadless.assembly_tree import MAX_LAYOUT_BYTES
 from cadless.config import settings
+from cadless.held_files import held_dir
 from cadless.item_key import ItemKeyError
 from cadless.members import kit_record
 from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.scoped_store import AnyStore
 from cadless.solid_store import SolidRefused, SolidStore
-from cadless.staging import StagingRefused, hold, read_file
+from cadless.staging import StagingRefused, hold, read_file, remove_held_run
 
 logger = logging.getLogger(__name__)
 
-#: Where, under the artifacts directory, a solid is set apart until it is
-#: stored: in no run's own directory, so it outlives the run it came from, and
-#: where the routes make those directories, so it is moved there, not copied.
-_SET_APART_IN = "_staging"
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 async def keep_solid(
@@ -76,20 +74,34 @@ async def keep_solid(
     if not code or not settings.worker_url:
         return
     try:
-        alone = await asyncio.to_thread(
-            _set_apart, run_dir, Path(store.artifacts_dir) / _SET_APART_IN
-        )
+        apart = await in_thread(_set_apart, run_dir, store.artifacts_dir)
     except OSError as failed:
         logger.warning("version %d's solid could not be set apart: %s", version_id, failed)
         return
-    if alone is not None:
-        tasks.start(_stored(store, version_id, alone, code, built_on))
+    if apart is not None:
+        tasks.start(_stored(store, version_id, apart, code, built_on))
 
 
 async def _stored(
+    store: AnyStore, version_id: int, apart: _SetApart, code: str, built_on: str | None
+) -> str | None:
+    """Store the solid or solids set apart as ``version_id``'s root; its key, or ``None``."""
+    parent, name, made_at = apart
+    try:
+        with held_name(parent, name, made_at) as alone:
+            return await _keep(store, version_id, alone, code, built_on)
+    except OSError:
+        logger.warning("version %d's solid could not be stored", version_id, exc_info=True)
+    finally:
+        await asyncio.to_thread(remove_held_run, parent, name)
+        os.close(parent)
+    return None
+
+
+async def _keep(
     store: AnyStore, version_id: int, alone: Path, code: str, built_on: str | None
 ) -> str | None:
-    """Store the solid or solids set apart in ``alone`` as ``version_id``'s root; its key, or ``None``."""
+    """:func:`_stored`, with the solids set apart in ``alone``."""
     try:
         params = extract_params(code)
         if (alone / SOLID_FILE).is_file():
@@ -120,18 +132,26 @@ async def _stored(
         # Not passed on: the version is saved, and its solid is the store's to
         # keep or not; nothing waits on the answer to be told otherwise.
         logger.warning("version %d's solid could not be stored", version_id, exc_info=True)
-    finally:
-        await asyncio.to_thread(shutil.rmtree, alone, ignore_errors=True)
     return None
 
 
-def _set_apart(run_dir: Path, into: Path) -> Path | None:
-    """A new directory in ``into`` holding the build's solids alone, or ``None`` where it left none.
+#: A directory solids are set apart in: ``_staging`` held, the directory's name
+#: in it, and its path as made, for a host with no name for a descriptor.
+_SetApart = tuple[int, str, Path]
+
+
+def _set_apart(run_dir: Path, artifacts_dir: str | Path) -> _SetApart | None:
+    """A new directory in ``_staging`` holding the build's solids alone, or ``None`` where it left none.
 
     The solid of a build of one part, or the distinct solids of a build of
     several and its layout. Moved rather than copied, so what the run keeps is
     the build's own exports, at its export scale, and the solids go to the store
-    alone.
+    alone. In ``_staging`` itself, in no run's own directory, so it outlives the
+    run it came from -- a candidate build's run is inside the turn's, which the
+    turn removes; made through the ``_staging`` its run was made in, held, and
+    moved into from the run's own directory held, so a link put in place of
+    either takes nothing. The caller removes it, and closes ``_staging``, with
+    :func:`_stored`.
     """
     solid = run_dir / SOLID_FILE
     if _plain(solid):
@@ -143,15 +163,25 @@ def _set_apart(run_dir: Path, into: Path) -> Path | None:
         ]
     else:
         return None
-    into.mkdir(parents=True, exist_ok=True)
-    alone = Path(tempfile.mkdtemp(prefix="solid-", dir=into))
+    made = f"solid-{uuid.uuid4().hex}"
+    parent, staging = staging_of(run_dir, artifacts_dir)
     try:
-        for name in names:
-            (run_dir / name).rename(alone / name)
-    except OSError:
-        shutil.rmtree(alone, ignore_errors=True)
+        with held_dir(run_dir) as run:
+            os.mkdir(made, dir_fd=parent)
+            try:
+                alone = os.open(made, _DIRECTORY, dir_fd=parent)
+                try:
+                    for name in names:
+                        os.rename(name, name, src_dir_fd=run, dst_dir_fd=alone)
+                finally:
+                    os.close(alone)
+            except BaseException:
+                remove_held_run(parent, made)
+                raise
+    except BaseException:
+        os.close(parent)
         raise
-    return alone
+    return parent, made, staging / made
 
 
 def _plain(path: Path) -> bool:

@@ -39,7 +39,7 @@ from cadless.assembly_check import (
 from cadless.assembly_tree import MAX_PARTS, parts_record
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
-from cadless.held_files import hold_dir, write_new
+from cadless.held_files import hold_dir, is_named, write_new
 from cadless.item_key import helpers_called, is_toolchain, toolchain_identity
 from cadless.print_fit import _dimensions, _finite
 from cadless.server_paths import TOLD_MOST, told, told_logged
@@ -551,8 +551,12 @@ def run_code(
         # through a link: a link put in its place while the build runs is then
         # met, and refused, rather than followed.
         real = Path(os.path.realpath(export_dir)) if export_dir else None
+        # A held directory's name is this process's own, so the child is handed
+        # where it resolves to: the child is the build, writing as this process
+        # does, so nothing it could reach is kept from it by a name.
+        into = str(real) if is_named(export_dir) else export_dir or ""
         ran = _run_child(
-            [code_file, export_dir or "", str(export_scale), "1" if check_assembly else ""],
+            [code_file, into, str(export_scale), "1" if check_assembly else ""],
             wall=wall,
             check=check,
             kinds=kinds,
@@ -584,7 +588,10 @@ def _held_as_taken(
     if real is None:
         return replace(result, **dict.fromkeys(_FILE_FIELDS))
     try:
-        names = set(check_run(real, **_run_caps(cfg)))
+        # Checked through the directory held where the caller holds one: the
+        # path it resolved to may lead elsewhere by now.
+        checked = Path(export_dir) if is_named(export_dir) else real
+        names = set(check_run(checked, **_run_caps(cfg)))
     except StagingRefused as refused:
         return ExecResult(ok=False, error=f"the build's files were refused: {refused}")
     named = {Path(export_dir), real}
@@ -593,7 +600,10 @@ def _held_as_taken(
         if reported is None:
             return None
         path = Path(reported)
-        return reported if path.parent in named and path.name in names else None
+        if path.parent not in named or path.name not in names:
+            return None
+        # Under the name as given, as the caller reads what it gave against it.
+        return str(Path(export_dir) / path.name)
 
     return replace(result, **{field: kept(getattr(result, field)) for field in _FILE_FIELDS})
 
@@ -1411,7 +1421,10 @@ def _run_remote(
             # Resolved before the worker is asked, as run_code resolves it before
             # its child runs: a caller may name the directory through a link,
             # and one put in its place after this is then met, and refused.
-            real = Path(os.path.realpath(export_dir))
+            # A held directory's name is not resolved: it is taken as the
+            # directory held, which is already what no link can redirect.
+            held = is_named(export_dir)
+            real = Path(export_dir) if held else Path(os.path.realpath(export_dir))
         try:
             run_dir = open_run(cfg.worker_staging_root)
         except OSError as exc:

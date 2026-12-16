@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _PROBE = r"""
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -68,7 +69,8 @@ async def go():
         logging.getLogger("httpx").info("a library's own line")
         alone.mkdir()
         (alone / "solid.brep").write_bytes(b"a one-part build's solid")
-        await _stored(Refusing(), 7, alone, "result = 1", None)
+        parent = os.open(alone.parent, os.O_RDONLY | os.O_DIRECTORY)
+        await _stored(Refusing(), 7, (parent, alone.name, alone), "result = 1", None)
         built = alone.parent / "leaf.brep"
         built.write_bytes(b"a solid")
         leaf = closure.ResolvedLeaf("the-leaf-key", "leaf", "result = 1", {}, {})
