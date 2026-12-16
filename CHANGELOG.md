@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.4](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.3...backend-v2.2.4) (2026-12-16)
+
+
+### Fixes
+
+* take a version's build through the staging directory the API made ([#199](https://github.com/cadlesslab/Cadless/issues/199)) ([dcc29df](https://github.com/cadlesslab/Cadless/commit/dcc29dfec62446601b520a10ba4f598e17ebea88))
+
 ## [2.2.3](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.2...backend-v2.2.3) (2026-12-15)
 
 
