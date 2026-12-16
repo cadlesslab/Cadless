@@ -1156,11 +1156,13 @@ _FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 def document_bytes(document: Mapping[str, Any]) -> bytes:
-    """``document`` in the one form an item document is written in: UTF-8, keys
-    sorted, no constant JSON has no word for. What a package carries and what the
-    store keeps are both this, so neither keeps bytes the key was not read from."""
-    return (
-        json.dumps(document, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    """``document`` in the one form an item document is written in: compact UTF-8,
+    keys sorted, no constant JSON has no word for. What a package carries and what
+    the store keeps are both this, so neither keeps bytes the key was not read
+    from. Compact, because indentation grows with nesting and would take a
+    document written back out past the size it was read in under."""
+    return json.dumps(
+        document, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
 
 

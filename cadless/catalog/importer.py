@@ -106,6 +106,10 @@ MOST_ITEM_DOCUMENT_BYTES = 1024 * 1024
 # before it offers `import_closure` at all.
 MOST_STORED_ITEMS = 10_000
 MOST_STORED_BYTES = 1024 * 1024 * 1024
+# How many times an import tries to place one item before it reports the store as
+# unwritable: each try places it, finds it placed, or clears what is in the way,
+# so only a store changed under it as fast as it reads it runs out.
+MOST_PLACE_ATTEMPTS = 8
 
 # The largest rebuilt mesh an import reads to draw a picture of: a binary STL
 # of as many triangles as a drawing may hold. It is read in this process, and
@@ -1582,15 +1586,16 @@ class _Checked:
 def import_closure(package: ClsPackage) -> ClosureImport:
     """Check a format-2 package whole, then keep each of its items under its key.
 
-    Nothing is written until every item is read and checked
-    (:func:`checked_closure`), every recipe has passed the code gate, and the
-    store has room. Each item the store holds as itself is left as it is: the key
-    names the content, and the first write is the one kept. Any other is written
-    whole into staging and moved into place in one step, replacing a directory
-    under its key that does not read back as that key. What is written is the
-    import's own serialisation of the checked document and the checked recipe,
-    never the package's bytes; the package's artifacts are not kept, since a part
-    file is kept only from a rebuild and no schema-2 item is rebuilt yet.
+    Nothing is written until every item is read and checked (:func:`_read_closure`),
+    every recipe has passed the code gate, and the store has room. Each item the
+    store holds as itself is left as it is: the key names the content, and the
+    first write is the one kept. Every other is written whole into staging, every
+    staged file and directory is flushed to disk, and each is then moved into
+    place in one step (:func:`_place`); the store's directory is flushed once
+    after. What is written is the import's own serialisation of the checked
+    document and the checked recipe, never the package's bytes; the package's
+    artifacts are not kept, since a part file is kept only from a rebuild and no
+    schema-2 item is rebuilt yet.
 
     Raises :class:`CatalogImportError` for a package refused for what it carries,
     :class:`CatalogImportTooLarge` past a code cap or the store's caps, and
@@ -1603,15 +1608,26 @@ def import_closure(package: ClsPackage) -> ClosureImport:
         raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
     store = imported_item_store()
     _ensure_writable(store)
-    wanted = [listed.key for listed in package.closure() if not _holds(store, listed.key)]
+    wanted = [listed.key for listed in package.closure() if not _holds(store / listed.key)]
     _refuse_past_store_caps(store, [checked[key] for key in wanted])
     stored: list[str] = []
     held: list[str] = [key for key in checked if key not in wanted]
-    for key in wanted:
-        if _store_item(checked[key], store / key):
-            stored.append(key)
-        else:
-            held.append(key)
+    staged: dict[str, Path] = {}
+    try:
+        try:
+            for key in wanted:
+                staged[key] = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
+                _write_staged(staged[key], checked[key].files())
+            for key in wanted:
+                (stored if _place(staged[key], store / key) else held).append(key)
+            if stored:
+                _flush_dir(store)
+        except OSError as exc:
+            logger.exception("could not store the imported items")
+            raise CatalogImportUnavailable("could not write the imported items") from exc
+    finally:
+        for staging in staged.values():
+            shutil.rmtree(staging, ignore_errors=True)
     return ClosureImport(
         root=package.root or "",
         stored=tuple(stored),
@@ -1620,18 +1636,53 @@ def import_closure(package: ClsPackage) -> ClosureImport:
     )
 
 
-def _holds(store: Path, key: str) -> bool:
-    """Whether ``store/<key>`` reads back as the item ``key`` names.
+def _holds(target: Path) -> bool:
+    """Whether ``target`` holds exactly the item its name keys, and nothing else.
 
-    A directory that does not -- a document missing or damaged, or one keyed
-    otherwise -- holds nothing, and an import replaces it: were it kept, the key
-    would be held by something that is not it, for good.
+    It must be a directory, not a link, holding ``item.json`` as a plain file and,
+    for a solid and only for one, ``steps/`` holding ``recipe.py`` as a plain
+    file, with no other entry and no link anywhere; and the document must read
+    back as the item its name keys. Anything else holds nothing, and an import
+    replaces it: were it kept, the key would be held by something that is not it,
+    for good, and a link could make what it holds change after it was checked.
     """
     try:
-        found = load_manifest(store / key)
+        if not stat.S_ISDIR(os.lstat(target).st_mode):
+            return False
+        top = _plain_entries(target)
+        if top.get(ITEM_DOCUMENT) != "file":
+            return False
+        steps_dir, recipe_name = ITEM_RECIPE.split("/")
+        has_steps = top.get(steps_dir) == "dir"
+        if set(top) - {ITEM_DOCUMENT, steps_dir} or (steps_dir in top and not has_steps):
+            return False
+        if has_steps and _plain_entries(target / steps_dir) != {recipe_name: "file"}:
+            return False
+        found = load_manifest(target)
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(found, ItemV2) and found.key == key
+    return (
+        isinstance(found, ItemV2)
+        and found.key == target.name
+        and isinstance(found.body, SolidBody) == has_steps
+    )
+
+
+def _plain_entries(directory: Path) -> dict[str, str]:
+    """Each entry of ``directory``: ``file`` or ``dir`` where it is a plain one, and
+    ``other`` where it is a link or anything else."""
+    found = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_symlink():
+                found[entry.name] = "other"
+            elif entry.is_dir(follow_symlinks=False):
+                found[entry.name] = "dir"
+            elif entry.is_file(follow_symlinks=False):
+                found[entry.name] = "file"
+            else:
+                found[entry.name] = "other"
+    return found
 
 
 def _refuse_past_store_caps(store: Path, adding: list[_Checked]) -> None:
@@ -1661,68 +1712,72 @@ def _refuse_past_store_caps(store: Path, adding: list[_Checked]) -> None:
         )
 
 
-def _store_item(found: _Checked, target: Path) -> bool:
-    """Write one item into staging, flushed to disk, and move it to ``target``.
+def _place(staging: Path, target: Path) -> bool:
+    """Move the staged item ``staging`` to ``target``; false where ``target`` already
+    holds the key, which is then left as it is and is the copy kept.
 
-    False where another import put the key in place first, which is then the one
-    kept. A directory already at ``target`` that does not hold the key is moved
-    aside first and removed after: a key is either absent or whole, never half
-    written. Every file and directory is flushed before the move, and the store
-    after it, so a crash cannot leave a key named by a directory whose files never
-    reached the disk.
+    The move is tried first, and a target is moved aside only once it is found
+    not to hold the key, so two imports of one key never take each other's copy
+    away. What was moved aside is read again before it is removed: another
+    import can have put a good copy there in between, and that one is put back.
+    Each round either places this copy or finds one placed, or clears what is in
+    the way; past :data:`MOST_PLACE_ATTEMPTS` of them the store is being changed
+    faster than it can be read, which is reported as an import that could not be
+    written. A link at the key, dangling or not, is in the way like anything else
+    (``lexists``, not ``exists``).
     """
-    staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
-    aside: Path | None = None
-    try:
-        for relative, blob in found.files().items():
-            _write_flushed(staging, relative, blob)
-        _flush_dir(staging)
-        if target.exists():
-            aside = set_aside(target, prefix=REMOVING_PREFIX)
+    for _ in range(MOST_PLACE_ATTEMPTS):
         try:
             staging.rename(target)
+            return True
         except OSError:
-            if _holds(target.parent, target.name):
+            if _holds(target):
                 return False
-            raise
-        _flush_dir(target.parent)
-    except OSError as exc:
-        logger.exception("could not store the imported item %s", target.name)
-        raise CatalogImportUnavailable("could not write the imported items") from exc
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-        if aside is not None:
-            discard_set_aside(aside)
-    return True
+        if not os.path.lexists(target):
+            continue
+        try:
+            aside = set_aside(target, prefix=REMOVING_PREFIX)
+        except FileNotFoundError:
+            continue
+        if _holds(aside):
+            try:
+                put_back(aside, target)
+                return False
+            except OSError:
+                pass
+        discard_set_aside(aside)
+    raise OSError(f"the key {target.name} changed under {MOST_PLACE_ATTEMPTS} attempts to place it")
 
 
-def _write_flushed(root: Path, relative: str, blob: bytes) -> None:
-    """Write ``blob`` as ``root/relative``, made new and flushed to disk, without
-    following a link; its directory is made and flushed too."""
-    *dirs, name = relative.split("/")
-    where = root
-    for part in dirs:
-        where = where / part
-        where.mkdir(exist_ok=True)
-    with held_dir(where) as held:
-        with create(held, name) as written:
-            written.write(blob)
-            written.flush()
-            os.fsync(written.fileno())
-        os.fsync(held)
+def _write_staged(staging: Path, files: Mapping[str, bytes]) -> None:
+    """Write ``files`` (relative name -> bytes) into ``staging``, each made new without
+    following a link, and flush each file and then each directory to disk.
+
+    Everything is flushed before :func:`_place` moves the directory, so a crash
+    cannot leave a key naming a directory whose files never reached the disk; the
+    directories are flushed once each, after all of their files.
+    """
+    directories = [staging]
+    for relative, blob in files.items():
+        *dirs, name = relative.split("/")
+        where = staging
+        for part in dirs:
+            where = where / part
+            if where not in directories:
+                where.mkdir()
+                directories.append(where)
+        with held_dir(where) as held:
+            with create(held, name) as written:
+                written.write(blob)
+                written.flush()
+                os.fsync(written.fileno())
+    for directory in reversed(directories):
+        _flush_dir(directory)
 
 
 def _flush_dir(directory: Path) -> None:
     with held_dir(directory) as held:
         os.fsync(held)
-
-
-def checked_closure(package: ClsPackage) -> dict[str, ItemV2]:
-    """Every item of a format-2 package read and checked against the others, by key.
-
-    See :func:`_read_closure` for what is checked.
-    """
-    return {key: found.item for key, found in _read_closure(package).items()}
 
 
 def _read_closure(package: ClsPackage) -> dict[str, _Checked]:

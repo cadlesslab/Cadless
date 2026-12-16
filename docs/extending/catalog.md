@@ -335,7 +335,7 @@ package's documents (below). A schema-2 item is refused unless:
 | Offers | `{"path": [...], "feature": ...}`, never `"member/feature"`; the path's first name is a member or a copy of this body. A solid offers nothing |
 | Joints | `{"ends": [{"path", "feature"}, {"path", "feature"}], "fit"}`, each path starting at a member of this body |
 | Steps and features | a step names members of the body; feature names are unique |
-| Sizes | at most 1,024 members, 1,024 copies a pattern, 1,024 joints, 256 steps, 256 features and 256 offers; every envelope, size and release heading finite |
+| Sizes | at most 1,024 members, 1,024 copies a pattern, 1,024 joints, 256 steps, 256 features, 256 offers, 256 params (declared or placed), 64 sizes a feature, 2,048 names a step and 64 names a path; every envelope, size and release heading finite |
 | Nothing else | a field the schema does not define is refused: it would be keyed, and so trusted, unread. A value of the wrong JSON type is refused, not converted |
 
 **Package format 2 is a closure.** `pack_closure` in `cadless/catalog/pack.py`
@@ -374,11 +374,14 @@ toward the 1 MiB of code a package holds, however often it is placed; the caps
 are checked off the entries' lengths before any recipe is parsed. Each item is
 then written whole, flushed to disk and moved into
 `$CADLESS_DATA_DIR/imported-items/<key>/` (`item.json`, `steps/recipe.py`). What
-is written is the import's own: the checked document in one form (UTF-8, keys
-sorted, two-space indent) and the recipe exactly as checked, never the bytes the
-package carried. A key whose directory reads back as that key is skipped, the
-first write being the one kept; one that does not (a damaged or foreign
-directory) is replaced. No artifact is kept, since a part file is kept only from
+is written is the import's own: the checked document in one form (compact UTF-8,
+keys sorted) and the recipe exactly as checked, never the bytes the package
+carried. A key is held only by a directory holding exactly those files, with no
+link anywhere, whose document reads back as that key; it is skipped, the first
+write being the one kept. Anything else under the key (a damaged or foreign
+item, a stray file, a link, dangling or not) is replaced. Two imports of one key
+at once both succeed and keep one copy: each tries its move first, and moves
+what is in the way aside only once it is found not to hold the key. No artifact is kept, since a part file is kept only from
 a rebuild and no schema-2 item is rebuilt yet. The result says the items are
 stored and why they cannot be opened. `stage_package` and the import route
 refuse a format-2 package with that sentence.
@@ -387,8 +390,9 @@ The store holds at most 10,000 items and 1 GiB, and an import that would pass
 either is refused. Nothing removes an item from it yet, and the caps are one
 store's, not one person's. The result also says which keys were already held,
 which tells whoever imports what the store had before. So a route that takes
-packages from more than one person must add its own quota per source, and scope
-what it reports, before it offers `import_closure`.
+packages from more than one person must add its own quota per source, a way to
+remove what a source stored, and scope what it reports, before it offers
+`import_closure`.
 
 **Signatures.** Format 1 is unchanged: its `signature` entry stays outside the
 digest. A format-2 package carrying `signature` is **refused**, not read as

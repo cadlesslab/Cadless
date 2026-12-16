@@ -359,8 +359,10 @@ def load_manifest(house_dir: Path) -> CatalogManifest | ItemV2:
         raise ValueError(f"no manifest.json in {house_dir}")
     document = json.loads(manifest_path.read_text(encoding="utf-8"))
     schema = document.get("schema", _FIRST_SCHEMA) if isinstance(document, dict) else None
-    if schema == SCHEMA_VERSION and not isinstance(schema, bool):
-        return load_item(house_dir, document)
+    if schema == SCHEMA_VERSION:
+        # Read again as strictly as any schema-2 document: the lax read above
+        # keeps the last of two equal names, which a key must not depend on.
+        return load_item(house_dir, read_document(manifest_path.read_bytes()))
     if schema != _FIRST_SCHEMA:
         raise ValueError(f"{manifest_path} states schema {schema!r}, which this engine cannot read")
     manifest = CatalogManifest.model_validate(document)

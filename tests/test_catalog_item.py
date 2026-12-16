@@ -363,3 +363,55 @@ def test_load_house_refuses_a_schema_2_item(tmp_path):
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     with pytest.raises(ValueError, match="cannot be opened"):
         asyncio.run(load_house(store, Ledger(tmp_path / "ledger.json"), tmp_path / "item"))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "most"),
+    [
+        (
+            lambda d: d.update(params={f"p{i}": {"type": "int", "value": 1} for i in range(257)}),
+            256,
+        ),
+        (lambda d: d["interface"]["features"][0].update(sizes={f"s{i}": 1 for i in range(65)}), 64),
+    ],
+)
+def test_a_leaf_map_past_its_cap_is_refused(spoil, most):
+    document = leaf(features=[feature("seat")])
+    spoil(document)
+    with pytest.raises(ValueError, match=f"at most {most}"):
+        item_from_document(keyed(document))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "most"),
+    [
+        (
+            lambda d: d["body"]["members"][0]["ref"].update(
+                params={f"p{i}": 1 for i in range(257)}
+            ),
+            256,
+        ),
+        (lambda d: d["body"]["steps"].append({"instruction": "s", "members": ["w"] * 2049}), 2048),
+        (
+            lambda d: d["body"]["steps"].append(
+                {"instruction": "s", "pose": {f"n{i}": list(IDENTITY) for i in range(2049)}}
+            ),
+            2048,
+        ),
+        (lambda d: d["interface"]["offers"].append({"path": ["w"] * 65, "feature": "f"}), 64),
+    ],
+)
+def test_a_body_map_or_path_past_its_cap_is_refused(spoil, most):
+    document = assembly("kit", [member("w", leaf())])
+    spoil(document)
+    with pytest.raises(ValueError, match=f"at most {most}"):
+        item_from_document(keyed(document))
+
+
+def test_a_schema_2_manifest_json_naming_a_field_twice_is_refused(tmp_path):
+    text = json.dumps(leaf())
+    (tmp_path / "manifest.json").write_text(
+        text.replace('"units": "mm"', '"units": "m", "units": "mm"')
+    )
+    with pytest.raises(ValueError, match="twice"):
+        load_manifest(tmp_path)

@@ -30,8 +30,9 @@ for the same things:
   refused rather than carried: it would be keyed, and so trusted, without being
   understood. A value of the wrong JSON type is refused rather than converted,
   since the key is over the value as written.
-- **Bounded.** Each list an item holds has a cap, so reading one costs at most
-  what the caps allow, and each check over them is linear.
+- **Bounded.** Each list and map an item holds has a cap (a pose and a triple have
+  a fixed length), so reading one costs at most what the caps allow, and each
+  check over them is linear.
 """
 
 from __future__ import annotations
@@ -87,6 +88,10 @@ MOST_FEATURES = 256
 MOST_OFFERS = 256
 MOST_STEPS = 256
 MOST_JOINTS = 1024
+MOST_PARAMS = 256
+MOST_SIZES = 64
+MOST_STEP_NAMES = 2048
+MOST_PATH_DEPTH = 64
 
 
 class _Strict(BaseModel):
@@ -162,6 +167,11 @@ class Param(_Strict):
     value: bool | int | float | str
 
 
+Params = Annotated[dict[str, Param], Field(max_length=MOST_PARAMS)]
+PlacedParams = Annotated[dict[str, bool | int | float | str], Field(max_length=MOST_PARAMS)]
+MemberPath = Annotated[list[str], Field(min_length=1, max_length=MOST_PATH_DEPTH)]
+
+
 def _typed(values: Mapping[str, object], types: Mapping[str, str], what: str) -> None:
     try:
         typed_params(values, types)
@@ -173,7 +183,7 @@ class ItemRef(_Strict):
     """Another item, by its id, the params it is placed with, and its key."""
 
     id: str
-    params: dict[str, bool | int | float | str] = Field(default_factory=dict)
+    params: PlacedParams = Field(default_factory=dict)
     key: Key
 
 
@@ -224,7 +234,7 @@ class Feature(_Strict):
     name: str
     kind: Literal["bore", "peg", "face", "slot", "free"]
     frame: Pose
-    sizes: dict[str, float] = Field(default_factory=dict)
+    sizes: Annotated[dict[str, float], Field(max_length=MOST_SIZES)] = Field(default_factory=dict)
 
     @field_validator("sizes")
     @classmethod
@@ -238,7 +248,7 @@ class FeatureRef(_Strict):
     feature's name there. An offer is one, offered as the item's own; so is each
     end of a joint."""
 
-    path: Annotated[list[str], Field(min_length=1)]
+    path: MemberPath
     feature: str
 
 
@@ -270,8 +280,10 @@ class Step(_Strict):
     """One instruction: the members it puts on, and where it holds any of them."""
 
     instruction: str
-    members: list[str] = Field(default_factory=list)
-    pose: dict[str, Pose] = Field(default_factory=dict)
+    members: Annotated[list[str], Field(max_length=MOST_STEP_NAMES)] = Field(default_factory=list)
+    pose: Annotated[dict[str, Pose], Field(max_length=MOST_STEP_NAMES)] = Field(
+        default_factory=dict
+    )
 
 
 class SolidBody(_Strict):
@@ -348,7 +360,7 @@ class ItemV2(_Strict):
     name: str
     domain: str
     units: str
-    params: dict[str, Param] = Field(default_factory=dict)
+    params: Params = Field(default_factory=dict)
     interface: Interface = Field(default_factory=Interface)
     body: Annotated[SolidBody | MembersBody, Field(discriminator="kind")]
     key: Key

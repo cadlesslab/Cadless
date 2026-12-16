@@ -294,8 +294,8 @@ def test_what_is_stored_is_the_imports_own_writing_of_the_checked_document():
         (lambda raw: raw.decode().encode("utf-16"), "UTF-8"),
         (lambda raw: raw.decode().encode("utf-32"), "UTF-8"),
         (lambda raw: b"\xef\xbb\xbf" + raw, "byte order mark"),
-        (lambda raw: raw.replace(b'"kind": "solid"', b'"kind": "solid", "kind": "solid"'), "twice"),
-        (lambda raw: raw.replace(b'"envelope": null', b'"envelope": [NaN, 1, 1]'), "NaN"),
+        (lambda raw: raw.replace(b'"kind":"solid"', b'"kind":"solid","kind":"solid"'), "twice"),
+        (lambda raw: raw.replace(b'"envelope":null', b'"envelope":[NaN,1,1]'), "NaN"),
     ],
 )
 def test_a_document_not_written_strictly_is_refused(spoil, said):
@@ -312,7 +312,7 @@ def test_a_recipe_stated_twice_in_one_body_is_refused_whichever_one_a_reader_kee
     entries, meta = opened(packed_kit())
     name = f"items/{plate['key']}/item.json"
     evil = json.dumps("import os\nparams = {'w': 1.0}\nresult = os.getcwd()\n").encode()
-    entries[name] = entries[name].replace(b'"kind": "solid"', b'"kind": "solid", "recipe": ' + evil)
+    entries[name] = entries[name].replace(b'"kind":"solid"', b'"kind":"solid","recipe":' + evil)
     with pytest.raises(CatalogImportError, match="twice"):
         import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
 
@@ -631,3 +631,180 @@ def test_an_offer_through_a_copy_of_a_pattern_reads_the_patterns_item():
 def test_a_closure_is_not_staged_as_a_catalog_item():
     with pytest.raises(CatalogImportError, match="format 2"):
         stage_package(read_cls(packed_kit()), origin="a file")
+
+
+# --- what holds a key, and two imports of one key at once ------------------- #
+
+
+def _good_copies(tmp_path) -> dict[str, pathlib.Path]:
+    """A good stored copy of each item of the kit, kept outside the store, and the store emptied."""
+    import_closure(read_cls(packed_kit()))
+    copies = {}
+    for stored in imported_item_store().iterdir():
+        copies[stored.name] = tmp_path / "copies" / stored.name
+        shutil.copytree(stored, copies[stored.name])
+        shutil.rmtree(stored)
+    return copies
+
+
+def _is_good(key: str) -> bool:
+    stored = imported_item_store() / key
+    names = sorted(p.relative_to(stored).as_posix() for p in stored.rglob("*"))
+    solid = (stored / "steps").exists()
+    expected = ["item.json", "steps", "steps/recipe.py"] if solid else ["item.json"]
+    return (
+        names == expected
+        and not any(p.is_symlink() for p in stored.rglob("*"))
+        and (load_manifest(stored).key == key)
+    )
+
+
+def _plate_key() -> str:
+    return a_kit()[0]["key"]
+
+
+def _bracket_key() -> str:
+    return a_kit()[1]["key"]
+
+
+def _symlinked_document(copies, target):
+    shutil.copytree(copies[target.name], target)
+    (target / "item.json").unlink()
+    (target / "item.json").symlink_to(copies[target.name] / "item.json")
+
+
+def _no_recipe(copies, target):
+    shutil.copytree(copies[target.name], target)
+    shutil.rmtree(target / "steps")
+
+
+def _an_extra_entry(copies, target):
+    shutil.copytree(copies[target.name], target)
+    (target / "notes.txt").write_text("extra")
+
+
+def _symlinked_steps(copies, target):
+    shutil.copytree(copies[target.name], target)
+    shutil.rmtree(target / "steps")
+    (target / "steps").symlink_to(copies[target.name] / "steps")
+
+
+def _symlinked_recipe(copies, target):
+    shutil.copytree(copies[target.name], target)
+    (target / "steps" / "recipe.py").unlink()
+    (target / "steps" / "recipe.py").symlink_to(copies[target.name] / "steps" / "recipe.py")
+
+
+def _another_items_files(copies, target):
+    shutil.copytree(copies[_bracket_key()], target)
+
+
+def _a_dangling_link(copies, target):
+    target.symlink_to(target.parent / "nowhere")
+
+
+def _a_plain_file(copies, target):
+    target.write_text("in the way")
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        _symlinked_document,
+        _no_recipe,
+        _an_extra_entry,
+        _symlinked_steps,
+        _symlinked_recipe,
+        _another_items_files,
+        _a_dangling_link,
+        _a_plain_file,
+    ],
+)
+def test_a_key_held_by_anything_but_exactly_its_item_is_replaced(plant, tmp_path):
+    copies = _good_copies(tmp_path)
+    key = _plate_key()
+    imported_item_store().mkdir(exist_ok=True)
+    plant(copies, imported_item_store() / key)
+    result = import_closure(read_cls(packed_kit()))
+    assert key in result.stored
+    assert _is_good(key)
+
+
+def test_a_members_item_holding_a_recipe_is_replaced(tmp_path):
+    copies = _good_copies(tmp_path)
+    key = _bracket_key()
+    target = imported_item_store() / key
+    shutil.copytree(copies[key], target)
+    (target / "steps").mkdir()
+    shutil.copy(copies[_plate_key()] / "steps" / "recipe.py", target / "steps" / "recipe.py")
+    result = import_closure(read_cls(packed_kit()))
+    assert key in result.stored
+    assert _is_good(key)
+
+
+def test_imports_of_one_key_at_once_all_succeed_and_keep_one_good_copy():
+    import threading
+
+    payload = packed_kit()
+    threads, rounds = 8, 6
+    start = threading.Barrier(threads)
+    failures: list[BaseException] = []
+
+    def importing():
+        start.wait()
+        for _ in range(rounds):
+            try:
+                import_closure(read_cls(payload))
+            except BaseException as exc:  # noqa: BLE001 - every failure is the finding
+                failures.append(exc)
+
+    workers = [threading.Thread(target=importing) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert failures == []
+    assert all(_is_good(key) for key in (_plate_key(), _bracket_key(), a_kit()[2]["key"]))
+
+
+def test_a_document_near_its_byte_cap_is_stored_and_imported_again(monkeypatch):
+    from cadless.catalog import importer
+
+    plate = leaf("plate", features=[feature("seat")])
+    root = assembly("kit", [member(f"m{i}", plate) for i in range(200)])
+    compact = json.dumps(root, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    monkeypatch.setattr(importer, "MOST_ITEM_DOCUMENT_BYTES", len(compact.encode()))
+    import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
+    stored = (imported_item_store() / root["key"] / "item.json").read_bytes()
+    assert stored == compact.encode()
+    again = json.loads(stored)
+    shutil.rmtree(imported_item_store())
+    result = import_closure(read_cls(pack_closure([again, plate], root["key"], meta=META)))
+    assert root["key"] in result.stored
+
+
+def test_a_good_copy_placed_while_a_damaged_one_is_moved_aside_is_the_one_kept(
+    monkeypatch, tmp_path
+):
+    from cadless.catalog import importer
+
+    copies = _good_copies(tmp_path)
+    key = _plate_key()
+    target = imported_item_store() / key
+    target.mkdir(parents=True)
+    (target / "item.json").write_bytes(b"damaged")
+    real = importer.set_aside
+
+    def raced(item_dir, *, prefix):
+        # Another import clears the damaged copy and places a good one just
+        # before this one moves what it found aside.
+        if item_dir == target:
+            shutil.rmtree(target)
+            shutil.copytree(copies[key], target)
+            monkeypatch.setattr(importer, "set_aside", real)
+        return real(item_dir, prefix=prefix)
+
+    monkeypatch.setattr(importer, "set_aside", raced)
+    result = import_closure(read_cls(packed_kit()))
+    assert key in result.held
+    assert _is_good(key)
