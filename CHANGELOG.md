@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.3.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.4...backend-v2.3.0) (2026-12-16)
+
+
+### Features
+
+* accept a catalog package on a trusted signer's signature ([#200](https://github.com/cadlesslab/Cadless/issues/200)) ([3912ecf](https://github.com/cadlesslab/Cadless/commit/3912ecf76a9b52ac02afb32cc347b984d582624a))
+* read and write package format 2 and the schema-2 item format ([#203](https://github.com/cadlesslab/Cadless/issues/203)) ([4541b2a](https://github.com/cadlesslab/Cadless/commit/4541b2abef9ff0a14cb9b7e556598ece9e213a44))
+
 ## [2.2.4](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.3...backend-v2.2.4) (2026-12-16)
 
 
