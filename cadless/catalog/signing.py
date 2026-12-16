@@ -173,10 +173,8 @@ def accepted(
         return None
     document = _read(raw)
     if document["algorithm"] != ALGORITHM:
-        raise SignatureRefused(
-            f"this package's signature is made with {document['algorithm']!r}, "
-            f"and a signature is taken only as {ALGORITHM}"
-        )
+        # The label is the package's to write, so it is not repeated back.
+        raise SignatureRefused(f"this package's signature is not made as {ALGORITHM}")
     signed = document["signed"]
     try:
         value = base64.b64decode(document["value"], validate=True)

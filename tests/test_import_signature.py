@@ -481,7 +481,7 @@ def test_a_trusted_signer_s_signature_of_another_algorithm_is_refused(private_ke
     def rsa(content):
         content["algorithm"] = "rsa"
 
-    with pytest.raises(CatalogImportError, match="made with 'rsa'"):
+    with pytest.raises(CatalogImportError, match="is not made as ed25519") as refused:
         import_package(
             read_cls(signed(entries(), private_key, edit=rsa)),
             origin="a file",
@@ -489,6 +489,8 @@ def test_a_trusted_signer_s_signature_of_another_algorithm_is_refused(private_ke
             config=trusting(private_key),
         )
 
+    # The label is the package's own text: a refusal does not repeat it back.
+    assert "rsa" not in str(refused.value)
     assert nothing_imported()
 
 
