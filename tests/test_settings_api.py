@@ -202,6 +202,7 @@ def test_post_wrong_typed_knob_is_refused(client):
         "assembly_exec_timeout_secs",  # the same limit, on a turn that asked for an assembly
         "worker_max_builds",  # how much of the shared worker one deployment's builds take
         "embed_dimensions",  # changing it silently invalidates every KB vector
+        "trusted_signers",  # whose signature lets a package skip its rebuild
     ],
 )
 def test_operator_only_field_is_refused_not_ignored(client, field):
@@ -213,6 +214,20 @@ def test_operator_only_field_is_refused_not_ignored(client, field):
     assert {"type": "extra_forbidden", "field": field} in [
         {"type": e["type"], "field": e["loc"][-1]} for e in r.json()["detail"]
     ]
+
+
+def test_the_trusted_signers_are_in_none_of_the_settings_endpoint_s_field_maps(client):
+    """Policy lock: who may vouch for a package in place of its rebuild is the
+    operator's to say. Were it a field here, an unauthenticated request could
+    name its own signer and have its own files kept as built."""
+    maps = (
+        user_settings._ALL_FIELDS,
+        user_settings._SETTINGS_ATTR,
+        user_settings._TUNING_FIELDS,
+    )
+    assert all("trusted_signers" not in (*m, *m.values()) for m in maps)
+    assert "CADLESS_TRUSTED_SIGNERS" not in user_settings._ALL_FIELDS.values()
+    assert "trusted_signers" not in client.get("/settings").json()
 
 
 def test_every_tuning_knob_is_reachable_through_the_request_model():

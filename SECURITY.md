@@ -130,7 +130,8 @@ took ends itself and is started afresh.
 
 Package import (`POST /packages/import`) must be reachable only by callers you
 trust. It takes no credentials, and each import rebuilds every step of the
-package on the build worker: for as long as that takes — up to its 900-second
+package on the build worker, unless a trusted signer signed it (below): for as
+long as that takes — up to its 900-second
 budget, and past it by about one step's clock — it holds the catalog's import
 gate, one of the route's admission places and, on a worker that takes one build
 at a time, the only build slot. Anyone who can reach the route can keep every
@@ -139,3 +140,15 @@ keeps it to this machine; anything that exposes the API further must put the
 route behind authentication, and a deployment whose proxy times requests out
 sooner than an import can take should run imports off the request path rather
 than shorten them.
+
+`CADLESS_TRUSTED_SIGNERS` is a trust root. A package signed by one of the
+Ed25519 keys it names is kept as signed, its files and stated measurements
+taken without being rebuilt or measured again, and is imported even by an
+engine with no build worker. Anyone holding a listed signer's private key can
+therefore put any part files and any stated sizes into the catalog as if the
+engine had built them. Keep those keys as you keep release-signing keys; when
+one leaks, remove it from the setting or replace its key, which turns the
+catalog items accepted on its signature back into unverified previews until
+they are imported again and rebuilt. Copies and branches people already made
+from those items are not recalled: retire them yourself. Then report it as
+below.

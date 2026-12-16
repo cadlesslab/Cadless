@@ -23,8 +23,25 @@ step unkeyed where the worker names none in the form the key library writes,
 or another than the API's, and refuses a package when there is no worker. On
 a worker that takes one build at a time, as the compose stack's does, each step
 holds the only slot for up to the bake clock, and a build someone is waiting on
-is refused once its own clock runs out waiting. A kit's item key and signatures
-wait for the store. An item imported before the import rebuilt is served only as
+is refused once its own clock runs out waiting. A kit's item key waits for the
+store. A package signed by a signer the deployment configures
+(`CADLESS_TRUSTED_SIGNERS`) is kept as signed instead of rebuilt where the
+signature verifies over its purpose, signer and algorithm, the package digest
+and each part file's sha256, leaf key and toolchain, and every step has a leaf
+key, names a part file and was signed on the API's own toolchain. A signature
+naming no readable signer, or an unconfigured one, counts for nothing, and one
+whose steps have no leaf key, name no part file or were signed on another
+toolchain is rebuilt;
+any other failure of a configured signer's signature refuses the package. A
+signed item keeps the values the package's manifest states (each step's
+volume, box and part names) and the package's own assembly motion, checked for
+its format only, rather than measuring them again: for signed items the rule
+that what enters the store is measured is waived in favour of the signer's
+word. Withdrawing a signer, or replacing its key, makes each catalog item
+accepted on its signature an unverified preview again, as below, until it is
+imported again and rebuilt; copies and branches already made from one are not
+recalled, and the operator retires them.
+An item imported before the import rebuilt is served only as
 an unverified preview until it is removed and imported again: from a route of
 its own (`/versions/{id}/preview`), for viewing only, after a format check and
 under size caps, never printed, copied or branched, and with no size reported as
@@ -284,8 +301,11 @@ Every change that writes, imports into or serves the store keeps all four.
        of every file together with its key and the toolchain, and each file is
        hashed against the signed digest before it is accepted. The signers the
        engine trusts come from the deployment's configuration, never from a
-       package. Withdrawing one is a change to that configuration, and the items
-       accepted on its signature are rebuilt or retired.
+       package. Withdrawing one, or replacing its key, is a change to that
+       configuration, and the catalog items accepted on its signature (by the
+       key's recorded sha256) become unverified previews until rebuilt; copies
+       and branches already made from them are not recalled, and the operator
+       retires those.
    - *Shown by:* tests that
      - an import whose files differ from its recipe's rebuild stores the
        rebuild;

@@ -83,7 +83,14 @@ containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Importing packages
 `POST /packages/import` runs every step of a package again on the build worker,
-one at a time, and keeps only what that rebuild writes and measures.
+one at a time, and keeps only what that rebuild writes and measures, unless the
+package is signed by a signer `CADLESS_TRUSTED_SIGNERS` names
+([docs/extending/catalog.md](docs/extending/catalog.md)): then it is kept as
+signed, with no rebuild and no worker needed. That setting is a trust root: a
+leaked signer key lets whoever holds it import any package unrebuilt, until the
+signer is removed or its key replaced. That returns the signed catalog items
+themselves to unverified previews; copies and branches already made from them
+are not recalled, and the operator retires those.
 
 - **Trusted callers only.** The route takes no credentials, and an import holds
   the import gate, an admission place and the worker's build slot for as long
@@ -163,9 +170,10 @@ From backend 2.1.0:
 
 ### Importing a package rebuilds it
 An import runs every step of a package again on the build worker and keeps
-only what that rebuild writes and measures ([Importing
+only what that rebuild writes and measures, unless a signer
+`CADLESS_TRUSTED_SIGNERS` names signed it ([Importing
 packages](#importing-packages)). An engine with no `CADLESS_WORKER_URL`
-refuses imports, and a package past the import's limits is refused where it
+refuses imports that would rebuild, and a package past the import's limits is refused where it
 used to be imported. An item imported by an earlier release is an unverified
 preview until it is removed and its package imported again: the catalog marks
 it, the viewer draws it from `/versions/{id}/preview` after a format check,

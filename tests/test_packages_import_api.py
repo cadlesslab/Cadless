@@ -987,6 +987,6 @@ def test_an_item_that_would_not_load_is_refused_without_where_it_was_staged(
 
     assert r.status_code == 400
     said = r.json()["detail"]
-    assert said.startswith("the rebuilt item would not load: no manifest.json in ")
+    assert said.startswith("the imported item would not load: no manifest.json in ")
     assert "/" not in said
     assert staged[0] in caplog.text
