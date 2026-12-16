@@ -234,3 +234,14 @@ def test_a_file_to_append_to_removed_as_it_is_opened_is_made_again(tmp_path, mon
         handle.write("x")
 
     assert (tmp_path / "lock").read_text() == "x"
+
+
+def test_a_name_taken_back_is_no_longer_taken_as_held(tmp_path):
+    held = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    name = held_files.name_of(held)
+    held_files.forget(held)
+    try:
+        assert not held_files.is_named(name)
+        assert not held_files.is_named(f"{name}/1")
+    finally:
+        os.close(held)
