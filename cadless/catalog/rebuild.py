@@ -268,7 +268,7 @@ def rebuild_steps(
         # Per toolchain as well: one script built on two toolchains is two leaves.
         held = (hashlib.sha256(encoded).hexdigest(), res.toolchain)
         if held not in keys:
-            keys[held] = _key(code, res.toolchain)
+            keys[held] = step_key(code, res.toolchain)
         key, unkeyed = keys[held]
         rebuilt.append(
             RebuiltStep(
@@ -313,7 +313,7 @@ def _written(step_dir: Path) -> dict[str, Path]:
     return files
 
 
-def _key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
+def step_key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
     """The step's leaf key on ``toolchain``, or ``None`` and the reason it has none.
 
     A package of this format declares no param types, so each is typed as its

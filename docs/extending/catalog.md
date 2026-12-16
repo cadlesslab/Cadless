@@ -45,21 +45,75 @@ $CADLESS_DATA_DIR/
 
 What lands is the engine's own rebuild: every step's code is run again on the
 build worker, and the item keeps the files and sizes that run produced, never
-the ones the package carried (ADR-0011 rule 2). A step whose rebuilt solid the
-kernel's checker finds not valid, or that encloses no volume, is refused where
-the worker reports it, since measuring it again would refuse it; a worker of an
-earlier release reports nothing of it, and the step is kept. Its thumbnail is drawn by the
-engine from the rebuild, or left out where there is nothing it can draw: no
-mesh, one too large to draw, or one the drawing fails on. The package's code
-and text are kept as they came. An engine with no build worker refuses imports,
-and an import rebuilds at most 32 steps of at most 256 KiB of code each and
-1 MiB together, a file counted once for every step that names it, each step on
-the bake clock or on what is left of 900 s for the whole import, whichever is
-less. Those caps are checked off the manifest and the entries' lengths before
-any code is checked or built, and so are a manifest that names no steps and code
-under `steps/` that no step names, either of which refuses the package. A step of
-more than 64 parts, or a rebuild that comes to more than a package may carry
-unpacked (128 MiB, or 2,000 files) counted after each step, refuses the package.
+the ones the package carried (ADR-0011 rule 2), unless a signer this deployment
+trusts signed the package ([below](#a-trusted-signers-signature)). A step whose
+rebuilt solid the kernel's checker finds not valid, or that encloses no volume,
+is refused where the worker reports it, since measuring it again would refuse
+it; a worker of an earlier release reports nothing of it, and the step is kept.
+Its thumbnail is drawn by the engine from the rebuild, or left out where there
+is nothing it can draw: no mesh, one too large to draw, or one the drawing fails
+on. The package's code and text are kept as they came. An engine with no build
+worker refuses imports that would rebuild, and an import rebuilds at most 32
+steps of at most 256 KiB of code each and 1 MiB together, a file counted once
+for every step that names it, each step on the bake clock or on what is left of
+900 s for the whole import, whichever is less. Those caps are checked off the
+manifest and the entries' lengths before any code is checked or built, and so
+are a manifest that names no steps and code under `steps/` that no step names,
+either of which refuses the package. A step of more than 64 parts, or a rebuild
+that comes to more than a package may carry unpacked (128 MiB, or 2,000 files)
+counted after each step, refuses the package.
+
+### A trusted signer's signature
+
+A package signed by a signer this deployment trusts is kept as signed instead of
+rebuilt: its part files, the volume, box and part names its manifest states and
+its assembly motion are kept, not measured again, its code is not run, and the
+engine still draws its thumbnail. The signature is the
+package's top-level `signature` entry, which the package digest leaves out so it
+can be added after signing. It is UTF-8 JSON:
+
+```json
+{"format": 1, "signer": "<name>", "algorithm": "ed25519",
+ "signed": {"purpose": "cadless.package/1", "signer": "<name>",
+            "algorithm": "ed25519", "digest": "<the package digest>",
+            "files": {"artifacts/01/model.stl":
+                      {"sha256": "...", "key": "<leaf key>", "toolchain": "..."}}},
+ "value": "<base64 Ed25519 signature>"}
+```
+
+`value` signs the bytes of `json.dumps(signed, sort_keys=True,
+separators=(",", ":"), ensure_ascii=False)`, and `files` lists every file a step's
+`artifacts` names, with that step's leaf key and toolchain. The purpose, signer
+and algorithm inside `signed` must equal `cadless.package/1` and the entry's own
+`signer` and `algorithm`: signed as well as labelled, a signature cannot be
+relabelled to another name the same key is configured under, nor be one made
+with that key for anything else.
+`cadless.catalog.signing` makes one (`signed_content`, `signature_entry`,
+`with_signature`).
+
+The signers are the operator's: `CADLESS_TRUSTED_SIGNERS`, a JSON object mapping
+a signer's name to the base64 of its raw 32-byte Ed25519 public key. A key that
+is not one, a point of small order (under which signatures can be forged), and
+one key under two names stop the engine starting, and the refusal does not
+repeat the key. It is in none of the settings endpoint's
+fields, and with none set a signature is not read at all. What an import does
+with a signature:
+
+| The signature | The import |
+|---|---|
+| absent, naming no signer that can be read, or from a signer not configured, whatever else it holds | rebuilds, as for any package |
+| for a step whose code has no leaf key or that names no part file, or made on another toolchain than this engine's | rebuilds |
+| from a configured signer, and it holds | keeps the files as signed, records the signer, its key's sha256 and each step's key under `signed` in `source.json` |
+| from a configured signer, but of another format or algorithm, not verifying, for another purpose, signed under another signer or algorithm than its label, over another digest, leaving out a part file, or giving one other bytes or another key than the engine computes, or naming no toolchain as text | refuses the package |
+
+A signature that names a trusted signer and fails is refused rather than
+rebuilt: it is tampering or a signer's mistake, and a rebuild would hide both.
+Removing a signer from the setting, or giving its name another key (each item
+records the sha256 of the key it was accepted on), makes the catalog items
+accepted on its signature unverified previews again, as an item imported before
+imports rebuilt is, until their package is imported again and rebuilt. Copies
+and branches people already made from those items are not recalled; the
+operator retires them.
 
 Startup walks both roots. There is no watcher and no scan loop, so a root left
 out of that walk is a root whose items are gone at the next restart.

@@ -41,6 +41,10 @@ dependencies = [
     # carrying known high-severity advisories, all fixed in 12.3. Nothing about
     # this repository's own resolution changes — the lock already pins 12.3.0.
     "pillow>=12.3,<13",
+    # Verifies a catalog package's Ed25519 signature on import. Its breaking
+    # unit is the major; the floor is the major the lock was first taken on, and
+    # the bound admits the next one, which the signing tests also passed on.
+    "cryptography>=50,<52",
 ]
 
 [project.optional-dependencies]

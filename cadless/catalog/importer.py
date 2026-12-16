@@ -61,6 +61,7 @@ from cadless.catalog.rebuild import (
     refuse_past_package_code_cap,
     refuse_past_step_cap,
 )
+from cadless.catalog.signing import SIGNATURE_NAME, Accepted, SignatureRefused, accepted
 from cadless.catalog.thumbnail import (
     DRAWN_MOST_SECONDS,
     DRAWN_MOST_TRIANGLES,
@@ -69,6 +70,7 @@ from cadless.catalog.thumbnail import (
 from cadless.config import Settings, settings
 from cadless.held_files import held_dir, write_new
 from cadless.server_paths import told_logged
+from cadless.signer_keys import fingerprint
 
 # Where this machine's side of a failed import goes. Nothing signs in to import
 # a package, so every word of a refusal is public — and the paths under the data
@@ -356,23 +358,48 @@ def unclaimed_places_of(item_id: str) -> list[Path]:
     return places
 
 
-def was_rebuilt(source: object, manifest: object) -> bool:
+def was_rebuilt(source: object, manifest: object, trusted: Mapping[str, str]) -> bool:
     """Whether a ``source.json`` record says the import rebuilt every step of
-    the item ``manifest`` describes.
+    the item ``manifest`` describes, or took every one on the signature of a
+    signer ``trusted`` still names with the same key.
 
-    Only an import writes ``rebuilt``, and an arrival cannot (it is one of the
-    engine's own provenance keys), so a record without one is an item imported
-    before imports were rebuilt: its files are the package's own. The record
-    names each step it rebuilt, and is taken only when those are the manifest's
-    steps, in order: a record covering fewer steps leaves the rest unaccounted
-    for, so it vouches for none of them.
+    Only an import writes ``rebuilt`` or ``signed``, and an arrival cannot (both
+    are among the engine's own provenance keys), so a record with neither is an
+    item imported before imports were rebuilt: its files are the package's own.
+    The record names each step it vouches for, and is taken only when those are
+    the manifest's steps, in order: a record covering fewer steps leaves the rest
+    unaccounted for, so it vouches for none of them. A signer withdrawn from
+    ``trusted``, or whose key there is another than the one recorded, vouches
+    for nothing it signed, so the signed item itself is a preview again until
+    it is imported again and rebuilt: a key replaced because it leaked must
+    take what it signed with it. Copies and branches already made from such an
+    item are not recalled by this; the operator retires those.
     """
-    rebuilt = source.get("rebuilt") if isinstance(source, Mapping) else None
-    record = rebuilt.get("steps") if isinstance(rebuilt, Mapping) else None
+    vouched = None
+    if isinstance(source, Mapping):
+        vouched = source.get("rebuilt")
+        signed = source.get("signed")
+        if vouched is None and _still_trusted(signed, trusted):
+            vouched = signed
+    record = vouched.get("steps") if isinstance(vouched, Mapping) else None
     steps = manifest.get("steps") if isinstance(manifest, Mapping) else None
     if not isinstance(record, list) or not isinstance(steps, list) or not steps:
         return False
     return _indices(record) == _indices(steps)
+
+
+def _still_trusted(signed: object, trusted: Mapping[str, str]) -> bool:
+    """Whether a ``signed`` record's signer is in ``trusted`` with the key it
+    records."""
+    if not isinstance(signed, Mapping) or not isinstance(signed.get("signer"), str):
+        return False
+    key = trusted.get(signed["signer"])
+    if not isinstance(key, str):
+        return False
+    try:
+        return signed.get("key_sha256") == fingerprint(key)
+    except ValueError:
+        return False
 
 
 def _indices(steps: list) -> list[object]:
@@ -478,8 +505,10 @@ def preview_items(item_ids: Iterable[str]) -> frozenset[str]:
     """Which of these catalog ids may be shown only as an unverified preview.
 
     ADR-0011 rule 2: a package's own files are served only as a preview until
-    the engine has rebuilt them. Every import now rebuilds, so what is left is a
-    received item imported before that, whose provenance has no ``rebuilt``.
+    the engine has rebuilt them or a trusted signer's signature stood in for the
+    rebuild. Every import now does one or the other, so what is left is a
+    received item imported before that, whose provenance has neither ``rebuilt``
+    nor ``signed``.
 
     The answer fails closed. A received copy wins over a bundled one of the same
     id, as it does when both are loaded, so an id is taken for bundled only once
@@ -501,7 +530,11 @@ def preview_items(item_ids: Iterable[str]) -> frozenset[str]:
     previews: set[str] = set()
     for item_id in wanted & received.items.keys():
         item_dir = received.items[item_id]
-        if not was_rebuilt(read_source_json(item_dir), _manifest_document(item_dir)):
+        source = read_source_json(item_dir)
+        # TECH-DEBT: copies made from a signed item are not recalled when its
+        # signer's key is withdrawn / record the vouching key on a copy's
+        # versions and re-check it
+        if not was_rebuilt(source, _manifest_document(item_dir), settings.trusted_signers):
             previews.add(item_id)
     wanted -= received.items.keys()
     if not wanted:
@@ -553,7 +586,9 @@ def import_package(
 
     Every step's code is rebuilt, and the item keeps what the rebuild wrote and
     measured in place of the files and sizes the package carries (ADR-0011 rule
-    2). ``rebuild`` and ``config`` reach :func:`rebuild_steps` as its
+    2), unless a signer ``config`` trusts signed the package, in which case its
+    part files and sizes are kept as signed (:mod:`cadless.catalog.signing`).
+    ``rebuild`` and ``config`` reach :func:`rebuild_steps` as its
     ``rebuild`` and ``settings``; left out, the steps go to the build worker
     this engine is configured with, and an engine with none refuses the import
     with :class:`CatalogImportNoBuilder`.
@@ -598,8 +633,8 @@ def import_package(
 
 @dataclass(frozen=True)
 class StagedImport:
-    """A package checked and rebuilt into a directory of its own, not yet in the
-    catalog.
+    """A package checked and rebuilt, or taken on a trusted signature, into a
+    directory of its own, not yet in the catalog.
 
     Placing it is all that is left, and it is the one step a replacement repeats
     after making room. Everything that can refuse the package for what it
@@ -622,8 +657,8 @@ def stage_package(
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
 ) -> StagedImport:
-    """Check a package and rebuild it into a staging directory, or refuse it and
-    leave nothing behind.
+    """Check a package and rebuild it, or take it on a trusted signature, into a
+    staging directory, or refuse it and leave nothing behind.
 
     The arguments are :func:`import_package`'s. ``already_loaded``, given, also
     refuses a package whose id is taken, before anything is built; a caller that
@@ -665,9 +700,12 @@ def stage_package(
         # Before anything is built: a package refused for its name costs nothing.
         _reject_taken(item_id, item_dir, already_loaded)
 
+    # Before staging, like every other refusal of what the package carries.
+    signed = _signature(package, manifest, config or settings)
+
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
     try:
-        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config)
+        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config, signed)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -708,16 +746,25 @@ def _staged(
     recorded: Mapping[str, Any] | None,
     rebuild: Rebuilder | None,
     config: Settings | None,
+    signed: Accepted | None = None,
 ) -> CatalogManifest:
-    """Write the item into ``staging``: the steps' code, their rebuild, its
-    picture, the provenance and the manifest. Returns the manifest written."""
+    """Write the item into ``staging``: the steps' code, their rebuild or, where
+    ``signed``, the part files the signature vouches for, its picture, the
+    provenance and the manifest. Returns the manifest written."""
     try:
-        _write_entries(package, manifest, staging)
-        rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
-        manifest = _drawn(_as_rebuilt(manifest, rebuilt, staging), staging)
+        _write_entries(package, (step.code for step in manifest.steps), staging)
+        if signed is None:
+            rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
+            manifest = _as_rebuilt(manifest, rebuilt, staging)
+            vouched = ("rebuilt", _rebuild_record(rebuilt))
+        else:
+            parts = (path for step in manifest.steps for path in step.artifacts.values())
+            _write_entries(package, parts, staging)
+            vouched = ("signed", _signed_record(signed))
+        manifest = _drawn(manifest, staging)
         document = _serialised(manifest)
         provenance = _provenance(package, manifest.id, origin, recorded)
-        provenance["rebuilt"] = _rebuild_record(rebuilt)
+        provenance[vouched[0]] = vouched[1]
         # Both through staging held once, so a link put in its place between
         # them takes neither.
         with held_dir(staging) as held:
@@ -729,15 +776,15 @@ def _staged(
             # being obeyed later.
             write_new(held, "manifest.json", document.encode())
         # Read back as the catalog reads it, before it is put where the catalog
-        # looks. The manifest now names what the rebuild wrote, and a motion
-        # that does not play over the parts drawn would otherwise leave an item
-        # holding its id that no load will take.
+        # looks. The manifest now names what the rebuild wrote or the signature
+        # vouched for, and a motion that does not play over the parts drawn
+        # would otherwise leave an item holding its id that no load will take.
         try:
             load_manifest(staging)
         except ValueError as exc:
             # Read where it was staged, so it can name the server's directories.
-            said = told_logged(str(exc), logger, "a rebuilt item would not load")
-            raise CatalogImportError(f"the rebuilt item would not load: {said}") from exc
+            said = told_logged(str(exc), logger, "an imported item would not load")
+            raise CatalogImportError(f"the imported item would not load: {said}") from exc
     except RebuildRefused as exc:
         refusal = CatalogImportTooLarge if exc.too_large else CatalogImportError
         raise refusal(f"this package was not imported: {exc}") from exc
@@ -850,7 +897,8 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
 
     # The entries the package carries, among which every path a manifest names
     # has to be. `cls.json` and the two the digest excludes are read here and
-    # never written, and of the rest only the steps' code is: a step's files and
+    # never written, and of the rest only the steps' code is, and a step's files
+    # where a trusted signature stands in for their rebuild: otherwise they and
     # the picture are the rebuild's.
     carried = {name for name in package.entries if name != META_NAME} - DIGEST_EXCLUDED
     for step in manifest.steps:
@@ -871,9 +919,10 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
                     "which this package does not carry"
                 )
     # Read from what the package carries, the same check `load_manifest` makes
-    # on the files. The package's motion is not kept, since the rebuild writes
-    # its own, so this refuses a malformed package whole, before anything is
-    # built. Every path it reads was just found among the entries.
+    # on the files. The package's motion is kept only where a trusted signature
+    # stands in for the rebuild, which otherwise writes its own; either way this
+    # refuses a malformed package whole, before anything is built. Every path it
+    # reads was just found among the entries.
     try:
         check_motions(manifest, package.entries.get)
     except ValueError as exc:
@@ -1034,21 +1083,22 @@ def remove_import_leftovers() -> list[Path]:
     return removed
 
 
-def _write_entries(package: ClsPackage, manifest: CatalogManifest, staging: Path) -> None:
-    """Write the steps' code, without ever handing a name to the filesystem
-    that has not been checked.
+def _write_entries(package: ClsPackage, names: Iterable[str], staging: Path) -> None:
+    """Write the package's entries ``names``, without ever handing a name to the
+    filesystem that has not been checked.
 
     Nothing here unpacks the archive wholesale: `extractall` follows whatever
     names the archive carries, and the reader's name rules exist precisely
     because those names come from someone else.
 
-    The code the manifest names is all of the package that is written. Its
-    artifact files and picture are what the rebuild replaces, and anything else
-    it carries is read by nothing here, so written it would only be a stranger's
-    bytes inside the item for whatever reads the directory later.
+    The code the manifest names is written, and its part files only where a
+    trusted signature stands in for their rebuild. Its picture is drawn again,
+    and anything else it carries is read by nothing here, so written it would
+    only be a stranger's bytes inside the item for whatever reads the directory
+    later.
     """
     root = staging.resolve()
-    for name in dict.fromkeys(step.code for step in manifest.steps):
+    for name in dict.fromkeys(names):
         destination = (staging / name).resolve()
         if not destination.is_relative_to(root):
             raise CatalogImportError(f"{name!r} would be written outside the item")
@@ -1134,6 +1184,36 @@ def _drawn(manifest: CatalogManifest, staging: Path) -> CatalogManifest:
         logger.warning("drew no thumbnail for the imported item %r: %s", manifest.id, exc)
         drawn = None
     return manifest.model_copy(update={"thumbnail": drawn})
+
+
+def _signature(package: ClsPackage, manifest: CatalogManifest, config: Settings) -> Accepted | None:
+    """The trusted signature standing in for this package's rebuild, or ``None``
+    to rebuild it.
+
+    A signature from a trusted signer that does not hold refuses the package,
+    as every other check of what a package carries does: rebuilding instead
+    would take a forged or mistaken signature as if it were not there.
+    """
+    try:
+        signed = accepted(package, manifest.steps, config.trusted_signers)
+    except SignatureRefused as exc:
+        raise CatalogImportError(f"this package was not imported: {exc}") from exc
+    if signed is None and SIGNATURE_NAME in package.entries and config.trusted_signers:
+        logger.info(
+            "the signature of package %s does not stand in for its rebuild",
+            package.canonical_digest,
+        )
+    return signed
+
+
+def _signed_record(signed: Accepted) -> dict[str, Any]:
+    """What ``source.json`` keeps of a signature taken in place of a rebuild: who
+    signed, the sha256 of their key, and each step's key."""
+    return {
+        "signer": signed.signer,
+        "key_sha256": signed.key_sha256,
+        "steps": [{"index": index, "key": key} for index, key in sorted(signed.keys.items())],
+    }
 
 
 def _rebuild_record(rebuilt: list[RebuiltStep]) -> dict[str, Any]:

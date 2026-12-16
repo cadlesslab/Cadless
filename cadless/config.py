@@ -13,6 +13,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cadless.model_profiles import resolve_model_id
+from cadless.signer_keys import public_key_bytes
 
 #: What kinds of printing a deployment may offer. Defined here rather than in
 #: `cadless.printing`, which re-exports them: the validator below needs them and
@@ -29,7 +30,12 @@ SWEEP_MODES = ("report", "off")
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="CADLESS_", env_file=".env", extra="ignore")
+    # Input is left out of a refusal: what the operator wrote is repeated, in
+    # part, into the log of a start that failed, and a private key pasted where
+    # a trusted signer's public one goes would be.
+    model_config = SettingsConfigDict(
+        env_prefix="CADLESS_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
 
     # Storage — DB + artifact blobs live under data_dir.
     data_dir: Path = Path("runtime-db")
@@ -262,6 +268,42 @@ class Settings(BaseSettings):
     # building and measuring it. Held solids count for nothing here. 0 keeps
     # none past the grace period.
     solid_store_unheld_max_bytes: int = Field(1024 * 1024 * 1024, ge=0)
+
+    # Who may sign a catalog package so that importing it keeps its part files
+    # as signed instead of rebuilding them: a signer's name to the base64 of its
+    # raw 32-byte Ed25519 public key, read from CADLESS_TRUSTED_SIGNERS as a
+    # JSON object. Operator-only: it is in none of the settings endpoint's field
+    # maps, since a request that could name a signer could vouch for its own
+    # package. Removing a signer here does not touch what was already accepted
+    # on its signature.
+    trusted_signers: dict[str, str] = {}
+
+    @field_validator("trusted_signers")
+    @classmethod
+    def _signer_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        """Refuse, at startup, a signer whose key could never verify a signature
+        or would verify a forged one, and one key under two names.
+
+        Left to the first import, a mistyped key would read as every package from
+        that signer failing its signature. One key under two names would let a
+        package name either signer, so which one vouched for it would mean
+        nothing.
+        """
+        named: dict[bytes, str] = {}
+        for name, key in value.items():
+            try:
+                raw = public_key_bytes(key)
+            except ValueError as exc:
+                raise ValueError(
+                    f"CADLESS_TRUSTED_SIGNERS gives {name!r} a key that {exc}; each key is "
+                    "the base64 of a raw Ed25519 public key of 32 bytes."
+                ) from None
+            if raw in named:
+                raise ValueError(
+                    f"CADLESS_TRUSTED_SIGNERS gives {named[raw]!r} and {name!r} the same key."
+                )
+            named[raw] = name
+        return value
 
     @property
     def worker_staging_root(self) -> Path:
