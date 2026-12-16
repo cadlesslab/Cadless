@@ -2,8 +2,11 @@
 
 The read half, plus the vocabulary a writer needs: the layout the format
 allows, the refusal types, the entry-name rule, and the canonical digest.
-This build reads packages and does not assemble them; a build that writes one
-imports those definitions from here.
+This build reads packages of format 1 and does not assemble them; a build that
+writes one imports those definitions from here. Format 2, a closure of items by
+key, is written here too (:func:`pack_closure`): it is assembled from item
+documents rather than from an item directory, so its writer needs nothing a
+publishing build owns.
 
 Split this way because of who depends on which: core import reads a package —
 `cadless.catalog.importer` reaches straight into this module — while only a
@@ -22,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import stat
 import unicodedata
 import zipfile
@@ -30,6 +34,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
+from cadless.item_key import ItemKeyError, item_key
 from cadless.params import extract_params, unrecordable
 from cadless.validation import validate_code
 
@@ -38,15 +43,37 @@ from cadless.validation import validate_code
 DIGEST_EXCLUDED = frozenset({"checksums", "signature"})
 
 META_NAME = "cls.json"
-SUPPORTED_FORMAT_VERSIONS = frozenset({1})
+# Format 1 carries one item and its ladder of steps; format 2 a closure of items,
+# each under its key.
+FORMAT_ONE = 1
+CLOSURE_FORMAT = 2
+SUPPORTED_FORMAT_VERSIONS = frozenset({FORMAT_ONE, CLOSURE_FORMAT})
 
 STEPS_PREFIX = "steps/"
+SIGNATURE_NAME = "signature"
 # The whole layout. Everything stored is written to disk and shipped onward, so
 # an unrecognised entry is refused rather than ignored — otherwise it travels by
 # not being understood, and the code gate, which looks under `steps/`, never
 # sees it.
-ALLOWED_TOP_LEVEL = frozenset({META_NAME, "checksums", "signature"})
-ALLOWED_PREFIXES = (STEPS_PREFIX, "artifacts/", "transcript/")
+ALLOWED_TOP_LEVEL = frozenset({META_NAME, "checksums", SIGNATURE_NAME})
+FORMAT_ONE_PREFIXES = (STEPS_PREFIX, "artifacts/", "transcript/")
+# Format 2: every item under `items/<key>/`, as its document, its recipe and its
+# artifacts. A recipe sits under the item's own `steps/`, so the code gate, which
+# reads every entry under a `steps/` it knows of, reads each one.
+ITEMS_PREFIX = "items/"
+ITEM_DOCUMENT = "item.json"
+ITEM_RECIPE = STEPS_PREFIX + "recipe.py"
+ITEM_ARTIFACTS_PREFIX = "artifacts/"
+ALLOWED_PREFIXES = (*FORMAT_ONE_PREFIXES, ITEMS_PREFIX)
+# No signature: one is defined over a format-1 package's step files, and read as
+# one over a closure it would vouch for files it never named. A closure carrying
+# one is refused rather than read as unsigned, so no reader that does read
+# signatures can ever be handed one.
+CLOSURE_TOP_LEVEL = frozenset({META_NAME, "checksums"})
+# What a key is: a sha256 as 64 lowercase hex digits.
+KEY_SHAPE = re.compile(r"[0-9a-f]{64}\Z")
+# The fields of one item in a closure's listing.
+CLOSURE_ITEM_FIELDS = frozenset({"id", "key", "deps", "bytes"})
 
 # General purpose bit 11. A non-ASCII name without it is decoded as cp437 by
 # CPython and kept as raw bytes by other readers, so the two disagree about what
@@ -172,12 +199,46 @@ class ClsError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ClosureItem:
+    """One item a format-2 package lists: its id, its key, the keys of the items it
+    places, and how many bytes its own entries hold."""
+
+    id: str
+    key: str
+    deps: tuple[str, ...]
+    bytes: int
+
+    def entry(self, name: str) -> str:
+        """The package entry named ``name`` inside this item's directory."""
+        return f"{ITEMS_PREFIX}{self.key}/{name}"
+
+
+@dataclass(frozen=True)
 class ClsPackage:
     """A `.cls` that has been read and found well-formed."""
 
     entries: Mapping[str, bytes]
     meta: Mapping[str, Any]
     canonical_digest: str
+
+    @property
+    def format_version(self) -> int:
+        return self.meta["format_version"]
+
+    @property
+    def root(self) -> str | None:
+        """The key of a closure's root item; ``None`` for a format-1 package."""
+        return self.meta.get("root") if self.format_version == CLOSURE_FORMAT else None
+
+    def closure(self) -> list[ClosureItem]:
+        """A closure's items, each after every item it places; empty for format 1.
+
+        Checked when the package was opened, so this does not refuse.
+        """
+        if self.format_version != CLOSURE_FORMAT:
+            return []
+        listed = {item.key: item for item in _listed(self.meta)}
+        return [listed[key] for key in closure_order(listed, self.meta["root"])]
 
     @property
     def manifest(self) -> Mapping[str, Any]:
@@ -568,8 +629,19 @@ def _decode_steps(entries: Mapping[str, bytes]) -> dict[str, str]:
 
 
 def _step_names(entries: Mapping[str, bytes]) -> list[str]:
-    """Which entries are step sources, read off their names alone."""
-    return [name for name in entries if name.startswith(STEPS_PREFIX)]
+    """Which entries are step sources, read off their names alone: everything
+    under `steps/`, and everything under an item's own `steps/`. Which of those a
+    format allows is the layout's question, asked once the format is known."""
+    return [name for name in entries if name.startswith(STEPS_PREFIX) or _in_item_steps(name)]
+
+
+def _in_item_steps(name: str) -> bool:
+    segments = name.split("/")
+    return (
+        len(segments) > 3
+        and f"{segments[0]}/" == ITEMS_PREFIX
+        and f"{segments[2]}/" == STEPS_PREFIX
+    )
 
 
 def _budget_for(fp: BinaryIO) -> int:
@@ -794,11 +866,231 @@ def _read_metadata(entries: Mapping[str, bytes]) -> dict[str, Any]:
         value = document.get(field)
         if not isinstance(value, str) or not value.strip():
             raise ClsError(f"{META_NAME} has no {field}")
+    if version == CLOSURE_FORMAT:
+        _check_closure_layout(entries, document)
+    elif any(name.startswith(ITEMS_PREFIX) for name in entries):
+        raise ClsError(
+            f"a format {version} package carries no {ITEMS_PREFIX}, so it was not opened"
+        )
 
     # Unknown keys are kept: the format may grow fields this version has no
     # opinion about, and they are inside the digest — dropping them would lose
     # data the publisher shipped deliberately.
     return document
+
+
+def _check_closure_layout(entries: Mapping[str, bytes], document: Mapping[str, Any]) -> None:
+    """Refuse a format-2 package whose entries or listing do not describe one closure.
+
+    Every entry is `cls.json`, `checksums`, or one of a listed item's own: its
+    document, its recipe, or a file under its `artifacts/`. Every listed item has a
+    document, its stated bytes are what its own entries hold, every key it places
+    is listed, no item places itself however far down, and every item is reached
+    from the root.
+    """
+    if SIGNATURE_NAME in entries:
+        raise ClsError(
+            "this format 2 package carries a signature, and signatures are defined for "
+            "format 1 packages only, so it was not opened"
+        )
+    listed = {item.key: item for item in _listed(document)}
+    own: dict[str, int] = dict.fromkeys(listed, 0)
+    for name, blob in entries.items():
+        if name in CLOSURE_TOP_LEVEL:
+            continue
+        key = _item_entry(name)
+        if key not in listed:
+            raise ClsError(
+                f"{name!r} belongs to no item {META_NAME} lists, so this package was not opened"
+            )
+        own[key] += len(blob)
+    for item in listed.values():
+        if item.entry(ITEM_DOCUMENT) not in entries:
+            raise ClsError(f"item {item.key} is listed and carries no {ITEM_DOCUMENT}")
+        if own[item.key] != item.bytes:
+            raise ClsError(
+                f"item {item.key} states {item.bytes} bytes, and its own entries hold "
+                f"{own[item.key]}"
+            )
+    try:
+        closure_order(listed, document.get("root"))
+    except ValueError as exc:
+        raise ClsError(f"this package is not one closure: {exc}") from exc
+
+
+def _item_entry(name: str) -> str:
+    """The key of the item an entry under `items/` belongs to, or refuse the entry."""
+    segments = name.split("/")
+    if f"{segments[0]}/" != ITEMS_PREFIX or len(segments) < 3 or not KEY_SHAPE.match(segments[1]):
+        raise ClsError(f"{name!r} is outside the format 2 layout, so this package was not opened")
+    inner = "/".join(segments[2:])
+    if inner in (ITEM_DOCUMENT, ITEM_RECIPE) or inner.startswith(ITEM_ARTIFACTS_PREFIX):
+        return segments[1]
+    raise ClsError(f"{name!r} is outside the format 2 layout, so this package was not opened")
+
+
+def _listed(document: Mapping[str, Any]) -> list[ClosureItem]:
+    """A closure's listing, each item checked for shape; refused as a `ClsError`."""
+    root = document.get("root")
+    if not isinstance(root, str) or not KEY_SHAPE.match(root):
+        raise ClsError(f"{META_NAME} names no root key")
+    raw = document.get("items")
+    if not isinstance(raw, list) or not raw:
+        raise ClsError(f"{META_NAME} lists no items")
+    found: list[ClosureItem] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != CLOSURE_ITEM_FIELDS:
+            raise ClsError(
+                f"each item {META_NAME} lists is an object of exactly {sorted(CLOSURE_ITEM_FIELDS)}"
+            )
+        key, item_id, deps, size = entry["key"], entry["id"], entry["deps"], entry["bytes"]
+        if not isinstance(key, str) or not KEY_SHAPE.match(key):
+            raise ClsError(f"{META_NAME} lists an item whose key is not 64 lowercase hex digits")
+        if key in seen:
+            raise ClsError(f"{META_NAME} lists item {key} twice")
+        seen.add(key)
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ClsError(f"{META_NAME} lists item {key} with no id")
+        if not isinstance(deps, list) or not all(
+            isinstance(dep, str) and KEY_SHAPE.match(dep) for dep in deps
+        ):
+            raise ClsError(f"item {key}'s deps are not a list of keys")
+        if len(set(deps)) != len(deps):
+            raise ClsError(f"item {key} lists one of its deps twice")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ClsError(f"item {key}'s bytes are not a count of bytes")
+        found.append(ClosureItem(id=item_id, key=key, deps=tuple(deps), bytes=size))
+    return found
+
+
+def closure_order(listed: Mapping[str, Any], root: object) -> list[str]:
+    """Every key of ``listed`` (key -> anything with ``deps``), each after its deps.
+
+    Raises ``ValueError`` for a root that is not listed, a dep that is not, a cycle,
+    and an item the root does not reach: each makes the listing something other
+    than the closure of one root. Walked without recursion, so how deep a tree
+    nests costs no stack.
+    """
+    if root not in listed:
+        raise ValueError(f"the root {root!r} is not among the items listed")
+    order: list[str] = []
+    done: set[str] = set()
+    on_path: set[str] = set()
+    stack: list[tuple[str, int]] = [(root, 0)]
+    on_path.add(root)
+    while stack:
+        key, at = stack.pop()
+        deps = listed[key].deps
+        if at < len(deps):
+            stack.append((key, at + 1))
+            dep = deps[at]
+            if dep not in listed:
+                raise ValueError(f"item {key} depends on {dep}, which the package does not carry")
+            if dep in on_path:
+                raise ValueError(f"item {dep} depends on itself through {key}")
+            if dep not in done:
+                on_path.add(dep)
+                stack.append((dep, 0))
+            continue
+        on_path.discard(key)
+        if key not in done:
+            done.add(key)
+            order.append(key)
+    unreached = sorted(set(listed) - done)
+    if unreached:
+        raise ValueError(f"item {unreached[0]} is listed and the root does not reach it")
+    return order
+
+
+def pack_closure(
+    documents: list[Mapping[str, Any]],
+    root: str,
+    *,
+    meta: Mapping[str, Any],
+    artifacts: Mapping[str, Mapping[str, bytes]] | None = None,
+) -> bytes:
+    """A format-2 package of ``documents``, the closure of the item keyed ``root``.
+
+    Each document is a schema-2 item carrying its own key; a solid's recipe is
+    written beside it as `steps/recipe.py`. ``artifacts`` gives, by key, files to
+    carry under an item's `artifacts/`. ``meta`` is the rest of `cls.json`, with a
+    `content_version` and a `license`; the format, the root and the listing are
+    this writer's.
+
+    Raises :class:`PackError` for a document whose key is not its own, an item
+    listed twice, a set of documents that is not the closure of ``root``, and a
+    name the format does not allow. What the item model would refuse is the
+    reader's to refuse: this only lays out the container.
+    """
+    entries: dict[str, bytes] = {}
+    listed: dict[str, ClosureItem] = {}
+    for document in documents:
+        key = document.get("key")
+        try:
+            computed = item_key(document)
+        except ItemKeyError as exc:
+            raise PackError(f"an item document cannot be keyed: {exc}") from exc
+        if key != computed:
+            raise PackError(
+                f"item {document.get('id')!r} states key {key!r}; it keys as {computed}"
+            )
+        if key in listed:
+            raise PackError(f"item {key} is given twice")
+        body = document.get("body") or {}
+        own = {f"{ITEMS_PREFIX}{key}/{ITEM_DOCUMENT}": _document_bytes(document)}
+        if body.get("kind") == "solid":
+            own[f"{ITEMS_PREFIX}{key}/{ITEM_RECIPE}"] = str(body.get("recipe", "")).encode("utf-8")
+        for name, blob in (artifacts or {}).get(key, {}).items():
+            own[safe_entry_name(f"{ITEMS_PREFIX}{key}/{ITEM_ARTIFACTS_PREFIX}{name}")] = blob
+        deps = tuple(dict.fromkeys(m["ref"]["key"] for m in body.get("members", [])))
+        listed[key] = ClosureItem(
+            id=str(document.get("id")), key=key, deps=deps, bytes=sum(map(len, own.values()))
+        )
+        entries.update(own)
+    try:
+        order = closure_order(listed, root)
+    except ValueError as exc:
+        raise PackError(f"these items are not one closure: {exc}") from exc
+    entries[META_NAME] = json.dumps(
+        {
+            **meta,
+            "format_version": CLOSURE_FORMAT,
+            "root": root,
+            "items": [
+                {
+                    "id": listed[k].id,
+                    "key": k,
+                    "deps": list(listed[k].deps),
+                    "bytes": listed[k].bytes,
+                }
+                for k in order
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return _zipped(entries)
+
+
+# A package written twice is the same bytes, so zip's times cannot come from the
+# clock; 1980 is the earliest one can express.
+_FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def _document_bytes(document: Mapping[str, Any]) -> bytes:
+    return (json.dumps(document, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def _zipped(entries: Mapping[str, bytes]) -> bytes:
+    """``entries`` as a zip, in name order, deflated, each name checked as the reader checks it."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as out:
+        for name in sorted(entries):
+            info = zipfile.ZipInfo(safe_entry_name(name), _FIXED_DATE_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            out.writestr(info, entries[name])
+    return buffer.getvalue()
 
 
 def verify_steps(package: ClsPackage) -> list[StepRefusal]:

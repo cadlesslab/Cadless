@@ -6,7 +6,8 @@ one over is only meaningful if the two agree — so these tests derive the
 expected value from the specification itself rather than from this module, and
 pin the published test vector on top of that.
 
-Assembling a package is a writer's job, and no writer ships in this build. What
+Assembling a format-1 package is a writer's job, and no such writer ships in this
+build (format 2 has its own, tested with its reader). What
 stays here is what core import depends on and what both halves have to agree
 about: the digest, and the rule for an entry name — which is asked of both the
 name a packer writes and the name that arrives inside somebody else's archive.

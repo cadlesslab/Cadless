@@ -30,8 +30,11 @@ from typing import Any
 from pydantic_core import PydanticSerializationError
 
 from cadless import binary_stl
+from cadless.catalog import rebuild as _rebuild_caps
 from cadless.catalog.domains import get_domain
+from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
+    NOT_OPENABLE,
     CatalogManifest,
     CatalogStep,
     StepGeometry,
@@ -49,7 +52,16 @@ from cadless.catalog.origins import (
 from cadless.catalog.origins import (
     recorded_text as _recorded_text,
 )
-from cadless.catalog.pack import DIGEST_EXCLUDED, META_NAME, ClsPackage, verify_steps
+from cadless.catalog.pack import (
+    CLOSURE_FORMAT,
+    DIGEST_EXCLUDED,
+    ITEM_DOCUMENT,
+    ITEM_RECIPE,
+    META_NAME,
+    ClosureItem,
+    ClsPackage,
+    verify_steps,
+)
 from cadless.catalog.rebuild import (
     IMPORT_BUDGET_SECS,
     Rebuilder,
@@ -69,6 +81,7 @@ from cadless.catalog.thumbnail import (
 )
 from cadless.config import Settings, settings
 from cadless.held_files import held_dir, write_new
+from cadless.item_key import ItemKeyError, typed_params
 from cadless.server_paths import told_logged
 from cadless.signer_keys import fingerprint
 
@@ -79,6 +92,12 @@ from cadless.signer_keys import fingerprint
 logger = logging.getLogger(__name__)
 
 IMPORTED_DIRNAME = "imported-catalog"
+# Where a format-2 import keeps each item it received, under its key.
+ITEM_STORE_DIRNAME = "imported-items"
+# The most bytes one item's document may hold. A document is parsed whole, and a
+# members body lists every placement; this is far past any tree a person builds
+# and bounds what one parse costs.
+MOST_ITEM_DOCUMENT_BYTES = 1024 * 1024
 
 # The largest rebuilt mesh an import reads to draw a picture of: a binary STL
 # of as many triangles as a drawing may hold. It is read in this process, and
@@ -840,6 +859,11 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
     file the gate never opened — which reports a package whose steps all passed
     while running code that passed nothing.
     """
+    if package.format_version == CLOSURE_FORMAT:
+        raise CatalogImportError(
+            "this package is format 2, a closure of items by key; it is stored by key "
+            f"rather than placed as a catalog item, since {NOT_OPENABLE}"
+        )
     if not package.manifest:
         raise CatalogImportError("this package carries no catalog item to import")
     try:
@@ -1503,3 +1527,236 @@ def _manifest_id(item_dir: Path, unread: list[Path] | None = None) -> str | None
         return None
     identifier = document.get("id") if isinstance(document, dict) else None
     return identifier if isinstance(identifier, str) else None
+
+
+def imported_item_store() -> Path:
+    """Where a format-2 import keeps the items it received, each under its key."""
+    return settings.data_dir / ITEM_STORE_DIRNAME
+
+
+@dataclass(frozen=True)
+class ClosureImport:
+    """What a format-2 import did: the root's key, the keys it wrote, and those the
+    store already held, whose files it left as they were.
+
+    ``openable`` is false, and ``reason`` says why: the items are checked and kept,
+    and nothing here opens one as a project yet.
+    """
+
+    root: str
+    stored: tuple[str, ...]
+    held: tuple[str, ...]
+    items: Mapping[str, ItemV2]
+    openable: bool = False
+    reason: str = NOT_OPENABLE
+
+
+def import_closure(package: ClsPackage) -> ClosureImport:
+    """Check a format-2 package whole, then keep each of its items under its key.
+
+    Nothing is written until every item is read and checked
+    (:func:`checked_closure`) and every recipe has passed the code gate. Each item
+    the store does not hold is then written whole into staging and moved into
+    place in one step, its document and its recipe; one it holds is left as it
+    is, since the key names the content and the first write is the one kept. The
+    package's artifacts are not kept: a part file is kept only from a rebuild, and
+    no schema-2 item is rebuilt yet.
+
+    Raises :class:`CatalogImportError` for a package refused for what it carries,
+    :class:`CatalogImportTooLarge` past a code cap, and
+    :class:`CatalogImportUnavailable` where the store cannot be written.
+    """
+    items = checked_closure(package)
+    refused = verify_steps(package)
+    if refused:
+        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
+        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+    store = imported_item_store()
+    _ensure_writable(store)
+    stored: list[str] = []
+    held: list[str] = []
+    for listed in package.closure():
+        if (store / listed.key).exists():
+            held.append(listed.key)
+            continue
+        if _store_item(package, listed, store):
+            stored.append(listed.key)
+        else:
+            held.append(listed.key)
+    return ClosureImport(
+        root=package.root or "", stored=tuple(stored), held=tuple(held), items=items
+    )
+
+
+def _store_item(package: ClsPackage, listed: ClosureItem, store: Path) -> bool:
+    """Write one item into staging and move it to ``store/<key>``; false where
+    another import put that key in place first, which is then the one kept."""
+    staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
+    try:
+        with held_dir(staging) as held:
+            write_new(held, ITEM_DOCUMENT, package.entries[listed.entry(ITEM_DOCUMENT)])
+        recipe = package.entries.get(listed.entry(ITEM_RECIPE))
+        if recipe is not None:
+            steps_dir, recipe_name = ITEM_RECIPE.split("/")
+            (staging / steps_dir).mkdir()
+            with held_dir(staging / steps_dir) as held:
+                write_new(held, recipe_name, recipe)
+        try:
+            staging.rename(store / listed.key)
+        except OSError:
+            if (store / listed.key).exists():
+                return False
+            raise
+    except OSError as exc:
+        logger.exception("could not store the imported item %s", listed.key)
+        raise CatalogImportUnavailable("could not write the imported items") from exc
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return True
+
+
+def checked_closure(package: ClsPackage) -> dict[str, ItemV2]:
+    """Every item of a format-2 package read and checked against the others, by key.
+
+    The reader has already held the listing to the entries: each item has a
+    document, each dep is listed, there is no cycle and the root reaches every
+    item. Here each document is read as an item (:func:`item_from_document`: its
+    key recomputed, its units, names, params and offers checked) and then against
+    the closure: filed under its own key, listed under its own id, its listed deps
+    exactly the items it places, a solid's recipe file exactly its recipe and a
+    members body carrying none, each reference naming the id of the item it keys,
+    placed params ones that item declares and of its types, and each offer held by
+    the member it goes through.
+
+    The code caps are checked first, off the entries' lengths, and each recipe is
+    held to its file before its document is read as an item: reading one parses
+    its recipe, so this is what bounds what reading the package costs. Each
+    recipe counts once, however many items place it: limits count an item's own
+    files.
+    """
+    if package.format_version != CLOSURE_FORMAT:
+        raise CatalogImportError("this package is not format 2, a closure of items")
+    closure = package.closure()
+    _refuse_past_code_caps(package, closure)
+    items: dict[str, ItemV2] = {}
+    for listed in closure:
+        item = _closure_item(package, listed)
+        if set(listed.deps) != set(item.member_keys()):
+            raise CatalogImportError(
+                f"item {item.id!r} lists deps {sorted(listed.deps)}, and places "
+                f"{sorted(item.member_keys())}"
+            )
+        items[listed.key] = item
+    for item in items.values():
+        _check_references(item, items)
+    return items
+
+
+def _closure_item(package: ClsPackage, listed: ClosureItem) -> ItemV2:
+    """The item filed under ``listed``, read and held to the listing."""
+    raw = package.entries[listed.entry(ITEM_DOCUMENT)]
+    if len(raw) > MOST_ITEM_DOCUMENT_BYTES:
+        raise CatalogImportTooLarge(
+            f"item {listed.key}'s document is {len(raw)} bytes, and an import reads at most "
+            f"{MOST_ITEM_DOCUMENT_BYTES}"
+        )
+    try:
+        document = json.loads(raw)
+        _recipe_is_its_file(package, listed, document)
+        item = item_from_document(document)
+    except (ValueError, RecursionError) as exc:
+        raise CatalogImportError(f"item {listed.key} is not one we can read: {exc}") from exc
+    if item.key != listed.key:
+        raise CatalogImportError(
+            f"item {item.id!r} keys as {item.key} and is filed under {listed.key}"
+        )
+    if item.id != listed.id:
+        raise CatalogImportError(
+            f"item {listed.key} is {item.id!r}, and is listed as {listed.id!r}"
+        )
+    if len(item.id) > MAX_ITEM_ID_LENGTH:
+        raise CatalogImportError(
+            f"item {listed.key}'s id is longer than {MAX_ITEM_ID_LENGTH} characters"
+        )
+    return item
+
+
+def _refuse_past_code_caps(package: ClsPackage, closure: list[ClosureItem]) -> None:
+    """Refuse a recipe past :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, or recipes
+    past :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES` together, each once."""
+    total = 0
+    for listed in closure:
+        size = len(package.entries.get(listed.entry(ITEM_RECIPE), b""))
+        if size > _rebuild_caps.MOST_CODE_BYTES:
+            raise CatalogImportTooLarge(
+                f"this package was not imported: item {listed.id!r}'s recipe is {size} bytes, "
+                f"and an import builds at most {_rebuild_caps.MOST_CODE_BYTES} bytes of code "
+                "an item"
+            )
+        total += size
+    try:
+        _rebuild_caps.refuse_past_package_code_cap(total)
+    except RebuildRefused as exc:
+        raise CatalogImportTooLarge(f"this package was not imported: {exc}") from exc
+
+
+def _recipe_is_its_file(package: ClsPackage, listed: ClosureItem, document: object) -> None:
+    """Raise ``ValueError`` unless a solid's recipe is exactly the recipe file the item
+    carries, and an item of any other body carries none.
+
+    Read off the document as JSON, before it is read as an item, so the only
+    recipe the item model parses is one the code caps have already weighed.
+    """
+    body = document.get("body") if isinstance(document, Mapping) else None
+    solid = isinstance(body, Mapping) and body.get("kind") == "solid"
+    carried = package.entries.get(listed.entry(ITEM_RECIPE))
+    if not solid:
+        if carried is not None:
+            raise ValueError(f"it carries {ITEM_RECIPE}, and its body is not a solid")
+        return
+    if carried is None or carried.decode("utf-8") != body.get("recipe"):
+        raise ValueError(f"its {ITEM_RECIPE} is not the recipe its document states")
+
+
+def _check_references(item: ItemV2, items: Mapping[str, ItemV2]) -> None:
+    """Refuse a placement or an offer of ``item`` that the closure does not bear out."""
+    if isinstance(item.body, SolidBody):
+        return
+    placed_by_name = {}
+    for placement in item.body.members:
+        placed = items[placement.ref.key]
+        if placement.ref.id != placed.id:
+            raise CatalogImportError(
+                f"item {item.id!r} places {placement.ref.id!r} by the key of {placed.id!r}"
+            )
+        types = placed.declared_types()
+        unknown = sorted(set(placement.ref.params) - set(types))
+        if unknown:
+            raise CatalogImportError(
+                f"item {item.id!r} places {placed.id!r} with params {unknown}, which it "
+                "does not declare"
+            )
+        try:
+            typed_params(placement.ref.params, {name: types[name] for name in placement.ref.params})
+        except ItemKeyError as exc:
+            raise CatalogImportError(
+                f"item {item.id!r} places {placed.id!r} with params that do not fit their "
+                f"declared types: {exc}"
+            ) from exc
+        placed_by_name[placement.name] = placed
+        for copy in placement.copy_names():
+            placed_by_name[copy] = placed
+    for offer in item.interface.offers:
+        head, *rest = offer.path
+        held = placed_by_name[head]
+        if rest:
+            found = any(
+                o.path == rest and o.feature == offer.feature for o in held.interface.offers
+            )
+        else:
+            found = any(f.name == offer.feature for f in held.interface.features)
+        if not found:
+            raise CatalogImportError(
+                f"item {item.id!r} offers {offer.feature!r} through {offer.path}, which "
+                f"{held.id!r} does not offer"
+            )

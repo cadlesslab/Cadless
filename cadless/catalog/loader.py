@@ -28,6 +28,7 @@ from cadless.catalog.manifest import (
     CatalogStep,
     discover_houses,
     load_manifest,
+    openable,
     read_source_json,
     step_artifact_path,
     step_code_path,
@@ -59,7 +60,7 @@ def item_content_hash(house_dir: Path, manifest: CatalogManifest | None = None) 
     hash is what it always was.
     """
     house_dir = Path(house_dir)
-    manifest = manifest or load_manifest(house_dir)
+    manifest = manifest or openable(load_manifest(house_dir))
     mm_per_unit = _mm_per_unit(manifest)
     conversion = b""
     if mm_per_unit != 1.0:
@@ -257,7 +258,7 @@ async def load_house(
     # while the api service is answering other requests, the worker's among
     # them. Each piece goes to a worker thread on its own, which leaves the
     # order the store and the ledger see exactly as it was.
-    manifest = await asyncio.to_thread(load_manifest, house_dir)
+    manifest = openable(await asyncio.to_thread(load_manifest, house_dir))
     item = await asyncio.to_thread(house_dir.resolve)
     # Whether this item is already loaded is the db's answer, not the ledger's. A
     # ledger that cannot be read would otherwise report every item as absent and

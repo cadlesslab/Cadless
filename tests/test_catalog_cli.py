@@ -150,3 +150,20 @@ def test_a_failure_past_the_manifest_stops_the_run(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="No space left"):
         main(["reload", "--all", "--catalog-dir", str(cat)], store=s, ledger=led)
     assert tried == ["a"]
+
+
+def test_a_schema_2_item_in_the_catalog_is_refused_and_the_rest_still_loads(tmp_path, capsys):
+    from tests.item_fixtures import leaf
+
+    cat = tmp_path / "cat"
+    (cat / "a-tree").mkdir(parents=True)
+    (cat / "a-tree" / "manifest.json").write_text(json.dumps(leaf("a-tree")))
+    _write_house(cat, "b-good")
+    s = _store(tmp_path)
+    led = Ledger(tmp_path / "ledger.json")
+
+    rc = main(["load", "--all", "--catalog-dir", str(cat)], store=s, ledger=led)
+
+    assert rc == 1
+    assert led.get("b-good") is not None
+    assert "a-tree: refused: 'a-tree': a schema-2 item cannot be opened" in capsys.readouterr().out

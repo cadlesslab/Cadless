@@ -1044,7 +1044,7 @@ def test_a_format_version_from_the_future_is_refused():
     """Reading it with this version's rules would be guessing at what the newer
     format means."""
     with pytest.raises(ClsError, match="format_version"):
-        read_cls(sound(meta={**META, "format_version": 2}))
+        read_cls(sound(meta={**META, "format_version": 3}))
 
 
 def test_metadata_keys_we_do_not_know_are_kept():
