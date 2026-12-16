@@ -19,7 +19,14 @@ from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
 from cadless.assembly_motion import MAX_MOTION_BYTES, MOTION_KIND, read_motion
 from cadless.assembly_tree import MAX_PARTS, NAME_MAX, readable
 from cadless.catalog.domains import find_domain
-from cadless.catalog.pack import PackError, safe_entry_name
+from cadless.catalog.item import SCHEMA_VERSION, ItemV2, SolidBody, item_from_document
+from cadless.catalog.pack import (
+    ITEM_DOCUMENT,
+    ITEM_RECIPE,
+    PackError,
+    read_document,
+    safe_entry_name,
+)
 
 # The part format the viewport draws a version from: the files whose numbers a
 # step's motion names its parts by.
@@ -297,10 +304,37 @@ def thumbnail_path(item: Path, manifest: CatalogManifest) -> Path:
     return _inside_item(item, manifest.thumbnail, "thumbnail")
 
 
-def load_manifest(house_dir: Path) -> CatalogManifest:
-    """Read + validate ``<house_dir>/manifest.json``.
+#: The schema a manifest that states none is read as: every manifest written
+#: before there was a second one.
+_FIRST_SCHEMA = 1
 
-    Steps are sorted by ``index`` and validated to be contiguous from 1; the
+#: Why a schema-2 item is refused wherever an item is opened as a project.
+NOT_OPENABLE = (
+    "a schema-2 item cannot be opened yet: this engine reads, checks and stores one, "
+    "but does not build or open a tree of items"
+)
+
+
+def openable(manifest: CatalogManifest | ItemV2) -> CatalogManifest:
+    """``manifest``, where it is one this engine opens as a project; ``ValueError``
+    naming why not for a schema-2 item."""
+    if isinstance(manifest, ItemV2):
+        raise ValueError(f"{manifest.id!r}: {NOT_OPENABLE}")
+    return manifest
+
+
+def load_manifest(house_dir: Path) -> CatalogManifest | ItemV2:
+    """Read + validate the item in ``house_dir``, by the schema its document states.
+
+    The document is ``manifest.json``, or, where there is none, ``item.json``, the
+    name a schema-2 item is stored under. A ``manifest.json`` stating ``schema`` 2
+    is read by :func:`load_item`; one stating none, or 1, is a schema-1 manifest,
+    read as below, as every manifest was before there was a second schema; any
+    other schema is refused. An ``item.json`` is only ever a schema-2 item: it is
+    read with the strict reader a package's documents are read with, and refused
+    unless it states ``schema`` 2.
+
+    For a schema-1 manifest, steps are sorted by ``index`` and validated to be contiguous from 1; the
     ``domain`` must be registered in the domain registry; every referenced
     ``code`` file must exist; every ``code``, artifact and ``thumbnail`` path
     must stay inside ``house_dir``, which itself must not be a symlink; every
@@ -319,9 +353,19 @@ def load_manifest(house_dir: Path) -> CatalogManifest:
     if house_dir.is_symlink():
         raise ValueError(f"item directory must not be a symlink: {house_dir}")
     manifest_path = house_dir / "manifest.json"
+    if not manifest_path.exists() and (house_dir / ITEM_DOCUMENT).exists():
+        return load_item(house_dir, read_document((house_dir / ITEM_DOCUMENT).read_bytes()))
     if not manifest_path.exists():
         raise ValueError(f"no manifest.json in {house_dir}")
-    manifest = CatalogManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
+    document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    schema = document.get("schema", _FIRST_SCHEMA) if isinstance(document, dict) else None
+    if schema == SCHEMA_VERSION:
+        # Read again as strictly as any schema-2 document: the lax read above
+        # keeps the last of two equal names, which a key must not depend on.
+        return load_item(house_dir, read_document(manifest_path.read_bytes()))
+    if schema != _FIRST_SCHEMA:
+        raise ValueError(f"{manifest_path} states schema {schema!r}, which this engine cannot read")
+    manifest = CatalogManifest.model_validate(document)
     if find_domain(manifest.domain) is None:
         raise ValueError(
             f"unregistered catalog domain {manifest.domain!r} in {manifest_path} "
@@ -342,6 +386,27 @@ def load_manifest(house_dir: Path) -> CatalogManifest:
         thumbnail_path(house_dir, manifest)
     check_motions(manifest, lambda relative: _motion_bytes(house_dir, relative))
     return manifest
+
+
+def load_item(item_dir: Path, document: object) -> ItemV2:
+    """``document``, read from ``item_dir``, as a schema-2 item.
+
+    Refused as :func:`~cadless.catalog.item.item_from_document` refuses it, and
+    where the item's recipe has a copy in the directory that is not the recipe
+    the document states, byte for byte: the key covers the document's, so the
+    copy is the one that would be wrong, and a reader of either must not find the
+    other. Compared as bytes because reading text turns a CRLF into an LF.
+    """
+    if not isinstance(document, dict) or "schema" not in document:
+        raise ValueError(f"{item_dir / ITEM_DOCUMENT} states no schema")
+    item = item_from_document(document)
+    if isinstance(item.body, SolidBody):
+        copy = _inside_item(item_dir, ITEM_RECIPE, "recipe")
+        if copy.exists() and copy.read_bytes() != item.body.recipe.encode("utf-8"):
+            raise ValueError(
+                f"{ITEM_RECIPE} in {item_dir} is not the recipe item {item.id!r} states"
+            )
+    return item
 
 
 def check_motions(manifest: CatalogManifest, read: Callable[[str], bytes | None]) -> None:

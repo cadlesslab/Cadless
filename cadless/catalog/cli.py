@@ -23,7 +23,7 @@ from cadless.catalog.loader import (
     list_state,
     load_house,
 )
-from cadless.catalog.manifest import discover_houses, load_manifest
+from cadless.catalog.manifest import discover_houses, load_manifest, openable
 from cadless.config import settings
 from cadless.store import Store
 
@@ -92,7 +92,7 @@ async def _run_load(
         # again, so carrying on past a failure every item meets -- a full disk,
         # a ledger it cannot lock -- would clear the whole catalog.
         try:
-            await asyncio.to_thread(load_manifest, Path(catalog_dir) / hid)
+            openable(await asyncio.to_thread(load_manifest, Path(catalog_dir) / hid))
         except (ValueError, OSError, RecursionError) as exc:
             refused += 1
             print(f"{hid}: refused: {exc}")
