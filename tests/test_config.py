@@ -124,3 +124,17 @@ def test_a_refused_signer_key_is_not_repeated_in_the_error(monkeypatch):
     # pydantic shortens what it repeats to its head and its tail.
     assert pasted[:8] not in str(refused.value)
     assert pasted[-8:] not in str(refused.value)
+
+
+def test_every_setting_read_from_the_environment_is_listed_in_the_env_example():
+    # The README sends operators to .env.example for "the full list"; a setting
+    # added to Settings without a line there is one they cannot find.
+    import re
+    from pathlib import Path
+
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text()
+    listed = set(re.findall(r"\bCADLESS_[A-Z0-9_]+\b", example))
+    prefix = Settings.model_config["env_prefix"]
+    read = {(field.alias or prefix + name).upper() for name, field in Settings.model_fields.items()}
+
+    assert sorted(read - listed) == []
