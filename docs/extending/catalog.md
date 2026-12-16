@@ -316,23 +316,27 @@ refuse one with that reason and schema-1 items are untouched.
  "key": "<item key>"}
 ```
 
-`load_manifest` reads `manifest.json`, or `item.json` where there is none, and
-dispatches on `schema`: absent or `1` is a schema-1 manifest, `2` a schema-2 item,
-anything else is refused. A schema-2 item is refused unless:
+`load_manifest` reads `manifest.json`, or `item.json` where there is none. A
+`manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,
+as before, `2` a schema-2 item, anything else is refused. An `item.json` is only
+ever a schema-2 item and must say `"schema": 2`; it is read as strictly as a
+package's documents (below). A schema-2 item is refused unless:
 
 | Rule | What is checked |
 | --- | --- |
-| Key | `key` is `cadless.item_key.item_key` of the document without it ([item-keys.md](./item-keys.md)); a member's key is in its parent's document, so an edit below moves every key above |
-| Units | `units` is `mm`. Keys are in millimetres, so an item in another unit is refused until converted where it enters; the domain's authoring unit is not applied on top (`export_scale_of` is the item's own unit) |
+| Key | `key` is `cadless.item_key.item_key` of the document without it ([item-keys.md](./item-keys.md)); a member's key is in its parent's document, so an edit below moves every key above. A solid's key covers its recipe **as written**, not the canonical recipe and not the toolchain: a kernel upgrade does not move it, and an edit to a comment does |
+| Units | `units` is `mm`. Keys are in millimetres, so an item in any other unit is refused. Nothing converts one, whatever its domain's authoring unit |
 | Domain | `domain` is registered |
 | Body | `{"kind": "solid", "recipe": <source>}`: the recipe's source text itself, so the key covers it, with exactly one module-level `params` literal; or `{"kind": "members", "members", "joints", "steps"}`. `motion` is reserved and must be `null` |
 | Params | each `{"type": "float" \| "int" \| "str" \| "bool", "value": ...}`, the value fitting its type by the key library's rules; for a solid, the declared names are exactly the literal's names and each literal value fits its declared type |
-| Placements | `name` path-safe (letters, digits, `_`, `-`, `.`; no `..`, at most 128) and unique within the body; `display_name` is kept apart from it; `at` (a pose) or `pattern` (poses), not both; every pose's quaternion within 1e-6 of unit; `use` is `unit` or `opened` |
+| Placements | `name` path-safe (letters, digits, `_`, `-`, `.`; no `..`, at most 128) and unique within the body; `display_name` is kept apart from it; `at` (a pose) or `pattern` (poses), not both; `use` is `unit` or `opened` |
+| Poses | every pose (`at`, a pattern's, a step's, an origin, a feature's frame) is written exactly as `canonical_pose` gives it, so one placement has one key; a quaternion more than 1e-6 off unit is refused |
 | Pattern copies | named `<name>[<n>]` from 0, which no member name can spell |
 | Offers | `{"path": [...], "feature": ...}`, never `"member/feature"`; the path's first name is a member or a copy of this body. A solid offers nothing |
 | Joints | `{"ends": [{"path", "feature"}, {"path", "feature"}], "fit"}`, each path starting at a member of this body |
 | Steps and features | a step names members of the body; feature names are unique |
-| Nothing else | a field the schema does not define is refused: it would be keyed, and so trusted, unread |
+| Sizes | at most 1,024 members, 1,024 copies a pattern, 1,024 joints, 256 steps, 256 features and 256 offers; every envelope, size and release heading finite |
+| Nothing else | a field the schema does not define is refused: it would be keyed, and so trusted, unread. A value of the wrong JSON type is refused, not converted |
 
 **Package format 2 is a closure.** `pack_closure` in `cadless/catalog/pack.py`
 writes one, and `read_cls` reads it beside format 1:
@@ -345,28 +349,46 @@ items/<key>/artifacts/...     # optional; carried, never kept
 ```
 
 `cls.json` still states `content_version` and `license`. `deps` is the keys of
-the items an item places, `bytes` what its own entries hold. Opening refuses a
-package whose entries are anything else (no `steps/`, `artifacts/` or
-`transcript/` at the top, no `items/` in format 1), an entry under no listed key,
-a listed item with no document, stated bytes that are not its own, a dependency
-the package does not carry, a cycle, an item the root does not reach, a recipe
-that is not UTF-8, and a path that climbs out (the entry-name rule of format 1).
+the items an item places, `bytes` what its own entries hold. `cls.json` is read
+first, and at most 8 MiB of it, so the rest is refused by its names before any of
+it is decompressed when it is anything the format does not allow: in format 2
+nothing at the top but `cls.json` and `checksums`, and under `items/<key>/` only
+the three places above; in format 1 no `items/` at all. Opening then refuses an
+entry under no listed key, more than 1,024 items or 1,024 deps an item, a listed
+item with no document, stated bytes that are not its own, a dependency the
+package does not carry, a cycle, an item the root does not reach, a recipe that
+is not UTF-8, and a path that climbs out (the entry-name rule of format 1).
 
-`import_closure` (`cadless/catalog/importer.py`) then reads every document as
-above and refuses, before writing anything, an item filed or listed under
+`import_closure` (`cadless/catalog/importer.py`) then reads every document
+strictly: UTF-8 with no byte order mark, no name twice in one object, no `NaN` or
+`Infinity`. Readers disagree on each of those, so a document that held one could
+key as one thing and be read later as another. It then reads it as above and
+refuses, before writing anything, an item filed or listed under
 another key or id, deps that are not what it places, a recipe file that is not
 its recipe, a members item carrying one, a reference whose id is not its item's,
 placed params its item does not declare or that do not fit their types, an
-offer the member it goes through does not offer, and a recipe the code gate
+offer or a joint end the member it goes through does not offer, and a recipe the code gate
 refuses (`verify_steps`, as for steps). Limits count an item's own files: a
 recipe of at most 256 KiB, a document of at most 1 MiB, and each recipe once
-toward the 1 MiB of code a package holds, however often it is placed. Each item
-is then written whole and moved into `$CADLESS_DATA_DIR/imported-items/<key>/`
-(`item.json`, `steps/recipe.py`); a key already there is skipped, the first write
-being the one kept. No artifact is kept, since a part file is kept only from a
-rebuild and no schema-2 item is rebuilt yet. The result says the items are
+toward the 1 MiB of code a package holds, however often it is placed; the caps
+are checked off the entries' lengths before any recipe is parsed. Each item is
+then written whole, flushed to disk and moved into
+`$CADLESS_DATA_DIR/imported-items/<key>/` (`item.json`, `steps/recipe.py`). What
+is written is the import's own: the checked document in one form (UTF-8, keys
+sorted, two-space indent) and the recipe exactly as checked, never the bytes the
+package carried. A key whose directory reads back as that key is skipped, the
+first write being the one kept; one that does not (a damaged or foreign
+directory) is replaced. No artifact is kept, since a part file is kept only from
+a rebuild and no schema-2 item is rebuilt yet. The result says the items are
 stored and why they cannot be opened. `stage_package` and the import route
 refuse a format-2 package with that sentence.
+
+The store holds at most 10,000 items and 1 GiB, and an import that would pass
+either is refused. Nothing removes an item from it yet, and the caps are one
+store's, not one person's. The result also says which keys were already held,
+which tells whoever imports what the store had before. So a route that takes
+packages from more than one person must add its own quota per source, and scope
+what it reports, before it offers `import_closure`.
 
 **Signatures.** Format 1 is unchanged: its `signature` entry stays outside the
 digest. A format-2 package carrying `signature` is **refused**, not read as

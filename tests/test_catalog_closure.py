@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import io
 import json
+import pathlib
+import shutil
 import zipfile
 
 import pytest
@@ -27,11 +29,12 @@ from cadless.catalog.pack import (
     ClsError,
     PackError,
     closure_order,
+    document_bytes,
     pack_closure,
     read_cls,
 )
 from cadless.config import settings
-from tests.item_fixtures import IDENTITY, assembly, feature, keyed, leaf, member
+from tests.item_fixtures import IDENTITY, RECIPE, assembly, feature, keyed, leaf, member
 
 META = {"content_version": "1.0.0", "license": "MIT", "title": "Kit"}
 
@@ -231,13 +234,254 @@ def test_a_closure_is_stored_by_key_and_not_opened():
 
 def test_an_item_the_store_already_holds_is_not_written_again():
     plate, _, _ = a_kit()
-    held = imported_item_store() / plate["key"]
-    held.mkdir(parents=True)
-    (held / "kept").write_text("as it was")
+    import_closure(read_cls(packed_kit()))
+    document = imported_item_store() / plate["key"] / "item.json"
+    before = document.stat()
     result = import_closure(read_cls(packed_kit()))
     assert plate["key"] in result.held
     assert plate["key"] not in result.stored
-    assert sorted(p.name for p in held.iterdir()) == ["kept"]
+    assert (document.stat().st_ino, document.stat().st_mtime_ns) == (
+        before.st_ino,
+        before.st_mtime_ns,
+    )
+
+
+def test_a_key_whose_directory_does_not_read_back_as_it_is_replaced():
+    plate, _, _ = a_kit()
+    damaged = imported_item_store() / plate["key"]
+    damaged.mkdir(parents=True)
+    (damaged / "item.json").write_bytes(b"not the plate")
+    result = import_closure(read_cls(packed_kit()))
+    assert plate["key"] in result.stored
+    assert load_manifest(damaged).key == plate["key"]
+
+
+def test_a_key_another_import_places_first_is_kept_as_it_placed_it(monkeypatch, tmp_path):
+    plate, _, _ = a_kit()
+    import_closure(read_cls(packed_kit()))
+    target = imported_item_store() / plate["key"]
+    theirs = tmp_path / "theirs"
+    shutil.copytree(target, theirs)
+    shutil.rmtree(target)
+    real = pathlib.Path.rename
+
+    def racing(self, destination):
+        # Another import puts the same key in place between this one's check and
+        # its move.
+        if pathlib.Path(destination) == target and not target.exists():
+            shutil.copytree(theirs, target)
+        return real(self, destination)
+
+    monkeypatch.setattr(pathlib.Path, "rename", racing)
+    result = import_closure(read_cls(packed_kit()))
+    assert plate["key"] in result.held
+    assert load_manifest(target).key == plate["key"]
+
+
+def test_what_is_stored_is_the_imports_own_writing_of_the_checked_document():
+    plate, _, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    name = f"items/{plate['key']}/item.json"
+    entries[name] = json.dumps(json.loads(entries[name]), separators=(",", ":")).encode()
+    import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
+    stored = (imported_item_store() / plate["key"] / "item.json").read_bytes()
+    assert stored == document_bytes(plate)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (lambda raw: raw.decode().encode("utf-16"), "UTF-8"),
+        (lambda raw: raw.decode().encode("utf-32"), "UTF-8"),
+        (lambda raw: b"\xef\xbb\xbf" + raw, "byte order mark"),
+        (lambda raw: raw.replace(b'"kind": "solid"', b'"kind": "solid", "kind": "solid"'), "twice"),
+        (lambda raw: raw.replace(b'"envelope": null', b'"envelope": [NaN, 1, 1]'), "NaN"),
+    ],
+)
+def test_a_document_not_written_strictly_is_refused(spoil, said):
+    plate, _, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    name = f"items/{plate['key']}/item.json"
+    entries[name] = spoil(entries[name])
+    with pytest.raises(CatalogImportError, match=said):
+        import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
+
+
+def test_a_recipe_stated_twice_in_one_body_is_refused_whichever_one_a_reader_keeps():
+    plate, _, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    name = f"items/{plate['key']}/item.json"
+    evil = json.dumps("import os\nparams = {'w': 1.0}\nresult = os.getcwd()\n").encode()
+    entries[name] = entries[name].replace(b'"kind": "solid"', b'"kind": "solid", "recipe": ' + evil)
+    with pytest.raises(CatalogImportError, match="twice"):
+        import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
+
+
+CRLF_RECIPE = RECIPE.replace("\n", "\r\n")
+
+
+def test_a_recipe_with_crlf_line_ends_is_stored_and_reads_back():
+    plate = leaf("plate", recipe=CRLF_RECIPE)
+    root = assembly("kit", [member("p", plate)])
+    import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
+    stored = imported_item_store() / plate["key"]
+    assert (stored / "steps" / "recipe.py").read_bytes() == CRLF_RECIPE.encode()
+    assert load_manifest(stored).key == plate["key"]
+
+
+def test_a_crlf_recipe_file_beside_an_lf_document_is_refused():
+    plate, _, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    name = f"items/{plate['key']}/steps/recipe.py"
+    entries[name] = entries[name].replace(b"\n", b"\r\n")
+    with pytest.raises(CatalogImportError, match="recipe"):
+        import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
+
+
+def test_an_import_past_the_stores_item_cap_is_refused(monkeypatch):
+    from cadless.catalog import importer
+
+    monkeypatch.setattr(importer, "MOST_STORED_ITEMS", 2)
+    with pytest.raises(CatalogImportTooLarge, match="at most 2 items"):
+        import_closure(read_cls(packed_kit()))
+    assert not list(imported_item_store().iterdir())
+
+
+def test_an_import_past_the_stores_byte_cap_is_refused(monkeypatch):
+    from cadless.catalog import importer
+
+    import_closure(read_cls(packed_kit()))
+    other = leaf("other", params={"w": {"type": "float", "value": 3}})
+    root = assembly("kit2", [member("o", other)])
+    size = sum(p.stat().st_size for p in imported_item_store().rglob("*") if p.is_file())
+    monkeypatch.setattr(importer, "MOST_STORED_BYTES", size + 10)
+    with pytest.raises(CatalogImportTooLarge, match="bytes"):
+        import_closure(read_cls(pack_closure([root, other], root["key"], meta=META)))
+
+
+def test_a_document_past_its_byte_cap_is_refused(monkeypatch):
+    from cadless.catalog import importer
+
+    monkeypatch.setattr(importer, "MOST_ITEM_DOCUMENT_BYTES", 64)
+    with pytest.raises(CatalogImportTooLarge, match="document"):
+        import_closure(read_cls(packed_kit()))
+
+
+def test_an_item_id_past_its_length_cap_is_refused():
+    plate = leaf("p" * 129)
+    root = assembly("kit", [member("p", plate)])
+    with pytest.raises(CatalogImportError, match="longer than 128"):
+        import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
+
+
+def test_an_item_listed_under_another_id_is_refused():
+    entries, meta = opened(packed_kit())
+    meta["items"][0]["id"] = "someone-else"
+    with pytest.raises(CatalogImportError, match="listed as 'someone-else'"):
+        import_closure(read_cls(hand_packed(entries, meta)))
+
+
+def test_a_members_item_carrying_a_recipe_is_refused():
+    _, bracket, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    entries[f"items/{bracket['key']}/steps/recipe.py"] = RECIPE.encode()
+    with pytest.raises(CatalogImportError, match="not a solid"):
+        import_closure(read_cls(hand_packed(entries, relisted(entries, meta))))
+
+
+def test_a_joint_end_no_member_holds_is_refused():
+    plate = leaf("plate", features=[feature("seat")])
+    joint = {
+        "ends": [{"path": ["a"], "feature": "seat"}, {"path": ["b"], "feature": "nope"}],
+        "fit": None,
+    }
+    root = assembly("kit", [member("a", plate), member("b", plate)], joints=[joint])
+    with pytest.raises(CatalogImportError, match="joins 'nope'"):
+        import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
+
+
+def test_a_listing_past_its_item_cap_is_refused(monkeypatch):
+    from cadless.catalog import pack
+
+    monkeypatch.setattr(pack, "MAX_CLOSURE_ITEMS", 2)
+    with pytest.raises(ClsError, match="at most 2"):
+        read_cls(packed_kit())
+
+
+def test_an_item_past_its_dep_cap_is_refused(monkeypatch):
+    from cadless.catalog import pack
+
+    monkeypatch.setattr(pack, "MAX_ITEM_DEPS", 1)
+    with pytest.raises(ClsError, match="more than 1 deps"):
+        read_cls(packed_kit())
+
+
+def test_a_cls_json_past_its_byte_cap_is_refused(monkeypatch):
+    from cadless.catalog import pack
+
+    monkeypatch.setattr(pack, "MAX_META_BYTES", 100)
+    with pytest.raises(ClsError, match="larger than 100 bytes"):
+        read_cls(packed_kit())
+
+
+def test_a_listing_item_with_a_field_of_its_own_is_refused():
+    entries, meta = opened(packed_kit())
+    meta["items"][0]["extra"] = 1
+    with pytest.raises(ClsError, match="exactly"):
+        read_cls(hand_packed(entries, meta))
+
+
+def test_a_dep_listed_twice_is_refused():
+    _, bracket, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    for item in meta["items"]:
+        if item["key"] == bracket["key"]:
+            item["deps"] = item["deps"] * 2
+    with pytest.raises(ClsError, match="twice"):
+        read_cls(hand_packed(entries, meta))
+
+
+def test_a_listed_item_with_no_document_is_refused_when_opened():
+    plate, _, _ = a_kit()
+    entries, meta = opened(packed_kit())
+    del entries[f"items/{plate['key']}/item.json"]
+    with pytest.raises(ClsError, match="carries no item.json"):
+        read_cls(hand_packed(entries, relisted(entries, meta)))
+
+
+def test_the_writer_refuses_a_member_with_no_reference_key():
+    plate = leaf("plate")
+    placed = member("p", plate)
+    del placed["ref"]["key"]
+    root = assembly("kit", [member("q", plate)])
+    root["body"]["members"].append(placed)
+    root = keyed(root)
+    with pytest.raises(PackError, match="no reference key"):
+        pack_closure([root, plate], root["key"], meta=META)
+
+
+def test_a_format_1_package_with_an_items_directory_entry_is_refused():
+    entries, meta = opened(packed_kit())
+    format_one = {"steps/01.py": b"result = 1\n", "items/": b""}
+    with pytest.raises(ClsError, match="items/"):
+        read_cls(hand_packed(format_one, {**meta, "format_version": 1}))
+
+
+def test_a_format_1_packages_items_files_are_refused_before_they_are_decompressed(monkeypatch):
+    from cadless.catalog import pack
+
+    entries, meta = opened(packed_kit())
+    read = []
+    real = pack._read_member
+
+    def reading(archive, info, **kwargs):
+        read.append(info.filename)
+        return real(archive, info, **kwargs)
+
+    monkeypatch.setattr(pack, "_read_member", reading)
+    with pytest.raises(ClsError, match="items/"):
+        read_cls(hand_packed(entries, {**meta, "format_version": 1}))
+    assert read == ["cls.json"]
 
 
 def test_an_item_whose_document_does_not_key_as_its_key_is_refused():

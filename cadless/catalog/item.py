@@ -13,31 +13,46 @@ for the same things:
 - **The key is recomputed, never taken.** A document whose ``key`` is not the
   item key of the rest of it is refused.
 - **The recipe is in the document.** ``SolidBody.recipe`` is the recipe's source
-  text, not a file name, so the key covers what the recipe does; a file written
-  beside the document is only a copy of it and has to match.
+  text, not a file name, so the key covers the recipe exactly as written; a file
+  written beside the document is only a copy of it and has to match byte for byte.
 - **Millimetres only.** The key library keys leaves in millimetres, so an item
-  stating another unit is refused until it is converted where it enters. The
-  domain's own authoring unit does not apply: the item states its units.
+  stating another unit is refused. Nothing converts one.
+- **One placement, one key.** Every pose is written in the one form
+  :func:`~cadless.item_key.canonical_pose` gives, so two documents placing an
+  item the same way cannot key apart by how they spelled the pose.
 - **Member names are path-safe and unique.** A name is a segment of the path a
   member is addressed by, so it holds no ``/``, ``[``, ``]``, whitespace or
   ``..``. The copies of a pattern are named ``<name>[<n>]``, which no member name
   can spell, so a copy's name never meets a member's.
-- **An offer is a member path and a feature**, never one string to split.
-- **Nothing unknown.** A field the schema does not define is refused rather than
-  carried: it would be keyed, and so trusted, without being understood.
+- **An offer is a member path and a feature**, never one string to split, and so
+  is each end of a joint.
+- **Nothing unknown, nothing coerced.** A field the schema does not define is
+  refused rather than carried: it would be keyed, and so trusted, without being
+  understood. A value of the wrong JSON type is refused rather than converted,
+  since the key is over the value as written.
+- **Bounded.** Each list an item holds has a cap, so reading one costs at most
+  what the caps allow, and each check over them is linear.
 """
 
 from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from cadless.assembly_tree import NAME_MAX, readable
-from cadless.catalog.domains import MM_PER_UNIT, find_domain
+from cadless.catalog.domains import find_domain
 from cadless.catalog.pack import KEY_SHAPE
 from cadless.item_key import (
     PARAM_TYPES,
@@ -54,18 +69,28 @@ SCHEMA_VERSION = 2
 #: The one unit a schema-2 item may state: the unit the key library keys leaves in.
 UNITS = "mm"
 
-#: A member name: letters, digits, ``_``, ``-`` and ``.``, and never ``..``. The
-#: lab writes names to the same character rule, so its items read here as written.
+#: A member name: letters, digits, ``_``, ``-`` and ``.``, and never ``..``.
 _MEMBER_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 _TRAVERSAL = ".."
 
-#: The numbers of a pose (x, y, z, qx, qy, qz, qw) and of a release heading.
+#: The numbers of a pose (x, y, z, qx, qy, qz, qw), of a release heading and of
+#: an envelope.
 _POSE_LENGTH = 7
-_HEADING_LENGTH = 3
+_TRIPLE_LENGTH = 3
+
+#: The most of each list one item holds. Far past any item a person builds; what
+#: they bound is what reading one item costs, which a document could otherwise
+#: make as large as the bytes it may hold allow.
+MOST_MEMBERS = 1024
+MOST_PATTERN_COPIES = 1024
+MOST_FEATURES = 256
+MOST_OFFERS = 256
+MOST_STEPS = 256
+MOST_JOINTS = 1024
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 def copy_name(name: str, index: int) -> str:
@@ -85,17 +110,49 @@ def _member_name(name: str) -> str:
     return name
 
 
-def _pose(pose: list[float]) -> list[float]:
-    """``pose``, once it is one :func:`canonical_pose` takes; kept as written, since
-    the key is over the document as written."""
+def _key(key: str) -> str:
+    if not KEY_SHAPE.match(key):
+        raise ValueError(f"{key!r} is not a key: 64 lowercase hex digits")
+    return key
+
+
+def _canonical(pose: list[float]) -> list[float]:
+    """``pose``, once it is the form :func:`canonical_pose` gives it."""
     try:
-        canonical_pose(pose)
+        canonical = list(canonical_pose(pose))
     except ItemKeyError as exc:
         raise ValueError(f"pose {pose!r} is not one an item can be placed by: {exc}") from exc
+    if pose != canonical:
+        raise ValueError(
+            f"pose {pose!r} is not in its canonical form {canonical!r}; a placement is "
+            "written in that form so that it has one key"
+        )
     return pose
 
 
-Pose = Annotated[list[float], Field(min_length=_POSE_LENGTH, max_length=_POSE_LENGTH)]
+def _finite(values: list[float]) -> list[float]:
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError(f"{values!r} holds a number that is not finite")
+    return values
+
+
+def _unique(names: Iterable[str], what: str) -> None:
+    twice = sorted(name for name, count in Counter(names).items() if count > 1)
+    if twice:
+        raise ValueError(f"{what} must be unique; {twice} are not")
+
+
+Key = Annotated[str, AfterValidator(_key)]
+Pose = Annotated[
+    list[float],
+    Field(min_length=_POSE_LENGTH, max_length=_POSE_LENGTH),
+    AfterValidator(_canonical),
+]
+Triple = Annotated[
+    list[float],
+    Field(min_length=_TRIPLE_LENGTH, max_length=_TRIPLE_LENGTH),
+    AfterValidator(_finite),
+]
 
 
 class Param(_Strict):
@@ -117,14 +174,7 @@ class ItemRef(_Strict):
 
     id: str
     params: dict[str, bool | int | float | str] = Field(default_factory=dict)
-    key: str
-
-    @field_validator("key")
-    @classmethod
-    def _is_a_key(cls, key: str) -> str:
-        if not KEY_SHAPE.match(key):
-            raise ValueError(f"{key!r} is not a key: 64 lowercase hex digits")
-        return key
+    key: Key
 
 
 class Placement(_Strict):
@@ -139,10 +189,10 @@ class Placement(_Strict):
     display_name: str | None = None
     ref: ItemRef
     at: Pose | None = None
-    pattern: list[Pose] | None = None
-    release: (
-        Annotated[list[float], Field(min_length=_HEADING_LENGTH, max_length=_HEADING_LENGTH)] | None
-    ) = None
+    pattern: Annotated[list[Pose], Field(min_length=1, max_length=MOST_PATTERN_COPIES)] | None = (
+        None
+    )
+    release: Triple | None = None
     use: Literal["unit", "opened"] = "unit"
 
     @field_validator("name")
@@ -156,25 +206,6 @@ class Placement(_Strict):
         if display is not None and (len(display) > NAME_MAX or not readable(display)):
             raise ValueError(f"display name {display!r} shows nothing or is not one a name may be")
         return display
-
-    @field_validator("at")
-    @classmethod
-    def _a_pose(cls, at: list[float] | None) -> list[float] | None:
-        return None if at is None else _pose(at)
-
-    @field_validator("pattern")
-    @classmethod
-    def _poses(cls, pattern: list[list[float]] | None) -> list[list[float]] | None:
-        if pattern is not None and not pattern:
-            raise ValueError("a pattern places at least one copy")
-        return None if pattern is None else [_pose(pose) for pose in pattern]
-
-    @field_validator("release")
-    @classmethod
-    def _finite(cls, release: list[float] | None) -> list[float] | None:
-        if release is not None and not all(math.isfinite(v) for v in release):
-            raise ValueError("a release heading is three finite numbers")
-        return release
 
     @model_validator(mode="after")
     def _one_way_to_place(self) -> Placement:
@@ -195,22 +226,17 @@ class Feature(_Strict):
     frame: Pose
     sizes: dict[str, float] = Field(default_factory=dict)
 
-    @field_validator("frame")
+    @field_validator("sizes")
     @classmethod
-    def _a_pose(cls, frame: list[float]) -> list[float]:
-        return _pose(frame)
-
-
-class Offer(_Strict):
-    """A feature of a member, offered as the item's own: the member path down to the
-    item holding it, and the feature's name there."""
-
-    path: Annotated[list[str], Field(min_length=1)]
-    feature: str
+    def _finite_sizes(cls, sizes: dict[str, float]) -> dict[str, float]:
+        _finite(list(sizes.values()))
+        return sizes
 
 
 class FeatureRef(_Strict):
-    """One end of a joint: a member path and a feature, as an offer names one."""
+    """A feature of a member: the member path down to the item holding it, and the
+    feature's name there. An offer is one, offered as the item's own; so is each
+    end of a joint."""
 
     path: Annotated[list[str], Field(min_length=1)]
     feature: str
@@ -226,23 +252,17 @@ class Joint(_Strict):
 class Interface(_Strict):
     """What an item shows its parent: its box, its origin, its features and its offers."""
 
-    envelope: Annotated[list[float], Field(min_length=3, max_length=3)] | None = None
+    envelope: Triple | None = None
     origin: Pose | None = None
-    features: list[Feature] = Field(default_factory=list)
-    offers: list[Offer] = Field(default_factory=list)
-
-    @field_validator("origin")
-    @classmethod
-    def _a_pose(cls, origin: list[float] | None) -> list[float] | None:
-        return None if origin is None else _pose(origin)
+    features: Annotated[list[Feature], Field(max_length=MOST_FEATURES)] = Field(
+        default_factory=list
+    )
+    offers: Annotated[list[FeatureRef], Field(max_length=MOST_OFFERS)] = Field(default_factory=list)
 
     @field_validator("features")
     @classmethod
     def _named_once(cls, features: list[Feature]) -> list[Feature]:
-        names = [feature.name for feature in features]
-        twice = sorted({name for name in names if names.count(name) > 1})
-        if twice:
-            raise ValueError(f"feature names must be unique; {twice} are not")
+        _unique((feature.name for feature in features), "feature names")
         return features
 
 
@@ -269,17 +289,14 @@ class MembersBody(_Strict):
     """
 
     kind: Literal["members"]
-    members: list[Placement]
-    joints: list[Joint] = Field(default_factory=list)
-    steps: list[Step] = Field(default_factory=list)
+    members: Annotated[list[Placement], Field(max_length=MOST_MEMBERS)]
+    joints: Annotated[list[Joint], Field(max_length=MOST_JOINTS)] = Field(default_factory=list)
+    steps: Annotated[list[Step], Field(max_length=MOST_STEPS)] = Field(default_factory=list)
     motion: None = None
 
     @model_validator(mode="after")
     def _names_resolve(self) -> MembersBody:
-        names = [placed.name for placed in self.members]
-        twice = sorted({name for name in names if names.count(name) > 1})
-        if twice:
-            raise ValueError(f"member names must be unique within a body; {twice} are not")
+        _unique((placed.name for placed in self.members), "member names within a body")
         known = self.addresses()
         for step in self.steps:
             for name in [*step.members, *step.pose]:
@@ -299,32 +316,32 @@ class MembersBody(_Strict):
         return found
 
 
-def _resolves(path: list[str], known: Iterable[str], what: str) -> None:
+def _resolves(path: list[str], known: set[str], what: str) -> None:
     """Refuse ``path`` unless its head is one of ``known`` and each segment is a name."""
     head, *rest = path
     if head not in known:
         raise ValueError(f"{what} goes through {head!r}, which is no member of this body")
     for segment in rest:
-        if segment not in _addressable(segment):
+        if not _addressable(segment):
             raise ValueError(f"{what} goes through {segment!r}, which is no member name")
 
 
-def _addressable(segment: str) -> set[str]:
-    """``{segment}`` where it is a member name or a copy's name; empty otherwise."""
+def _addressable(segment: str) -> bool:
+    """Whether ``segment`` is a member name or a copy's name."""
     name, bracket, index = segment.partition("[")
     if bracket and not (index.endswith("]") and index[:-1].isdigit()):
-        return set()
+        return False
     try:
         _member_name(name)
     except ValueError:
-        return set()
-    return {segment}
+        return False
+    return True
 
 
 class ItemV2(_Strict):
     """A schema-2 item. ``key`` is the item key of the rest of the document."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", strict=True, populate_by_name=True)
 
     schema_: Literal[2] = Field(alias="schema")
     id: str
@@ -334,7 +351,7 @@ class ItemV2(_Strict):
     params: dict[str, Param] = Field(default_factory=dict)
     interface: Interface = Field(default_factory=Interface)
     body: Annotated[SolidBody | MembersBody, Field(discriminator="kind")]
-    key: str
+    key: Key
 
     @field_validator("id")
     @classmethod
@@ -349,8 +366,8 @@ class ItemV2(_Strict):
         if units != UNITS:
             raise ValueError(
                 f"the item states its units as {units!r}; a schema-2 item is keyed in "
-                f"millimetres, so an item in any other unit is refused until it is "
-                f"converted to {UNITS!r} where it enters"
+                f"millimetres, so an item in any other unit is refused, and nothing here "
+                f"converts one: write it in {UNITS!r}"
             )
         return units
 
@@ -361,16 +378,9 @@ class ItemV2(_Strict):
             raise ValueError(f"unregistered catalog domain {domain!r}")
         return domain
 
-    @field_validator("key")
-    @classmethod
-    def _is_a_key(cls, key: str) -> str:
-        if not KEY_SHAPE.match(key):
-            raise ValueError(f"{key!r} is not a key: 64 lowercase hex digits")
-        return key
-
     @model_validator(mode="after")
     def _params_and_offers(self) -> ItemV2:
-        types = {name: param.type for name, param in self.params.items()}
+        types = self.declared_types()
         _typed({n: p.value for n, p in self.params.items()}, types, "the declared params")
         if isinstance(self.body, SolidBody):
             _recipe_agrees(self.body.recipe, types)
@@ -433,13 +443,3 @@ def item_from_document(document: Any) -> ItemV2:
             f"item {item.id!r} states the key {item.key}, but its document keys as {computed}"
         )
     return item
-
-
-def export_scale_of(item: ItemV2) -> float:
-    """The factor from ``item``'s units to millimetres: its own units, not its domain's.
-
-    A schema-1 item is scaled by its domain's authoring unit where it is built; a
-    schema-2 item states its units, so that is the one boundary a metre value
-    enters at and the domain's is never applied on top of it.
-    """
-    return MM_PER_UNIT[item.units]

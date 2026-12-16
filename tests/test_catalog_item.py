@@ -6,17 +6,21 @@ package and a directory on disk are refused for the same things.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 from pathlib import Path
 
 import pytest
 
-from cadless.catalog.domains import get_domain
-from cadless.catalog.item import ItemV2, copy_name, export_scale_of, item_from_document
+from cadless.catalog.item import ItemV2, copy_name, item_from_document
+from cadless.catalog.ledger import Ledger
+from cadless.catalog.loader import load_house
 from cadless.catalog.manifest import CatalogManifest, load_manifest, openable
+from cadless.store import Store
 from tests.item_fixtures import IDENTITY, assembly, feature, keyed, leaf, member
 
-TURNED = [0, 0, 0, 0, 0, 0.7071068, 0.7071068]
+TURNED = [0, 0, 0, 0, 0, 0.707107, 0.707107]
 
 
 def test_a_leaf_reads_as_an_item_whose_body_is_its_solid():
@@ -38,20 +42,14 @@ def test_an_item_in_metres_is_refused_with_a_sentence_saying_why():
         item_from_document(leaf(units="m"))
 
 
-def test_a_schema_2_item_is_built_at_its_own_units_not_its_domains():
-    # The house domain is authored in metres; an item that states millimetres is
-    # not scaled again where it enters.
-    item = item_from_document(leaf(domain="house"))
-    assert get_domain("house").export_scale == 1000.0
-    assert export_scale_of(item) == 1.0
-
-
 def test_an_unregistered_domain_is_refused():
     with pytest.raises(ValueError, match="domain"):
         item_from_document(leaf(domain="no-such-domain"))
 
 
-@pytest.mark.parametrize("name", ["a/b", "a[1]", "a]", "a b", "a\tb", "a..b", "..", ".", ""])
+@pytest.mark.parametrize(
+    "name", ["a/b", "a[1]", "a]", "a b", "a\tb", "a..b", "..", ".", "", "a" * 129]
+)
 def test_a_member_name_that_is_not_path_safe_is_refused(name):
     with pytest.raises(ValueError, match="member name"):
         item_from_document(assembly("kit", [member(name, leaf())]))
@@ -200,3 +198,168 @@ def test_a_schema_2_item_is_not_opened_as_a_catalog_item(tmp_path):
 def test_a_schema_1_manifest_is_opened_as_it_was():
     manifest = CatalogManifest(id="x", name="X", steps=[])
     assert openable(manifest) is manifest
+
+
+def test_a_member_name_of_the_longest_length_is_taken():
+    item = item_from_document(assembly("kit", [member("a" * 128, leaf())]))
+    assert len(item.body.members[0].name) == 128
+
+
+@pytest.mark.parametrize("display", ["", "\u200b", "a\u202eb", "x" * 129])
+def test_a_display_name_that_shows_nothing_or_is_no_name_is_refused(display):
+    with pytest.raises(ValueError, match="display name"):
+        item_from_document(assembly("kit", [member("w", leaf(), display_name=display)]))
+
+
+def test_an_empty_pattern_is_refused():
+    with pytest.raises(ValueError, match="at least 1"):
+        item_from_document(assembly("kit", [member("w", leaf(), pattern=[])]))
+
+
+def test_a_stated_motion_is_refused():
+    kit = assembly("kit", [member("w", leaf())])
+    kit["body"]["motion"] = {"order": ["w"]}
+    with pytest.raises(ValueError, match="motion"):
+        item_from_document(keyed(kit))
+
+
+def test_a_joint_through_no_member_of_the_body_is_refused():
+    joint = {
+        "ends": [{"path": ["w"], "feature": "a"}, {"path": ["ghost"], "feature": "b"}],
+        "fit": None,
+    }
+    with pytest.raises(ValueError, match="a joint goes through 'ghost'"):
+        item_from_document(assembly("kit", [member("w", leaf())], joints=[joint]))
+
+
+def test_an_offer_whose_deeper_segment_is_no_member_name_is_refused():
+    offer = {"path": ["w", "a b"], "feature": "seat"}
+    with pytest.raises(ValueError, match="'a b', which is no member name"):
+        item_from_document(assembly("kit", [member("w", leaf())], offers=[offer]))
+
+
+def test_a_pose_not_in_its_canonical_form_is_refused():
+    with pytest.raises(ValueError, match="canonical form"):
+        item_from_document(
+            assembly("kit", [member("w", leaf(), at=[0, 0, 0, 0, 0, 0.7071068, 0.7071068])])
+        )
+
+
+def test_a_steps_pose_not_in_its_canonical_form_is_refused():
+    step = {
+        "instruction": "Hold it.",
+        "members": ["w"],
+        "pose": {"w": [0.0000001, 0, 0, 0, 0, 0, 1]},
+    }
+    with pytest.raises(ValueError, match="canonical form"):
+        item_from_document(assembly("kit", [member("w", leaf())], steps=[step]))
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda d: d["interface"].update(envelope=[1, 2, "3"]),
+        lambda d: d["interface"]["features"][0]["sizes"].update(diameter="5"),
+    ],
+)
+def test_a_value_of_the_wrong_type_is_refused_not_converted(spoil):
+    document = leaf(features=[feature("seat")])
+    spoil(document)
+    with pytest.raises(ValueError, match="valid number"):
+        item_from_document(keyed(document))
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda d: d["interface"].update(envelope=[1, math.inf, 1]),
+        lambda d: d["interface"]["features"][0]["sizes"].update(diameter=math.nan),
+    ],
+)
+def test_a_number_that_is_not_finite_is_refused(spoil):
+    document = leaf(features=[feature("seat")])
+    spoil(document)
+    with pytest.raises(ValueError, match="not finite"):
+        item_from_document(document)
+
+
+def test_a_release_heading_that_is_not_finite_is_refused():
+    document = assembly("kit", [member("w", leaf())])
+    document["body"]["members"][0]["release"] = [math.inf, 0, 0]
+    with pytest.raises(ValueError, match="not finite"):
+        item_from_document(document)
+
+
+def _many(n: int) -> list:
+    return list(range(n))
+
+
+@pytest.mark.parametrize(
+    ("field", "most"),
+    [("members", 1024), ("steps", 256), ("joints", 1024), ("pattern", 1024)],
+)
+def test_a_body_list_past_its_cap_is_refused(field, most):
+    plate = leaf(features=[feature("seat")])
+    names = [f"m{i}" for i in range(most + 1)]
+    members = (
+        [member(name, plate) for name in names] if field == "members" else [member("w", plate)]
+    )
+    if field == "pattern":
+        members = [member("w", plate, pattern=[list(IDENTITY)] * (most + 1))]
+    steps = (
+        [{"instruction": "s", "members": [], "pose": {}}] * (most + 1) if field == "steps" else []
+    )
+    end = {"path": ["w"], "feature": "seat"}
+    joints = [{"ends": [end, end], "fit": None}] * (most + 1) if field == "joints" else []
+    with pytest.raises(ValueError, match=f"at most {most}"):
+        item_from_document(assembly("kit", members, steps=steps, joints=joints))
+
+
+@pytest.mark.parametrize(("field", "most"), [("features", 256), ("offers", 256)])
+def test_an_interface_list_past_its_cap_is_refused(field, most):
+    if field == "features":
+        document = leaf(features=[feature(f"f{i}") for i in range(most + 1)])
+    else:
+        offers = [{"path": ["w"], "feature": f"f{i}"} for i in range(most + 1)]
+        document = assembly("kit", [member("w", leaf())], offers=offers)
+    with pytest.raises(ValueError, match=f"at most {most}"):
+        item_from_document(document)
+
+
+def test_an_item_json_that_states_no_schema_is_refused(tmp_path):
+    document = leaf()
+    del document["schema"]
+    (tmp_path / "item.json").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="no schema"):
+        load_manifest(tmp_path)
+
+
+def test_an_item_json_whose_schema_is_true_is_refused(tmp_path):
+    (tmp_path / "item.json").write_text(json.dumps({**leaf(), "schema": True}))
+    with pytest.raises(ValueError, match="Input should be 2"):
+        load_manifest(tmp_path)
+
+
+def test_an_item_json_with_a_byte_order_mark_is_refused(tmp_path):
+    (tmp_path / "item.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(leaf()).encode())
+    with pytest.raises(ValueError, match="byte order mark"):
+        load_manifest(tmp_path)
+
+
+def test_a_crlf_recipe_copy_beside_an_lf_document_is_refused(tmp_path):
+    document = leaf()
+    _written(tmp_path, document)
+    (tmp_path / "steps").mkdir()
+    (tmp_path / "steps" / "recipe.py").write_bytes(
+        document["body"]["recipe"].replace("\n", "\r\n").encode()
+    )
+    with pytest.raises(ValueError, match=r"recipe\.py"):
+        load_manifest(tmp_path)
+
+
+def test_load_house_refuses_a_schema_2_item(tmp_path):
+    (tmp_path / "item").mkdir()
+    (tmp_path / "item" / "manifest.json").write_text(json.dumps(leaf()))
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    with pytest.raises(ValueError, match="cannot be opened"):
+        asyncio.run(load_house(store, Ledger(tmp_path / "ledger.json"), tmp_path / "item"))

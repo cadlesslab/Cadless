@@ -2,11 +2,11 @@
 
 The read half, plus the vocabulary a writer needs: the layout the format
 allows, the refusal types, the entry-name rule, and the canonical digest.
-This build reads packages of format 1 and does not assemble them; a build that
-writes one imports those definitions from here. Format 2, a closure of items by
-key, is written here too (:func:`pack_closure`): it is assembled from item
+This build reads packages of both formats. It assembles format 2 only, a
+closure of items by key (:func:`pack_closure`): that one is built from item
 documents rather than from an item directory, so its writer needs nothing a
-publishing build owns.
+publishing build owns. A build that writes format 1 imports these definitions
+from here.
 
 Split this way because of who depends on which: core import reads a package —
 `cadless.catalog.importer` reaches straight into this module — while only a
@@ -22,6 +22,7 @@ hand one over fine and disagree about what it handed over.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -74,6 +75,13 @@ CLOSURE_TOP_LEVEL = frozenset({META_NAME, "checksums"})
 KEY_SHAPE = re.compile(r"[0-9a-f]{64}\Z")
 # The fields of one item in a closure's listing.
 CLOSURE_ITEM_FIELDS = frozenset({"id", "key", "deps", "bytes"})
+# The most bytes `cls.json` may hold, read before any other entry is
+# decompressed so that the layout its format allows is known first; the most
+# items a closure lists; and the most deps one item lists. Far past any package
+# a person makes, they bound what reading the listing costs before it is checked.
+MAX_META_BYTES = 8 * 1024 * 1024
+MAX_CLOSURE_ITEMS = 1024
+MAX_ITEM_DEPS = 1024
 
 # General purpose bit 11. A non-ASCII name without it is decoded as cp437 by
 # CPython and kept as raw bytes by other readers, so the two disagree about what
@@ -230,15 +238,21 @@ class ClsPackage:
         """The key of a closure's root item; ``None`` for a format-1 package."""
         return self.meta.get("root") if self.format_version == CLOSURE_FORMAT else None
 
-    def closure(self) -> list[ClosureItem]:
+    def closure(self) -> tuple[ClosureItem, ...]:
         """A closure's items, each after every item it places; empty for format 1.
 
         Checked when the package was opened, so this does not refuse.
         """
+        return self._closure
+
+    @functools.cached_property
+    def _closure(self) -> tuple[ClosureItem, ...]:
+        # Worked out once: a package is read-only, and every check of an import
+        # walks the listing.
         if self.format_version != CLOSURE_FORMAT:
-            return []
+            return ()
         listed = {item.key: item for item in _listed(self.meta)}
-        return [listed[key] for key in closure_order(listed, self.meta["root"])]
+        return tuple(listed[key] for key in closure_order(listed, self.meta["root"]))
 
     @property
     def manifest(self) -> Mapping[str, Any]:
@@ -660,6 +674,7 @@ def _read_entries(archive: zipfile.ZipFile, *, budget: int) -> dict[str, bytes]:
     # read before the offending one are no longer read at all.
     members: dict[str, zipfile.ZipInfo] = {}
     by_folded_name: dict[str, str] = {}
+    names: list[str] = []
     for info in infos:
         # Before the is-a-directory skip below, which reads the same overridable
         # name: an override ending in a separator would otherwise pose as a
@@ -673,6 +688,7 @@ def _read_entries(archive: zipfile.ZipFile, *, budget: int) -> dict[str, bytes]:
         except PackError as exc:
             raise ClsError(str(exc)) from exc
         _reject_unknown_layout(info.filename)
+        names.append(info.filename)
         if info.is_dir():
             continue
         if stat.S_ISLNK(info.external_attr >> 16):
@@ -696,13 +712,70 @@ def _read_entries(archive: zipfile.ZipFile, *, budget: int) -> dict[str, bytes]:
 
     _reject_a_directory_a_file_already_holds(by_folded_name)
 
+    # `cls.json` is read before anything else, and alone: which layout the rest
+    # may have depends on the format it states, and the rest is then refused on
+    # its names before any of it is decompressed. One that cannot be read here
+    # is refused by `_read_metadata`, with the rest read as before.
     entries: dict[str, bytes] = {}
     remaining = budget
+    if META_NAME in members:
+        meta = _read_member(
+            archive,
+            members[META_NAME],
+            remaining=min(remaining, MAX_META_BYTES),
+            overrun=f"{META_NAME} is larger than {MAX_META_BYTES} bytes, so this package "
+            "was not opened",
+        )
+        remaining -= len(meta)
+        entries[META_NAME] = meta
+        _reject_layout_of_format(names, _declared_format(meta))
     for name, info in members.items():
+        if name in entries:
+            continue
         blob = _read_member(archive, info, remaining=remaining)
         remaining -= len(blob)
         entries[name] = blob
     return entries
+
+
+def _declared_format(meta: bytes) -> int | None:
+    """The format `cls.json` states, or ``None`` where it states none that can be read."""
+    try:
+        document = json.loads(meta)
+    except (ValueError, RecursionError):
+        return None
+    version = document.get("format_version") if isinstance(document, dict) else None
+    return version if isinstance(version, int) and not isinstance(version, bool) else None
+
+
+def _reject_layout_of_format(names: list[str], version: int | None) -> None:
+    """Refuse an entry the stated format does not allow, on its name alone.
+
+    Format 1 has no `items/`, directory entries included. Format 2 has nothing at
+    the top but `cls.json` and `checksums`, no directory outside `items/`, and
+    each file under `items/` in one of an item's three places.
+    """
+    if version == FORMAT_ONE:
+        for name in names:
+            if name.startswith(ITEMS_PREFIX):
+                raise ClsError(
+                    f"a format {version} package carries no {ITEMS_PREFIX}, so {name!r} was "
+                    "refused and this package was not opened"
+                )
+    elif version == CLOSURE_FORMAT:
+        if SIGNATURE_NAME in names:
+            raise ClsError(
+                "this format 2 package carries a signature, and signatures are defined for "
+                "format 1 packages only, so it was not opened"
+            )
+        for name in names:
+            if name in CLOSURE_TOP_LEVEL:
+                continue
+            if name.endswith("/"):
+                if not name.startswith(ITEMS_PREFIX):
+                    raise ClsError(f"{name!r} is outside the format 2 layout")
+                continue
+            _item_entry(name)
 
 
 def _reject_a_directory_a_file_already_holds(by_folded_name: Mapping[str, str]) -> None:
@@ -728,7 +801,9 @@ def _reject_a_directory_a_file_already_holds(by_folded_name: Mapping[str, str]) 
                 raise ClsError(_cannot_both_be_written(holder, name))
 
 
-def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, remaining: int) -> bytes:
+def _read_member(
+    archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, remaining: int, overrun: str | None = None
+) -> bytes:
     """Read one entry within the bytes still available.
 
     Read in chunks against a running budget rather than asking for the declared
@@ -762,7 +837,9 @@ def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, remaining: 
             while chunk := handle.read(min(READ_CHUNK_BYTES, left + 1)):
                 left -= len(chunk)
                 if left < 0:
-                    raise ClsError("this package expands far beyond its size and was not opened")
+                    raise ClsError(
+                        overrun or "this package expands far beyond its size and was not opened"
+                    )
                 chunks.append(chunk)
     except zlib.error as exc:
         raise ClsError(
@@ -868,10 +945,6 @@ def _read_metadata(entries: Mapping[str, bytes]) -> dict[str, Any]:
             raise ClsError(f"{META_NAME} has no {field}")
     if version == CLOSURE_FORMAT:
         _check_closure_layout(entries, document)
-    elif any(name.startswith(ITEMS_PREFIX) for name in entries):
-        raise ClsError(
-            f"a format {version} package carries no {ITEMS_PREFIX}, so it was not opened"
-        )
 
     # Unknown keys are kept: the format may grow fields this version has no
     # opinion about, and they are inside the digest — dropping them would lose
@@ -888,11 +961,6 @@ def _check_closure_layout(entries: Mapping[str, bytes], document: Mapping[str, A
     is listed, no item places itself however far down, and every item is reached
     from the root.
     """
-    if SIGNATURE_NAME in entries:
-        raise ClsError(
-            "this format 2 package carries a signature, and signatures are defined for "
-            "format 1 packages only, so it was not opened"
-        )
     listed = {item.key: item for item in _listed(document)}
     own: dict[str, int] = dict.fromkeys(listed, 0)
     for name, blob in entries.items():
@@ -937,6 +1005,10 @@ def _listed(document: Mapping[str, Any]) -> list[ClosureItem]:
     raw = document.get("items")
     if not isinstance(raw, list) or not raw:
         raise ClsError(f"{META_NAME} lists no items")
+    if len(raw) > MAX_CLOSURE_ITEMS:
+        raise ClsError(
+            f"{META_NAME} lists {len(raw)} items, and a package carries at most {MAX_CLOSURE_ITEMS}"
+        )
     found: list[ClosureItem] = []
     seen: set[str] = set()
     for entry in raw:
@@ -952,6 +1024,8 @@ def _listed(document: Mapping[str, Any]) -> list[ClosureItem]:
         seen.add(key)
         if not isinstance(item_id, str) or not item_id.strip():
             raise ClsError(f"{META_NAME} lists item {key} with no id")
+        if isinstance(deps, list) and len(deps) > MAX_ITEM_DEPS:
+            raise ClsError(f"item {key} lists more than {MAX_ITEM_DEPS} deps")
         if not isinstance(deps, list) or not all(
             isinstance(dep, str) and KEY_SHAPE.match(dep) for dep in deps
         ):
@@ -1038,12 +1112,15 @@ def pack_closure(
         if key in listed:
             raise PackError(f"item {key} is given twice")
         body = document.get("body") or {}
-        own = {f"{ITEMS_PREFIX}{key}/{ITEM_DOCUMENT}": _document_bytes(document)}
+        own = {f"{ITEMS_PREFIX}{key}/{ITEM_DOCUMENT}": document_bytes(document)}
         if body.get("kind") == "solid":
             own[f"{ITEMS_PREFIX}{key}/{ITEM_RECIPE}"] = str(body.get("recipe", "")).encode("utf-8")
         for name, blob in (artifacts or {}).get(key, {}).items():
             own[safe_entry_name(f"{ITEMS_PREFIX}{key}/{ITEM_ARTIFACTS_PREFIX}{name}")] = blob
-        deps = tuple(dict.fromkeys(m["ref"]["key"] for m in body.get("members", [])))
+        try:
+            deps = tuple(dict.fromkeys(m["ref"]["key"] for m in body.get("members", [])))
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise PackError(f"item {key} places a member with no reference key") from exc
         listed[key] = ClosureItem(
             id=str(document.get("id")), key=key, deps=deps, bytes=sum(map(len, own.values()))
         )
@@ -1078,8 +1155,47 @@ def pack_closure(
 _FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 
 
-def _document_bytes(document: Mapping[str, Any]) -> bytes:
-    return (json.dumps(document, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
+def document_bytes(document: Mapping[str, Any]) -> bytes:
+    """``document`` in the one form an item document is written in: UTF-8, keys
+    sorted, no constant JSON has no word for. What a package carries and what the
+    store keeps are both this, so neither keeps bytes the key was not read from."""
+    return (
+        json.dumps(document, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    ).encode("utf-8")
+
+
+def read_document(raw: bytes) -> Any:
+    """``raw`` read as an item document, strictly, or ``ValueError`` naming why.
+
+    UTF-8 with no byte order mark, every name in an object once, and no
+    ``NaN`` or ``Infinity``. A reader that let any of those through would key one
+    document and a second reader, or the store, would read another: the last of
+    two equal names wins in one reader and the first in the next, and a byte
+    order mark or another encoding is read by some and refused by others.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"an item document is UTF-8, and this is not: {exc}") from exc
+    if text.startswith(_BYTE_ORDER_MARK):
+        raise ValueError("an item document does not start with a byte order mark")
+    return json.loads(text, object_pairs_hook=_once_each, parse_constant=_no_constant)
+
+
+_BYTE_ORDER_MARK = "\ufeff"
+
+
+def _once_each(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in found:
+            raise ValueError(f"an item document names {name!r} twice in one object")
+        found[name] = value
+    return found
+
+
+def _no_constant(constant: str) -> Any:
+    raise ValueError(f"an item document holds {constant}, which is not a JSON number")
 
 
 def _zipped(entries: Mapping[str, bytes]) -> bytes:
