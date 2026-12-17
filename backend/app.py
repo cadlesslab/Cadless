@@ -24,7 +24,7 @@ from fastapi.responses import JSONResponse
 import cadless
 from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
-from cadless.config import settings
+from cadless.config import refuse_file_caps_past_the_limit, settings
 from cadless.identity import has_principal_resolver
 from cadless.solid_store import SolidStore
 from cadless.store import Store, get_store
@@ -360,6 +360,13 @@ def create_app(store: Store | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         # First, so that what the rest of the start-up says is printed.
         _print_own_lines()
+        # Before anything is done that a slice or a build would then fail on.
+        # The build cap is this process's to apply only where it runs builds.
+        refuse_file_caps_past_the_limit(
+            settings,
+            "slicer_max_bytes",
+            *(() if settings.worker_url else ("worker_file_max_bytes",)),
+        )
         # Taken before anything can start a turn, so every reply older than this
         # belongs to a process that has gone.
         started = datetime.now(UTC).isoformat()

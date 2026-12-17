@@ -516,4 +516,42 @@ class Settings(BaseSettings):
         return resolve_model_id(self.bedrock_fast_model_slug)
 
 
+def file_size_limit(cap: int) -> int:
+    """The file-size limit a child held to ``cap`` runs under: one byte past it,
+    so that a file cut at the limit is told from one that fits the cap exactly."""
+    return cap + 1
+
+
+def refuse_file_caps_past_the_limit(cfg: Settings, *names: str) -> None:
+    """Raise :class:`ValueError` naming every file cap in ``names`` this process
+    could not hold a child to.
+
+    A child is held to :func:`file_size_limit` of such a cap as its hard limit,
+    and no process raises a hard limit past its own: under a lower one, setting
+    it fails, and with it every slice or build, each saying only that the
+    limits could not be set. Not a validator of :class:`Settings`: a child held
+    to such a limit builds them too, and would refuse what its parent applied.
+    Where there is no such limit, or no resource module to read it, there is
+    nothing to hold a cap to.
+    """
+    try:
+        import resource
+    except ImportError:
+        return
+    _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    if hard == resource.RLIM_INFINITY:
+        return
+    past = [
+        f"CADLESS_{name.upper()}={getattr(cfg, name)}"
+        for name in names
+        if file_size_limit(getattr(cfg, name)) > hard
+    ]
+    if past:
+        raise ValueError(
+            f"{', '.join(past)} cannot be held: a child is held to one byte past its cap, "
+            f"and this process may write no file past {hard} bytes. Set each to at most "
+            f"{hard - 1}, or raise the host's file-size limit."
+        )
+
+
 settings = Settings()

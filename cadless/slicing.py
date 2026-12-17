@@ -31,10 +31,12 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -42,7 +44,7 @@ from typing import Any
 import numpy as np
 
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
-from cadless.config import settings
+from cadless.config import file_size_limit, settings
 from cadless.held_files import create, held_dir
 from cadless.plain_file import open_plain
 from cadless.printer_profile import DEFAULT_PROFILE, BuildVolume, fmt
@@ -317,6 +319,162 @@ def _what_it_said(done: subprocess.CompletedProcess) -> str:
     return told(" ".join(line.strip() for line in said[-3:]))
 
 
+#: How much of each of the slicer's streams is kept: its first and its last this
+#: many bytes. What a reader is told is its last few lines, and its advice runs
+#: from where it starts to a progress line; a slicer that writes more than twice
+#: this has the middle dropped. What a stream costs the API is then about four
+#: times this, the two ends and one read, however much the slicer writes.
+KEEP_BYTES = 64 * 1024
+
+#: How much one read of a stream takes from its pipe.
+_READ_BYTES = 64 * 1024
+
+#: How often the slicer is looked at while its streams are read. A program it
+#: started can hold the streams open after it exits: its exit is what kills its
+#: group, and the read ends when the streams close.
+_LOOK_EVERY_SECS = 0.05
+
+#: Control characters other than a newline and a tab, C1 controls among them,
+#: and the characters that reorder text or break a line. What the slicer writes
+#: reaches a person, and a terminal escape, a NUL or a right-to-left override in
+#: it is never its sentence.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+class _Kept:
+    """The head and the tail of one stream, everything between them read and dropped."""
+
+    def __init__(self) -> None:
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.dropped = False
+
+    def take(self, chunk: bytes) -> None:
+        room = KEEP_BYTES - len(self.head)
+        if room > 0:
+            self.head += chunk[:room]
+            chunk = chunk[room:]
+        self.tail += chunk
+        if len(self.tail) > KEEP_BYTES:
+            del self.tail[: len(self.tail) - KEEP_BYTES]
+            self.dropped = True
+
+    def text(self) -> str:
+        """What was kept, as text: bytes that are not UTF-8 replaced rather than
+        raised, line ends read as ``\\n`` and every other control character but a
+        tab dropped.
+
+        Where the middle was dropped, the head and the tail are decoded apart and
+        put on lines of their own, so a character or a line cut at either edge
+        is not read as running on into the other. Where nothing was, they are
+        one stream and are decoded as one.
+        """
+        if self.dropped:
+            raw = (
+                self.head.decode("utf-8", errors="replace")
+                + "\n"
+                + self.tail.decode("utf-8", errors="replace")
+            )
+        else:
+            raw = (self.head + self.tail).decode("utf-8", errors="replace")
+        return _CONTROL.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _end_group(proc: subprocess.Popen) -> None:
+    """Kill every process left in the slicer's process group, the slicer among them."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _has_exited(proc: subprocess.Popen) -> bool:
+    """Whether the slicer has exited, without reaping it.
+
+    Left unreaped, its process ID cannot be handed to another process, so its
+    group is still its own to kill. Where this Python cannot look without
+    reaping, it is reaped, and its group killed by an ID that is then free.
+    Where it is not this process's to ask after -- SIGCHLD ignored, so the
+    kernel reaped it -- it has exited.
+    """
+    if not hasattr(os, "waitid"):
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def _run_bounded(argv: list[str], *, timeout: float, preexec_fn) -> subprocess.CompletedProcess:
+    """Run the slicer and read back what it wrote, keeping only the head and the
+    tail of each stream (see :data:`KEEP_BYTES`) as text (see :meth:`_Kept.text`).
+
+    It was run with ``capture_output=True, text=True``, which held all of both
+    streams, and raised on the first byte that was not UTF-8. The slicer is a
+    native program fed an untrusted mesh, so what it writes is its own to
+    choose: held whole, a flood of it took the API process's memory, and a byte
+    that was not UTF-8 turned its refusal into a 500.
+
+    It runs in a process group of its own, which is killed once it exits and on
+    every way out of here: anything it started that still holds its streams is
+    ended with it, rather than read for as long as it writes or left behind.
+    Something it moved into a group of its own is not reached. Both streams are
+    read in this thread, until the slicer has exited and they are closed, and
+    on one clock: past ``timeout`` the group is killed, the slicer reaped and
+    :class:`subprocess.TimeoutExpired` raised. :class:`OSError` and
+    :class:`subprocess.SubprocessError` from starting it are raised as they come.
+    """
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(  # noqa: S603 - argv built by the caller; never a shell string
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=preexec_fn,  # noqa: PLW1509 - intentional resource limiting
+        start_new_session=True,
+    )
+    out, err = _Kept(), _Kept()
+    kept = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
+    try:
+        with selectors.DefaultSelector() as reading:
+            for fd in kept:
+                os.set_blocking(fd, False)
+                reading.register(fd, selectors.EVENT_READ)
+            exited = False
+            while reading.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in reading.select(min(left, _LOOK_EVERY_SECS)):
+                    try:
+                        chunk = os.read(key.fd, _READ_BYTES)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        kept[key.fd].take(chunk)
+                    else:
+                        reading.unregister(key.fd)
+                if not exited and _has_exited(proc):
+                    # What it started goes with it; what they wrote is read
+                    # until the streams close, which their ending closes.
+                    exited = True
+                    _end_group(proc)
+        # Streams it closed before exiting end the read first: its exit is
+        # still waited for on the clock, and its group killed, before it is
+        # reaped and the group's ID let go.
+        while not (exited or _has_exited(proc)):
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            time.sleep(_LOOK_EVERY_SECS)
+        _end_group(proc)
+        proc.wait()
+    except BaseException:
+        _end_group(proc)
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+    return subprocess.CompletedProcess(argv, proc.returncode, out.text(), err.text())
+
+
 def _discard(path: str) -> None:
     """Remove a file, ignoring the case where it does not exist."""
     with contextlib.suppress(OSError):
@@ -406,6 +564,11 @@ def _stopped_by_cap(done: subprocess.CompletedProcess, part_path: str, cap: int)
     )
 
 
+def _absolute(path: str) -> str:
+    """``path`` joined to the working directory where it is relative, as it is."""
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
 def sliced_under(gcode_path: str) -> str:
     """The fingerprint recorded beside a job, or ``""`` when there is none.
 
@@ -459,9 +622,10 @@ def slice_mesh(
     as it is.
     """
     # Joined to where the server runs rather than resolved: `..` past a symlink
-    # names a different file once it is folded away.
-    mesh_path = os.path.join(os.getcwd(), mesh_path)
-    out_path = os.path.join(os.getcwd(), out_path)
+    # names a different file once it is folded away. Only a relative path asks
+    # where that is, which fails once the directory was removed.
+    mesh_path = _absolute(mesh_path)
+    out_path = _absolute(out_path)
     cap = settings.slicer_max_bytes if max_bytes is None else max_bytes
     binary = find_slicer()
     if binary is None:
@@ -499,17 +663,14 @@ def slice_mesh(
             arrange=arrange,
             center=center,
         )
-        done = subprocess.run(  # noqa: S603 - argv built here; never a shell string
+        done = _run_bounded(
             argv,
-            capture_output=True,
-            text=True,
             timeout=timeout,
-            check=False,
             # The mesh is untrusted input to a large C++ parser. The clock ends
             # it, and a CPU limit past what it can spend in that time backs the
             # clock; a file-size limit at the slicer's own cap stops it filling
             # the disk in the time it has.
-            preexec_fn=_limit_resources(_cpu_secs(timeout), file_bytes=cap + 1),  # noqa: PLW1509
+            preexec_fn=_limit_resources(_cpu_secs(timeout), file_bytes=file_size_limit(cap)),
         )
     except subprocess.TimeoutExpired:
         _discard_part(part_path)

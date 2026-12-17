@@ -138,3 +138,102 @@ def test_every_setting_read_from_the_environment_is_listed_in_the_env_example():
     read = {(field.alias or prefix + name).upper() for name, field in Settings.model_fields.items()}
 
     assert sorted(read - listed) == []
+
+
+@pytest.mark.parametrize("name", ["slicer_max_bytes", "worker_file_max_bytes"])
+def test_a_file_cap_past_the_hard_file_size_limit_is_refused(monkeypatch, name):
+    # The cap is applied one byte past itself as a child's hard limit, which no
+    # process can raise past its own: set past it, every slice or build failed.
+    import resource
+
+    from cadless.config import refuse_file_caps_past_the_limit
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
+
+    with pytest.raises(ValueError, match=f"CADLESS_{name.upper()}=1000 .* 1000 bytes"):
+        refuse_file_caps_past_the_limit(Settings(_env_file=None, **{name: 1000}), name)
+    refuse_file_caps_past_the_limit(Settings(_env_file=None, **{name: 999}), name)
+
+
+def test_a_file_cap_is_not_held_to_a_file_size_limit_there_is_none_of(monkeypatch):
+    import resource
+
+    from cadless.config import refuse_file_caps_past_the_limit
+
+    limit = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: limit)
+
+    refuse_file_caps_past_the_limit(Settings(_env_file=None), "slicer_max_bytes")
+
+
+def test_settings_are_built_under_a_file_size_limit_below_their_caps(monkeypatch):
+    # A build's child is held to the cap and builds the settings too: refusing
+    # there would fail every build its parent was right to start.
+    import resource
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
+
+    assert Settings(_env_file=None, slicer_max_bytes=5000).slicer_max_bytes == 5000
+
+
+def _api_started(tmp_path, monkeypatch, **caps) -> None:
+    """Start and stop the API under a hard file-size limit of 1000 bytes."""
+    import resource
+
+    from fastapi.testclient import TestClient
+
+    import backend.app as backend_app
+    from cadless.store import Store
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
+    for name, value in {"slicer_max_bytes": 1, "worker_file_max_bytes": 1, **caps}.items():
+        monkeypatch.setattr(backend_app.settings, name, value)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    with TestClient(backend_app.create_app(store=store)):
+        pass
+
+
+def test_the_api_does_not_start_with_a_slicer_cap_it_cannot_hold(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="CADLESS_SLICER_MAX_BYTES"):
+        _api_started(tmp_path, monkeypatch, slicer_max_bytes=1000)
+
+
+def test_the_api_that_runs_builds_does_not_start_with_a_build_cap_it_cannot_hold(
+    tmp_path, monkeypatch
+):
+    with pytest.raises(ValueError, match="CADLESS_WORKER_FILE_MAX_BYTES"):
+        _api_started(tmp_path, monkeypatch, worker_url="", worker_file_max_bytes=1000)
+
+
+def test_the_api_that_hands_builds_to_a_worker_is_not_held_to_their_cap(tmp_path, monkeypatch):
+    # The worker holds its builds to it, and refuses to start on it, itself.
+    _api_started(tmp_path, monkeypatch, worker_url="http://worker:9000", worker_file_max_bytes=1000)
+
+
+def test_every_cap_that_cannot_be_held_is_named_at_once(monkeypatch):
+    import resource
+
+    from cadless.config import refuse_file_caps_past_the_limit
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
+    cfg = Settings(_env_file=None, slicer_max_bytes=1000, worker_file_max_bytes=2000)
+
+    with pytest.raises(
+        ValueError, match="SLICER_MAX_BYTES=1000, CADLESS_WORKER_FILE_MAX_BYTES=2000"
+    ):
+        refuse_file_caps_past_the_limit(cfg, "slicer_max_bytes", "worker_file_max_bytes")
+
+
+def test_the_worker_does_not_start_with_a_file_cap_it_cannot_hold(monkeypatch):
+    import resource
+
+    from fastapi.testclient import TestClient
+
+    import worker.service as service
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
+    monkeypatch.setenv("CADLESS_WORKER_FILE_MAX_BYTES", "1000")
+
+    with pytest.raises(ValueError, match="CADLESS_WORKER_FILE_MAX_BYTES"):
+        with TestClient(service.app):
+            pass
