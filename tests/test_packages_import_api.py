@@ -41,6 +41,7 @@ from cadless.catalog.pack import MAX_UNCOMPRESSED_BYTES, digest_of
 from cadless.config import settings
 from cadless.store import Store
 from tests.cls_fixtures import STEP_SOURCE, packed, rebuild_without_a_worker, write_item
+from tests.import_jobs import send
 from tests.zip_records import rewritten
 
 
@@ -99,12 +100,7 @@ def with_an_entry_under_a_file(payload: bytes) -> bytes:
 
 
 def post(client: TestClient, payload: bytes, **params: str):
-    return client.post(
-        "/packages/import",
-        content=payload,
-        headers={"Content-Type": "application/octet-stream"},
-        params=params,
-    )
+    return send(client, payload, **params)
 
 
 def imported_items() -> list[Path]:
@@ -286,9 +282,12 @@ def test_a_package_whose_load_fails_leaves_nothing_received(client, tmp_path, mo
     reached it, and no import could take its id again."""
     _first_version_refused(monkeypatch)
 
-    with pytest.raises(RuntimeError, match="refused the version"):
-        post(client, packaged(tmp_path / "broken"))
+    # Run as a job, an error nobody described settles it as a refusal that
+    # names nothing of this machine; what it was goes to the log.
+    broken = post(client, packaged(tmp_path / "broken"))
 
+    assert broken.status_code == 500, broken.text
+    assert "refused the version" not in broken.text
     assert imported_items() == []
     assert post(client, packaged(tmp_path / "fixed")).status_code == 200
 
@@ -302,11 +301,15 @@ def test_a_discard_that_fails_too_does_not_hide_what_stopped_the_load(
         raise OSError(30, "Read-only file system")
 
     monkeypatch.setattr(packages_router, "discard_item_dir", refused)
-    with caplog.at_level(logging.ERROR, logger="backend.routers.packages"):
-        with pytest.raises(RuntimeError, match="refused the version"):
-            post(client, packaged(tmp_path))
+    with caplog.at_level(logging.ERROR):
+        out = post(client, packaged(tmp_path))
 
+    assert out.status_code == 500, out.text
     assert any("l-bracket" in r.getMessage() for r in caplog.records)
+    # What stopped the load is what is logged as the job's failure, not the
+    # discard that failed after it.
+    failures = [r for r in caplog.records if r.name == "backend.jobs" and r.exc_info]
+    assert "refused the version" in str(failures[0].exc_info[1])
 
 
 def test_import_refuses_an_id_this_machine_already_answers_to(client, tmp_path):

@@ -154,6 +154,20 @@ def refuse_past_package_code_cap(size: int) -> None:
         )
 
 
+def require_builder(settings: Settings) -> None:
+    """Refuse, with :class:`RebuildUnavailable`, an import this engine has no
+    build worker to rebuild.
+
+    Decided by how this engine is configured alone, so a caller can make this
+    refusal before it has anything to rebuild, rather than at the end of a wait.
+    """
+    if not settings.worker_url:
+        raise RebuildUnavailable(
+            "importing a package rebuilds its steps on the build worker, and this engine "
+            "has none configured"
+        )
+
+
 def rebuild_steps(
     codes: Sequence[str],
     out_dir: Path,
@@ -188,11 +202,7 @@ def rebuild_steps(
     """
     refuse_past_step_cap(len(codes))
     if rebuild is None:
-        if not settings.worker_url:
-            raise RebuildUnavailable(
-                "importing a package rebuilds its steps on the build worker, and this engine "
-                "has none configured"
-            )
+        require_builder(settings)
         from cadless.pipeline import rebuild  # noqa: PLC0415 - the pipeline imports the catalog
 
     started = clock()

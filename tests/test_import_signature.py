@@ -19,7 +19,9 @@ import zipfile
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from fastapi.testclient import TestClient
 
+from backend.app import create_app
 from cadless.catalog import signing
 from cadless.catalog.importer import (
     CatalogImportError,
@@ -31,7 +33,9 @@ from cadless.catalog.manifest import load_manifest
 from cadless.catalog.origins import origin_of
 from cadless.catalog.pack import canonical_digest, read_cls
 from cadless.config import settings
+from cadless.store import Store
 from tests.cls_fixtures import FakeRebuild
+from tests.import_jobs import settled
 
 KEYED = 'from build123d import Box\n\nparams = {"w": 10.0}\nresult = Box(params["w"], 1, 1)\n'
 UNKEYED = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
@@ -603,3 +607,25 @@ def test_a_signed_record_whose_signer_is_not_text_vouches_for_nothing(private_ke
     source_path.write_text(json.dumps(source))
 
     assert preview_items(["bar"]) == frozenset({"bar"})
+
+
+def test_a_signed_package_is_imported_through_the_route_with_no_build_worker(
+    private_key, monkeypatch, tmp_path
+):
+    # The route refuses an engine with no build worker before it starts a job,
+    # and a package kept as signed needs none: that refusal must not reach it.
+    monkeypatch.setattr(settings, "trusted_signers", trusting(private_key).trusted_signers)
+    monkeypatch.setattr(settings, "worker_url", "")
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    with TestClient(create_app(store=store)) as client:
+        started = client.post(
+            "/packages/import",
+            content=signed(entries(), private_key),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        done = settled(client, started)
+
+    assert started.status_code == 202, started.text
+    assert done.status_code == 200, done.text
+    assert done.json()["id"] == "bar"

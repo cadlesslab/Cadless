@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import cadless
+from backend.jobs import UNEXPECTED_FAILURE
 from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
 from cadless import slicing
@@ -389,6 +390,13 @@ def create_app(store: Store | None = None) -> FastAPI:
         # and its thread is waited on before the process exits.
         slicing.end_running()
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
+        # Made by the packages router on first use, so only if it served an
+        # import. A job still waiting for the import gate is refused; one past
+        # it is not stopped by this: it waits for its write to end, which is
+        # what the gate's task is for.
+        import_jobs = getattr(app.state, "import_jobs", None)
+        if import_jobs is not None:
+            await import_jobs.close()
         # After the turns: a turn that ends while they drain can still save a
         # version, and start keeping its solid.
         await app.state.solid_tasks.close()
@@ -400,7 +408,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         root_path=settings.root_path,
     )
     app.state.store = store
-    # One catalog import at a time — `packages.import_catalog` says why. It hangs
+    # One catalog import at a time — the packages router says why. It hangs
     # off the app rather than living in that module because an `asyncio.Lock`
     # binds itself to the first event loop that contends on it, and a process
     # can build more than one app: the tests build one per case.
@@ -447,7 +455,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         logger.exception("unhandled error serving %s %s", request.method, request.url.path)
         return JSONResponse(
             status_code=500,
-            content={"error": "internal_error", "detail": "this machine failed on that request"},
+            content={"error": "internal_error", "detail": UNEXPECTED_FAILURE},
         )
 
     _register_routers(app)

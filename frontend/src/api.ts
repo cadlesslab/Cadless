@@ -417,7 +417,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: outgoingHeaders(init),
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res), retryAfterSecs(res));
   return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
 }
 
@@ -453,10 +453,18 @@ export async function errorDetail(res: Response): Promise<string> {
  */
 export { req as request };
 
+/** The seconds a busy answer says to wait before asking again, if it says. */
+function retryAfterSecs(res: Response): number | undefined {
+  const secs = Number(res.headers?.get("Retry-After"));
+  return Number.isFinite(secs) && secs > 0 ? secs : undefined;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** Seconds the server said to wait before asking again, on a busy answer. */
+    public retryAfter?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -969,22 +977,102 @@ export const sendVersionToPrinter = (versionId: number) =>
     method: "POST",
     headers: PRINT_HEADERS,
   });
+/** An import the server has taken on, as it stands when read. A refused one
+ * carries the status and sentence the import would have been answered with had
+ * it run in its request. */
+export type ImportJob =
+  | { id: string; state: "pending" }
+  | { id: string; state: "done"; result: ImportResult }
+  | { id: string; state: "refused"; status: number; detail: string; retry_after?: number };
+
+/** How often a pending import is read again. A rebuild takes seconds to
+ * minutes, so a second apart is prompt without keeping a request in flight. */
+const IMPORT_POLL_MS = 1000;
+
+/** The longest wait between reads of an import that the server or the network
+ * keeps failing to answer about, whatever a busy answer asks for. */
+const IMPORT_RETRY_MOST_MS = 30_000;
+
+/** Answers that say nothing about the import itself — the way to the server, or
+ * a proxy in front of it, failing for now — and are worth asking past. */
+const PASSING_STATUSES = new Set([502, 503, 504]);
+
+/** Whether a failed read of an import is the way there failing for now, rather
+ * than an answer about the import. A `fetch` that never reached a server
+ * rejects with something other than an `ApiError`. */
+function passing(err: unknown): boolean {
+  return !(err instanceof ApiError) || PASSING_STATUSES.has(err.status);
+}
+
+/** Wait `ms`, or reject with the signal's reason once it is aborted. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** Take a `.cls` already on this machine into the catalog.
  *
  * The file is the request body rather than a form field: there is exactly one,
  * and the server carries no multipart parser. `expectedDigest` is what the
  * sender says the package hashes to — the only thing that catches an edit made
- * after they let go of it. */
-export const importCatalog = (file: File, expectedDigest?: string) => {
+ * after they let go of it.
+ *
+ * The server answers at once with a job — what it can refuse without
+ * rebuilding the package it refuses then — and rebuilds it afterwards, since a
+ * rebuild outlasts what a proxy holds a request open for. This reads the job
+ * until it settles, so a caller still gets the item or an `ApiError`, as it
+ * did when the import ran in its request. A read that fails on the way there —
+ * no connection, or a proxy's 502, 503 or 504 — is tried again, further apart
+ * each time and no sooner than a busy answer asks, up to half a minute apart,
+ * for as long as the job is kept; only a settled job or one the server no
+ * longer has ends the reading. `signal` ends it too, for a caller that has
+ * truly stopped waiting — a page going away, not a panel closing.
+ *
+ * A server from before imports were jobs answers the POST with the item
+ * itself, which is returned as it is. */
+export const importCatalog = async (
+  file: File,
+  expectedDigest?: string,
+  options: { pollMs?: number; signal?: AbortSignal } = {},
+): Promise<ImportResult> => {
+  const { signal } = options;
+  const pollMs = options.pollMs ?? IMPORT_POLL_MS;
   const query = new URLSearchParams({ filename: file.name });
   if (expectedDigest) query.set("expected_digest", expectedDigest);
-  return req<ImportResult>(`/packages/import?${query}`, {
+  const started = await req<ImportJob | ImportResult>(`/packages/import?${query}`, {
     method: "POST",
     // Required, not decoration: the server refuses every content type a form
     // could have sent, which is what stops another site posting a package here.
     headers: { "Content-Type": "application/octet-stream" },
     body: file,
+    signal,
   });
+  if (!("state" in started)) return started;
+  let job: ImportJob = started;
+  let wait = pollMs;
+  while (job.state === "pending") {
+    await pause(wait, signal);
+    try {
+      job = await req<ImportJob>(`/packages/import/${encodeURIComponent(job.id)}`, { signal });
+      wait = pollMs;
+    } catch (err) {
+      if (signal?.aborted || !passing(err)) throw err;
+      const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
+      wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
+    }
+  }
+  if (job.state === "refused") throw new ApiError(job.status, job.detail, job.retry_after);
+  return job.result;
 };
 export const rerunVersion = (id: number) =>
   req<RerunResponse>(`/versions/${id}/rerun`, { method: "POST" });

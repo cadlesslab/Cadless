@@ -396,7 +396,9 @@ because that is what a catalogue item belongs to. This engine has no notion of
 privilege and will not invent one, so it cannot tell a caller who may curate
 from one who may not — **gate or replace those two routes**, and any curating
 route your own build adds, which this seam lets you do without editing this
-tree.
+tree. An import answers with a job, and `GET /packages/import/{id}` reads it
+only for the principal your resolver named when it was started, so that read
+needs no gate of its own.
 [ADR-0006](../adr/0006-identity-seam.md) records the reasoning.
 
 One more thing worth knowing: your resolver's exception text reaches the log.

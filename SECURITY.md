@@ -137,9 +137,28 @@ gate, one of the route's admission places and, on a worker that takes one build
 at a time, the only build slot. Anyone who can reach the route can keep every
 other import and build waiting for minutes at a time. The loopback-only stack
 keeps it to this machine; anything that exposes the API further must put the
-route behind authentication, and a deployment whose proxy times requests out
-sooner than an import can take should run imports off the request path rather
-than shorten them.
+route behind authentication. The route answers before the rebuild, with the
+id of a job that `GET /packages/import/{id}` reads, so a proxy's request
+timeout does not cut an import short. A job is filed under the principal that
+started it and read only by it. Without a principal resolver every caller is
+the same principal, and then the id — 256 random bits, never listed — is the
+only thing keeping one caller's import result from another: treat it as a
+capability and do not share it. The server's access log records the path of
+every request, so each `GET /packages/import/{id}` it logs holds a job id:
+whoever reads that log can read those jobs, on such a build, for as long as
+they are kept (30 minutes after settling).
+
+The jobs held are bounded per principal — 8, running and settled together —
+so one caller cannot fill the registry and have every other caller's import
+refused: a principal at its bound has its own oldest settled job dropped, and
+is refused only while all 8 of its own are still running. What remains: with
+no resolver every caller is one principal and shares those 8, so a caller
+sending import after import pushes another caller's answers out of the
+registry, an unread one only once every read one is gone; and a resolver
+that hands out principals freely lets one caller hold 8 under each, until the
+256 held in all push out the oldest settled answers of anyone's. A dropped
+answer is a 404 to its reader, not a lost import: what was imported is in the
+catalog.
 
 `CADLESS_TRUSTED_SIGNERS` is a trust root. A package signed by one of the
 Ed25519 keys it names is kept as signed, its files and stated measurements

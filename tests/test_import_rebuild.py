@@ -43,7 +43,8 @@ from cadless.config import settings
 from cadless.pipeline import Rebuild
 from cadless.store import Store
 from cadless.worker import ExecResult
-from tests.cls_fixtures import FakeRebuild, rebuild_without_a_worker
+from tests.cls_fixtures import FakeRebuild, builder_stood_in, rebuild_without_a_worker
+from tests.import_jobs import send
 
 STEP = "from build123d import Box\n\nresult = Box(10, 10, 10)\n"
 PACKAGED_STL = b"solid what the package says\n"
@@ -421,6 +422,7 @@ def test_each_step_s_key_or_why_it_has_none_is_recorded(tmp_path, monkeypatch):
     def two_steps(codes, out_dir, **kwargs):
         return real([keyed, codes[1]], out_dir, **{**kwargs, "rebuild": FakeRebuild()})
 
+    builder_stood_in(monkeypatch)
     real = importer.rebuild_steps
     monkeypatch.setattr(importer, "rebuild_steps", two_steps)
 
@@ -452,12 +454,7 @@ def client(tmp_path):
 
 
 def post(client: TestClient, payload: bytes, **params: str):
-    return client.post(
-        "/packages/import",
-        content=payload,
-        headers={"Content-Type": "application/octet-stream"},
-        params=params,
-    )
+    return send(client, payload, **params)
 
 
 def test_the_route_answers_unavailable_with_no_build_worker(client, monkeypatch):
@@ -613,6 +610,7 @@ def test_a_route_import_whose_place_is_taken_while_it_rebuilds_leaves_nothing_st
     """The refusal comes after staging, and a leftover would stay on the data
     volume with nothing to remove it."""
     racing = _TakenWhileRebuilding(carried())
+    builder_stood_in(monkeypatch)
     real = importer.rebuild_steps
     monkeypatch.setattr(
         importer,
@@ -632,6 +630,7 @@ def _replaced(tmp_path, monkeypatch, second: bytes, rebuild, *, then=None) -> tu
     rebuilt by ``rebuild``: the status the replacement got, and whether the kit is
     still in the catalog."""
     current = {"rebuild": FakeRebuild()}
+    builder_stood_in(monkeypatch)
     real = importer.rebuild_steps
     monkeypatch.setattr(
         importer,

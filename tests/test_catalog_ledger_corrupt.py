@@ -43,6 +43,7 @@ from cadless.store import Store
 from tests.catalog_helpers import load_catalog_item
 from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.cls_fixtures import write_item as write_package_item
+from tests.import_jobs import send
 
 # Half of an entry: what a crash partway through a write leaves behind.
 TRUNCATED = '{"cat-1": {"project_id": 1, "step_c'
@@ -626,11 +627,7 @@ def test_an_import_leaves_an_unmarked_row_alone(store, client, tmp_path, monkeyp
     pid = asyncio.run(load_house(store, Ledger(ledger_path(store)), item))
     _before_the_column(store, pid)
 
-    r = client.post(
-        "/packages/import",
-        content=packed(item),
-        headers={"content-type": "application/octet-stream"},
-    )
+    r = send(client, packed(item))
 
     assert r.status_code == 200 and r.json()["project_id"] != pid
     row = asyncio.run(store.get_project(pid))

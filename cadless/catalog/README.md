@@ -22,7 +22,8 @@ here writes to it.
 One writer does run container-side, and it does not contradict that — it writes
 to the data volume the api owns, never to the `:ro` mount:
 
-- `POST /packages/import` takes a received `.cls` into the catalog, under
+- `POST /packages/import` takes a received `.cls` into the catalog, as a job
+  that `GET /packages/import/{id}` reads, under
   `$CADLESS_DATA_DIR/imported-catalog/`. What a user receives is their own data
   and lands with the rest of it.
 
