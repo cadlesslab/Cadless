@@ -281,12 +281,57 @@ def test_a_tree_whose_params_would_pass_the_cap_is_refused_before_a_recipe_is_re
 
 
 def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4000)
+    # Above what is counted before writing, below what is written.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4500)
     bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
     root = assembly("row", [member("bolt", bar, pattern=[_pose(10 * n, 0, 0) for n in range(40)])])
 
+    with pytest.raises(FlattenRefused, match="more than 4500 bytes"):
+        flatten(_items(bar, root), root["key"])
+
+
+def test_the_prefix_on_every_line_is_counted_before_a_line_is_written(monkeypatch):
+    # Past the cap only once the prefix each part and call line writes is counted.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4000)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("row", [member("bolt", bar, pattern=[_pose(0, 0, 0) for _ in range(40)])])
+
     with pytest.raises(FlattenRefused, match="more than 4000 bytes"):
         flatten(_items(bar, root), root["key"])
+
+
+def test_a_recipe_naming_a_prefix_of_more_digits_than_any_count_still_flattens():
+    # More digits than Python reads as one integer; no prefix the script picks is spelled so.
+    name = "_flat" + "1" * 5000 + "_x"
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{name} = 1\n"
+        f"result = Box(params['w'] * {name}, 1, 1)\n"
+    )
+    items, root = _one(recipe, w=1.0)
+
+    assert "_flat_one(" in flatten(items, root).code
+
+
+def test_a_recipes_long_names_do_not_lengthen_the_names_the_script_writes():
+    long = "_flat_" + "_" * 2000
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{long} = 1\n"
+        f"result = Box(params['w'] * {long}, 1, 1)\n"
+    )
+    piece = leaf("piece", recipe=recipe, params=_float_params(w=1.0))
+    root = assembly(
+        "row", [member("bolt", piece, pattern=[_pose(10 * n, 0, 0) for n in range(50)])]
+    )
+
+    code = flatten(_items(piece, root), root["key"]).code
+
+    # The recipe once, and fifty part lines of their own size, whatever its names.
+    assert len(code) < len(recipe) + 50 * 200
 
 
 def test_a_tree_whose_literal_would_pass_the_cap_is_refused_before_a_line_is_written(

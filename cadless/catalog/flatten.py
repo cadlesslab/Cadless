@@ -163,8 +163,9 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
     leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
-    _bounded(_written_size(leaves, resolved.parts))
-    code = _Script(leaves).write(resolved.parts)
+    prefix = _prefix({leaf.recipe for leaf in leaves})
+    _bounded(_written_size(leaves, resolved.parts, prefix))
+    code = _Script(leaves, prefix).write(resolved.parts)
     _gated(code, "the script written")
     return Flattened(
         code=code,
@@ -225,32 +226,81 @@ def _least_size(closure: Iterable[Leaf | Members]) -> int:
     return size + sum(_size(recipe) for recipe in recipes)
 
 
-#: What the script writes on each line for a part, a group and a leaf's call
-#: besides the names and numbers on it: at least this, whatever prefix it takes.
-_PART_LINE = 40
-_GROUP_LINES = 60
-_CALL_LINE = 40
+#: What the script writes on a part's line, on a group's own lines and on a leaf's
+#: call line, besides the depth a part or group is indented to, its names, its
+#: numbers past their shortest and each use of the prefix: the least each takes.
+_PART_LINE = 71
+_GROUP_LINES = 49
+_CALL_LINE = 39
+
+#: How far each level of groups indents the lines inside it, and how many of a
+#: group's own lines are indented at its depth.
+_INDENT = 8
+_GROUP_OWN_LINES = 5
+
+#: How many times each line uses the prefix: a call, a part's line, a group's lines.
+_PREFIX_IN_CALL = 4
+_PREFIX_IN_PART = 2
+_PREFIX_IN_GROUP = 1
 
 
-def _written_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict]) -> int:
-    """At least what the script of ``leaves`` placing ``parts`` holds, from its parts
-    and leaves alone: every recipe, every entry of the literal, a line for each
-    leaf's call, each part's line and each group's lines, each indented as deep as
-    it sits. Measured before a line is written, so a tree whose script would pass
-    the cap costs no more than this count."""
+def _written_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict], prefix: str) -> int:
+    """A measure of the script of ``leaves`` placing ``parts``, taken before a line is
+    written: every recipe as written, every entry of the literal, and each call,
+    part and group line at the least it takes -- its fixed text, its names, its
+    indentation and the prefix as often as it is written there.
+
+    A cap on what the tree brings rather than a bound below the text: recipes are
+    counted with their comments, and numbers at their shortest. What passes it
+    can still be refused once the text is written and measured."""
+    p = _size(prefix)
     size = sum(_size(recipe) for recipe in {leaf.recipe for leaf in leaves})
     for leaf in leaves:
-        size += _CALL_LINE + _size(leaf.name)
+        size += _CALL_LINE + _PREFIX_IN_CALL * p + _size(leaf.name)
         size += sum(_size(repr(k)) + _size(repr(leaf.params[n])) for n, k in leaf.keys.items())
     groups: set[tuple[int, ...]] = set()
     for part in parts:
         ids = tuple(part["group_ids"])
-        size += _PART_LINE + _size(part["name"]) + 8 * len(ids)
+        indent = _INDENT * (1 + len(ids))
+        size += _PART_LINE + _PREFIX_IN_PART * p + _size(part["name"]) + indent
         for depth in range(len(ids)):
             if ids[: depth + 1] not in groups:
                 groups.add(ids[: depth + 1])
-                size += _GROUP_LINES + _size(part["path"][depth]) + 6 * 8 * depth
+                own = _GROUP_OWN_LINES * _INDENT * (1 + depth)
+                size += _GROUP_LINES + _PREFIX_IN_GROUP * p + _size(part["path"][depth]) + own
     return size
+
+
+#: The most digits a prefix's count is read with: past any count of names a
+#: recipe within the cap can hold.
+_MOST_PREFIX_DIGITS = 9
+
+
+def _prefix(recipes: Iterable[str]) -> str:
+    """What every name the script binds starts with: ``_flat_``, or ``_flat<n>_`` for
+    the least ``n`` from 1 that no name of ``recipes`` starts with.
+
+    One pass over the names, and only digits are added, so a recipe cannot make
+    the prefix -- written on every line -- any longer than its count of names."""
+    taken: set[int] = set()
+    for recipe in recipes:
+        for name in _identifiers(ast.parse(recipe)):
+            if not name.startswith("_flat"):
+                continue
+            rest = name[len("_flat") :]
+            digits = rest[: len(rest) - len(rest.lstrip("0123456789"))]
+            if rest[len(digits) : len(digits) + 1] != "_":
+                continue
+            if digits == "":
+                taken.add(0)
+            # Only a count no longer than the names could reach is read: a longer
+            # run of digits blocks no prefix this could choose.
+            elif len(digits) <= _MOST_PREFIX_DIGITS and not digits.startswith("0"):
+                taken.add(int(digits))
+    n = 0
+    while n in taken:
+        n += 1
+    return "_flat_" if n == 0 else f"_flat{n}_"
 
 
 def _leaves(
@@ -291,7 +341,7 @@ def _literal(leaves: Sequence[FlatLeaf]) -> dict[str, object]:
 class _Script:
     """The script's text, from its leaves and the parts the closure places."""
 
-    def __init__(self, leaves: list[FlatLeaf]):
+    def __init__(self, leaves: list[FlatLeaf], prefix: str):
         self.leaves = leaves
         # Each recipe once, numbered, and named by the first leaf built from it.
         self.number: dict[str, int] = {}
@@ -303,10 +353,6 @@ class _Script:
             _gated(recipe, f"the recipe of {leaf_name!r}")
         # Every name the script binds starts with a prefix no recipe's name does,
         # so no recipe reads one of them in place of a name of its own.
-        taken = {name for recipe in first for name in _identifiers(ast.parse(recipe))}
-        prefix = "_flat_"
-        while any(name.startswith(prefix) for name in taken):
-            prefix += "_"
         self.prefix = prefix
         self.functions = [
             _function(recipe, f"{prefix}recipe_{self.number[recipe]}", f"{prefix}params", name)
