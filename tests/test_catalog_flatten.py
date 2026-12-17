@@ -332,8 +332,10 @@ def test_a_star_import_binds_only_its_own_leafs_names():
         "UNITS_PER_METER.update({})",
         "table = UNITS_PER_METER",
         "Box.label = 'shared'",
+        "UNITS_PER_METER |= {Unit.MM: 2000}",
+        "del UNITS_PER_METER",
     ],
-    ids=["entry", "method", "alias", "attribute"],
+    ids=["entry", "method", "alias", "attribute", "augmented", "deleted"],
 )
 def test_a_leaf_that_could_change_what_another_leaf_imports_is_refused(line):
     items, root = _one(
@@ -370,8 +372,15 @@ def test_a_leaf_reading_an_entry_of_a_shared_value_builds_as_alone():
         "for Pos in [Pos(1, 0, 0)]:\n    result = Pos * Box(params['w'], 1, 1)\n",
         "params = {'w': 2.0}\nside = 2\nfrom build123d import *\n"
         "result = Box(params['w'], side, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "def bar(x):\n    return Box(x, depth, 1)\ndepth = 1.0\nresult = bar(params['w'])\n",
     ],
-    ids=["comprehension-target", "imported-name-rebound", "star-import-after-code"],
+    ids=[
+        "comprehension-target",
+        "imported-name-rebound",
+        "star-import-after-code",
+        "helper-defined-before-what-it-reads",
+    ],
 )
 def test_a_leaf_whose_names_resolve_alike_in_a_function_builds_as_alone(recipe):
     items, root = _one(recipe, w=2.0)
@@ -463,6 +472,16 @@ def test_an_opened_members_parts_come_off_along_their_own_releases_turned_into_t
     assert motion_problems(motion, range(4)) == []
 
 
+def test_where_every_placement_is_opened_a_part_comes_off_along_its_nearest_release():
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    inner = assembly("inner", [member("jaw", jaw, release=[1.0, 0.0, 0.0], use="opened")])
+    root = assembly("outer", [member("inner", inner, release=[0.0, 0.0, 1.0], use="opened")])
+
+    motion = flatten(_items(jaw, inner, root), root["key"]).motion
+
+    assert motion["releases"] == [pytest.approx([1.0, 0.0, 0.0])]
+
+
 def test_a_step_naming_a_pattern_puts_on_every_copy_of_it():
     items, root = _three_levels()
 
@@ -494,6 +513,48 @@ def test_a_release_of_no_length_is_no_heading():
 # --- refused ---------------------------------------------------------------------------
 
 
+def test_a_tree_past_the_cap_is_refused_before_it_is_resolved(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
+
+    def unreached(*args, **kwargs):
+        raise AssertionError("resolved a tree already past the cap")
+
+    monkeypatch.setattr(flatten_module, "resolve", unreached)
+    items, root = _fixture_plate()
+
+    with pytest.raises(FlattenRefused, match="more than 200 bytes"):
+        flatten(items, root)
+
+
+def test_a_solid_item_is_held_to_the_cap_in_bytes_not_characters(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 400)
+    # Under 400 characters, over 400 bytes.
+    recipe = PLATE + "# " + "\u20ac" * 150 + "\n"
+    plate = leaf("plate", recipe=recipe, params=_float_params(w=30.0))
+
+    with pytest.raises(FlattenRefused, match="more than 400 bytes"):
+        flatten(_items(plate), plate["key"])
+
+
+def test_a_leaf_is_named_in_the_literal_by_the_first_part_it_builds():
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("pair", [member("first", bar), member("second", bar, at=_pose(10, 0, 0))])
+
+    flat = flatten(_items(bar, root), root["key"])
+
+    assert flat.params == {"first:w": 4.0}
+
+
+def test_a_placed_value_the_gate_refuses_is_refused_with_the_script():
+    # The recipe's own literal passes; the value it is placed with formats a repr.
+    recipe = "from build123d import Box\nparams = {'tag': 'plain'}\nresult = Box(1, 1, 1)\n"
+    tagged = leaf("tagged", recipe=recipe, params={"tag": {"type": "str", "value": "plain"}})
+    root = assembly("one", [member("tagged", tagged, params={"tag": "as %r"})])
+
+    with pytest.raises(FlattenRefused, match="the script written does not pass"):
+        flatten(_items(tagged, root), root["key"])
+
+
 def test_a_tree_the_closure_refuses_is_refused():
     jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
     root = assembly("loose", [member("jaw", jaw)])
@@ -508,18 +569,35 @@ def test_a_tree_the_closure_refuses_is_refused():
         (
             "from build123d import *\nparams = {'w': 1.0}\n"
             "width = abs(-params['w'])\nabs = 1\nresult = Box(width, abs, 1)\n",
-            "reads 'abs' before",
+            "binds 'abs'",
         ),
         (
             "from build123d import *\nparams = {'w': 1.0}\n"
             "for abs in [abs(-params['w'])]:\n    result = Box(abs, 1, 1)\n",
-            "reads 'abs' before",
+            "binds 'abs'",
         ),
         (
             "from build123d import *\nparams = {'w': 1.0}\n"
             "def make():\n    return Box(abs(-params['w']), 1, 1)\n"
             "result = make()\nabs = 1\n",
-            "reads 'abs' before",
+            "binds 'abs'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "try:\n    w = max(params['w'], 1.0)\n    max = None\n"
+            "except Exception:\n    w = 5.0\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "if params['w'] > 0:\n    w = max(params['w'], 1.0)\n    max = None\n"
+            "result = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "params = {'w': 1.0}\nif params['w'] > 0:\n    from build123d import *\n"
+            "result = Box(params['w'], 1, 1)\n",
+            "imports \\* inside a block",
         ),
         (
             "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
@@ -542,7 +620,18 @@ def test_a_tree_the_closure_refuses_is_refused():
             "'piece' does not pass the recipe gate",
         ),
     ],
-    ids=["read", "for", "in-a-function", "return", "yield", "await", "ungated"],
+    ids=[
+        "read",
+        "for",
+        "in-a-function",
+        "later-in-a-try",
+        "later-in-an-if",
+        "star-in-a-block",
+        "return",
+        "yield",
+        "await",
+        "ungated",
+    ],
 )
 def test_a_leaf_recipe_that_would_not_build_alike_inside_a_script_is_refused(recipe, refusal):
     items, root = _one(recipe, w=1.0)

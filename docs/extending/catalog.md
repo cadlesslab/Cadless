@@ -340,8 +340,9 @@ that differ only in params build as two solids. Beside the script it returns an
 `assembly.json` motion (version 1, over the parts' ordinals, played flat), or none
 where no placement states a release. It refuses a recipe that would build otherwise
 inside one script than alone: one that returns, yields or awaits at its top level,
-reads a name before it binds it, or changes anything it imports (every leaf of the
-script shares those). The script is held to the code a step may hold.
+imports `*` inside a block, binds and reads a name the runtime provides (a builtin),
+or changes, by name, anything it imports (every leaf of the script shares those).
+The script is held to the code a step may hold, counted before any recipe is read.
 
 `load_manifest` reads `manifest.json`, or `item.json` where there is none. A
 `manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,
