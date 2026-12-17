@@ -330,6 +330,19 @@ another unit, or a `params` literal holding a list or a mapping.
 it refuses a tree that builds more parts than a build may have, counting parts
 (not groups) over the items without expanding the tree.
 
+`cadless.catalog.flatten.flatten` writes a tree of schema-2 items as one standalone
+script, for a reader that knows only scripts. The script passes the recipe gate and
+builds what the closure builds: the same parts, under the same names and paths, at the
+same places, each built from its recipe with its own params. Each recipe becomes a
+function of its params, called once for each distinct leaf; the one `params` literal
+holds every leaf's params as `<leaf path>:<name>`, so two placements of one recipe
+that differ only in params build as two solids. Beside the script it returns an
+`assembly.json` motion (version 1, over the parts' ordinals, played flat), or none
+where no placement states a release. It refuses a recipe that would build otherwise
+inside one script than alone: one that returns, yields or awaits at its top level,
+reads a name before it binds it, or changes anything it imports (every leaf of the
+script shares those). The script is held to the code a step may hold.
+
 `load_manifest` reads `manifest.json`, or `item.json` where there is none. A
 `manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,
 as before, `2` a schema-2 item, anything else is refused. An `item.json` is only
