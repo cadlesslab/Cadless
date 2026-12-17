@@ -289,6 +289,36 @@ def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
         flatten(_items(bar, root), root["key"])
 
 
+def test_a_tree_whose_literal_would_pass_the_cap_is_refused_before_a_line_is_written(
+    monkeypatch,
+):
+    # Past the cap by the literal's entries alone: without them the script is half of it.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 3000)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    # Every leaf's params are keyed by its path, three long names deep.
+    recipe = (
+        "from build123d import Box\nparams = {'a': 1.0, 'b': 1.0, 'c': 1.0}\n"
+        "result = Box(params['a'], params['b'], params['c'])\n"
+    )
+    piece = leaf("piece", recipe=recipe, params=_float_params(a=1.0, b=1.0, c=1.0))
+    inner = assembly(
+        "inner",
+        [
+            member(f"p{n}", piece, params={"a": float(n + 1)}, at=_pose(10 * n, 0, 0))
+            for n in range(4)
+        ],
+    )
+    middle = assembly("middle", [member("m" * 100, inner)])
+    root = assembly("deep", [member("r" * 100, middle)])
+
+    with pytest.raises(FlattenRefused, match="more than 3000 bytes"):
+        flatten(_items(piece, inner, middle, root), root["key"])
+
+
 def test_a_recipe_naming_what_the_script_names_its_own_still_builds_as_alone():
     items, root = _one(
         "from build123d import Box\n\nparams = {'w': 2.0}\n\n"
@@ -374,12 +404,33 @@ def test_a_leaf_reading_an_entry_of_a_shared_value_builds_as_alone():
         "result = Box(params['w'], side, 1)\n",
         "from build123d import *\nparams = {'w': 2.0}\n"
         "def bar(x):\n    return Box(x, depth, 1)\ndepth = 1.0\nresult = bar(params['w'])\n",
+        "from math import *\nfrom build123d import *\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * pow(1, 1), 1, 1)\n",
+        "from math import pow\nfrom build123d import *\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * pow(1, 1), 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "slice = Box(params['w'], 1, 1)\nresult = slice\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "sum = 0\nfor h in [params['w']]:\n    sum += h\nresult = Box(sum, 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "w = 0\nfor round in [params['w']]:\n    w = round\nresult = Box(w, 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "xs = [len for len in [params['w']]]\nresult = Box(xs[0], 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "def f(max):\n    return max\nresult = Box(f(params['w']), 1, 1)\n",
     ],
     ids=[
         "comprehension-target",
         "imported-name-rebound",
         "star-import-after-code",
         "helper-defined-before-what-it-reads",
+        "builtin-imported-by-star-first",
+        "builtin-imported-by-name-first",
+        "builtin-assigned-first",
+        "builtin-accumulated",
+        "builtin-as-a-loop-variable",
+        "builtin-as-a-comprehension-target",
+        "builtin-as-an-argument",
     ],
 )
 def test_a_leaf_whose_names_resolve_alike_in_a_function_builds_as_alone(recipe):
@@ -595,6 +646,62 @@ def test_a_tree_the_closure_refuses_is_refused():
             "binds 'max'",
         ),
         (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\nk = (max := 3)\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\nys = [(max := y) for y in [1]]\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "try:\n    k = 1\nexcept Exception as max:\n    k = 2\n"
+            "result = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = round(params['w'])\nfrom math import floor as round\nresult = Box(w, 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max: int\nresult = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = len([params['w'], 1])\ng = lambda a=(len := 3): a\nresult = Box(w, 1, 1)\n",
+            "binds 'len'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max = 1\ndel max\nresult = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "helper = split_and_join\nsplit_and_join = None\nresult = Box(params['w'], 1, 1)\n",
+            "binds 'split_and_join'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max = max(params['w'], 1.0)\nresult = Box(max, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "for round in []:\n    pass\nresult = Box(round(params['w']), 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "d = {}\nd[max], max = 2, 1\nresult = Box(params['w'], 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
             "params = {'w': 1.0}\nif params['w'] > 0:\n    from build123d import *\n"
             "result = Box(params['w'], 1, 1)\n",
             "imports \\* inside a block",
@@ -626,6 +733,17 @@ def test_a_tree_the_closure_refuses_is_refused():
         "in-a-function",
         "later-in-a-try",
         "later-in-an-if",
+        "walrus",
+        "walrus-in-a-comprehension",
+        "except-as",
+        "import-as",
+        "annotation-alone",
+        "walrus-in-a-lambda-default",
+        "deleted-then-read",
+        "runtime-helper",
+        "assigned-from-itself",
+        "loop-variable-read-after-its-loop",
+        "read-in-its-own-targets",
         "star-in-a-block",
         "return",
         "yield",

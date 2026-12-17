@@ -150,8 +150,8 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     is read; for a recipe, or the script, that does not pass the recipe gate;
     and for a recipe that would build otherwise as the body of a function --
     one that returns, yields or awaits at its top level, imports ``*`` inside a
-    block, binds and reads a name the runtime also provides, or changes by name
-    what it imports.
+    block, binds a name the runtime also provides where a use of it may come
+    first, or changes by name what it imports.
     """
     try:
         closure = closure_of(items, root)
@@ -163,6 +163,7 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
     leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
+    _bounded(_written_size(leaves, resolved.parts))
     code = _Script(leaves).write(resolved.parts)
     _gated(code, "the script written")
     return Flattened(
@@ -211,8 +212,10 @@ def _size(text: str) -> int:
 
 
 def _least_size(closure: Iterable[Leaf | Members]) -> int:
-    """At least what a script of ``closure`` holds: each distinct recipe, and for each
-    distinct leaf the name and value of each of its params, each written once."""
+    """A first measure of a script of ``closure``, taken before anything is resolved:
+    each distinct recipe as written, and the name and value of each param of each of
+    the closure's leaves. Recipes are counted as written, comments and all, so it
+    is a cap on what the recipes bring rather than a bound below the script."""
     recipes = set()
     size = 0
     for item in closure:
@@ -220,6 +223,34 @@ def _least_size(closure: Iterable[Leaf | Members]) -> int:
             recipes.add(item.recipe)
             size += sum(_size(name) + _size(str(v)) for name, v in item.params.items())
     return size + sum(_size(recipe) for recipe in recipes)
+
+
+#: What the script writes on each line for a part, a group and a leaf's call
+#: besides the names and numbers on it: at least this, whatever prefix it takes.
+_PART_LINE = 40
+_GROUP_LINES = 60
+_CALL_LINE = 40
+
+
+def _written_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict]) -> int:
+    """At least what the script of ``leaves`` placing ``parts`` holds, from its parts
+    and leaves alone: every recipe, every entry of the literal, a line for each
+    leaf's call, each part's line and each group's lines, each indented as deep as
+    it sits. Measured before a line is written, so a tree whose script would pass
+    the cap costs no more than this count."""
+    size = sum(_size(recipe) for recipe in {leaf.recipe for leaf in leaves})
+    for leaf in leaves:
+        size += _CALL_LINE + _size(leaf.name)
+        size += sum(_size(repr(k)) + _size(repr(leaf.params[n])) for n, k in leaf.keys.items())
+    groups: set[tuple[int, ...]] = set()
+    for part in parts:
+        ids = tuple(part["group_ids"])
+        size += _PART_LINE + _size(part["name"]) + 8 * len(ids)
+        for depth in range(len(ids)):
+            if ids[: depth + 1] not in groups:
+                groups.add(ids[: depth + 1])
+                size += _GROUP_LINES + _size(part["path"][depth]) + 6 * 8 * depth
+    return size
 
 
 def _leaves(
@@ -415,13 +446,13 @@ def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
     Its params literal goes, and every read of ``params`` reads ``argument``.
     """
     module = ast.parse(recipe)
-    read = _used(module)
+    used = _uses(module)
     body: list[ast.stmt] = []
     for statement in module.body:
         if _binds_params(statement):
             continue
         if _star_import(statement):
-            names = sorted(read & set(_exports(statement.module)))
+            names = sorted(used & set(_exports(statement.module)))
             if not names:
                 continue
             statement = ast.ImportFrom(
@@ -431,7 +462,7 @@ def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
     refusal = (
         _only_in_a_function(body)
         or _star_in_a_block(body)
-        or _shadows_the_runtime(body, read)
+        or _shadows_the_runtime(body, used)
         or _changes_an_import(body)
     )
     if refusal is not None:
@@ -442,17 +473,6 @@ def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
     function = ast.parse(f"def {name}({argument}):\n    return result\n").body[0]
     function.body[:0] = body
     return ast.unparse(ast.fix_missing_locations(function))
-
-
-def _used(module: ast.Module) -> set[str]:
-    """Every name ``module`` uses as it stands: each it reads, augments or deletes."""
-    found = set()
-    for node in ast.walk(module):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Load, ast.Del)):
-            found.add(node.id)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            found.add(node.target.id)
-    return found
 
 
 @functools.cache
@@ -518,21 +538,86 @@ def _star_in_a_block(body: list[ast.stmt]) -> str | None:
     return None
 
 
-def _shadows_the_runtime(body: list[ast.stmt], read: set[str]) -> str | None:
-    """Why ``body`` reads a name otherwise inside a function than alone, or ``None``.
+def _shadows_the_runtime(body: list[ast.stmt], used: set[str]) -> str | None:
+    """Why ``body`` uses a name otherwise inside a function than alone, or ``None``.
 
-    Each import keeps its place, so the only names a read finds otherwise in a
+    Each import keeps its place, so the only names a use finds otherwise in a
     function are the ones the runtime hands every script: a builtin, or a
-    helper of its own. Read before the recipe binds it, such a name finds the
+    helper of its own. Used before the recipe binds it, such a name finds the
     runtime's at the top level and nothing in a function, where binding it
-    anywhere makes it the function's own. When a read comes before the binding
-    -- later in a ``try``, in a function called first -- cannot be told from the
-    text, so a recipe that binds one and reads it anywhere is refused.
+    anywhere makes it the function's own. So a recipe that binds one and uses it
+    is refused unless :func:`_bound_before_use` shows every use comes after it is
+    bound for good.
     """
-    shadowed = sorted(_bound(body) & _runtime_names() & read)
-    if shadowed:
-        return f"binds {shadowed[0]!r}, which the runtime provides, and reads it"
+    for name in sorted(_bound(body) & _runtime_names() & used):
+        if not _bound_before_use(body, name):
+            return f"binds {name!r}, which the runtime provides, where a use may come first"
     return None
+
+
+def _bound_before_use(body: list[ast.stmt], name: str) -> bool:
+    """Whether every use of ``name`` in ``body`` comes once it is bound, and it stays so.
+
+    It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
+    nothing uses it before the first top-level statement that binds it (a
+    function counts as using what it uses where it is defined), and that
+    statement either binds it whatever happens -- an import, or an assignment
+    whose value does not touch it -- or is a ``for`` binding it whose body holds
+    every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
+    one by ``:=``, an annotation alone -- cannot be told from the text to come
+    first.
+    """
+    module = ast.Module(body=body, type_ignores=[])
+    for node in ast.walk(module):
+        if (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Del)) or (
+            isinstance(node, ast.ExceptHandler) and node.name == name
+        ):
+            return False
+    first = next(i for i, statement in enumerate(body) if name in _bound([statement]))
+    if any(name in _uses(statement) for statement in body[:first]):
+        return False
+    statement = body[first]
+    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        return True
+    if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        touched = [n for n in ast.walk(statement.value) if isinstance(n, ast.Name) and n.id == name]
+        read_in_targets = any(
+            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+            for target in targets
+            for n in ast.walk(target)
+        )
+        return not touched and not read_in_targets
+    if isinstance(statement, ast.For):
+        if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(statement.iter)):
+            return False
+        inside = {id(n) for part in statement.body for n in ast.walk(part)}
+        return all(id(n) in inside for n in _use_nodes(module, name))
+    return False
+
+
+def _use_nodes(node: ast.AST, name: str) -> Iterator[ast.AST]:
+    for found in ast.walk(node):
+        if isinstance(found, ast.Name) and found.id == name:
+            if isinstance(found.ctx, (ast.Load, ast.Del)):
+                yield found
+        elif (
+            isinstance(found, ast.AugAssign)
+            and isinstance(found.target, ast.Name)
+            and found.target.id == name
+        ):
+            yield found
+
+
+def _uses(node: ast.AST) -> set[str]:
+    """Every name ``node`` uses: each it reads, augments or deletes, anywhere under it."""
+    found = set()
+    for found_node in ast.walk(node):
+        if isinstance(found_node, ast.Name) and isinstance(found_node.ctx, (ast.Load, ast.Del)):
+            found.add(found_node.id)
+        elif isinstance(found_node, ast.AugAssign) and isinstance(found_node.target, ast.Name):
+            found.add(found_node.target.id)
+    return found
 
 
 @functools.cache
