@@ -79,6 +79,10 @@ UNSCOPED_BY_DESIGN = {
     "unheld_nodes",
     "touch_nodes",
     "node_keys",
+    # Writes what a node shows a parent, a fact about the content under its key
+    # and so the installation's: a route able to call it could change what every
+    # owner holding that node is offered by a search.
+    "record_node_interface",
     # Which database this is, for the solids it records beside it.
     "identity",
 }

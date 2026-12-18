@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cadless.find_item import InterfaceQuery, ItemsFound
 from cadless.identity import SYSTEM_KEY, Principal
 from cadless.llm.types import ContentBlock
 from cadless.store import (
@@ -360,6 +361,18 @@ class ScopedStore:
         self, embedding: list[float], top_k: int = 5
     ) -> list[tuple[KBEntry, float]]:
         return await self._store.query_kb_by_vector(embedding, top_k, owner=self._owner)
+
+    async def find_items(
+        self,
+        *,
+        interface: InterfaceQuery,
+        text: str | None,
+        limit: int,
+        after: str | None = None,
+    ) -> ItemsFound:
+        return await self._store.find_items(
+            interface=interface, text=text, limit=limit, after=after, owner=self._owner
+        )
 
 
 # What most of the engine takes: either the store itself, or a view of it. The
