@@ -417,16 +417,15 @@ def test_a_motion_that_holds_no_order_is_no_hint(monkeypatch):
     assert asked == [None] * len(unreadable)
 
 
-def test_a_motion_of_more_parts_than_any_written_is_no_hint(monkeypatch):
-    from cadless.pipeline import MESHES_MOST_PARTS
-
+def test_a_motion_of_more_parts_than_the_check_measures_is_no_hint(monkeypatch):
+    # 500 is handed on: a motion of a kit that large is still a hint the check
+    # can confirm. 501 is not: the check measures no build of that many parts.
     asked = _asking(monkeypatch, _built(_sound()))
-    longest = list(range(MESHES_MOST_PARTS))
 
-    rebuild("code", motion=json.dumps({"order": longest}).encode())
-    rebuild("code", motion=json.dumps({"order": [*longest, MESHES_MOST_PARTS]}).encode())
+    rebuild("code", motion=json.dumps({"order": list(range(500))}).encode())
+    rebuild("code", motion=json.dumps({"order": list(range(501))}).encode())
 
-    assert [None if c is None else len(c.order) for c in asked] == [MESHES_MOST_PARTS, None]
+    assert [None if c is None else len(c.order) for c in asked] == [500, None]
 
 
 def test_a_hinted_rebuild_that_comes_back_in_one_part_is_judged_as_one_part(monkeypatch):
