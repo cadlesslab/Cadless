@@ -34,7 +34,17 @@ import aiosqlite
 from pydantic import ValidationError
 
 from cadless.assembly_tree import parts_record
+from cadless.catalog.item import Interface
 from cadless.config import Settings, settings
+from cadless.find_item import (
+    MOST_NODES_SCANNED,
+    Candidate,
+    FoundItem,
+    InterfaceQuery,
+    ItemsFound,
+    ItemSource,
+    answers,
+)
 from cadless.held_files import copy_new, held_dir
 from cadless.identity import (
     LOCAL,
@@ -57,6 +67,13 @@ _SQL_IN_CHUNK = 500
 
 #: How a version is named as the holder of the node its build is: this, then its id.
 _VERSION_HOLDER = "version:"
+
+#: Nodes a search parses and matches in one trip off the event loop.
+_FIND_BATCH = 100
+
+#: The most a node's recorded interface may take, written: a search parses every
+#: one it examines, so an interface's size is a search's cost.
+MOST_INTERFACE_BYTES = 64 * 1024
 
 # Publishing a project somewhere used to be this engine's own business, and its
 # two columns sat on `projects`. The capability belongs to whichever build
@@ -2686,6 +2703,116 @@ class Store:
                 "UPDATE nodes SET used_at = ? WHERE key = ?", [(now, key) for key in keys]
             )
             await db.commit()
+
+    async def record_node_interface(self, key: str, interface: Mapping[str, Any]) -> None:
+        """Record what the node ``key`` shows a parent: its envelope and its features.
+
+        Read as the schema-2 item's interface before it is written, so what a
+        search parses back is an interface and nothing else. Installation-wide as
+        the node is: an interface is a fact about the content under the key.
+
+        What is recorded here is what every owner holding the node is offered by
+        a search, so the interface is to be derived by the engine from the item
+        it describes -- a declared schema-2 interface, a measured box -- and
+        never taken from a request.
+
+        Raises ``ValueError`` for an interface that schema refuses, one with an
+        envelope size that is not above zero, or one written in more than
+        :data:`MOST_INTERFACE_BYTES`; and ``LookupError`` where no node is
+        recorded under ``key``.
+        """
+        try:
+            checked = Interface.model_validate_json(json.dumps(interface))
+        except ValidationError as refused:
+            raise ValueError(f"not an item interface: {refused}") from refused
+        if checked.envelope is not None and min(checked.envelope) <= 0:
+            raise ValueError("an interface's envelope sizes are above zero")
+        written = checked.model_dump_json()
+        if len(written.encode()) > MOST_INTERFACE_BYTES:
+            raise ValueError(f"an interface is written in at most {MOST_INTERFACE_BYTES} bytes")
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE nodes SET interface_json = ? WHERE key = ?", (written, key)
+            )
+            await db.commit()
+        if cur.rowcount == 0:
+            raise LookupError(f"no node is stored under {key}")
+
+    async def find_items(
+        self,
+        *,
+        interface: InterfaceQuery,
+        text: str | None,
+        limit: int,
+        owner: Owner = UNSCOPED,
+    ) -> ItemsFound:
+        """The nodes ``owner`` can read that meet ``interface`` and mention ``text``.
+
+        ``text`` is already folded, as :func:`cadless.find_item.check_text` gives
+        it. A node is readable through a version holding it of a project
+        ``owner`` may read, and each result names only those projects, each by
+        its newest version holding the node: two owners who built the same leaf
+        hold one node, and neither learns the other's project from it. A node no
+        readable version holds is never an answer.
+
+        Nodes are read in key order a batch at a time, and each batch is parsed
+        and matched off the event loop. The search stops once it has one answer
+        more than ``limit``, which is how ``more`` is known, or once it has
+        examined :data:`~cadless.find_item.MOST_NODES_SCANNED` nodes, when
+        ``more`` says that some went unexamined; either way what one request
+        costs is bounded.
+        """
+        pred, owner_params = _owner_sql(owner, "p.owner")
+        found: list[FoundItem] = []
+        scanned = 0
+        batch: list[Candidate] = []
+        rows: list[aiosqlite.Row] = []
+
+        def candidate() -> Candidate:
+            first = rows[0]
+            return Candidate(
+                first["key"],
+                first["kind"],
+                first["interface_json"],
+                tuple(
+                    ItemSource(r["project_id"], r["name"], r["catalog_item_id"], r["version_id"])
+                    for r in rows
+                ),
+            )
+
+        async def settle() -> None:
+            found.extend(await asyncio.to_thread(answers, list(batch), interface, text))
+            batch.clear()
+
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT n.key, n.kind, n.interface_json, p.id AS project_id, p.name,"
+                " p.catalog_item_id, MAX(v.id) AS version_id"
+                " FROM nodes n JOIN node_owners o ON o.key = n.key"
+                # The id read out of the holder finds the version by its key; the
+                # holder compared whole keeps any other holder from matching.
+                " JOIN script_versions v ON v.id = CAST(substr(o.owner, ?) AS INTEGER)"
+                " AND o.owner = ? || v.id"
+                " JOIN projects p ON p.id = v.project_id"
+                f" WHERE n.interface_json IS NOT NULL AND {pred}"
+                " GROUP BY n.key, p.id ORDER BY n.key",
+                (len(_VERSION_HOLDER) + 1, _VERSION_HOLDER, *owner_params),
+            )
+            async for row in cursor:
+                if rows and row["key"] != rows[0]["key"]:
+                    batch.append(candidate())
+                    rows = []
+                    if len(batch) >= _FIND_BATCH or scanned + len(batch) >= MOST_NODES_SCANNED:
+                        scanned += len(batch)
+                        await settle()
+                        # Either way the node of this row is left unexamined.
+                        if len(found) > limit or scanned >= MOST_NODES_SCANNED:
+                            return ItemsFound(tuple(found[:limit]), more=True)
+                rows.append(row)
+        if rows:
+            batch.append(candidate())
+        await settle()
+        return ItemsFound(tuple(found[:limit]), more=len(found) > limit)
 
     async def node_holders(self, key: str) -> list[str]:
         async with self._connect() as db:

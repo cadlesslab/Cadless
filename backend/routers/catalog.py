@@ -21,8 +21,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
@@ -42,6 +43,14 @@ from cadless.catalog.importer import (
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.catalog.loader import clear_house, remove_imported_house
 from cadless.catalog.origins import ItemOrigin, all_origins, find_origin
+from cadless.find_item import (
+    DEFAULT_RESULTS,
+    FITS_TEXT_MAX,
+    MOST_RESULTS,
+    QUERY_TEXT_MAX,
+    find_item,
+    interface_query,
+)
 from cadless.scoped_store import ScopedStore
 
 logger = logging.getLogger(__name__)
@@ -222,6 +231,30 @@ class HeldOrigin(BaseModel):
 
 class HeldOriginsOut(BaseModel):
     items: list[HeldOrigin]
+
+
+class FoundSourceOut(BaseModel):
+    """A project version the caller can read that holds a found item."""
+
+    project_id: int
+    project_name: str
+    catalog_item_id: str | None
+    version_id: int
+
+
+class FoundItemOut(BaseModel):
+    key: str
+    kind: str
+    interface: dict[str, Any]
+    sources: list[FoundSourceOut]
+
+
+class FoundItemsOut(BaseModel):
+    items: list[FoundItemOut]
+    limit: int
+    # True where the search stopped with more left: more answers than the limit,
+    # or nodes it did not get to examine.
+    more: bool
 
 
 def _source_of(arrived: ItemOrigin | None, *, on_disk: bool = True) -> str | None:
@@ -426,6 +459,35 @@ async def get_catalog(
         categories=categories,
         sources=sources,
         details_unavailable=not details_ok,
+    )
+
+
+@router.get("/items", response_model=FoundItemsOut)
+async def find_catalog_items(
+    fits: str | None = Query(default=None, max_length=FITS_TEXT_MAX, description="x,y,z in mm"),
+    feature: list[str] = Query(default=[], description="kind or kind:size in mm"),
+    q: str | None = Query(default=None, max_length=QUERY_TEXT_MAX),
+    limit: int = Query(default=DEFAULT_RESULTS, ge=1, le=MOST_RESULTS),
+    store: ScopedStore = Depends(get_store),
+) -> FoundItemsOut:
+    """Catalog items and the caller's own nodes whose interface fits ``fits`` and has each ``feature``."""
+    try:
+        wanted = interface_query(fits, feature)
+        found = await find_item(store, q, wanted, limit=limit)
+    except ValueError as refused:
+        raise HTTPException(status_code=422, detail=str(refused)) from refused
+    return FoundItemsOut(
+        items=[
+            FoundItemOut(
+                key=item.key,
+                kind=item.kind,
+                interface=item.interface,
+                sources=[FoundSourceOut(**asdict(source)) for source in item.sources],
+            )
+            for item in found.items
+        ],
+        limit=limit,
+        more=found.more,
     )
 
 
