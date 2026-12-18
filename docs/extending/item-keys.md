@@ -19,8 +19,13 @@ below are what it does, written down so that they can be reviewed, and pinned by
 the shared vectors in `cadless/item_key_vectors.json`, which hold leaf cases for
 Python 3.12, 3.13 and 3.14.
 
-These are **definitions version 2** (`DEFINITIONS_VERSION`). Version 2 added part
-keys, locations and the members document; every key version 1 gave is unchanged.
+These are **definitions version 3** (`DEFINITIONS_VERSION`).
+
+| Version | What it changed |
+| --- | --- |
+| 1 | leaf and item keys |
+| 2 | added part keys, locations and the members document; every key version 1 gave is unchanged |
+| 3 | the `runtime` part covers `child_launch.py` in place of `worker.py`, so a release that changes only the worker keeps every key; a members document is written with `3`; `runtime_digest` and the `runtime` vectors |
 
 ## What each key covers
 
@@ -219,7 +224,7 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `build123d`, `ocp` | the one installed distribution providing each kernel module, and its version, read from package metadata without importing the kernel; refused unless the file Python would import the module from is one that distribution installed |
 | `python` | major.minor |
 | `platform` | `sys.platform` and the machine |
-| `runtime` | the sha256 of the canonical JSON mapping each of `RUN_AND_BAKE_FILES` to the sha256 of its bytes: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, the worker that starts the run, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported |
+| `runtime` | `runtime_digest` of each of `RUN_AND_BAKE_FILES` mapped to the sha256 of its bytes, that is the sha256 of that mapping's canonical JSON: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, what a build's child is started with, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported |
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
 | `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
 
@@ -236,6 +241,36 @@ There is no engine version number. A change to the engine's own code that can
 alter a shape changes a hashed file, and a kernel upgrade changes a kernel part,
 giving every leaf a new key. A test fails when a hashed file starts importing an
 engine module that is neither hashed nor known to leave solids alone.
+
+The worker that starts a build (`worker.py`) is not hashed. It runs no recipe,
+but what it hands the child decides the solid: the script written out (for a
+leaf, the recipe with its params written into its literal), the environment,
+the interpreter and module, and a leaf build's arguments. All of those are made
+in `child_launch.py`, which is hashed; a leaf's script is made there whole
+(`leaf_script`), and the worker only hands it on, written to a file or on a
+leaf's channel. A leaf's memory budget and how a held leaf starts are set there
+too. The child
+refuses to run under other interpreter settings than the ones that file sets
+(`_worker_child.interpreter_unsettled`), or from a copy of the engine whose
+run-and-bake or helper files differ from the ones the parent keys with (it is
+handed their digest and works out its own), so a worker that overrode either
+would fail its builds rather than build another solid under the same key; and a
+source test fails if `worker.py` starts writing an interpreter setting, the
+child's module, a leaf's params or an environment of its own. So a release that
+changes only the worker's clocks, caps, messages, staging or transport keeps
+every key; until version 3, every such release moved them all.
+
+What the worker does with a solid once the child has left it -- reading it,
+sending it on, filing it under a leaf's number -- is not keyed either. A fault
+there stores a wrong solid under a right key, and the first write wins, so the
+release that fixes it must retire the entries the fault stored. And since a
+worker and its API that differ only there name the same toolchain, the API keys
+nothing a worker builds unless it names the API's own engine release
+(`worker.engine_release`: the version and a digest of every module of the
+package, read as the worker module is imported), which is no part of any key:
+at `/toolchain`, and beside the
+toolchain in the reply of the build that made the solid (`/run`, `/items`). A
+package that cannot be read names no release, so nothing is stored.
 
 Outside the toolchain, on purpose: the other packages build123d builds geometry
 with (scipy, sympy and others), which an engine release pins in its constraints
@@ -278,15 +313,15 @@ sound only if nothing else reaches the solid. Whatever runs a leaf must:
   large integer (the digit limit decides whether that raises), or hold a syntax
   warning (a warning filter can make it an error).
 
-The engine provides the means for both, and no engine code keys leaves yet:
-`apply_param_overrides` writes the values it is handed exactly into the literal,
-finding it by the lines and columns Python itself counts, so handing it the
-values `typed_params` returns is the caller's part; and the worker starts every
-build's child with `PYTHONHASHSEED=0`, in UTF-8 mode, and with no other
-`PYTHON*` setting from its environment beyond where Python, its packages and its
-bytecode live.
-Both files are among `RUN_AND_BAKE_FILES`, so a change to either changes every
-key.
+The engine provides the means for both: `child_launch.leaf_script` writes the
+values it is handed exactly into the literal (`apply_param_overrides`, finding
+it by the lines and columns Python itself counts), so handing it the values
+`typed_params` returns is the caller's part; and every build's child is started
+(`child_launch.child_environment`) with `PYTHONHASHSEED=0`, in UTF-8 mode, and
+with no other `PYTHON*` setting from its environment beyond where Python, its
+packages and its bytecode live, and refuses to run under any other.
+The files that do this are among `RUN_AND_BAKE_FILES`, so a change to any of
+them changes every key.
 
 A recipe must also not depend on object identity, which differs from one run to
 the next whatever the hash seed: `repr()` of a function shows its address, and a
@@ -318,7 +353,7 @@ The engine stores a build of several parts as one item with members, written as 
 **members document**:
 
 ```json
-{"definitions": 2, "kind": "members", "members": [
+{"definitions": 3, "kind": "members", "members": [
   {"name": "wheel", "key": "<part key>", "pose": [60, 0, 0, 0, 0, 0, 1], "color": [0.2, 0.2, 0.2, 1]},
   {"name": "body", "key": "<members key>", "pose": [0, 0, 0, 0, 0, 0, 1]}
 ]}
@@ -363,6 +398,7 @@ enforced yet. Keys assume what they will require:
 | `helpers_called(source)` | the helpers a recipe loads |
 | `toolchain_identity(helpers)` | the toolchain text for this machine |
 | `is_toolchain(text)` | whether text is in the form `toolchain_identity` writes |
+| `runtime_digest(digests)` | the `runtime` or `helpers` part, from each file's sha256 |
 | `leaf_key(source, params, types, toolchain)` | a leaf's key |
 | `part_key(leaf, solid)` | the key of one solid of a leaf that builds several |
 | `item_key(document)` | an item's key |
@@ -371,8 +407,10 @@ enforced yet. Keys assume what they will require:
 ## The vectors
 
 `cadless/item_key_vectors.json` ships inside the package, so it arrives with the
-wheel. It records `definitions`, then cases in eight sections (`jcs`, `params`,
-`pose`, `recipe`, `leaf`, `item`, and from version 2 `part` and `location`).
+wheel. It records `definitions`, from version 3 `run_and_bake_files` (the files
+the `runtime` part covers, in order), then cases in nine sections (`jcs`,
+`params`, `pose`, `recipe`, `leaf`, `item`, from version 2 `part` and
+`location`, and from version 3 `runtime`).
 Each case gives its input and either its outcome or `"refused": true`; numbers
 given as `bits` are IEEE 754 doubles in hex. Leaf cases name their toolchain as
 text, so their keys do not depend on the rest of the machine; a leaf case with a
@@ -397,8 +435,12 @@ for case in vectors["leaf"]:
 
 ## Changing the definitions
 
-Any change to a canonical form, a toolchain part or a key's preimage changes keys,
-so it ships as a new definitions version, never inside the current one:
+Any change to a canonical form, a toolchain part, the files a toolchain part
+covers or a key's preimage changes keys, so it ships as a new definitions
+version, never inside the current one. Each such change raises the version,
+with a line in the table at the top. No key holds the version number itself
+(only a members document does), so a release that carries several raises moves
+each key it reaches once.
 
 - [ ] Raise `DEFINITIONS_VERSION` and the vector file's `definitions` together.
 - [ ] Change the rules here and in the module in the same pull request.
@@ -417,9 +459,11 @@ a kind.
 
 Adding a helper is not a definitions change, and neither is an engine module that
 a helper's source starts to import: each needs its place in `HELPER_SOURCES`, and
-the tests fail until it has one. A file that joins the hashed ones moves the keys
-it reaches, as a change to a hashed file's bytes does: what moves is the toolchain
-text a leaf is built under, which `leaf_key` and the vectors take as given. A new
+the tests fail until it has one. A file that joins a helper's sources moves the
+keys it reaches, as a change to a hashed file's bytes does: what moves is the
+toolchain text a leaf is built under, which `leaf_key` and the vectors take as
+given. A file that joins or leaves `RUN_AND_BAKE_FILES` is a definitions change,
+since the vectors' `run_and_bake_files` names them. A new
 helper does change one outcome for a stored key: a recipe that already loads the
 helper's bare name, as a name of its own, counts from then on as calling it, so
 one that called no helper before is refused by `leaf_key` under the toolchain

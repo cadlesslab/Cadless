@@ -43,6 +43,7 @@ from cadless.worker import (
     SOLIDS_ROUTES,
     build_items_locally,
     built_on,
+    engine_release,
     measure_locally,
     run_code,
     solids_request_cap,
@@ -388,6 +389,7 @@ def run(req: RunRequest, request: Request) -> dict:
     # Named for a build that succeeded alone: nothing keys a failure.
     if reply.get("ok") is True:
         reply["toolchain"] = built_on(req.code)
+        reply["release"] = engine_release()
     return reply
 
 
@@ -412,10 +414,14 @@ def toolchain(req: ToolchainRequest):
     A route of its own, so a solid can be keyed with this worker's toolchain, the
     only one that agrees with what it builds, without building anything. So it is
     answered beside a build. Refused, 422, where the key library refuses: a helper
-    this worker does not hold, or an install it cannot name.
+    this worker does not hold, or an install it cannot name. With it, the engine
+    release this worker runs, which the API holds to its own.
     """
     try:
-        return {"toolchain": toolchain_identity(frozenset(req.helpers))}
+        return {
+            "toolchain": toolchain_identity(frozenset(req.helpers)),
+            "release": engine_release(),
+        }
     except ItemKeyError as refused:
         return JSONResponse({"detail": str(refused)}, status_code=422)
 
@@ -520,9 +526,11 @@ def items(req: ItemsRequest, request: Request) -> dict:
     """Build a closure's kit: each leaf it sends as a recipe in a child of its own, then the whole.
 
     Behind every guard a build is, with whatever each leaf's child left running
-    stopped before the next starts.
+    stopped before the next starts. The reply names the engine release this
+    worker runs, which the API holds to its own before it believes any leaf's
+    toolchain.
     """
-    return _guarded(
+    reply = _guarded(
         req.export_dir,
         req.timeout,
         request,
@@ -539,3 +547,5 @@ def items(req: ItemsRequest, request: Request) -> dict:
             settle=settle,
         ),
     )
+    reply["release"] = engine_release()
+    return reply

@@ -41,6 +41,7 @@ from cadless.item_key import (
     leaf_key,
     location_pose,
     part_key,
+    runtime_digest,
     toolchain_identity,
     typed_params,
 )
@@ -851,7 +852,7 @@ def test_the_toolchain_names_the_kernel_and_interpreter_it_runs_on() -> None:
         "script_runtime.py",
         "api_subset.py",
         "params.py",
-        "worker.py",
+        "child_launch.py",
         "_worker_child.py",
         "assembly_tree.py",
     ],
@@ -862,6 +863,82 @@ def test_a_run_and_bake_file_changes_the_runtime_part_alone(engine_copy: Path, n
     after = _parts(toolchain_identity())
     assert after.pop("runtime") != before.pop("runtime")
     assert after == before
+
+
+def _vector_leaf_keys() -> list[str]:
+    # Every leaf vector this Python can key, keyed with this machine's toolchain
+    # rather than the text the case names: the keys a store here files under.
+    keys = []
+    for case in VECTORS["leaf"]:
+        if case.get("refused") or case.get("python", PYTHON) != PYTHON:
+            continue
+        try:
+            toolchain = toolchain_identity(helpers_called(case["source"]))
+            keys.append(leaf_key(case["source"], case["params"], case["types"], toolchain))
+        except ItemKeyError:
+            keys.append("refused")
+    assert any(key != "refused" for key in keys)
+    return keys
+
+
+def test_a_release_changing_only_the_worker_keeps_every_vector_leaf_key(
+    engine_copy: Path,
+) -> None:
+    """The worker runs no recipe: its clocks, caps, messages and transport changed
+    in release after release, and each such change built every stored solid again."""
+    package = Path(item_key_module.__file__).parent
+    shutil.copy(package / "worker.py", engine_copy / "worker.py")
+    before = _vector_leaf_keys()
+    worker = engine_copy / "worker.py"
+    worker.write_text(worker.read_text() + "\n_A_LATER_CAP = 1\n")
+    assert _vector_leaf_keys() == before
+
+
+def test_a_change_to_how_the_child_is_started_moves_every_vector_leaf_key(
+    engine_copy: Path,
+) -> None:
+    """What the worker hands the child decides the solid: it is keyed, though the
+    worker is not. The other hashed files are held by the runtime-part test above."""
+    name = "child_launch.py"
+    shutil.copy(Path(item_key_module.__file__).parent / name, engine_copy / name)
+    before = _vector_leaf_keys()
+    _change_one_byte(engine_copy / name)
+    after = _vector_leaf_keys()
+    assert all(a != b for a, b in zip(after, before, strict=True) if b != "refused")
+
+
+def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
+    """Left out of the key, the worker must make nothing it hands the child itself:
+    an interpreter setting, the child's module, a leaf's params written into its
+    recipe, or an environment other than the launch's would reach every solid with
+    no key moving. A source check, so it sees only what is written plainly; the
+    child's own refusal of other interpreter settings is the behaviour behind it."""
+    package = Path(item_key_module.__file__).parent
+    tree = ast.parse((package / "worker.py").read_bytes())
+    texts = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not {text for text in texts if text.startswith("PYTHON")}
+    assert "cadless._worker_child" not in texts
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    assert "apply_param_overrides" not in names
+    assert {"child_environment", "child_command", "leaf_arguments", "leaf_script"} <= names
+    # The child's environment is made by the launch, then handed on: a holder adds
+    # only what it and a leaf's channel name, which the launch leaves out.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"run", "Popen"}:
+            (env,) = [keyword.value for keyword in node.keywords if keyword.arg == "env"]
+            assert isinstance(env, ast.Name) and env.id == "env", ast.unparse(env)
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "env" for target in node.targets
+        ):
+            made = node.value
+            assert isinstance(made, ast.Call) and getattr(made.func, "id", None) == (
+                "child_environment"
+            ), ast.unparse(made)
 
 
 def test_an_engine_file_that_is_not_hashed_changes_nothing(engine_copy: Path) -> None:
@@ -1009,13 +1086,8 @@ _NOT_HASHED = {
     "assembly_check": "the record of those measurements",
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
-    "staging": "moves the files a build wrote, or refuses them; a key names the solid",
-    "held_files": "writes bytes already built, as they are; it shapes nothing",
     "artifact_kinds": "names the files a build writes; a key names the solid",
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
-    "_held": "holds a build's processes and ends with its child's code; it shapes nothing",
-    "reaper": "stops the processes a build leaves; it shapes nothing",
-    "server_paths": "cuts where the server keeps a file out of what a failure says",
 }
 
 
@@ -1652,6 +1724,7 @@ _OUTCOME = {
     "item": "key",
     "part": "key",
     "location": "output",
+    "runtime": "runtime",
 }
 
 
@@ -1672,7 +1745,7 @@ def test_the_vectors_are_for_these_definitions() -> None:
 
 
 def test_every_vector_names_one_outcome() -> None:
-    assert set(VECTORS) == {"about", "definitions", *_OUTCOME}
+    assert set(VECTORS) == {"about", "definitions", "run_and_bake_files", *_OUTCOME}
     for section, field in _OUTCOME.items():
         names = [case["name"] for case in VECTORS[section]]
         assert len(names) == len(set(names)), section
@@ -1725,6 +1798,24 @@ def test_item_vectors(case: dict) -> None:
 @pytest.mark.parametrize("case", _vectors("part"))
 def test_part_vectors(case: dict) -> None:
     _expect(case, "key", lambda: part_key(case["leaf"], case["solid"]))
+
+
+def test_the_vectors_name_the_files_the_runtime_part_covers() -> None:
+    assert VECTORS["run_and_bake_files"] == list(RUN_AND_BAKE_FILES)
+
+
+@pytest.mark.parametrize("case", _vectors("runtime"))
+def test_runtime_vectors(case: dict) -> None:
+    _expect(case, "runtime", lambda: runtime_digest(case["digests"]))
+
+
+def test_the_runtime_part_is_the_runtime_digest_of_the_files_beside_the_module() -> None:
+    package = Path(item_key_module.__file__).parent
+    digests = {
+        name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+        for name in VECTORS["run_and_bake_files"]
+    }
+    assert _parts(toolchain_identity())["runtime"] == runtime_digest(digests)
 
 
 @pytest.mark.parametrize("case", _vectors("location"))

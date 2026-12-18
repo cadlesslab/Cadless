@@ -181,8 +181,8 @@ def test_tuning_knob_zero_is_saved_not_default():
 def test_tuning_knobs_are_not_exported_to_environment():
     """Knobs apply to the singleton only — they must not enter ``os.environ``.
 
-    ``cadless/worker.py`` runs generated code in a subprocess spawned without an
-    explicit ``env``, so everything exported here is inherited by the process
+    Generated code runs in a subprocess handed this process's environment
+    (``cadless/child_launch.py``), so everything exported here is inherited by the process
     that executes untrusted geometry code. A key has to be exported for the
     vendor SDK to see it; a tuning value buys nothing by being there.
     """
@@ -684,8 +684,8 @@ def test_numeric_knob_rejects_a_string():
 def test_no_tuning_knob_reaches_the_environment(monkeypatch):
     """Asserted over every knob, not a sample.
 
-    worker.py spawns the code-execution subprocess with no explicit env, so the
-    child inherits whatever is exported. Checking two of them would let a later
+    The code-execution subprocess is handed this process's environment
+    (child_launch.py), so the child inherits whatever is exported. Checking two of them would let a later
     addition slip through.
     """
     import os
@@ -717,7 +717,7 @@ class TestPrinterAddress:
     """Saved state that must persist without being applied to the process.
 
     The address of a device on the operator's network has no reason to be in the
-    environment, and `cadless/worker.py` hands that environment to generated
+    environment, and `cadless/child_launch.py` hands that environment to generated
     code -- so "it is saved" and "it is not exported" are two separate claims
     and both are pinned here.
     """

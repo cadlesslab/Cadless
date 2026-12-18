@@ -48,6 +48,7 @@ __all__ = [
     "leaf_key",
     "location_pose",
     "part_key",
+    "runtime_digest",
     "toolchain_identity",
     "typed_params",
 ]
@@ -93,7 +94,7 @@ def _cut(text: str) -> str:
 #: The version of the definitions this module implements, which the vector file
 #: beside it records too. A change to any canonical form or key ships as a new
 #: version with new vectors.
-DEFINITIONS_VERSION = 2
+DEFINITIONS_VERSION = 3
 
 
 # JSON numbers are IEEE 754 doubles: an integer past this magnitude cannot be
@@ -548,16 +549,22 @@ _NAMED_BINDINGS = (
 
 #: The engine files beside this module that run a recipe and bake its solid: the
 #: runtime and its allow-list, the code that writes the declared values into the
-#: recipe, the worker that starts the run, the child that bakes the result, the
-#: tree that places and scales a build's parts, and the code that decides which
-#: parts share a solid and what each is at no location, and encodes it. A leaf is
-#: keyed on their whole bytes rather than on chosen functions in them, so no change
-#: to them can slip past the key, a part's key included.
+#: recipe, what a build's child is started with, the child that bakes the result,
+#: the tree that places and scales a build's parts, and the code that decides
+#: which parts share a solid and what each is at no location, and encodes it. A
+#: leaf is keyed on their whole bytes rather than on chosen functions in them, so
+#: no change to them can slip past the key, a part's key included. The worker that
+#: starts the child is not among them: it runs no recipe, and what it hands the
+#: child -- the script, the environment, the command and a leaf's arguments -- is
+#: made in ``child_launch.py``, which is; the child refuses to run under any other
+#: interpreter settings than the ones that file sets. So a change to the worker's
+#: clocks, caps, messages or transport keeps every key, and so does a change to how
+#: it carries a solid the child left, which is not keyed at all.
 RUN_AND_BAKE_FILES = (
     "script_runtime.py",
     "api_subset.py",
     "params.py",
-    "worker.py",
+    "child_launch.py",
     "_worker_child.py",
     "assembly_tree.py",
     "exporters.py",
@@ -610,10 +617,12 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     the files ``HELPER_SOURCES`` lists for ``helpers`` (the names ``helpers_called``
     returns), or ``-`` when there are none. No fonts ship for recipes, so ``fonts``
     is ``-`` and ``leaf_key`` refuses a recipe that draws text. The engine's version
-    number is left out: a change to the engine's code that can alter a shape changes
-    a hashed file, and a kernel upgrade a kernel part. The other packages build123d
-    builds with are pinned by an engine release but not hashed, so a release that
-    changes only them, or nothing that is hashed, keeps every key.
+    number is left out: a change to the code that builds a solid changes a hashed
+    file, and a kernel upgrade a kernel part. Code that only starts, holds or
+    carries a build (the worker, its clocks, caps and transport) is not hashed.
+    The other packages build123d builds with are pinned by an engine release but
+    not hashed, so a release that changes only them, or nothing that is hashed,
+    keeps every key.
 
     Raises ``ItemKeyError`` when ``helpers`` is not a collection of names, for a
     helper ``HELPER_SOURCES`` does not list, a kernel module that no installed
@@ -703,7 +712,28 @@ def _files_digest(names: Iterable[str]) -> str:
         except OSError as error:
             raise ItemKeyError(f"cannot read {name} beside the item key module: {error}") from error
         digests[name] = hashlib.sha256(data).hexdigest()
-    return hashlib.sha256(jcs(digests)).hexdigest()
+    return runtime_digest(digests)
+
+
+@_refused_when_too_deep
+def runtime_digest(digests: Mapping[str, str]) -> str:
+    """The ``runtime`` (or ``helpers``) part of a toolchain, from each file's digest.
+
+    ``digests`` maps each file name to the sha256 of its bytes, as lowercase hex;
+    the part is the sha256, as lowercase hex, of its canonical JSON. So a reader
+    holding the files' digests, rather than the files, can check the part.
+
+    Raises ``ItemKeyError`` unless ``digests`` is a mapping from names to 64
+    lowercase hex digits, naming at least one file.
+    """
+    if not isinstance(digests, Mapping) or not digests:
+        raise ItemKeyError(f"digests map file names to sha256 digests, not {_shown(digests)}")
+    for name, digest in digests.items():
+        if not isinstance(name, str) or not (
+            isinstance(digest, str) and re.fullmatch(_DIGEST, digest)
+        ):
+            raise ItemKeyError(f"{_shown(name)} is not mapped to a sha256 digest: {_shown(digest)}")
+    return hashlib.sha256(jcs(dict(digests))).hexdigest()
 
 
 @_refused_when_too_deep

@@ -1,11 +1,13 @@
 """Execution-worker tests. Marked build123d: spawns subprocesses that
 import the OCCT kernel."""
 
+import hashlib
 import json
 import logging
 import marshal
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,9 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from cadless import worker
+from cadless import _worker_child, child_launch, worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
+from cadless.item_key import HELPER_SOURCES, RUN_AND_BAKE_FILES, runtime_digest
 from cadless.staging import StagingRefused, take_run
 from cadless.worker import run_code
 from tests.busy_child import busy_on_every_processor
@@ -931,7 +934,9 @@ def test_a_child_busy_on_every_processor_it_is_given_ends_on_the_clock(
     interpreter = tmp_path / "python"
     interpreter.write_text(_BUSY_AS_THE_CHILD.format(child=child, python=sys.executable))
     interpreter.chmod(0o755)
-    monkeypatch.setattr(worker, "sys", types.SimpleNamespace(executable=str(interpreter)))
+    stand_in = types.SimpleNamespace(executable=str(interpreter))
+    monkeypatch.setattr(worker, "sys", stand_in)  # the holder
+    monkeypatch.setattr(child_launch, "sys", stand_in)  # the child
     monkeypatch.setattr(worker, "_HOLDS", holds)
 
     res = worker._run_child([], wall=3.0, check=None, kinds=None, tmp=str(tmp_path))
@@ -1826,10 +1831,11 @@ def test_a_kernel_message_never_reaches_the_result_line(tmp_path):
     )
 
     proc = subprocess.run(
-        [sys.executable, "-m", "cadless._worker_child", str(code_file)],
+        child_launch.child_command([str(code_file)]),
         capture_output=True,
         text=True,
         timeout=120,
+        env=child_launch.child_environment(),
     )
 
     assert "MARK-no-such-font" in proc.stderr
@@ -1964,7 +1970,7 @@ def test_a_script_that_is_not_utf8_text_is_refused_rather_than_raised():
 )
 def test_the_child_keeps_where_python_and_its_packages_live(monkeypatch, name):
     monkeypatch.setenv(name, "/kept")
-    assert worker._child_environment()[name] == "/kept"
+    assert child_launch.child_environment()[name] == "/kept"
 
 
 def test_the_child_gets_no_other_python_setting_and_fixed_ones_in_their_place(monkeypatch):
@@ -1972,10 +1978,127 @@ def test_the_child_gets_no_other_python_setting_and_fixed_ones_in_their_place(mo
     monkeypatch.setenv("PYTHONHASHSEED", "7")
     monkeypatch.setenv("PYTHONUTF8", "0")
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "")
-    env = worker._child_environment()
+    env = child_launch.child_environment()
     assert "PYTHONINSPECT" not in env
     assert (env["PYTHONHASHSEED"], env["PYTHONUTF8"]) == ("0", "1")
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("setting", "option", "told"),
+    [
+        ({"PYTHONHASHSEED": "7"}, None, "a string hash seed other than 0"),
+        ({"PYTHONOPTIMIZE": "1"}, None, "optimisation on"),
+        ({"PYTHONUTF8": "0"}, None, "UTF-8 mode off"),
+        ({"PYTHONINTMAXSTRDIGITS": "0"}, None, "another integer digit limit"),
+        ({"PYTHONWARNINGS": "error"}, None, "warning filters"),
+        ({"PYTHONDEVMODE": "1"}, None, "warning filters, development mode"),
+        ({}, "-bb", "warning filters, byte warnings"),
+    ],
+    ids=["hash seed", "optimisation", "utf-8", "digit limit", "warnings", "dev mode", "bytes"],
+)
+def test_the_child_refuses_to_build_under_another_interpreter_setting(
+    tmp_path, setting, option, told
+):
+    # The worker is not keyed, so the child holds itself to the settings it is
+    # started with: under any other, a script under the same key can build
+    # another solid (the digit limit decides whether str() of 10**5000 raises).
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    cmd = child_launch.child_command([code_file])
+    if option:
+        cmd.insert(1, option)
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**child_launch.child_environment(), **setting},
+    )
+
+    payload = json.loads(proc.stdout.split(SENTINEL, 1)[1])
+    assert payload == {"ok": False, "error": f"the build was started with {told}"}
+    assert proc.returncode == 1
+
+
+def test_the_child_refuses_to_build_from_other_engine_files_than_the_parent_keys_with(tmp_path):
+    # A child that imported another copy of the engine (from its working
+    # directory, or another path) would build under the parent's key with it.
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    env = {**child_launch.child_environment(), _worker_child.RUNTIME: "0" * 64}
+
+    proc = subprocess.run(
+        child_launch.child_command([code_file]),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+
+    payload = json.loads(proc.stdout.split(SENTINEL, 1)[1])
+    assert payload == {
+        "ok": False,
+        "error": "the build was started from other engine files than its own",
+    }
+
+
+def test_the_child_checks_every_file_a_key_can_hold():
+    # The run-and-bake files and every helper's sources: a copy differing in a
+    # helper alone builds a different solid under a key that calls it.
+    package = Path(worker.__file__).parent
+    keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
+    digests = {name: hashlib.sha256((package / name).read_bytes()).hexdigest() for name in keyed}
+
+    assert child_launch.child_environment()[_worker_child.RUNTIME] == runtime_digest(digests)
+
+
+def test_a_child_importing_a_copy_differing_in_a_helper_builds_nothing(tmp_path):
+    # From its working directory, say: the parent keys with its own files.
+    package = Path(worker.__file__).parent
+    copy = tmp_path / "engine" / "cadless"
+    shutil.copytree(package, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "joinery.py").write_text((copy / "joinery.py").read_text() + "\n_OTHER = 1\n")
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    proc = subprocess.run(
+        child_launch.child_command([code_file]),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=child_launch.child_environment(),
+        cwd=tmp_path / "engine",  # first on the path of a child run with -m
+    )
+
+    payload = json.loads(proc.stdout.split(SENTINEL, 1)[1])
+    assert payload == {
+        "ok": False,
+        "error": "the build was started from other engine files than its own",
+    }
+
+
+def test_an_engine_release_that_cannot_be_read_names_none(tmp_path, monkeypatch):
+    # An editor's lock file beside a module is a link to nowhere: builds stand,
+    # and nothing is stored.
+    package = tmp_path / "cadless"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / ".#worker.py").symlink_to(tmp_path / "nowhere")
+    monkeypatch.setattr(
+        worker,
+        "cadless",
+        types.SimpleNamespace(__file__=str(package / "__init__.py"), __version__="9.9.9"),
+    )
+
+    assert worker._read_release() is None
+    monkeypatch.setattr(worker, "_RELEASE", None)
+    assert worker.release_refused(None) == "this API cannot name its own engine release"
+
+
+def test_the_engine_release_is_the_one_read_at_import_not_read_again(monkeypatch):
+    # It names the code this process loaded, not files replaced on the disk since.
+    loaded = worker.engine_release()
+    monkeypatch.setattr(worker, "_read_release", pytest.fail)
+
+    assert loaded is not None and worker.engine_release() == loaded
 
 
 # --- what a caller asks of the assembly check ---------------------------------

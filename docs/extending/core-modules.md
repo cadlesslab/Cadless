@@ -12,6 +12,7 @@ drives them is in [pipeline.md](../pipeline.md).
 | Static gate | `cadless/validation.py` | Rejects disallowed code **without executing anything** |
 | Script runtime | `cadless/script_runtime.py` | Runs a script only after the gate passes it, with allow-listed builtins and views of the allowed modules |
 | Execution | `cadless/worker.py` | Runs code in a separate process under a CPU rlimit, a cap on each file it writes and a wall-clock timeout |
+| Child launch | `cadless/child_launch.py` | Supplies the environment and command that process is started with and the script it runs, which, unlike the worker, are hashed into every leaf key |
 | Export | `cadless/exporters.py` | Turns a built shape into artifact files |
 
 One layering rule spans all of them and is worth stating plainly: **build123d is
