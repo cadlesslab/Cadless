@@ -1340,10 +1340,12 @@ def _hint_from(motion: bytes | None) -> CheckRequest | None:
     Only the order and the headings are read. Whatever else the file says is
     about how the parts are shown, not whether they go together.
 
-    An order of more parts than :data:`MESHES_MOST_PARTS` is no hint: no motion
-    of that many is ever written, so the file is not one this pipeline stored,
-    and it would only have the check rule a list it reads in full and then
-    finds is not this build's.
+    An order of more parts than :data:`~cadless.assembly_measure.MEASURED_PARTS_MOST`
+    is no hint: the check measures no build of more parts than that, so no such
+    order could be confirmed, and handing it on would only have the check read
+    a list in full to find it cannot rule it. The bound is the check's own and
+    not the most parts a motion is written for, so a motion written for a
+    larger kit still speeds up the edit of one.
     """
     if motion is None:
         return None
@@ -1351,8 +1353,8 @@ def _hint_from(motion: bytes | None) -> CheckRequest | None:
         payload = parse_motion(motion)
         if not isinstance(payload, dict) or payload.get("order") is None:
             raise ValueError("the motion holds no order")
-        if isinstance(payload["order"], list) and len(payload["order"]) > MESHES_MOST_PARTS:
-            raise ValueError(f"the motion's order names more than {MESHES_MOST_PARTS} parts")
+        if isinstance(payload["order"], list) and len(payload["order"]) > MEASURED_PARTS_MOST:
+            raise ValueError(f"the motion's order names more than {MEASURED_PARTS_MOST} parts")
         return read_check_request(
             {"order": payload.get("order"), "releases": payload.get("releases"), "binds": False}
         )
