@@ -41,9 +41,12 @@ MOST_ITEMS = MAX_NODES + MAX_PARTS
 #: build, with room to spare. A tree sharing nodes may place far more than it
 #: holds, and a document past this is refused rather than written.
 MOST_PLACEMENTS = 2 * MOST_ITEMS
-#: The most of a leaf's mesh's JSON read for its box. The store's coarse meshes
-#: write a few kilobytes of it; one past this is read as having no box.
-_HEAD_MOST = 1024 * 1024
+#: The most of a leaf's mesh's JSON read for its box; one past this has no box.
+#: The kernel's writer spends about 420 bytes of JSON a face: measured
+#: 2026-12-18, a 550-cell honeycomb wall's coarse mesh holds 1,379,268 bytes of
+#: it for 3262 faces. This holds a file of as many primitives as the reader
+#: takes (``MOST_PRIMITIVE_USES``), so no mesh it reads is left without a box.
+_HEAD_MOST = 8 * 1024 * 1024
 _CACHE = {"Cache-Control": "private, no-cache", "Vary": "Cookie, Authorization"}
 _NOT_FOUND = "mesh not found"
 _CHUNK = 256 * 1024

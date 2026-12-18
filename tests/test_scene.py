@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -138,7 +139,7 @@ def solids(tmp_path, monkeypatch):
     made = SolidStore(
         tmp_path / "data" / "solids",
         staging_root=tmp_path / "data" / "worker-staging",
-        cap=1 << 20,
+        cap=1 << 23,  # room for a coarse mesh as large as the largest part measured
         measure=measure,
         toolchain=_elsewhere,
     )
@@ -703,10 +704,37 @@ def test_node_lists_naming_more_than_a_file_s_nodes_altogether_are_refused():
         scene_mesh.bounds(_glb(document, binary))
 
 
-def test_a_coarse_mesh_of_more_primitives_than_a_part_s_faces_is_refused():
+#: The most faces, and so primitives, a part measured for the reader's caps
+#: draws, and the JSON its coarse mesh spends on them: a 550-cell honeycomb wall.
+_LARGEST_FACES, _LARGEST_JSON = 3262, 1_379_268
+
+
+def test_the_largest_part_measured_is_drawn_whole():
     document, binary = _triangle_document(2.0)
     primitive = document["meshes"][0]["primitives"][0]
-    document["meshes"][0]["primitives"] = [primitive] * 600  # drawn once
+    document["meshes"][0]["primitives"] = [primitive] * _LARGEST_FACES  # drawn once
 
-    with pytest.raises(ValueError, match="primitives"):
-        scene_mesh.bounds(_glb(document, binary))
+    box = scene_mesh.bounds(_glb(document, binary))
+
+    assert _flat(box) == pytest.approx([0.0, 0.0, 0.0, 2.0, 0.0, 2.0], abs=1e-6)
+
+
+def test_a_leaf_whose_coarse_mesh_holds_as_much_json_as_the_largest_part_has_its_box(
+    store, solids, tmp_path, monkeypatch
+):
+    def padded(size: float) -> bytes:
+        document, binary = _triangle_document(size)
+        # Every level padded to one length: a coarser level is never stored larger.
+        document["extras"] = {"pad": "x" * (_LARGEST_JSON - len(json.dumps(document)))}
+        return _glb(document, binary)
+
+    # This very module, as pytest imported it: the stand-in measure reads it.
+    monkeypatch.setattr(sys.modules[__name__], "_triangle_glb", padded)
+    version = _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    assert (solids.entry(body) / "lod2.glb").stat().st_size >= _LARGEST_JSON
+
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+
+    assert scene["items"][body]["bbox"] == [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]]

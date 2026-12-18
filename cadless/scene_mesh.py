@@ -61,11 +61,12 @@ MOST_NODES = 4096
 #: The most primitives a file may draw over all its uses of its meshes. The
 #: kernel's writer gives each face of a shape a primitive, and a coarse mesh is
 #: drawn once, so a stored leaf's coarsest mesh holds as many as the shape has
-#: faces: a few hundred for most parts. Each primitive of each use is walked,
-#: and its bounds read, on every scene request that boxes the leaf, so a file
-#: past this costs every reader for a stand-in box: it gets none, and no merge
-#: draws it, rather than slowing every scene that holds it.
-MOST_PRIMITIVE_USES = 512
+#: faces. Measured 2026-12-18: the bundled catalog's 160 baked meshes draw at
+#: most 78 (a spur gear), and a 550-cell honeycomb wall, built as the largest
+#: kind of part the catalogs hold, draws 3262 in one use. This is five times
+#: that wall, so real parts pass with room; a file past it is no mesh the
+#: store wrote, and walking it would cost every scene that boxes it.
+MOST_PRIMITIVE_USES = 16384
 #: Largest magnitude a number in a file is read as: far past any length a build
 #: places, and small enough that no product of two overflows a double.
 _FARTHEST = 1e150
@@ -151,27 +152,28 @@ def bounds(data: bytes) -> Box | None:
     """The box the binary glTF ``data`` draws in, in the build's frame; ``None`` for nothing.
 
     Read from each drawn position accessor's own ``min`` and ``max``, which glTF
-    requires, placed by its node: so ``data`` need hold only the file's header
+    requires, the box of each draw's placed by its node: so ``data`` need hold only the file's header
     and JSON chunk. Raises ``ValueError`` where it is no binary glTF this reads.
     """
     document, _binary = _chunks(data, need_binary=False)
     accessors = _list(document, "accessors")
     corners: list[np.ndarray] = []
     for world, mesh in _drawn(document):
+        lows, highs = [], []
         for primitive in _list(mesh, "primitives"):
             accessor = _item(accessors, _position_of(primitive), "accessor")
             low, high = accessor.get("min"), accessor.get("max")
             if not (_three_numbers(low) and _three_numbers(high)):
                 raise ValueError("a position accessor has no bounds")
-            box = np.array(
-                [
-                    [x, y, z, 1.0]
-                    for x in (low[0], high[0])
-                    for y in (low[1], high[1])
-                    for z in (low[2], high[2])
-                ]
-            )
-            corners.append((_FROM_GLTF @ world @ box.T).T[:, :3])
+            lows.append(low)
+            highs.append(high)
+        if not lows:
+            continue
+        # One box a draw, placed once: a part's faces are its primitives, and
+        # placing each one's box on its own would cost a matrix product a face.
+        (x0, y0, z0), (x1, y1, z1) = np.min(lows, axis=0), np.max(highs, axis=0)
+        box = np.array([[x, y, z, 1.0] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)])
+        corners.append((_FROM_GLTF @ world @ box.T).T[:, :3])
     if not corners:
         return None
     every = np.vstack(corners)
