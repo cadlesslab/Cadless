@@ -2385,3 +2385,72 @@ def test_nothing_is_built_from_code_whose_scale_cannot_be_told(monkeypatch):
     Agent(provider=provider, model="fake-model").run_turn(user_text="wider", context=ctx)
 
     assert (pipeline.scales, _record_default_edits.scales) == ([], [])
+
+
+# --- the motion stored with the model a turn starts on ----------------------
+
+
+def _record_hinted_edits(monkeypatch) -> list:
+    """The motion each default parameter edit was handed, ``None`` for none."""
+    handed: list = []
+
+    def fake(code, overrides, **kwargs):
+        handed.append(kwargs.get("motion"))
+        return {"ok": True, "code": code.replace("10", "20"), "parameters": overrides}
+
+    monkeypatch.setattr("cadless.agent._default_reparametrize", fake)
+    return handed
+
+
+def test_a_parameter_edit_hands_on_the_motion_stored_with_the_model(monkeypatch):
+    handed = _record_hinted_edits(monkeypatch)
+    ctx = _context()
+    ctx.motion = b'{"order": [1, 0]}'
+
+    Agent(provider=_one_tool("set_parameters", {"params": {"size": 20}}), model="m").run_turn(
+        user_text="make it 20", context=ctx
+    )
+
+    assert handed == [b'{"order": [1, 0]}']
+
+
+def test_a_parameter_edit_after_the_turn_changed_the_code_hands_on_no_motion(monkeypatch):
+    # The motion was proved of the code the turn started on; once the first edit
+    # is adopted, the second edits other code.
+    handed = _record_hinted_edits(monkeypatch)
+    ctx = _context()
+    ctx.motion = b'{"order": [1, 0]}'
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="set_parameters", tool_input={"params": {"a": 1}}),
+            _tool_turn(tool_use_id="tu-2", name="set_parameters", tool_input={"params": {"a": 2}}),
+            _text_turn("done"),
+        ]
+    )
+
+    Agent(provider=provider, model="m").run_turn(user_text="change it twice", context=ctx)
+
+    assert handed == [b'{"order": [1, 0]}', None]
+
+
+def test_the_stored_motion_is_read_at_the_first_parameter_edit_and_only_then(monkeypatch):
+    handed = _record_hinted_edits(monkeypatch)
+    reads: list = []
+
+    def read():
+        reads.append(1)
+        return b'{"order": [1, 0]}'
+
+    quiet = _context()
+    quiet.read_motion = read
+    Agent(provider=ScriptedProvider([_text_turn("nothing to do")]), model="m").run_turn(
+        user_text="hello", context=quiet
+    )
+    assert reads == []
+
+    ctx = _context()
+    ctx.read_motion = read
+    Agent(provider=_one_tool("set_parameters", {"params": {"size": 20}}), model="m").run_turn(
+        user_text="make it 20", context=ctx
+    )
+    assert (reads, handed) == ([1], [b'{"order": [1, 0]}'])

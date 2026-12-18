@@ -617,6 +617,10 @@ async def reparametrize_version(
     # held to every check against the printer saved now, any other to the parts
     # checks alone.
     spec = await assembly_spec_for(version.built_as_assembly)
+    # The order the version's parts were proved to go together in, handed on as a
+    # hint: the same model with other numbers mostly goes together the same way,
+    # and confirming an order costs a ruling a part where finding one is a search.
+    motion = await artifact_io.stored_motion(store, version.id)
     with made_run(store.artifacts_dir) as staging:
         # Motion only: a guide is read in the chat, and this edit has no turn.
         rb = await in_thread(
@@ -626,6 +630,7 @@ async def reparametrize_version(
             assembly=spec,
             describe=False,
             export_scale=scale,
+            motion=motion,
         )
         res = rb.result
         # A build measures in the script's unit, and a version keeps millimetres.

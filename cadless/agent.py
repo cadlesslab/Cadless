@@ -513,6 +513,15 @@ class ToolContext:
     # the turn a size in millimetres; ``None`` until a build, and then
     # ``start_size_mm`` stands.
     measured_mm: tuple[float, ...] | None = None
+    # The motion file stored with the model the turn starts on, as its bytes, or
+    # ``None``: a parameter edit hands its order on to the check as a hint, to be
+    # confirmed rather than searched for. Dropped once the turn adopts other
+    # code, since it was proved of the code it came with.
+    motion: bytes | None = None
+    # Where the motion is still to be read, what reads it: called at the turn's
+    # first parameter edit rather than when the turn starts, so a turn that edits
+    # no parameters reads no file for it. Dropped with ``motion``.
+    read_motion: Callable[[], bytes | None] | None = None
     export_dir: str | None = None
     grounding: str | None = None
     # The turn's attached reference images. Unlike ``grounding`` these reach every
@@ -606,12 +615,18 @@ class ToolContext:
         outside, or one wrapping this, is called as it always was. Held to the
         size pinned this turn, where one is, as every build of the turn is.
         """
+        # Handed on only where there is one, so an edit with nothing stored asks
+        # what it always did.
+        if self.read_motion is not None:
+            self.motion, self.read_motion = self.read_motion(), None
+        hinted = {} if self.motion is None else {"motion": self.motion}
         return _default_reparametrize(
             code,
             overrides,
             export_dir=self.export_dir,
             assembly=_sized(self.assembly or self.inherited_assembly, self.requested_mm),
             export_scale=_known_scale(self),
+            **hinted,
         )
 
 
@@ -639,6 +654,7 @@ def _default_reparametrize(
     export_dir: str | None = None,
     assembly: AssemblySpec | None = None,
     export_scale: float = 1.0,
+    motion: bytes | None = None,
 ) -> dict:
     """Deterministic, LLM-free re-run using the existing ``params`` primitive.
 
@@ -647,12 +663,19 @@ def _default_reparametrize(
     with :func:`cadless.pipeline.rebuild`, so its parts are measured and judged
     as a generated build's are and its files land where the turn collects them.
     ``assembly`` is the machine the model is built for, if it is an assembly.
-    No model call.
+    ``motion`` is the motion stored with ``code``, which the rebuild hands on as
+    a hint. No model call.
     """
     from cadless.pipeline import rebuild
 
     new_code = apply_param_overrides(code, overrides)
-    rb = rebuild(new_code, export_dir=export_dir, assembly=assembly, export_scale=export_scale)
+    rb = rebuild(
+        new_code,
+        export_dir=export_dir,
+        assembly=assembly,
+        export_scale=export_scale,
+        motion=motion,
+    )
     res = rb.result
     return {
         "ok": rb.ok,
@@ -2076,6 +2099,8 @@ class Agent:
         started from a size, which only ``start_size_mm`` gives.
         """
         if code:
+            if code != context.current_code:
+                context.motion, context.read_motion = None, None
             context.current_code = code
             context.current_params = params or extract_params(code)
         size = _three_lengths(bbox)

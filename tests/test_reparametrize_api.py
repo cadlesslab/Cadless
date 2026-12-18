@@ -249,3 +249,68 @@ def test_an_accepted_edit_keeps_its_motion_and_draws_no_guide(client, store):
     kinds = {a["kind"] for a in r.json()["version"]["artifacts"]}
     assert "assembly" in kinds
     assert "guide" not in kinds
+
+
+def _rebuilt_with(monkeypatch) -> list:
+    """The motion each rebuild the route asks for is handed, by its bytes."""
+    from backend.routers import versions
+
+    handed: list = []
+    real = versions.rebuild
+
+    def recording(code, **kwargs):
+        handed.append(kwargs.get("motion"))
+        return real(code, **kwargs)
+
+    monkeypatch.setattr(versions, "rebuild", recording)
+    return handed
+
+
+@pytest.mark.build123d
+def test_an_edit_hands_its_rebuild_the_motion_stored_with_the_version(
+    client, store, monkeypatch, tmp_path
+):
+    # The edited model mostly goes together as the one it was made from, so its
+    # proved order goes on to the check, to be confirmed rather than searched for.
+    _pid, vid = _seed(store, code=TWO_BOXES, params={"gap": 5})
+    stored = b'{"order": [0, 1], "releases": [[], [1, 0, 0]], "stretch": [1, 1]}'
+    motion = tmp_path / "assembly.json"
+    motion.write_bytes(stored)
+    asyncio.run(store.add_artifact(vid, "assembly", str(motion)))
+    handed = _rebuilt_with(monkeypatch)
+
+    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 6}})
+
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+    assert handed == [stored]
+
+
+@pytest.mark.build123d
+def test_an_edit_of_a_version_with_no_motion_hands_its_rebuild_none(client, store, monkeypatch):
+    _pid, vid = _seed(store, code=TWO_BOXES, params={"gap": 5})
+    handed = _rebuilt_with(monkeypatch)
+
+    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 6}})
+
+    assert r.status_code == 200, r.text
+    assert handed == [None]
+
+
+@pytest.mark.build123d
+def test_an_edit_whose_stored_motion_cannot_be_read_is_rebuilt_without_one(
+    client, store, monkeypatch, tmp_path
+):
+    # A link in the motion's place is not followed, and the edit goes on.
+    _pid, vid = _seed(store, code=TWO_BOXES, params={"gap": 5})
+    target = tmp_path / "elsewhere.json"
+    target.write_bytes(b'{"order": [0, 1]}')
+    link = tmp_path / "assembly.json"
+    link.symlink_to(target)
+    asyncio.run(store.add_artifact(vid, "assembly", str(link)))
+    handed = _rebuilt_with(monkeypatch)
+
+    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 6}})
+
+    assert r.status_code == 200, r.text
+    assert handed == [None]

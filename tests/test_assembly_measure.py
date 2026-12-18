@@ -58,6 +58,11 @@ def _mated_pair():
     return [Box(20, 20, 10), Pos(20 + CLEARANCE, 0, 0) * Box(20, 20, 10)]
 
 
+def _touching_pair():
+    """Two blocks meeting face to face, so their boxes meet and every probe is asked."""
+    return [Box(20, 20, 10), Pos(20, 0, 0) * Box(20, 20, 10)]
+
+
 def _caged(wall=4.0):
     """A block sealed inside a hollow shell -- assemblable in no order.
 
@@ -300,8 +305,9 @@ def test_two_hundred_parts_far_apart_are_measured_without_a_pair_probe(pair_prob
 def test_a_pair_a_hair_past_the_largest_tolerance_is_measured(pair_probes):
     # 8 mm is the largest mating tolerance. The boxes of a pair a hair past it
     # still sit within it, their margins counted, so the kernel says how far.
+    # Their boxes do not meet, so what they share is known without asking.
     m = measure_assembly(_two_boxes(8.015), probe_budget=2)
-    assert pair_probes == {"shared": 1, "distance": 1}
+    assert pair_probes == {"shared": 0, "distance": 1}
     assert _gap_between(m, 0, 1) == pytest.approx(8.015, abs=1e-6)
 
 
@@ -318,7 +324,7 @@ def test_boxes_exactly_the_largest_tolerance_apart_settle_nothing(monkeypatch, p
 
     monkeypatch.setattr(Bnd_Box, "Distance", lambda self, other: 8.0)
     measure_assembly(_two_boxes(50.0), probe_budget=2)
-    assert pair_probes == {"shared": 1, "distance": 1}
+    assert pair_probes == {"shared": 0, "distance": 1}
 
 
 def test_a_turned_pair_is_recorded_at_the_distance_between_its_boxes():
@@ -347,7 +353,7 @@ def test_a_distance_between_boxes_that_is_no_measurement_settles_nothing(
 
     monkeypatch.setattr(Bnd_Box, "Distance", lambda self, other: distance)
     m = measure_assembly(_two_boxes(50.0), probe_budget=2)
-    assert pair_probes == {"shared": 1, "distance": 1}
+    assert pair_probes == {"shared": 0, "distance": 1}
     assert _gap_between(m, 0, 1) == pytest.approx(50.0, abs=1e-6)
 
 
@@ -370,7 +376,10 @@ def test_box_work_the_kernel_refuses_leaves_the_pair_to_be_measured(
     else:
         monkeypatch.setattr(Bnd_Box, "Distance", _refusing)
     m = measure_assembly(_two_boxes(50.0), probe_budget=2)
-    assert pair_probes == {"shared": 1, "distance": 1}
+    # With no box nothing is known of the pair; with boxes that do not meet, what
+    # it shares is.
+    shared = 1 if refused == "a part's faces" else 0
+    assert pair_probes == {"shared": shared, "distance": 1}
     assert _gap_between(m, 0, 1) == pytest.approx(50.0, abs=1e-6)
 
 
@@ -1100,7 +1109,7 @@ def test_a_distance_probe_that_cannot_run_is_reported_rather_than_cleared(monkey
     import cadless.assembly_measure as module
 
     monkeypatch.setattr(module, "_distance", lambda first, second: None)
-    m = measure_assembly([_as_nurbs(part) for part in _mated_pair()])
+    m = measure_assembly([_as_nurbs(part) for part in _touching_pair()])
     assert m.order is None
     assert m.trapped == []
     assert any("could not measure part 1 and part 2" in reason for reason in m.unchecked)
@@ -1774,7 +1783,7 @@ def test_a_sphere_about_a_box_short_of_a_free_form_solid_does_not_free_a_part_th
     long = stopping_short_of(scale(Sphere(15), (16, 1, 1)), -237.5)
     cube = Pos(-239.8, 0, -20) * Box(1, 1, 1)
     own = [*module._sphere(cube, kernel_box(cube)), *module._sphere(long, kernel_box(long))]
-    assert module._travel_window(*own, (0.0, 0.0, 1.0)) is None
+    assert module._window(*own, (0.0, 0.0, 1.0)) is None
     assert module._shared_volume(long, Pos(0, 0, 20) * cube) > 0.1
     assert _rule([long, cube], 1, (0, 0, 1)) == BLOCKED
 
@@ -1896,7 +1905,7 @@ def test_the_order_search_does_not_ask_again_what_the_pairwise_phase_measured(mo
         return real(first, second)
 
     monkeypatch.setattr(module, "_shared_volume", counted)
-    assert measure_assembly(_mated_pair()).order is not None
+    assert measure_assembly(_touching_pair()).order is not None
     assert len(asked) == 1
 
 
@@ -2192,7 +2201,7 @@ def test_a_hint_of_other_parts_leaves_the_search_to_rule():
 
 def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search):
     # Enough for the one pair, and nothing for the sweep the heading needs.
-    m = measure_assembly(_mated_pair(), probe_budget=2, order=[0, 1], releases=[[], [1, 0, 0]])
+    m = measure_assembly(_touching_pair(), probe_budget=2, order=[0, 1], releases=[[], [1, 0, 0]])
     assert m.declared == {"binds": True, "outcome": "unreached"}
     assert m.order is None
     assert m.trapped == []
@@ -2202,7 +2211,7 @@ def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search):
 
 
 def test_a_declared_order_is_not_reached_when_the_pairs_were_not_all_measured(no_search):
-    m = measure_assembly(_mated_pair(), probe_budget=1, order=[0, 1])
+    m = measure_assembly(_touching_pair(), probe_budget=1, order=[0, 1])
     assert m.declared == {"binds": True, "outcome": "unreached"}
     assert m.order is None
     assert "assembly order: not looked for, as not every pair was measured" in m.unchecked
@@ -2342,6 +2351,17 @@ def _block_in_a_cup_under_a_lid():
     return [block, cup, lid]
 
 
+def _block_in_a_cup_before_a_frame():
+    """The block, cup and lid, and a frame the block passes through once the cup is out.
+
+    The frame stands across the block's path along x, so its box is in the way
+    of every round that rules the block along x, where the lid's is in none.
+    """
+    inner, wall = 6.0, 3.0
+    frame = Pos(16, 0, wall / 2) * (Box(4, 20, 20) - Box(4, inner + 1, inner + 1))
+    return [*_block_in_a_cup_under_a_lid(), frame]
+
+
 def _counting_sweeps(monkeypatch):
     import cadless.assembly_measure as module
 
@@ -2372,9 +2392,10 @@ def test_a_search_builds_each_part_s_sweep_along_a_heading_once(monkeypatch):
 
     monkeypatch.setattr(module._Scene, "swept", asking)
     order, trapped, unchecked, _ = module._disassembly_order(
-        _block_in_a_cup_under_a_lid(), module._Budget(10**6, 600.0)
+        _block_in_a_cup_before_a_frame(), module._Budget(10**6, 600.0)
     )
-    assert (order, trapped, unchecked) == ([2, 0, 1], [], [])
+    assert (trapped, unchecked) == ([], [])
+    assert order[-2:] == [0, 1]
     assert len(asked) > len(set(asked))
     headings = [entry[:4] for entry in built]
     assert len(headings) == len(set(headings))
@@ -2444,3 +2465,229 @@ def test_a_full_store_still_keeps_the_longer_of_a_sweep_it_holds(monkeypatch):
     for length in (20.0, 30.0, 25.0):
         scene.swept(0, up, length, budget)
     assert [entry[4] for entry in built] == [20.0, 30.0]
+
+
+# --- what the boxes rule out along a heading ---------------------------------
+
+
+def test_a_part_off_the_side_of_a_heading_is_ruled_free_without_a_sweep(monkeypatch):
+    # The two blocks' spheres meet, so a sphere alone keeps the other block in
+    # the way of a slide along y; their boxes stand side by side and never meet.
+    built = _counting_sweeps(monkeypatch)
+    assert _rule(_mated_pair(), 0, (0, 1, 0)) == FREE
+    assert built == []
+
+
+def test_a_part_behind_the_moving_one_is_ruled_free_without_a_sweep(monkeypatch):
+    built = _counting_sweeps(monkeypatch)
+    assert _rule(_mated_pair(), 0, (-1, 0, 0)) == FREE
+    assert built == []
+
+
+def test_a_pin_beside_a_bored_block_spends_no_probe_on_the_bore(monkeypatch):
+    # Both have axes along z, and their spheres meet; the block's bore is
+    # nowhere near the pin's path, which the boxes alone show.
+    import cadless.assembly_measure as module
+
+    asked = []
+    real = module._one_inside_the_other
+
+    def recorded(*args):
+        asked.append(args[2:4])
+        return real(*args)
+
+    monkeypatch.setattr(module, "_one_inside_the_other", recorded)
+    block = Box(30, 30, 20) - Cylinder(5 + PIN_CLEARANCE, 22)
+    pin = Pos(25, 0, 0) * Cylinder(5, 40)
+    assert _rule([pin, block], 0, (0, 0, 1)) == FREE
+    assert asked == []
+
+
+def test_a_row_of_close_parts_is_ruled_without_a_sweep_or_asking_what_it_shares(
+    monkeypatch, pair_probes
+):
+    # Each part comes off the end of the row, along -x, once the one past it has
+    # been seen in the way along +x: in the way through its middle, so no sweep is
+    # needed to show it, and nothing stands in the way along -x. Neighbours 0.2 mm
+    # apart have boxes that do not meet, so what each pair shares is known
+    # without asking.
+    built = _counting_sweeps(monkeypatch)
+    row = [Pos(10.2 * index, 0, 0) * Box(10, 10, 10) for index in range(100)]
+    m = measure_assembly(row, time_budget=600.0)
+    assert m.unchecked == []
+    assert m.order == list(range(99, -1, -1))
+    assert built == []
+    assert pair_probes == {"shared": 0, "distance": 99}
+
+
+def _meet_exactly(moving, other, heading) -> bool:
+    """Whether the moving box meets the other at some distance on: per axis, the
+    distances where the two overlap along it, all taken together."""
+    start, stop = 0.0, math.inf
+    for axis, lean in enumerate(heading):
+        low, high = other[axis] - moving[axis + 3], other[axis + 3] - moving[axis]
+        if lean == 0.0:
+            if low > 0.0 or high < 0.0:
+                return False
+            continue
+        first, last = sorted((low / lean, high / lean))
+        start, stop = max(start, first), min(stop, last)
+    return start <= stop
+
+
+def test_two_boxes_are_said_never_to_meet_exactly_where_they_never_do():
+    import random
+
+    import cadless.assembly_measure as module
+
+    rng = random.Random(346)
+    headings = [(1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)]
+    for _ in range(40):
+        x, y, z = (rng.uniform(-1.0, 1.0) for _ in range(3))
+        size = math.sqrt(x * x + y * y + z * z)
+        headings.append((x / size, y / size, z / size))
+        headings.append((x / math.hypot(x, y), y / math.hypot(x, y), 0.0))
+
+    def box():
+        low = [rng.uniform(-30.0, 30.0) for _ in range(3)]
+        return (*low, *(value + rng.uniform(0.5, 20.0) for value in low))
+
+    seen = {True: 0, False: 0}
+    for _ in range(4000):
+        moving, other, heading = box(), box(), rng.choice(headings)
+        expected = _meet_exactly(moving, other, heading)
+        assert module._box_can_meet(moving, other, heading) == expected, (moving, other, heading)
+        seen[expected] += 1
+    assert min(seen.values()) > 200
+
+
+def test_the_walk_asks_nothing_of_two_parts_where_they_stand_that_the_pairs_asked(monkeypatch):
+    # Touching blocks that cannot be swept are walked from the contact along
+    # every heading tried; where they stand, the kernel was asked once already.
+    import cadless.assembly_measure as module
+
+    pair = [_as_nurbs(part) for part in _touching_pair()]
+    standing = [part.bounding_box().center() for part in pair]
+    asked = {"shared": 0, "distance": 0}
+
+    def counting(name, real):
+        def probe(first, second):
+            # The part asked about, moved by nothing or not moved at all.
+            if any((first.bounding_box().center() - at).length < 1e-9 for at in standing):
+                asked[name] += 1
+            return real(first, second)
+
+        return probe
+
+    monkeypatch.setattr(module, "_shared_volume", counting("shared", module._shared_volume))
+    monkeypatch.setattr(module, "_distance", counting("distance", module._distance))
+    m = measure_assembly(pair, time_budget=600.0)
+    assert any("touch where the check cannot follow" in reason for reason in m.unchecked)
+    assert asked == {"shared": 1, "distance": 1}
+
+
+def test_a_part_run_into_through_its_middle_is_ruled_blocking_without_a_sweep(monkeypatch):
+    built = _counting_sweeps(monkeypatch)
+    assert _rule(_mated_pair(), 0, (1, 0, 0)) == BLOCKED
+    assert built == []
+
+
+@pytest.mark.parametrize(
+    ("depth", "shown"), [(0.011, True), (0.009, False)], ids=["deep enough", "too shallow"]
+)
+def test_a_clash_is_shown_on_the_line_only_as_deep_inside_as_the_margin(monkeypatch, depth, shown):
+    import cadless.assembly_measure as module
+
+    monkeypatch.setattr(module, "_depth", lambda solid, point: depth)
+    parts = _mated_pair()
+    scene, budget = module._Scene(parts), module._Budget(10**6, 600.0)
+    spheres = module._spheres(scene, budget)
+    assert scene.meets_on_the_line(0, 1, (1.0, 0.0, 0.0), spheres, budget) is shown
+
+
+def test_a_part_whose_middle_is_hollow_is_swept_rather_than_shown_in_the_way(monkeypatch):
+    # The frame's middle is the hole the block passes through: nothing is shown
+    # on the line, and the sweep finds the path clear.
+    built = _counting_sweeps(monkeypatch)
+    inner, wall = 6.0, 3.0
+    block = Pos(0, 0, wall / 2) * Box(inner, inner, inner)
+    frame = Pos(16, 0, wall / 2) * (Box(4, 20, 20) - Box(4, inner + 1, inner + 1))
+    assert _rule([block, frame], 0, (1, 0, 0)) == FREE
+    assert len(built) == 1
+
+
+def test_a_point_is_as_deep_inside_a_solid_as_its_nearest_surface_and_no_deeper():
+    import cadless.assembly_measure as module
+
+    hollow = (Box(30, 30, 30) - Box(10, 10, 10)).solid().wrapped
+    assert module._depth(hollow, (10.0, 0.0, 0.0)) == pytest.approx(5.0)
+    assert module._depth(hollow, (8.0, 0.0, 0.0)) == pytest.approx(3.0)
+    assert module._depth(hollow, (0.0, 0.0, 0.0)) == 0.0
+    assert module._depth(hollow, (40.0, 0.0, 0.0)) == 0.0
+
+
+# --- a hint that does not hold costs time, never a verdict -------------------
+
+
+def _cups_plugs_and_lids(modules=3):
+    """Cups, each with a plug in it and a lid over it, side by side."""
+    parts = []
+    for module in range(modules):
+        x = 30 * module
+        cup = Pos(x, 0, 0) * (Box(20, 20, 20) - Pos(0, 0, 2) * Box(12, 12, 20))
+        parts += [cup, Pos(x, 0, 2) * Box(10, 10, 10), Pos(x, 0, 11.5) * Box(22, 22, 3)]
+    return parts
+
+
+def _verdict(m):
+    return m.order, m.trapped, m.unchecked, m.releases
+
+
+@pytest.mark.parametrize("probes", [78, 84, 90])
+def test_a_hint_in_the_wrong_order_leaves_the_search_its_whole_budget(probes):
+    # Each lid placed before its plug: the hint fails at the first plug, and
+    # what trying it spent once left the search short of an order it finds.
+    parts = _cups_plugs_and_lids()
+    lid_first = [
+        index for module in range(3) for index in (3 * module, 3 * module + 2, 3 * module + 1)
+    ]
+    searched = measure_assembly(parts, probe_budget=probes, time_budget=600.0)
+    hinted = measure_assembly(
+        parts, probe_budget=probes, time_budget=600.0, order=lid_first, binds=False
+    )
+    assert searched.order is not None
+    assert hinted.declared["outcome"] != "confirmed"
+    assert _verdict(hinted) == _verdict(searched)
+
+
+def test_a_hint_with_a_stale_heading_leaves_the_search_its_whole_budget():
+    # The order the search finds, with the last part's heading turned round.
+    row = [Rot(0, 0, 30) * Pos(10.2 * index, 0, 0) * Box(10, 10, 10) for index in range(40)]
+    found = measure_assembly(row, time_budget=600.0)
+    stale = [list(heading) for heading in found.releases]
+    last = found.order[-1]
+    stale[last] = [-value for value in stale[last]] if stale[last] else [1.0, 0.0, 0.0]
+    searched = measure_assembly(row, probe_budget=195, time_budget=600.0)
+    hinted = measure_assembly(
+        row, probe_budget=195, time_budget=600.0, order=found.order, releases=stale, binds=False
+    )
+    assert searched.order is not None
+    assert hinted.declared["outcome"] != "confirmed"
+    assert _verdict(hinted) == _verdict(searched)
+
+
+def test_free_form_parts_touching_along_the_face_the_heading_slides_over_are_ruled_blocking():
+    # The block rests on the plate and slides along it into the plate's raised
+    # end. Touching at rest, a walk cannot follow the free-form faces and once
+    # left the heading undecided; the middles meeting on the line rule it.
+    low = (Align.MIN,) * 3
+    block = _as_nurbs(Box(10, 10, 10, align=low))
+    plate = _as_nurbs(
+        Pos(0, 0, -5) * Box(40, 10, 5, align=low) + Pos(15, 0, 0) * Box(25, 10, 10, align=low)
+    )
+    assert _rule([block, plate], 0, (1, 0, 0)) == BLOCKED
+    m = measure_assembly(
+        [block, plate], time_budget=600.0, order=[1, 0], releases=[[1, 0, 0], []], binds=True
+    )
+    assert m.declared["outcome"] == "blocked"
+    assert m.declared["blockers"] == [1]
