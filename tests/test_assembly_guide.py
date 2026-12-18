@@ -946,10 +946,10 @@ def test_a_guide_past_its_bound_builds_no_frame(monkeypatch):
     assert built == []
 
 
-def _paint_by_the_triangle(monkeypatch, per_frame: float = 0.0) -> list[float]:
-    """A CPU clock that runs ``per_frame`` seconds for each frame painted and a
-    second for each triangle in it, and stands still otherwise; returned as the
-    one reading."""
+def _paint_by_the_triangle(monkeypatch, per_frame: float = 0.0, fill=None) -> list[float]:
+    """A CPU clock that runs ``per_frame`` seconds for each frame painted, a
+    second for each triangle in it, and ``fill(triangles)`` more for the area it
+    covers, and stands still otherwise; returned as the one reading."""
     from cadless import assembly_guide
     from cadless.catalog import thumbnail
 
@@ -957,7 +957,7 @@ def _paint_by_the_triangle(monkeypatch, per_frame: float = 0.0) -> list[float]:
     monkeypatch.setattr(thumbnail.time, "thread_time", lambda: now[0])
 
     def paint(tris, _size, *, deadline=None, **_kwargs):
-        now[0] += per_frame + len(tris)
+        now[0] += per_frame + len(tris) + (fill(len(tris)) if fill else 0.0)
         if deadline is not None and now[0] > deadline:
             raise DrawingTooLarge("drawing stopped part-way through a frame, past its time")
         return b"png"
@@ -1015,34 +1015,56 @@ def test_a_guide_near_its_time_is_left_to_the_clock_rather_than_stopped(monkeypa
     assert now[0] == 120.0
 
 
-def test_a_guide_whose_steps_would_run_past_its_time_draws_its_exploded_view(monkeypatch, caplog):
-    """Two frames, 36 s, say the six left cost 396 s where 264 are left: the
-    steps stop there, before spending the time, and the exploded view -- the
-    whole model's 96 triangles, fitted and painted -- is drawn in what is left.
-    A guide of many parts near the bound spent its whole time on step frames and
-    showed nothing."""
-    now = _paint_by_the_triangle(monkeypatch)
+def test_a_guide_whose_second_part_is_large_and_coarse_still_draws_every_step(monkeypatch):
+    """A 12-triangle wall standing over a 12-triangle plate covers much of the
+    frame, and painting that area costs what thousands of small triangles do:
+    read as a cost per triangle, the next frames of dense parts looked many
+    times too slow, and a guide that fitted its time drew nothing. Frames of
+    12, 24, 144 and 264 triangles, the wall's 200 s in every frame it is in:
+    1,044 s in all."""
+    now = _paint_by_the_triangle(monkeypatch, fill=lambda count: 200.0 if count >= 24 else 0.0)
+    plate, wall = _cube(), _cube((0.0, 0.0, 20.0))
+    dense = [np.concatenate([_cube((0.0, 0.0, 40.0 * (i + 1)))] * 10) for i in range(2)]
+
+    frames = guide_frames(
+        [plate, wall, *dense],
+        [0, 1, 2, 3],
+        [[]] + [[0.0, 0.0, 1.0]] * 3,
+        size=64,
+        most_seconds=1044.0,
+    )
+
+    assert [name for name, _ in frames] == ["step1", "step2", "step3", "step4"]
+    assert now[0] == 1044.0
+
+
+def test_a_guide_whose_steps_cannot_fit_draws_its_exploded_view(monkeypatch, caplog):
+    """A frame costs 100 s and more, so the seven left after the first cost at
+    least 784 s where 388 are left: the steps stop there, before spending the
+    time, and the exploded view is drawn in what is left. A guide of many parts
+    near the bound spent its whole time on step frames and showed nothing."""
+    now = _paint_by_the_triangle(monkeypatch, per_frame=100.0)
     meshes, order, releases = _eight_in_steps()
 
     with caplog.at_level("WARNING", logger="cadless.assembly_guide"):
-        frames = guide_frames(meshes, order, releases, size=64, most_seconds=300.0)
+        frames = guide_frames(meshes, order, releases, size=64, most_seconds=500.0)
 
     assert [name for name, _ in frames] == ["exploded"]
-    assert now[0] == 36.0 + 96.0
+    assert now[0] == 112.0 + 196.0
     (line,) = caplog.records
-    assert "past its time" in line.getMessage() and line.exc_info is None
+    assert "cannot fit" in line.getMessage() and line.exc_info is None
 
 
-def test_a_guide_with_no_time_for_its_exploded_view_draws_nothing_more(monkeypatch):
-    """36 s spent and twice 96 to fit and paint the exploded view, where 164 are
-    left: raised then, rather than spent on a frame that cannot be finished."""
-    now = _paint_by_the_triangle(monkeypatch)
+def test_a_guide_out_of_time_for_its_exploded_view_draws_nothing_more(monkeypatch):
+    """Stopped at 112 s of 250, the exploded view is tried on the clock and runs
+    past it at 308: nothing is drawn, as when the steps ran out."""
+    now = _paint_by_the_triangle(monkeypatch, per_frame=100.0)
     meshes, order, releases = _eight_in_steps()
 
     with pytest.raises(DrawingTooLarge, match="past its time"):
-        guide_frames(meshes, order, releases, size=64, most_seconds=200.0)
+        guide_frames(meshes, order, releases, size=64, most_seconds=250.0)
 
-    assert now[0] == 36.0
+    assert now[0] == 308.0
 
 
 def _sphere(triangles: int, centre, radius: float) -> np.ndarray:
@@ -1082,6 +1104,39 @@ def test_a_plate_and_three_spheres_draw_every_step_on_the_real_clock():
 
     assert sum(len(mesh) for mesh in meshes) == 8676
     assert [name for name, _ in frames] == ["step1", "step2", "step3", "step4"]
+
+
+def test_a_plate_a_wall_and_fourteen_spheres_draw_every_step_in_a_process_that_has_drawn():
+    """A 12-triangle plate, a 12-triangle wall over it, then fourteen spheres
+    of 5,832, drawn at the bounds the pipeline draws a guide at, by a process
+    that has drawn a guide before as the API's has: an estimate read off the
+    two coarse frames stopped the steps and drew nothing."""
+    from cadless.catalog import thumbnail
+
+    for _ in range(2):
+        guide_frames(
+            [_cube((0.0, 0.0, 10.0 * i), side=5.0) for i in range(4)],
+            [0, 1, 2, 3],
+            [[]] + [[0.0, 0.0, 1.0]] * 3,
+        )
+    plate = _block((-40.0, -40.0, -2.0), (40.0, 40.0, 0.0))
+    wall = _block((-40.0, 36.0, 0.0), (40.0, 40.0, 70.0))
+    spheres = [
+        _sphere(6000, (((i % 4) - 1.5) * 14.0, ((i // 4) - 1.5) * 10.0, 6.0), 3.0)
+        for i in range(14)
+    ]
+    meshes = [plate, wall, *spheres]
+
+    frames = guide_frames(
+        meshes,
+        list(range(16)),
+        [[]] + [[0.0, 0.0, 1.0]] * 15,
+        most_drawn=thumbnail.DRAWN_MOST_TRIANGLES,
+        most_seconds=thumbnail.DRAWN_MOST_SECONDS,
+    )
+
+    assert sum(len(mesh) for mesh in meshes) == 81672
+    assert [name for name, _ in frames] == [f"step{i + 1}" for i in range(16)]
 
 
 def test_a_guide_of_parts_with_no_finite_size_draws_nothing():
