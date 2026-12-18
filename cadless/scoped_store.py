@@ -373,10 +373,15 @@ class ScopedStore:
         return await self._store.query_kb_by_vector(embedding, top_k, owner=self._owner)
 
     async def find_items(
-        self, *, interface: InterfaceQuery, text: str | None, limit: int
+        self,
+        *,
+        interface: InterfaceQuery,
+        text: str | None,
+        limit: int,
+        after: str | None = None,
     ) -> ItemsFound:
         return await self._store.find_items(
-            interface=interface, text=text, limit=limit, owner=self._owner
+            interface=interface, text=text, limit=limit, after=after, owner=self._owner
         )
 
 

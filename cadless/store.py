@@ -2912,6 +2912,7 @@ class Store:
         interface: InterfaceQuery,
         text: str | None,
         limit: int,
+        after: str | None = None,
         owner: Owner = UNSCOPED,
     ) -> ItemsFound:
         """The nodes ``owner`` can read that meet ``interface`` and mention ``text``.
@@ -2923,64 +2924,71 @@ class Store:
         hold one node, and neither learns the other's project from it. A node no
         readable version holds is never an answer.
 
-        Nodes are read in key order a batch at a time, and each batch is parsed
-        and matched off the event loop. The search stops once it has one answer
-        more than ``limit``, which is how ``more`` is known, or once it has
-        examined :data:`~cadless.find_item.MOST_NODES_SCANNED` nodes, when
-        ``more`` says that some went unexamined; either way what one request
-        costs is bounded.
+        Nodes with an interface are walked in key order from past ``after``,
+        along the node table's key, a batch at a time; only then are the
+        readable holders of that batch's keys read, by key, and the batch parsed
+        and matched off the event loop. The walk stops once it has one answer
+        more than ``limit``, or once it has examined
+        :data:`~cadless.find_item.MOST_NODES_SCANNED` nodes with an interface,
+        so the interfaces one request parses, and the holders it reads, are
+        bounded by that budget; a node with no interface is passed over on the
+        key's index and never read further. Where it stops short of the end,
+        ``more`` says so and ``after`` is the key to go on from: the last
+        answer's, or the last node examined. A search that reached the end
+        answers ``after`` as ``None``.
         """
         pred, owner_params = _owner_sql(owner, "p.owner")
         found: list[FoundItem] = []
         scanned = 0
-        batch: list[Candidate] = []
-        rows: list[aiosqlite.Row] = []
-
-        def candidate() -> Candidate:
-            first = rows[0]
-            return Candidate(
-                first["key"],
-                first["kind"],
-                first["interface_json"],
-                tuple(
-                    ItemSource(r["project_id"], r["name"], r["catalog_item_id"], r["version_id"])
-                    for r in rows
-                ),
-            )
-
-        async def settle() -> None:
-            found.extend(await asyncio.to_thread(answers, list(batch), interface, text))
-            batch.clear()
-
+        last = after or ""
         async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT n.key, n.kind, n.interface_json, p.id AS project_id, p.name,"
-                " p.catalog_item_id, MAX(v.id) AS version_id"
-                " FROM nodes n JOIN node_owners o ON o.key = n.key"
-                # The id read out of the holder finds the version by its key; the
-                # holder compared whole keeps any other holder from matching.
-                " JOIN script_versions v ON v.id = CAST(substr(o.owner, ?) AS INTEGER)"
-                " AND o.owner = ? || v.id"
-                " JOIN projects p ON p.id = v.project_id"
-                f" WHERE n.interface_json IS NOT NULL AND {pred}"
-                " GROUP BY n.key, p.id ORDER BY n.key",
-                (len(_VERSION_HOLDER) + 1, _VERSION_HOLDER, *owner_params),
-            )
-            async for row in cursor:
-                if rows and row["key"] != rows[0]["key"]:
-                    batch.append(candidate())
-                    rows = []
-                    if len(batch) >= _FIND_BATCH or scanned + len(batch) >= MOST_NODES_SCANNED:
-                        scanned += len(batch)
-                        await settle()
-                        # Either way the node of this row is left unexamined.
-                        if len(found) > limit or scanned >= MOST_NODES_SCANNED:
-                            return ItemsFound(tuple(found[:limit]), more=True)
-                rows.append(row)
-        if rows:
-            batch.append(candidate())
-        await settle()
-        return ItemsFound(tuple(found[:limit]), more=len(found) > limit)
+            while scanned < MOST_NODES_SCANNED:
+                nodes = await (
+                    await db.execute(
+                        "SELECT key, kind, interface_json FROM nodes"
+                        " WHERE interface_json IS NOT NULL AND key > ? ORDER BY key LIMIT ?",
+                        (last, min(_FIND_BATCH, MOST_NODES_SCANNED - scanned)),
+                    )
+                ).fetchall()
+                if not nodes:
+                    break
+                keys = [node["key"] for node in nodes]
+                holders = await (
+                    await db.execute(
+                        "SELECT o.key, p.id AS project_id, p.name, p.catalog_item_id,"
+                        " MAX(v.id) AS version_id"
+                        " FROM node_owners o"
+                        # The id read out of the holder finds the version by its
+                        # key; the holder compared whole keeps any other holder
+                        # from matching.
+                        " JOIN script_versions v ON v.id = CAST(substr(o.owner, ?) AS INTEGER)"
+                        " AND o.owner = ? || v.id"
+                        " JOIN projects p ON p.id = v.project_id"
+                        f" WHERE o.key IN ({','.join('?' * len(keys))}) AND {pred}"
+                        " GROUP BY o.key, p.id",
+                        (len(_VERSION_HOLDER) + 1, _VERSION_HOLDER, *keys, *owner_params),
+                    )
+                ).fetchall()
+                sources: dict[str, list[ItemSource]] = {}
+                for r in holders:
+                    sources.setdefault(r["key"], []).append(
+                        ItemSource(
+                            r["project_id"], r["name"], r["catalog_item_id"], r["version_id"]
+                        )
+                    )
+                batch = [
+                    Candidate(n["key"], n["kind"], n["interface_json"], tuple(sources[n["key"]]))
+                    for n in nodes
+                    if n["key"] in sources
+                ]
+                found.extend(await asyncio.to_thread(answers, batch, interface, text))
+                scanned += len(nodes)
+                last = keys[-1]
+                if len(found) > limit:
+                    return ItemsFound(tuple(found[:limit]), more=True, after=found[limit - 1].key)
+            else:
+                return ItemsFound(tuple(found), more=True, after=last)
+        return ItemsFound(tuple(found), more=False, after=None)
 
     async def node_holders(self, key: str) -> list[str]:
         async with self._connect() as db:
