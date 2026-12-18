@@ -58,11 +58,14 @@ MOST_DRAWN = 4096
 #: coarse mesh is one shape's handful; past this a file is no mesh the store
 #: wrote, and walking it would cost as much as one far larger drawing.
 MOST_NODES = 4096
-#: The most primitives a file may draw over all its uses of its meshes. A coarse
-#: mesh is a shape's faces, a few hundred primitives drawn once; each primitive
-#: of each use is walked and read again, so past this a file costs as much as
-#: one far larger, and is no mesh the store wrote.
-MOST_PRIMITIVE_USES = 16384
+#: The most primitives a file may draw over all its uses of its meshes. The
+#: kernel's writer gives each face of a shape a primitive, and a coarse mesh is
+#: drawn once, so a stored leaf's coarsest mesh holds as many as the shape has
+#: faces: a few hundred for most parts. Each primitive of each use is walked,
+#: and its bounds read, on every scene request that boxes the leaf, so a file
+#: past this costs every reader for a stand-in box: it gets none, and no merge
+#: draws it, rather than slowing every scene that holds it.
+MOST_PRIMITIVE_USES = 512
 #: Largest magnitude a number in a file is read as: far past any length a build
 #: places, and small enough that no product of two overflows a double.
 _FARTHEST = 1e150
@@ -346,8 +349,8 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
 
     A node met twice -- a cycle, or a node shared, which glTF forbids -- is
     refused, so a file cannot hold the walk. So, before anything is walked, is
-    a file of more than :data:`MOST_NODES` nodes, or a scene or node listing
-    more than that many; and as it is walked, a file drawing more than
+    a file of more than :data:`MOST_NODES` nodes; as each list is met, lists
+    naming more than that many altogether; and as it is walked, a file drawing more than
     :data:`MOST_DRAWN` uses, or more than :data:`MOST_PRIMITIVE_USES`
     primitives over all of them, since each use of a mesh is each of its
     primitives again.
@@ -359,7 +362,8 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
     drawn: list[tuple[np.ndarray, dict]] = []
     seen: set[int] = set()
     uses = 0
-    ahead = [(at, np.eye(4)) for at in reversed(_listed(scene, "nodes"))]
+    listed = _Listed()
+    ahead = [(at, np.eye(4)) for at in reversed(listed(scene, "nodes"))]
     while ahead:
         at, parent = ahead.pop()
         node = _item(nodes, at, "node")
@@ -375,16 +379,28 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
             if uses > MOST_PRIMITIVE_USES:
                 raise ValueError(f"a glTF draws more than {MOST_PRIMITIVE_USES} primitives")
             drawn.append((world, mesh))
-        ahead.extend((child, world) for child in reversed(_listed(node, "children")))
+        ahead.extend((child, world) for child in reversed(listed(node, "children")))
     return drawn
 
 
-def _listed(holder: dict, name: str) -> list:
-    """``holder[name]``, a list of node indices no longer than a file's nodes may be."""
-    found = _list(holder, name)
-    if len(found) > MOST_NODES:
-        raise ValueError(f"a glTF's {name} lists more than {MOST_NODES} nodes")
-    return found
+class _Listed:
+    """The node lists of one walk, refused once they list more than a file's nodes.
+
+    Counted over the scene's list and every node's ``children`` together: in a
+    tree each node is listed once, so a valid file lists fewer than it holds,
+    and a file listing more -- an index again and again, over many nodes --
+    would have the walk queue far more than it can visit.
+    """
+
+    def __init__(self) -> None:
+        self.total = 0
+
+    def __call__(self, holder: dict, name: str) -> list:
+        found = _list(holder, name)
+        self.total += len(found)
+        if self.total > MOST_NODES:
+            raise ValueError(f"a glTF's node lists name more than {MOST_NODES} nodes")
+        return found
 
 
 def _local(node: dict) -> np.ndarray:

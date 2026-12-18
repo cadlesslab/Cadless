@@ -688,5 +688,25 @@ def test_a_node_list_longer_than_a_file_s_nodes_is_refused_before_it_is_walked(w
     else:
         document["nodes"][0]["children"] = [1] * repeated
 
-    with pytest.raises(ValueError, match="lists more than"):
+    with pytest.raises(ValueError, match="node lists name more than"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+def test_node_lists_naming_more_than_a_file_s_nodes_altogether_are_refused():
+    document, binary = _triangle_document(2.0)
+    # Each list well within a file's nodes; together, far past them. Walked
+    # depth first, every list would be queued before any repeat was met.
+    chain = 4
+    document["nodes"] = [{"children": [at + 1] * 2000} for at in range(chain)] + [{"mesh": 0}]
+
+    with pytest.raises(ValueError, match="node lists name more than"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+def test_a_coarse_mesh_of_more_primitives_than_a_part_s_faces_is_refused():
+    document, binary = _triangle_document(2.0)
+    primitive = document["meshes"][0]["primitives"][0]
+    document["meshes"][0]["primitives"] = [primitive] * 600  # drawn once
+
+    with pytest.raises(ValueError, match="primitives"):
         scene_mesh.bounds(_glb(document, binary))
