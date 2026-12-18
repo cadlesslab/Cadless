@@ -57,19 +57,21 @@ Defense in depth, three layers, each catching what the previous one cannot:
    no core, and the measurement fails. On Linux a holder (`cadless/_held.py`)
    sets these limits before it starts the child, and stops whatever the child
    starts. A closure's leaves the store lacks run side by side, one child a
-   leaf, on the worker: each holds itself, once its kernel is loaded, to a
-   data limit it cannot raise, its slot's share of the worker's memory
-   (private memory only: a shared mapping or memory file is held by the
-   cgroup alone); makes itself undumpable before anything else, so no other
-   process of its user can open its descriptors or memory through `/proc`;
-   reads its recipe from a memory file sealed before it starts; and sends its
-   solid back in a memory file it seals, on a socket where only what the
-   process its holder names sent is taken. A sibling that got past layer 1
-   can therefore name nothing another leaf is built from or leaves. Between a
-   leaf's start and its making itself undumpable another process of its user
-   could trace it, which the kernel refuses where its Yama `ptrace_scope` is
-   1 or more; elsewhere, and where no holder runs, leaves are built one at a
-   time.
+   leaf, on the worker. Each, before its interpreter loads anything, makes
+   itself the first the OOM killer ends and undumpable, so no other process of
+   its user can open its descriptors or memory through `/proc` past that
+   moment; holds itself, once its kernel is loaded and where it shares the
+   worker with other leaves, to a data limit it cannot raise, its slot's share
+   of the worker's memory (private memory only: a shared mapping or memory
+   file is held by the cgroup alone); reads its recipe from a memory file
+   sealed before it starts; and sends its result and its solid, the solid in a
+   memory file it seals, on a socket where only what the process its holder
+   names sent is taken. Its stdout says nothing its parent believes. A sibling
+   that got past layer 1 can therefore change nothing another leaf is built
+   from, leaves or reports; it can still end or stall one, which fails that
+   leaf. Before a leaf is undumpable another process of its user could trace
+   it, which the kernel refuses where its Yama `ptrace_scope` is 1 or more;
+   elsewhere, and where no holder runs, leaves are built one at a time.
 3. **Container** — in the compose stack the worker runs with no egress (an
    internal-only network), a read-only filesystem with tmpfs `/tmp`, cgroup
    memory/CPU/pid limits, and a non-root user. The cgroup is where the real

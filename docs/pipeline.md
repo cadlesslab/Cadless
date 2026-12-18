@@ -273,14 +273,18 @@ processes and memory for -- each slot `worker_leaf_memory_bytes`, the largest
 file a build may write, and its holder -- each handed over as a slot comes free.
 They are built one at a time where no holder runs the child (off Linux), where
 the cgroup's memory cap cannot be read, and where the kernel lets a process
-trace another of its user (Yama `ptrace_scope` 0 or absent). Each leaf's child
-makes itself undumpable first, reads its recipe from a sealed memory file,
-holds itself, once its kernel is loaded, to its slot's share of private memory
-(never less than `worker_leaf_memory_bytes`; that alone where the cap is
-`max`), and sends its solid back sealed on a socket whose messages carry their
-sender's credentials: no leaf can name what another is built from or leaves.
-Off Linux the leaf runs as a build does, with no share, its solid a file read
-once it is settled. Each child runs on what is left of the closure's clock when
+trace another of its user (Yama `ptrace_scope` 0 or absent). The room is the
+cgroup's memory cap, or the host's available memory where the cap is `max`.
+Each leaf's child makes itself the OOM killer's first choice and undumpable
+before its interpreter loads anything, reads its recipe from a sealed memory
+file, holds itself, once its kernel is loaded, to its slot's share of private
+memory (never less than `worker_leaf_memory_bytes`), and sends its result and
+its solid, sealed, on a socket whose messages carry their sender's
+credentials: no leaf can change what another is built from, leaves or reports,
+though it can still end or stall one. A leaf built alone holds itself to the
+whole room less its holder's, or to nothing of its own where the cap is no
+number, as before. Off Linux the leaf runs as a build does, with no share, its
+solid a file read once it is settled. Each child runs on what is left of the closure's clock when
 its turn comes; a leaf that fails, runs out of time or memory, or is killed is
 named alone and the others are still built and stored. The build's stop of
 everything it started runs only while no leaf's child does.

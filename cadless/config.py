@@ -256,12 +256,17 @@ class Settings(BaseSettings):
     # costs most, and that goes by the solid's surface, not its bytes: a solid
     # whose mesh needs more than this is not written here.
     worker_measure_memory_bytes: int = 512 * 1024 * 1024
-    # The memory one leaf of a closure may hold in all while the worker builds
-    # it, the kernel it loads included: its child holds itself to this, less
-    # what the loaded kernel holds already, so a leaf past it fails alone. The
-    # worker builds a closure's leaves side by side, no more at once than it
-    # has processors, nor than its cgroup's memory cap has room for leaves of
-    # this size; one at a time where the cap has room for one or none.
+    # The least private memory one leaf of a closure may hold in all while the
+    # worker builds it beside others, the kernel it loads included: each such
+    # leaf's share is its slot's room, never less than this, and a leaf past
+    # its share fails alone. The worker builds leaves side by side on Linux, no
+    # more at once than its cgroup (version 2) has processors, room under its
+    # cap on processes, and memory for slots of this size with the largest file
+    # a build may write and a holder -- the host's available memory where the
+    # cap is "max" -- and only where the kernel refuses one process tracing
+    # another of its user. Else, and where the memory cannot be read, one at a
+    # time; a leaf built alone holds itself to the whole room less its holder's,
+    # or to nothing of its own where the cap is no number.
     worker_leaf_memory_bytes: int = Field(1024 * 1024 * 1024, gt=0)
 
     # The least time a stored node no one holds is kept after it was last

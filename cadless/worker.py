@@ -950,7 +950,8 @@ def build_items_locally(
         )
     )
     children = _Children(settle)
-    slots, share = _leaf_plan(config)
+    to_build = [n for n, solid in enumerate(build["solids"]) if solid.get("recipe") is not None]
+    slots, share = _leaf_plan(config, len(to_build))
 
     def leaf(solid: dict) -> tuple[bytes | str, bool]:
         return _build_leaf(
@@ -963,7 +964,6 @@ def build_items_locally(
             share=share,
         )
 
-    to_build = [n for n, solid in enumerate(build["solids"]) if solid.get("recipe") is not None]
     made: dict[int, tuple[bytes | str, bool]] = {}
     if to_build:
         # Each leaf handed over only as a slot comes free: one that raises then
@@ -1062,6 +1062,21 @@ def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]
 #: its file, never read, costs no mesh.
 _LEAF_KIND = ("step",)
 
+#: How a leaf's child starts, before anything is loaded: first the one the OOM
+#: killer ends before the worker or a leaf that holds less, since the memory a
+#: leaf shares is held by the cgroup alone, and that only while it can still
+#: set it; then undumpable, so no other process of its user can open what it
+#: holds for longer than its interpreter takes to start; then the child itself.
+_UNREACHABLE = (
+    "import ctypes\n"
+    "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
+    "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+)
+_LEAF_START = (
+    _UNREACHABLE
+    + "import runpy\nrunpy.run_module('cadless._worker_child', run_name='__main__', alter_sys=True)\n"
+)
+
 
 #: The memory a leaf's slot keeps beside the leaf's own share: its holder's process.
 _HOLDER_BYTES = 64 * 1024 * 1024
@@ -1073,24 +1088,31 @@ _PTRACE_SCOPE = "/proc/sys/kernel/yama/ptrace_scope"
 
 def _leaf_plan(
     config: Settings,
+    wanted: int,
     root: str = "/sys/fs/cgroup",
     own: str = "/proc/self/cgroup",
     ptrace_scope: str = _PTRACE_SCOPE,
-) -> tuple[int, int]:
-    """How many of a closure's leaves the worker builds side by side, and the
-    memory each holds itself to.
+    meminfo: str = "/proc/meminfo",
+) -> tuple[int, int | None]:
+    """How many of the ``wanted`` leaves of a closure the worker builds side by
+    side, and the memory each holds itself to, ``None`` for no limit of its own.
 
     Read from this process's own cgroup, version 2's files; a cgroup of
     version 1 names none of them, and is read as one whose memory cannot be.
     As many as the processors it is given, as many as its cap on processes
     holds of a leaf's (a thread on each processor and a few more), and as many
-    as its memory cap has room for past what it holds already: each slot a
-    leaf's ``worker_leaf_memory_bytes``, the largest file it may write -- a
-    worker's temporary files are as a rule held in memory -- and its holder.
-    With a cap of no number (``max``), the memory is not counted; a cap that
-    cannot be read builds one at a time. At least one. Each leaf's share is its
-    slot's room, never less than ``worker_leaf_memory_bytes``: a leaf built
-    alone keeps whatever the cap has room for.
+    as its memory has room for past what it holds already: each slot a leaf's
+    ``worker_leaf_memory_bytes``, the largest file it may write -- a worker's
+    temporary files are as a rule held in memory -- and its holder. The room is
+    the cgroup's memory cap, or where its cap is ``max``, the memory the host
+    has available. Where neither can be read, one at a time. At least
+    one. Each leaf's share is its slot's room, never less than
+    ``worker_leaf_memory_bytes``.
+
+    A leaf built alone holds itself to no less than it was given before leaves
+    were built side by side: to no limit of its own where there is no cap in
+    numbers -- the cgroup is what holds it, as it holds any build -- and else to
+    the whole room less its holder's.
 
     One at a time where :mod:`cadless._held` does not hold each child, since
     only the settle after each then stops what a leaf left running; and where
@@ -1100,27 +1122,41 @@ def _leaf_plan(
     """
     share = config.worker_leaf_memory_bytes
     if not _HOLDS:
-        return 1, share
+        return 1, None
     where = _own_cgroup(root, own)
     processors = _processors(os.path.join(where, "cpu.max"))
     cap = _cgroup_value(os.path.join(where, "memory.max"))
-    if cap is None:
-        return 1, share
-    slots = processors
+    slots = min(processors, wanted)
     pids = _cgroup_value(os.path.join(where, "pids.max"))
     if isinstance(pids, int):
         held = _cgroup_value(os.path.join(where, "pids.current"))
         free = pids - (held if isinstance(held, int) else 0)
         slots = min(slots, free // (processors + 3))
-    if _traceable(ptrace_scope):
+    if cap is None or _traceable(ptrace_scope):
         slots = 1
-    if cap == "max":
-        return max(1, slots), share
-    used = _cgroup_value(os.path.join(where, "memory.current"))
-    room = cap - (used if isinstance(used, int) else 0)
+    if isinstance(cap, int):
+        used = _cgroup_value(os.path.join(where, "memory.current"))
+        room = cap - (used if isinstance(used, int) else 0)
+    else:
+        room = _available(meminfo) if cap == "max" else None
     beside = config.worker_file_max_bytes + _HOLDER_BYTES
-    slots = max(1, min(slots, room // (share + beside)))
+    # Memory that cannot be told is not taken to be there.
+    slots = 1 if room is None else min(slots, room // (share + beside))
+    if slots <= 1:
+        alone = room - _HOLDER_BYTES if isinstance(cap, int) and room is not None else 0
+        return 1, alone if alone > 0 else None
     return slots, max(share, room // slots - beside)
+
+
+def _available(meminfo: str) -> int | None:
+    """The memory the host has available for new work, or ``None`` where it does not say."""
+    try:
+        with open(meminfo, encoding="ascii") as fh:
+            return next(
+                int(line.split()[1]) * 1024 for line in fh if line.startswith("MemAvailable:")
+            )
+    except (OSError, StopIteration, ValueError, IndexError, UnicodeDecodeError):
+        return None
 
 
 def _own_cgroup(root: str, own: str) -> str:
@@ -1197,6 +1233,10 @@ class _Children:
 #: How many descriptors one message on a leaf's socket is read with at most.
 _MOST_PASSED = 4
 
+#: The most of one message on a leaf's socket read: more than a socket's send
+#: buffer lets one message hold, so a result is read whole or not sent at all.
+_SAID_MOST = 512 * 1024
+
 
 class _LeafChannel:
     """A leaf's recipe and its solid, carried by nothing another process can name.
@@ -1227,6 +1267,7 @@ class _LeafChannel:
             os.close(self.code)
             raise
         self.holder: int | None = None
+        self._read, self._solid, self._result = False, None, None
 
     @property
     def recipe(self) -> str:
@@ -1249,14 +1290,21 @@ class _LeafChannel:
         self.holder = holder
         self._theirs.close()
 
-    def solid(self) -> int | None:
-        """The memory file holding the solid the child sent, or ``None`` where it sent none."""
-        child, ended, taken = None, False, None
+    def read(self) -> None:
+        """Take what the child sent: its result and its solid, each the first it sent
+        between the holder naming it and the holder saying it ended. Read once,
+        after the child's run; everything else sent is dropped."""
+        if self._read:
+            return
+        self._read = True
+        child, ended = None, False
         # Room for a message's descriptors and the credentials of its sender.
-        room = socket.CMSG_SPACE(4 * _MOST_PASSED) + socket.CMSG_SPACE(12)
+        ancillary_room = socket.CMSG_SPACE(4 * _MOST_PASSED) + socket.CMSG_SPACE(12)
         while True:
             try:
-                said, ancillary, _, _ = self.ours.recvmsg(64, room, socket.MSG_DONTWAIT)
+                said, ancillary, flags, _ = self.ours.recvmsg(
+                    _SAID_MOST, ancillary_room, socket.MSG_DONTWAIT
+                )
             except (BlockingIOError, InterruptedError):
                 break
             if not said and not ancillary:
@@ -1273,22 +1321,32 @@ class _LeafChannel:
                 elif said == b"ended":
                     ended = True
             keep = None
-            if (
-                sender is not None
-                and sender == child
-                and not ended
-                and taken is None
-                and said == b"solid"
-                and len(passed) == 1
-            ):
-                keep = taken = passed[0]
+            from_the_child = sender is not None and sender == child and not ended
+            if from_the_child and not flags & socket.MSG_TRUNC:
+                if said == b"solid" and len(passed) == 1 and self._solid is None:
+                    keep = self._solid = passed[0]
+                elif said.startswith(b"result ") and self._result is None:
+                    self._result = said[len(b"result ") :].decode("utf-8", "replace")
             for fd in passed:
                 if fd != keep:
                     os.close(fd)
-        return taken
+
+    def solid(self) -> int | None:
+        """The memory file holding the solid the child sent, or ``None`` where it sent
+        none; the caller closes it."""
+        self.read()
+        held, self._solid = self._solid, None
+        return held
+
+    def result(self) -> dict | None:
+        """The result the child sent, or ``None`` where it sent none that reads."""
+        self.read()
+        return None if self._result is None else _parse_payload(f"{SENTINEL} {self._result}")
 
     def close(self) -> None:
         os.close(self.code)
+        if self._solid is not None:
+            os.close(self._solid)
         self.ours.close()
         self._theirs.close()
 
@@ -1377,7 +1435,10 @@ def _built(
     """:func:`_build_leaf` once the recipe is gated, in the directory ``tmp``."""
     out = os.path.join(tmp, "out")
     os.mkdir(out)
-    channel = _LeafChannel(code) if _HOLDS else None
+    try:
+        channel = _LeafChannel(code) if _HOLDS else None
+    except OSError as refused:
+        return f"its recipe cannot be handed to its child: {refused}", False
     try:
         if channel is None:
             code_file = os.path.join(tmp, "model.py")
@@ -1472,13 +1533,17 @@ def _run_child(
     ``leaf_memory``, the memory a closure's leaf holds itself to in all, is one.
     ``channel`` is a leaf's, which the child and its holder are handed.
 
-    Where a holder runs the child, it sets the child's limits; elsewhere they
-    are set between this process's fork and the child's start, which is safe
-    only with no other thread running, so only there.
+    Where a holder runs the child, it sets the child's limits, so they are not
+    set between this process's fork and the child's start, which Python
+    documents as unsafe while other threads run, and a closure's leaves are run
+    from threads. Off Linux, where there is no holder, they are still set so,
+    as they were before leaves were built from threads; there only one runs at
+    a time.
     """
     memory_limited = memory_limited or leaf_memory is not None
     cpu = _cpu_secs(wall)
-    cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
+    start = ["-c", _LEAF_START] if channel is not None else ["-m", "cadless._worker_child"]
+    cmd = [sys.executable, *start, *args, str(wall)]
     if check is not None:
         # A file rather than an argument: a request grows with the number of
         # parts, and how long one argument may be is the system's to set.
@@ -1533,7 +1598,9 @@ def _run_child(
             ok=False, error="what the build started could not all be held to it and stopped"
         )
 
-    payload = _parse_payload(proc.stdout)
+    # A leaf's result is the one on its socket: its stdout is a pipe another
+    # process could have opened before the leaf was undumpable.
+    payload = channel.result() if channel is not None else _parse_payload(proc.stdout)
     ended = (
         ended_on_signal(proc.returncode, memory_limited=memory_limited)
         if proc.returncode < 0
@@ -1570,7 +1637,7 @@ def _ran(
 
     A leaf's ``channel`` is told the process started, the holder whose messages
     on it are believed. Raises ``subprocess.TimeoutExpired`` past ``timeout``,
-    the process killed.
+    the process killed and its pipes closed unread.
     """
     # The kernel's own C code writes to these pipes too, past Python's
     # encoding, so a byte that is not UTF-8 is replaced rather than raised.
@@ -1596,8 +1663,11 @@ def _ran(
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            # Not drained: whatever the build left holding the pipes would hold
+            # this thread, and the worker's one build, as long as it liked. What
+            # it left is the build's settle's to stop.
             proc.kill()
-            proc.communicate()
+            proc.wait()
             raise
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 

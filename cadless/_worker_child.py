@@ -78,10 +78,25 @@ _GENERATED_FILE = "<generated>"
 
 
 def _emit(payload: dict) -> None:
-    """Write the child's result line where the parent reads it."""
+    """Write the child's result line where the parent reads it.
+
+    A leaf also sends it on its socket, which is where its parent reads it: its
+    stdout is a pipe another process could have opened before the leaf was
+    undumpable, and so says nothing the parent believes.
+    """
     stream = _result_stream if _result_stream is not None else sys.stdout
-    stream.write(f"{SENTINEL} {json.dumps(payload)}\n")
+    line = json.dumps(payload)
+    stream.write(f"{SENTINEL} {line}\n")
     stream.flush()
+    if _solid_socket is not None:
+        import socket  # noqa: PLC0415 - only a leaf needs it
+
+        try:
+            with socket.socket(fileno=os.dup(_solid_socket)) as sock:
+                sock.send(b"result " + line.encode("utf-8"))
+        except OSError as unsent:
+            # The parent then finds no result, and fails the leaf for it.
+            print(f"a leaf's result could not be sent: {unsent}", file=sys.stderr)
 
 
 def _keep_stdout_for_the_result() -> TextIO:
@@ -794,14 +809,15 @@ def _load_kernel() -> None:
     BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
 
 
-def _anonymous_resident() -> int:
-    """The bytes of this process's own memory that are resident: not its files', nor shared.
+def _data_held() -> int:
+    """The bytes of private memory this process maps writable, touched or not: what
+    its data limit counts.
 
     Raises ``OSError`` where they cannot be read.
     """
     try:
         with open("/proc/self/status", encoding="ascii") as fh:
-            return next(int(line.split()[1]) * 1024 for line in fh if line.startswith("RssAnon:"))
+            return next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
     except (OSError, StopIteration, ValueError, IndexError) as unread:
         raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
 
@@ -809,12 +825,12 @@ def _anonymous_resident() -> int:
 def _hold_leaf(share: int) -> None:
     """Hold this process, a closure's leaf, to ``share`` bytes of its own memory in all.
 
-    The kernel is loaded first, and what it holds of its own already comes out
-    of the share; the rest is the data the build may take past it, a limit the
-    leaf cannot raise. Data counts the private memory a process maps writable,
-    touched or not, so the leaf's own memory stays within its share; memory it
-    shares -- a shared mapping, a memory file -- is outside it, and the worker's
-    cgroup is what holds that. A leaf's share is a slot's of the worker's
+    The kernel is loaded first, and the data it holds already comes out of the
+    share; the rest is the data the build may take past it, a limit the leaf
+    cannot raise. Data counts the private memory a process maps writable,
+    touched or not, so the leaf's private memory stays within its share; memory
+    it shares -- a shared mapping, a memory file -- is outside it, and the
+    worker's cgroup is what holds that. A leaf's share is a slot's of the worker's
     memory: so the leaves built side by side stay within the worker's cap, and
     one past its share fails alone rather than the worker's cap ending
     whichever process.
@@ -823,7 +839,7 @@ def _hold_leaf(share: int) -> None:
     where the loaded kernel alone holds the share or more.
     """
     _load_kernel()
-    left = share - _anonymous_resident()
+    left = share - _data_held()
     if left <= 0:
         raise ValueError(f"the kernel alone holds more than a leaf's {share} bytes")
     _limit_memory(left, fixed=True)
@@ -958,10 +974,11 @@ def main(argv: list[str]) -> int:
     leaf_socket = os.environ.get(LEAF_SOLID)
     if leaf_socket is not None:
         # First of all: until it is undumpable, another process of its user can
-        # open what it holds.
+        # open what it holds. Its parent made it so already, before this module
+        # was loaded; made so again here, it is so however it was started.
         try:
-            _undumpable()
             _solid_socket = int(leaf_socket)
+            _undumpable()
         except (OSError, ValueError) as refused:
             _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
             return 1

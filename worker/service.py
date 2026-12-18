@@ -63,8 +63,9 @@ app = FastAPI(title="Cadless Worker", version=cadless.__version__, lifespan=_lif
 #: worker did not have before a build started is that build's to kill, and so
 #: that no other build is running while one's files are written. A closure's
 #: leaves, children of one build running side by side, share it: none of them
-#: can name what another is built from or leaves, and the stop of everything
-#: the build started runs only while none of them is running.
+#: can change what another is built from, leaves or reports, though one can
+#: end or stall another; and the stop of everything the build started runs
+#: only while none of them is running.
 _ONE_BUILD = threading.Lock()
 
 #: Why this worker takes no more builds, once one left something it could not
