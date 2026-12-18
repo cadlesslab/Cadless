@@ -444,6 +444,29 @@ def test_a_missing_leaf_is_built_stored_measured_and_then_read_not_run(
 
 
 @measures
+def test_a_leaf_built_by_a_worker_of_another_release_is_not_stored(
+    worker_up, store, tmp_path, monkeypatch
+):
+    # The worker names this API's toolchain and release when asked, then builds
+    # and replies as another release: no key holds how it carried the leaves.
+    real = worker.engine_release()
+    named = []
+
+    def first_this_release_then_another():
+        named.append(1)
+        return real if len(named) == 1 else "0.0.0+another"
+
+    monkeypatch.setattr(service, "engine_release", first_this_release_then_another)
+
+    result = _build(_TWO_BOXES, worker_up, store, tmp_path)
+
+    assert len(named) == 2  # asked once, at /toolchain, and named once, in the reply
+    [leaf] = result.solids
+    assert leaf["error"].startswith("built, but not stored")
+    assert SolidStore.for_settings(worker_up).entry(leaf["key"]) is None
+
+
+@measures
 def test_a_leaf_a_closure_reads_from_the_store_is_marked_used(
     worker_up, store, tmp_path, monkeypatch
 ):
@@ -611,7 +634,8 @@ _ANOTHER_TREE = FastAPI()
 def _another_toolchain() -> dict:
     # Another build123d on this Python, in the form the key library writes.
     return {
-        "toolchain": ";".join(["build123d=build123d==0.0.1", *toolchain_identity().split(";")[1:]])
+        "toolchain": ";".join(["build123d=build123d==0.0.1", *toolchain_identity().split(";")[1:]]),
+        "release": worker.engine_release(),
     }
 
 
