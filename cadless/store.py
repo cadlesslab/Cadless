@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS node_owners (
     owner TEXT NOT NULL,
     PRIMARY KEY (key, owner)
 );
+CREATE INDEX IF NOT EXISTS idx_node_owners_owner ON node_owners(owner);
 """
 
 
@@ -1304,10 +1305,13 @@ class Store:
     ) -> Project | None:
         """Deep-copy a whole project into a new one: every main-line version
         (prompt + code + geometry + artifact files), the chat history, and the
-        current-version pointer. Unlike :meth:`branch_project` (which seeds a
-        single version), this reproduces the full conversation and code ladder so
-        the copy opens fully populated and editable. Forge candidate rows (losers)
-        are not copied. Returns ``None`` if the source project is missing.
+        current-version pointer. The copy of a version with a ``root_key``
+        records the same root and holds the nodes that version holds, so they
+        stay while either is kept; the files a version registers are copied.
+        Unlike :meth:`branch_project` (which seeds a single version), this
+        reproduces the full conversation and code ladder so the copy opens fully
+        populated and editable. Forge candidate rows (losers) are not copied.
+        Returns ``None`` if the source project is missing.
 
         Raises :class:`PieceMissing` when one of several numbered files of a kind
         is missing, and leaves nothing behind: a file missing from the start is
@@ -1384,6 +1388,8 @@ class Store:
                     export_scale=v.export_scale,
                 )
                 id_map[v.id] = new_v.id
+                if v.root_key is not None:
+                    await self._hold_as_clone(v.id, new_v.id)
                 pieces = _held_in_pieces(artifacts[v.id])
                 for a in artifacts[v.id]:
                     src = Path(a.path)
@@ -1428,6 +1434,42 @@ class Store:
             await self.delete_project(clone.id, owner=mine)
             raise
         return await self.get_project(clone.id, owner=mine)
+
+    async def _hold_as_clone(self, source_id: int, version_id: int) -> None:
+        """Give ``version_id``, a copy of the version ``source_id``, that version's root and holds.
+
+        The copy records the root the source version records and holds, as
+        ``version:<version_id>``, every node the source version holds, so the
+        nodes stay while either version is kept. All in one write transaction,
+        which reads the root from the source's row and finds the source still
+        holding it, and finds the copy still there before holding anything: a
+        source that let go of its root, or whose root was retired, leaves the
+        copy without one, as a version whose solid was not kept, and a copy
+        deleted meanwhile is left no holds that nothing would let go of.
+        """
+        source = f"{_VERSION_HOLDER}{source_id}"
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (
+                await db.execute(
+                    "SELECT v.root_key FROM script_versions v JOIN node_owners o"
+                    " ON o.key = v.root_key AND o.owner = ? WHERE v.id = ?",
+                    (source, source_id),
+                )
+            ).fetchone()
+            if row is None:
+                return
+            cur = await db.execute(
+                "UPDATE script_versions SET root_key = ? WHERE id = ?", (row[0], version_id)
+            )
+            if cur.rowcount == 0:
+                return
+            await db.execute(
+                "INSERT OR IGNORE INTO node_owners (key, owner)"
+                " SELECT key, ? FROM node_owners WHERE owner = ?",
+                (f"{_VERSION_HOLDER}{version_id}", source),
+            )
+            await db.commit()
 
     # ---- versions -------------------------------------------------------
     async def add_version(
