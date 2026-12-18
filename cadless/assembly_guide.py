@@ -21,7 +21,7 @@ import logging
 import math
 import numbers
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
 import numpy as np
@@ -347,13 +347,15 @@ def guide_frames(
     frame rather than with all of them. ``most_seconds`` bounds the CPU time
     spent working out how far each part travels and fitting and painting the
     frames, all on one clock started before any of it, and past it the same is
-    raised part-way. A guide drawn a step at a time reads after each step frame
-    what the rest will cost at the pace it is painting, and stops where they
-    would run past the clock, or where they do: the exploded view -- the whole
-    model, as the last step frame is -- is then drawn instead, if the same pace
-    says it fits in what is left, and is the guide's one frame, which is logged.
-    So a guide of many parts shows the parts apart rather than nothing, and step
-    frames that fit are never cut short for it.
+    raised part-way. A guide drawn a step at a time fits, from the step frames
+    it has painted, what a frame costs -- a part for the frame itself and a part
+    for each triangle in it -- and stops once at least two frames say the rest
+    would run past the clock by a clear margin; otherwise the clock ends them.
+    Stopped either way with time left, it draws the exploded view -- the whole
+    model, as the last step frame is -- instead, unless the same fit says that
+    cannot be fitted and painted in what is left, and that is the guide's one
+    frame, which is logged. So a guide of many parts shows the parts apart
+    rather than nothing, and step frames that fit are never cut short for it.
     """
     count = len(part_meshes)
     if count < 2 or sorted(order) != list(range(count)):
@@ -380,20 +382,49 @@ def guide_frames(
         if deadline is None:
             raise
         now = time.thread_time()
-        pace = getattr(exc, "pace", None)
-        if now >= deadline or (pace is not None and now + pace * whole > deadline):
+        cost = getattr(exc, "cost", None)
+        # Fitting the window to a frame reads every triangle of it, as painting
+        # does, so the exploded view is counted as two passes over the model.
+        if now >= deadline or (cost is not None and now + 2 * cost(whole) > deadline):
             raise
         # A bound held is an expected answer, so one line and no traceback.
         logger.warning("assembly guide: drawing the exploded view alone: %s", exc)
         return _drawn(exploded, part_meshes, releases, travels, size, deadline)
 
 
-class _StepsPastTime(DrawingTooLarge):
-    """Step frames that would run past the clock at ``pace`` seconds a triangle."""
+#: How far past the time left the fitted cost of the frames still to paint must
+#: run before they are stopped: a fit is read off a few frames, so frames near
+#: the clock are left to the clock rather than stopped on an estimate.
+_PAST_TIME_MARGIN = 1.25
 
-    def __init__(self, message: str, pace: float) -> None:
+
+class _StepsPastTime(DrawingTooLarge):
+    """Step frames that would run past the clock, with ``cost``, the fitted CPU
+    seconds a frame of a given number of triangles takes."""
+
+    def __init__(self, message: str, cost: Callable[[int], float]) -> None:
         super().__init__(message)
-        self.pace = pace
+        self.cost = cost
+
+
+def _fitted(costs: Sequence[tuple[int, float]]) -> Callable[[int], float] | None:
+    """What a frame of so many triangles costs, as a fixed part plus a part per
+    triangle fitted to ``(triangles, seconds)`` of the frames painted, or
+    ``None`` from fewer than two: one frame cannot tell the two parts apart, and
+    a small first part read as all triangles makes every later frame look slow.
+    Neither part is ever below none."""
+    if len(costs) < 2:
+        return None
+    held = np.array([float(count) for count, _ in costs])
+    spent = np.array([seconds for _, seconds in costs])
+    spread = float(((held - held.mean()) ** 2).sum())
+    per = float(((held - held.mean()) * (spent - spent.mean())).sum() / spread) if spread else 0.0
+    fixed = float(spent.mean() - per * held.mean())
+    if per < 0:
+        per, fixed = 0.0, float(spent.mean())
+    if fixed < 0:
+        fixed, per = 0.0, float(spent.sum() / max(held.sum(), 1.0))
+    return lambda count: fixed + per * count
 
 
 def _drawn(
@@ -407,7 +438,8 @@ def _drawn(
     """``plans`` drawn in one window, as ``(name, PNG bytes)``, on ``deadline``.
 
     With a deadline, the clock is read after each frame but the last, and where
-    the frames left would, at the pace the last one was painted, run past it,
+    the cost :func:`_fitted` to the frames painted says the frames left would
+    run past it by more than :data:`_PAST_TIME_MARGIN` times the time left,
     :class:`_StepsPastTime` is raised before any of them is begun.
     """
     basis = isometric_basis()
@@ -429,6 +461,7 @@ def _drawn(
     extent, centre = projected_window(drawings(), basis, deadline=deadline)
     held = [sum(len(part_meshes[index]) for index in shown) for _, shown, _ in plans]
     frames: list[tuple[str, bytes]] = []
+    costs: list[tuple[int, float]] = []
     begun = None if deadline is None else time.thread_time()
     # Not through ``enumerate``, whose last pair would hold the frame before
     # this one while the next is composed.
@@ -443,12 +476,17 @@ def _drawn(
         if deadline is None or begun is None or position + 1 == len(plans):
             continue
         now = time.thread_time()
-        pace = (now - begun) / max(held[position], 1)
-        if now + pace * sum(held[position + 1 :]) > deadline:
-            raise _StepsPastTime(
-                f"{len(plans) - position - 1} frames left would run past its time", pace
-            )
+        costs.append((held[position], now - begun))
         begun = now
+        cost = _fitted(costs)
+        if cost is None:
+            continue
+        if sum(cost(count) for count in held[position + 1 :]) > _PAST_TIME_MARGIN * (
+            deadline - now
+        ):
+            raise _StepsPastTime(
+                f"{len(plans) - position - 1} frames left would run past its time", cost
+            )
     return frames
 
 
