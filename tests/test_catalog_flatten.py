@@ -269,15 +269,19 @@ def test_each_param_name_is_written_once_a_leaf_and_once_for_its_recipe():
 
 def test_a_tree_whose_params_would_pass_the_cap_is_refused_before_a_recipe_is_read(monkeypatch):
     monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
-    # Ungated, so reading it would refuse it for that instead.
-    items, root = _one(
-        "import os\nfrom build123d import Box\nparams = {'w': 1.0}\nresult = Box(1, 1, 1)\n"
-        + "#" * 300,
-        w=1.0,
-    )
+
+    # Ungated, so reading it would refuse it for that instead; under the cap
+    # itself, and past it by its declared value alone.
+    def unreached(*args, **kwargs):
+        raise AssertionError("resolved a tree already past the cap")
+
+    monkeypatch.setattr(flatten_module, "resolve", unreached)
+    recipe = "import os\nfrom build123d import Box\nparams = {'tag': 'p'}\nresult = Box(1, 1, 1)\n"
+    piece = leaf("piece", recipe=recipe, params={"tag": {"type": "str", "value": "t" * 300}})
+    root = assembly("one", [member("piece", piece)])
 
     with pytest.raises(FlattenRefused, match="more than 200 bytes"):
-        flatten(items, root)
+        flatten(_items(piece, root), root["key"])
 
 
 def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
@@ -303,6 +307,47 @@ def test_the_prefix_on_every_line_is_counted_before_a_line_is_written(monkeypatc
 
     with pytest.raises(FlattenRefused, match="more than 4000 bytes"):
         flatten(_items(bar, root), root["key"])
+
+
+def _deep_chain() -> tuple[dict, str]:
+    """Two leaves sixteen groups deep: a jaw and a pattern of eight screws."""
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    inner = assembly(
+        "l0", [member("jaw", jaw), member("screw", screw, pattern=[_pose(0, 0, 0)] * 8)]
+    )
+    documents = [jaw, screw, inner]
+    for depth in range(1, 16):
+        inner = assembly(f"l{depth}", [member(f"m{depth}", inner)])
+        documents.append(inner)
+    return _items(*documents), inner["key"]
+
+
+def test_a_tree_the_cap_holds_exactly_still_flattens(monkeypatch):
+    # What is counted before writing is never more than what is written: here a
+    # part line counted 129 bytes long, or a group indented one line more, would
+    # count past it.
+    items, root = _deep_chain()
+    written = len(flatten(items, root).code.encode())
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", written)
+
+    assert len(flatten(items, root).code.encode()) == written
+
+
+def test_what_a_deep_tree_brings_is_counted_in_full_before_a_line_is_written(monkeypatch):
+    # A byte under what is counted for it: its two recipes, its two calls, its nine
+    # parts and sixteen groups, each with the prefix as often as it is written.
+    # Leaving out any of them, or the prefix anywhere, counts it under the cap.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 8301)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    items, root = _deep_chain()
+
+    with pytest.raises(FlattenRefused, match="more than 8301 bytes"):
+        flatten(items, root)
 
 
 def test_a_recipe_naming_a_prefix_of_more_digits_than_any_count_still_flattens():
@@ -364,16 +409,65 @@ def test_a_tree_whose_literal_would_pass_the_cap_is_refused_before_a_line_is_wri
         flatten(_items(piece, inner, middle, root), root["key"])
 
 
-def test_a_recipe_naming_what_the_script_names_its_own_still_builds_as_alone():
-    items, root = _one(
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "_flat_params = 3\n",
+        "try:\n    raise ValueError\nexcept ValueError as _flat_params:\n    pass\n",
+    ],
+    ids=["assigned", "except-as"],
+)
+def test_a_recipe_naming_what_the_script_names_its_own_still_builds_as_alone(binding):
+    recipe = (
         "from build123d import Box\n\nparams = {'w': 2.0}\n\n"
-        "_flat_params = 3\nresult = Box(params['w'] * _flat_params, 1, 1)\n",
+        + binding
+        + "result = Box(params['w'] * 3, 1, 1)\n"
+    )
+    items, root = _one(recipe, w=2.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(6.0)
+
+
+#: A recipe binding what the script would name its params, to a value of its own.
+_CAPTURES = (
+    "from build123d import Box\nparams = {'w': 2.0}\n_flat_params = {'w': 5.0}\n"
+    "result = Box(params['w'], 1, 1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "import math\nfrom build123d import Box\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * math.cos(0), 1, 1)\n",
+        "# first\nfrom build123d import Box\nparams = {'w': 2.0}\nresult = Box(params['w'], 1, 1)\n",
+    ],
+    ids=["sorting-first", "sorting-last"],
+)
+def test_every_recipe_is_read_for_the_names_the_script_may_not_take(other):
+    # The capturing recipe sorts before the other one, then after it.
+    assert (_CAPTURES < other) == ("math" in other)
+    captures = leaf("captures", recipe=_CAPTURES, params=_float_params(w=2.0))
+    plain = leaf("plain", recipe=other, params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", captures), member("b", plain, at=_pose(10, 0, 0))])
+
+    tree = _built(flatten(_items(captures, plain, root), root["key"]).code)
+
+    assert [p.solid.bounding_box().size.X for p in tree.parts] == pytest.approx([2.0, 2.0])
+
+
+def test_the_script_takes_the_least_prefix_no_recipe_name_starts_with():
+    items, root = _one(
+        "from build123d import Box\nparams = {'w': 2.0}\n_flat_x = 1\n"
+        "_flat1_params = {'w': 5.0}\nresult = Box(params['w'] * _flat_x, 1, 1)\n",
         w=2.0,
     )
 
     tree = _built(flatten(items, root).code)
 
-    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(6.0)
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(2.0)
 
 
 # --- one run for every leaf ---------------------------------------------------------
@@ -632,6 +726,17 @@ def test_a_solid_item_is_held_to_the_cap_in_bytes_not_characters(monkeypatch):
         flatten(_items(plate), plate["key"])
 
 
+def test_a_solid_item_is_held_to_the_cap_as_its_declared_values_are_written(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 400)
+    # Two hundred characters, each written as four: under the cap as declared, past it
+    # as written into the recipe.
+    recipe = "from build123d import Box\nparams = {'tag': 'p'}\nresult = Box(1, 1, 1)\n"
+    plate = leaf("plate", recipe=recipe, params={"tag": {"type": "str", "value": "\x01" * 200}})
+
+    with pytest.raises(FlattenRefused, match="more than 400 bytes"):
+        flatten(_items(plate), plate["key"])
+
+
 def test_a_leaf_is_named_in_the_literal_by_the_first_part_it_builds():
     bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
     root = assembly("pair", [member("first", bar), member("second", bar, at=_pose(10, 0, 0))])
@@ -747,6 +852,17 @@ def test_a_tree_the_closure_refuses_is_refused():
             "binds 'max'",
         ),
         (
+            "from build123d import *\nparams = {'w': 1.0}\nfrom math import floor as round\n"
+            "w = round(params['w'])\ntry:\n    k = 1\nexcept Exception as round:\n    k = 2\n"
+            "result = Box(w, 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\ndef f(a=(max := 3)):\n    return a\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
             "params = {'w': 1.0}\nif params['w'] > 0:\n    from build123d import *\n"
             "result = Box(params['w'], 1, 1)\n",
             "imports \\* inside a block",
@@ -789,6 +905,8 @@ def test_a_tree_the_closure_refuses_is_refused():
         "assigned-from-itself",
         "loop-variable-read-after-its-loop",
         "read-in-its-own-targets",
+        "except-as-after-an-import",
+        "walrus-in-a-def-default",
         "star-in-a-block",
         "return",
         "yield",

@@ -536,6 +536,8 @@ def _exports(module: str | None) -> dict[str, object]:
 
 
 def _identifiers(module: ast.Module) -> Iterator[str]:
+    """Every name ``module`` reads or binds, in any scope: a ``match`` capture aside,
+    which the gate refuses."""
     for node in ast.walk(module):
         if isinstance(node, ast.Name):
             yield node.id
@@ -545,6 +547,8 @@ def _identifiers(module: ast.Module) -> Iterator[str]:
             yield node.name
         elif isinstance(node, ast.alias):
             yield node.asname or node.name.partition(".")[0]
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield node.name
 
 
 def _star_import(statement: ast.stmt) -> bool:
@@ -635,8 +639,7 @@ def _bound_before_use(body: list[ast.stmt], name: str) -> bool:
         )
         return not touched and not read_in_targets
     if isinstance(statement, ast.For):
-        if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(statement.iter)):
-            return False
+        # A use in what it loops over is not in its body, so it is refused here too.
         inside = {id(n) for part in statement.body for n in ast.walk(part)}
         return all(id(n) in inside for n in _use_nodes(module, name))
     return False
