@@ -2691,3 +2691,40 @@ def test_free_form_parts_touching_along_the_face_the_heading_slides_over_are_rul
     )
     assert m.declared["outcome"] == "blocked"
     assert m.declared["blockers"] == [1]
+
+
+def test_a_stale_hint_never_runs_the_measurement_past_its_time_budget(monkeypatch):
+    # The search after a hint that fails gets probes of its own, not a clock of
+    # its own: the time is a share of the worker's clock the export follows on.
+    # So no probe is spent after the deadline the measurement started with.
+    import time
+
+    import cadless.assembly_measure as module
+
+    deadlines: list = []
+    late: list = []
+    made, spend = module._Budget.__init__, module._Budget.spend
+
+    def making(self, probes, seconds):
+        made(self, probes, seconds)
+        deadlines.append(self._deadline)
+
+    def spending(self):
+        spend(self)
+        if time.monotonic() > deadlines[0]:
+            late.append(time.monotonic() - deadlines[0])
+
+    monkeypatch.setattr(module._Budget, "__init__", making)
+    monkeypatch.setattr(module._Budget, "spend", spending)
+    turned = Rot(20, 30, 10)
+    grid = [
+        turned * Pos(10.2 * (i % 3), 10.2 * ((i // 3) % 3), 10.2 * (i // 9)) * Box(10, 10, 10)
+        for i in range(27)
+    ]
+
+    m = measure_assembly(
+        grid, time_budget=3.5, order=list(range(27)), releases=[[0, 0, 1]] * 27, binds=False
+    )
+
+    assert m.declared["outcome"] != "confirmed"
+    assert late == []

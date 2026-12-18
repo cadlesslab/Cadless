@@ -1287,10 +1287,11 @@ def rebuild(
     ``motion`` is the motion file stored with the version the code came from, as
     its bytes. Its order and headings are handed to the check as a hint, which
     is confirmed in a ruling a part rather than searched for, and searched past
-    where it no longer holds -- on a budget of its own, so the order takes at
-    most twice the probes and seconds it would without the hint. The order is
-    the check's to prove either way, so a stale or foreign file costs time and
-    never a verdict. One that cannot be
+    where it no longer holds -- on probes of its own, so the order takes at
+    most twice the probes it would without the hint, and never more time than
+    the measurement's share of the clock. The order is the check's to prove
+    either way, so a stale or foreign file costs time, and a verdict only where
+    that time runs the measurement out of its clock. One that cannot be
     read as an order is no hint, and the order is searched for as without one.
     """
     hint = _hint_from(motion)

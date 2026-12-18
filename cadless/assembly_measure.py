@@ -478,23 +478,29 @@ def _declared_order(parts, budget, scene, labels, order, releases, binds):
     with steps nobody wrote.
 
     One that does not bind is a hint, and where it does not hold the search runs
-    after it -- on a budget of its own, as much as was left before the hint was
+    after it -- on probes of its own, as many as were left before the hint was
     tried, never on what trying it left. A hint is handed in by a caller that is
     not the build's author, from a file that may be stale or another build's,
-    and one that spent the search's budget turned an order the search would
-    have found into one not established: a hint may cost time, never a verdict.
-    So with a hint the order is worked on for at most twice the probes and
-    seconds the search alone is given -- once trying the hint, once searching
-    -- and the pairs ahead of both, once.
+    and one that spent the search's probes turned an order the search would
+    have found into one not established. So with a hint the order may take up
+    to twice the probes the search alone is given -- once trying the hint, once
+    searching -- and the pairs ahead of both, once.
+
+    The clock is not given twice: the search keeps the deadline the hint was
+    tried on. The time is a share of the worker's clock that the export comes
+    after, and a measurement that ran past it would cost the whole build its
+    summary. So a stale hint never costs a verdict through its probes, but at
+    the edge of the clock the time it spent can still leave the order not
+    established, as any slow ruling can.
     """
-    left = budget.left()
+    probes = budget.left()
     proved, record, reasons = _confirm_order(parts, budget, scene, labels, order, releases)
     record = {"binds": bool(binds), **record}
     if proved is not None:
         return (list(order), [], [], proved), record, budget
     if binds:
         return (None, [], reasons, []), record, budget
-    searching = _Budget(*left)
+    searching = budget.with_probes(probes)
     return _disassembly_order(parts, searching, scene, labels), record, searching
 
 
@@ -2245,9 +2251,15 @@ class _Budget:
             raise _BudgetSpent
         self._left -= 1
 
-    def left(self) -> tuple[int, float]:
-        """The probes and seconds still left, for a budget of the same size made later."""
-        return self._left, max(0.0, self._deadline - time.monotonic())
+    def left(self) -> int:
+        """The probes still left."""
+        return self._left
+
+    def with_probes(self, probes: int) -> _Budget:
+        """A budget of ``probes`` that runs out at this one's deadline."""
+        fresh = _Budget(probes, 0.0)
+        fresh._deadline = self._deadline
+        return fresh
 
     def check(self) -> None:
         """Raise once the clock has run out, spending nothing.
