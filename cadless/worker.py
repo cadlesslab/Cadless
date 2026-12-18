@@ -1062,11 +1062,14 @@ def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]
 #: its file, never read, costs no mesh.
 _LEAF_KIND = ("step",)
 
-#: How a leaf's child starts, before anything is loaded: first the one the OOM
-#: killer ends before the worker or a leaf that holds less, since the memory a
-#: leaf shares is held by the cgroup alone, and that only while it can still
-#: set it; then undumpable, so no other process of its user can open what it
-#: holds for longer than its interpreter takes to start; then the child itself.
+#: How a leaf's child starts, before its own module is loaded: the interpreter
+#: and the little this runs load first, so for the moment that takes another
+#: process of its user can still open what it holds -- read its sealed recipe,
+#: hold its pipes so it runs out of time, write on its stderr -- though not
+#: change its recipe, its solid or the result it reports. It first asks the
+#: OOM killer to end it before a process that asks less, which helps where a
+#: leaf is not hostile: one can ask otherwise again, so it is no guarantee. It
+#: has to be asked first: once undumpable, the process cannot ask it.
 _UNREACHABLE = (
     "import ctypes\n"
     "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
@@ -1109,10 +1112,9 @@ def _leaf_plan(
     one. Each leaf's share is its slot's room, never less than
     ``worker_leaf_memory_bytes``.
 
-    A leaf built alone holds itself to no less than it was given before leaves
-    were built side by side: to no limit of its own where there is no cap in
-    numbers -- the cgroup is what holds it, as it holds any build -- and else to
-    the whole room less its holder's.
+    A leaf built alone holds itself to no limit of its own, as every leaf did
+    before leaves were built side by side: the cgroup holds it, as it holds
+    any build. A share is only for leaves that share the worker.
 
     One at a time where :mod:`cadless._held` does not hold each child, since
     only the settle after each then stops what a leaf left running; and where
@@ -1143,8 +1145,7 @@ def _leaf_plan(
     # Memory that cannot be told is not taken to be there.
     slots = 1 if room is None else min(slots, room // (share + beside))
     if slots <= 1:
-        alone = room - _HOLDER_BYTES if isinstance(cap, int) and room is not None else 0
-        return 1, alone if alone > 0 else None
+        return 1, None
     return slots, max(share, room // slots - beside)
 
 

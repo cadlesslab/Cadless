@@ -275,15 +275,19 @@ They are built one at a time where no holder runs the child (off Linux), where
 the cgroup's memory cap cannot be read, and where the kernel lets a process
 trace another of its user (Yama `ptrace_scope` 0 or absent). The room is the
 cgroup's memory cap, or the host's available memory where the cap is `max`.
-Each leaf's child makes itself the OOM killer's first choice and undumpable
-before its interpreter loads anything, reads its recipe from a sealed memory
-file, holds itself, once its kernel is loaded, to its slot's share of private
-memory (never less than `worker_leaf_memory_bytes`), and sends its result and
-its solid, sealed, on a socket whose messages carry their sender's
-credentials: no leaf can change what another is built from, leaves or reports,
-though it can still end or stall one. A leaf built alone holds itself to the
-whole room less its holder's, or to nothing of its own where the cap is no
-number, as before. Off Linux the leaf runs as a build does, with no share, its
+Each leaf's child asks the OOM killer to take it first and is made undumpable
+as it starts, before its own module loads; reads its recipe from a sealed
+memory file; where it shares the worker, holds itself, once its kernel is
+loaded, to its slot's share of private data (never less than
+`worker_leaf_memory_bytes`); and sends its result and its solid, sealed, on a
+socket whose messages carry their sender's credentials. No leaf can change
+what another is built from, leaves or reports. In the moment before a leaf is
+undumpable another can read its recipe, hold its pipes so it runs out of time,
+or write on its stderr; and memory a leaf shares is outside its share, so a
+hostile leaf can take the container past its cap, which then ends a sibling or
+the worker (which restarts) -- the OOM score helps leaves that are not
+hostile, and is no guarantee. A leaf built alone holds itself to no limit of
+its own, as before. Off Linux the leaf runs as a build does, with no share, its
 solid a file read once it is settled. Each child runs on what is left of the closure's clock when
 its turn comes; a leaf that fails, runs out of time or memory, or is killed is
 named alone and the others are still built and stored. The build's stop of
