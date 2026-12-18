@@ -267,6 +267,32 @@ threads started -- as many as the processors the worker is given, not the
 machine's -- so bytes that ask the kernel for more end the measurement, not the
 worker.
 
+A closure's leaves the store lacks are built on the worker side by side, a child
+a leaf, as many at once as the worker's own cgroup (version 2) has processors,
+processes and memory for -- each slot `worker_leaf_memory_bytes`, the largest
+file a build may write, and its holder -- each handed over as a slot comes free.
+They are built one at a time where no holder runs the child (off Linux), where
+the cgroup's memory cap cannot be read, and where the kernel lets a process
+trace another of its user (Yama `ptrace_scope` 0 or absent). The room is the
+cgroup's memory cap, or the host's available memory where the cap is `max`.
+Each leaf's child asks the OOM killer to take it first and is made undumpable
+as it starts, before its own module loads; reads its recipe from a sealed
+memory file; where it shares the worker, holds itself, once its kernel is
+loaded, to its slot's share of private data (never less than
+`worker_leaf_memory_bytes`); and sends its result and its solid, sealed, on a
+socket whose messages carry their sender's credentials. No leaf can change
+what another is built from, leaves or reports. In the moment before a leaf is
+undumpable another can read its recipe, hold its pipes so it runs out of time,
+or write on its stderr; and memory a leaf shares is outside its share, so a
+hostile leaf can take the container past its cap, which then ends a sibling or
+the worker (which restarts) -- the OOM score helps leaves that are not
+hostile, and is no guarantee. A leaf built alone holds itself to no limit of
+its own, as before. Off Linux the leaf runs as a build does, with no share, its
+solid a file read once it is settled. Each child runs on what is left of the closure's clock when
+its turn comes; a leaf that fails, runs out of time or memory, or is killed is
+named alone and the others are still built and stored. The build's stop of
+everything it started runs only while no leaf's child does.
+
 Each API process holds at most `worker_max_builds` builds with the worker at
 once (one unless set, `0` for no cap; a `unix:` worker address is held to
 one whatever is set): a build past the cap waits for a slot before the request is

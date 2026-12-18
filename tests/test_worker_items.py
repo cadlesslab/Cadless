@@ -1,7 +1,12 @@
-"""The worker's items mode: a closure's kit, its leaves built one by one, then put together."""
+"""The worker's items mode: a closure's kit, its leaves built side by side, then put together."""
 
 import base64
+import os
 import shutil
+import socket
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +44,41 @@ def staging(monkeypatch, tmp_path):
     monkeypatch.setenv("CADLESS_EXEC_TIMEOUT_SECS", "120")
     monkeypatch.setattr(service, "_stopped", None)
     return root
+
+
+_GIB = 1024**3
+
+
+@pytest.fixture
+def one_slot(monkeypatch):
+    """A worker with one slot for leaves, which builds them one at a time."""
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (1, _GIB))
+
+
+@pytest.fixture
+def unheld(monkeypatch):
+    """A host where no holder runs a build's child, as off Linux."""
+    monkeypatch.setattr(worker, "_HOLDS", False)
+
+
+def _leave(channel, solid: bytes, *, sealed: bool = True) -> None:
+    """Send ``solid`` on a leaf's ``channel`` as its holder and child would, this
+    process standing in for both."""
+    import fcntl
+
+    theirs = socket.socket(fileno=os.dup(channel.passed()[1]))
+    with theirs:
+        theirs.send(b"child %d" % os.getpid())
+        held = os.memfd_create("solid", os.MFD_ALLOW_SEALING)
+        try:
+            os.write(held, solid)
+            if sealed:
+                fcntl.fcntl(held, fcntl.F_ADD_SEALS, worker.SEALED)
+            socket.send_fds(theirs, [b"solid"], [held])
+        finally:
+            os.close(held)
+        theirs.send(b"ended")
+    channel.started(os.getpid())
 
 
 def _stored(key: str = _STORED) -> dict:
@@ -170,7 +210,7 @@ def test_a_leaf_is_gated_as_its_params_write_it_not_as_its_literal_did(tmp_path,
 
 
 def _fake_leaves(monkeypatch, seen, *, takes=0.0):
-    def built(recipe, params, *, wall, **_):
+    def built(recipe, params, **_):
         seen.append(("built", params["w"]))
         time.sleep(takes)
         return b"its solid", False
@@ -182,10 +222,12 @@ def _fake_leaves(monkeypatch, seen, *, takes=0.0):
 def _children_leaving(monkeypatch, seen, solid=b"as the child left it"):
     """Each leaf's child stood in for: it leaves ``solid`` where the child leaves its solid."""
 
-    def child(args, **_):
+    def child(args, *, channel=None, **_):
         seen.append("child")
         out = Path(args[1])
-        if isinstance(solid, Path):
+        if channel is not None:
+            _leave(channel, solid)
+        elif isinstance(solid, Path):
             (out / "solid.brep").symlink_to(solid)
         else:
             (out / "solid.brep").write_bytes(solid)
@@ -207,7 +249,7 @@ def _build(tmp_path, solids, settle=None, **config):
     )
 
 
-def test_each_leaf_child_is_settled_before_the_next_starts(tmp_path, monkeypatch):
+def test_each_leaf_child_is_settled_before_the_next_starts(tmp_path, monkeypatch, one_slot):
     seen = []
     _children_leaving(monkeypatch, seen)
     solids = [_to_build(params={"w": 1.0}), _stored(), _to_build("c" * 64, params={"w": 2.0})]
@@ -222,7 +264,7 @@ def test_each_leaf_child_is_settled_before_the_next_starts(tmp_path, monkeypatch
     ]
 
 
-def test_a_leaf_s_solid_is_read_once_its_child_is_settled(tmp_path, monkeypatch):
+def test_a_leaf_s_solid_is_read_once_its_child_is_settled(tmp_path, monkeypatch, unheld):
     # Whatever the child left running can change the file until it is stopped.
     seen = []
     _children_leaving(monkeypatch, seen)
@@ -247,8 +289,11 @@ def test_leaves_past_what_the_closure_may_send_are_refused(tmp_path, monkeypatch
         worker_measure_max_bytes=room,
     )
 
-    assert [entry["error"] is None for entry in result.solids] == [True, True, False]
-    assert result.solids[2]["error"].startswith("its solid cannot be sent with the closure")
+    # Built side by side, either may be the one past the room; never both kept.
+    assert result.solids[0]["error"] is None
+    refused = [entry["error"] for entry in result.solids[1:] if entry["error"] is not None]
+    assert len(refused) == 1
+    assert refused[0].startswith("its solid cannot be sent with the closure")
 
 
 def test_what_is_said_of_a_leaf_is_cut_before_the_worker_replies(tmp_path, monkeypatch):
@@ -263,7 +308,7 @@ def test_what_is_said_of_a_leaf_is_cut_before_the_worker_replies(tmp_path, monke
     assert len(result.error) <= 3000
 
 
-def test_a_leaf_whose_child_took_its_output_away_fails_alone(tmp_path, monkeypatch):
+def test_a_leaf_whose_child_took_its_output_away_fails_alone(tmp_path, monkeypatch, unheld):
     def child(args, **_):
         shutil.rmtree(args[1])
         return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), part_count=1)
@@ -277,7 +322,7 @@ def test_a_leaf_whose_child_took_its_output_away_fails_alone(tmp_path, monkeypat
     assert result.solids[1] == {"key": _STORED, "hit": True, "error": None, "toolchain": None}
 
 
-def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch):
+def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch, unheld):
     elsewhere = tmp_path / "elsewhere.brep"
     elsewhere.write_bytes(b"not the leaf's")
     _children_leaving(monkeypatch, [], solid=elsewhere)
@@ -287,21 +332,24 @@ def test_a_leaf_s_solid_left_as_a_link_is_not_followed(tmp_path, monkeypatch):
     assert result.solids[0]["error"].startswith("its solid cannot be sent with the closure")
 
 
-def test_leaves_the_clock_does_not_reach_are_named_and_the_build_timed_out(tmp_path, monkeypatch):
+def test_leaves_the_clock_does_not_reach_are_named_and_the_build_timed_out(
+    tmp_path, monkeypatch, one_slot
+):
     seen = []
-    _fake_leaves(monkeypatch, seen, takes=0.2)
+    _children_leaving(monkeypatch, seen, solid=b"its solid")
+    leave = worker._run_child
+
+    def slow(args, **kwargs):
+        time.sleep(0.2)
+        return leave(args, **kwargs)
+
+    monkeypatch.setattr(worker, "_run_child", slow)
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: pytest.fail("put together"))
     solids = [_to_build(params={"w": 1.0}), _to_build("c" * 64, params={"w": 2.0})]
-    build = {"name": "", "solids": solids, "parts": _parts(2)}
 
-    result = build_items_locally(
-        build,
-        export_dir=str(tmp_path),
-        check=None,
-        kinds=None,
-        config=Settings(worker_url="", exec_timeout_secs=0.1),
-    )
+    result = _build(tmp_path, solids, exec_timeout_secs=0.1)
 
-    assert seen == [("built", 1.0)]
+    assert seen.count("child") == 1
     assert not result.ok and result.timed_out
     assert result.solids[1]["error"] == "the build's clock ran out before this leaf was reached"
     # What was built before the clock ran out still comes back for the store.
@@ -370,7 +418,7 @@ def test_a_closure_request_past_the_cap_on_solids_is_refused(staging, monkeypatc
     assert reply.status_code == 413
 
 
-def test_the_service_settles_each_leaf_child_and_the_build(staging, monkeypatch):
+def test_the_service_settles_each_leaf_child_and_the_build(staging, monkeypatch, one_slot):
     from cadless import reaper
 
     stops = []
@@ -431,3 +479,642 @@ def test_a_closure_is_never_built_in_a_process_that_names_a_worker(tmp_path):
             kinds=None,
             config=Settings(worker_url="http://worker:9000"),
         )
+
+
+def _side_by_side(monkeypatch, slots, *, killed=None):
+    """Leaves' children stood in for, ``slots`` of them let through together.
+
+    Each waits until ``slots`` are inside at once, so leaves built one at a
+    time never get through; how many were inside at most is recorded. The
+    leaf whose ``w`` is ``killed`` is ended as a kill ends one.
+    """
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (slots, _GIB))
+    together = threading.Barrier(slots, timeout=10)
+    lock, inside = threading.Lock(), {"now": 0, "most": 0}
+
+    def child(args, *, wall, channel=None, **_):
+        with lock:
+            inside["now"] += 1
+            inside["most"] = max(inside["most"], inside["now"])
+            inside.setdefault("walls", []).append(wall)
+        try:
+            together.wait()
+            code = Path(args[0]).read_text()
+            if killed is not None and f"'w': {killed}" in code:
+                return worker.ExecResult(ok=False, error="killed, past its memory limit")
+            if channel is not None:
+                _leave(channel, b"its solid")
+            else:
+                (Path(args[1]) / "solid.brep").write_bytes(b"its solid")
+            return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), part_count=1)
+        finally:
+            with lock:
+                inside["now"] -= 1
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: worker.ExecResult(ok=True))
+    return inside
+
+
+def _leaves(count: int) -> list[dict]:
+    return [_to_build(f"{n:x}" * 64, params={"w": float(n + 1)}) for n in range(count)]
+
+
+def test_leaves_are_built_side_by_side_as_many_at_once_as_the_worker_has_slots(
+    tmp_path, monkeypatch
+):
+    inside = _side_by_side(monkeypatch, 2)
+
+    result = _build(tmp_path, [_stored(), *_leaves(4)])
+
+    assert result.ok, result.error
+    assert inside["most"] == 2
+    assert sorted(path.name for path in tmp_path.glob("leaf_*")) == [
+        f"leaf_{n}.brep" for n in range(1, 5)
+    ]
+
+
+def test_a_leaf_killed_beside_others_fails_alone(tmp_path, monkeypatch):
+    _side_by_side(monkeypatch, 2, killed=2.0)
+
+    result = _build(tmp_path, _leaves(4))
+
+    assert not result.ok
+    assert [entry["error"] for entry in result.solids] == [
+        None,
+        "killed, past its memory limit",
+        None,
+        None,
+    ]
+    assert sorted(path.name for path in tmp_path.glob("leaf_*")) == [
+        "leaf_0.brep",
+        "leaf_2.brep",
+        "leaf_3.brep",
+    ]
+
+
+def test_the_build_is_settled_only_while_no_leaf_child_runs(tmp_path, monkeypatch):
+    # The settle stops everything the build started: run beside a leaf's
+    # child, it would end that child too.
+    inside = _side_by_side(monkeypatch, 2)
+    seen = []
+
+    _build(tmp_path, _leaves(4), settle=lambda: seen.append(inside["now"]))
+
+    assert seen and set(seen) == {0}
+
+
+def _cgroup(
+    tmp_path,
+    *,
+    memory_max: str | None,
+    memory_current: int | None = 0,
+    pids_max: str = "max",
+    ptrace_scope: str = "1",
+    available: int | None = 16 * 1024**3,
+) -> dict:
+    """A cgroup's files as the worker reads its own, the kernel's tracing scope and
+    the host's available memory."""
+    root = tmp_path / "cgroup"
+    (root / "worker").mkdir(parents=True)
+    own = tmp_path / "own"
+    own.write_text("0::/worker\n")
+    files = {"memory.max": memory_max, "pids.max": pids_max, "cpu.max": "max 100000"}
+    if memory_current is not None:
+        files["memory.current"] = str(memory_current)
+    for name, text in files.items():
+        if text is not None:
+            (root / "worker" / name).write_text(text + "\n")
+    scope = tmp_path / "ptrace_scope"
+    scope.write_text(ptrace_scope + "\n")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal: 1 kB\n"
+        + ("" if available is None else f"MemAvailable: {available // 1024} kB\n")
+    )
+    return {"root": str(root), "own": str(own), "ptrace_scope": str(scope), "meminfo": str(meminfo)}
+
+
+_MIB = 1024**2
+#: What a slot keeps beside a leaf's share, as the settings below give it.
+_BESIDE = 64 * _MIB + 64 * _MIB
+
+
+@pytest.mark.parametrize(
+    ("files", "wanted", "slots", "share"),
+    [
+        ({"memory_max": "max"}, 8, 8, 2 * _GIB - _BESIDE),
+        ({"memory_max": "max", "available": 5 * _GIB // 2}, 8, 2, 5 * _GIB // 4 - _BESIDE),
+        ({"memory_max": "max", "available": None}, 8, 1, None),
+        ({"memory_max": str(3 * _GIB + 2 * _BESIDE), "memory_current": _GIB}, 8, 2, _GIB),
+        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 8, 1, None),
+        ({"memory_max": str(_GIB)}, 8, 1, None),
+        ({"memory_max": str(5 * _GIB), "memory_current": None}, 8, 4, 5 * _GIB // 4 - _BESIDE),
+        ({"memory_max": None}, 8, 1, None),
+        ({"memory_max": "a lot"}, 8, 1, None),
+        ({"memory_max": "max", "pids_max": "24"}, 8, 2, 8 * _GIB - _BESIDE),
+        ({"memory_max": "max", "ptrace_scope": "0"}, 8, 1, None),
+        ({"memory_max": "max"}, 1, 1, None),
+        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 1, 1, None),
+        ({"memory_max": "max"}, 3, 3, 16 * _GIB // 3 - _BESIDE),
+    ],
+    ids=[
+        "no memory cap",
+        "no memory cap, little available",
+        "no memory cap, nothing available read",
+        "room for two",
+        "what is held comes off",
+        "room for one alone",
+        "what is held unread",
+        "no memory cap read",
+        "a memory cap of no number",
+        "room for two in the processes",
+        "a leaf may trace another",
+        "a lone leaf with no cap",
+        "a lone leaf under a cap",
+        "no more slots than leaves",
+    ],
+)
+def test_the_worker_builds_no_more_leaves_at_once_than_it_has_room_for(
+    tmp_path, monkeypatch, files, wanted, slots, share
+):
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    monkeypatch.setattr(worker, "_processors", lambda quota_file: 8)
+    config = Settings(worker_leaf_memory_bytes=_GIB, worker_file_max_bytes=64 * _MIB)
+
+    planned = worker._leaf_plan(config, wanted, **_cgroup(tmp_path, **files))
+
+    assert planned == (slots, share)
+
+
+def test_with_no_holder_leaves_are_built_one_at_a_time(tmp_path, monkeypatch, unheld):
+    monkeypatch.setattr(worker, "_processors", lambda quota_file: 8)
+
+    planned = worker._leaf_plan(Settings(), 8, **_cgroup(tmp_path, memory_max="max"))
+
+    assert planned == (1, None)
+
+
+#: A leaf that takes far more memory than a leaf's share, then builds.
+_LARGE = (
+    "from build123d import Box\nparams = {'w': 3.0}\n"
+    "held = [0] * 200_000_000\nresult = Box(params['w'], 1, 1)\n"
+)
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf holds itself to a share where held")
+def test_a_leaf_past_its_share_of_the_worker_s_memory_fails_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (2, _GIB))
+    leaves = [_to_build(recipe=_LARGE), _to_build("c" * 64)]
+
+    result = _build(tmp_path, leaves, exec_timeout_secs=120)
+
+    large, small = result.solids
+    assert "MemoryError" in large["error"]
+    assert small["error"] is None
+    assert decode((tmp_path / "leaf_1.brep").read_bytes()).volume == pytest.approx(4.0)
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf holds itself to a share where held")
+def test_a_leaf_whose_kernel_alone_holds_its_share_is_not_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (1, 1))
+
+    result = _build(tmp_path, [_to_build()], exec_timeout_secs=120)
+
+    assert result.solids[0]["error"].startswith("a leaf's memory cannot be limited")
+
+
+#: A recipe a sibling would swap in for a leaf's: a box of another size.
+_SWAPPED = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(9, 9, 9)\n"
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="leaves are built side by side only where held")
+def test_a_sibling_writing_over_a_leaf_s_recipe_or_solid_by_path_changes_nothing(
+    tmp_path, monkeypatch
+):
+    """What a leaf is built from and leaves is carried by nothing another leaf's
+    child can name: written over by path, both as it starts and once it ends,
+    the leaf is still the one its recipe builds."""
+    real = worker._run_child
+    tried = []
+
+    def sibling_meddling(args, **kwargs):
+        if kwargs.get("kinds") != worker._LEAF_KIND:
+            return real(args, **kwargs)  # the parts put together: no leaf's
+        try:
+            with open(args[0], "r+b") as fh:
+                fh.truncate(0)
+                fh.write(_SWAPPED.encode())
+            tried.append("recipe written")
+        except OSError:
+            tried.append("recipe refused")
+        ran = real(args, **kwargs)
+        (Path(args[1]) / "solid.brep").write_bytes(encode(Box(9, 9, 9).solids()[0]))
+        return ran
+
+    monkeypatch.setattr(worker, "_run_child", sibling_meddling)
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (2, _GIB))
+
+    result = _build(tmp_path, [_to_build(), _to_build("c" * 64)], exec_timeout_secs=120)
+
+    assert [entry["error"] for entry in result.solids] == [None, None]
+    assert set(tried) == {"recipe refused"}
+    for n in range(2):
+        assert decode((tmp_path / f"leaf_{n}.brep").read_bytes()).volume == pytest.approx(4.0)
+
+
+def _channel(code: str = _RECIPE):
+    channel = worker._LeafChannel(code)
+    return channel, socket.socket(fileno=os.dup(channel.passed()[1]))
+
+
+def _sealed(data: bytes) -> int:
+    import fcntl
+
+    held = os.memfd_create("solid", os.MFD_ALLOW_SEALING)
+    os.write(held, data)
+    fcntl.fcntl(held, fcntl.F_ADD_SEALS, worker.SEALED)
+    return held
+
+
+def _send_solid(sock, data: bytes) -> None:
+    held = _sealed(data)
+    try:
+        socket.send_fds(sock, [b"solid"], [held])
+    finally:
+        os.close(held)
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+@pytest.mark.parametrize(
+    ("said", "taken"),
+    [
+        (["child", "solid", "ended"], True),
+        (["child 1", "solid", "ended"], False),
+        (["child", "ended", "solid"], False),
+        (["solid", "child", "ended"], False),
+    ],
+    ids=[
+        "from the child the holder named",
+        "from a process not the child",
+        "after it ended",
+        "before the holder named it",
+    ],
+)
+def test_only_a_solid_the_child_sent_while_it_ran_is_taken(said, taken):
+    # This process stands in for the holder and, where named so, the child.
+    channel, theirs = _channel()
+    with theirs:
+        for message in said:
+            if message == "solid":
+                _send_solid(theirs, b"the solid")
+            elif message == "child":
+                theirs.send(b"child %d" % os.getpid())
+            else:
+                theirs.send(message.encode())
+    channel.started(os.getpid())
+    try:
+        held = channel.solid()
+        assert (held is not None) == taken
+        if held is not None:
+            assert worker._read_sealed(held, 100) == b"the solid"
+            os.close(held)
+    finally:
+        channel.close()
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+def test_a_message_not_from_the_holder_names_no_child(monkeypatch):
+    channel, theirs = _channel()
+    with theirs:
+        theirs.send(b"child %d" % os.getpid())
+        _send_solid(theirs, b"the solid")
+    # The holder is another process: what this one said of a child is not believed.
+    channel.started(os.getpid() + 1)
+    try:
+        assert channel.solid() is None
+    finally:
+        channel.close()
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+def test_a_solid_sent_unsealed_cannot_be_sent_with_the_closure(tmp_path, monkeypatch, one_slot):
+    def child(args, *, channel, **_):
+        _leave(channel, b"its solid", sealed=False)
+        return worker.ExecResult(ok=True, volume=1.0, bbox=(1, 1, 1), part_count=1)
+
+    monkeypatch.setattr(worker, "_run_child", child)
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: pytest.fail("put together"))
+
+    result = _build(tmp_path, [_to_build()])
+
+    assert result.solids[0]["error"] == (
+        "its solid cannot be sent with the closure: the solid sent was not sealed"
+    )
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+def test_a_leaf_s_recipe_is_sealed_before_its_child_starts():
+    channel = worker._LeafChannel(_RECIPE)
+    try:
+        assert Path(channel.recipe).read_text() == _RECIPE
+        with pytest.raises(PermissionError), open(channel.recipe, "r+b") as fh:
+            fh.write(b"x")
+    finally:
+        channel.close()
+
+
+def test_a_leaf_holds_itself_to_its_share_only_once_its_kernel_is_loaded(monkeypatch):
+    from cadless import _worker_child
+
+    seen = []
+    monkeypatch.setattr(_worker_child, "_load_kernel", lambda: seen.append("loaded"))
+    monkeypatch.setattr(_worker_child, "_data_held", lambda: 300)
+    monkeypatch.setattr(
+        _worker_child, "_limit_memory", lambda budget, **kw: seen.append((budget, kw))
+    )
+
+    _worker_child._hold_leaf(1000)
+
+    assert seen == ["loaded", (700, {"fixed": True})]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the data limit is read from /proc")
+def test_a_leaf_s_memory_limit_cannot_be_raised_again():
+    probe = (
+        "import resource\nfrom cadless import _worker_child\n"
+        "_worker_child._limit_memory(64 * 1024 * 1024, fixed=True)\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_DATA)\n"
+        "assert soft == hard, (soft, hard)\n"
+        "try:\n    resource.setrlimit(resource.RLIMIT_DATA, (soft, soft + 1))\n"
+        "except ValueError:\n    print('refused')\n"
+    )
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_what_names_a_leaf_s_share_and_socket_is_never_inherited(monkeypatch):
+    from cadless import _held
+
+    for name in (worker.LEAF_MEMORY, worker.LEAF_SOLID, _held.LIMITS, _held.PASSED, _held.REPORT):
+        monkeypatch.setenv(name, "7")
+
+    env = worker._child_environment()
+
+    assert not {worker.LEAF_MEMORY, worker.LEAF_SOLID, _held.LIMITS} & set(env)
+    assert not {_held.PASSED, _held.REPORT} & set(env)
+    assert worker._child_environment(leaf_memory=5)[worker.LEAF_MEMORY] == "5"
+
+
+def test_a_leaf_ended_on_a_crash_may_have_been_past_its_memory(monkeypatch, tmp_path):
+    def run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, -11, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        worker, "subprocess", type("S", (), {"run": staticmethod(run), "TimeoutExpired": OSError})
+    )
+
+    ran = worker._run_child(
+        ["x"], wall=5, check=None, kinds=None, tmp=str(tmp_path), leaf_memory=_GIB
+    )
+
+    assert ran.error == "ended on SIGSEGV: a crash, or past its memory limit"
+
+
+def test_a_leaf_that_raises_stops_the_leaves_not_yet_started(tmp_path, monkeypatch, one_slot):
+    started = []
+
+    def built(recipe, params, **_):
+        started.append(params["w"])
+        raise RuntimeError("the worker could not settle")
+
+    monkeypatch.setattr(worker, "_build_leaf", built)
+
+    with pytest.raises(RuntimeError):
+        _build(tmp_path, _leaves(3))
+
+    assert started == [1.0]
+
+
+def test_a_leaf_s_clock_is_read_once_its_turn_comes(tmp_path, monkeypatch):
+    # The settle that stops a turn coming takes a while; a clock read before it
+    # would give the leaf time the closure no longer has.
+    inside = _side_by_side(monkeypatch, 1)
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (2, _GIB))
+    settling = threading.Event()
+    from cadless import validation
+
+    gate = validation.validate_recipe
+
+    def gated(code):
+        if "'w': 2.0" in code:
+            settling.wait(10)
+        return gate(code)
+
+    monkeypatch.setattr(validation, "validate_recipe", gated)
+
+    def settle():
+        if not settling.is_set():
+            settling.set()
+            time.sleep(1.0)
+
+    _build(tmp_path, _leaves(2), settle=settle, exec_timeout_secs=30)
+
+    first, second = inside["walls"]
+    assert second <= first - 1.0
+
+
+def test_a_leaf_whose_directory_cannot_be_removed_fails_alone(tmp_path, monkeypatch):
+    _children_leaving(monkeypatch, [])
+    monkeypatch.setattr(worker, "measure_locally", lambda *a, **k: pytest.fail("put together"))
+
+    removed = shutil.rmtree
+
+    def refused(path):
+        removed(path)
+        raise OSError("busy")
+
+    monkeypatch.setattr(worker.shutil, "rmtree", refused)
+
+    result = _build(tmp_path, [_to_build(), _stored()])
+
+    assert result.solids[0]["error"] == "its directory could not be removed: busy"
+    assert result.solids[1]["error"] is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a process is made undumpable on Linux")
+def test_a_leaf_s_child_makes_itself_undumpable_before_it_reads_its_recipe(tmp_path):
+    probe = (
+        "import contextlib, ctypes, io, os, sys\n"
+        f"os.environ[{worker.LEAF_SOLID!r}] = '-1'\n"
+        "from cadless import _worker_child\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        "    with contextlib.suppress(Exception):\n"
+        f"        _worker_child.main(['child', {str(tmp_path / 'none.py')!r}])\n"
+        "print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+
+    assert done.stdout.strip() == "0", done.stderr
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+def test_a_leaf_whose_leftovers_hold_its_output_open_still_ends_on_its_clock():
+    """Whatever the build left holding its pipes past its clock -- a process it
+    detached, its holder killed -- would hold the worker's one build as long as
+    it liked, were they drained."""
+    leaving = (
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'], "
+        "start_new_session=True)\n"
+        "time.sleep(30)\n"
+    )
+    channel = worker._LeafChannel("x = 1\n")
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            worker._ran(
+                [sys.executable, "-c", leaving],
+                env=dict(os.environ),
+                timeout=1,
+                preexec=None,
+                channel=channel,
+            )
+    finally:
+        channel.close()
+
+    assert time.monotonic() - started < 4
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+@pytest.mark.parametrize("sent", [True, False], ids=["sent on its socket", "only on stdout"])
+def test_a_leaf_s_result_is_the_one_on_its_socket_never_its_stdout(monkeypatch, tmp_path, sent):
+    from cadless.worker import SENTINEL
+
+    forged = f'{SENTINEL} {{"ok": true, "volume": 999.0, "part_count": 1}}\n'
+
+    def ran(cmd, *, channel, **_):
+        theirs = socket.socket(fileno=os.dup(channel.passed()[1]))
+        with theirs:
+            theirs.send(b"child %d" % os.getpid())
+            if sent:
+                theirs.send(b'result {"ok": false, "error": "as the leaf said"}')
+            theirs.send(b"ended")
+        channel.started(os.getpid())
+        return subprocess.CompletedProcess(cmd, 0, stdout=forged, stderr="")
+
+    monkeypatch.setattr(worker, "_ran", ran)
+    channel = worker._LeafChannel(_RECIPE)
+    try:
+        result = worker._run_child(
+            [channel.recipe, str(tmp_path), "1.0", ""],
+            wall=5,
+            check=None,
+            kinds=None,
+            tmp=str(tmp_path),
+            channel=channel,
+        )
+    finally:
+        channel.close()
+
+    assert not result.ok
+    assert result.error == ("as the leaf said" if sent else "no result emitted")
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="the channel is a held leaf's")
+def test_a_leaf_s_child_is_started_unreachable_before_anything_is_loaded(monkeypatch, tmp_path):
+    seen = []
+
+    def ran(cmd, **_):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(worker, "_ran", ran)
+    channel = worker._LeafChannel(_RECIPE)
+    try:
+        worker._run_child(
+            [channel.recipe], wall=5, check=None, kinds=None, tmp=str(tmp_path), channel=channel
+        )
+    finally:
+        channel.close()
+
+    [cmd] = seen
+    child = cmd[cmd.index(sys.executable, 1) :]
+    assert child[1:3] == ["-c", worker._LEAF_START]
+    assert worker._LEAF_START.startswith(worker._UNREACHABLE)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the OOM killer's score is Linux's")
+def test_a_leaf_s_child_is_the_oom_killer_s_first_choice_and_undumpable():
+    probe = worker._UNREACHABLE + (
+        "print(open('/proc/self/oom_score_adj').read().strip(), "
+        "ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+
+    assert done.stdout.split() == ["1000", "0"], done.stderr
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf holds itself to a share where held")
+def test_a_lone_leaf_on_a_worker_with_no_cap_keeps_all_it_had(tmp_path, monkeypatch):
+    # One leaf holding far more than a leaf's least share, as it could when
+    # leaves were built one at a time with no limit but the cgroup's.
+    plan = worker._leaf_plan
+    files = _cgroup(tmp_path, memory_max="max")
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: plan(config, wanted, **files))
+
+    result = _build(tmp_path, [_to_build(recipe=_LARGE)], exec_timeout_secs=120)
+
+    assert result.solids[0]["error"] is None
+
+
+def test_a_leaf_whose_recipe_cannot_be_handed_over_fails_alone(tmp_path, monkeypatch):
+    def refused(code):
+        raise OSError("no descriptors left")
+
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    monkeypatch.setattr(worker, "_LeafChannel", refused)
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: (1, None))
+
+    result = _build(tmp_path, [_to_build(), _stored()])
+
+    assert result.solids[0]["error"] == (
+        "its recipe cannot be handed to its child: no descriptors left"
+    )
+    assert result.solids[1]["error"] is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the data limit is read from /proc")
+def test_a_leaf_s_share_counts_all_the_data_it_holds():
+    # The limit counts the data mapped, touched or not: held to its share in
+    # those terms, a leaf's data is its share and no more.
+    share = 2 * 1024**3
+    probe = (
+        "import resource\nfrom cadless import _worker_child\n"
+        "_worker_child._load_kernel = lambda: None\n"
+        f"_worker_child._hold_leaf({share})\n"
+        "print(resource.getrlimit(resource.RLIMIT_DATA)[0])\n"
+    )
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert abs(int(done.stdout) - share) < 256 * 1024
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf holds itself to a share where held")
+def test_a_lone_leaf_under_a_cap_charged_with_reclaimable_cache_keeps_all_it_had(
+    tmp_path, monkeypatch
+):
+    # The bundled stack's worker: a 1024m cap, much of it charged to cache the
+    # kernel would reclaim. A leaf built alone has no limit of its own, as when
+    # leaves were built one at a time; the cgroup holds it.
+    plan = worker._leaf_plan
+    files = _cgroup(tmp_path, memory_max=str(_GIB), memory_current=700 * _MIB)
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: plan(config, wanted, **files))
+    held = _LARGE.replace("200_000_000", "40_000_000")  # about 320 MB
+
+    result = _build(tmp_path, [_to_build(recipe=held)], exec_timeout_secs=120)
+
+    assert result.solids[0]["error"] is None

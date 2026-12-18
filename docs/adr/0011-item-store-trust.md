@@ -239,7 +239,10 @@ Every change that writes, imports into or serves the store keeps all four.
        means. The worker is a child subreaper: whatever a build leaves orphaned
        is reparented to the worker and stays among its descendants however it
        detaches. It runs one build at a time, so every descendant it did not have
-       before a build is that build's, and it kills them before it answers. It
+       before a build is that build's, and it kills them before it answers;
+       a closure's leaves are that one build's, built side by side as children
+       held apart from each other (ADR-0003, layer 2), and the stop of
+       everything the build started runs only while none of them does. It
        refuses being traced, so a build cannot reach into it to stop the kill,
        and a worker that cannot stop everything exits at once, so a restart of
        its container ends what was left. A per-run
