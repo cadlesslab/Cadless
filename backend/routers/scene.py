@@ -15,6 +15,7 @@ keeps a shared cache from handing one reader's answer to another.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Iterator
 from typing import BinaryIO
 
@@ -103,17 +104,37 @@ async def get_mesh(
     if reader is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     return StreamingResponse(
-        _chunks(reader),
+        _chunks(reader, blob.sha256),
         media_type="model/gltf-binary",
         headers={**headers, "Content-Length": str(blob.bytes)},
     )
 
 
-def _chunks(reader: BinaryIO) -> Iterator[bytes]:
-    """``reader`` a chunk at a time, closed once read or once the response is dropped."""
+class MeshChanged(RuntimeError):
+    """A mesh's bytes changed under it while it was served: the response is cut short."""
+
+
+def _chunks(reader: BinaryIO, sha256: str) -> Iterator[bytes]:
+    """``reader`` a chunk at a time, closed once read or once the response is dropped.
+
+    Hashed again as it is sent: the file was checked before, but a writer of
+    the data directory could rewrite it in place between the two, and a reader
+    is never handed bytes other than the ones its row names. The last chunk is
+    held back until the whole is found to be them, so a changed mesh ends the
+    response short rather than complete.
+    """
+    digest = hashlib.sha256()
     with reader:
+        held = b""
         while chunk := reader.read(_CHUNK):
-            yield chunk
+            digest.update(chunk)
+            if held:
+                yield held
+            held = chunk
+        if digest.hexdigest() != sha256:
+            raise MeshChanged("the mesh changed while it was served")
+        if held:
+            yield held
 
 
 def _scene(

@@ -204,9 +204,9 @@ MERGED_REFUSED_LOD = f"{MERGED_LOD};refused"
 #: than they are; past this, the members themselves are the cheaper draw. It
 #: also bounds what one merge holds in memory, and each members node's file.
 MERGED_MOST_BYTES = 4 * 1024 * 1024
-#: The most of a leaf's coarsest mesh a merge reads: a file this size holds more
-#: triangles than a merged mesh of :data:`MERGED_MOST_BYTES` can carry, so one
-#: past it is refused as too large before it is read.
+#: The most a merge reads of its leaves' coarsest meshes, all together: files
+#: this size hold more triangles than a merged mesh of :data:`MERGED_MOST_BYTES`
+#: can carry, so leaves past it are refused as too large before any is read.
 _MERGE_READ_MOST = 4 * MERGED_MOST_BYTES
 _READ_CHUNK = 1024 * 1024
 _MESH_FILES = frozenset(LEVELS)
@@ -2005,25 +2005,27 @@ async def store_merged(
         if member["key"] not in documents
     }
     rows.update({node.key: node for node in await store.nodes(sorted(leaves))})
-    coarse: dict[str, bytes] = {}
 
-    async def leaf_mesh(key: str) -> bytes:
-        if key not in coarse:
+    def coarse_rows(keys: Sequence[str]) -> dict[str, Blob]:
+        """Each leaf's coarsest mesh row, refused as too large where together they
+        are past what a merge reads, before any of them is read."""
+        found = {}
+        for key in keys:
             node = rows.get(key)
             blob = None if node is None else coarsest_mesh(node.blobs)
             if blob is None:
                 raise SolidRefused(f"the leaf {key} has no coarse mesh to merge")
-            if blob.bytes > _MERGE_READ_MOST:
-                raise scene_mesh.MergeTooLarge(
-                    f"the leaf {key}'s coarse mesh is {blob.bytes} bytes"
-                )
-            data = await asyncio.to_thread(
-                solids.read_mesh, key, MERGED, blob.sha256, _MERGE_READ_MOST
-            )
-            if data is None:
-                raise SolidRefused(f"the leaf {key}'s coarse mesh cannot be read")
-            coarse[key] = data
-        return coarse[key]
+            found[key] = blob
+        total = sum(blob.bytes for blob in found.values())
+        if total > _MERGE_READ_MOST:
+            raise scene_mesh.MergeTooLarge(f"its leaves' coarse meshes are {total} bytes")
+        return found
+
+    async def read(key: str, blob: Blob) -> bytes:
+        data = await asyncio.to_thread(solids.read_mesh, key, MERGED, blob.sha256, _MERGE_READ_MOST)
+        if data is None:
+            raise SolidRefused(f"the leaf {key}'s coarse mesh cannot be read")
+        return data
 
     given = []
     for key in documents:
@@ -2032,7 +2034,10 @@ async def store_merged(
             continue
         try:
             parts = _leaves_under(key, documents, scene_mesh.pose_matrix)
-            meshes = {leaf: await leaf_mesh(leaf) for leaf, _ in parts}
+            # Read for this node alone and let go after it: held across nodes,
+            # every leaf of the build would be in memory at once.
+            wanted = coarse_rows(list(dict.fromkeys(leaf for leaf, _ in parts)))
+            meshes = {leaf: await read(leaf, blob) for leaf, blob in wanted.items()}
             data = await asyncio.to_thread(
                 scene_mesh.merge, parts, meshes, most_bytes=MERGED_MOST_BYTES
             )

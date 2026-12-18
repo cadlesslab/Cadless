@@ -2793,6 +2793,9 @@ class Store:
                     # its primary key rather than by building every holder's name.
                     " JOIN script_versions ON o.owner LIKE ?"
                     " AND script_versions.id = CAST(substr(o.owner, ?) AS INTEGER)"
+                    # And spelled as a holder is written: `version:07` or
+                    # `version:7abc` casts to a version's id it does not name.
+                    " AND o.owner = ? || script_versions.id"
                     " JOIN projects ON projects.id = script_versions.project_id"
                     f" WHERE o.key = b.key AND {pred})",
                     (
@@ -2800,6 +2803,7 @@ class Store:
                         f"{key[:2]}/{key}/{file}",
                         f"{_VERSION_HOLDER}%",
                         len(_VERSION_HOLDER) + 1,
+                        _VERSION_HOLDER,
                         *params,
                     ),
                 )

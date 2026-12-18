@@ -575,3 +575,92 @@ def test_a_cached_mesh_is_confirmed_only_to_a_reader_of_it(store, solids, tmp_pa
     assert "Cookie" in first.headers["vary"] and "Authorization" in first.headers["vary"]
     assert (mine.status_code, mine.content) == (304, b"")
     assert theirs.status_code == 404
+
+
+def test_a_mesh_of_more_nodes_than_one_shape_holds_is_refused_before_they_are_walked():
+    document, binary = _triangle_document(2.0)
+    # Nodes that draw nothing, hung under the root: each costs a walk all the same.
+    extra = list(range(len(document["nodes"]), len(document["nodes"]) + scene_mesh.MOST_NODES))
+    document["nodes"][0]["children"] += extra
+    document["nodes"] += [{} for _ in extra]
+
+    with pytest.raises(ValueError, match="nodes"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+def test_leaves_too_large_together_to_merge_are_refused_before_any_is_read(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless import solid_store
+    from cadless.solid_store import MERGED_REFUSED_LOD
+
+    read = []
+    original = solids.read_mesh
+
+    def read_mesh(key, *args, **kwargs):
+        read.append(key)
+        return original(key, *args, **kwargs)
+
+    # Room for either leaf's coarse mesh alone, not for both.
+    monkeypatch.setattr(solid_store, "_MERGE_READ_MOST", len(_triangle_glb(2.0)) + 1)
+    monkeypatch.setattr(solids, "read_mesh", read_mesh)
+    _kept(store, solids, tmp_path, A)
+    _parts, built = _keys(solids)
+
+    node = asyncio.run(store.get_node(built.root))
+    assert [blob.lod for blob in node.blobs] == [MERGED_REFUSED_LOD]
+    assert len(set(read)) <= 1  # the axle's one leaf, never both for the root
+
+
+def test_a_holder_spelled_otherwise_than_its_version_reaches_no_mesh(store, solids, tmp_path):
+    version = _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    async def go():
+        await store.release_node(body, f"version:{version.id}")
+        await store.hold_node(body, f"version:0{version.id}")
+
+    asyncio.run(go())
+    with TestClient(create_app(store=store)) as client:
+        answered = client.get(f"/meshes/{body}/lod0.glb")
+
+    assert answered.status_code == 404
+
+
+def test_a_mesh_rewritten_while_it_is_served_is_cut_short(store, solids, tmp_path, monkeypatch):
+    from backend.routers.scene import MeshChanged
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    original = solids.open_mesh
+
+    def open_mesh(key, file, sha256, cap=None):
+        reader = original(key, file, sha256, cap)
+        # Rewritten in place, the same length, once its bytes were found sound.
+        path = solids.entry(key) / file
+        path.write_bytes(_triangle_glb(9.0))
+        return reader
+
+    monkeypatch.setattr(solids, "open_mesh", open_mesh)
+    with TestClient(create_app(store=store)) as client, pytest.raises(MeshChanged):
+        client.get(f"/meshes/{body}/lod0.glb")
+
+
+def test_a_mesh_whose_json_is_past_the_bound_gives_no_head(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    assert solids.mesh_head(body, "lod2.glb", 10_000) is not None
+    assert solids.mesh_head(body, "lod2.glb", 10) is None
+
+
+def test_a_merged_mesh_is_recorded_only_on_a_members_node(store, solids, tmp_path):
+    from cadless.store import MERGED_LOD, Blob
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    recorded = asyncio.run(store.record_merged(body, Blob("glb", "x", 1, "0" * 64, MERGED_LOD)))
+
+    assert recorded is False
+    assert MERGED_LOD not in [blob.lod for blob in asyncio.run(store.get_node(body)).blobs]

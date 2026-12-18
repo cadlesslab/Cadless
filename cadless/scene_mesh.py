@@ -54,6 +54,10 @@ _WITH_NORMAL, _BARE, _INDEX = 24, 12, 4
 #: shape's, a handful of nodes; a file drawing more is no mesh the store wrote,
 #: and each use is a copy of the mesh's triangles in a merge.
 MOST_DRAWN = 4096
+#: The most nodes a file may hold, each walked whether it draws or not. A
+#: coarse mesh is one shape's handful; past this a file is no mesh the store
+#: wrote, and walking it would cost as much as one far larger drawing.
+MOST_NODES = 4096
 #: Largest magnitude a number in a file is read as: far past any length a build
 #: places, and small enough that no product of two overflows a double.
 _FARTHEST = 1e150
@@ -336,10 +340,13 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
     """Each use of a mesh the default scene draws, with the matrix placing it in the scene's frame.
 
     A node met twice -- a cycle, or a node shared, which glTF forbids -- is
-    refused, so a file cannot hold the walk; so is a file drawing more than
+    refused, so a file cannot hold the walk; so is a file of more than
+    :data:`MOST_NODES` nodes, before any is walked, or drawing more than
     :data:`MOST_DRAWN` uses.
     """
     nodes, meshes, scenes = (_list(document, name) for name in ("nodes", "meshes", "scenes"))
+    if len(nodes) > MOST_NODES:
+        raise ValueError(f"a glTF holds more than {MOST_NODES} nodes")
     scene = _item(scenes, document.get("scene", 0), "scene") if scenes else {"nodes": []}
     drawn: list[tuple[np.ndarray, dict]] = []
     seen: set[int] = set()

@@ -314,12 +314,12 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    placement a node relative to its parent; its meshes by key, served only where
    a version the caller can read holds the key, and each members node's one
    merged coarse mesh, an entry the collection counts as holding no files.
-   A thumbnail, an assembly guide's drawings and the motion an accepted assembly
-   is played from are made *about* a build, and the whole-assembly files are one
-   per build: all are served by media type alone and MUST stay out of the
-   exporter registry, whose per-part naming they do not meet — a kind added
-   there is written and never found, with nothing raising. A mirror test holds
-   the declarations of that vocabulary against each other.
+   A thumbnail, a guide's drawings and the motion an assembly is played from are
+   made *about* a build, and the whole-assembly files are one per build: all are
+   served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST
+   stay out of the exporter registry (`EXPORTERS`, `cadless/exporters.py`), whose
+   per-part naming they do not meet — a kind added there is written and never
+   found. A mirror test holds those declarations against each other.
 6. An execution failure can return to the provider as a repair prompt, and so
    can a post-build check that ran on a program which executed perfectly well:
    the render critique, the geometry assertions, and — on any build of several
