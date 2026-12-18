@@ -13,6 +13,7 @@ module re-exports it for the callers that have always reached it through here.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -23,10 +24,14 @@ from pathlib import Path
 from backend.run_dir import in_thread
 from cadless import staging
 from cadless.assembly_guide import MOTION_FILE
+from cadless.assembly_motion import MAX_MOTION_BYTES
 from cadless.config import settings
 from cadless.exporters import ASSEMBLY_FILES, EXPORTERS, exported_parts
 from cadless.held_files import held_dir
+from cadless.plain_file import open_plain
 from cadless.scoped_store import AnyStore
+
+logger = logging.getLogger(__name__)
 
 #: The kind guide frames are filed under. Deliberately **not** an ``EXPORTERS``
 #: member: a guide is not a format the model was exported to, and adding it there
@@ -153,3 +158,26 @@ async def copy_and_register(store: AnyStore, version_id: int, src_dir: str | Pat
     for kind, target in copied:
         await store.add_artifact(version_id, kind, str(target))
     return len(copied)
+
+
+def _motion_bytes(path: str) -> bytes | None:
+    """The motion file at ``path``, as its bytes, or ``None``, logged, where it cannot be had.
+
+    Not through a link in the file's place. Read no further than one byte past
+    what a motion may take, so a file grown past it is read only as far as it
+    takes to refuse it.
+    """
+    try:
+        with open_plain(path) as fh:
+            return fh.read(MAX_MOTION_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        logger.warning("could not read a stored motion at %s: %s", path, exc)
+        return None
+
+
+async def stored_motion(store: AnyStore, version_id: int) -> bytes | None:
+    """The motion filed with the version, as its bytes; ``None`` where it has none to read."""
+    found = [a for a in await store.list_artifacts(version_id) if a.kind == ASSEMBLY_KIND]
+    if len(found) != 1:
+        return None
+    return await in_thread(_motion_bytes, found[0].path)

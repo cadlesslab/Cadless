@@ -949,3 +949,70 @@ def test_grounding_retrieval_failure_does_not_fail_the_turn(client, store, monke
     assert msgs[1].status == "ok"
     # Generation still ran, with empty grounding (the swallowed-failure default).
     assert pipeline.groundings == [""]
+
+
+def _seed_with_motion(store, tmp_path, stored: bytes) -> int:
+    """A project whose current version stores ``stored`` as its motion."""
+    import asyncio
+
+    motion = tmp_path / "assembly.json"
+    motion.write_bytes(stored)
+
+    async def seed():
+        project = await store.create_project("P")
+        version = await store.add_version(
+            project.id,
+            "two boxes",
+            'params = {"size": 10}\nresult = None\n',
+            ok=True,
+            volume=1.0,
+            bbox=(10, 10, 10),
+            parameters={"size": 10},
+        )
+        await store.add_artifact(version.id, "assembly", str(motion))
+        await store.set_current_version(project.id, version.id)
+        return project.id
+
+    return asyncio.run(seed())
+
+
+def test_a_parameter_edit_in_chat_hands_on_the_motion_stored_with_the_model(
+    client, store, monkeypatch, tmp_path
+):
+    stored = b'{"order": [1, 0], "releases": [[0, 0, 1], []], "stretch": [1, 1]}'
+    pid = _seed_with_motion(store, tmp_path, stored)
+    handed: list = []
+
+    def rebuilt(code, overrides, **kwargs):
+        handed.append(kwargs.get("motion"))
+        return {"ok": False, "error": "not built here", "code": code}
+
+    monkeypatch.setattr("cadless.agent._default_reparametrize", rebuilt)
+    turns = [
+        _tool_turn(tool_use_id="tu-1", name="set_parameters", tool_input={"params": {"size": 20}}),
+        _text_turn("Done."),
+    ]
+    _install(monkeypatch, ScriptedProvider(turns))
+
+    _stream_chat(client, pid, text="make it 20")
+
+    assert handed == [stored]
+
+
+def test_a_chat_turn_that_edits_no_parameters_reads_no_motion(client, store, monkeypatch, tmp_path):
+    from backend import artifact_io
+
+    pid = _seed_with_motion(store, tmp_path, b'{"order": [1, 0]}')
+    read: list = []
+    real = artifact_io.stored_motion
+
+    async def counting(store, version_id):
+        read.append(version_id)
+        return await real(store, version_id)
+
+    monkeypatch.setattr(artifact_io, "stored_motion", counting)
+    _install(monkeypatch, ScriptedProvider([_text_turn("It is two boxes.")]))
+
+    _stream_chat(client, pid, text="what is this?")
+
+    assert read == []
