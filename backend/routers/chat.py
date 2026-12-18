@@ -341,6 +341,11 @@ def _measured_scale(
         ) from exc
 
 
+def _stored_motion(bridge: Callable[..., Any], store: ScopedStore, version_id: int) -> bytes | None:
+    """The motion stored with ``version_id``, read on the loop from the turn's thread."""
+    return bridge(artifact_io.stored_motion(store, version_id))
+
+
 async def _current_model(
     store: ScopedStore, project_id: int
 ) -> tuple[str | None, dict, bool, tuple[float, float, float] | None, ScriptVersion | None]:
@@ -798,6 +803,9 @@ async def chat(
             export_scale=scale,
             measure_scale=measure_scale,
             start_size_mm=current_size,
+            read_motion=(
+                None if current is None else partial(_stored_motion, bridge, store, current.id)
+            ),
             stated_mm=said_before,
             export_dir=str(staging),
             images=image_blocks,

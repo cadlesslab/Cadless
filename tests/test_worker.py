@@ -2133,6 +2133,32 @@ def test_run_code_confirms_an_order_the_search_does_not_find():
     assert res.assembly.releases[1] == pytest.approx(_ALONG_A_KEY)
 
 
+def test_a_rebuild_confirms_the_order_its_stored_motion_holds_without_a_search(tmp_path):
+    # The first build searches and writes the motion it found; a rebuild handed
+    # that motion confirms the same order, a ruling a part, and the record says so.
+    from cadless.assembly_motion import MOTION_FILE
+    from cadless.pipeline import rebuild
+
+    code = (
+        "from build123d import *\n"
+        "result = Compound(children=[Box(20, 20, 10), Pos(20.2, 0, 0) * Box(20, 20, 10)])\n"
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    searched = rebuild(code, export_dir=str(first), describe=False)
+    assert searched.ok, searched.error
+    assert searched.result.assembly.declared is None
+
+    stored = (first / MOTION_FILE).read_bytes()
+    confirmed = rebuild(code, export_dir=str(second), describe=False, motion=stored)
+
+    assert confirmed.ok, confirmed.error
+    assert confirmed.result.assembly.declared == {"binds": False, "outcome": "confirmed"}
+    assert confirmed.result.assembly.order == json.loads(stored)["order"]
+
+
 def test_run_code_says_where_a_declared_order_stops():
     from cadless.assembly_check import CheckRequest
 
