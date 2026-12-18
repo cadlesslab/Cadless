@@ -57,6 +57,10 @@ _SQL_IN_CHUNK = 500
 
 #: How a version is named as the holder of the node its build is: this, then its id.
 _VERSION_HOLDER = "version:"
+#: The name a members node's merged coarse mesh's blob row is filed under, beside
+#: its key and kind; the mark of a merge refused begins with it too. Named here,
+#: where the rows are counted, for the solid store that writes them.
+MERGED_LOD = "lod=2;merged"
 
 # Publishing a project somewhere used to be this engine's own business, and its
 # two columns sat on `projects`. The capability belongs to whichever build
@@ -2417,7 +2421,9 @@ class Store:
         :func:`cadless.solid_store.store_parts`, and the build's members nodes are
         written over them as :func:`cadless.members.build_nodes` gives them, with a row
         for each member. Every node is held for the version, as ``version:<id>``, and
-        the root's key recorded as its ``root_key``; the key is returned.
+        the root's key recorded as its ``root_key``; the key is returned. Each
+        members node is then given its merged coarse mesh, best effort, by
+        :func:`~cadless.solid_store.store_merged`.
 
         Scoped as :meth:`keep_version_solid` is. The members nodes, their rows,
         their holds and the root are written in one transaction that finds the
@@ -2440,7 +2446,12 @@ class Store:
         """
         # Imported here: the solid store's module imports this one.
         from cadless.members import MAX_NODES, build_nodes, node_count  # noqa: PLC0415
-        from cadless.solid_store import SolidRefused, retire_solid, store_parts  # noqa: PLC0415
+        from cadless.solid_store import (  # noqa: PLC0415
+            SolidRefused,
+            retire_solid,
+            store_merged,
+            store_parts,
+        )
 
         await self._writable_version(version_id, owner)
         # Both come from the build; the part list is what the version shows, so
@@ -2526,6 +2537,9 @@ class Store:
                 except Exception:
                     logger.warning("could not let go of the part %s", key, exc_info=True)
             raise
+        # Once the tree is the version's: a viewer draws each members node by one
+        # coarse mesh before its members arrive, and a node with none is still drawn.
+        await store_merged(self, solids, {node.key: node.document for node in built.nodes})
         return built.root
 
     async def _kept_parts(self, version_id: int) -> list[dict] | None:
@@ -2610,29 +2624,8 @@ class Store:
             await db.commit()
 
     async def get_node(self, key: str) -> StoredNode | None:
-        async with self._connect() as db:
-            row = await (await db.execute("SELECT * FROM nodes WHERE key = ?", (key,))).fetchone()
-            if row is None:
-                return None
-            files = await (
-                await db.execute(
-                    "SELECT kind, path, bytes, sha256, lod FROM blobs WHERE key = ?"
-                    " ORDER BY kind, lod",
-                    (key,),
-                )
-            ).fetchall()
-        return StoredNode(
-            key=row["key"],
-            kind=row["kind"],
-            doc=json.loads(row["doc_json"]),
-            recipe=row["recipe"],
-            params=json.loads(row["params_json"]) if row["params_json"] else {},
-            created_at=row["created_at"],
-            used_at=row["used_at"],
-            blobs=tuple(
-                Blob(r["kind"], r["path"], r["bytes"], r["sha256"], r["lod"]) for r in files
-            ),
-        )
+        found = await self._nodes([key])
+        return found[0] if found else None
 
     async def hold_node(self, key: str, owner: str) -> None:
         """Record that ``owner`` holds ``key``. A recall removes a held node all the same.
@@ -2664,12 +2657,20 @@ class Store:
             }
 
     async def unheld_nodes(self) -> list[UnheldNode]:
-        """Every node no one holds and no node places, least recently used first."""
+        """Every node no one holds and no node places, least recently used first.
+
+        A node's bytes leave out a members node's merged coarse mesh: that is a
+        preview of what it places, made again whenever its tree is kept, not a
+        solid a later build would find stored. Counted, it would keep an unheld
+        members node, and with it every node it places, under the bytes the
+        unheld solids may take, and that bound would stop holding.
+        """
         async with self._connect() as db:
             rows = await (
                 await db.execute(
                     "SELECT n.key, COALESCE(n.used_at, n.created_at) AS used_at,"
-                    " (SELECT COALESCE(SUM(b.bytes), 0) FROM blobs b WHERE b.key = n.key) AS bytes"
+                    " (SELECT COALESCE(SUM(b.bytes), 0) FROM blobs b WHERE b.key = n.key"
+                    f" AND b.lod NOT LIKE '{MERGED_LOD}%') AS bytes"
                     " FROM nodes n"
                     " WHERE NOT EXISTS (SELECT 1 FROM node_owners o WHERE o.key = n.key)"
                     " AND NOT EXISTS (SELECT 1 FROM node_members m WHERE m.child_key = n.key)"
@@ -2686,6 +2687,124 @@ class Store:
                 "UPDATE nodes SET used_at = ? WHERE key = ?", [(now, key) for key in keys]
             )
             await db.commit()
+
+    async def record_merged(self, key: str, blob: Blob) -> bool:
+        """Record ``blob`` as the merged coarse mesh of the members node ``key``; whether it was.
+
+        Not where ``key`` is no members node by then -- retired since, its entry
+        left for the sweep of entries with no rows -- and never over a row
+        already there: the first mesh put in place is the one kept.
+        """
+        async with self._connect() as db:
+            cur = await db.execute(
+                "INSERT OR IGNORE INTO blobs (key, kind, lod, path, bytes, sha256)"
+                " SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS"
+                " (SELECT 1 FROM nodes WHERE key = ? AND kind = 'members')",
+                (key, blob.kind, blob.lod, blob.path, blob.bytes, blob.sha256, key),
+            )
+            await db.commit()
+        return cur.rowcount > 0
+
+    async def version_nodes(
+        self, version_id: int, *, most: int, owner: Owner = UNSCOPED
+    ) -> tuple[str, dict[str, StoredNode]] | None:
+        """The root of the version ``version_id`` and every node under it, each once, by key.
+
+        ``None`` where this owner cannot see the version, or its solid is not
+        stored. The nodes are the installation's, reached here only through a
+        version the owner can read. Raises ``OverflowError`` past ``most``
+        nodes, before any more are read.
+        """
+        version = await self.get_version(version_id, owner=owner)
+        if version is None or version.root_key is None:
+            return None
+        found: dict[str, StoredNode] = {}
+        ahead = [version.root_key]
+        while ahead:
+            wanted = [key for key in dict.fromkeys(ahead) if key not in found]
+            ahead = []
+            for node in await self.nodes(wanted):
+                found[node.key] = node
+                if len(found) > most:
+                    raise OverflowError(f"version {version_id} holds more than {most} nodes")
+                if node.kind == "members":
+                    ahead.extend(m.get("key") for m in node.doc.get("members", []))
+        if version.root_key not in found:
+            return None
+        return version.root_key, found
+
+    async def nodes(self, keys: Sequence[str]) -> list[StoredNode]:
+        """The node recorded under each of ``keys`` that has one, read in batches."""
+        found: list[StoredNode] = []
+        wanted = list(dict.fromkeys(keys))
+        for start in range(0, len(wanted), _SQL_IN_CHUNK):
+            found += await self._nodes(wanted[start : start + _SQL_IN_CHUNK])
+        return found
+
+    async def _nodes(self, keys: Sequence[str]) -> list[StoredNode]:
+        marks = ",".join("?" * len(keys))
+        async with self._connect() as db:
+            rows = await (
+                await db.execute(f"SELECT * FROM nodes WHERE key IN ({marks})", list(keys))
+            ).fetchall()
+            files = await (
+                await db.execute(
+                    "SELECT key, kind, path, bytes, sha256, lod FROM blobs"
+                    f" WHERE key IN ({marks}) ORDER BY key, kind, lod",
+                    list(keys),
+                )
+            ).fetchall()
+        blobs: dict[str, list[Blob]] = {}
+        for r in files:
+            blobs.setdefault(r["key"], []).append(
+                Blob(r["kind"], r["path"], r["bytes"], r["sha256"], r["lod"])
+            )
+        return [
+            StoredNode(
+                key=row["key"],
+                kind=row["kind"],
+                doc=json.loads(row["doc_json"]),
+                recipe=row["recipe"],
+                params=json.loads(row["params_json"]) if row["params_json"] else {},
+                created_at=row["created_at"],
+                used_at=row["used_at"],
+                blobs=tuple(blobs.get(row["key"], ())),
+            )
+            for row in rows
+        ]
+
+    async def readable_mesh(self, key: str, file: str, *, owner: Owner = UNSCOPED) -> Blob | None:
+        """The blob row of the mesh ``file`` of the node ``key``, where ``owner`` may read it.
+
+        Readable only where a version this owner can see holds the node: a key
+        is content, and whoever holds a version holding it has it already, but a
+        key learnt any other way -- from a version they cannot see -- reaches
+        nothing. ``None`` alike where there is no such node, no such mesh or no
+        such version, so the answer never says which.
+        """
+        pred, params = _owner_sql(owner)
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT b.kind, b.path, b.bytes, b.sha256, b.lod FROM blobs b"
+                    " WHERE b.key = ? AND b.kind = 'glb' AND b.path = ?"
+                    " AND EXISTS (SELECT 1 FROM node_owners o"
+                    # By the id the holder names, so the version is found by
+                    # its primary key rather than by building every holder's name.
+                    " JOIN script_versions ON o.owner LIKE ?"
+                    " AND script_versions.id = CAST(substr(o.owner, ?) AS INTEGER)"
+                    " JOIN projects ON projects.id = script_versions.project_id"
+                    f" WHERE o.key = b.key AND {pred})",
+                    (
+                        key,
+                        f"{key[:2]}/{key}/{file}",
+                        f"{_VERSION_HOLDER}%",
+                        len(_VERSION_HOLDER) + 1,
+                        *params,
+                    ),
+                )
+            ).fetchone()
+        return None if row is None else Blob(*row)
 
     async def node_holders(self, key: str) -> list[str]:
         async with self._connect() as db:

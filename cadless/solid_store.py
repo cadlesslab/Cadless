@@ -65,9 +65,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mappi
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, BinaryIO
 
-from cadless import staging
+from cadless import scene_mesh, staging
 from cadless.artifact_kinds import LEVEL_FILES
+from cadless.assembly_tree import MAX_PARTS
 from cadless.config import Settings, settings
 from cadless.item_key import (
     DEFINITIONS_VERSION,
@@ -79,7 +81,7 @@ from cadless.item_key import (
 )
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
-from cadless.store import Blob, NodeInUse, Store
+from cadless.store import MERGED_LOD, Blob, NodeInUse, Store
 from cadless.worker import ToolchainUnnamed, accepted_toolchain, measure_solids, named_toolchain
 
 logger = logging.getLogger(__name__)
@@ -192,6 +194,22 @@ _HELD = 1e-6
 LEVELS = ("model.glb", *LEVEL_FILES)
 #: The longest mesher name a level is recorded with.
 _MESHER_MAX = 400
+#: A members node's one mesh: its leaves' coarsest meshes merged, placed as it places them.
+MERGED = LEVEL_FILES[-1]
+#: The row a members node whose merge was refused as too large is marked with,
+#: so it is not merged again every time its tree is kept. It names no file.
+MERGED_REFUSED_LOD = f"{MERGED_LOD};refused"
+#: The most a merged coarse mesh may be. It stands in for a sub-assembly until
+#: its members arrive, so it is worth fetching only while it is far smaller
+#: than they are; past this, the members themselves are the cheaper draw. It
+#: also bounds what one merge holds in memory, and each members node's file.
+MERGED_MOST_BYTES = 4 * 1024 * 1024
+#: The most of a leaf's coarsest mesh a merge reads: a file this size holds more
+#: triangles than a merged mesh of :data:`MERGED_MOST_BYTES` can carry, so one
+#: past it is refused as too large before it is read.
+_MERGE_READ_MOST = 4 * MERGED_MOST_BYTES
+_READ_CHUNK = 1024 * 1024
+_MESH_FILES = frozenset(LEVELS)
 
 
 @dataclass(frozen=True)
@@ -608,6 +626,145 @@ class SolidStore:
             logger.warning("the solid stored under %s is not the one its record names", key)
             return None
         return data, measured
+
+    def read_mesh(self, key: str, file: str, sha256: str, cap: int | None = None) -> bytes | None:
+        """The mesh ``file`` of the entry under ``key``, as its blob row names it by ``sha256``.
+
+        ``None`` where there is none to read: no entry, no such plain file in
+        it, a file past ``cap`` bytes (the store's own where none is given), or
+        one whose bytes are not the ones its row names -- a reader is never
+        handed a mesh other than the one recorded. Each is logged, as
+        :meth:`held` logs a solid it cannot read. Read through the entry's
+        directory opened without following a link. Raises :class:`SolidRefused`
+        where ``key`` is no key or ``file`` none of an entry's meshes, before
+        anything is opened.
+        """
+        reader = self.open_mesh(key, file, sha256, cap)
+        if reader is None:
+            return None
+        with reader:
+            return reader.read()
+
+    def open_mesh(
+        self, key: str, file: str, sha256: str, cap: int | None = None
+    ) -> BinaryIO | None:
+        """The mesh ``file`` of the entry under ``key``, open at its start once its bytes
+        are found to be the ones ``sha256`` names; ``None`` as :meth:`read_mesh` answers.
+
+        Read through once to check them, never held whole, so a large mesh is
+        served a chunk at a time from the very file checked. The caller closes it.
+        """
+        if file not in _MESH_FILES:
+            raise SolidRefused(f"{file!r} is no mesh of an entry")
+        found = self.entry(key)
+        if found is None:
+            logger.warning("there is no entry under %s to read the mesh %s of", key, file)
+            return None
+        cap = self.cap if cap is None else cap
+        try:
+            directory = staging.hold(found)
+        except (StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            reader = staging.open_file(directory, file, cap)
+        except (StagingRefused, OSError) as unread:
+            logger.warning("the mesh %s stored under %s cannot be read: %s", file, key, unread)
+            return None
+        finally:
+            os.close(directory)
+        try:
+            digest = hashlib.sha256()
+            read = 0
+            while chunk := reader.read(_READ_CHUNK):
+                read += len(chunk)
+                if read > cap:
+                    raise StagingRefused(f"{file} grew past the cap of {cap} while it was read")
+                digest.update(chunk)
+            if digest.hexdigest() != sha256:
+                raise StagingRefused(f"{file} is not the mesh its row names")
+            reader.seek(0)
+        except (StagingRefused, OSError) as unread:
+            reader.close()
+            logger.warning("the mesh %s stored under %s cannot be read: %s", file, key, unread)
+            return None
+        return reader
+
+    def mesh_head(self, key: str, file: str, most: int) -> bytes | None:
+        """The start of the mesh ``file`` under ``key``: its header and JSON chunk, no more.
+
+        Enough to read the mesh's bounds by, without reading or hashing its
+        triangles. ``None``, logged, where the file cannot be read, is no binary
+        glTF, or its JSON is past ``most`` bytes. Its bytes are not checked
+        against a row: what is read of it is a box to draw until the mesh
+        itself arrives, and the mesh is checked when it is served.
+        """
+        if file not in _MESH_FILES:
+            raise SolidRefused(f"{file!r} is no mesh of an entry")
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            directory = staging.hold(found)
+            try:
+                reader = staging.open_file(directory, file, self.cap)
+            finally:
+                os.close(directory)
+            with reader:
+                head = reader.read(scene_mesh.HEAD_BYTES)
+                size = scene_mesh.json_length(head)
+                if size > most:
+                    raise ValueError(f"its JSON is {size} bytes, past {most}")
+                return head + reader.read(size)
+        except (StagingRefused, OSError, ValueError) as unread:
+            logger.warning("the mesh %s stored under %s cannot be read: %s", file, key, unread)
+            return None
+
+    def put_merged(self, key: str, data: bytes) -> StoredFile:
+        """Put ``data`` in place as the merged coarse mesh of the members node ``key``.
+
+        Written whole under ``.incoming/`` and renamed into place, so a reader
+        never meets half of one, and the first written is kept: where an entry
+        already stands under the key, its mesh is what is returned. A members
+        node's entry holds this one file and no record; its blob row is its
+        record, and it is retired with its node as any entry is.
+
+        Raises :class:`SolidRefused` where ``key`` is no key, ``data`` is past
+        the store's cap, or the entry standing under the key holds no mesh that
+        can be read.
+        """
+        self._dir(key)
+        if len(data) > self.cap:
+            raise SolidRefused(f"the merged mesh is {len(data)} bytes, past the cap of {self.cap}")
+        self._writable()
+        incoming, claim = self._claim_incoming()
+        placed = False
+        try:
+            staging.write_file(claim, MERGED, data)
+            os.fsync(claim)
+            prefix = self._held_prefix(key)
+            try:
+                placed = _placed(incoming, claim, key, prefix)
+            finally:
+                os.close(prefix)
+        finally:
+            os.close(claim)
+            if not placed:
+                _discard_in_holder(incoming)
+        if placed:
+            return StoredFile(MERGED, len(data), hashlib.sha256(data).hexdigest())
+        found = self.entry(key)
+        if found is None:
+            raise SolidRefused(f"the entry under {key} went while its merged mesh was put")
+        try:
+            directory = staging.hold(found)
+            try:
+                size, digest = staging.digest_file(directory, MERGED, self.cap)
+            finally:
+                os.close(directory)
+        except (StagingRefused, OSError) as unread:
+            raise SolidRefused(f"the entry under {key} holds no merged mesh: {unread}") from None
+        return StoredFile(MERGED, size, digest)
 
     def put(
         self,
@@ -1819,6 +1976,112 @@ async def retire_solid(
         if taken[0] is not None:
             await _removed(taken[0])
     return forgotten or taken[0] is not None
+
+
+async def store_merged(
+    store: Store, solids: SolidStore, documents: Mapping[str, dict]
+) -> list[str]:
+    """Give each members node of ``documents`` its merged coarse mesh; the keys given one.
+
+    ``documents`` are members documents by key, each placing leaves and others
+    of them. A node's mesh is every leaf under it, at the poses composed down to
+    it, each drawn by its own coarsest mesh as its blob row names it, merged by
+    :func:`cadless.scene_mesh.merge` within :data:`MERGED_MOST_BYTES`; it is put
+    in place under the node's key and its key's lock, and recorded as the node's
+    blob row. A node already holding one, or marked as too large for one, is
+    passed over; a node found too large is marked so, and is not merged again
+    each time its tree is kept.
+
+    Best effort, node by node: the build is kept whether or not a viewer can
+    draw it coarse first, so a node whose mesh cannot be made -- a leaf with no
+    mesh that reads, a merge past the bound -- is logged and passed over, and
+    the others are still given theirs.
+    """
+    rows = {node.key: node for node in await store.nodes(list(documents))}
+    leaves = {
+        member["key"]
+        for document in documents.values()
+        for member in document["members"]
+        if member["key"] not in documents
+    }
+    rows.update({node.key: node for node in await store.nodes(sorted(leaves))})
+    coarse: dict[str, bytes] = {}
+
+    async def leaf_mesh(key: str) -> bytes:
+        if key not in coarse:
+            node = rows.get(key)
+            blob = None if node is None else coarsest_mesh(node.blobs)
+            if blob is None:
+                raise SolidRefused(f"the leaf {key} has no coarse mesh to merge")
+            if blob.bytes > _MERGE_READ_MOST:
+                raise scene_mesh.MergeTooLarge(
+                    f"the leaf {key}'s coarse mesh is {blob.bytes} bytes"
+                )
+            data = await asyncio.to_thread(
+                solids.read_mesh, key, MERGED, blob.sha256, _MERGE_READ_MOST
+            )
+            if data is None:
+                raise SolidRefused(f"the leaf {key}'s coarse mesh cannot be read")
+            coarse[key] = data
+        return coarse[key]
+
+    given = []
+    for key in documents:
+        node = rows.get(key)
+        if node is None or any(blob.lod.startswith(MERGED_LOD) for blob in node.blobs):
+            continue
+        try:
+            parts = _leaves_under(key, documents, scene_mesh.pose_matrix)
+            meshes = {leaf: await leaf_mesh(leaf) for leaf, _ in parts}
+            data = await asyncio.to_thread(
+                scene_mesh.merge, parts, meshes, most_bytes=MERGED_MOST_BYTES
+            )
+            async with _locked(solids, key) as lock:
+                kept = await _in_thread(lock, solids.put_merged, key, data)
+                path = f"{key[:2]}/{key}/{MERGED}"
+                blob = Blob("glb", path, kept.bytes, kept.sha256, MERGED_LOD)
+                recorded = await store.record_merged(key, blob)
+            if recorded:
+                given.append(key)
+        except scene_mesh.MergeTooLarge as large:
+            logger.info("no merged coarse mesh is kept for %s: %s", key, large)
+            await store.record_merged(key, Blob("glb", "", 0, "", MERGED_REFUSED_LOD))
+        except (SolidRefused, ValueError, OSError) as unmade:
+            logger.warning("no merged coarse mesh is kept for %s: %s", key, unmade)
+    return given
+
+
+def coarsest_mesh(blobs: Sequence[Blob]) -> Blob | None:
+    """The blob row of a leaf's coarsest mesh among its ``blobs``, the one a merge draws it by."""
+    return next((blob for blob in blobs if blob.path.endswith(f"/{MERGED}") and blob.lod), None)
+
+
+#: The most leaves one merged mesh places: a build places no more parts than this.
+_MERGED_MOST = MAX_PARTS
+
+
+def _leaves_under(
+    key: str, documents: Mapping[str, dict], matrix_of: Callable[[Sequence[float]], Any]
+) -> list[tuple[str, Any]]:
+    """Every leaf under the members node ``key``, with the matrix placing it in ``key``'s frame.
+
+    Raises :class:`~cadless.scene_mesh.MergeTooLarge` past :data:`_MERGED_MOST`
+    placements, before any more are listed: nodes shared down a tree multiply
+    what one places.
+    """
+    out: list[tuple[str, Any]] = []
+    ahead = [(key, matrix_of((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)))]
+    while ahead:
+        at, placed = ahead.pop()
+        for member in documents[at]["members"]:
+            matrix = placed @ matrix_of(member["pose"])
+            if member["key"] in documents:
+                ahead.append((member["key"], matrix))
+                continue
+            if len(out) >= _MERGED_MOST:
+                raise scene_mesh.MergeTooLarge(f"{key} places more than {_MERGED_MOST} leaves")
+            out.append((member["key"], matrix))
+    return out
 
 
 async def collect(
