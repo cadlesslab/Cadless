@@ -664,3 +664,29 @@ def test_a_merged_mesh_is_recorded_only_on_a_members_node(store, solids, tmp_pat
 
     assert recorded is False
     assert MERGED_LOD not in [blob.lod for blob in asyncio.run(store.get_node(body)).blobs]
+
+
+def test_a_mesh_drawn_with_more_primitives_than_one_shape_holds_is_refused():
+    document, binary = _triangle_document(2.0)
+    # Few enough nodes and draws each; their primitives over every draw are not.
+    draws = scene_mesh.MOST_PRIMITIVE_USES // 200 + 1
+    primitive = document["meshes"][0]["primitives"][0]
+    document["meshes"][0]["primitives"] = [primitive] * 200
+    document["nodes"][0]["children"] = list(range(1, draws + 1))
+    document["nodes"][1:] = [{"mesh": 0} for _ in range(draws)]
+
+    with pytest.raises(ValueError, match="primitives"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+@pytest.mark.parametrize("where", ["scene", "children"])
+def test_a_node_list_longer_than_a_file_s_nodes_is_refused_before_it_is_walked(where):
+    document, binary = _triangle_document(2.0)
+    repeated = scene_mesh.MOST_NODES + 1
+    if where == "scene":
+        document["scenes"][0]["nodes"] = [0] * repeated
+    else:
+        document["nodes"][0]["children"] = [1] * repeated
+
+    with pytest.raises(ValueError, match="lists more than"):
+        scene_mesh.bounds(_glb(document, binary))
