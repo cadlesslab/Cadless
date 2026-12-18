@@ -50,6 +50,7 @@ from cadless.assembly_check import (
     evaluate_lone_part,
     evaluate_requested_size,
 )
+from cadless.assembly_measure import MEASURED_PARTS_MOST
 from cadless.assertions import (
     GeometryAssertions,
     GeometrySignature,
@@ -996,17 +997,18 @@ class Pipeline:
         whether or not anything is drawn. Parts that cannot be read cost the
         travel and not the motion: the file is written without it, and the
         viewport spaces the parts the way it did before travel was measured.
-        So do parts past the bound :func:`_read_meshes` holds. An order of more
-        than :data:`MESHES_MOST_PARTS` parts is written as no motion at all:
-        spacing them takes time in the square of their number, meshes or none.
+        So do parts past the bound :func:`_read_meshes` holds, a kit of hundreds
+        of parts among them. An order of more than :data:`MOTION_MOST_PARTS`
+        parts is written as no motion at all: spacing compares each part with
+        every part placed before it, and that work is held to a bound.
         """
         if not export_dir:
             return
-        if len(order) > MESHES_MOST_PARTS:
+        if len(order) > MOTION_MOST_PARTS:
             logger.warning(
                 "assembly motion: %d parts, past %d, writing none",
                 len(order),
-                MESHES_MOST_PARTS,
+                MOTION_MOST_PARTS,
             )
             return
         try:
@@ -1398,11 +1400,17 @@ def _sweep_the_exports(export_dir, swept, what: str) -> None:
 #: measure its motion's travel or draw its guide, and the most bytes between
 #: them: as many as a binary STL of 200,000 triangles. Reading takes memory and
 #: time in proportion to the triangles, in the process serving everyone, and
-#: whoever's code built the meshes decides how many there are. Spacing the
-#: parts takes time in the square of their number, so the motion of an order of
-#: more parts than this is not written at all.
+#: whoever's code built the meshes decides how many there are. Past either the
+#: motion is written without travel, and the guide drawn without frames.
 MESHES_MOST_PARTS = 64
 MESHES_MOST_BYTES = binary_stl.length_of(200_000)
+
+#: The most parts an order's motion is written for. Spacing the parts compares
+#: each with every part placed before it, so the order is held to a bound rather
+#: than left to whatever a reply says; the same number as
+#: :data:`~cadless.assembly_measure.MEASURED_PARTS_MOST`, so an order of no more
+#: parts than the check measures is never refused its motion here.
+MOTION_MOST_PARTS = MEASURED_PARTS_MOST
 
 
 def _read_meshes(directory: Path, past: str) -> list | None:

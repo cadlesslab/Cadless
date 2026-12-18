@@ -281,16 +281,65 @@ def test_each_mesh_is_read_to_no_more_than_it_lists(monkeypatch, tmp_path):
     ]
 
 
-def test_a_build_of_more_parts_than_the_bound_writes_no_motion(monkeypatch, tmp_path):
-    """Spacing the parts takes time in the square of their number, with or
-    without their meshes."""
-    monkeypatch.setattr(pipeline, "MESHES_MOST_PARTS", 1)
+def test_a_build_of_more_parts_than_any_measured_order_writes_no_motion(monkeypatch, tmp_path):
+    """An order longer than the assembly check measures did not come from it."""
+    monkeypatch.setattr(pipeline, "MOTION_MOST_PARTS", 1)
     _stub_run_code(monkeypatch, _built(_sound()))
     _export_two_parts(tmp_path)
 
     rebuild("code", export_dir=str(tmp_path), describe=False)
 
     assert not (tmp_path / MOTION_FILE).exists()
+
+
+def _kit(count: int) -> AssemblyMeasurements:
+    """``count`` parts stacked in a column, each going on from above, the first
+    standing: a kit flat in one file, as a catalog item of hundreds of parts is."""
+    return AssemblyMeasurements(
+        part_bboxes=[[10.0, 10.0, 10.0]] * count,
+        overlaps=[],
+        gaps=[[index, index + 1, 0.0] for index in range(count - 1)],
+        order=list(range(count)),
+        releases=[[]] + [[0.0, 0.0, 1.0]] * (count - 1),
+    )
+
+
+def test_an_order_of_501_parts_writes_no_motion(monkeypatch, tmp_path):
+    """The assembly check measures no more than 500 parts, so an order of more
+    did not come from it, and spacing it is work nobody's measurement asked for."""
+    _stub_run_code(monkeypatch, _built(_kit(501)))
+
+    rebuild("code", export_dir=str(tmp_path), describe=False)
+
+    assert not (tmp_path / MOTION_FILE).exists()
+
+
+def test_an_order_of_500_parts_writes_its_motion(monkeypatch, tmp_path):
+    _stub_run_code(monkeypatch, _built(_kit(500)))
+
+    rebuild("code", export_dir=str(tmp_path), describe=False)
+
+    assert len(_motion(tmp_path)["order"]) == 500
+
+
+def test_a_kit_of_183_parts_writes_a_motion_the_viewport_plays(monkeypatch, tmp_path):
+    """Past the 64 part files the meshes are read to, the motion is written with
+    the spacing alone, as for parts that cannot be read: refused, a kit of
+    hundreds of parts had no player at all."""
+    from cadless.assembly_motion import read_motion
+
+    _stub_run_code(monkeypatch, _built(_kit(183)))
+    triangle = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
+    for index in range(183):
+        (tmp_path / f"model_p{index}.stl").write_bytes(b"\0" * 80 + struct.pack("<I", 1) + triangle)
+
+    rb = rebuild("code", export_dir=str(tmp_path), describe=False)
+
+    assert rb.ok is True
+    motion = read_motion((tmp_path / MOTION_FILE).read_bytes(), range(183))
+    assert motion["order"] == list(range(183))
+    assert motion["stretch"][-1] == 182
+    assert "travel" not in motion
 
 
 def test_a_build_reads_no_mesh_past_the_most_part_files_the_bound_allows(monkeypatch, tmp_path):
@@ -356,3 +405,31 @@ def test_a_refused_rebuild_leaves_no_motion_from_an_earlier_build(monkeypatch, t
     assert rb.ok is False
     assert not (tmp_path / MOTION_FILE).exists()
     assert rb.guide is None
+
+
+def test_a_build_s_guide_whose_step_frames_fail_otherwise_than_on_a_bound_keeps_its_steps(
+    monkeypatch, tmp_path, caplog
+):
+    """Only a bound held draws the exploded view in their place; a renderer that
+    breaks is a failure, logged as one, and costs the drawings alone."""
+    import cadless.assembly_guide as guide
+
+    _stub_run_code(monkeypatch, _built(_kit(4)))
+    triangle = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0)
+    for index in range(4):
+        (tmp_path / f"model_p{index}.stl").write_bytes(b"\0" * 80 + struct.pack("<I", 1) + triangle)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("the renderer broke")
+
+    monkeypatch.setattr(guide, "render_bytes", broken)
+
+    with caplog.at_level("WARNING"):
+        rb = rebuild("code", export_dir=str(tmp_path))
+
+    assert rb.guide["steps"]
+    assert rb.guide["frames"] == 0
+    assert not list(tmp_path.glob("guide_f*.png"))
+    (line,) = [r for r in caplog.records if "drawing failed" in r.getMessage()]
+    assert line.exc_info is not None
+    assert not [r for r in caplog.records if "exploded view alone" in r.getMessage()]

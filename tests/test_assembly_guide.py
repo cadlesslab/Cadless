@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from cadless.assembly_guide import (
+    EXPLODE_FRACTION,
     STEP_FRAME_MIN_PARTS,
     _frame_offsets,
     compose,
@@ -116,6 +117,93 @@ def test_the_motion_still_says_how_many_spacings_each_part_goes():
     from cadless.assembly_guide import motion_payload
 
     assert motion_payload(_CHAIN_ORDER, _CHAIN_RELEASES)["stretch"] == [2, 1, 1]
+
+
+def _pair_walk_stretch(index, order, releases):
+    """How many spacings a part goes out, counted the way it was before it was
+    counted in one matrix product: a walk over the parts placed before it."""
+    from cadless.assembly_guide import _is_heading, _unit
+    from cadless.assembly_motion import SAME_HEADING_TOLERANCE
+
+    if index not in order or index >= len(releases) or not _is_heading(releases[index]):
+        return 1
+    heading = _unit(releases[index])
+    before = list(order)[: list(order).index(index)]
+    return 1 + sum(
+        1
+        for other in before
+        if other < len(releases)
+        and _is_heading(releases[other])
+        and float(np.dot(_unit(releases[other]), heading)) >= 1 - SAME_HEADING_TOLERANCE
+    )
+
+
+def test_the_spacings_counted_at_once_are_the_ones_counted_part_by_part():
+    """The counts a viewer without travel spaces a kit by are the ones the pair
+    walk gave, across a block of compared rows and past it: a count that drops
+    or doubles a row moves the parts of a file written without travel."""
+    from cadless.assembly_guide import motion_payload
+
+    rng = np.random.default_rng(7)
+    headings = [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], []]
+    count = 600
+    releases = [headings[int(i)] for i in rng.integers(0, len(headings), count)]
+    releases[5] = [0.0, 1e-7, 1.0]  # the same direction within the tolerance
+    releases[9] = [0.0, 0.0, 0.0]  # no direction at all
+    order = [int(i) for i in rng.permutation(count)]
+
+    assert motion_payload(order, releases)["stretch"] == [
+        _pair_walk_stretch(index, order, releases) for index in range(count)
+    ]
+
+
+def test_the_spacings_of_a_kit_of_hundreds_of_parts_cost_no_noticeable_time():
+    """Counted pair by pair in Python, the spacings of a kit grew with the
+    square of its parts in the process serving everyone; that is what kept a
+    kit of more than 64 parts from any motion."""
+    import time
+
+    from cadless.assembly_guide import motion_payload
+
+    count = 500
+    releases = [[]] + [[0.0, 0.0, 1.0] if i % 3 else [1.0, 0.0, 0.0] for i in range(1, count)]
+
+    started = time.process_time()
+    payload = motion_payload(list(range(count)), releases)
+    spent = time.process_time() - started
+
+    # Each part goes out past the parts before it leaving its way: two of every
+    # three up, the third along X, and the first standing.
+    assert payload["stretch"] == [1] + [
+        1 + (i - 1) - (i - 1) // 3 if i % 3 else 1 + (i - 1) // 3 for i in range(1, count)
+    ]
+    assert spent < 0.5, spent
+
+
+def test_a_motion_without_travel_keeps_its_parts_within_two_and_a_half_times_the_model():
+    """Spaced alone, a stack of 183 parts sent its top part 64 times the model's
+    size away; the spacing is cut so the furthest stays within the spread a
+    measured travel is held to, and no closer than a gap a reader can see."""
+    from cadless.assembly_guide import MAX_SPREAD, MIN_EXPLODE_FRACTION, motion_payload
+
+    stack = motion_payload(list(range(183)), [[]] + [[0.0, 0.0, 1.0]] * 182)
+    short = motion_payload(list(range(10)), [[]] + [[0.0, 0.0, 1.0]] * 9)
+    pair = motion_payload([0, 1], [[], [0.0, 0.0, 1.0]])
+
+    assert stack["explode_fraction"] == MIN_EXPLODE_FRACTION
+    assert short["explode_fraction"] == pytest.approx(MAX_SPREAD / 9)
+    assert max(short["stretch"]) * short["explode_fraction"] == pytest.approx(MAX_SPREAD)
+    assert pair["explode_fraction"] == EXPLODE_FRACTION
+
+
+def test_a_motion_with_travel_keeps_the_usual_spacing_for_a_viewer_that_predates_it():
+    from cadless.assembly_guide import motion_payload
+
+    meshes = [_cube((0.0, 0.0, 10.0 * i)) for i in range(8)]
+    payload = motion_payload(list(range(8)), [[]] + [[0.0, 0.0, 1.0]] * 7, meshes)
+
+    assert "travel" in payload
+    assert payload["explode_fraction"] == EXPLODE_FRACTION
 
 
 def test_a_part_moved_alone_in_its_frame_goes_its_own_travel():
@@ -858,23 +946,75 @@ def test_a_guide_past_its_bound_builds_no_frame(monkeypatch):
     assert built == []
 
 
-@pytest.mark.parametrize(("seconds", "drawn"), [(7.5, None), (8.0, 4)])
-def test_a_guide_holds_every_frame_to_one_time(monkeypatch, seconds, drawn):
-    """Four step frames of 12 to 48 triangles read the clock twice each, as the
-    window is fitted to them and as each is painted, at 1 to 8 s: each fits
-    alone, and only eight seconds fit them all. A clock per frame would let up
-    to 64 frames take the whole time each."""
+def _paint_by_the_triangle(monkeypatch) -> list[float]:
+    """A CPU clock that runs a second for each triangle painted and stands still
+    otherwise, so a frame costs what it holds; returned as the one reading."""
+    from cadless import assembly_guide
     from cadless.catalog import thumbnail
 
-    reads = iter(range(1_000))
-    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: float(next(reads)))
+    now = [0.0]
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: now[0])
+
+    def paint(tris, _size, *, deadline=None, **_kwargs):
+        now[0] += len(tris)
+        if deadline is not None and now[0] > deadline:
+            raise DrawingTooLarge("drawing stopped part-way through a frame, past its time")
+        return b"png"
+
+    monkeypatch.setattr(assembly_guide, "render_bytes", paint)
+    return now
+
+
+def test_a_guide_whose_steps_fit_its_time_exactly_draws_every_step(monkeypatch):
+    """12 + 24 + 36 + 48 triangles painted: no time is held back from step
+    frames that fit, so a guide near its bound is not cut to one picture."""
+    now = _paint_by_the_triangle(monkeypatch)
     meshes, order, releases = _four_in_steps()
 
-    if drawn is None:
-        with pytest.raises(DrawingTooLarge, match="past its time"):
-            guide_frames(meshes, order, releases, size=64, most_seconds=seconds)
-    else:
-        assert len(guide_frames(meshes, order, releases, size=64, most_seconds=seconds)) == drawn
+    frames = guide_frames(meshes, order, releases, size=64, most_seconds=120.0)
+
+    assert [name for name, _ in frames] == ["step1", "step2", "step3", "step4"]
+    assert now[0] == 120.0
+
+
+def test_a_guide_whose_steps_would_run_past_its_time_draws_its_exploded_view(monkeypatch, caplog):
+    """The first frame shows what the rest cost: 108 more seconds where 107 are
+    left. The steps stop there, before spending the time, and the exploded view
+    -- the whole model's 48 triangles -- is drawn in what is left: a guide of
+    many parts near the bound spent its whole time on step frames and showed
+    nothing."""
+    now = _paint_by_the_triangle(monkeypatch)
+    meshes, order, releases = _four_in_steps()
+
+    with caplog.at_level("WARNING", logger="cadless.assembly_guide"):
+        frames = guide_frames(meshes, order, releases, size=64, most_seconds=119.0)
+
+    assert [name for name, _ in frames] == ["exploded"]
+    assert now[0] == 12.0 + 48.0
+    (line,) = caplog.records
+    assert "past its time" in line.getMessage() and line.exc_info is None
+
+
+def test_a_guide_with_no_time_for_its_exploded_view_draws_nothing_more(monkeypatch):
+    """12 seconds spent and 48 more to draw the exploded view, where 38 are left:
+    raised then, rather than spent on a frame that cannot be finished."""
+    now = _paint_by_the_triangle(monkeypatch)
+    meshes, order, releases = _four_in_steps()
+
+    with pytest.raises(DrawingTooLarge, match="past its time"):
+        guide_frames(meshes, order, releases, size=64, most_seconds=50.0)
+
+    assert now[0] == 12.0
+
+
+def test_a_guide_of_parts_with_no_finite_size_draws_nothing():
+    """A vertex out at infinity leaves no window to fit, and an empty picture is
+    no guide."""
+    meshes, order, releases = _four_in_steps()
+    meshes[2] = meshes[2].copy()
+    meshes[2][0, 0, 0] = np.inf
+
+    assert guide_frames(meshes, order, releases, size=64) == []
 
 
 def test_a_guide_past_its_time_while_fitting_its_frames_paints_none(monkeypatch):

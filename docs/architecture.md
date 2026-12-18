@@ -376,9 +376,9 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    never below a gap a reader can see; what each part has to clear is never cut.
    The guide's drawings move the parts by the same travels, so the two agree on
    what "apart" is and the viewport never decides on its own how far is clear. The
-   usual spacing alone, never cut, with a count per part for pieces leaving
-   the same way, is still written beside it, for a viewer that predates the
-   measure and for any viewer when the meshes could not be measured. It is written
+   usual spacing, with a count per part for pieces leaving the same way, is still
+   written beside it for a viewer that predates the measure, and alone, cut to
+   the same spread, when the meshes could not be measured. It is written
    before the description and stands without it, because it is a measurement
    rather than anything said about one; a version without
    it — one never checked as an assembly, or rebuilt without the check — is
