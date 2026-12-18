@@ -253,8 +253,9 @@ class FoundItemsOut(BaseModel):
     items: list[FoundItemOut]
     limit: int
     # True where the search stopped with more left: more answers than the limit,
-    # or nodes it did not get to examine.
+    # or nodes it did not get to examine. `after` is then what to pass to go on.
     more: bool
+    after: str | None
 
 
 def _source_of(arrived: ItemOrigin | None, *, on_disk: bool = True) -> str | None:
@@ -465,15 +466,16 @@ async def get_catalog(
 @router.get("/items", response_model=FoundItemsOut)
 async def find_catalog_items(
     fits: str | None = Query(default=None, max_length=FITS_TEXT_MAX, description="x,y,z in mm"),
-    feature: list[str] = Query(default=[], description="kind or kind:size in mm"),
+    feature: list[str] = Query(default=[], description="kind, or kind:name=size in mm"),
     q: str | None = Query(default=None, max_length=QUERY_TEXT_MAX),
     limit: int = Query(default=DEFAULT_RESULTS, ge=1, le=MOST_RESULTS),
+    after: str | None = Query(default=None, max_length=64, description="the after of a search"),
     store: ScopedStore = Depends(get_store),
 ) -> FoundItemsOut:
     """Catalog items and the caller's own nodes whose interface fits ``fits`` and has each ``feature``."""
     try:
         wanted = interface_query(fits, feature)
-        found = await find_item(store, q, wanted, limit=limit)
+        found = await find_item(store, q, wanted, limit=limit, after=after)
     except ValueError as refused:
         raise HTTPException(status_code=422, detail=str(refused)) from refused
     return FoundItemsOut(
@@ -488,6 +490,7 @@ async def find_catalog_items(
         ],
         limit=limit,
         more=found.more,
+        after=found.after,
     )
 
 

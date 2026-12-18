@@ -363,10 +363,50 @@ def test_a_project_is_named_once_by_its_newest_version(world):
     assert [s.version_id for s in found[0].sources] == [newest]
 
 
-def test_a_search_examines_a_bounded_number_of_nodes(world, monkeypatch):
+def test_a_search_past_its_budget_goes_on_after_the_last_node_it_examined(tmp_path, monkeypatch):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await store.init()
+        project = await store.create_project("Parts", owner=A)
+        for n in range(1, 7):
+            features = [BORE_52] if n == 6 else []
+            await _node(store, n, project.id, A, _interface([1, 1, 1], *features))
+
+    run(seed())
+    monkeypatch.setattr("cadless.store.MOST_NODES_SCANNED", 5)
+    monkeypatch.setattr("cadless.store._FIND_BATCH", 2)
+    scoped = ScopedStore(store, Principal(A))
+    bore = InterfaceQuery(features=(BORE,))
+    first = run(find_item(scoped, None, bore))
+    assert (first.items, first.more, first.after) == ((), True, _key(5))
+    second = run(find_item(scoped, None, bore, after=first.after))
+    assert [item.key for item in second.items] == [_key(6)]
+    assert (second.more, second.after) == (False, None)
+
+
+def test_a_page_goes_on_after_its_last_answer(world):
     store, keys, _ = world
-    monkeypatch.setattr("cadless.store.MOST_NODES_SCANNED", 2)
-    found = run(find_item(ScopedStore(store, Principal(A)), "Hub", InterfaceQuery()))
-    # A's hub is the fourth node in key order, past the two examined.
-    assert found.items == ()
-    assert found.more
+    scoped = ScopedStore(store, Principal(A))
+    first = run(find_item(scoped, None, InterfaceQuery(), limit=2))
+    assert first.after == first.items[-1].key
+    rest = run(find_item(scoped, None, InterfaceQuery(), after=first.after))
+    assert [i.key for i in first.items + rest.items] == [
+        keys["wheel"],
+        keys["crate"],
+        keys["gear"],
+        keys["mine"],
+    ]
+
+
+@pytest.mark.parametrize("after", ["1" * 63, "A" * 64, "g" * 64, "1" * 65])
+def test_a_search_goes_on_only_after_a_node_key(world, after):
+    store, _, _ = world
+    with pytest.raises(ValueError):
+        run(find_item(ScopedStore(store, Principal(A)), None, InterfaceQuery(), after=after))
+
+
+def test_the_text_is_matched_without_its_surrounding_space(world):
+    store, keys, _ = world
+    found = run(find_item(ScopedStore(store, Principal(A)), "  hub  ", InterfaceQuery()))
+    assert [item.key for item in found.items] == [keys["mine"]]

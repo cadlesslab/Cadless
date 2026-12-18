@@ -54,6 +54,7 @@ MOST_NODES_SCANNED = 2_000
 
 _NUMBER = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
 _SIZE_NAME = re.compile(r"[A-Za-z0-9_-]{1,24}")
+_NODE_KEY = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -95,10 +96,12 @@ class FoundItem:
 
 @dataclass(frozen=True)
 class ItemsFound:
-    """The answers to one search, and whether it stopped with more left to look at."""
+    """The answers to one search, whether it stopped with more left to look at, and
+    the key to go on after when it did."""
 
     items: tuple[FoundItem, ...]
     more: bool
+    after: str | None = None
 
 
 def _size(text: str, what: str) -> float:
@@ -157,6 +160,13 @@ def check_text(text: str | None) -> str | None:
     if len(text) > QUERY_TEXT_MAX:
         raise ValueError(f"a search text is at most {QUERY_TEXT_MAX} characters")
     return text.strip().casefold()
+
+
+def check_after(after: str | None) -> str | None:
+    """``after`` where it is a node key, 64 lowercase hex digits. Raises ``ValueError`` otherwise."""
+    if after is not None and not _NODE_KEY.fullmatch(after):
+        raise ValueError("a search goes on after a node key: 64 lowercase hex digits")
+    return after
 
 
 def check_limit(limit: int) -> int:
@@ -280,11 +290,17 @@ async def find_item(
     interface: InterfaceQuery,
     *,
     limit: int = DEFAULT_RESULTS,
+    after: str | None = None,
 ) -> ItemsFound:
     """Reuse an item rather than write one: what the caller can read that meets the query.
 
-    Raises ``ValueError`` for a text past its bound or a limit out of range.
+    ``after`` goes on from where an earlier search with ``more`` stopped, as its
+    ``after`` says. Raises ``ValueError`` for a text past its bound, a limit out
+    of range or an ``after`` that is no node key.
     """
     return await store.find_items(
-        interface=interface, text=check_text(query), limit=check_limit(limit)
+        interface=interface,
+        text=check_text(query),
+        limit=check_limit(limit),
+        after=check_after(after),
     )
