@@ -600,10 +600,6 @@ _MIB = 1024**2
 _BESIDE = 64 * _MIB + 64 * _MIB
 
 
-#: What a leaf built alone keeps out of the room for its holder.
-_HOLDER = 64 * _MIB
-
-
 @pytest.mark.parametrize(
     ("files", "wanted", "slots", "share"),
     [
@@ -611,15 +607,15 @@ _HOLDER = 64 * _MIB
         ({"memory_max": "max", "available": 5 * _GIB // 2}, 8, 2, 5 * _GIB // 4 - _BESIDE),
         ({"memory_max": "max", "available": None}, 8, 1, None),
         ({"memory_max": str(3 * _GIB + 2 * _BESIDE), "memory_current": _GIB}, 8, 2, _GIB),
-        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 8, 1, 2 * _GIB - _HOLDER),
-        ({"memory_max": str(_GIB)}, 8, 1, _GIB - _HOLDER),
+        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 8, 1, None),
+        ({"memory_max": str(_GIB)}, 8, 1, None),
         ({"memory_max": str(5 * _GIB), "memory_current": None}, 8, 4, 5 * _GIB // 4 - _BESIDE),
         ({"memory_max": None}, 8, 1, None),
         ({"memory_max": "a lot"}, 8, 1, None),
         ({"memory_max": "max", "pids_max": "24"}, 8, 2, 8 * _GIB - _BESIDE),
         ({"memory_max": "max", "ptrace_scope": "0"}, 8, 1, None),
         ({"memory_max": "max"}, 1, 1, None),
-        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 1, 1, 2 * _GIB - _HOLDER),
+        ({"memory_max": str(3 * _GIB), "memory_current": _GIB}, 1, 1, None),
         ({"memory_max": "max"}, 3, 3, 16 * _GIB // 3 - _BESIDE),
     ],
     ids=[
@@ -1105,3 +1101,20 @@ def test_a_leaf_s_share_counts_all_the_data_it_holds():
 
     assert done.returncode == 0, done.stderr
     assert abs(int(done.stdout) - share) < 256 * 1024
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf holds itself to a share where held")
+def test_a_lone_leaf_under_a_cap_charged_with_reclaimable_cache_keeps_all_it_had(
+    tmp_path, monkeypatch
+):
+    # The bundled stack's worker: a 1024m cap, much of it charged to cache the
+    # kernel would reclaim. A leaf built alone has no limit of its own, as when
+    # leaves were built one at a time; the cgroup holds it.
+    plan = worker._leaf_plan
+    files = _cgroup(tmp_path, memory_max=str(_GIB), memory_current=700 * _MIB)
+    monkeypatch.setattr(worker, "_leaf_plan", lambda config, wanted: plan(config, wanted, **files))
+    held = _LARGE.replace("200_000_000", "40_000_000")  # about 320 MB
+
+    result = _build(tmp_path, [_to_build(recipe=held)], exec_timeout_secs=120)
+
+    assert result.solids[0]["error"] is None

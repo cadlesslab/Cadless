@@ -18,9 +18,10 @@ puts its parts together as their build had them, and puts that through the same
 summary, measurement and export.
 
 A closure's leaf is run as a build is, with :data:`LEAF_SOLID` naming a socket:
-it makes itself undumpable before anything else, so no other process of its
-user can open what it holds, and sends its solid there in a memory file it seals
-itself, rather than writing it where another process could name it.
+it is made undumpable as it starts, so no other process of its user can open
+what it holds past that moment, and sends its result and its solid there, the
+solid in a memory file it seals itself, rather than where another process
+could reach them.
 
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
@@ -830,10 +831,11 @@ def _hold_leaf(share: int) -> None:
     cannot raise. Data counts the private memory a process maps writable,
     touched or not, so the leaf's private memory stays within its share; memory
     it shares -- a shared mapping, a memory file -- is outside it, and the
-    worker's cgroup is what holds that. A leaf's share is a slot's of the worker's
-    memory: so the leaves built side by side stay within the worker's cap, and
-    one past its share fails alone rather than the worker's cap ending
-    whichever process.
+    worker's cgroup is what holds that. A leaf's share is a slot's of the
+    worker's memory: so the private memory of leaves built side by side stays
+    within the worker's cap, and one past its share fails on its own limit
+    rather than the cgroup's. Memory a leaf shares can still take the cgroup
+    past its cap, which then ends whichever process it chooses.
 
     Raises ``OSError`` where its memory cannot be read, and ``ValueError``
     where the loaded kernel alone holds the share or more.
