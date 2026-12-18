@@ -324,12 +324,13 @@ def step_key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
     where it is the one this process builds the step on: another, whether from a
     worker of another tree or one that lies, would let the worker choose the key.
     A worker that names none, or could not name one, or names another, leaves the
-    step unkeyed rather than keyed on its word.
+    step unkeyed rather than keyed on its word; so does one of another engine
+    release, whose toolchain the reply is not read for.
     """
     if toolchain is None:
         return None, (
-            "the build worker did not name, in the form the key library writes, "
-            "the toolchain it built this step on"
+            "the build worker did not name, in the form the key library writes "
+            "and beside this API's own engine release, the toolchain it built this step on"
         )
     try:
         params = extract_params(code)

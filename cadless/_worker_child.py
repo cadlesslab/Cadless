@@ -42,6 +42,10 @@ MEASURE = "--measure"
 #: Where the parent names the most this run's files may hold in all, in bytes.
 RUN_BYTES = "CADLESS_CHILD_RUN_BYTES"
 
+#: Where the parent names the engine files a key can hold, as :func:`runtime_here`
+#: works them out.
+RUNTIME = "CADLESS_CHILD_RUNTIME"
+
 # Where the result line goes: stdout, unless the program's entry point below has
 # kept stdout for it alone.
 _result_stream: TextIO | None = None
@@ -927,6 +931,69 @@ def main(argv: list[str]) -> int:
     )
 
 
+def runtime_here() -> str:
+    """The digest, as the runtime part of a toolchain is taken, of every engine file a
+    leaf key can hold -- the run-and-bake files and every helper's sources -- as
+    they sit beside this file as it was imported: the engine this process runs,
+    whichever copy of it that is."""
+    import hashlib  # noqa: PLC0415 - only the entry point and the parent need it
+    from pathlib import Path  # noqa: PLC0415 - as above
+
+    from cadless.item_key import (  # noqa: PLC0415
+        HELPER_SOURCES,
+        RUN_AND_BAKE_FILES,
+        runtime_digest,
+    )
+
+    here = Path(__file__).absolute().parent
+    keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
+    return runtime_digest(
+        {name: hashlib.sha256((here / name).read_bytes()).hexdigest() for name in sorted(keyed)}
+    )
+
+
+def interpreter_unsettled() -> list[str]:
+    """The interpreter settings this process runs under that can change what a script
+    builds, each described, where they are not the ones every build runs under.
+
+    A leaf's key holds this file and not the code that started the process, so
+    the child holds itself to them rather than trusting whoever started it: a
+    string hash seed of 0 (a set of strings is iterated in its order), no
+    optimisation (which strips an ``assert``), UTF-8 mode (the script is read in
+    it), the default digit limit (which decides whether ``str()`` of a large
+    integer raises), no warning filters or byte warnings (either can make a
+    warning an error) and no development mode (which changes the filters too).
+    """
+    unsettled = []
+    if sys.flags.hash_randomization:
+        unsettled.append("a string hash seed other than 0")
+    if sys.flags.optimize:
+        unsettled.append("optimisation on")
+    if not sys.flags.utf8_mode:
+        unsettled.append("UTF-8 mode off")
+    if sys.get_int_max_str_digits() != sys.int_info.default_max_str_digits:
+        unsettled.append("another integer digit limit")
+    if sys.warnoptions:
+        unsettled.append("warning filters")
+    if sys.flags.bytes_warning:
+        unsettled.append("byte warnings")
+    if sys.flags.dev_mode:
+        unsettled.append("development mode")
+    return unsettled
+
+
 if __name__ == "__main__":
     _result_stream = _keep_stdout_for_the_result()
+    unsettled = interpreter_unsettled()
+    if unsettled:
+        # Before anything is read or run: under these, the same script under the
+        # same key could build another solid.
+        _emit({"ok": False, "error": f"the build was started with {', '.join(unsettled)}"})
+        sys.exit(1)
+    if os.environ.get(RUNTIME) != runtime_here():
+        # The parent keys with its own engine files; a child that imported a
+        # copy of the engine differing in any file a key can hold would build
+        # under the parent's key with its own.
+        _emit({"ok": False, "error": "the build was started from other engine files than its own"})
+        sys.exit(1)
     sys.exit(main(sys.argv))

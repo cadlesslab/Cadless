@@ -953,8 +953,20 @@ NAMED = (
 )
 def test_run_code_remote_reads_the_toolchain_the_worker_names(monkeypatch, sent, read):
     body = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], "toolchain": sent}
+    body["release"] = worker.engine_release()
 
     assert _reply(monkeypatch, json.dumps(body)).toolchain == read
+
+
+@pytest.mark.parametrize("release", [None, "0.0.0+another", 7], ids=["none", "another", "not text"])
+def test_a_toolchain_is_read_only_beside_this_api_s_engine_release(monkeypatch, release):
+    # No key holds how a worker carries what it built, so a worker of another
+    # release names the same toolchain: the build it made is stored under none.
+    body = {"ok": True, "volume": 1.0, "bbox": [1, 1, 1], "toolchain": NAMED}
+    if release is not None:
+        body["release"] = release
+
+    assert _reply(monkeypatch, json.dumps(body)).toolchain is None
 
 
 def test_a_toolchain_is_not_read_by_default():

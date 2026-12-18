@@ -47,8 +47,8 @@ _SETTINGS_ATTR: dict[str, str] = {
     "aws_region": "aws_region",
 }
 # Engine tuning knobs. Same no-restart apply as the plain fields, but **never
-# exported to the environment**: `cadless/worker.py` runs generated code in a
-# subprocess that inherits this process's environment, less most of its PYTHON*
+# exported to the environment**: generated code runs in a subprocess whose
+# environment (`cadless/child_launch.py`) is this process's, less most of its PYTHON*
 # settings, so everything else exported here reaches the process that executes
 # untrusted geometry. A vendor key earns that export because the SDK has no other
 # way to receive it; a tuning value earns nothing by it, and the child has no use
@@ -233,9 +233,9 @@ _ALL_FIELDS: dict[str, str] = {**_PLAIN_FIELDS, **_TUNING_FIELDS, **_SECRET_FIEL
 
 # Secrets that are read back through :func:`secret` rather than exported. An
 # operator may still pin one in the environment — that is why each still names a
-# variable — but saving one must not put it there: `cadless/worker.py` spawns the
-# code-execution subprocess without an explicit env, so every exported value is
-# inherited by the child that runs generated code. The vendor SDKs have no other
+# variable — but saving one must not put it there: the code-execution subprocess
+# is handed this process's environment (`cadless/child_launch.py`), so every
+# exported value is inherited by the child that runs generated code. The vendor SDKs have no other
 # way to receive a key, which is what buys them the export; a client handed its
 # credential directly gains nothing from one and belongs here instead. Empty in
 # this build, because every credential it ships is read by a vendor SDK.
@@ -250,11 +250,11 @@ _FILE_ONLY_SECRETS: frozenset[str] = frozenset()
 # downstream reads one. Nothing reads a printer's address from the environment
 # -- `cadless/printing.py` is handed it -- and exporting it would put the
 # address of a device on the operator's network into the environment that
-# `cadless/worker.py` hands to generated code.
+# `cadless/child_launch.py` hands to generated code.
 #: The printer's own measurements, saved beside ``printer_address`` and for the
 #: same reason: nothing downstream reads them from the environment --
 #: ``cadless/slicing.py`` is handed them -- and exporting them would put them in
-#: the environment ``cadless/worker.py`` gives to generated code.
+#: the environment ``cadless/child_launch.py`` gives to generated code.
 #:
 #: The ranges are `cadless.printer_profile.PRINTER_PROFILE_LIMITS`, imported rather than
 #: restated. That module owns them because it owns the units, the defaults and

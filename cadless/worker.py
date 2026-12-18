@@ -8,6 +8,7 @@ boundary at the process level; the container adds network/FS isolation.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import logging
@@ -27,8 +28,9 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+import cadless
 from cadless import _held, reaper
-from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL, _processors
+from cadless._worker_child import MEASURE, SENTINEL, _processors
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
@@ -37,6 +39,15 @@ from cadless.assembly_check import (
     read_check_request,
 )
 from cadless.assembly_tree import MAX_PARTS, parts_record
+from cadless.child_launch import (
+    LEAF_KINDS,
+    LeafRefused,
+    child_command,
+    child_environment,
+    leaf_arguments,
+    prepare_leaf,
+    write_script,
+)
 from cadless.config import Settings, settings
 from cadless.exporters import read_kinds
 from cadless.held_files import hold_dir, is_named, write_new
@@ -145,6 +156,10 @@ class ExecResult:
     # ``cadless.item_key.toolchain_identity`` names it there, for a caller that
     # keys what was built. ``None`` from a worker that does not say, or says it
     # in another form than the key library writes, and from a build run here.
+    # ``None`` too where the reply does not name this API's engine release
+    # beside it (:func:`engine_release`): no key holds how a worker carries
+    # what it built, so only a worker of this release is believed to carry it
+    # as this API does.
     toolchain: str | None = None
 
     def __post_init__(self) -> None:
@@ -241,7 +256,9 @@ def _read_result(
             error=_text(payload.get("error")) or "unknown error",
             timed_out=payload.get("timed_out") is True,
             repair_context=repair_context,
-            solids=_leaves_reported(payload.get("solids")) if leaves else None,
+            solids=_leaves_reported(payload.get("solids"), payload.get("release"))
+            if leaves
+            else None,
         )
     volume, bbox = _amount(payload.get("volume")), _dimensions(payload.get("bbox"))
     if volume is None or bbox is None:
@@ -264,9 +281,13 @@ def _read_result(
         parts=parts_record(payload.get("parts")),
         assembly_glb_path=_text(payload.get("assembly_glb_path")),
         assembly_step_path=_text(payload.get("assembly_step_path")),
-        solids=_leaves_reported(payload.get("solids")) if leaves else None,
+        solids=_leaves_reported(payload.get("solids"), payload.get("release")) if leaves else None,
         levels=_records(payload.get("levels")) if levels else None,
-        toolchain=named if toolchain and is_toolchain(named := payload.get("toolchain")) else None,
+        toolchain=named
+        if toolchain
+        and is_toolchain(named := payload.get("toolchain"))
+        and release_refused(payload.get("release")) is None
+        else None,
     )
 
 
@@ -281,9 +302,10 @@ def _records(value: object) -> list[dict] | None:
 _KEY = re.compile(r"[0-9a-f]{64}")
 
 
-def _leaves_reported(value: object) -> list[dict] | None:
+def _leaves_reported(value: object, release: object = None) -> list[dict] | None:
     """The leaves a closure's build reports, each ``{"key", "hit", "error", "toolchain"}``,
-    or ``None``.
+    or ``None``. ``release`` is the engine release the reply names; where it is
+    not this API's, no leaf's toolchain is read, so none is stored.
 
     ``None`` for the whole list where any entry is not one: an entry read as
     something else would put a leaf's outcome under another's key. What it
@@ -293,6 +315,7 @@ def _leaves_reported(value: object) -> list[dict] | None:
     """
     if not isinstance(value, list) or not 0 < len(value) <= MAX_PARTS:
         return None
+    believed = release_refused(release) is None
     read = []
     for entry in value:
         if not isinstance(entry, dict):
@@ -308,7 +331,7 @@ def _leaves_reported(value: object) -> list[dict] | None:
                 "key": key,
                 "hit": hit,
                 "error": None if error is None else error[:_SAID_OF_A_LEAF],
-                "toolchain": named if is_toolchain(named) else None,
+                "toolchain": named if believed and is_toolchain(named) else None,
             }
         )
     return read
@@ -434,49 +457,6 @@ def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[s
     return f"crashed ({name})", False
 
 
-# The interpreter settings a build's child keeps from this process's environment:
-# where Python, its packages and its bytecode live. Any other PYTHON* variable is
-# dropped, since several can change what a script does (the hash seed orders a set
-# of strings, the optimisation level strips an assert, the digit limit decides
-# whether str() of a large integer raises, the warning filters whether a syntax
-# warning is an error).
-_KEPT_PYTHON_SETTINGS = frozenset(
-    {
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
-        "PYTHONNOUSERSITE",
-        "PYTHONPYCACHEPREFIX",
-        "PYTHONSAFEPATH",
-    }
-)
-
-
-def _child_environment(run_bytes: int | None = None) -> dict[str, str]:
-    """The environment a build's child runs in: this process's, less the settings
-    that could change what a script does, with the string hash seed fixed at 0 and
-    UTF-8 mode on, so the child reads the script and writes its report in UTF-8,
-    as this process writes and reads them, whatever the locale. ``run_bytes`` is
-    the most the child's files may hold in all, named to it here rather than in
-    an argument, whose places the child's modes read by position."""
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith("PYTHON") or name in _KEPT_PYTHON_SETTINGS
-    }
-    env["PYTHONHASHSEED"] = "0"
-    env["PYTHONUTF8"] = "1"
-    # The size limit holds every file the child writes, and Python writes its
-    # bytecode cache in one write it does not check, keeping a cut one as the
-    # module for every later import of it. What the child imports is already
-    # cached, or is compiled again.
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.pop(RUN_BYTES, None)
-    if run_bytes is not None:
-        env[RUN_BYTES] = str(run_bytes)
-    return env
-
-
 def run_code(
     code: str,
     *,
@@ -537,9 +517,7 @@ def run_code(
         # A lone surrogate has no UTF-8 form, so the script could not be written out.
         return ExecResult(ok=False, error=f"the script is not UTF-8 text: {error}")
     with tempfile.TemporaryDirectory() as tmp:
-        code_file = os.path.join(tmp, "model.py")
-        with open(code_file, "w", encoding="utf-8") as fh:
-            fh.write(code)
+        code_file = write_script(tmp, code)
 
         try:
             before = build_files_in(export_dir)
@@ -706,6 +684,54 @@ def built_on(code: str, named: dict[frozenset[str], str] | None = None) -> str |
     return toolchain
 
 
+def _read_release() -> str | None:
+    """The package's version and the sha256 over every module of the package, each
+    by its path; ``None`` where a module cannot be read, which names no release."""
+    package = Path(cadless.__file__).parent
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(package.rglob("*.py"), key=lambda found: found.relative_to(package)):
+            digest.update(path.relative_to(package).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    except OSError as unread:
+        logger.warning("this engine's release cannot be named: %s", unread)
+        return None
+    return f"{cadless.__version__}+{digest.hexdigest()}"
+
+
+#: This engine's release, read as this module is imported: it names the code
+#: this process loaded, not files replaced on the disk since. ``None`` where the
+#: package could not be read then, which stays so for the process.
+_RELEASE = _read_release()
+
+
+def engine_release() -> str | None:
+    """This engine's release as a worker and its API compare it (:func:`_read_release`).
+
+    No key holds it. A leaf key holds only the files that decide a solid, so a
+    worker whose other code differs from the API's -- how it starts, holds and
+    carries a build and the solid a build leaves -- names the same toolchain.
+    The API keys nothing a worker builds unless the two are one release, so a
+    solid is stored only from a worker whose carrying code is its own. Where the
+    package could not be read (an editor's lock file left beside a module, say),
+    builds stand and nothing is stored, rather than a build failing for it.
+    """
+    return _RELEASE
+
+
+def release_refused(release: object) -> str | None:
+    """Why a worker naming ``release`` is not this API's engine release, or ``None`` where it is.
+
+    What the worker named is not repeated: it is the worker's to write.
+    """
+    own = engine_release()
+    if own is None:
+        return "this API cannot name its own engine release"
+    if release == own:
+        return None
+    return "the worker runs another engine release than this API's"
+
+
 class ToolchainUnnamed(RuntimeError):
     """The worker named no toolchain to key with: none, or another than this process's own."""
 
@@ -731,7 +757,8 @@ def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str
     (:func:`accepted_toolchain`): asking still catches a worker of another tree, or
     one that cannot build the helpers, before anything is built. Raises
     :class:`ToolchainUnnamed` where the worker cannot be reached, is of a release
-    with no such question, refuses the helpers, or answers with no toolchain.
+    with no such question, refuses the helpers, answers with no toolchain, or
+    names another engine release than this process's (:func:`engine_release`).
 
     Sent outside the slot a build holds (:func:`_delegate`), so a store does not
     wait behind a build. Over a socket, something a build left at its path can
@@ -768,6 +795,9 @@ def named_toolchain(helpers: frozenset[str], cfg: Settings | None = None) -> str
     named = reply.get("toolchain") if isinstance(reply, dict) else None
     if not is_toolchain(named):
         raise ToolchainUnnamed("the worker's answer names no toolchain")
+    refused = release_refused(reply.get("release"))
+    if refused is not None:
+        raise ToolchainUnnamed(refused)
     return named
 
 
@@ -1029,11 +1059,6 @@ def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]
         os.close(held)
 
 
-#: The one kind a leaf's child is asked for: it has to be asked for some, and
-#: its file, never read, costs no mesh.
-_LEAF_KIND = ("step",)
-
-
 def _build_leaf(
     recipe: str,
     params: dict,
@@ -1056,27 +1081,19 @@ def _build_leaf(
     ``settle`` has stopped whatever the child left running, which could
     otherwise change it as it is read.
     """
-    from cadless.params import apply_param_overrides  # noqa: PLC0415 - only a closure needs it
-    from cadless.validation import validate_recipe  # noqa: PLC0415 - as above
-
-    try:
-        code = apply_param_overrides(recipe, params)
-    except (ValueError, SyntaxError) as refused:
-        return f"its params cannot be written into it: {refused}", False
-    gated = validate_recipe(code)
-    if not gated:
-        return f"the recipe is refused: {'; '.join(gated.reasons)}", False
     with tempfile.TemporaryDirectory() as tmp:
-        code_file, out = os.path.join(tmp, "model.py"), os.path.join(tmp, "out")
-        with open(code_file, "w", encoding="utf-8") as fh:
-            fh.write(code)
+        try:
+            code_file = prepare_leaf(tmp, recipe, params)
+        except LeafRefused as refused:
+            return str(refused), False
+        out = os.path.join(tmp, "out")
         os.mkdir(out)
         try:
             ran = _run_child(
-                [code_file, out, "1.0", ""],
+                leaf_arguments(code_file, out),
                 wall=wall,
                 check=None,
-                kinds=_LEAF_KIND,
+                kinds=LEAF_KINDS,
                 tmp=tmp,
                 config=config,
             )
@@ -1137,7 +1154,7 @@ def _run_child(
     to a memory limit, which changes what a signal that ended it says.
     """
     cpu = _cpu_secs(wall)
-    cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
+    cmd = child_command([*args, str(wall)])
     if check is not None:
         # A file rather than an argument: a request grows with the number of
         # parts, and how long one argument may be is the system's to set.
@@ -1178,7 +1195,7 @@ def _run_child(
             errors="replace",
             timeout=timeout,
             preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
-            env=_child_environment(None if config is None else config.worker_run_max_bytes),
+            env=child_environment(None if config is None else config.worker_run_max_bytes),
         )
     except subprocess.TimeoutExpired:
         return ran_out

@@ -1,6 +1,16 @@
 {
-  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version.",
-  "definitions": 2,
+  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version. From definitions 3, run_and_bake_files names the engine files a toolchain's runtime part covers, and each runtime case gives that part from each file's sha256 digest.",
+  "definitions": 3,
+  "run_and_bake_files": [
+    "script_runtime.py",
+    "api_subset.py",
+    "params.py",
+    "child_launch.py",
+    "_worker_child.py",
+    "assembly_tree.py",
+    "exporters.py",
+    "solid_bytes.py"
+  ],
   "jcs": [
     {
       "name": "rfc8785-number-0000000000000000",
@@ -1823,6 +1833,90 @@
         ]
       },
       "key": "d4c1e7c8665a31d6803ba341d85a9b4e091f221af9e33bb6dcddec4db1d4acc9"
+    },
+    {
+      "name": "members-document-a-group-definitions-3",
+      "document": {
+        "definitions": 3,
+        "kind": "members",
+        "members": [
+          {
+            "name": "wheel",
+            "key": "c7796762833e6c5b088464f219a2d0d0bfa3759541b59577fdba4aa0c3fe304c",
+            "pose": [
+              60.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.707107,
+              0.707107
+            ],
+            "color": [
+              0.2,
+              0.2,
+              0.2,
+              1.0
+            ]
+          },
+          {
+            "name": "wheel",
+            "key": "c7796762833e6c5b088464f219a2d0d0bfa3759541b59577fdba4aa0c3fe304c",
+            "pose": [
+              -60.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.707107,
+              0.707107
+            ],
+            "color": [
+              0.2,
+              0.2,
+              0.2,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "5797cb2af82ce64955063658878fddb75e843a0d3feb0548af828857dc2dab41"
+    },
+    {
+      "name": "members-document-a-build-definitions-3",
+      "document": {
+        "definitions": 3,
+        "kind": "members",
+        "members": [
+          {
+            "name": "body",
+            "key": "4497026c45cb1abd4f38eda28c426ac7b20eab872668f8bd5341bb854ba256c4",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          {
+            "name": "axle",
+            "key": "a7eb54ccf4151fc5df5c2499c28e084feff0a06d46b0378c8484fcb05e22ee37",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "a6233286d633bf88661093b127152c9f9adf58c507078e3b362b7b7865779f63"
     }
   ],
   "part": [
@@ -2239,6 +2333,106 @@
         1,
         0
       ],
+      "refused": true
+    }
+  ],
+  "runtime": [
+    {
+      "name": "the-run-and-bake-files",
+      "digests": {
+        "script_runtime.py": "fad7e1cd65fc9379d5a2c9cfd0d04a2c341b872fc344b934012995342f41f268",
+        "api_subset.py": "87a178d847c45ac5f45a273193378af4ec18e07c34161f1bf95952fb7661c91a",
+        "params.py": "b6c934410370237f663157d8a7a4cfab36024de050317b3b5d350b9e894b8d7f",
+        "child_launch.py": "ad8a7c966a86c33b4b7b7fa48a72d4ecd1ca787aaa122218a51713d7b416b3e7",
+        "_worker_child.py": "af2267af6451a9e3acacac0bf22c1e2700805e6fb46c14e6ea10990ca9c20699",
+        "assembly_tree.py": "dc0170d89bd1b2eb6412e1e57a0400983f13073e308164b90985485becbbcfd5",
+        "exporters.py": "48684f0264aeec1dbd0e24eaae94a0b2ade52278d5ec92aa4f89621d150f1e87",
+        "solid_bytes.py": "dc4cf812d592e7f5b3545e8b1aa41b3da2f18df742c12d6a05257e62bd6b4904"
+      },
+      "runtime": "7136e15f287f4a87faf79d1b8dd1aebd8a64e9962df6ed240607827629cd6711"
+    },
+    {
+      "name": "one-more-file-moves-it",
+      "digests": {
+        "script_runtime.py": "fad7e1cd65fc9379d5a2c9cfd0d04a2c341b872fc344b934012995342f41f268",
+        "api_subset.py": "87a178d847c45ac5f45a273193378af4ec18e07c34161f1bf95952fb7661c91a",
+        "params.py": "b6c934410370237f663157d8a7a4cfab36024de050317b3b5d350b9e894b8d7f",
+        "child_launch.py": "ad8a7c966a86c33b4b7b7fa48a72d4ecd1ca787aaa122218a51713d7b416b3e7",
+        "_worker_child.py": "af2267af6451a9e3acacac0bf22c1e2700805e6fb46c14e6ea10990ca9c20699",
+        "assembly_tree.py": "dc0170d89bd1b2eb6412e1e57a0400983f13073e308164b90985485becbbcfd5",
+        "exporters.py": "48684f0264aeec1dbd0e24eaae94a0b2ade52278d5ec92aa4f89621d150f1e87",
+        "solid_bytes.py": "dc4cf812d592e7f5b3545e8b1aa41b3da2f18df742c12d6a05257e62bd6b4904",
+        "worker.py": "ef0ecc97a9e678e23ad77ea341fd81fb27bb2e63608a6556074ca2225ae69330"
+      },
+      "runtime": "c0e5778703a5502231a3cdaceb32a33b5bcf2ef5c48732738d0d0050b549ce34"
+    },
+    {
+      "name": "one-file-changed-moves-it",
+      "digests": {
+        "script_runtime.py": "fad7e1cd65fc9379d5a2c9cfd0d04a2c341b872fc344b934012995342f41f268",
+        "api_subset.py": "87a178d847c45ac5f45a273193378af4ec18e07c34161f1bf95952fb7661c91a",
+        "params.py": "b6c934410370237f663157d8a7a4cfab36024de050317b3b5d350b9e894b8d7f",
+        "child_launch.py": "85e7b62d91d3398343bd8da871445985f2e86f78b0087ba218987da0c85ef8bc",
+        "_worker_child.py": "af2267af6451a9e3acacac0bf22c1e2700805e6fb46c14e6ea10990ca9c20699",
+        "assembly_tree.py": "dc0170d89bd1b2eb6412e1e57a0400983f13073e308164b90985485becbbcfd5",
+        "exporters.py": "48684f0264aeec1dbd0e24eaae94a0b2ade52278d5ec92aa4f89621d150f1e87",
+        "solid_bytes.py": "dc4cf812d592e7f5b3545e8b1aa41b3da2f18df742c12d6a05257e62bd6b4904"
+      },
+      "runtime": "dbe981e94c05286801b816ff9462c89c426ad0bdbba2a271ab36e6b8658b2db4"
+    },
+    {
+      "name": "one-file",
+      "digests": {
+        "joinery.py": "eba921a01804ac7d34057840a2b68293c0592f2d210201985c9e8a2c2bec4e4c"
+      },
+      "runtime": "6d9cc82843a88c2060a81d37fd094d4bf315d94e108cf863f076236f63c33b72"
+    },
+    {
+      "name": "refused-no-files",
+      "digests": {},
+      "refused": true
+    },
+    {
+      "name": "refused-uppercase-digest",
+      "digests": {
+        "params.py": "2D711642B726B04401627CA9FBAC32F5C8530FB1903CC4DB02258717921A4881"
+      },
+      "refused": true
+    },
+    {
+      "name": "refused-short-digest",
+      "digests": {
+        "params.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a488"
+      },
+      "refused": true
+    },
+    {
+      "name": "refused-digest-not-text",
+      "digests": {
+        "params.py": 5
+      },
+      "refused": true
+    },
+    {
+      "name": "refused-digest-with-a-trailing-newline",
+      "digests": {
+        "params.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\n"
+      },
+      "refused": true
+    },
+    {
+      "name": "refused-digests-a-list",
+      "digests": [
+        [
+          "params.py",
+          "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        ]
+      ],
+      "refused": true
+    },
+    {
+      "name": "refused-digests-text",
+      "digests": "params.py",
       "refused": true
     }
   ]
