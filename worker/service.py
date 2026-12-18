@@ -9,7 +9,9 @@ code to run, behind the same guards.
 What a build can reach is kept to that directory: the worker mounts staging and
 nothing else of storage, refuses a directory outside it, runs one build at a time
 and kills everything a build started before it answers, so nothing a build left
-running writes after the api has taken its files.
+running writes after the api has taken its files. A closure's leaves are one
+build's, built side by side, each held apart from the others as
+:func:`cadless.worker.build_items_locally` says.
 
 Run: uvicorn worker.service:app --host 0.0.0.0 --port 9000
 """
@@ -49,7 +51,10 @@ app = FastAPI(title="Cadless Worker", version=cadless.__version__)
 
 #: Held for the whole of a build. One at a time, so that every process this
 #: worker did not have before a build started is that build's to kill, and so
-#: that no other build is running while one's files are written.
+#: that no other build is running while one's files are written. A closure's
+#: leaves, children of one build running side by side, share it: none of them
+#: can name what another is built from or leaves, and the stop of everything
+#: the build started runs only while none of them is running.
 _ONE_BUILD = threading.Lock()
 
 #: Why this worker takes no more builds, once one left something it could not

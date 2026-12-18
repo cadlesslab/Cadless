@@ -17,6 +17,11 @@ Given ``--measure`` first, it runs no script: it decodes the kit a file holds,
 puts its parts together as their build had them, and puts that through the same
 summary, measurement and export.
 
+A closure's leaf is run as a build is, with :data:`LEAF_SOLID` naming a socket:
+it makes itself undumpable before anything else, so no other process of its
+user can open what it holds, and sends its solid there in a memory file it seals
+itself, rather than writing it where another process could name it.
+
 Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
      [<check_assembly>] [<wall_secs>] [<check_file>] [<kinds>]
      python -m cadless._worker_child --measure <kit_file> [<export_dir>] [<scale>]
@@ -41,6 +46,23 @@ MEASURE = "--measure"
 
 #: Where the parent names the most this run's files may hold in all, in bytes.
 RUN_BYTES = "CADLESS_CHILD_RUN_BYTES"
+
+#: Where the parent names the memory a closure's leaf may hold in all, in bytes;
+#: unset for any other build.
+LEAF_MEMORY = "CADLESS_CHILD_LEAF_MEMORY"
+
+#: Where the parent names the socket a closure's leaf sends its solid on; unset
+#: for any other build.
+LEAF_SOLID = "CADLESS_CHILD_LEAF_SOLID"
+
+#: The seals a solid sent on :data:`LEAF_SOLID` carries: nothing can change it.
+SEALED = 0x0008 | 0x0004 | 0x0002  # F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK
+
+#: ``PR_SET_DUMPABLE`` from ``<linux/prctl.h>``.
+_PR_SET_DUMPABLE = 4
+
+# The socket a leaf sends its solid on, once read from the environment.
+_solid_socket: int | None = None
 
 # Where the result line goes: stdout, unless the program's entry point below has
 # kept stdout for it alone.
@@ -636,9 +658,12 @@ def _finish(
                 with budget.writing(*(Path(export_dir) / name for name in LEVEL_FILES)):
                     summary["levels"] = exporters.export_levels(parts[0], export_dir)
             if solid is not None and budget.fits(len(solid)):
-                solid_file.parent.mkdir(parents=True, exist_ok=True)
-                with budget.writing(solid_file):
-                    solid_file.write_bytes(solid)
+                if _solid_socket is not None:
+                    _send_solid(solid)
+                else:
+                    solid_file.parent.mkdir(parents=True, exist_ok=True)
+                    with budget.writing(solid_file):
+                        solid_file.write_bytes(solid)
             if kit is not None:
                 # The layout last of them: a reader that finds it finds every
                 # solid it places already written.
@@ -709,7 +734,7 @@ def _processors(quota_file: str = "/sys/fs/cgroup/cpu.max") -> int:
     return min(count, max(1, held))
 
 
-def _limit_memory(budget: int) -> None:
+def _limit_memory(budget: int, *, fixed: bool = False) -> None:
     """Hold this process to the data it has now and ``budget`` more, writing no core.
 
     Set once everything measuring loads is loaded and the kernel's threads are
@@ -720,6 +745,8 @@ def _limit_memory(budget: int) -> None:
     failed. The data limit rather than the address space: the kernel reserves
     far more address space than it touches, so a limit on that refuses work
     that would fit. A lower limit already set stays: this only ever narrows.
+    ``fixed`` sets the hard limit to it as well, so the process cannot raise it
+    again.
 
     Raises ``OSError`` where the memory held cannot be read: measuring without
     the limit is not the fallback.
@@ -737,7 +764,105 @@ def _limit_memory(budget: int) -> None:
         if already != resource.RLIM_INFINITY:
             limit = min(limit, already)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit if fixed else hard))
+
+
+def _load_kernel() -> None:
+    """Load everything a build or a measurement runs on, and start the kernel's threads.
+
+    For a process about to hold itself to a memory budget: what is loaded here
+    is the kernel's, and the budget is for the work.
+    """
+    import build123d  # noqa: PLC0415 - the kernel, loaded before the limit
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
+    from OCP.OSD import OSD_ThreadPool  # noqa: PLC0415 - as above
+
+    import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
+    import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
+
+    # The kernel keeps a pool of threads, one for each processor of the
+    # machine unless told otherwise, and each runs work that takes memory of
+    # its own: on a machine of many processors a measurement would need more
+    # than on one of few. So the pool is made only as large as the processors
+    # this process is given. The kernel starts its threads as its parallel work
+    # first asks for them, no more than a job has items; started under the
+    # limit, their stacks would come out of the budget. So all of them are
+    # started here, by a mesh of more boxes than the pool has threads.
+    threads = OSD_ThreadPool.DefaultPool_s(_processors()).NbThreads()
+    boxes = [build123d.Pos(2 * at, 0, 0) * build123d.Box(1, 1, 1) for at in range(threads + 1)]
+    BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
+
+
+def _anonymous_resident() -> int:
+    """The bytes of this process's own memory that are resident: not its files', nor shared.
+
+    Raises ``OSError`` where they cannot be read.
+    """
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            return next(int(line.split()[1]) * 1024 for line in fh if line.startswith("RssAnon:"))
+    except (OSError, StopIteration, ValueError, IndexError) as unread:
+        raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
+
+
+def _hold_leaf(share: int) -> None:
+    """Hold this process, a closure's leaf, to ``share`` bytes of its own memory in all.
+
+    The kernel is loaded first, and what it holds of its own already comes out
+    of the share; the rest is the data the build may take past it, a limit the
+    leaf cannot raise. Data counts the private memory a process maps writable,
+    touched or not, so the leaf's own memory stays within its share; memory it
+    shares -- a shared mapping, a memory file -- is outside it, and the worker's
+    cgroup is what holds that. A leaf's share is a slot's of the worker's
+    memory: so the leaves built side by side stay within the worker's cap, and
+    one past its share fails alone rather than the worker's cap ending
+    whichever process.
+
+    Raises ``OSError`` where its memory cannot be read, and ``ValueError``
+    where the loaded kernel alone holds the share or more.
+    """
+    _load_kernel()
+    left = share - _anonymous_resident()
+    if left <= 0:
+        raise ValueError(f"the kernel alone holds more than a leaf's {share} bytes")
+    _limit_memory(left, fixed=True)
+
+
+def _undumpable() -> None:
+    """Make this process undumpable: no other process of its user can then open
+    its descriptors or memory through /proc, nor trace it.
+
+    Raises ``OSError`` where the kernel refuses, or where there is no such call.
+    """
+    import ctypes  # noqa: PLC0415 - only a leaf needs it
+
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (AttributeError, OSError):
+        raise OSError("this host has no prctl to make a leaf undumpable") from None
+    if prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "a leaf could not be made undumpable")
+
+
+def _send_solid(solid: bytes) -> None:
+    """Send ``solid`` on the leaf's socket, in a memory file sealed so nothing can change it.
+
+    Made here, once this process is undumpable, so no other process holds it.
+    """
+    import fcntl  # noqa: PLC0415 - only a leaf needs it
+    import socket  # noqa: PLC0415 - as above
+
+    held = os.memfd_create("leaf-solid", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(solid)
+        while view:
+            view = view[os.write(held, view) :]
+        fcntl.fcntl(held, fcntl.F_ADD_SEALS, SEALED | fcntl.F_SEAL_SEAL)
+        with socket.socket(fileno=os.dup(_solid_socket)) as sock:
+            socket.send_fds(sock, [b"solid"], [held])
+    finally:
+        os.close(held)
 
 
 def measure(argv: list[str]) -> int:
@@ -771,26 +896,9 @@ def measure(argv: list[str]) -> int:
     # work, not for the modules it runs.
     import base64  # noqa: PLC0415 - lazy, as below
 
-    import build123d  # noqa: PLC0415 - the kernel, loaded before the limit
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
-    from OCP.OSD import OSD_ThreadPool  # noqa: PLC0415 - as above
-
-    import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
-    import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
-    import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit
     from cadless.solid_bytes import decode_kit  # noqa: PLC0415 - lazy: the kernel
 
-    # The kernel keeps a pool of threads, one for each processor of the
-    # machine unless told otherwise, and each runs work that takes memory of
-    # its own: on a machine of many processors a measurement would need more
-    # than on one of few. So the pool is made only as large as the processors
-    # this process is given. The kernel starts its threads as its parallel work
-    # first asks for them, no more than a job has items; started under the
-    # limit, their stacks would come out of the budget. So all of them are
-    # started here, by a mesh of more boxes than the pool has threads.
-    threads = OSD_ThreadPool.DefaultPool_s(_processors()).NbThreads()
-    boxes = [build123d.Pos(2 * at, 0, 0) * build123d.Box(1, 1, 1) for at in range(threads + 1)]
-    BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
+    _load_kernel()
     try:
         _limit_memory(memory)
     except (OSError, ValueError) as unset:
@@ -846,6 +954,17 @@ def measure(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    global _solid_socket
+    leaf_socket = os.environ.get(LEAF_SOLID)
+    if leaf_socket is not None:
+        # First of all: until it is undumpable, another process of its user can
+        # open what it holds.
+        try:
+            _undumpable()
+            _solid_socket = int(leaf_socket)
+        except (OSError, ValueError) as refused:
+            _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
+            return 1
     # numpy and scipy each load a copy of the linear algebra (OpenBLAS), and
     # each copy starts a pool as it loads: a thread for each processor this
     # process may run on, whatever quota it is held to, each holding data of
@@ -884,6 +1003,14 @@ def main(argv: list[str]) -> int:
     if asked is None:
         return 1
     request, kinds = asked
+    share = os.environ.get(LEAF_MEMORY)
+    if share is not None:
+        # Before the script is read or run: nothing it does is outside the share.
+        try:
+            _hold_leaf(int(share))
+        except (OSError, ValueError) as unset:
+            _emit({"ok": False, "error": f"a leaf's memory cannot be limited: {unset}"})
+            return 1
     code = open(code_file).read()  # noqa: S108,SIM115 - trusted path from parent
 
     # Lazy, as the exporters are: the parent imports this module for SENTINEL.

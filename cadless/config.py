@@ -256,6 +256,13 @@ class Settings(BaseSettings):
     # costs most, and that goes by the solid's surface, not its bytes: a solid
     # whose mesh needs more than this is not written here.
     worker_measure_memory_bytes: int = 512 * 1024 * 1024
+    # The memory one leaf of a closure may hold in all while the worker builds
+    # it, the kernel it loads included: its child holds itself to this, less
+    # what the loaded kernel holds already, so a leaf past it fails alone. The
+    # worker builds a closure's leaves side by side, no more at once than it
+    # has processors, nor than its cgroup's memory cap has room for leaves of
+    # this size; one at a time where the cap has room for one or none.
+    worker_leaf_memory_bytes: int = Field(1024 * 1024 * 1024, gt=0)
 
     # The least time a stored node no one holds is kept after it was last
     # stored, found or read, and how old what a cut-short put or retirement left
