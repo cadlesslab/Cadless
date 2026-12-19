@@ -1041,6 +1041,40 @@ describe("a print on several plates", () => {
     expect(send).not.toBeDisabled();
   });
 
+  it("keeps a plate's send held while another plate's answers", async () => {
+    const answers: Array<(value: api.PrintResult) => void> = [];
+    vi.mocked(api.sendVersionToPrinter).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push(resolve);
+        }),
+    );
+    await openPlates(LOCAL);
+    const first = screen.getByRole("button", { name: "Send plate 1" });
+    const second = screen.getByRole("button", { name: "Send plate 2" });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    await waitFor(() => expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(2));
+    answers[0]({ ok: true, detail: "sent", reason: "", bytes_sent: 10 });
+    await waitFor(() => expect(first).not.toBeDisabled());
+    expect(second).toBeDisabled();
+    fireEvent.click(second);
+    expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets which plates were sent once the model is sliced again", async () => {
+    vi.mocked(api.sendVersionToPrinter).mockResolvedValue({
+      ok: true, detail: "sent", reason: "", bytes_sent: 10,
+    });
+    await openPlates(LOCAL);
+    fireEvent.click(screen.getByRole("button", { name: "Send plate 1" }));
+    await waitFor(() => expect(screen.getByText(/Sent\./)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    fireEvent.click(await screen.findByRole("button", { name: "⎙ Print" }));
+    await waitFor(() => expect(api.sliceVersion).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(/Sent\./)).not.toBeInTheDocument());
+  });
+
   it("says to clear the bed before the next plate", async () => {
     await openPlates(LOCAL);
     expect(screen.getByText(/Send the next plate once the bed is clear\./)).toBeInTheDocument();

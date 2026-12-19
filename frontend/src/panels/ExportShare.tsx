@@ -121,7 +121,7 @@ export function ExportShare({ version }: { version: Version }) {
    * buttons are disabled meanwhile so a double click sends it once, and the
    * plates already sent. A click is a discrete event, so React renders the
    * disabled button before the next click is handled. */
-  const [platePending, setPlatePending] = useState<number | null>(null);
+  const [platesPending, setPlatesPending] = useState<ReadonlySet<number>>(new Set());
   const [sentPlates, setSentPlates] = useState<number[]>([]);
   // The USB flow keeps its own state: a chooser, a handshake and a stream are a
   // flow rather than a handler, and none of it is about offering formats.
@@ -274,13 +274,18 @@ export function ExportShare({ version }: { version: Version }) {
     setSliced({ versionId: target, result, can: capability, level });
   }
 
-  /** Run one plate's request with that plate's buttons disabled until it ends. */
+  /** Run one plate's request with that plate's buttons disabled until it ends,
+   *  whatever other plates' requests end meanwhile. */
   async function onePlate(plate: SlicedPlate, request: () => Promise<void>) {
-    setPlatePending(plate.plate);
+    setPlatesPending((pending) => new Set(pending).add(plate.plate));
     try {
       await request();
     } finally {
-      setPlatePending(null);
+      setPlatesPending((pending) => {
+        const left = new Set(pending);
+        left.delete(plate.plate);
+        return left;
+      });
     }
   }
 
@@ -532,7 +537,7 @@ export function ExportShare({ version }: { version: Version }) {
                     size="sm"
                     variant="ghost"
                     aria-label={`Download plate ${plate.plate}`}
-                    disabled={platePending === plate.plate}
+                    disabled={platesPending.has(plate.plate)}
                     onClick={() => confirmDownload(plate)}
                   >
                     Download
@@ -543,7 +548,7 @@ export function ExportShare({ version }: { version: Version }) {
                     type="button"
                     size="sm"
                     variant="ghost"
-                    disabled={choosing || platePending === plate.plate}
+                    disabled={choosing || platesPending.has(plate.plate)}
                     aria-label={`Print plate ${plate.plate} over USB`}
                     onClick={() => confirmUsbPrint(plate)}
                   >
@@ -556,7 +561,7 @@ export function ExportShare({ version }: { version: Version }) {
                     size="sm"
                     variant="primary"
                     aria-label={`Send plate ${plate.plate}`}
-                    disabled={platePending === plate.plate}
+                    disabled={platesPending.has(plate.plate)}
                     onClick={() => confirmSend(plate)}
                   >
                     Send

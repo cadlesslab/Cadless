@@ -1600,7 +1600,8 @@ class TestAKitOnSeveralPlates:
     def test_a_slice_kept_waiting_for_the_gate_is_told_to_come_back(self, client, kit, monkeypatch):
         class Held(asyncio.Lock):
             async def acquire(self):
-                await asyncio.Event().wait()
+                # Bounded, so a wait the route does not bound fails rather than hangs.
+                await asyncio.wait_for(asyncio.Event().wait(), 5.0)
 
         monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.05)
         client.app.state.slice_gate = Held()
@@ -1629,6 +1630,44 @@ class TestAKitOnSeveralPlates:
         response = client.post(f"/printing/versions/{version_in_two_pieces}/slice", params=PLATES)
 
         assert response.status_code == 200 and response.json()["ok"] is True
+
+    def test_a_plate_that_cannot_be_moved_in_keeps_the_earlier_print(
+        self, client, store, kit, monkeypatch
+    ):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; earlier\n"))
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        folder = _pieces(store, kit)[0].parent
+        earlier = {name: (folder / name).read_bytes() for name in _plate_jobs(store, kit)}
+        assert len(earlier) == 2
+        real = os.replace
+
+        def second_fails(src, dst, *args, **kwargs):
+            if str(src).endswith("plate-2.gcode"):
+                raise OSError("the disk refused")
+            return real(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; new\n"))
+        monkeypatch.setattr(printing_routes.os, "replace", second_fails)
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert body["ok"] is False
+        assert {name: (folder / name).read_bytes() for name in _plate_jobs(store, kit)} == earlier
+
+    def test_the_plates_are_cut_inside_the_version_s_directory(
+        self, client, store, kit, monkeypatch
+    ):
+        # So the jobs are moved into place by a rename on one filesystem.
+        homes = []
+
+        def run(mesh_path, out_path, **kwargs):
+            homes.append(Path(mesh_path).parent.parent)
+            _leave_job(out_path, b"G28\n", kwargs.get("profile"))
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert homes == [_pieces(store, kit)[0].parent] * 2
 
     def test_a_print_of_plates_marks_the_gate_while_it_holds_it(self, client, kit, monkeypatch):
         seen = []
@@ -1984,3 +2023,60 @@ def test_the_entry_point_and_the_image_serve_with_the_graceful_timeout(tmp_path)
     command = (root / "backend" / "Dockerfile").read_text().split("\nCMD ")[-1]
     argv = json.loads(command.replace("\\\n", " "))
     assert argv[argv.index("--timeout-graceful-shutdown") + 1] == str(GRACEFUL_SHUTDOWN_SECS)
+
+
+def _gate_request(plates: bool = False):
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(slice_gate=asyncio.Lock(), slicing_plates=plates)
+    return SimpleNamespace(app=SimpleNamespace(state=state))
+
+
+def test_slices_waiting_for_the_gate_are_served_in_the_order_they_came(monkeypatch):
+    monkeypatch.setattr(printing_routes, "_GATE_LOOK_SECS", 0.05)
+
+    async def scenario():
+        request = _gate_request()
+        gate = request.app.state.slice_gate
+        await gate.acquire()
+        served = []
+
+        async def wait(name, after):
+            await asyncio.sleep(after)
+            async with printing_routes._slice_gate(request):
+                served.append(name)
+
+        waiting = [
+            asyncio.create_task(wait("first", 0.0)),
+            asyncio.create_task(wait("second", 0.03)),
+        ]
+        await asyncio.sleep(0.12)
+        gate.release()
+        await asyncio.wait_for(asyncio.gather(*waiting), 5.0)
+        return served
+
+    assert asyncio.run(scenario()) == ["first", "second"]
+
+
+def test_a_slice_behind_an_ordinary_one_after_a_print_of_plates_is_not_turned_away(monkeypatch):
+    monkeypatch.setattr(printing_routes, "_GATE_LOOK_SECS", 0.05)
+    monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.2)
+
+    async def scenario():
+        request = _gate_request(plates=True)
+        state = request.app.state
+        await state.slice_gate.acquire()
+
+        async def holders():
+            await asyncio.sleep(0.1)
+            # The print of plates is done; an ordinary slice holds the gate on.
+            state.slicing_plates = False
+            await asyncio.sleep(0.3)
+            state.slice_gate.release()
+
+        held = asyncio.create_task(holders())
+        async with printing_routes._slice_gate(request):
+            pass
+        await held
+
+    asyncio.run(asyncio.wait_for(scenario(), 5.0))

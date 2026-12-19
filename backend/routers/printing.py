@@ -652,32 +652,44 @@ async def _slice_gate(request: Request) -> AsyncIterator[None]:
 
     Behind a print of several plates -- marked on the app while one runs, see
     :func:`_slice_plate` -- the wait is held to :data:`GATE_WAIT_SECS`, counted
-    from when the waiter first sees one, and past it the answer is a 503. Behind
-    anything else the wait has no limit, as before plates existed. The holder is
-    looked at again every :data:`_GATE_LOOK_SECS`, since a print of plates can
-    take the gate after this request began to wait.
+    while one holds the gate and afresh once it has let go, and past it the
+    answer is a 503. Behind anything else the wait has no limit, as before
+    plates existed. The holder is looked at again every
+    :data:`_GATE_LOOK_SECS`, since a print of plates can take the gate after
+    this request began to wait; the one request for the gate stands while it is
+    looked at, so waiters are served in the order they came, as before.
     """
     app = request.app
     gate: asyncio.Lock = app.state.slice_gate
+    acquiring = asyncio.ensure_future(gate.acquire())
     behind_plates_since: float | None = None
-    while True:
-        if behind_plates_since is None and _plates_hold_the_gate(app):
-            behind_plates_since = time.monotonic()
-        look = _GATE_LOOK_SECS
-        if behind_plates_since is not None:
-            left = behind_plates_since + GATE_WAIT_SECS - time.monotonic()
-            if left <= 0:
-                raise HTTPException(
-                    status_code=503,
-                    detail="The slicer is busy with a print of several plates. "
-                    "Try again in a few minutes.",
-                )
-            look = min(look, left)
-        try:
-            await asyncio.wait_for(gate.acquire(), look)
-            break
-        except TimeoutError:
-            continue
+    try:
+        while True:
+            if not _plates_hold_the_gate(app):
+                behind_plates_since = None
+            elif behind_plates_since is None:
+                behind_plates_since = time.monotonic()
+            look = _GATE_LOOK_SECS
+            if behind_plates_since is not None:
+                left = behind_plates_since + GATE_WAIT_SECS - time.monotonic()
+                if left <= 0:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="The slicer is busy with a print of several plates. "
+                        "Try again in a few minutes.",
+                    )
+                look = min(look, left)
+            done, _ = await asyncio.wait({acquiring}, timeout=look)
+            if done:
+                acquiring.result()
+                break
+    except BaseException:
+        # Given up, or cancelled: the gate is let go if it was had in that race.
+        if acquiring.done() and not acquiring.cancelled() and acquiring.exception() is None:
+            gate.release()
+        else:
+            acquiring.cancel()
+        raise
     try:
         yield
     finally:
@@ -751,7 +763,8 @@ def _plate_then_slice(
     On one plate the job is written where it always was. On several, each plate
     is sliced into the scratch directory and the jobs are moved into place only
     once every plate has sliced, so a print is replaced whole or not at all: a
-    refused plate leaves the earlier job as it was. Once a print is in place,
+    refused plate, or a job that cannot be moved in, leaves the earlier print
+    as it was. Once a print is in place,
     the job of the other kind goes, so the directory never holds two prints.
 
     The plates together are held to one deadline, :data:`PLATES_DEADLINE_SECS`,
@@ -812,8 +825,18 @@ def _plate_then_slice(
             if not outcome.ok:
                 return len(made), sliced
             bytes_left -= os.path.getsize(job)
+        # The earlier print is set aside in the scratch directory rather than
+        # removed, and put back if the new one cannot be moved in whole.
+        earlier = os.path.join(scratch, "earlier")
+        os.mkdir(earlier)
+        set_aside: list[str] = []
+        placed: list[str] = []
         try:
-            _clear_jobs(directory, keep="")
+            for name in job_names():
+                for path in (name, name + slicing.PROFILE_SUFFIX):
+                    if os.path.lexists(os.path.join(directory, path)):
+                        os.replace(os.path.join(directory, path), os.path.join(earlier, path))
+                        set_aside.append(path)
             for number in range(1, len(made) + 1):
                 job = os.path.join(directory, plate_job_name(number, len(made)))
                 done = os.path.join(scratch, f"plate-{number}.gcode")
@@ -821,9 +844,16 @@ def _plate_then_slice(
                 # older build left, and taken whatever printer it was cut for.
                 if os.path.exists(done + slicing.PROFILE_SUFFIX):
                     os.replace(done + slicing.PROFILE_SUFFIX, job + slicing.PROFILE_SUFFIX)
+                    placed.append(job + slicing.PROFILE_SUFFIX)
                 os.replace(done, job)
+                placed.append(job)
         except OSError:
-            _clear_jobs(directory, keep="")
+            for path in placed:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            for path in set_aside:
+                with contextlib.suppress(OSError):
+                    os.replace(os.path.join(earlier, path), os.path.join(directory, path))
             failed = slicing.SliceOutcome(
                 False, "The sliced plates could not be put in place. Slice it again."
             )
