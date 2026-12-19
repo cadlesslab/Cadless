@@ -18,9 +18,9 @@ from backend import node_edits
 from backend.catalog_state import is_unverified
 from backend.deps import get_store
 from backend.schemas import VersionOut
-from cadless.assembly_tree import NAME_MAX
+from cadless.assembly_tree import MAX_DEPTH, NAME_MAX
 from cadless.catalog.rebuild import MOST_CODE_BYTES
-from cadless.node_tree import HERE, described, locate, node_at, parse_path
+from cadless.node_tree import HERE, described, locate, node_at
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(tags=["nodes"])
@@ -53,6 +53,10 @@ def _bounded(params: dict[str, Any] | None) -> dict[str, Any] | None:
 
 Params = Annotated[dict[str, int | float | str | bool], AfterValidator(_bounded)]
 
+#: The longest path to a node: a segment a name, or one written ``name[n]``, and
+#: its slash, for each level a tree may nest.
+MOST_PATH = (NAME_MAX + 8) * (MAX_DEPTH + 1)
+
 
 class TreeOut(BaseModel):
     root_key: str | None
@@ -78,7 +82,7 @@ class MemberRequest(BaseModel):
     name: str = Field(min_length=1, max_length=NAME_MAX)
     at: list[float] = Field(default=list(HERE), min_length=7, max_length=7)
     color: Colour | None = Field(default=None, min_length=4, max_length=4)
-    copy_of: str | None = None
+    copy_of: str | None = Field(default=None, max_length=MOST_PATH)
     recipe: str | None = Field(default=None, max_length=MOST_CODE_BYTES)
     params: Params | None = None
 
@@ -168,12 +172,11 @@ async def get_node(version_id: int, path: str, store: ScopedStore = Depends(get_
     with node_edits.answered():
         _version, tree = await node_edits.read_tree(store, version_id)
         at = locate(tree, path)
-        segments = parse_path(path)
         if not at:
             return described(tree)
         parent = node_at(tree, at[:-1])
         member = parent.members[at[-1]]  # type: ignore[union-attr]
-        return described(member.node, name=segments[-1], member=member)
+        return described(member.node, name=member.name, member=member)
 
 
 @router.patch("/versions/{version_id}/nodes/{path:path}", response_model=ChangeResponse)

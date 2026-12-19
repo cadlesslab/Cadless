@@ -198,6 +198,9 @@ class ScopedStore:
     ) -> tuple[str, dict[str, StoredNode]] | None:
         return await self._store.version_nodes(version_id, most=most, owner=self._owner)
 
+    async def merge_version_meshes(self, version_id: int, solids: SolidStore) -> list[str]:
+        return await self._store.merge_version_meshes(version_id, solids, owner=self._owner)
+
     async def readable_mesh(self, key: str, file: str) -> Blob | None:
         return await self._store.readable_mesh(key, file, owner=self._owner)
 

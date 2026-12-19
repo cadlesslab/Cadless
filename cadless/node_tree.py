@@ -99,7 +99,7 @@ def parse_path(path: str) -> tuple[str, ...]:
         return ()
     segments = tuple(path.split("/"))
     if any(segment == "" for segment in segments):
-        raise NodeRefused(f"the path {path!r} holds an empty segment")
+        raise NodeRefused(f"the path {_shown(path)} holds an empty segment")
     return segments
 
 
@@ -119,8 +119,8 @@ def locate(root: Node, path: str) -> tuple[int, ...]:
     segments = parse_path(path)
     for depth, segment in enumerate(segments):
         if not isinstance(node, MembersNode):
-            within = "/".join(segments[:depth]) or "the root"
-            raise NodeNotFound(f"{within} is a leaf: it has no member {segment!r}")
+            within = _shown("/".join(segments[:depth])) if depth else "the root"
+            raise NodeNotFound(f"{within} is a leaf: it has no member {_shown(segment)}")
         index = _member_index(node, segment)
         at.append(index)
         node = node.members[index].node
@@ -133,19 +133,19 @@ def _member_index(node: MembersNode, segment: str) -> int:
         return named[0]
     if named:
         raise NodeRefused(
-            f"{len(named)} members are named {segment!r}: name one as {segment}[n], from 0"
+            f"{len(named)} members are named {_shown(segment)}: name one as name[n], from 0"
         )
     place = _PLACE.fullmatch(segment)
     if place is not None:
         if int(place["n"]) < len(node.members):
             return int(place["n"])
-        raise NodeNotFound(f"there is no member {segment}: it holds {len(node.members)}")
+        raise NodeNotFound(f"there is no member {_shown(segment)}: it holds {len(node.members)}")
     nth = _NTH.fullmatch(segment)
     if nth is not None:
         same = [i for i, member in enumerate(node.members) if member.name == nth["name"]]
         if int(nth["n"]) < len(same):
             return same[int(nth["n"])]
-    raise NodeNotFound(f"no member is named {segment!r}")
+    raise NodeNotFound(f"no member is named {_shown(segment)}")
 
 
 def node_at(root: Node, at: tuple[int, ...]) -> Node:
@@ -175,7 +175,7 @@ def member_name(name: str) -> str:
         raise NodeRefused(str(refused)) from None
     if "/" in name or _NTH.fullmatch(name) or _PLACE.fullmatch(name):
         raise NodeRefused(
-            f"the member is named {name!r}: a name holds no '/' and does not end in [n], "
+            f"the member is named {_shown(name)}: a name holds no '/' and does not end in [n], "
             "which a path reads as one member of several"
         )
     return name
@@ -303,7 +303,7 @@ def with_member(root: Node, path: str, member: Member) -> Node:
     if not isinstance(holder, MembersNode):
         raise NodeConflict("a leaf holds no members: add the member to an assembly")
     if any(held.name == member.name for held in holder.members):
-        raise NodeConflict(f"a member is already named {member.name!r}")
+        raise NodeConflict(f"a member is already named {_shown(member.name)}")
     member = replace(member, pose=pose_of(member.pose))
     return _changed(root, at, lambda node: replace(node, members=(*node.members, member)))
 

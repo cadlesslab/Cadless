@@ -294,6 +294,11 @@ def test_a_version_in_several_pieces_with_a_root_key_is_rerun_from_its_tree(host
     out = rerun.json()
     assert out["ok"] and out["version"]["id"] != vid
     assert built == []
+    # Its script holds the tree as it did: still editable from it, and current
+    # as the version re-run was.
+    assert out["version"]["from_tree"] is False
+    project = asyncio.run(store.get_project(_pid))
+    assert project.current_version_id == out["version"]["id"]
     # Unchanged, it is the same tree: the same root, now the new version's too.
     old = client.get(f"/versions/{vid}/nodes", headers=A).json()["root_key"]
     new = client.get(f"/versions/{out['version']['id']}/nodes", headers=A).json()["root_key"]
@@ -774,3 +779,149 @@ def test_a_version_a_node_edit_wrote_is_not_refined(tmp_path):
 
     assert refined.status_code == 409 and "part by part" in refined.json()["detail"]
     assert len(asyncio.run(plain.list_versions(pid))) == 1
+
+
+@measures
+def test_re_running_a_version_that_is_not_current_leaves_the_current_one(hosted):
+    client, store, (pid, vid) = hosted
+
+    async def newer():
+        made = await store.add_version(pid, "later", "result = 1", True)
+        await store.set_current_version(pid, made.id)
+        return made.id
+
+    current = asyncio.run(newer())
+    rerun = client.post(f"/versions/{vid}/rerun", headers=A)
+
+    assert rerun.status_code == 200, rerun.text
+    assert asyncio.run(store.get_project(pid)).current_version_id == current
+
+
+@measures
+def test_a_changed_tree_s_members_nodes_get_their_merged_coarse_meshes(hosted):
+    from cadless.store import MERGED_LOD
+
+    client, store, (_pid, vid) = hosted
+
+    moved = client.patch(f"/versions/{vid}/nodes/body", json={"at": AWAY}, headers=A)
+
+    assert moved.status_code == 200, moved.text
+    root = asyncio.run(store.get_node(moved.json()["root_key"]))
+    assert MERGED_LOD in [blob.lod for blob in root.blobs]
+
+
+def test_a_copy_of_past_any_path_is_refused_before_anything_is_read(store, client, monkeypatch):
+    from backend.routers import nodes as node_routes
+
+    async def never(*args, **kwargs):
+        raise AssertionError("the tree was read for a request past its bounds")
+
+    monkeypatch.setattr(node_edits, "add_member", never)
+    asked = client.post(
+        "/versions/1/nodes/members",
+        json={"name": "x", "copy_of": "a" * (node_routes.MOST_PATH + 1)},
+        headers=A,
+    )
+
+    assert asked.status_code == 422
+
+
+@measures
+def test_a_long_path_is_quoted_short_in_what_is_answered(hosted):
+    client, _store, (_pid, vid) = hosted
+
+    answered = client.get(f"/versions/{vid}/nodes/{'x' * 6000}", headers=A)
+
+    assert answered.status_code == 404
+    assert len(answered.json()["detail"]) < 300
+
+
+@measures
+def test_a_member_reached_by_its_place_is_named_as_its_member_is(hosted):
+    client, _store, (_pid, vid) = hosted
+
+    hub = client.get(f"/versions/{vid}/nodes/axle/[1]", headers=A)
+
+    assert hub.status_code == 200, hub.text
+    assert hub.json()["name"] == "hub"
+
+
+def test_a_version_recording_no_tree_is_answered_as_such_on_every_route(store, client):
+    async def plain():
+        project = await store.create_project("cart", owner="user-a")
+        made = await store.add_version(project.id, "a cart", "result = 1", True)
+        await store.set_current_version(project.id, made.id)
+        return made.id
+
+    vid = asyncio.run(plain())
+
+    answers = [
+        client.get(f"/versions/{vid}/nodes", headers=A),
+        client.get(f"/versions/{vid}/nodes/body", headers=A),
+        client.patch(f"/versions/{vid}/nodes/body", json={"at": AWAY}, headers=A),
+        client.delete(f"/versions/{vid}/nodes/body", headers=A),
+    ]
+
+    assert [answer.status_code for answer in answers] == [409] * 4
+    assert all("records no tree" in answer.json()["detail"] for answer in answers)
+
+
+def _chain(store, depth: int, first: int) -> int:
+    """A version whose tree nests ``depth`` members nodes, keyed from ``first`` on,
+    over the leaf ``a…a``; its id."""
+    from cadless.node_tree import Rekeyed
+
+    leaf = "a" * 64
+    keys = [f"{n:064x}" for n in range(first, first + depth)]
+    here = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    documents, rows = [], []
+    for at, key in enumerate(keys):
+        child = keys[at + 1] if at + 1 < len(keys) else leaf
+        member = {"name": "m", "key": child, "pose": here}
+        documents.append((key, {"kind": "members", "members": [member]}))
+        rows.append((key, "m", child, tuple(here)))
+
+    async def seed():
+        project = await store.create_project(f"chain {first}", owner="user-a")
+        tree = Rekeyed(keys[0], None, tuple(reversed(documents)), tuple(rows), (leaf,))
+        made = await store.add_version(project.id, "chain", "result = 1", True, tree=tree)
+        return made.id
+
+    return asyncio.run(seed())
+
+
+def test_a_stored_tree_deeper_than_a_build_nests_is_not_read(store, client):
+    from cadless import store as store_module
+
+    asyncio.run(
+        store.record_solid_node("a" * 64, doc={"kind": "solid"}, recipe=BOX, params={}, blobs=())
+    )
+    shallow = _chain(store, 3, first=1)
+    deep = _chain(store, store_module._TREE_DEPTH + 2, first=1000)
+
+    assert client.get(f"/versions/{shallow}/nodes", headers=A).status_code == 200
+    assert client.get(f"/versions/{deep}/nodes", headers=A).status_code == 404
+
+
+@measures
+def test_a_stored_tree_of_more_nodes_than_a_build_makes_is_not_read(hosted, monkeypatch):
+    from cadless import store as store_module
+
+    client, _store, (_pid, vid) = hosted
+    assert client.get(f"/versions/{vid}/nodes", headers=A).status_code == 200
+    monkeypatch.setattr(store_module, "_TREE_NODES", 2)
+
+    assert client.get(f"/versions/{vid}/nodes", headers=A).status_code == 404
+
+
+@measures
+def test_a_tree_whose_node_is_gone_is_not_read(hosted):
+    client, store, (_pid, vid) = hosted
+    leaf = client.get(f"/versions/{vid}/nodes/body", headers=A).json()["key"]
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("DELETE FROM nodes WHERE key = ?", (leaf,))
+
+    answered = client.get(f"/versions/{vid}/nodes", headers=A)
+
+    assert answered.status_code == 404
+    assert "is gone" in answered.json()["detail"]

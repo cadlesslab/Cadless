@@ -2742,6 +2742,32 @@ class Store:
 
             return await node(version.root_key, 0)
 
+    async def merge_version_meshes(
+        self, version_id: int, solids: SolidStore, *, owner: Owner = UNSCOPED
+    ) -> list[str]:
+        """Give each members node of the version ``version_id`` its merged coarse mesh;
+        the keys given one.
+
+        Read through the version as a scene reads it (:meth:`version_nodes`), so
+        the nodes merged are the ones a viewer is sent. Best effort, as for a
+        kept build: nothing where this owner cannot read the version, or its
+        tree is past what a scene describes, which is logged.
+        """
+        # Imported here: the solid store's module imports this one.
+        from cadless.members import MAX_NODES  # noqa: PLC0415
+        from cadless.solid_store import store_merged  # noqa: PLC0415
+
+        try:
+            found = await self.version_nodes(version_id, most=MAX_NODES + MAX_PARTS, owner=owner)
+        except OverflowError as past:
+            logger.info("no merged coarse meshes for version %s: %s", version_id, past)
+            return []
+        if found is None:
+            return []
+        _root, nodes = found
+        documents = {key: node.doc for key, node in nodes.items() if node.kind == "members"}
+        return await store_merged(self, solids, documents) if documents else []
+
     async def build_version_tree(
         self,
         version_id: int,

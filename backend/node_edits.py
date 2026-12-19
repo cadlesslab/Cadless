@@ -90,7 +90,7 @@ async def read_tree(store: ScopedStore, version_id: int) -> tuple[ScriptVersion,
     except LookupError as gone:
         raise NodeNotFound(str(gone)) from None
     if tree is None:
-        raise NodeConflict("this version records no tree of nodes, so none of it can be changed")
+        raise NodeConflict("this version records no tree of nodes")
     return version, tree
 
 
@@ -107,7 +107,14 @@ async def change(
     ``action`` completes the catalog refusal's "Clone the item to ...".
     ``unchanged`` lets the edit leave the tree as it is, as a re-run does; any
     other edit that does is refused, since it would write a version that is
-    its parent again.
+    its parent again. A tree left as it was keeps the version's script, params
+    and mark, which hold it as they did; and it is made the project's current
+    version only where the version re-run was, as a re-run in place left the
+    current version alone. Every other change is made current, as a chat
+    edit is.
+
+    Each members node of the version written is then given its merged coarse
+    mesh, as a kept build's are, where it has none yet.
 
     Raises :class:`NodeNotFound`, :class:`NodeRefused` or :class:`NodeConflict`
     as reading the tree and making the edit do, and :class:`NodeConflict` where
@@ -168,7 +175,10 @@ async def change(
         keyed = rekeyed(
             made, {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
         )
-        code, parameters, from_tree = _script_of(version, made)
+        if same_tree(made, tree):
+            code, parameters, from_tree = version.code, version.parameters, version.from_tree
+        else:
+            code, parameters, from_tree = _script_of(version, made)
         try:
             written = await store.add_version(
                 version.project_id,
@@ -190,7 +200,9 @@ async def change(
         except LookupError as gone:
             raise NodeConflict(f"nothing was written: {gone}") from None
         await artifact_io.copy_and_register(store, written.id, staging)
-    await store.set_current_version(version.project_id, written.id)
+    if not unchanged or (project is not None and project.current_version_id == version.id):
+        await store.set_current_version(version.project_id, written.id)
+    await store.merge_version_meshes(written.id, SolidStore.for_settings())
     return Changed(
         await store.get_version(written.id) or written,
         keyed.root,

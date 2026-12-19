@@ -155,8 +155,9 @@ any version holds it, the planting one among them. That is not covered yet.
 Scoping roots to their owner, or letting only trusted builds write shared
 entries, would close it.
 
-A closure of items is built by key (`cadless/closure.py`), though nothing calls
-it yet. The API keys every leaf it reaches with the toolchain the worker names,
+A closure of items is built by key (`cadless/closure.py`), as a change to a
+version's tree of nodes (`backend/node_edits.py`), only for a version its asker
+may write. The API keys every leaf it reaches with the toolchain the worker names,
 where it is the API's own, and builds nothing where it names none or another;
 it reads each the store holds, and sends
 the worker that solid's bytes and every other leaf's recipe with its typed
@@ -169,8 +170,13 @@ the whole together as it measures a kit, so a closure whose leaves are all
 stored runs no recipe. Each leaf it built comes back through staging, its report
 naming the toolchain it was built on, and is stored as the worker measured it
 where that is the one it was keyed with; one that is not stored is named, and
-the build stands. A closure of members is not keyed or stored: the members
-document is a build's parts, and no document yet names a closure's leaves.
+the change writes nothing. The changed tree is then written with its new
+version in one transaction: each members node whose members changed keyed anew
+from its document (each member's name, key, pose and colour), every node of it
+held for the version, and its root made the version's. Those documents name
+only keys the store already holds -- leaves a closure stored or read, members
+nodes kept as they were -- and one that is gone by then writes nothing. Each
+members node is then given its merged coarse mesh, as a kept build's are.
 
 Rule 3's measurement is the store's: a solid is in the store only as the worker
 measured it. Nothing stores a verdict through it yet: the store records a
