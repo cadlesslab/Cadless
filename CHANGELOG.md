@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.4.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.3.0...backend-v2.4.0) (2026-12-19)
+
+
+### Features
+
+* place a schema-1 item in a schema-2 tree as a solid item ([#205](https://github.com/cadlesslab/Cadless/issues/205)) ([9e4e887](https://github.com/cadlesslab/Cadless/commit/9e4e8877a984d924f9dd5eea0e637e4454cab4d6))
+* serve a version's scene document and its meshes by key ([#209](https://github.com/cadlesslab/Cadless/issues/209)) ([d6d7329](https://github.com/cadlesslab/Cadless/commit/d6d73295c24656d672c55122777afa3a4d6b0dff))
+
+
+### Fixes
+
+* bound what the API reads back from the slicer, and refuse file caps past the hard limit at start ([#207](https://github.com/cadlesslab/Cadless/issues/207)) ([82941be](https://github.com/cadlesslab/Cadless/commit/82941bea7a5311c3e0f1dd21af8c7abff69fd692))
+* give a kit of more than 64 parts its motion, and a slow guide its exploded view ([#211](https://github.com/cadlesslab/Cadless/issues/211)) ([aa68891](https://github.com/cadlesslab/Cadless/commit/aa68891db8974294671fc67450b993856c1f1778))
+
 ## [2.3.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.4...backend-v2.3.0) (2026-12-16)
 
 
