@@ -34,6 +34,7 @@ from cadless.identity import SYSTEM_KEY, Principal
 from cadless.llm.types import ContentBlock
 from cadless.store import (
     Artifact,
+    Blob,
     ChatMessage,
     ChatSession,
     EarlierLoads,
@@ -41,6 +42,7 @@ from cadless.store import (
     Project,
     ScriptVersion,
     Store,
+    StoredNode,
 )
 
 if TYPE_CHECKING:
@@ -183,6 +185,14 @@ class ScopedStore:
 
     async def get_version(self, version_id: int) -> ScriptVersion | None:
         return await self._store.get_version(version_id, owner=self._owner)
+
+    async def version_nodes(
+        self, version_id: int, *, most: int
+    ) -> tuple[str, dict[str, StoredNode]] | None:
+        return await self._store.version_nodes(version_id, most=most, owner=self._owner)
+
+    async def readable_mesh(self, key: str, file: str) -> Blob | None:
+        return await self._store.readable_mesh(key, file, owner=self._owner)
 
     async def list_candidate_versions(self, winner_version_id: int) -> list[ScriptVersion]:
         return await self._store.list_candidate_versions(winner_version_id, owner=self._owner)

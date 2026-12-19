@@ -69,6 +69,10 @@ UNSCOPED_BY_DESIGN = {
     "release_node",
     "node_holders",
     "forget_node",
+    # A members node's merged coarse mesh, recorded as the node's blob row, and
+    # the nodes read in batches to merge it.
+    "record_merged",
+    "nodes",
     # The order a deleted project's nodes are let go of in. It reads which node
     # places which across owners, as a node is the installation's, and answers
     # with the keys it was given and nothing else.

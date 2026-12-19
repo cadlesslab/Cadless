@@ -1,0 +1,740 @@
+"""A version's scene document, its meshes served by key, and each assembly's merged coarse mesh."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import struct
+import sys
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import version_solid
+from backend.app import create_app
+from cadless import scene_mesh
+from cadless.config import settings
+from cadless.identity import Principal, register_principal_resolver, unregister_principal_resolver
+from cadless.item_key import helpers_called, part_key, toolchain_identity
+from cadless.members import build_nodes
+from cadless.solid_store import LEVELS, Measured, Measurement, Mesh, SolidRefused, SolidStore
+from cadless.store import Store
+from tests.kit_helpers import placing
+
+A, B = "user-a", "user-b"
+CODE = 'params = {"w": 10.0}\nresult = Box(params["w"], 1, 1)\n'
+PARAMS = {"w": 10.0}
+TYPES = {"w": "float"}
+#: The size, in millimetres, of the triangle each solid's meshes draw.
+_SIZES = {b"body": 10.0, b"wheel": 2.0}
+_CAR = [
+    placing("body", 0),
+    placing("wheel", 1, ("axle",), (0,), at=(0.0, 5.0, 0.0)),
+    placing("wheel", 1, ("axle",), (0,), at=(0.0, -5.0, 0.0)),
+]
+_SOLIDS = (b"body", b"wheel")
+_CAR_PARTS = [
+    {"index": n, "name": part["name"], "path": part["path"], "color": part["color"]}
+    for n, part in enumerate(_CAR)
+]
+
+
+def _elsewhere(helpers: frozenset[str] = frozenset()) -> str:
+    return ";".join(["build123d=build123d==0.0.1", *toolchain_identity(helpers).split(";")[1:]])
+
+
+BUILT_ON = _elsewhere(helpers_called(CODE))
+
+
+def _triangle_document(size: float) -> tuple[dict, bytes]:
+    """The JSON and binary of one triangle, ``(0,0,0)``, ``(size,0,0)``, ``(0,0,size)`` in
+    millimetres, Z up, written as the kernel's writer writes a solid's: in metres,
+    under a root node that turns Z up to Y up."""
+    m = size / 1000.0
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"children": [1], "rotation": [-0.7071067811865476, 0, 0, 0.7071067811865476]},
+            {"mesh": 0},
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [m, 0, m],
+            },
+            {"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+        ],
+        "buffers": [{"byteLength": 48}],
+    }
+    return document, struct.pack("<9f", 0, 0, 0, m, 0, 0, 0, 0, m) + struct.pack("<3I", 0, 1, 2)
+
+
+def _glb(document: dict | bytes, binary: bytes) -> bytes:
+    text = document if isinstance(document, bytes) else json.dumps(document).encode()
+    text += b" " * (-len(text) % 4)
+    total = 12 + 8 + len(text) + 8 + len(binary)
+    return b"".join(
+        [
+            struct.pack("<4sII", b"glTF", 2, total),
+            struct.pack("<II", len(text), 0x4E4F534A),
+            text,
+            struct.pack("<II", len(binary), 0x004E4942),
+            binary,
+        ]
+    )
+
+
+def _triangle_glb(size: float) -> bytes:
+    return _glb(*_triangle_document(size))
+
+
+#: How much larger each finer level's triangle is than the coarsest's: so each
+#: level's file is bytes of its own, the same length, and the boxes, read from
+#: the coarsest, are the solid's own size.
+_FINER = {0: 1.0, 1: 0.5, 2: 0.0}
+
+
+@pytest.fixture(autouse=True)
+def _setting(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    unregister_principal_resolver()
+    register_principal_resolver(lambda request: Principal(request.headers.get("x-who", A)))
+    yield
+    unregister_principal_resolver()
+
+
+@pytest.fixture
+def store(tmp_path):
+    made = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    asyncio.run(made.init())
+    return made
+
+
+@pytest.fixture
+def solids(tmp_path, monkeypatch):
+    """A store measuring by a stand-in that writes each solid's triangle at every level."""
+
+    def measure(solid, into):
+        meshes = []
+        for level, file in enumerate(LEVELS):
+            written = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=into)
+            with open(written, "wb") as out:
+                out.write(_triangle_glb(_SIZES[solid] + _FINER[level]))
+            meshes.append(Mesh(level, file, 0.1 * (level + 1), 0.1, 1, "stand-in"))
+        return Measurement(Measured(1.0, (10.0, 10.0, 10.0), True), tuple(meshes))
+
+    made = SolidStore(
+        tmp_path / "data" / "solids",
+        staging_root=tmp_path / "data" / "worker-staging",
+        cap=1 << 23,  # room for a coarse mesh as large as the largest part measured
+        measure=measure,
+        toolchain=_elsewhere,
+    )
+    monkeypatch.setattr(SolidStore, "for_settings", classmethod(lambda cls, config=None: made))
+    monkeypatch.setattr(
+        version_solid, "settings", settings.model_copy(update={"worker_url": "http://w.invalid"})
+    )
+    return made
+
+
+def _kept(store, solids, tmp_path, owner, name="car", export_scale=None):
+    """A version of ``owner``'s built as the car, its tree kept; the version."""
+
+    async def go():
+        project = await store.create_project(name, owner=owner)
+        version = await store.add_version(
+            project.id,
+            "a car",
+            CODE,
+            True,
+            parts=_CAR_PARTS,
+            owner=owner,
+            export_scale=export_scale,
+        )
+        sources = []
+        for n, data in enumerate(_SOLIDS):
+            source = tmp_path / owner / f"part{n}"
+            source.mkdir(parents=True)
+            (source / "solid.brep").write_bytes(data)
+            sources.append(source)
+        await store.keep_version_tree(
+            version.id,
+            solids,
+            sources,
+            _CAR,
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            built_on=BUILT_ON,
+            owner=owner,
+        )
+        return version
+
+    return asyncio.run(go())
+
+
+def _flat(box) -> list[float]:
+    return [v for corner in box for v in corner]
+
+
+def _keys(solids):
+    leaf = solids.key_of(CODE, PARAMS, TYPES)[0]
+    parts = [part_key(leaf, n) for n in range(len(_SOLIDS))]
+    return parts, build_nodes(_CAR, parts)
+
+
+def test_a_nested_version_s_scene_lists_each_solid_once_and_each_placement_as_a_node(
+    store, solids, tmp_path
+):
+    version = _kept(store, solids, tmp_path, A)
+    (body, wheel), built = _keys(solids)
+    [axle] = [node.key for node in built.nodes if node.key != built.root]
+
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+
+    assert (scene["scene"], scene["unit"], scene["up"], scene["root"]) == (1, "mm", "z", 0)
+    assert scene["scale"] == 1.0
+    assert sorted(scene["items"]) == sorted([built.root, body, wheel, axle])
+    kinds = {key: item["kind"] for key, item in scene["items"].items()}
+    assert kinds == {built.root: "assembly", axle: "assembly", body: "leaf", wheel: "leaf"}
+    nodes = scene["nodes"]
+    assert [(n["item"], n["name"]) for n in nodes] == [
+        (built.root, "car"),
+        (body, "body"),
+        (axle, "axle"),
+        (wheel, "wheel"),
+        (wheel, "wheel"),
+    ]
+    assert nodes[0]["children"] == [1, 2] and nodes[2]["children"] == [3, 4]
+    assert "m" not in nodes[0]
+    # Column-major: the move is the last column's first three numbers.
+    assert [n["m"][12:15] for n in nodes[3:]] == [[0.0, 5.0, 0.0], [0.0, -5.0, 0.0]]
+    assert scene["items"][body]["bbox"] == [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]]
+    assert scene["items"][axle]["bbox"] == [[0.0, -5.0, 0.0], [2.0, 5.0, 2.0]]
+    assert sorted(scene["items"][wheel]["mesh"]) == ["lod0", "lod1", "lod2"]
+
+
+def test_a_scene_says_the_scale_its_build_s_units_take_to_millimetres(store, solids, tmp_path):
+    # A build written in metres keeps its solids, and so their meshes and
+    # placements, in metres: the scene says so rather than calling them millimetres.
+    version = _kept(store, solids, tmp_path, A, export_scale=1000.0)
+
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+
+    assert (scene["unit"], scene["scale"]) == ("mm", 1000.0)
+
+
+def test_a_mesh_fetched_by_key_is_the_same_bytes_from_every_version_and_project_holding_it(
+    store, solids, tmp_path
+):
+    _kept(store, solids, tmp_path, A, name="mine")
+    _kept(store, solids, tmp_path, B, name="theirs")
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        fetched = [
+            client.get(f"/meshes/{wheel}/{lod}.glb", headers={"x-who": who})
+            for who in (A, B)
+            for lod in ("lod0", "lod2")
+        ]
+
+    assert [r.status_code for r in fetched] == [200] * 4
+    wheel_lod0, wheel_lod2 = (_triangle_glb(_SIZES[b"wheel"] + _FINER[n]) for n in (0, 2))
+    assert [r.content for r in fetched] == [wheel_lod0, wheel_lod2] * 2
+    assert fetched[0].headers["content-type"] == "model/gltf-binary"
+
+
+def test_each_assembly_item_has_one_merged_coarse_mesh_placing_its_members(store, solids, tmp_path):
+    version = _kept(store, solids, tmp_path, A)
+    _parts, built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+        merged = {key: client.get(f"/meshes/{key}/lod2.glb") for key in scene["items"]}
+
+    assemblies = [k for k, item in scene["items"].items() if item["kind"] == "assembly"]
+    assert [scene["items"][k]["mesh"].keys() for k in assemblies] == [{"lod2"}] * 2
+    root = merged[built.root]
+    assert root.status_code == 200
+    assert _flat(scene_mesh.bounds(root.content)) == pytest.approx(
+        _flat(((0.0, -5.0, 0.0), (10.0, 5.0, 10.0))), abs=1e-5
+    )
+    # One mesh, one primitive, every member's triangle in it.
+    document = json.loads(root.content[20 : 20 + struct.unpack_from("<I", root.content, 12)[0]])
+    assert len(document["meshes"]) == 1 and len(document["meshes"][0]["primitives"]) == 1
+    assert document["accessors"][-1]["count"] == 3 * len(_CAR)
+    # Kept again in another project, the merge is the one file already kept.
+    _kept(store, solids, tmp_path, B, name="again")
+    again = asyncio.run(store.get_node(built.root)).blobs
+    assert [blob.sha256 for blob in again] == [hashlib.sha256(root.content).hexdigest()]
+
+
+def test_a_mesh_key_from_a_version_the_reader_cannot_see_is_not_served(store, solids, tmp_path):
+    version = _kept(store, solids, tmp_path, A)
+    (body, _wheel), built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        theirs = [
+            client.get(path, headers={"x-who": B})
+            for path in (f"/meshes/{body}/lod0.glb", f"/meshes/{built.root}/lod2.glb")
+        ]
+        scene = client.get(f"/versions/{version.id}/scene", headers={"x-who": B})
+        unknown = client.get(f"/meshes/{'0' * 64}/lod0.glb", headers={"x-who": B})
+        mine = client.get(f"/meshes/{body}/lod0.glb", headers={"x-who": A})
+
+    assert [r.status_code for r in theirs] == [404, 404]
+    # Answered as a key nothing is stored under, so it says nothing of the key.
+    assert [r.json() for r in theirs] == [unknown.json()] * 2
+    assert scene.status_code == 404
+    assert mine.status_code == 200
+
+
+def test_a_key_or_lod_of_another_shape_is_refused_before_anything_is_read(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    asked = []
+    original = store.readable_mesh
+
+    async def readable_mesh(key, file, **kw):
+        asked.append((key, file))
+        return await original(key, file, **kw)
+
+    store.readable_mesh = readable_mesh
+    with TestClient(create_app(store=store)) as client:
+        refused = [
+            client.get(f"/meshes/{key}/{lod}.glb")
+            for key, lod in (
+                (body.upper(), "lod0"),
+                (body + "0", "lod0"),
+                (body, "lod3"),
+                (body, "solid"),
+                (body, "model"),
+            )
+        ]
+    assert [r.status_code for r in refused] == [404] * 5
+    assert asked == []
+
+
+def test_a_stored_mesh_is_read_only_as_the_mesh_its_row_names(solids, store, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    entry = solids.entry(body)
+    solid = (entry / "solid.brep").read_bytes()
+
+    with pytest.raises(SolidRefused):
+        solids.read_mesh(body, "solid.brep", hashlib.sha256(solid).hexdigest())
+    lod0 = (entry / "model.glb").read_bytes()
+    assert solids.read_mesh(body, "model.glb", hashlib.sha256(lod0).hexdigest()) == lod0
+    assert solids.read_mesh(body, "model.glb", hashlib.sha256(b"other").hexdigest()) is None
+
+
+def test_a_merge_places_and_turns_a_kernel_mesh_as_the_kernel_does(tmp_path):
+    """The frames: a pose in the build's units with Z up, carried into the meshes' glTF frame."""
+    pytest.importorskip("build123d")
+    from build123d import Box, Location
+
+    from cadless import exporters
+
+    part = Box(10, 20, 40)
+    exporters.export_glb(part, str(tmp_path), "model")
+    # Thirty degrees, not ninety: a box's faces turned a quarter face the same
+    # ways as before, so its normals would not show whether they were turned.
+    location = Location((100, 0, 5), (0, 0, 30))
+    exporters.export_glb(location * part, str(tmp_path), "moved")
+    turn = location.wrapped.Transformation().GetRotation()
+    pose = [100, 0, 5, turn.X(), turn.Y(), turn.Z(), turn.W()]
+
+    merged = scene_mesh.merge(
+        [("box", scene_mesh.pose_matrix(pose))],
+        {"box": (tmp_path / "model.glb").read_bytes()},
+        most_bytes=1 << 20,
+    )
+
+    moved = (tmp_path / "moved.glb").read_bytes()
+    assert _flat(scene_mesh.bounds(merged)) == pytest.approx(
+        _flat(scene_mesh.bounds(moved)), abs=1e-4
+    )
+    assert _normals(merged) == _normals(moved)
+
+
+def _normals(data: bytes) -> set[tuple[float, ...]]:
+    return {
+        tuple(round(float(v), 4) + 0.0 for v in normal)
+        for triangles in scene_mesh._triangles(data)
+        for normal in triangles.normals
+    }
+
+
+def test_an_unheld_assembly_is_collected_whatever_its_merged_mesh_takes(store, solids, tmp_path):
+    from cadless.solid_store import collect
+
+    version = _kept(store, solids, tmp_path, A)
+    (body, wheel), built = _keys(solids)
+    assemblies = [node.key for node in built.nodes]
+    assert all(solids.entry(key) is not None for key in assemblies)
+
+    async def go():
+        for key in [body, wheel, *assemblies]:
+            await store.release_node(key, f"version:{version.id}")
+        # Room for every unheld solid: only a node with nothing worth keeping goes.
+        return await collect(store, solids, grace=0, keep_bytes=1 << 30, now=lambda: 4e9)
+
+    retired = asyncio.run(go())
+
+    assert sorted(retired) == sorted(assemblies)
+    assert all(solids.entry(key) is None for key in assemblies)
+    assert solids.entry(body) is not None and solids.entry(wheel) is not None
+
+
+def test_a_merge_too_large_is_marked_and_not_tried_again(store, solids, tmp_path, monkeypatch):
+    from cadless import solid_store
+    from cadless.solid_store import MERGED_REFUSED_LOD
+
+    tried = []
+    original = scene_mesh.merge
+
+    def merge(*args, **kwargs):
+        tried.append(kwargs["most_bytes"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(solid_store, "MERGED_MOST_BYTES", 100)
+    monkeypatch.setattr(scene_mesh, "merge", merge)
+    _kept(store, solids, tmp_path, A, name="first")
+    first = len(tried)
+    _kept(store, solids, tmp_path, B, name="again")
+    _parts, built = _keys(solids)
+
+    node = asyncio.run(store.get_node(built.root))
+    assert [blob.lod for blob in node.blobs] == [MERGED_REFUSED_LOD]
+    assert solids.entry(built.root) is None
+    assert first == len(built.nodes) and len(tried) == first
+
+
+def test_a_merge_is_sized_from_its_meshes_counts_before_any_is_decoded():
+    document, binary = _triangle_document(2.0)
+    # A file claiming far more than it holds: decoded first, it would be refused
+    # for reaching past its buffer, after the arrays were made.
+    document["accessors"][0]["count"] = 10**9
+    claimed = _glb(document, binary)
+
+    with pytest.raises(scene_mesh.MergeTooLarge):
+        scene_mesh.merge(
+            [("a", scene_mesh.pose_matrix([0, 0, 0, 0, 0, 0, 1]))],
+            {"a": claimed},
+            most_bytes=1 << 20,
+        )
+
+
+def _malformed(change) -> bytes:
+    document, binary = _triangle_document(2.0)
+    change(document)
+    return _glb(document, binary)
+
+
+_MALFORMED = {
+    "a number past a double": lambda d: d["nodes"][1].update(translation=[10**400, 0, 0]),
+    "a matrix past a double": lambda d: d["nodes"][1].update(matrix=[10**400] * 16),
+    "children not a list": lambda d: d["nodes"][0].update(children=5),
+    "scene nodes not a list": lambda d: d["scenes"][0].update(nodes=5),
+    "primitives not a list": lambda d: d["meshes"][0].update(primitives=5),
+}
+
+
+@pytest.mark.parametrize("change", list(_MALFORMED.values()), ids=list(_MALFORMED))
+def test_a_malformed_mesh_is_refused_as_one(change):
+    data = _malformed(change)
+    with pytest.raises(ValueError):
+        scene_mesh.bounds(data)
+    with pytest.raises(ValueError):
+        scene_mesh.merge(
+            [("a", scene_mesh.pose_matrix([0, 0, 0, 0, 0, 0, 1]))], {"a": data}, most_bytes=1 << 20
+        )
+
+
+def test_bounds_past_a_double_are_refused_as_no_bounds():
+    data = _malformed(lambda d: d["accessors"][0].update(min=[-(10**400), 0, 0]))
+    with pytest.raises(ValueError):
+        scene_mesh.bounds(data)
+
+
+def test_a_mesh_nested_past_what_json_reads_is_refused_as_one():
+    document, binary = _triangle_document(2.0)
+    text = json.dumps(document).encode()
+    deep = text[:-1] + b', "extras": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+    with pytest.raises(ValueError):
+        scene_mesh.bounds(_glb(deep, binary))
+
+
+def test_a_merge_placing_a_mesh_past_what_a_float_holds_is_refused():
+    with pytest.raises(ValueError):
+        scene_mesh.merge(
+            [("a", scene_mesh.pose_matrix([1e140, 0, 0, 0, 0, 0, 1]))],
+            {"a": _triangle_glb(2.0)},
+            most_bytes=1 << 20,
+        )
+
+
+def test_a_scene_places_each_node_relative_to_its_parent_with_its_own_use():
+    from cadless.scene import scene_document
+    from cadless.store import StoredNode
+
+    def node(key, kind, members=()):
+        doc = {"kind": kind, "members": list(members)}
+        return StoredNode(
+            key=key, kind=kind, doc=doc, recipe=None, params={}, created_at="", blobs=()
+        )
+
+    group_pose = [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    leaf_pose = [0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    nodes = {
+        "root": node("root", "members", [{"name": "g", "key": "group", "pose": group_pose}]),
+        "group": node(
+            "group",
+            "members",
+            [{"name": "p", "key": "leaf", "pose": leaf_pose, "use": "opened"}],
+        ),
+        "leaf": node("leaf", "solid"),
+    }
+
+    scene = scene_document("root", nodes, name="r", scale=1.0, leaf_box=lambda _n: None, most=10)
+
+    [_root, group, leaf] = scene["nodes"]
+    assert group["m"][12:15] == [10.0, 0.0, 0.0]
+    assert leaf["m"][12:15] == [0.0, 3.0, 0.0]
+    assert (group["use"], leaf["use"]) == ("unit", "opened")
+
+
+@pytest.mark.parametrize("limit", ["MOST_ITEMS", "MOST_PLACEMENTS"])
+def test_a_tree_past_what_one_scene_describes_is_refused_as_such(
+    store, solids, tmp_path, monkeypatch, limit
+):
+    from backend.routers import scene as scene_routes
+
+    version = _kept(store, solids, tmp_path, A)
+    monkeypatch.setattr(scene_routes, limit, 2)
+
+    with TestClient(create_app(store=store)) as client:
+        answered = client.get(f"/versions/{version.id}/scene")
+
+    assert answered.status_code == 409
+
+
+def test_a_version_of_one_solid_is_a_scene_of_its_root_alone(store, solids, tmp_path):
+    async def go():
+        project = await store.create_project("bar", owner=A)
+        version = await store.add_version(project.id, "a bar", CODE, True, owner=A)
+        source = tmp_path / "one"
+        source.mkdir()
+        (source / "solid.brep").write_bytes(b"body")
+        key = await store.keep_version_solid(
+            version.id,
+            solids,
+            source,
+            recipe=CODE,
+            params=PARAMS,
+            types=TYPES,
+            built_on=BUILT_ON,
+            owner=A,
+        )
+        return version, key
+
+    version, key = asyncio.run(go())
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+
+    assert scene["nodes"] == [{"item": key, "name": "bar"}]
+    assert scene["items"][key]["kind"] == "leaf"
+
+
+def test_a_cached_mesh_is_confirmed_only_to_a_reader_of_it(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    path = f"/meshes/{body}/lod2.glb"
+
+    with TestClient(create_app(store=store)) as client:
+        first = client.get(path)
+        tag = {"if-none-match": first.headers["etag"]}
+        mine = client.get(path, headers=tag)
+        theirs = client.get(path, headers={**tag, "x-who": B})
+
+    assert first.headers["cache-control"] == "private, no-cache"
+    assert "Cookie" in first.headers["vary"] and "Authorization" in first.headers["vary"]
+    assert (mine.status_code, mine.content) == (304, b"")
+    assert theirs.status_code == 404
+
+
+def test_a_mesh_of_more_nodes_than_one_shape_holds_is_refused_before_they_are_walked():
+    document, binary = _triangle_document(2.0)
+    # Nodes that draw nothing, hung under the root: each costs a walk all the same.
+    extra = list(range(len(document["nodes"]), len(document["nodes"]) + scene_mesh.MOST_NODES))
+    document["nodes"][0]["children"] += extra
+    document["nodes"] += [{} for _ in extra]
+
+    with pytest.raises(ValueError, match="nodes"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+def test_leaves_too_large_together_to_merge_are_refused_before_any_is_read(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless import solid_store
+    from cadless.solid_store import MERGED_REFUSED_LOD
+
+    read = []
+    original = solids.read_mesh
+
+    def read_mesh(key, *args, **kwargs):
+        read.append(key)
+        return original(key, *args, **kwargs)
+
+    # Room for either leaf's coarse mesh alone, not for both.
+    monkeypatch.setattr(solid_store, "_MERGE_READ_MOST", len(_triangle_glb(2.0)) + 1)
+    monkeypatch.setattr(solids, "read_mesh", read_mesh)
+    _kept(store, solids, tmp_path, A)
+    _parts, built = _keys(solids)
+
+    node = asyncio.run(store.get_node(built.root))
+    assert [blob.lod for blob in node.blobs] == [MERGED_REFUSED_LOD]
+    assert len(set(read)) <= 1  # the axle's one leaf, never both for the root
+
+
+def test_a_holder_spelled_otherwise_than_its_version_reaches_no_mesh(store, solids, tmp_path):
+    version = _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    async def go():
+        await store.release_node(body, f"version:{version.id}")
+        await store.hold_node(body, f"version:0{version.id}")
+
+    asyncio.run(go())
+    with TestClient(create_app(store=store)) as client:
+        answered = client.get(f"/meshes/{body}/lod0.glb")
+
+    assert answered.status_code == 404
+
+
+def test_a_mesh_rewritten_while_it_is_served_is_cut_short(store, solids, tmp_path, monkeypatch):
+    from backend.routers.scene import MeshChanged
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    original = solids.open_mesh
+
+    def open_mesh(key, file, sha256, cap=None):
+        reader = original(key, file, sha256, cap)
+        # Rewritten in place, the same length, once its bytes were found sound.
+        path = solids.entry(key) / file
+        path.write_bytes(_triangle_glb(9.0))
+        return reader
+
+    monkeypatch.setattr(solids, "open_mesh", open_mesh)
+    with TestClient(create_app(store=store)) as client, pytest.raises(MeshChanged):
+        client.get(f"/meshes/{body}/lod0.glb")
+
+
+def test_a_mesh_whose_json_is_past_the_bound_gives_no_head(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    assert solids.mesh_head(body, "lod2.glb", 10_000) is not None
+    assert solids.mesh_head(body, "lod2.glb", 10) is None
+
+
+def test_a_merged_mesh_is_recorded_only_on_a_members_node(store, solids, tmp_path):
+    from cadless.store import MERGED_LOD, Blob
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    recorded = asyncio.run(store.record_merged(body, Blob("glb", "x", 1, "0" * 64, MERGED_LOD)))
+
+    assert recorded is False
+    assert MERGED_LOD not in [blob.lod for blob in asyncio.run(store.get_node(body)).blobs]
+
+
+def test_a_mesh_drawn_with_more_primitives_than_one_shape_holds_is_refused():
+    document, binary = _triangle_document(2.0)
+    # Few enough nodes and draws each; their primitives over every draw are not.
+    draws = scene_mesh.MOST_PRIMITIVE_USES // 200 + 1
+    primitive = document["meshes"][0]["primitives"][0]
+    document["meshes"][0]["primitives"] = [primitive] * 200
+    document["nodes"][0]["children"] = list(range(1, draws + 1))
+    document["nodes"][1:] = [{"mesh": 0} for _ in range(draws)]
+
+    with pytest.raises(ValueError, match="primitives"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+@pytest.mark.parametrize("where", ["scene", "children"])
+def test_a_node_list_longer_than_a_file_s_nodes_is_refused_before_it_is_walked(where):
+    document, binary = _triangle_document(2.0)
+    repeated = scene_mesh.MOST_NODES + 1
+    if where == "scene":
+        document["scenes"][0]["nodes"] = [0] * repeated
+    else:
+        document["nodes"][0]["children"] = [1] * repeated
+
+    with pytest.raises(ValueError, match="node lists name more than"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+def test_node_lists_naming_more_than_a_file_s_nodes_altogether_are_refused():
+    document, binary = _triangle_document(2.0)
+    # Each list well within a file's nodes; together, far past them. Walked
+    # depth first, every list would be queued before any repeat was met.
+    chain = 4
+    document["nodes"] = [{"children": [at + 1] * 2000} for at in range(chain)] + [{"mesh": 0}]
+
+    with pytest.raises(ValueError, match="node lists name more than"):
+        scene_mesh.bounds(_glb(document, binary))
+
+
+#: The most faces, and so primitives, a part measured for the reader's caps
+#: draws, and the JSON its coarse mesh spends on them: a 550-cell honeycomb wall.
+_LARGEST_FACES, _LARGEST_JSON = 3262, 1_379_268
+
+
+def test_the_largest_part_measured_is_drawn_whole():
+    document, binary = _triangle_document(2.0)
+    primitive = document["meshes"][0]["primitives"][0]
+    document["meshes"][0]["primitives"] = [primitive] * _LARGEST_FACES  # drawn once
+
+    box = scene_mesh.bounds(_glb(document, binary))
+
+    assert _flat(box) == pytest.approx([0.0, 0.0, 0.0, 2.0, 0.0, 2.0], abs=1e-6)
+
+
+def test_a_leaf_whose_coarse_mesh_holds_as_much_json_as_the_largest_part_has_its_box(
+    store, solids, tmp_path, monkeypatch
+):
+    def padded(size: float) -> bytes:
+        document, binary = _triangle_document(size)
+        # Every level padded to one length: a coarser level is never stored larger.
+        document["extras"] = {"pad": "x" * (_LARGEST_JSON - len(json.dumps(document)))}
+        return _glb(document, binary)
+
+    # This very module, as pytest imported it: the stand-in measure reads it.
+    monkeypatch.setattr(sys.modules[__name__], "_triangle_glb", padded)
+    version = _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    assert (solids.entry(body) / "lod2.glb").stat().st_size >= _LARGEST_JSON
+
+    with TestClient(create_app(store=store)) as client:
+        scene = client.get(f"/versions/{version.id}/scene").json()
+
+    assert scene["items"][body]["bbox"] == [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]]

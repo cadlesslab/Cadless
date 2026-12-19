@@ -85,7 +85,9 @@ API's own `data` volume.
    plate, which `cadless/print_plate.py` reads and lays out, capped by triangles summed
    from file sizes before any read; a turned model is first copied centred in its file
    by `cadless/slicing.py`, a block at a time, so what it holds does not grow with the
-   mesh. Each lives in a temporary directory, under the same gate.
+   mesh. Each lives in a temporary directory, under the same gate. A scene's box
+   reads a stored mesh's JSON alone, within a bound; a merge (`cadless/scene_mesh.py`)
+   sizes itself from accessor counts, within `MERGED_MOST_BYTES`, before decoding.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the
@@ -308,15 +310,16 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    part by its place among the file's mesh-carrying nodes, depth first, and from
    the part files where it has none, or the file will not load, does not hold
    the parts the version numbers, or names them otherwise than the version
-   does. Not every artifact kind is in the exporter registry, and the two
-   are declared in different places: a thumbnail, the drawings of an assembly
-   guide, and the motion an accepted assembly is played from are things the
-   engine made *about* a build rather than formats the build was converted
-   *to*; the whole-assembly files are exports, but one file per build rather
-   than one per part. They are served by media type alone and MUST stay out of
-   the exporter registry, whose per-part file naming they do not meet — a kind
-   added there is written and then never found, with nothing raising. A mirror
-   test holds the declarations of that vocabulary against each other.
+   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each
+   placement a node relative to its parent; its meshes by key, served only where
+   a version the caller can read holds the key, and each members node's one
+   merged coarse mesh, an entry the collection counts as holding no files.
+   A thumbnail, a guide's drawings and the motion an assembly is played from are
+   made *about* a build, and the whole-assembly files are one per build: all are
+   served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST
+   stay out of the exporter registry (`EXPORTERS`, `cadless/exporters.py`), whose
+   per-part naming they do not meet — a kind added there is written and never
+   found. A mirror test holds those declarations against each other.
 6. An execution failure can return to the provider as a repair prompt, and so
    can a post-build check that ran on a program which executed perfectly well:
    the render critique, the geometry assertions, and — on any build of several
@@ -419,9 +422,8 @@ catalog content read-only.
 - `TestClient` never closes a stream from the client's side: a test that stops
   reading lets the turn run to its end. What a closed page does is tested on a
   real server with a closed socket (`tests/live_server.py`).
-- The startup sweep that settles replies left `pending` assumes a single process
-  writes the store. Turn it off (`settle_interrupted_on_start`) where more than
-  one process writes the store.
+- The startup sweep that settles replies left `pending` assumes one process writes
+  the store: turn it off (`settle_interrupted_on_start`) where more than one does.
 - A copy of a catalog item counts its last authored step's prompt among the
   user's words since the current model was built: the catalog writes a step's
   messages after that step's model. Its figures can only back sides a build
@@ -482,11 +484,9 @@ catalog content read-only.
   does not hand on the order or the trapped parts that worker's search found.
   A worker that takes no export kinds writes every kind; `run_code` removes
   none of them, and the paths in the result say what was written.
-- SSE must remain unbuffered through the proxy or progress appears only after a
-  generation has finished.
-- Catalog items contain executable source. Third-party catalog content crosses
-  the same trust boundary as generated source even though it can rebuild without
-  an API key.
+- SSE must stay unbuffered through the proxy, or progress shows only once a turn ends.
+- Catalog items hold executable source: third-party content crosses the trust
+  boundary generated source does, though it rebuilds without an API key.
 - The gate runs where a script runs, not only where it enters: re-running a
   version and rebuilding with new numbers run stored code without validating it
   first, and the child holds each to the gate all the same. Stored code that a

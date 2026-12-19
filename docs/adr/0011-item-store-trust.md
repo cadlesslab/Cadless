@@ -116,7 +116,10 @@ rule 3's scale, its meshes included.
 
 Only a node no one holds and no node places is collected, and only once it has
 gone unused for `CADLESS_SOLID_STORE_GRACE_SECS`, an hour by default. One with
-no files, a members node, is collected then; a solid only least recently used
+no files, a members node, is collected then -- a members node holds one entry,
+its merged coarse mesh, a preview made again whenever its tree is kept, and
+the collection counts it as no file, so it never keeps the node or what the
+node places; a solid only least recently used
 first, while the solids no one holds take more than
 `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`, 1 GiB by default, since a later build or
 closure that makes it again finds it stored. A held solid counts for nothing

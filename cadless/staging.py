@@ -221,6 +221,15 @@ def read_file(held: int, name: str, cap: int) -> bytes:
         return b"".join(_chunks(reader, name, cap))
 
 
+def open_file(held: int, name: str, cap: int) -> BinaryIO:
+    """``name`` in the held directory, opened for reading as :func:`copy_file` opens it.
+
+    For a reader that reads it in parts rather than whole; the caller closes it.
+    Raises :class:`StagingRefused` as :func:`copy_file` does.
+    """
+    return _open_taken(held, name, cap)
+
+
 def write_file(held: int, name: str, data: bytes) -> None:
     """Write ``data`` into the held directory as ``name``, a file made new for it.
 
