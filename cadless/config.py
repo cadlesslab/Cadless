@@ -268,6 +268,12 @@ class Settings(BaseSettings):
     # kernel refuses one process tracing another of its user. Else, and where
     # the memory cannot be read, one at a time.
     worker_leaf_memory_bytes: int = Field(1024 * 1024 * 1024, gt=0)
+    # The most records and bytes the store of pair facts under data_dir keeps
+    # before it stops writing. Each fact is a few hundred bytes; a level's
+    # record, which may run to a megabyte, takes from the share of the bytes
+    # the facts leave.
+    facts_most_records: int = 200_000
+    facts_most_bytes: int = 512 * 1024 * 1024
 
     # The least time a stored node no one holds is kept after it was last
     # stored, found or read, and how old what a cut-short put or retirement left
