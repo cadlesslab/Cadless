@@ -389,12 +389,16 @@ def create_app(store: Store | None = None) -> FastAPI:
         # First: a slicer is reached by nothing else once the server is going,
         # and its thread is waited on before the process exits.
         slicing.end_running()
-        await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         # Made by the packages router on first use, so only if it served an
-        # import. A job still waiting for the import gate is refused; one past
-        # it is not stopped by this: it waits for its write to end, which is
+        # import. Told before the turns drain, so a job still waiting for the
+        # import gate does not take its turn during the drain and start a
+        # rebuild the shutdown then has to wait for: it is refused. One past the
+        # gate is not stopped by this: it waits for its write to end, which is
         # what the gate's task is for.
         import_jobs = getattr(app.state, "import_jobs", None)
+        if import_jobs is not None:
+            import_jobs.begin_closing()
+        await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:
             await import_jobs.close()
         # After the turns: a turn that ends while they drain can still save a

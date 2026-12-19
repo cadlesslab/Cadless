@@ -210,7 +210,10 @@ async def import_catalog(
         package = await _read(
             await _received(request), expected_digest=expected_digest or None, closing=True
         )
-        await _check_now(store, package)
+        # Held to its end like the read: the check runs in a worker thread
+        # with the package, and a cancelled request giving its place back then
+        # would let another package be read while this one is still held.
+        await to_completion(_check_now(store, package))
         origin = _origin(filename)
         app = request.app
 
@@ -266,7 +269,12 @@ async def import_job(
     if view is None:
         raise HTTPException(
             status_code=404,
-            detail="There is no import by that id here. A finished one is kept for a while, not for good.",
+            detail=(
+                "There is no import by that id here. A finished one is kept for a "
+                "while, not for good, and none across a restart of this machine: "
+                "for an import a restart may have cut off, look for its item in "
+                "the catalog."
+            ),
             headers=_NOT_STORED,
         )
     response.headers.update(_NOT_STORED)

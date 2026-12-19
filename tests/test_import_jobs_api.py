@@ -10,6 +10,7 @@ it is kept once settled, and a number held at once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import tempfile
 import threading
 import time
@@ -17,12 +18,14 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from backend import jobs as jobs_module
 from backend.app import create_app
-from backend.jobs import Jobs, JobsFull
+from backend.jobs import UNEXPECTED_FAILURE, Jobs, JobsFull
 from backend.routers import packages as packages_router
 from cadless.catalog import importer, rebuild
 from cadless.catalog.importer import imported_catalog_root
@@ -151,9 +154,12 @@ def test_another_caller_cannot_read_the_job(client, tmp_path, two_callers):
     never_issued = client.get("/packages/import/not-a-job", headers={"x-test-user": "mallory"})
 
     assert theirs.status_code == 404
-    # The same answer as for an id that was never issued, so a refusal does not
-    # tell anyone that a job exists.
+    # The same answer as for an id that was never issued, headers and all, so a
+    # refusal does not tell anyone that a job exists.
     assert theirs.json() == never_issued.json()
+    assert dict(theirs.headers) == dict(never_issued.headers)
+    # Not kept by a cache either: an id refused now may be the caller's later.
+    assert theirs.headers["Cache-Control"] == "no-store"
     assert settled(client, answer).status_code == 200
 
 
@@ -205,6 +211,28 @@ def test_a_job_that_waits_past_its_deadline_for_a_turn_is_refused_with_nothing_w
 
 async def _release(gate: asyncio.Lock) -> None:
     gate.release()
+
+
+def test_a_gate_handed_over_as_the_deadline_fires_is_given_back():
+    # The gate can be handed to the waiting import in the same moment its
+    # deadline cuts the wait: refused then, it must not keep the gate it was
+    # given, or no import after it ever gets a turn.
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        gate = asyncio.Lock()
+        await gate.acquire()
+        deadline = loop.time() + 0.05
+        loop.call_at(deadline - 1e-6, gate.release)
+        with pytest.raises(HTTPException) as refused:
+            async with packages_router._turn(gate, deadline, asyncio.Event()):
+                pass
+        await asyncio.sleep(0.01)
+        return refused.value, gate.locked()
+
+    refused, held = asyncio.run(scenario())
+
+    assert refused.status_code == 503
+    assert not held
 
 
 def test_a_turn_is_refused_once_closing_even_with_the_gate_free():
@@ -313,6 +341,51 @@ def test_a_running_import_keeps_its_place_until_it_settles(
     assert settled(client, after).status_code == 200
 
 
+def test_a_post_cancelled_during_its_check_keeps_its_place_until_the_check_returns(
+    client, tmp_path, monkeypatch
+):
+    # The check runs in a worker thread, holding the package; giving the place
+    # back while it runs would let one more package into memory than the
+    # admission limit allows.
+    monkeypatch.setattr(packages_router, "MAX_CONCURRENT_IMPORTS", 1)
+    checking = threading.Event()
+    release = threading.Event()
+    check = packages_router.check_package
+
+    def held_check(*args, **kwargs):
+        checking.set()
+        assert release.wait(ANSWER_WITHIN_SECS), "the held check was never let go"
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(packages_router, "check_package", held_check)
+    payload = packaged(tmp_path)
+    app = client.app
+
+    async def scenario():
+        async def post():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+                return await c.post("/packages/import", content=payload, headers=PACKAGE)
+
+        posting = asyncio.create_task(post())
+        try:
+            assert await asyncio.to_thread(checking.wait, ANSWER_WITHIN_SECS)
+            posting.cancel()
+            await asyncio.sleep(0.2)
+            held_while_checking = app.state.import_admissions.locked()
+        finally:
+            release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await posting
+        return held_while_checking, app.state.import_admissions.locked()
+
+    held_while_checking, held_after = client.portal.call(scenario)
+
+    assert held_while_checking
+    assert not held_after
+    assert imported_items() == []
+
+
 def test_no_build_worker_is_refused_in_the_request(client, tmp_path, monkeypatch):
     # The real check, not the stand-in's, on an engine with no worker named.
     monkeypatch.setattr(importer, "require_builder", rebuild.require_builder)
@@ -324,6 +397,24 @@ def test_no_build_worker_is_refused_in_the_request(client, tmp_path, monkeypatch
     assert "has none configured" in answer.json()["detail"]
     # Not a busy answer: asking again cannot work until the engine is set up.
     assert "Retry-After" not in answer.headers
+
+
+def test_shutting_down_tells_the_jobs_before_the_turns_drain(tmp_path):
+    # A job waiting for the import gate during the drain would otherwise take
+    # its turn there and start a rebuild the shutdown then waits for.
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    app = create_app(store=store)
+    seen = []
+
+    class Turns:
+        async def drain(self, grace: float) -> None:
+            seen.append(packages_router.import_jobs(app).has_room(LOCAL.key))
+
+    with TestClient(app):
+        packages_router.import_jobs(app)
+        app.state.turns = Turns()
+
+    assert seen == [False]
 
 
 def test_shutting_down_refuses_an_import_still_waiting_for_its_turn(tmp_path):
@@ -501,3 +592,146 @@ def test_a_job_keeps_its_refusal_and_hides_an_unexpected_error():
     assert (refused["status"], refused["detail"], refused["retry_after"]) == (409, "taken", 5)
     assert failed["state"] == "refused" and failed["status"] == 500
     assert "/srv/secret" not in failed["detail"]
+
+
+async def _refuse_until(deadline: float, closing: asyncio.Event) -> dict:
+    raise HTTPException(
+        status_code=503, detail="busy", headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
+    )
+
+
+async def _refuse_unreadably(deadline: float, closing: asyncio.Event) -> dict:
+    # A superscript two is a digit to `str.isdigit` and not a number to `int`.
+    raise HTTPException(status_code=503, detail="busy", headers={"Retry-After": "\u00b2"})
+
+
+def test_a_retry_after_given_as_a_date_still_settles_the_job():
+    # HTTP allows a date there. Read as a number, it raised inside the handler
+    # and left the job pending for good, holding its owner's place.
+    async def scenario():
+        jobs = _jobs()
+        dated = await _settle(jobs, "alice", jobs.start("alice", _refuse_until))
+        unreadable = await _settle(jobs, "alice", jobs.start("alice", _refuse_unreadably))
+        return dated, unreadable
+
+    dated, unreadable = asyncio.run(scenario())
+
+    # A date already past is no wait at all.
+    assert (dated["status"], dated["retry_after"]) == (503, 0)
+    assert unreadable["status"] == 503 and "retry_after" not in unreadable
+
+
+def test_a_cancelled_job_settles_and_is_dropped_like_any_other():
+    async def scenario():
+        clock = _Clock()
+        jobs = _jobs(clock, max_per_owner=1)
+        job_id = jobs.start("alice", _until_closing)
+        await asyncio.sleep(0)
+        task = jobs._jobs[job_id].task
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        stopped = jobs.read("alice", job_id)
+        clock.now = 60
+        return task.cancelled(), stopped, jobs.read("alice", job_id), jobs.has_room("alice")
+
+    cancelled, stopped, later, room = asyncio.run(scenario())
+
+    # The cancellation goes on its way once the job has settled.
+    assert cancelled
+    assert stopped["state"] == "refused"
+    assert (stopped["status"], stopped["detail"]) == (503, jobs_module.STOPPED)
+    assert later is None
+    assert room
+
+
+def test_a_caller_whose_own_jobs_are_all_running_is_refused_and_others_are_not():
+    async def scenario():
+        jobs = _jobs(max_per_owner=1)
+        jobs.start("alice", _until_closing)
+        room = jobs.has_room("alice"), jobs.has_room("bob")
+        with pytest.raises(JobsFull):
+            jobs.start("alice", _answer)
+        bobs = jobs.start("bob", _answer)
+        bobs_view = await _settle(jobs, "bob", bobs)
+        await jobs.close()
+        return room, bobs_view
+
+    (alices_room, bobs_room), bobs = asyncio.run(scenario())
+
+    assert not alices_room
+    assert bobs_room
+    assert bobs["state"] == "done"
+
+
+def test_a_caller_at_its_bound_makes_room_from_its_own_jobs_not_anothers():
+    # With the registry near its own bound too, dropping the oldest settled job
+    # of anyone's would take the other caller's answer.
+    async def scenario():
+        jobs = _jobs(max_pending=2, max_per_owner=2, max_held=3)
+        clock = jobs._clock
+        alices = jobs.start("alice", _answer)
+        await _settle(jobs, "alice", alices)
+        bobs = []
+        for n in range(2):
+            clock.now = n + 1
+            bobs.append(jobs.start("bob", _answer))
+            await _settle(jobs, "bob", bobs[-1])
+        clock.now = 3
+        third = jobs.start("bob", _answer)
+        await _settle(jobs, "bob", third)
+        return jobs.read("alice", alices), [jobs.read("bob", j) for j in (*bobs, third)]
+
+    alices, (oldest, newer, third) = asyncio.run(scenario())
+
+    assert alices is not None
+    assert oldest is None
+    assert newer is not None and third is not None
+
+
+def test_past_the_bound_on_all_held_the_oldest_settled_job_of_anyones_is_dropped():
+    async def scenario():
+        jobs = _jobs(max_pending=1, max_per_owner=4, max_held=2)
+        clock = jobs._clock
+        alices = jobs.start("alice", _answer)
+        await _settle(jobs, "alice", alices)
+        clock.now = 1
+        bobs = jobs.start("bob", _answer)
+        await _settle(jobs, "bob", bobs)
+        clock.now = 2
+        carols = jobs.start("carol", _answer)
+        await _settle(jobs, "carol", carols)
+        return (
+            jobs.read("alice", alices),
+            jobs.read("bob", bobs),
+            jobs.read("carol", carols),
+            len(jobs._jobs),
+        )
+
+    alices, bobs, carols, held = asyncio.run(scenario())
+
+    assert alices is None
+    assert bobs is not None and carols is not None
+    assert held == 2
+
+
+class _Halt(BaseException):
+    """Neither an error nor a cancellation: what else can end a coroutine."""
+
+
+def test_a_job_ended_by_anything_else_still_settles():
+    async def interrupted(deadline: float, closing: asyncio.Event) -> dict:
+        raise _Halt
+
+    async def scenario():
+        jobs = _jobs()
+        job_id = jobs.start("alice", interrupted)
+        task = jobs._jobs[job_id].task
+        with contextlib.suppress(_Halt):
+            await task
+        return jobs.read("alice", job_id), jobs._jobs[job_id].settled_at
+
+    view, settled_at = asyncio.run(scenario())
+
+    assert view["state"] == "refused" and view["detail"] == UNEXPECTED_FAILURE
+    assert settled_at is not None

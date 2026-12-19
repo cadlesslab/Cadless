@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import secrets
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -38,6 +41,9 @@ State = Literal["pending", "done", "refused"]
 #: What a job's reader is told when it failed in a way nobody described. The
 #: app's handler of unexpected errors answers a request with the same sentence.
 UNEXPECTED_FAILURE = "this machine failed on that request"
+
+#: What a job's reader is told when its work was cancelled before it answered.
+STOPPED = "this machine stopped that request before it finished"
 
 # Work handed to :meth:`Jobs.start`: called with the job's deadline, as a time on
 # the running loop's clock, and the registry's closing signal, set once the app
@@ -157,6 +163,12 @@ class Jobs:
             view.update(job.refusal or {})
         return view
 
+    def begin_closing(self) -> None:
+        """Set the closing signal: work still waiting stops waiting, and nothing
+        more starts. For a shutdown with other things to wait for first, so that
+        no job takes its turn and starts work while those are waited for."""
+        self._closing.set()
+
     async def close(self) -> None:
         """Tell every job still running to stop, wait until each has ended, and
         start nothing more.
@@ -167,12 +179,16 @@ class Jobs:
         stops there and settles on an answer, where a cancellation would leave
         the job with none.
         """
-        self._closing.set()
+        self.begin_closing()
         running = [job.task for job in self._jobs.values() if job.task and not job.task.done()]
         await asyncio.gather(*running, return_exceptions=True)
 
     async def _run(self, job: _Job, work: Coroutine[Any, Any, dict[str, Any]]) -> None:
-        """Run the work and keep what it ended with as the job's answer."""
+        """Run the work and keep what it ended with as the job's answer.
+
+        Settled on every way out, a cancellation included: a job left pending is
+        never dropped, and it keeps its owner's place for good.
+        """
         try:
             job.result = await work
             job.state = "done"
@@ -181,11 +197,17 @@ class Jobs:
             # whole: its status says which kind of no it is, and a busy answer
             # still says when asking again may work.
             refusal: dict[str, Any] = {"status": exc.status_code, "detail": exc.detail}
-            retry_after = (exc.headers or {}).get("Retry-After")
+            retry_after = _retry_after_secs((exc.headers or {}).get("Retry-After"))
             if retry_after is not None:
-                refusal["retry_after"] = int(retry_after)
+                refusal["retry_after"] = retry_after
             job.refusal = refusal
             job.state = "refused"
+        except asyncio.CancelledError:
+            # Settled before the cancellation goes on its way, so the reader is
+            # told the work ended rather than left waiting on it.
+            job.refusal = {"status": 503, "detail": STOPPED}
+            job.state = "refused"
+            raise
         except Exception:
             # Its text was written for us rather than for whoever reads the job,
             # and may name paths on this machine: it goes to the log, and the
@@ -194,8 +216,11 @@ class Jobs:
             job.refusal = {"status": 500, "detail": UNEXPECTED_FAILURE}
             job.state = "refused"
         finally:
-            if job.state != "pending":
-                job.settled_at = self._clock()
+            if job.state == "pending":
+                # Anything else that ends the work without an answer.
+                job.refusal = {"status": 500, "detail": UNEXPECTED_FAILURE}
+                job.state = "refused"
+            job.settled_at = self._clock()
 
     def _drop_expired(self) -> None:
         """Forget every job that settled at least ``keep_secs`` ago."""
@@ -232,3 +257,25 @@ class Jobs:
                 ),
             )
             del self._jobs[first]
+
+
+def _retry_after_secs(value: str | None) -> int | None:
+    """The seconds a ``Retry-After`` says to wait, or ``None`` when it says nothing
+    this can read.
+
+    HTTP allows a date as well as a number of seconds; a date is counted from
+    now, and one already past is no wait at all. Never raises: a header that
+    cannot be read costs the reader the hint, not the job its answer.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return int(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        return None
+    return max(0, math.ceil((when - datetime.now(UTC)).total_seconds()))
