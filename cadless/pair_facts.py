@@ -431,6 +431,10 @@ class FactStore:
         self._full_said = False
         self._marked = 0.0
         self._lock = threading.Lock()
+        # Counted, and another digest's records cleared, here rather than at a
+        # check's first write: that upkeep can take a large store a second, and
+        # a check has only its own clock to spend.
+        self._usage()
 
     @classmethod
     def for_settings(cls, config=None) -> FactStore:
@@ -579,9 +583,8 @@ class FactStore:
     def _usage(self) -> dict[str, int] | None:
         """How many records the store holds and the bytes they take on disk, counted once.
 
-        Counted with no lock held, so a check that writes waits for no count but
-        its own first one. ``None`` once a count has failed: the store then
-        writes nothing more.
+        Counted when the store is built, with no lock held. ``None`` once a count
+        has failed: the store then writes nothing more.
         """
         if self._used is None and not self._uncounted:
             try:
@@ -675,14 +678,17 @@ def _remove(held: int, name: str) -> None:
     """Remove ``name`` from the held directory, and everything under it, no link followed.
 
     Whatever cannot be removed is left; what is left is never read, its name
-    being another digest's.
+    being another digest's. A directory is told by its own entry, not by the
+    error unlinking it gives, which differs between systems: ``EISDIR`` on
+    Linux, ``EPERM`` on macOS.
     """
     try:
-        os.unlink(name, dir_fd=held)
-        return
-    except IsADirectoryError:
-        pass
+        found = os.stat(name, dir_fd=held, follow_symlinks=False)
     except OSError:
+        return
+    if not stat.S_ISDIR(found.st_mode):
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=held)
         return
     below = _opened_below(held, name)
     if below is None:

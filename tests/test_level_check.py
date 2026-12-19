@@ -209,6 +209,19 @@ def test_a_certificate_saying_two_parts_are_clear_is_measured_though_its_sample_
     assert found.certificate["taken"] == 0
 
 
+def test_a_certificate_voided_by_its_sample_has_none_of_its_other_facts_taken():
+    # One wrong fact drawn voids the whole certificate: the overlap it also
+    # says, which the sample did not draw, is measured rather than taken.
+    ab, bc = _line_facts()
+    wrong = dataclasses.replace(ab, gap=ab.gap + 0.5)
+    measurer = Counting(SOLIDS)
+    found = check_tree(
+        LINE, LINE_TREE, measurer, None, certificate=[wrong, bc], spot_check=0.01, _draw=First()
+    )
+    assert found.certificate == {"supplied": 2, "taken": 0, "voided": True}
+    assert bc.question in measurer.pairs
+
+
 def test_a_box_fact_in_a_certificate_stands_in_for_nothing():
     apart = _key("apart")
     tree = {apart: [Row("a", BLOCK, _at(0, 0, 0)), Row("b", BLOCK, _at(13, 0, 0))]}
@@ -331,6 +344,70 @@ def test_a_meeting_rounding_could_change_is_measured_where_the_tree_places_it(tm
         flat = measure_assembly(_flat(tree, node))
         says = bool(found.levels[node]["measured"]["overlaps"])
         assert says == any(shared > 1e-9 for *_ab, shared in flat.overlaps), k
+
+
+def test_a_fact_clear_by_less_than_the_tolerance_and_the_drift_is_measured_where_placed(
+    tmp_path,
+):
+    # A stored fact clear of the tolerance by less than rounding can move a
+    # point is not the same answer at the placement the tree gives: measured there.
+    from cadless.assembly_check import MATING_TOLERANCE_MOST_MM
+
+    store, tried = FactStore(tmp_path), 0
+    for k in range(30):
+        node, tree = _slab_tree(k)
+        if check_tree(node, tree, KernelMeasurer(SOLIDS), None).measured_where_placed == 0:
+            continue  # this placement rounds to itself
+        kernel = KernelMeasurer(SOLIDS)
+        under, over = tree[node]
+        asked, _ = question(SLAB, under.pose, SLAB, over.pose)
+        near = PairFact(*asked, shared=0.0, gap=MATING_TOLERANCE_MOST_MM + 1e-12, proof=EXACT)
+        store.put(near, kernel.digest(SLAB), kernel.digest(SLAB))
+        found = check_tree(node, tree, KernelMeasurer(SOLIDS), store)
+        assert (found.reused, found.measured_where_placed) == (0, 1), k
+        tried += 1
+    assert tried
+
+
+def test_a_fact_clear_by_the_margin_hands_on_the_least_gap_it_can_be_where_placed(tmp_path):
+    # Read at the rounded placement, the gap can be up to the drift less where
+    # the tree places the two: that least is what the level is handed.
+    store, tried = FactStore(tmp_path), 0
+    for k in range(30):
+        node, tree = _slab_tree(k)
+        if check_tree(node, tree, KernelMeasurer(SOLIDS), None).measured_where_placed == 0:
+            continue
+        kernel = KernelMeasurer(SOLIDS)
+        under, over = tree[node]
+        asked, _ = question(SLAB, under.pose, SLAB, over.pose)
+        store.put(
+            PairFact(*asked, shared=0.0, gap=9.0, proof=EXACT),
+            kernel.digest(SLAB),
+            kernel.digest(SLAB),
+        )
+        measurer = Counting(SOLIDS)
+        check_tree(node, tree, measurer, store)
+        _shared, gap, _measured = measurer.known[0][(0, 1)]
+        assert 9.0 - 1e-3 < gap < 9.0, k
+        tried += 1
+    assert tried
+
+
+def test_a_box_far_from_its_origin_is_placed_on_the_turn_at_unit_length():
+    # A turn a few millionths off unit length scales the rows; a box ten metres
+    # from its origin then came out a hundredth of a millimetre too small.
+    far = _key("far")
+
+    class FarBox(Fake):
+        def box(self, leaf):
+            return (9990.0, -5.0, -5.0, 10000.0, 5.0, 5.0)
+
+    check = level_check._Check(far, {}, FarBox(), None, 10.0, 10)
+    half = math.sqrt(0.5)
+    turned = (0.0, 0.0, 0.0, 0.0, 0.0, half * (1 - 2e-6), half * (1 - 2e-6))
+    placed = check.placed_box(far, turned)
+    # A quarter turn about z carries x to y: the box spans y from 9990 to 10000.
+    assert placed[1] <= 9990.0 + 1e-9 and placed[4] >= 10000.0 - 1e-9
 
 
 # -- the clock and the bounds ---------------------------------------------------------
@@ -656,6 +733,44 @@ def test_a_fuse_that_loses_a_solid_leaves_the_compound(monkeypatch):
     assert len(body.solids()) == 3
 
 
+def test_a_fuse_that_loses_a_solid_inside_the_others_box_leaves_the_compound(monkeypatch):
+    # A cage of four walls, a floor inside their height and a lid, with a block
+    # shut inside. A fuse that silently drops the floor keeps the cage's box, and
+    # the block would leave through the missing floor: the volume tells.
+    wall_x, wall_y, floor, lid, small = (_key(n) for n in ("wx", "wy", "floor", "lid", "small"))
+    cage, boxed = _key("cage"), _key("boxed")
+    solids = {
+        wall_x: _solid(2, 24, 20),
+        wall_y: _solid(20, 2, 20),
+        floor: _solid(20, 20, 3),
+        lid: _solid(24, 24, 2),
+        small: _solid(6, 6, 6),
+    }
+    tree = {
+        cage: [
+            Row("left", wall_x, _at(-11, 0, 0)),
+            Row("right", wall_x, _at(11, 0, 0)),
+            Row("front", wall_y, _at(0, -11, 0)),
+            Row("back", wall_y, _at(0, 11, 0)),
+            Row("lid", lid, _at(0, 0, 11)),
+            Row("floor", floor, _at(0, 0, -8.5)),
+        ],
+        boxed: [Row("cage", cage, HERE), Row("block", small, HERE)],
+    }
+    real = build123d.Solid.fuse
+
+    def dropping_the_floor(self, *others):
+        return real(self, *[o for o in others if o.bounding_box().max.Z > -5])
+
+    monkeypatch.setattr(build123d.Solid, "fuse", dropping_the_floor)
+
+    found = check_tree(boxed, tree, KernelMeasurer(solids), None)
+
+    measured = found.levels[boxed]["measured"]
+    assert measured["order"] is None
+    assert measured["trapped"]
+
+
 def test_a_store_drops_what_another_measuring_kept_once_it_lies_untouched(tmp_path):
     FactStore(tmp_path, measuring="a" * 64).put(_a_fact(), "s", "s")
     FactStore(tmp_path, measuring="c" * 64).put(_a_fact(), "s", "s")
@@ -676,14 +791,56 @@ def test_facts_leave_room_for_levels(tmp_path):
 
 
 def test_a_store_it_cannot_count_writes_nothing_more(tmp_path):
-    store = FactStore(tmp_path)
     (tmp_path / "v1").mkdir()
     (tmp_path / "v1").chmod(0)
     try:
+        store = FactStore(tmp_path)
         assert not store.put(_a_fact(), "s", "s")
     finally:
         (tmp_path / "v1").chmod(0o755)
     assert not store.put(_a_fact(), "s", "s")
+
+
+def test_a_store_drops_another_measurings_records_where_unlinking_a_directory_is_refused(
+    tmp_path, monkeypatch
+):
+    # macOS refuses to unlink a directory with EPERM where Linux says EISDIR:
+    # told apart by that error, the old records were never removed there.
+    import errno
+    import stat as stat_module
+
+    from cadless import pair_facts
+
+    FactStore(tmp_path, measuring="a" * 64).put(_a_fact(), "s", "s")
+    two_days = time.time() - 2 * 24 * 3600
+    os.utime(tmp_path / "v1" / ("a" * 16), (two_days, two_days))
+    real = os.unlink
+
+    def as_macos(name, *, dir_fd=None):
+        found = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat_module.S_ISDIR(found.st_mode):
+            raise PermissionError(errno.EPERM, "Operation not permitted", name)
+        return real(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(pair_facts.os, "unlink", as_macos)
+    FactStore(tmp_path, measuring="b" * 64)
+    assert not (tmp_path / "v1" / ("a" * 16)).exists()
+
+
+def test_a_store_clears_another_measurings_records_when_built_not_in_a_check(tmp_path):
+    # The upkeep runs once, as the store is built; the check that writes later
+    # spends nothing of its clock on it.
+    FactStore(tmp_path, measuring="a" * 64).put(_a_fact(), "s", "s")
+    two_days = time.time() - 2 * 24 * 3600
+    os.utime(tmp_path / "v1" / ("a" * 16), (two_days, two_days))
+    store = FactStore(tmp_path, measuring="b" * 64)
+    assert not (tmp_path / "v1" / ("a" * 16)).exists()
+
+    def counted_again():
+        raise AssertionError("counted during a write")
+
+    store._count = counted_again
+    assert store.put(_a_fact(), "s", "s")
 
 
 def test_one_store_a_process_for_one_data_directory(tmp_path):

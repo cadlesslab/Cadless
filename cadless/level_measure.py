@@ -30,6 +30,11 @@ FUSED_AT_ONCE = 16
 #: share of that box's diagonal, and still be the same space: the kernel's own
 #: slack on a box, and nothing a fuse that lost or grew a solid could stay within.
 FUSED_BOX_SLACK = 1e-6
+#: How far a fused body's volume may stand from its solids' summed volume, as a
+#: share of that sum, and still be the same space; never more than half the
+#: smallest solid's volume, so no solid can be lost within it. A fuse that lost a
+#: solid lying inside the others' box keeps the box and drops that solid's volume.
+FUSED_VOLUME_SLACK = 1e-6
 
 
 class KernelMeasurer:
@@ -86,8 +91,9 @@ class KernelMeasurer:
         a compound of many touching solids hands every boolean of the order
         search all of their faces where the fused shape has the few its outside
         needs. The compound is used where the kernel will not fuse them, or
-        where the fused shape's box is not the box round the solids, which a
-        fuse that lost or grew a solid would leave.
+        where the fused shape's box is not the box round the solids or it does
+        not hold each solid whole, which a fuse that lost or grew a solid would
+        leave.
         """
         if key not in self._bodies:
             placed = [self.solid(leaf).moved(location(at)) for leaf, at in leaves]
@@ -158,7 +164,40 @@ def _fused(solids, deadline: float):
         return compound
     if not fused.solids() or not _same_box(fused, compound):
         return compound
-    return fused
+    holds = _holds_every_solid(fused, solids, deadline)
+    if holds is None:
+        return None
+    return fused if holds else compound
+
+
+def _holds_every_solid(fused, solids, deadline: float) -> bool | None:
+    """Whether ``fused`` holds the whole of each of ``solids``; ``None`` once ``deadline`` has
+    passed.
+
+    Told by volume where the volumes say it: the fused body filling what the
+    solids fill apart, they share none and none was lost. Short of that, either
+    solids share volume, which the level reports as an overlap, or one was lost,
+    and each solid is then measured against the fused body. A compound would not
+    do in the first case: shared volume measured against it is counted once for
+    each solid holding it.
+    """
+    volumes = [float(solid.volume) for solid in solids]
+    total = math.fsum(volumes)
+    held = float(fused.volume)
+    if not (math.isfinite(total) and math.isfinite(held)) or min(volumes) <= 0.0:
+        return False
+    slack = min(FUSED_VOLUME_SLACK * total, min(volumes) / 2)
+    if held > total + slack:
+        return False
+    if held >= total - slack:
+        return True
+    for solid, volume in zip(solids, volumes, strict=True):
+        if time.monotonic() >= deadline:
+            return None
+        shared = _shared_volume(solid, fused)
+        if shared is None or shared < volume * (1.0 - FUSED_VOLUME_SLACK):
+            return False
+    return True
 
 
 def _same_box(first, second) -> bool:

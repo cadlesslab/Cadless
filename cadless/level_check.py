@@ -305,7 +305,9 @@ class _Check:
         # along a row takes each side's low end where the row's entry is
         # positive, so no corner need be placed one by one.
         low, high = [], []
-        for row, at in zip(_turn_rows(pose[3:]), pose[:3], strict=True):
+        # On the turn at unit length, as the kernel places it: off unit length
+        # the rows scale, and a box far from its origin comes out too small.
+        for row, at in zip(_turn_rows(unit(pose[3:])), pose[:3], strict=True):
             low.append(at + sum(r * (box[i] if r >= 0 else box[i + 3]) for i, r in enumerate(row)))
             high.append(at + sum(r * (box[i + 3] if r >= 0 else box[i]) for i, r in enumerate(row)))
         return (*low, *high)
@@ -508,7 +510,9 @@ class _Check:
             ):
                 # Clear by more than any tolerance a gap is read at, and by
                 # more than the rounding moves a point: the same at either place.
-                self.answers[meeting] = (0.0, fact.gap, False)
+                # The gap handed on is the least it can be where the tree
+                # places the two, so a walk never steps past it.
+                self.answers[meeting] = (0.0, fact.gap - drift, False)
                 self.result.reused += asked in stored
             elif asked in overlaps and drift <= SAME_PLACE_MM:
                 # Shares volume, so it touches: whatever gap the certificate
