@@ -6,8 +6,8 @@ side: on one plate where they share one, else over as many plates as the rows
 take, each plate a job of its own.
 
 The layout is decided here rather than left to the slicer's own arranging, so
-that parts which cannot share one plate are refused in a sentence before the
-slicer runs, and the plate the slicer receives is the one that was checked.
+that parts which cannot be printed are refused in a sentence before the slicer
+runs, and each plate the slicer receives is the one that was checked.
 
 The 3MF is written from the parts' STL meshes rather than through build123d's
 ``Mesher``, which meshes build123d shapes: that would mean reading every part's
@@ -60,8 +60,9 @@ logger = logging.getLogger(__name__)
 #: joined. The skirt does not run between them: it goes once round the block.
 GAP_MM = 5.0
 
-#: The most triangles one plate may hold, which is what bounds the memory and
-#: time a plate costs this process.
+#: The most triangles one print may hold, over all its plates, which is what
+#: bounds the memory and time a print costs this process: every part is read
+#: before any is laid out.
 MOST_TRIANGLES = 500_000
 
 #: The most plates one print is laid out over. Each plate is a slicer run of its
@@ -102,7 +103,7 @@ Footprint = tuple[float, float, bool]
 
 
 class PlateError(ValueError):
-    """Why the parts cannot become one plate, worded for the person printing."""
+    """Why the parts cannot be printed, worded for the person printing."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -193,7 +194,7 @@ def read_stl(path: str, name: str) -> PartMesh:
         data = handle.read(_most_bytes() + 1)
     if len(data) > _most_bytes():
         raise PlateError(
-            f"The mesh of {name} is larger than one plate takes, which is "
+            f"The mesh of {name} is larger than one print takes, which is "
             f"{MOST_TRIANGLES:,} triangles."
         )
     count = facet_count(data, len(data))
@@ -352,14 +353,16 @@ def _packed(footprints: Sequence[Footprint], width: float, depth: float) -> list
 def lay_out_plates(
     sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume, most: int = 0
 ) -> list[list[tuple[int, Slot]]]:
-    """The parts over as few plates as rows take, each part by number on exactly one.
+    """The parts over plates, each part by number on exactly one, in part order on each.
 
     Parts that share one plate are laid out exactly as :func:`lay_out` lays
-    them. Parts that do not are packed in the same rows over as many plates as
-    the room's depth needs, under whichever of :func:`lay_out`'s two rules for
-    turning a part takes fewer plates (as modelled where both take as many),
-    and each plate's block is centred on the bed. A part is turned a quarter
-    about Z at most and never scaled, on any plate.
+    them. Parts that do not are set in the same rows, deepest first, and a
+    plate is closed wherever its next row would overrun the room's depth -- one
+    pass, not a search for the fewest plates, so the plates a reader is shown
+    are the ones they can work out. Of :func:`lay_out`'s two rules for turning a
+    part, the one closing fewer plates is taken (as modelled where both close as
+    many), and each plate's block is centred on the bed. A part is turned a
+    quarter about Z at most and never scaled, on any plate.
 
     Raises :class:`PlateError` for a part no plate takes, as :func:`lay_out`
     does, and where the parts need more than ``most`` plates, :data:`MOST_PLATES`
@@ -385,7 +388,9 @@ def lay_out_plates(
         slots = _centred([footprints[i] for i in plate], volume)
         if slots is None:
             raise AssertionError("a packed plate overran the room")
-        plates.append(list(zip(plate, slots, strict=True)))
+        # In part order, as the parts would be on one plate, so the slicer's
+        # object list reads in the order the model names its parts.
+        plates.append(sorted(zip(plate, slots, strict=True), key=lambda pair: pair[0]))
     return plates
 
 
@@ -451,6 +456,9 @@ def make_plates(
     written when the answer is a refusal, so a refusal never leaves a plate
     behind for anything to pick up. The triangle cap is the whole print's,
     since every part is read before any is laid out.
+
+    ``most`` is one for a caller that has not said it can take several plates:
+    for it a kit that overflows one plate is refused, as it always was.
     """
     names = [
         f"part {number}" if _NOT_XML.search(name) else name
@@ -460,7 +468,7 @@ def make_plates(
         total = sum(_listed_triangles(path) for path in paths)
         if total > MOST_TRIANGLES:
             raise PlateError(
-                f"The parts' meshes hold {total:,} triangles together; one plate takes at "
+                f"The parts' meshes hold {total:,} triangles together; one print takes at "
                 f"most {MOST_TRIANGLES:,}."
             )
         parts: list[PartMesh] = []
@@ -472,7 +480,7 @@ def make_plates(
             if total > MOST_TRIANGLES:
                 raise PlateError(
                     f"The parts' meshes hold more than {MOST_TRIANGLES:,} triangles together, "
-                    "which is the most one plate takes."
+                    "which is the most one print takes."
                 )
         plates = lay_out_plates([part.size for part in parts], names, volume, most)
     except PlateError as refusal:

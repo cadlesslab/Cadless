@@ -13,6 +13,7 @@ import {
   printHeaders,
   sendVersionToPrinter,
   type SliceResult,
+  type SlicedPlate,
   sliceVersion,
   type Version,
 } from "../api";
@@ -155,6 +156,8 @@ export function ExportShare({ version }: { version: Version }) {
   const filament = sliced
     ? filamentNote(sliced.level, sliced.result.stats?.filament_grams)
     : "";
+  // A model in parts that takes several plates: each is offered on its own row.
+  const plates = sliced?.result.plates ?? null;
 
   async function download(kind: ArtifactKind) {
     const label = FORMAT_META[kind].label;
@@ -275,8 +278,10 @@ export function ExportShare({ version }: { version: Version }) {
       // step, so the round trip to the printer costs nothing on the clock — and
       // a printer that is off, absent or has no cartridge answers `ok: false`
       // rather than throwing, so it cannot stop a print being offered.
+      // Plates asked for: this panel offers each plate of a print that takes
+      // several, where a caller that knows of one job only is refused instead.
       const [result, level] = await Promise.all([
-        sliceVersion(target),
+        sliceVersion(target, { plates: true }),
         fetchFilamentLevel().catch(() => null),
       ]);
       settle(target, result, capability, level);
@@ -303,7 +308,7 @@ export function ExportShare({ version }: { version: Version }) {
       const capability = await fetchPrintCapability();
       if (cannotPrint(capability)) return;
       const [result, level] = await Promise.all([
-        sliceVersion(target, { scaleToFit: true }),
+        sliceVersion(target, { scaleToFit: true, plates: true }),
         fetchFilamentLevel().catch(() => null),
       ]);
       settle(target, result, capability, level);
@@ -316,14 +321,18 @@ export function ExportShare({ version }: { version: Version }) {
 
   /** The half that commits material. Only reachable through the dialog.
    *
-   * Sends the version the dialog described, not whichever is active now. */
-  async function confirmSend() {
+   * Sends the version the dialog described, not whichever is active now. Of a
+   * print on several plates it sends the plate pressed, and the dialog stays
+   * open for the others. */
+  async function confirmSend(plate?: SlicedPlate) {
     if (!sliced) return;
     const target = sliced.versionId;
-    setSliced(null);
+    if (!plate) setSliced(null);
     setPrintStep("sending");
     try {
-      const result = await sendVersionToPrinter(target);
+      const result = plate
+        ? await sendVersionToPrinter(target, plate.plate)
+        : await sendVersionToPrinter(target);
       if (result.ok) toast.success("Sent to the printer", "Check the printer to start the job.");
       else toast.error("Couldn't reach the printer", result.detail);
     } catch (err) {
@@ -333,14 +342,20 @@ export function ExportShare({ version }: { version: Version }) {
     }
   }
 
-  /** Hand the job over as a file, for a printer this machine cannot reach. */
-  async function confirmDownload() {
+  /** Hand the job over as a file, for a printer this machine cannot reach. Of a
+   * print on several plates, the plate pressed, with the dialog left open for
+   * the others. */
+  async function confirmDownload(plate?: SlicedPlate) {
     if (!sliced) return;
     const target = sliced.versionId;
-    setSliced(null);
+    const count = sliced.result.plates?.length ?? 0;
+    if (!plate) setSliced(null);
     setPrintStep("saving");
     try {
-      await fetchAndSave(gcodeUrl(target), `model_${target}.gcode`, { headers: printHeaders() });
+      const name = plate
+        ? `model_${target}_plate_${plate.plate}_of_${count}.gcode`
+        : `model_${target}.gcode`;
+      await fetchAndSave(gcodeUrl(target, plate?.plate), name, { headers: printHeaders() });
       toast.success("G-code downloaded", "Send it to your printer the way you normally would.");
     } catch (err) {
       toast.error("Couldn't save the G-code", errMessage(err));
@@ -355,9 +370,9 @@ export function ExportShare({ version }: { version: Version }) {
    * thing the panel owns — a dialog for something the reader has to go and do,
    * which is what "that port is not a printer" is.
    */
-  async function confirmUsbPrint() {
+  async function confirmUsbPrint(plate?: SlicedPlate) {
     if (!sliced) return;
-    const said = await startUsbPrint(sliced.versionId);
+    const said = await startUsbPrint(sliced.versionId, plate?.plate);
     if (said) setNotice(said);
   }
 
@@ -409,9 +424,23 @@ export function ExportShare({ version }: { version: Version }) {
       <Modal
         open={sliced != null}
         onOpenChange={(open) => !open && setSliced(null)}
-        title={sliced?.can.can_send ? "Send this to the printer?" : "Ready to print"}
+        title={
+          plates
+            ? `Ready to print ${plates.length} plates`
+            : sliced?.can.can_send
+              ? "Send this to the printer?"
+              : "Ready to print"
+        }
         description={
-          sliced ? (
+          sliced && plates ? (
+            <>
+              {sliced.result.detail} {closingFor(sliced.can)}
+              {sliced.result.warning && (
+                <span className="print-slicer-warning"> {sliced.result.warning}</span>
+              )}
+              {usbOffered && <span className="print-tether"> Over USB: {USB_TETHER_WARNING}</span>}
+            </>
+          ) : sliced ? (
             <>
               {sliceSummary(sliced.result.stats, closingFor(sliced.can))}
               {/* That this is not the model as it was drawn. The figures above
@@ -442,31 +471,77 @@ export function ExportShare({ version }: { version: Version }) {
           )
         }
       >
+        {sliced && plates && (
+          <ul className="print-plates" data-testid="print-plates">
+            {plates.map((plate) => (
+              <li key={plate.plate} className="print-plate">
+                <span className="print-plate-label">
+                  Plate {plate.plate}: {plate.parts.join(", ")}.{" "}
+                  {sliceSummary(plate.stats, "")}
+                </span>
+                {sliced.can.can_download && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Download plate ${plate.plate}`}
+                    onClick={() => confirmDownload(plate)}
+                  >
+                    Download
+                  </Button>
+                )}
+                {usbOffered && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={choosing}
+                    aria-label={`Print plate ${plate.plate} over USB`}
+                    onClick={() => confirmUsbPrint(plate)}
+                  >
+                    USB
+                  </Button>
+                )}
+                {sliced.can.can_send && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    aria-label={`Send plate ${plate.plate}`}
+                    onClick={() => confirmSend(plate)}
+                  >
+                    Send
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="modal-footer">
           <Button type="button" variant="ghost" onClick={() => setSliced(null)}>
-            Cancel
+            {plates ? "Done" : "Cancel"}
           </Button>
-          {sliced?.can.can_download && (
+          {!plates && sliced?.can.can_download && (
             <Button
               type="button"
               variant={sliced?.can.can_send || usbIsBest ? "ghost" : "primary"}
-              onClick={confirmDownload}
+              onClick={() => confirmDownload()}
             >
               Download G-code
             </Button>
           )}
-          {usbOffered && (
+          {!plates && usbOffered && (
             <Button
               type="button"
               variant={usbIsBest ? "primary" : "ghost"}
               disabled={choosing}
-              onClick={confirmUsbPrint}
+              onClick={() => confirmUsbPrint()}
             >
               Print over USB
             </Button>
           )}
-          {sliced?.can.can_send && (
-            <Button type="button" variant="primary" onClick={confirmSend}>
+          {!plates && sliced?.can.can_send && (
+            <Button type="button" variant="primary" onClick={() => confirmSend()}>
               Send to printer
             </Button>
           )}

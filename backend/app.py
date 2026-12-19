@@ -208,6 +208,30 @@ async def _remove_import_leftovers() -> None:
         logger.info("removed %d leftover(s) of interrupted catalog imports", len(removed))
 
 
+async def _remove_plate_leftovers(store: Store) -> None:
+    """Delete the scratch directories slices of plates cut short by an earlier
+    process left in version directories.
+
+    Each is the plates' 3MF files and jobs never put in place: nothing reads
+    them, and only a slice running now could, which is why only those older
+    than a slice of plates can take are removed. Never raises, so a data
+    directory it cannot sweep does not keep the server from starting.
+    """
+    try:
+        from backend.routers.printing import PLATES_DEADLINE_SECS, remove_plate_leftovers
+    except ImportError:
+        return
+    try:
+        removed = await asyncio.to_thread(
+            remove_plate_leftovers, str(store.artifacts_dir), 2 * PLATES_DEADLINE_SECS
+        )
+    except Exception:  # a sweep that fails must never block startup
+        logger.exception("could not remove what interrupted slices of plates left")
+        return
+    if removed:
+        logger.info("removed %d leftover(s) of interrupted slices of plates", len(removed))
+
+
 async def _sweep_solid_store() -> None:
     """Remove what a put or a retirement of the solid store left when it was cut short.
 
@@ -394,6 +418,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         await _settle_scales(store)
         await _report_orphans(store)
         await _remove_import_leftovers()
+        await _remove_plate_leftovers(store)
         await _sweep_solid_store()
         app.state.solid_tasks.collect_every(
             settings.solid_store_grace_secs, settings.solid_store_unheld_max_bytes

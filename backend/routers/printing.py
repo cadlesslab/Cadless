@@ -27,8 +27,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
+import shutil
+import stat
 import tempfile
-from collections.abc import Callable, Coroutine
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -108,6 +112,25 @@ router = APIRouter(
 GCODE_NAME = "print.gcode"
 
 
+#: How long a slice waits for the slice gate before it is told to come back. A
+#: print of several plates holds the gate for each of its runs, and a request
+#: left waiting behind that is worse than a sentence saying so.
+GATE_WAIT_SECS = 30.0
+
+#: The longest a print of several plates may take, all its slicer runs
+#: together; each run gets the slicer's own timeout or what is left of this,
+#: whichever is less. Its G-code is held, all plates together, to the one cap
+#: a single job is held to (``CADLESS_SLICER_MAX_BYTES``).
+PLATES_DEADLINE_SECS = 2 * slicing.DEFAULT_TIMEOUT
+
+#: Where a slice of plates keeps its 3MF files and the jobs not yet in place: a
+#: directory inside the version's own, so the jobs reach their names with a
+#: rename on one filesystem rather than a copy a stop could cut short.
+PLATE_SCRATCH_PREFIX = ".cadless-plate-"
+
+_PLATE_JOB = re.compile(r"print-plate-([1-9][0-9]*)-of-([1-9][0-9]*)\.gcode")
+
+
 def plate_job_name(plate: int, plates: int) -> str:
     """The name of plate ``plate``'s job in a print of ``plates`` plates.
 
@@ -153,8 +176,8 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
     """The version's STL paths in part order, or a 404, or a 409 when they are not
     one per part. Also the ownership gate.
 
-    Every part or none. A model held in several parts prints as one plate of
-    them, and a plate missing one would be a fragment of something somebody
+    Every part or none. A model held in several parts prints as plates of
+    them, and a print missing one would be a fragment of something somebody
     asked to be printed whole -- reported as a successful job while hours of
     filament went into the wrong set of shapes. Declining is what makes that a
     sentence somebody reads instead.
@@ -244,25 +267,32 @@ def _jobs(directory: str) -> list[str]:
 
     One job, or one complete set of plate jobs, and nothing else: a set short of
     a plate, or a job of each kind, is not one print, and handing over any of it
-    could print part of a kit as though it were the kit.
+    could print part of a kit as though it were the kit. Only plain files count,
+    never a link, and the directory is read once.
     """
-    one = os.path.exists(os.path.join(directory, GCODE_NAME))
-    sets = [
-        plates
-        for plates in range(2, print_plate.MOST_PLATES + 1)
-        if any(
-            os.path.exists(os.path.join(directory, plate_job_name(plate, plates)))
-            for plate in range(1, plates + 1)
-        )
-    ]
-    if not one and not sets:
+    one = False
+    plates: dict[int, set[int]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            named = _PLATE_JOB.fullmatch(entry.name)
+            if entry.name != GCODE_NAME and named is None:
+                continue
+            if not stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
+                continue
+            if named is None:
+                one = True
+                continue
+            plate, count = int(named.group(1)), int(named.group(2))
+            if 2 <= count <= print_plate.MOST_PLATES and plate <= count:
+                plates.setdefault(count, set()).add(plate)
+    if not one and not plates:
         raise HTTPException(status_code=409, detail="This version has not been sliced yet.")
-    if one and not sets:
+    if one and not plates:
         return [os.path.join(directory, GCODE_NAME)]
-    if not one and len(sets) == 1:
-        paths = [os.path.join(directory, plate_job_name(k, sets[0])) for k in range(1, sets[0] + 1)]
-        if all(os.path.exists(path) for path in paths):
-            return paths
+    if not one and len(plates) == 1:
+        [(count, found)] = plates.items()
+        if found == set(range(1, count + 1)):
+            return [os.path.join(directory, plate_job_name(k, count)) for k in range(1, count + 1)]
     raise HTTPException(
         status_code=409,
         detail="This version's sliced plates are not one complete print. Slice it again.",
@@ -278,7 +308,9 @@ def _gcode_for(
     A print on one plate is its one job, asked for with no plate or plate 1,
     and named by nothing. A print on several is asked for a plate at a time, and
     each plate's job is named "plate k of n"; asking for none is a 409 saying
-    how many there are, and asking past them a 404.
+    how many there are, and asking past them a 404. A job removed while it is
+    looked at -- a slice of the version putting a new one in place -- is a 409
+    to slice it again. Blocking, so the routes run it off the event loop.
 
     Newer than every part, not merely present. A failed re-slice discards its
     part-file and leaves the last good job under this name, and a rerun rewrites
@@ -294,14 +326,19 @@ def _gcode_for(
     a sequence the product actively invites. Without this check that sends the
     job cut for the old bed, whose moves run off the new one.
     """
-    jobs = _jobs(os.path.dirname(pieces[0]))
+    try:
+        jobs = _jobs(os.path.dirname(pieces[0]))
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=409, detail="This job was replaced while it was read. Slice it again."
+        ) from None
     plates = len(jobs)
     if plates > 1 and plate is None:
         raise HTTPException(
             status_code=409,
             detail=(
                 f"This model prints as {plates} plates, each a job of its own: "
-                f"ask for one of plates 1 to {plates}."
+                f"ask for one with plate=1 to plate={plates}."
             ),
         )
     if plate is not None and plate > plates:
@@ -320,7 +357,13 @@ def _gcode_for(
             status_code=409,
             detail="This job was sliced for a different printer. Slice it again.",
         )
-    if os.path.getmtime(path) < max(os.path.getmtime(piece) for piece in pieces):
+    try:
+        sliced_at = os.path.getmtime(path)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=409, detail="This job was replaced while it was read. Slice it again."
+        ) from None
+    if sliced_at < max(os.path.getmtime(piece) for piece in pieces):
         raise HTTPException(
             status_code=409,
             detail="This model has changed since it was sliced. Slice it again.",
@@ -462,9 +505,14 @@ async def slice_version(
     version_id: int,
     request: Request,
     scale_to_fit: bool = False,
+    plates: bool = False,
     store: ScopedStore = Depends(get_store),
 ) -> dict:
-    """Slice the version's mesh, or one plate of its parts, and say what it costs.
+    """Slice the version's mesh, or plates of its parts, and say what it costs.
+
+    ``plates`` is the caller saying it can offer a print of several plates, a
+    plate at a time. Without it a kit that overflows one plate is refused as it
+    always was, so a caller that knows of one job only is never handed several.
 
     A missing slicer is reported as its own outcome rather than an error status:
     the UI turns it into installation guidance, and a 500 would read as a bug in
@@ -481,7 +529,7 @@ async def slice_version(
     out_path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
     profile = printer_profile.profile_from_settings(saved)
     if len(pieces) > 1:
-        return await _slice_plate(request, pieces, version, volume, profile, scale_to_fit)
+        return await _slice_plate(request, pieces, version, volume, profile, scale_to_fit, plates)
 
     fit_to = None
     rotate = 0.0
@@ -542,7 +590,7 @@ async def slice_version(
         elif print_fit.needs_quarter_turn(version.bbox, volume):
             rotate = print_fit.QUARTER_TURN
 
-    async with request.app.state.slice_gate:
+    async with _slice_gate(request):
         outcome = await asyncio.to_thread(
             slicing.slice_mesh,
             pieces[0],
@@ -582,14 +630,64 @@ def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
     return part_labels(count, names)
 
 
+@contextlib.asynccontextmanager
+async def _slice_gate(request: Request) -> AsyncIterator[None]:
+    """Hold the app's slice gate, or answer 503 when it stays taken past
+    :data:`GATE_WAIT_SECS`."""
+    gate: asyncio.Lock = request.app.state.slice_gate
+    try:
+        await asyncio.wait_for(gate.acquire(), GATE_WAIT_SECS)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail="The slicer is busy with another print. Try again in a few minutes.",
+        ) from None
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 def _clear_jobs(directory: str, keep: str) -> None:
-    """Remove every job in ``directory`` but ``keep``, each with its fingerprint."""
+    """Remove every job in ``directory`` but ``keep``, each with its fingerprint.
+
+    What cannot be removed is left: :func:`_jobs` refuses a directory holding
+    more than one print, so a job left behind is never handed over as another's.
+    """
     for name in job_names():
         if name == keep:
             continue
         for path in (name, name + slicing.PROFILE_SUFFIX):
-            with contextlib.suppress(FileNotFoundError):
+            with contextlib.suppress(OSError):
                 os.remove(os.path.join(directory, path))
+
+
+def remove_plate_leftovers(artifacts_dir: str, older_than: float) -> list[str]:
+    """Remove the scratch directories slices of plates left in version
+    directories, last changed more than ``older_than`` seconds ago.
+
+    A slice removes its own when it ends; one is left only by a process that
+    stopped mid-slice. A directory older than a slice can take belongs to no
+    slice still running. Only a real directory is removed, never a link.
+    """
+    removed: list[str] = []
+    cutoff = time.time() - older_than
+    if not os.path.isdir(artifacts_dir):
+        return removed
+    with os.scandir(artifacts_dir) as versions:
+        for version in versions:
+            if not version.is_dir(follow_symlinks=False):
+                continue
+            # A version removed meanwhile has nothing left to sweep.
+            with contextlib.suppress(FileNotFoundError), os.scandir(version.path) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(PLATE_SCRATCH_PREFIX):
+                        continue
+                    found = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(found.st_mode) and found.st_mtime < cutoff:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        removed.append(entry.path)
+    return removed
 
 
 Sliced = tuple[int, list[tuple[list[int], slicing.SliceOutcome]]]
@@ -600,29 +698,34 @@ def _plate_then_slice(
     names: list[str],
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
+    most: int,
 ) -> str | Sliced:
     """Lay the parts out, slice each plate, and put the jobs in place; or return
     why the parts cannot be printed.
 
     Returns how many plates the parts take and, for each plate sliced, its
     parts and what the slicer made of it. Slicing stops at the first plate the
-    slicer refuses.
+    slicer refuses. ``most`` is the most plates the caller can take.
 
     The plates are only the slicer's input, so they live for this call alone,
-    in a scratch directory beside the parts. On one plate the job is written
-    where it always was. On several, each plate is sliced into the scratch
-    directory and the jobs are moved into place only once every plate has
-    sliced, so a print is replaced whole or not at all: a refused plate leaves
-    the earlier job as it was. Once a print is in place, the job of the other
-    kind goes, so the directory never holds two prints.
+    in a scratch directory inside the version's (:data:`PLATE_SCRATCH_PREFIX`).
+    On one plate the job is written where it always was. On several, each plate
+    is sliced into the scratch directory and the jobs are moved into place only
+    once every plate has sliced, so a print is replaced whole or not at all: a
+    refused plate leaves the earlier job as it was. Once a print is in place,
+    the job of the other kind goes, so the directory never holds two prints.
+
+    The plates together are held to one deadline, :data:`PLATES_DEADLINE_SECS`,
+    and to the one byte cap a single job has: each run is given what is left of
+    both, so a kit of many plates costs no more time or disk than that.
     """
     directory = os.path.dirname(pieces[0])
-    with tempfile.TemporaryDirectory(prefix=".cadless-plate-", dir=directory) as scratch:
+    with tempfile.TemporaryDirectory(prefix=PLATE_SCRATCH_PREFIX, dir=directory) as scratch:
 
         def plate_path(number: int) -> str:
             return os.path.join(scratch, f"plate-{number}.3mf")
 
-        made = print_plate.make_plates(pieces, names, volume, plate_path)
+        made = print_plate.make_plates(pieces, names, volume, plate_path, most)
         if isinstance(made, str):
             return made
         if len(made) == 1:
@@ -633,18 +736,35 @@ def _plate_then_slice(
                 _clear_jobs(directory, keep=GCODE_NAME)
             return 1, [(made[0], outcome)]
         sliced: list[tuple[list[int], slicing.SliceOutcome]] = []
+        deadline = time.monotonic() + PLATES_DEADLINE_SECS
+        bytes_left = settings.slicer_max_bytes
         for number, parts in enumerate(made, start=1):
+            time_left = deadline - time.monotonic()
+            if time_left <= 0 or bytes_left <= 0:
+                spent = (
+                    f"the {PLATES_DEADLINE_SECS:.0f}s a print of plates is given"
+                    if time_left <= 0
+                    else f"the {settings.slicer_max_bytes}-byte cap on a print's G-code "
+                    "(CADLESS_SLICER_MAX_BYTES)"
+                )
+                outcome = slicing.SliceOutcome(False, f"slicing stopped, having used up {spent}.")
+                sliced.append((parts, outcome))
+                return len(made), sliced
+            job = os.path.join(scratch, f"plate-{number}.gcode")
             outcome = slicing.slice_mesh(
                 plate_path(number),
-                os.path.join(scratch, f"plate-{number}.gcode"),
+                job,
                 profile=profile,
                 arrange=False,
+                timeout=min(slicing.DEFAULT_TIMEOUT, time_left),
+                max_bytes=bytes_left,
             )
             sliced.append((parts, outcome))
             if not outcome.ok:
                 return len(made), sliced
-        _clear_jobs(directory, keep="")
+            bytes_left -= os.path.getsize(job)
         try:
+            _clear_jobs(directory, keep="")
             for number in range(1, len(made) + 1):
                 job = os.path.join(directory, plate_job_name(number, len(made)))
                 done = os.path.join(scratch, f"plate-{number}.gcode")
@@ -669,6 +789,7 @@ async def _slice_plate(
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
     scale_to_fit: bool,
+    plates: bool,
 ) -> dict:
     """Slice a version built in parts as plates holding one of each part between them.
 
@@ -679,10 +800,10 @@ async def _slice_plate(
     offered for one.
 
     Parts that share one plate answer exactly as a one-piece model does. Parts
-    that take several answer with the same fields and ``plates`` beside them:
-    each plate's number, the names of its parts, and what slicing it said. The
-    top-level ``stats`` stay empty then, since no one job's figures are the
-    print's.
+    that take several -- only for a caller that asked with ``plates`` --
+    answer with the same fields and ``plates`` beside them: each plate's
+    number, the names of its parts, and what slicing it said. The top-level
+    ``stats`` stay empty then, since no one job's figures are the print's.
     """
     if scale_to_fit:
         raise HTTPException(
@@ -690,8 +811,9 @@ async def _slice_plate(
             detail="A model in parts prints at its real size, so it is never scaled to fit.",
         )
     names = _part_names(version, len(pieces))
-    async with request.app.state.slice_gate:
-        result = await asyncio.to_thread(_plate_then_slice, pieces, names, volume, profile)
+    most = print_plate.MOST_PLATES if plates else 1
+    async with _slice_gate(request):
+        result = await asyncio.to_thread(_plate_then_slice, pieces, names, volume, profile, most)
     if isinstance(result, str):
         return {
             "ok": False,
@@ -772,7 +894,8 @@ async def send_version(
         )
 
     pieces = await _print_pieces(store, version_id)
-    gcode_path, named = _gcode_for(pieces, await asyncio.to_thread(user_settings.load), plate)
+    saved = await asyncio.to_thread(user_settings.load)
+    gcode_path, named = await asyncio.to_thread(_gcode_for, pieces, saved, plate)
 
     name = f"cadless-{version_id}" + (f"-plate-{plate}" if named else "")
     outcome = await asyncio.to_thread(printing.send_gcode, address, gcode_path, name=name)
@@ -807,7 +930,7 @@ async def download_gcode(
     """
     pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
-    path, named = _gcode_for(pieces, saved, plate)
+    path, named = await asyncio.to_thread(_gcode_for, pieces, saved, plate)
     which = f"_{named.replace(' ', '_')}" if named else ""
     return FileResponse(
         path, media_type="text/x.gcode", filename=f"model_{version_id}{which}.gcode"
