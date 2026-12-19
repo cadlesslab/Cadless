@@ -214,6 +214,14 @@ def write_item(root: Path, name: str = "l-bracket", *, step_source: str = STEP_S
     return item
 
 
+def builder_stood_in(monkeypatch) -> None:
+    """Have the check for a configured build worker pass, for a test whose
+    imports are rebuilt by a stand-in of its own rather than by a worker."""
+    from cadless.catalog import importer  # noqa: PLC0415
+
+    monkeypatch.setattr(importer, "require_builder", lambda settings: None)
+
+
 def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:
     """Have every import in the test that passes no ``rebuild`` of its own
     rebuild through a :class:`FakeRebuild`."""
@@ -221,6 +229,7 @@ def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:
 
     fake = FakeRebuild()
     real = importer.rebuild_steps
+    builder_stood_in(monkeypatch)
     monkeypatch.setattr(
         importer,
         "rebuild_steps",

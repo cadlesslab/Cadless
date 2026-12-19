@@ -16,7 +16,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | Boundary | Responsibility |
 | --- | --- |
 | `frontend/` | Vite/React UI, REST and SSE client, three.js GLB viewport that also plays a checked assembly apart and back together |
-| `backend/` | HTTP, persistence coordination, generation streaming, and settings |
+| `backend/` | HTTP, persistence coordination, generation streaming, settings, and the jobs a route answers at once and finishes later (`jobs`: a package import) |
 | `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it) |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |

@@ -10,7 +10,7 @@
  * `builtins.tsx`. A build assembled with no remote catalogue at all still
  * offers this, and taking one away carries nothing else off with it.
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import * as api from "../api";
 import type { ImportResult } from "../api";
@@ -48,18 +48,34 @@ export function ImportPanel() {
   const [fingerprint, setFingerprint] = useState("");
   const [busy, setBusy] = useState(false);
   const [imported, setImported] = useState<ImportResult | null>(null);
+  // Whether the panel is still on screen. It lives in a flyout that closes on
+  // any click outside it, and closing it must not lose the import: the reading
+  // goes on, and what it comes to is told through the toast, which outlives
+  // the flyout, where the panel is no longer there to show it.
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
 
   async function onImport() {
     if (!file) return;
     setBusy(true);
     try {
-      setImported(await api.importCatalog(file, fingerprint.trim() || undefined));
+      const result = await api.importCatalog(file, fingerprint.trim() || undefined);
+      setImported(result);
+      if (!shown.current) toast.success(`Imported ${result.name}`);
     } catch (err) {
       // The refusal names the file and the reason. Reducing it to "could not
       // import" would leave someone with a package and no idea what is wrong
       // with it.
       setImported(null);
-      toast.error("Could not import this package", errMessage(err));
+      // Not a refusal: the import may still land, and saying it failed would
+      // send someone to import it again.
+      if (err instanceof api.ImportLost) toast.error("Lost track of this import", err.message);
+      else toast.error("Could not import this package", errMessage(err));
     } finally {
       setBusy(false);
     }

@@ -1,4 +1,5 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "../api";
@@ -270,6 +271,81 @@ describe("ImportPanel layout", () => {
     choose(clsFile("gearbox.cls"));
 
     expect(screen.getByText(/gearbox\.cls/)).toBeInTheDocument();
+  });
+
+  it("still says an import landed after its panel has closed", async () => {
+    // Imported after the flyout closed, the panel's own line is gone with it;
+    // without the toast, a finished import would say nothing to anyone.
+    let land: (result: typeof IMPORTED) => void = () => {};
+    vi.spyOn(api, "importCatalog").mockReturnValue(
+      new Promise((resolve) => {
+        land = resolve;
+      }),
+    );
+    function Flyout() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button onClick={() => setOpen(false)}>close flyout</button>
+          {open && <ImportPanel />}
+        </>
+      );
+    }
+
+    renderWithProviders(<Flyout />);
+    await screen.findByLabelText(/package file/i);
+    choose(clsFile());
+    fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+    fireEvent.click(screen.getByText("close flyout"));
+    expect(screen.queryByLabelText(/package file/i)).not.toBeInTheDocument();
+    await act(async () => land(IMPORTED));
+
+    expect(await screen.findByText(/Imported L Bracket/)).toBeInTheDocument();
+  });
+
+  it("still says why an import was refused after its panel has closed", async () => {
+    // The panel sits in a flyout that closes on any click outside it, often
+    // while an import is still rebuilding. Its refusal arrives after, and has
+    // to reach someone rather than vanish with the panel.
+    let refuse: (err: Error) => void = () => {};
+    vi.spyOn(api, "importCatalog").mockReturnValue(
+      new Promise((_, reject) => {
+        refuse = reject;
+      }),
+    );
+    function Flyout() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button onClick={() => setOpen(false)}>close flyout</button>
+          {open && <ImportPanel />}
+        </>
+      );
+    }
+
+    renderWithProviders(<Flyout />);
+    await screen.findByLabelText(/package file/i);
+    choose(clsFile());
+    fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+    fireEvent.click(screen.getByText("close flyout"));
+    expect(screen.queryByLabelText(/package file/i)).not.toBeInTheDocument();
+    await act(async () => refuse(new Error("step 1 did not build")));
+
+    expect(await screen.findByText(/Could not import this package/)).toBeInTheDocument();
+    expect(screen.getByText(/step 1 did not build/)).toBeInTheDocument();
+  });
+
+  it("says an import it lost track of may still land, not that it failed", async () => {
+    vi.spyOn(api, "importCatalog").mockRejectedValue(new api.ImportLost(new TypeError("x")));
+
+    renderWithProviders(<ImportPanel />);
+    await screen.findByLabelText(/package file/i);
+    choose(clsFile());
+    fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+
+    expect(await screen.findByText("Lost track of this import")).toBeInTheDocument();
+    expect(screen.getByText(/it may still land/)).toBeInTheDocument();
+    expect(screen.queryByText(/Could not import this package/)).not.toBeInTheDocument();
   });
 
   it("counts one byte as one byte", async () => {

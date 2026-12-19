@@ -21,6 +21,7 @@ from cadless.config import settings
 from cadless.store import Store
 from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.depot_origin import DEPOT_CATALOG_ID, DEPOT_DIGEST, DEPOT_SENTENCE
+from tests.import_jobs import send
 from tests.preview_fixtures import png
 
 
@@ -537,12 +538,7 @@ def test_clearing_takes_a_directory_of_ours_left_standing_in_the_item_s_place(wi
 
     with TestClient(create_app(store=store)) as c:
         r = c.delete("/catalog/recv-1")
-        again = c.post(
-            "/packages/import",
-            content=payload,
-            headers={"Content-Type": "application/octet-stream"},
-            params={"filename": "recv-1.cls"},
-        )
+        again = send(c, payload, filename="recv-1.cls")
 
     assert r.status_code == 204, r.text
     assert again.status_code == 200, again.text
@@ -582,12 +578,7 @@ def test_clearing_a_record_with_no_files_frees_the_name_for_the_same_package(wit
 
     with TestClient(create_app(store=store)) as c:
         assert c.delete("/catalog/recv-1").status_code == 204
-        again = c.post(
-            "/packages/import",
-            content=payload,
-            headers={"Content-Type": "application/octet-stream"},
-            params={"filename": "recv-1.cls"},
-        )
+        again = send(c, payload, filename="recv-1.cls")
         listed = [it["house_id"] for it in c.get("/catalog").json()["items"]]
 
     assert again.status_code == 200, again.text
