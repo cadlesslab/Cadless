@@ -150,8 +150,11 @@ they are kept (30 minutes after settling).
 
 The jobs held are bounded per principal — 8, running and settled together —
 so one caller cannot fill the registry and have every other caller's import
-refused: a principal at its bound has its own oldest settled job dropped, and
-is refused only while all 8 of its own are still running. What remains: with
+refused: a principal at its bound has its own oldest settled job dropped. How
+many run at once is bounded by the route's two admission places, which a
+running job keeps until it settles: a third import is refused at admission,
+whoever sends it, so a caller can keep everyone else's imports waiting as the
+route already allows, but not push them out of the registry. What remains: with
 no resolver every caller is one principal and shares those 8, so a caller
 sending import after import pushes another caller's answers out of the
 registry, an unread one only once every read one is gone; and a resolver

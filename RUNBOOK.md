@@ -105,12 +105,15 @@ are not recalled, and the operator retires those.
   principal that started it; with no principal resolver every caller is the
   same principal, so the id itself, 256 random bits, is what keeps a job to
   whoever was given it. Unknown, dropped and someone else's ids all answer
-  404. A settled job is kept for 30 minutes. A caller holds at most 8 jobs,
-  running and settled; past that its own oldest settled job is dropped for the
-  new one, one it has already read first, and it is refused (503) before its
-  body is read only while all 8 are still running. At most 64 jobs run at once
-  across callers and 256 are held in all, past which the oldest settled job is
-  dropped the same way. A job that waits more than 1,800 s (900 s for each
+  404, and so does every job after a restart: none outlives the process, so
+  look in the catalog for the item of an import a restart may have cut off. A
+  settled job is kept for 30 minutes. A running job keeps one of the route's
+  two admission places until it settles, so at most two run at once, and a
+  third import is refused (503, with a `Retry-After`) at admission, before its
+  body is read. A caller holds at most 8 jobs, running and settled; past that
+  its own oldest settled job is dropped for the new one, one it has already
+  read first. 256 are held in all, past which the oldest settled job of
+  anyone's is dropped the same way. A job that waits more than 1,800 s (900 s for each
   admission place) for its turn at the import gate, or is still waiting when
   the API shuts down, is refused (503) with nothing written; once it has its
   turn, the budget below bounds it, and shutting down waits for it.
