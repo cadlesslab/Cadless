@@ -1344,9 +1344,7 @@ def _hint_from(motion: bytes | None) -> CheckRequest | None:
     An order of more parts than :data:`~cadless.assembly_measure.MEASURED_PARTS_MOST`
     is no hint: the check measures no build of more parts than that, so no such
     order could be confirmed, and handing it on would only have the check read
-    a list in full to find it cannot rule it. The bound is the check's own and
-    not the most parts a motion is written for, so a motion written for a
-    larger kit still speeds up the edit of one.
+    a list in full to find it cannot rule it.
     """
     if motion is None:
         return None
