@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 import cadless
 from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
+from cadless import slicing
 from cadless.config import refuse_file_caps_past_the_limit, settings
 from cadless.identity import has_principal_resolver
 from cadless.solid_store import SolidStore
@@ -384,6 +385,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         )
         await _autoload_catalog(store)
         yield
+        # First: a slicer is reached by nothing else once the server is going,
+        # and its thread is waited on before the process exits.
+        slicing.end_running()
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         # After the turns: a turn that ends while they drain can still save a
         # version, and start keeping its solid.

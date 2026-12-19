@@ -36,8 +36,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -334,11 +335,18 @@ _READ_BYTES = 64 * 1024
 #: group, and the read ends when the streams close.
 _LOOK_EVERY_SECS = 0.05
 
+#: A whole terminal escape sequence, such as a colour. Taken out before the
+#: controls below, which would drop its escape and leave the rest as text.
+_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+#: Every line break but ``\n``, as ``str.splitlines`` reads them. Read as a
+#: ``\n``, so the lines they part stay apart.
+_LINE_BREAK = re.compile(r"\r\n|[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
 #: Control characters other than a newline and a tab, C1 controls among them,
-#: and the characters that reorder text or break a line. What the slicer writes
-#: reaches a person, and a terminal escape, a NUL or a right-to-left override in
-#: it is never its sentence.
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+#: and the characters that reorder text. What the slicer writes reaches a
+#: person, and a NUL or a right-to-left override in it is never its sentence.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 class _Kept:
@@ -361,29 +369,67 @@ class _Kept:
 
     def text(self) -> str:
         """What was kept, as text: bytes that are not UTF-8 replaced rather than
-        raised, line ends read as ``\\n`` and every other control character but a
-        tab dropped.
+        raised, terminal escapes dropped, line breaks read as ``\\n`` and every
+        other control character but a tab dropped.
 
         Where the middle was dropped, the head and the tail are decoded apart and
-        put on lines of their own, so a character or a line cut at either edge
-        is not read as running on into the other. Where nothing was, they are
-        one stream and are decoded as one.
+        put on lines of their own, so a character cut at either edge is not read
+        as running on into the other. The tail then starts after its first line
+        end: what comes before it is what was left of a line cut in two, which a
+        warning block still open at the end of the head would read on as advice.
+        Where nothing but line ends follows it, the tail is all the end of one
+        long line, and is kept whole: that end is the slicer's last words.
+        Where nothing was dropped, they are one stream and are decoded as one.
         """
         if self.dropped:
+            tail = self.tail
+            cut = tail.find(b"\n")
+            if 0 <= cut < len(tail.rstrip(b"\n")):
+                tail = tail[cut + 1 :]
             raw = (
                 self.head.decode("utf-8", errors="replace")
                 + "\n"
-                + self.tail.decode("utf-8", errors="replace")
+                + tail.decode("utf-8", errors="replace")
             )
         else:
             raw = (self.head + self.tail).decode("utf-8", errors="replace")
-        return _CONTROL.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
+        return _CONTROL.sub("", _LINE_BREAK.sub("\n", _ESCAPE.sub("", raw)))
+
+
+class _NotStarted(Exception):
+    """The slicer could not be started: the :class:`OSError` its start raised."""
+
+
+#: The slicers running now, so that a server shutting down can end them: see
+#: :func:`end_running`. Taken out under the lock before a slicer is reaped, so
+#: its group's ID is never signalled once it could be another's.
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
 
 
 def _end_group(proc: subprocess.Popen) -> None:
-    """Kill every process left in the slicer's process group, the slicer among them."""
-    with contextlib.suppress(ProcessLookupError):
+    """Kill every process left in the slicer's process group, the slicer among them.
+
+    Nothing left to kill is not an error. Where the group holds only the slicer,
+    exited and not yet reaped, Linux answers that with ``ESRCH`` and macOS with
+    ``EPERM``; neither is a slice that failed.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
+
+
+def end_running() -> None:
+    """Kill the process group of every slicer running now.
+
+    A slicer runs in a worker thread, where an interrupt never arrives, and in a
+    session of its own, which the terminal's SIGINT does not reach: without
+    this, a server shutting down waited on each slice, up to its clock. Each
+    slice so ended reads as a slicer that was killed.
+    """
+    with _running_lock:
+        for proc in _running:
+            if proc.returncode is None:
+                _end_group(proc)
 
 
 def _has_exited(proc: subprocess.Popen) -> bool:
@@ -396,14 +442,18 @@ def _has_exited(proc: subprocess.Popen) -> bool:
     kernel reaped it -- it has exited.
     """
     if not hasattr(os, "waitid"):
-        return proc.poll() is not None
+        # Under the lock, as every reaping is: see :data:`_running`.
+        with _running_lock:
+            return proc.poll() is not None
     try:
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
         return True
 
 
-def _run_bounded(argv: list[str], *, timeout: float, preexec_fn) -> subprocess.CompletedProcess:
+def _run_bounded(
+    argv: list[str], *, timeout: float, preexec_fn: Callable[[], None] | None
+) -> subprocess.CompletedProcess:
     """Run the slicer and read back what it wrote, keeping only the head and the
     tail of each stream (see :data:`KEEP_BYTES`) as text (see :meth:`_Kept.text`).
 
@@ -419,17 +469,32 @@ def _run_bounded(argv: list[str], *, timeout: float, preexec_fn) -> subprocess.C
     Something it moved into a group of its own is not reached. Both streams are
     read in this thread, until the slicer has exited and they are closed, and
     on one clock: past ``timeout`` the group is killed, the slicer reaped and
-    :class:`subprocess.TimeoutExpired` raised. :class:`OSError` and
-    :class:`subprocess.SubprocessError` from starting it are raised as they come.
+    :class:`subprocess.TimeoutExpired` raised.
+
+    While it runs it is one of :data:`_running`, for :func:`end_running` to
+    end. Under uvicorn that runs at the lifespan's shutdown, which comes after
+    the requests in flight, a slice among them, unless a graceful-shutdown
+    timeout cancels them first; a forced quit skips it, and a slicer then left
+    running is bounded by its CPU limit alone.
+
+    An :class:`OSError` from starting it is raised as :class:`_NotStarted`, so
+    that only that one reads as a slicer that is not there; one from reading it
+    back is raised as it comes. :class:`subprocess.SubprocessError` from
+    starting it is raised as it comes.
     """
     deadline = time.monotonic() + timeout
-    proc = subprocess.Popen(  # noqa: S603 - argv built by the caller; never a shell string
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        preexec_fn=preexec_fn,  # noqa: PLW1509 - intentional resource limiting
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - argv built by the caller; never a shell string
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=preexec_fn,  # noqa: PLW1509 - intentional resource limiting
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise _NotStarted(str(exc)) from exc
+    with _running_lock:
+        _running.add(proc)
     out, err = _Kept(), _Kept()
     kept = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
     try:
@@ -464,15 +529,27 @@ def _run_bounded(argv: list[str], *, timeout: float, preexec_fn) -> subprocess.C
                 raise subprocess.TimeoutExpired(argv, timeout)
             time.sleep(_LOOK_EVERY_SECS)
         _end_group(proc)
-        proc.wait()
+        _reap(proc)
     except BaseException:
-        _end_group(proc)
-        proc.wait()
+        # Whatever the cleanup meets, the slicer is reaped and what was raised
+        # here is what is raised.
+        try:
+            with contextlib.suppress(OSError):
+                _end_group(proc)
+        finally:
+            _reap(proc)
         raise
     finally:
         proc.stdout.close()
         proc.stderr.close()
     return subprocess.CompletedProcess(argv, proc.returncode, out.text(), err.text())
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    """Stop offering the slicer to :func:`end_running`, then reap it."""
+    with _running_lock:
+        _running.discard(proc)
+    proc.wait()
 
 
 def _discard(path: str) -> None:
@@ -675,11 +752,15 @@ def slice_mesh(
     except subprocess.TimeoutExpired:
         _discard_part(part_path)
         return SliceOutcome(False, f"The slicer did not finish within {timeout:.0f}s.")
-    except OSError as exc:  # the binary vanished between the check and the run
+    except _NotStarted as exc:  # the binary vanished between the check and the run
         _discard_part(part_path)
         return SliceOutcome(
             False, f"The slicer could not be started: {told(str(exc))}", missing=True
         )
+    except OSError as exc:
+        # It started: what failed is reading it back, and no install answers that.
+        _discard_part(part_path)
+        return SliceOutcome(False, f"The slicer could not be run: {told(str(exc))}")
     except subprocess.SubprocessError as exc:
         # Its limits could not be set: a process already held to a lower hard
         # limit cannot raise it for the child.

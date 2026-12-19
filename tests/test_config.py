@@ -160,15 +160,20 @@ def test_a_file_cap_is_not_held_to_a_file_size_limit_there_is_none_of(monkeypatc
 
     from cadless.config import refuse_file_caps_past_the_limit
 
-    limit = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
-    monkeypatch.setattr(resource, "getrlimit", lambda _which: limit)
+    # A small stand-in for the platform's value, which is -1 on Linux and
+    # 2**63 - 1 on macOS, so the default cap is past it wherever this runs.
+    monkeypatch.setattr(resource, "RLIM_INFINITY", 1000)
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
 
     refuse_file_caps_past_the_limit(Settings(_env_file=None), "slicer_max_bytes")
 
 
 def test_settings_are_built_under_a_file_size_limit_below_their_caps(monkeypatch):
-    # A build's child is held to the cap and builds the settings too: refusing
-    # there would fail every build its parent was right to start.
+    """Policy lock, not a regression guard: it passed before the start-up check
+    existed. It holds the decision that the check runs at server start rather
+    than as a :class:`Settings` validator. A build's child is held to the cap
+    and builds the settings too, so a validator would fail every build its
+    parent was right to start."""
     import resource
 
     monkeypatch.setattr(resource, "getrlimit", lambda _which: (1000, 1000))
