@@ -1,0 +1,776 @@
+"""The nodes router: a version's tree read and changed by route, against the worker service."""
+
+import asyncio
+import sqlite3
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import artifact_io, node_edits
+from backend.app import create_app
+from backend.run_dir import made_run
+from cadless import closure, reaper, worker
+from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.config import settings
+from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
+from cadless.identity import unregister_principal_resolver as _unregister
+from cadless.node_tree import LeafNode, Member, MembersNode, leaf_places, rekeyed, to_closure
+from cadless.params import extract_params
+from cadless.solid_store import SolidRefused, SolidStore
+from cadless.store import Store
+from tests.glb_bounds import glb_parts
+from tests.live_server import LiveServer
+from tests.measuring import measures
+from worker import service
+
+HEADER = "X-Test-Principal"
+A, B = {HEADER: "user-a"}, {HEADER: "user-b"}
+
+BOX = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(params['w'], 1, 1)\n"
+ROD = "from build123d import Box\nparams = {'l': 4.0}\nresult = Box(1, 1, params['l'])\n"
+AWAY = [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+
+def _tree():
+    """root: body, axle (wheel, hub): three leaves, one of them nested."""
+    axle = MembersNode(
+        None,
+        (
+            Member("wheel", LeafNode(None, ROD, {"l": 4.0})),
+            Member("hub", LeafNode(None, BOX, {"w": 1.0}), (0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
+        ),
+    )
+    return MembersNode(
+        None,
+        (Member("body", LeafNode(None, BOX, {"w": 2.0})), Member("axle", axle, tuple(AWAY))),
+    )
+
+
+@pytest.fixture
+def worker_up(tmp_path, monkeypatch):
+    """The worker service on loopback in this process, and the API's settings reaching it."""
+    monkeypatch.setattr(reaper, "take_charge", lambda: None)
+    monkeypatch.setattr(reaper, "running", frozenset)
+    monkeypatch.setattr(reaper, "stop_all_since", lambda before: None)
+    monkeypatch.setattr(service, "_stopped", None)
+    data = tmp_path / "data"
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(data / "worker-staging"))
+    monkeypatch.setenv("CADLESS_EXEC_TIMEOUT_SECS", "120")
+    live = LiveServer(service.app).start()
+    try:
+        for name, value in {
+            "worker_url": f"http://127.0.0.1:{live.port}",
+            "data_dir": data,
+            "worker_staging_dir": data / "worker-staging",
+            "exec_timeout_secs": 120,
+            "catalog_root": tmp_path / "catalog",
+        }.items():
+            monkeypatch.setattr(settings, name, value)
+        yield
+    finally:
+        live.stop()
+
+
+async def _planted(
+    store,
+    tree,
+    *,
+    owner="user-a",
+    code="result = 1",
+    parameters=None,
+    export_scale=None,
+    assembly=False,
+    catalog=None,
+):
+    """A project of ``owner``'s whose current version is ``tree``, built and recorded; its ids."""
+    project = await store.create_project("cart", owner=owner, catalog_item_id=catalog)
+    base = await store.add_version(project.id, "a cart", code, True)
+    sent = to_closure(tree)
+    items, root = sent.items, sent.root
+    with made_run(store.artifacts_dir) as out:
+        built = await store.build_version_tree(
+            base.id, items, root, solids=SolidStore.for_settings(), export_dir=str(out)
+        )
+        assert built.ok, built.error
+        places = list(leaf_places(tree))
+        keyed = rekeyed(
+            tree, {at: i["solid"] for at, i in zip(places, built.instances, strict=True)}
+        )
+        version = await store.add_version(
+            project.id,
+            "a cart",
+            code,
+            True,
+            None,
+            built.volume,
+            built.bbox,
+            parameters=parameters,
+            built_as_assembly=assembly,
+            parts=None if isinstance(tree, LeafNode) else built.parts,
+            export_scale=export_scale,
+            tree=keyed,
+        )
+        await artifact_io.copy_and_register(store, version.id, out)
+    await store.set_current_version(project.id, version.id)
+    return project.id, version.id
+
+
+@pytest.fixture
+def store(tmp_path, worker_up):
+    made = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    asyncio.run(made.init())
+    return made
+
+
+@pytest.fixture
+def client(store):
+    register_principal_resolver(lambda request: Principal(request.headers.get(HEADER, "anon")))
+    try:
+        with TestClient(create_app(store=store)) as made:
+            yield made
+    finally:
+        _unregister()
+
+
+@pytest.fixture
+def hosted(store, client):
+    """User A's project with a version that is a nested tree of three leaves, and a client."""
+    return client, store, asyncio.run(_planted(store, _tree()))
+
+
+def _leaf_keys(tree):
+    """Each leaf's key by its path."""
+    out = {}
+
+    def walk(node, path):
+        if node["kind"] == "solid":
+            out[path] = node["key"]
+        for member in node.get("members", ()):
+            walk(member, f"{path}/{member['name']}".lstrip("/"))
+
+    walk(tree, "")
+    return out
+
+
+def _counting_builds(monkeypatch):
+    built = []
+    original = worker._build_leaf
+
+    def counted(recipe, params, **kwargs):
+        built.append((recipe, dict(params)))
+        return original(recipe, params, **kwargs)
+
+    monkeypatch.setattr(worker, "_build_leaf", counted)
+    return built
+
+
+def _rows(store, table):
+    with sqlite3.connect(store.db_path) as db:
+        return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+
+
+@measures
+def test_a_tree_and_a_node_are_read_by_path_on_the_version_s_read_rules(hosted):
+    client, _store, (_pid, vid) = hosted
+
+    tree = client.get(f"/versions/{vid}/nodes", headers=A).json()
+    hub = client.get(f"/versions/{vid}/nodes/axle/hub", headers=A).json()
+
+    assert [m["name"] for m in tree["tree"]["members"]] == ["body", "axle"]
+    assert (hub["name"], hub["kind"], hub["params"]) == ("hub", "solid", {"w": 1.0})
+    assert hub["pose"] == [0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert client.get(f"/versions/{vid}/nodes/axle/tyre", headers=A).status_code == 404
+    assert client.get(f"/versions/{vid}/nodes", headers=B).status_code == 404
+
+
+@measures
+def test_moving_a_member_writes_a_version_whose_untouched_leaves_keep_their_keys(
+    hosted, monkeypatch
+):
+    client, store, (pid, vid) = hosted
+    before = client.get(f"/versions/{vid}/nodes", headers=A).json()
+    built = _counting_builds(monkeypatch)
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 200, moved.text
+    out = moved.json()
+    assert out["version"]["id"] != vid
+    assert out["version"]["parent_version_id"] == vid
+    assert out["root_key"] not in (None, before["root_key"])
+    assert _leaf_keys(out["tree"]) == _leaf_keys(before["tree"])
+    assert out["tree"]["members"][1]["pose"][0] == 20.0
+    assert built == []
+    assert all(s["hit"] for s in out["solids"])
+    # The version moved is left as it was, and the new one is current.
+    assert client.get(f"/versions/{vid}/nodes", headers=A).json() == before
+    assert (
+        client.get(f"/projects/{pid}", headers=A).json()["current_version_id"]
+        == out["version"]["id"]
+    )
+    assert asyncio.run(store.node_holders(out["root_key"])) == [f"version:{out['version']['id']}"]
+
+
+@measures
+def test_reparametrizing_one_nested_leaf_builds_that_leaf_alone(hosted, monkeypatch):
+    client, _store, (_pid, vid) = hosted
+    before = _leaf_keys(client.get(f"/versions/{vid}/nodes", headers=A).json()["tree"])
+    built = _counting_builds(monkeypatch)
+
+    changed = client.post(
+        f"/versions/{vid}/nodes/axle/wheel/reparametrize", json={"params": {"l": 6.0}}, headers=A
+    )
+
+    assert changed.status_code == 200, changed.text
+    out = changed.json()
+    # The wheel alone, from its recipe as the store recorded it.
+    assert [(recipe.strip(), params) for recipe, params in built] == [(ROD.strip(), {"l": 6.0})]
+    after = _leaf_keys(out["tree"])
+    assert after["axle/wheel"] != before["axle/wheel"]
+    assert {k: after[k] for k in ("body", "axle/hub")} == {
+        k: before[k] for k in ("body", "axle/hub")
+    }
+    assert sorted(s["hit"] for s in out["solids"]) == [False, True, True]
+    wheel = client.get(f"/versions/{out['version']['id']}/nodes/axle/wheel", headers=A).json()
+    assert wheel["params"] == {"l": 6.0}
+
+
+@measures
+def test_a_non_owner_s_change_is_refused_before_anything_is_written(hosted, monkeypatch):
+    client, store, (pid, vid) = hosted
+    counts = {t: _rows(store, t) for t in ("script_versions", "nodes", "node_owners", "artifacts")}
+
+    async def never(*args, **kwargs):
+        raise AssertionError("a closure was built for a change refused")
+
+    monkeypatch.setattr(closure, "build_closure", never)
+
+    refused = [
+        client.patch(f"/versions/{vid}/nodes/axle", json={"at": AWAY}, headers=B),
+        client.post(
+            f"/versions/{vid}/nodes/axle/hub/reparametrize", json={"params": {"w": 2}}, headers=B
+        ),
+        client.post(
+            f"/versions/{vid}/nodes/members", json={"name": "x", "copy_of": "body"}, headers=B
+        ),
+        client.delete(f"/versions/{vid}/nodes/body", headers=B),
+    ]
+
+    assert [r.status_code for r in refused] == [404, 404, 404, 404]
+    assert {t: _rows(store, t) for t in counts} == counts
+
+
+@measures
+def test_members_are_added_as_a_copy_and_removed(hosted):
+    client, _store, (_pid, vid) = hosted
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={"name": "spare", "copy_of": "axle/hub", "at": [0, 0, 5, 0, 0, 0, 1]},
+        headers=A,
+    )
+    assert added.status_code == 200, added.text
+    grown = added.json()
+    assert _leaf_keys(grown["tree"])["spare"] == _leaf_keys(grown["tree"])["axle/hub"]
+
+    removed = client.delete(f"/versions/{grown['version']['id']}/nodes/body", headers=A)
+    assert removed.status_code == 200, removed.text
+    assert [m["name"] for m in removed.json()["tree"]["members"]] == ["axle", "spare"]
+
+
+@measures
+def test_a_version_in_several_pieces_with_a_root_key_is_rerun_from_its_tree(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    built = _counting_builds(monkeypatch)
+    pieces = asyncio.run(store.list_artifacts(vid))
+    assert len(pieces) > len({a.kind for a in pieces})
+
+    rerun = client.post(f"/versions/{vid}/rerun", headers=A)
+
+    assert rerun.status_code == 200, rerun.text
+    out = rerun.json()
+    assert out["ok"] and out["version"]["id"] != vid
+    assert built == []
+    # Unchanged, it is the same tree: the same root, now the new version's too.
+    old = client.get(f"/versions/{vid}/nodes", headers=A).json()["root_key"]
+    new = client.get(f"/versions/{out['version']['id']}/nodes", headers=A).json()["root_key"]
+    assert new == old
+
+
+def test_the_store_builds_and_records_a_tree_only_for_a_version_its_owner_may_write(
+    tmp_path, monkeypatch
+):
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        project = await plain.create_project("cart", owner="user-a")
+        # A leaf there, so only who asks can stop the tree being recorded.
+        await plain.record_solid_node(
+            "a" * 64, doc={"kind": "solid"}, recipe=BOX, params={}, blobs=()
+        )
+        made = await plain.add_version(project.id, "a", "result = 1", True, owner="user-a")
+        return project.id, made.id
+
+    pid, vid = asyncio.run(seed())
+
+    async def never(*args, **kwargs):
+        raise AssertionError("a closure was built for a version its asker may not write")
+
+    monkeypatch.setattr(closure, "build_closure", never)
+    tree = rekeyed(MembersNode(None, (Member("a", LeafNode("a" * 64, BOX)),)), {})
+
+    with pytest.raises(LookupError):
+        asyncio.run(
+            plain.build_version_tree(
+                vid, {}, "root", solids=None, export_dir=str(tmp_path), owner="user-b"
+            )
+        )
+    with pytest.raises(LookupError):
+        asyncio.run(plain.add_version(pid, "a", "result = 1", True, tree=tree, owner="user-b"))
+    assert _rows(plain, "script_versions") == 1
+    written = asyncio.run(
+        plain.add_version(pid, "a", "result = 1", True, tree=tree, owner="user-a")
+    )
+    assert asyncio.run(plain.get_version(written.id)).root_key == tree.key == written.root_key
+
+
+def test_a_version_is_never_written_without_the_tree_it_was_built_as(tmp_path):
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        return (await plain.create_project("cart", owner="user-a")).id
+
+    pid = asyncio.run(seed())
+    # Its leaf is not stored, as one collected between its build and its version is.
+    tree = rekeyed(MembersNode(None, (Member("a", LeafNode("b" * 64, BOX)),)), {})
+
+    with pytest.raises(LookupError, match="is gone"):
+        asyncio.run(plain.add_version(pid, "a", "result = 1", True, tree=tree, owner="user-a"))
+    assert (_rows(plain, "script_versions"), _rows(plain, "nodes")) == (0, 0)
+
+
+# ---- members of one name, a lone leaf, and scale ------------------------------
+
+
+def _wheels():
+    """root: body, axle (wheel, wheel, hub): two members share a name, as a kit's parts may."""
+    axle = MembersNode(
+        None,
+        (
+            Member("wheel", LeafNode(None, ROD, {"l": 4.0})),
+            Member("wheel", LeafNode(None, ROD, {"l": 4.0}), (0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
+            Member("hub", LeafNode(None, BOX, {"w": 1.0})),
+        ),
+    )
+    return MembersNode(
+        None, (Member("body", LeafNode(None, BOX, {"w": 2.0})), Member("axle", axle, tuple(AWAY)))
+    )
+
+
+@measures
+def test_a_member_of_a_shared_name_is_moved_by_route_and_listed_under_its_name(store, client):
+    _pid, vid = asyncio.run(_planted(store, _wheels()))
+    before = client.get(f"/versions/{vid}/nodes", headers=A).json()
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle/wheel[1]", json={"at": [0, 9, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 200, moved.text
+    out = moved.json()
+    assert [m["pose"][1] for m in out["tree"]["members"][1]["members"]] == [0.0, 9.0, 0.0]
+    assert [m["key"] for m in out["tree"]["members"][1]["members"]] == [
+        m["key"] for m in before["tree"]["members"][1]["members"]
+    ]
+    parts = asyncio.run(store.get_version(out["version"]["id"])).parts
+    # Listed under the names they were built under, as the files name them.
+    assert [(p["name"], p["path"]) for p in parts] == [
+        ("body", []),
+        ("wheel[0]", ["axle"]),
+        ("wheel[1]", ["axle"]),
+        ("hub", ["axle"]),
+    ]
+    files = asyncio.run(store.list_artifacts(out["version"]["id"]))
+    [glb] = [a for a in files if a.kind == "assembly_glb"]
+    assert [part["name"] for part in glb_parts(glb.path)] == [p["name"] for p in parts]
+
+
+@measures
+def test_a_lone_leaf_reparametrized_writes_its_script_so_a_re_run_keeps_the_change(store, client):
+    _pid, vid = asyncio.run(_planted(store, LeafNode(None, BOX, {"w": 3.0}), code=BOX))
+
+    changed = client.post(
+        f"/versions/{vid}/nodes/reparametrize", json={"params": {"w": 9.0}}, headers=A
+    )
+
+    assert changed.status_code == 200, changed.text
+    out = changed.json()["version"]
+    written = asyncio.run(store.get_version(out["id"]))
+    assert extract_params(written.code) == {"w": 9.0}
+    assert (written.parameters, written.from_tree, written.parts) == ({"w": 9.0}, False, None)
+    rerun = client.post(f"/versions/{out['id']}/rerun", headers=A)
+    assert rerun.status_code == 200, rerun.text
+    assert rerun.json()["version"]["bbox"][0] == pytest.approx(9.0)
+
+
+@measures
+def test_a_version_built_at_another_scale_is_not_changed_by_node_edits_nor_rerun_from_its_tree(
+    store, client
+):
+    _pid, vid = asyncio.run(_planted(store, _tree(), export_scale=25.4))
+    counts = _counts(store)
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [1, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    rerun = client.post(f"/versions/{vid}/rerun", headers=A)
+
+    assert (moved.status_code, rerun.status_code) == (409, 409)
+    assert "not built in millimetres" in moved.json()["detail"]
+    assert "several pieces" in rerun.json()["detail"]
+    assert _counts(store) == counts
+
+
+# ---- a version a node edit wrote ----------------------------------------------
+
+
+@measures
+def test_a_version_a_node_edit_wrote_is_changed_only_through_its_tree(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [3, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    assert moved.status_code == 200, moved.text
+    written = moved.json()["version"]
+    assert written["from_tree"] is True
+    built = _counting_builds(monkeypatch)
+
+    panel = client.post(
+        f"/versions/{written['id']}/reparametrize", json={"params": {"w": 1.0}}, headers=A
+    )
+    rerun = client.post(f"/versions/{written['id']}/rerun", headers=A)
+
+    assert panel.status_code == 409 and "part by part" in panel.json()["detail"]
+    assert rerun.status_code == 200, rerun.text
+    again = rerun.json()["version"]["id"]
+    assert again != written["id"] and built == []
+    root = client.get(f"/versions/{again}/nodes", headers=A).json()["root_key"]
+    assert root == moved.json()["root_key"]
+
+
+def test_a_chat_edit_of_a_version_a_node_edit_wrote_builds_nothing(tmp_path, monkeypatch):
+    from tests.chat_api_helpers import (  # noqa: PLC0415
+        ScriptedProvider,
+        StubPipeline,
+        _install,
+        _stream_chat,
+        _text_turn,
+        _tool_turn,
+    )
+
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        project = await plain.create_project("cart")
+        version = await plain.add_version(
+            project.id, "a cart", BOX, True, parameters={"w": 3.0}, export_scale=1.0, from_tree=True
+        )
+        await plain.set_current_version(project.id, version.id)
+        return project.id
+
+    pid = asyncio.run(seed())
+    pipeline = StubPipeline()
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="edit_model", tool_input={"change": "wider"}),
+            _tool_turn(tool_use_id="tu-2", name="set_parameters", tool_input={"params": {"w": 4}}),
+            _text_turn("done"),
+        ]
+    )
+    _install(monkeypatch, provider, pipeline)
+    with TestClient(create_app(store=plain)) as local:
+        _stream_chat(local, pid, "make it wider")
+
+    assert pipeline.scales == []
+    assert len(asyncio.run(plain.list_versions(pid))) == 1
+
+
+# ---- refused before anything is written ---------------------------------------
+
+
+def _counts(store):
+    return {t: _rows(store, t) for t in ("script_versions", "nodes", "node_owners", "artifacts")}
+
+
+def _never_built(monkeypatch):
+    async def never(*args, **kwargs):
+        raise AssertionError("a closure was built for a change refused")
+
+    monkeypatch.setattr(closure, "build_closure", never)
+
+
+@measures
+def test_a_recipe_the_code_gate_refuses_is_never_built(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    counts = _counts(store)
+    _never_built(monkeypatch)
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={"name": "x", "recipe": "import os\nparams = {}\nresult = os.getcwd()\n"},
+        headers=A,
+    )
+
+    assert added.status_code == 400 and "refused" in added.json()["detail"]
+    assert _counts(store) == counts
+
+
+@measures
+def test_a_catalog_item_s_tree_is_read_but_never_changed(store, client, monkeypatch):
+    _pid, vid = asyncio.run(_planted(store, _tree(), catalog="kit"))
+    counts = _counts(store)
+    _never_built(monkeypatch)
+
+    moved = client.patch(f"/versions/{vid}/nodes/axle", json={"at": AWAY}, headers=A)
+
+    assert moved.status_code == 403
+    assert _counts(store) == counts
+
+
+@measures
+def test_a_tree_anyone_may_read_but_no_one_write_is_refused_at_the_write_gate(
+    store, client, monkeypatch
+):
+    _pid, vid = asyncio.run(_planted(store, _tree(), owner=SYSTEM_KEY))
+    counts = _counts(store)
+    _never_built(monkeypatch)
+
+    read = client.get(f"/versions/{vid}/nodes", headers=A)
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [2, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert (read.status_code, moved.status_code) == (200, 404)
+    assert _counts(store) == counts
+
+
+@measures
+def test_a_leaf_built_but_not_kept_writes_no_version(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    before = _rows(store, "script_versions")
+
+    async def refused(*args, **kwargs):
+        raise SolidRefused("the store is full")
+
+    monkeypatch.setattr(closure, "store_solid", refused)
+
+    changed = client.post(
+        f"/versions/{vid}/nodes/axle/wheel/reparametrize", json={"params": {"l": 7.0}}, headers=A
+    )
+
+    assert changed.status_code == 422 and "not kept" in changed.json()["detail"]
+    assert _rows(store, "script_versions") == before
+
+
+@measures
+def test_a_build_that_does_not_place_each_leaf_once_writes_no_version(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    before = _rows(store, "script_versions")
+    real = closure.build_closure
+
+    async def short(*args, **kwargs):
+        made = await real(*args, **kwargs)
+        return replace(made, instances=made.instances[:-1])
+
+    monkeypatch.setattr(closure, "build_closure", short)
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [4, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 422 and "each leaf" in moved.json()["detail"]
+    assert _rows(store, "script_versions") == before
+
+
+@measures
+def test_a_change_that_changes_nothing_writes_nothing(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    counts = _counts(store)
+    _never_built(monkeypatch)
+
+    same = client.patch(f"/versions/{vid}/nodes/axle", json={"at": AWAY}, headers=A)
+    empty = client.patch(f"/versions/{vid}/nodes/axle", json={}, headers=A)
+
+    assert (same.status_code, empty.status_code) == (400, 400)
+    assert _counts(store) == counts
+
+
+@measures
+def test_an_assembly_s_change_its_check_refuses_writes_no_version(store, client, monkeypatch):
+    monkeypatch.setattr(settings, "assembly_enabled", True)
+    pair = MembersNode(
+        None,
+        (
+            Member("left", LeafNode(None, BOX, {"w": 2.0})),
+            Member("right", LeafNode(None, BOX, {"w": 2.0}), (5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)),
+        ),
+    )
+    _pid, vid = asyncio.run(_planted(store, pair, assembly=True))
+    before = _rows(store, "script_versions")
+
+    # Moved onto the other part: the two overlap.
+    moved = client.patch(
+        f"/versions/{vid}/nodes/right", json={"at": [0.5, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 422, moved.text
+    assert moved.json()["detail"].startswith("assembly:")
+    assert _rows(store, "script_versions") == before
+
+
+def _one_member():
+    return MembersNode(None, (Member("body", LeafNode(None, BOX, {"w": 2.0})),))
+
+
+@measures
+def test_a_version_a_node_edit_wrote_in_one_piece_is_rerun_from_its_tree_not_its_script(
+    store, client
+):
+    _pid, vid = asyncio.run(_planted(store, _one_member(), code=BOX))
+    moved = client.patch(
+        f"/versions/{vid}/nodes/body", json={"at": [7, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    assert moved.status_code == 200, moved.text
+    written = moved.json()["version"]["id"]
+
+    rerun = client.post(f"/versions/{written}/rerun", headers=A)
+
+    assert rerun.status_code == 200, rerun.text
+    again = rerun.json()["version"]["id"]
+    assert again != written
+    tree = client.get(f"/versions/{again}/nodes", headers=A).json()["tree"]
+    assert tree["members"][0]["pose"][0] == 7.0
+
+
+@measures
+def test_a_version_a_node_edit_wrote_that_keeps_no_tree_is_not_rerun_from_its_script(
+    tmp_path,
+):
+    # As a copy of one is until copies keep their source's tree.
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        project = await plain.create_project("cart")
+        made = await plain.add_version(project.id, "a cart", BOX, True, from_tree=True)
+        return made.id
+
+    vid = asyncio.run(seed())
+    with TestClient(create_app(store=plain)) as local:
+        rerun = local.post(f"/versions/{vid}/rerun")
+        panel = local.post(f"/versions/{vid}/reparametrize", json={"params": {"w": 1.0}})
+
+    assert (rerun.status_code, panel.status_code) == (409, 409)
+    assert "edit the version it was made from" in rerun.json()["detail"]
+    assert "/nodes" not in rerun.json()["detail"]
+
+
+@measures
+def test_a_branch_of_a_version_a_node_edit_wrote_is_changed_and_rerun_through_its_tree(
+    store, client
+):
+    _pid, vid = asyncio.run(_planted(store, _one_member(), code=BOX))
+    moved = client.patch(
+        f"/versions/{vid}/nodes/body", json={"at": [7, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    assert moved.status_code == 200, moved.text
+    written = moved.json()["version"]["id"]
+
+    async def branched():
+        branch = await store.branch_project(written, owner="user-a")
+        return (await store.list_versions(branch.id))[0]
+
+    seed = asyncio.run(branched())
+    assert (seed.root_key, seed.from_tree) == (moved.json()["root_key"], True)
+    assert asyncio.run(store.node_holders(seed.root_key)) == sorted(
+        [f"version:{written}", f"version:{seed.id}"]
+    )
+
+    rerun = client.post(f"/versions/{seed.id}/rerun", headers=A)
+    again = client.patch(
+        f"/versions/{seed.id}/nodes/body", json={"at": [8, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert (rerun.status_code, again.status_code) == (200, 200), (rerun.text, again.text)
+
+
+@measures
+def test_a_recipe_past_the_byte_cap_is_refused_however_few_its_characters(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    counts = _counts(store)
+    _never_built(monkeypatch)
+    # Four bytes a character: under the cap in characters, past it in bytes.
+    recipe = "params = {}\nresult = 1\n# " + "\U0001f600" * (MOST_CODE_BYTES // 4 + 1) + "\n"
+    assert len(recipe) < MOST_CODE_BYTES < len(recipe.encode())
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members", json={"name": "x", "recipe": recipe}, headers=A
+    )
+
+    assert added.status_code == 400 and "bytes" in added.json()["detail"]
+    assert _counts(store) == counts
+
+
+@measures
+def test_params_past_their_caps_are_refused_unread(hosted, monkeypatch):
+    client, store, (_pid, vid) = hosted
+    counts = _counts(store)
+    _never_built(monkeypatch)
+    url = f"/versions/{vid}/nodes/axle/hub/reparametrize"
+
+    many = client.post(url, json={"params": {f"p{n}": 1 for n in range(65)}}, headers=A)
+    long = client.post(url, json={"params": {"w": "\U0001f600" * 1025}}, headers=A)
+    named = client.post(url, json={"params": {"w" * 65: 1.0}}, headers=A)
+
+    assert (many.status_code, long.status_code, named.status_code) == (422, 422, 422)
+    assert _counts(store) == counts
+
+
+def test_a_failed_build_is_answered_without_the_build_s_own_words():
+    said = node_edits._failed(
+        worker.ExecResult(
+            ok=False,
+            error="cannot open /srv/data/solids/ab/secret.brep",
+            solids=[{"key": "c" * 64, "hit": False, "error": "built, but not stored: /srv/x"}],
+        )
+    )
+
+    assert "/srv" not in str(said)
+    assert str(said) == f"the build failed at the leaves {'c' * 12}"
+
+
+def test_a_version_a_node_edit_wrote_is_not_refined(tmp_path):
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        project = await plain.create_project("cart")
+        made = await plain.add_version(project.id, "a cart", BOX, True, from_tree=True)
+        return project.id, made.id
+
+    pid, vid = asyncio.run(seed())
+    with TestClient(create_app(store=plain)) as local:
+        refined = local.post(
+            f"/projects/{pid}/generate", json={"delta_prompt": "wider", "prior_version_id": vid}
+        )
+
+    assert refined.status_code == 409 and "part by part" in refined.json()["detail"]
+    assert len(asyncio.run(plain.list_versions(pid))) == 1

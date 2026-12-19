@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import aiosqlite
 from pydantic import ValidationError
 
-from cadless.assembly_tree import parts_record
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, parts_record
 from cadless.catalog.item import Interface
 from cadless.config import Settings, settings
 from cadless.find_item import (
@@ -58,12 +58,20 @@ from cadless.identity import (
 from cadless.llm.types import ContentBlock
 
 if TYPE_CHECKING:
+    from cadless.node_tree import Node, Rekeyed
     from cadless.solid_store import SolidStore, Stored
+    from cadless.worker import ExecResult
 
 logger = logging.getLogger(__name__)
 
 # Host parameters per statement stay well under the lowest SQLite build cap (999).
 _SQL_IN_CHUNK = 500
+
+#: How far down, and over how many nodes, a version's tree is read: no build
+#: nests deeper than its members may, nor makes more nodes than its parts and
+#: the members nodes that place them.
+_TREE_DEPTH = MAX_DEPTH + 1
+_TREE_NODES = 3 * MAX_PARTS
 
 #: How a version is named as the holder of the node its build is: this, then its id.
 _VERSION_HOLDER = "version:"
@@ -124,7 +132,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     created_at TEXT NOT NULL,
     root_key TEXT,
     unverified_copy INTEGER,
-    export_scale REAL
+    export_scale REAL,
+    from_tree INTEGER
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -341,6 +350,10 @@ class ScriptVersion:
     # an item written in metres is still in metres. ``None`` where it was not
     # recorded.
     export_scale: float | None = None
+    # Whether a change to its tree of nodes wrote it, so its ``code`` is its
+    # parent's and does not hold that change: building it from its code, or
+    # editing that code, would drop the change.
+    from_tree: bool = False
 
 
 @dataclass
@@ -798,6 +811,10 @@ class Store:
             # NULL on every earlier row: no release before this one recorded the
             # scale a build was exported at.
             await db.execute("ALTER TABLE script_versions ADD COLUMN export_scale REAL")
+        if "from_tree" not in cols:
+            # NULL, read as not, on every earlier row: no release before this one
+            # wrote a version from a change to its tree.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN from_tree INTEGER")
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -1294,7 +1311,8 @@ class Store:
         Reuses ``create_project`` + ``add_version`` + ``set_current_version``: the
         new project is seeded with a single version copying the source version's
         code/params (its starting and current model), and ``branched_from_version_id``
-        records the origin. The source project is left untouched. Returns ``None``
+        records the origin. A source with a ``root_key`` gives the seed its root and
+        holds, as a clone does. The source project is left untouched. Returns ``None``
         when the source version does not exist.
 
         The branch belongs to whoever asked for it, not to whoever owns the
@@ -1332,7 +1350,12 @@ class Store:
             owner=mine,
             unverified_copy=source.unverified_copy is not False,
             export_scale=source.export_scale,
+            from_tree=source.from_tree,
         )
+        if source.root_key is not None:
+            # Its tree too, so a seed a node edit wrote can still be changed and
+            # rebuilt through it: its script does not hold that edit.
+            await self._hold_as_clone(source.id, seed.id)
         await self.set_current_version(project.id, seed.id, owner=mine)
         return await self.get_project(project.id, owner=mine)
 
@@ -1426,6 +1449,7 @@ class Store:
                     created_at=v.created_at,
                     unverified_copy=v.unverified_copy is not False,
                     export_scale=v.export_scale,
+                    from_tree=v.from_tree,
                 )
                 id_map[v.id] = new_v.id
                 if v.root_key is not None:
@@ -1535,6 +1559,8 @@ class Store:
         created_at: str | None = None,
         unverified_copy: bool = False,
         export_scale: float | None = None,
+        from_tree: bool = False,
+        tree: Rekeyed | None = None,
     ) -> ScriptVersion:
         """Append a version to a project.
 
@@ -1543,12 +1569,19 @@ class Store:
         ``unverified_copy`` is given by a copy of a version that holds one, so a
         copy passes the mark on rather than clearing it.
         ``export_scale`` is the scale the version's files were exported at.
+        ``from_tree`` marks a version a change to its tree wrote, whose code
+        does not hold that change. ``tree`` is the tree of nodes the version is:
+        its members nodes and the rows placing their members are written, every
+        node of it held for the version as ``version:<id>``, and its key made
+        the version's ``root_key``, in the transaction that writes the version,
+        so a version is never written without the tree it was built as.
 
         The version returned holds ``parameters`` as they were recorded, keys as
         text and tuples as lists, so it reads as the version read back does.
 
         Raises :class:`LookupError` when this owner has no such project, rather
-        than writing into somebody else's. It is a raise and not a ``None``
+        than writing into somebody else's, and where a leaf or kept node of
+        ``tree`` is gone; nothing is written then. It is a raise and not a ``None``
         because every caller here has already found the project — a miss means
         the project went away underneath, or that a caller reached past its own
         scope, and both are worth stopping for rather than absorbing.
@@ -1571,8 +1604,8 @@ class Store:
                 "INSERT INTO script_versions"
                 "(project_id,prompt,code,ok,error,volume,bbox_json,parameters_json,"
                 "parent_version_id,candidate_of_version_id,plan_step,built_as_assembly,"
-                "parts_json,created_at,unverified_copy,export_scale)"
-                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+                "parts_json,created_at,unverified_copy,export_scale,from_tree)"
+                " SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                 f" WHERE EXISTS (SELECT 1 FROM projects WHERE id=? AND {pred})",
                 (
                     project_id,
@@ -1591,12 +1624,15 @@ class Store:
                     ts,
                     int(unverified_copy),
                     export_scale,
+                    int(from_tree),
                     project_id,
                     *owner_params,
                 ),
             )
             if cur.rowcount == 0:
                 raise LookupError(f"no project {project_id} for this owner")
+            if tree is not None:
+                await _record_tree(db, cur.lastrowid, tree)
             await db.execute("UPDATE projects SET updated_at=? WHERE id=?", (ts, project_id))
             await db.commit()
             return ScriptVersion(
@@ -1615,8 +1651,10 @@ class Store:
                 plan_step,
                 built_as_assembly,
                 parts,
+                None if tree is None else tree.key,
                 unverified_copy=unverified_copy,
                 export_scale=export_scale,
+                from_tree=from_tree,
             )
 
     async def settle_copies(self, previews: Callable[[list[str]], Iterable[str]]) -> int:
@@ -2639,6 +2677,98 @@ class Store:
             return None
         return parts_record(json.loads(row[0]))
 
+    # ---- a version's tree of nodes ----------------------------
+    async def version_tree(self, version_id: int, *, owner: Owner = UNSCOPED) -> Node | None:
+        """The tree of nodes the version ``version_id`` is, read from its ``root_key``.
+
+        ``None`` where the version records no root. Read on the version's read
+        rules, so a version anyone may read shows its tree to them: the nodes
+        themselves are the installation's and say nothing of who built them.
+
+        Raises :class:`LookupError` when this owner cannot read the version,
+        and where a node under the root is gone or the tree reaches more nodes
+        or deeper than a build may: a tree that cannot be read whole cannot be
+        changed as a whole.
+        """
+        # Imported here: the tree's module reaches this one through the closure.
+        from cadless.node_tree import LeafNode, Member, MembersNode  # noqa: PLC0415
+
+        version = await self.get_version(version_id, owner=owner)
+        if version is None:
+            raise LookupError(f"no version {version_id} for this owner")
+        if version.root_key is None:
+            return None
+        read: dict[str, Node] = {}
+        async with self._connect() as db:
+
+            async def node(key: str, depth: int) -> Node:
+                if key in read:
+                    return read[key]
+                if depth > _TREE_DEPTH or len(read) >= _TREE_NODES:
+                    raise LookupError("the tree reaches more nodes, or deeper, than a build may")
+                row = await (
+                    await db.execute(
+                        "SELECT kind, doc_json, recipe, params_json FROM nodes WHERE key = ?",
+                        (key,),
+                    )
+                ).fetchone()
+                if row is None:
+                    raise LookupError(f"the node {key} under version {version_id} is gone")
+                doc = json.loads(row["doc_json"])
+                if row["kind"] == "members":
+                    members = []
+                    for entry in doc["members"]:
+                        color = entry.get("color")
+                        members.append(
+                            Member(
+                                entry["name"],
+                                await node(entry["key"], depth + 1),
+                                tuple(entry["pose"]),
+                                None if color is None else tuple(color),
+                            )
+                        )
+                    made: Node = MembersNode(key, tuple(members))
+                else:
+                    params = json.loads(row["params_json"]) if row["params_json"] else {}
+                    made = LeafNode(
+                        key,
+                        row["recipe"] if row["kind"] == "solid" else None,
+                        params.get("values", {}),
+                        params.get("types"),
+                        doc.get("part"),
+                    )
+                read[key] = made
+                return made
+
+            return await node(version.root_key, 0)
+
+    async def build_version_tree(
+        self,
+        version_id: int,
+        items: Mapping[str, Any],
+        root: str,
+        *,
+        solids: SolidStore,
+        export_dir: str,
+        owner: Owner = UNSCOPED,
+    ) -> ExecResult:
+        """Build the closure ``root`` heads in ``items`` into ``export_dir``, as a change to ``version_id``.
+
+        As :func:`cadless.closure.build_closure` builds it, each leaf the store
+        holds read rather than built, and each it builds stored. Scoped as a
+        write: a request may build only as a change to a version its owner may
+        write, which is asked before anything is keyed, read or built.
+
+        Raises :class:`LookupError` when this owner may not write the version,
+        and :class:`~cadless.closure.ClosureRefused` where the closure cannot
+        be built as given.
+        """
+        # Imported here: the closure's module imports this one.
+        from cadless.closure import build_closure  # noqa: PLC0415
+
+        await self._writable_version(version_id, owner)
+        return await build_closure(items, root, store=self, solids=solids, export_dir=export_dir)
+
     async def parents_first(self, keys: Sequence[str]) -> list[str]:
         """``keys`` once each, every node after each of them it is a member of."""
         wanted = list(dict.fromkeys(keys))
@@ -3208,6 +3338,33 @@ async def _write_solid_rows(
     )
 
 
+async def _record_tree(db: aiosqlite.Connection, version_id: int, tree: Rekeyed) -> None:
+    """Write ``tree`` as the tree the version ``version_id`` is, in ``db``'s open transaction.
+
+    Raises :class:`LookupError` where a leaf or kept node of it is gone.
+    """
+    for key in dict.fromkeys((*tree.leaves, *tree.kept)):
+        if await (await db.execute("SELECT 1 FROM nodes WHERE key = ?", (key,))).fetchone() is None:
+            raise LookupError(f"the node {key} of the tree is gone")
+    now = _now()
+    await db.executemany(
+        "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at, used_at)"
+        " VALUES (?, 'members', ?, ?, ?)",
+        [(key, json.dumps(doc, sort_keys=True), now, now) for key, doc in tree.documents],
+    )
+    await db.executemany(
+        "INSERT OR IGNORE INTO node_members (parent_key, name, child_key, placement_json)"
+        " VALUES (?, ?, ?, ?)",
+        [(parent, name, child, json.dumps(list(pose))) for parent, name, child, pose in tree.rows],
+    )
+    holder = f"{_VERSION_HOLDER}{version_id}"
+    await db.executemany(
+        "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
+        [(key, holder) for key in (*tree.leaves, *tree.kept, *(key for key, _ in tree.documents))],
+    )
+    await db.execute("UPDATE script_versions SET root_key = ? WHERE id = ?", (tree.key, version_id))
+
+
 async def _version_and_nodes_there(
     db: aiosqlite.Connection, version_id: int, keys: Sequence[str]
 ) -> bool:
@@ -3385,6 +3542,7 @@ def _version(r) -> ScriptVersion:
         r["root_key"],
         None if r["unverified_copy"] is None else bool(r["unverified_copy"]),
         r["export_scale"],
+        bool(r["from_tree"]),
     )
 
 

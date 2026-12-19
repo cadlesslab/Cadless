@@ -238,6 +238,8 @@ GUARDED_FILES = ROUTER_FILES + [
     _ROOT / "backend" / "artifact_io.py",
     # Handed the scoped view by every route that saves a built version.
     _ROOT / "backend" / "version_solid.py",
+    # Handed the scoped view by every route that reads or changes a tree of nodes.
+    _ROOT / "backend" / "node_edits.py",
 ]
 
 
