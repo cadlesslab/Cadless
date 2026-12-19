@@ -2696,35 +2696,47 @@ def test_free_form_parts_touching_along_the_face_the_heading_slides_over_are_rul
 def test_a_stale_hint_never_runs_the_measurement_past_its_time_budget(monkeypatch):
     # The search after a hint that fails gets probes of its own, not a clock of
     # its own: the time is a share of the worker's clock the export follows on.
-    # So no probe is spent after the deadline the measurement started with.
-    import time
-
+    # So once ruling the hint has used up the clock, the search spends nothing
+    # and says it ran out, where a clock of its own would have ruled an order.
     import cadless.assembly_measure as module
 
-    deadlines: list = []
+    clock = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    confirm, spend = module._confirm_order, module._Budget.spend
     late: list = []
-    made, spend = module._Budget.__init__, module._Budget.spend
 
-    def making(self, probes, seconds):
-        made(self, probes, seconds)
-        deadlines.append(self._deadline)
+    def confirming(*args, **kwargs):
+        ruled = confirm(*args, **kwargs)
+        clock[0] = 1e9
+        return ruled
 
     def spending(self):
         spend(self)
-        if time.monotonic() > deadlines[0]:
-            late.append(time.monotonic() - deadlines[0])
+        if clock[0] >= 1e9:
+            late.append(self)
 
-    monkeypatch.setattr(module._Budget, "__init__", making)
+    monkeypatch.setattr(module, "_confirm_order", confirming)
     monkeypatch.setattr(module._Budget, "spend", spending)
-    turned = Rot(20, 30, 10)
-    grid = [
-        turned * Pos(10.2 * (i % 3), 10.2 * ((i // 3) % 3), 10.2 * (i // 9)) * Box(10, 10, 10)
-        for i in range(27)
-    ]
+    base, lid = Box(10, 10, 10), Pos(0, 0, 10) * Box(10, 10, 10)
 
-    m = measure_assembly(
-        grid, time_budget=3.5, order=list(range(27)), releases=[[0, 0, 1]] * 27, binds=False
-    )
+    # The lid is declared to come off downwards, into the base.
+    m = measure_assembly([base, lid], order=[0, 1], releases=[[0, 0, 1], [0, 0, -1]], binds=False)
 
     assert m.declared["outcome"] != "confirmed"
     assert late == []
+    assert m.order is None
+    assert any("the search ran out of budget" in reason for reason in m.unchecked)
+
+
+def test_a_walk_measures_the_gap_afresh_once_it_has_moved():
+    # A free-form block 5 mm short of a free-form frame, declared to come off
+    # through it: the frame's middle is its hole, so the line test shows nothing,
+    # and neither has a sweep, so the pair is walked. The gap measured at rest
+    # is good for the first step only. Stepped by it again, the walk would pass
+    # through the frame's wall and call a blocked heading free.
+    block = _as_nurbs(Pos(-5, 0, 0) * Box(10, 10, 10))
+    frame = _as_nurbs(Pos(7.5, 0, 0) * Box(5, 40, 40) - Pos(7.5, 0, 0) * Box(5, 4, 4))
+
+    m = measure_assembly([block, frame], order=[1, 0], releases=[[1, 0, 0], [0, 0, 1]], binds=True)
+
+    assert m.declared["outcome"] == "blocked"
