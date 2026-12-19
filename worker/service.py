@@ -22,6 +22,7 @@ import signal
 import stat
 import sys
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -34,7 +35,7 @@ from pydantic import BaseModel, Field, model_validator
 import cadless
 from cadless import reaper
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, NAME_MAX
-from cadless.config import Settings
+from cadless.config import Settings, refuse_file_caps_past_the_limit
 from cadless.item_key import HELPER_SOURCES, ItemKeyError, toolchain_identity
 from cadless.worker import (
     SOLIDS_ROUTES,
@@ -45,7 +46,16 @@ from cadless.worker import (
     solids_request_cap,
 )
 
-app = FastAPI(title="Cadless Worker", version=cadless.__version__)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Every build here is held to the cap on one file, so a cap past this
+    # process's own limit stops the start rather than failing every build.
+    refuse_file_caps_past_the_limit(Settings(), "worker_file_max_bytes")
+    yield
+
+
+app = FastAPI(title="Cadless Worker", version=cadless.__version__, lifespan=_lifespan)
 
 #: Held for the whole of a build. One at a time, so that every process this
 #: worker did not have before a build started is that build's to kill, and so

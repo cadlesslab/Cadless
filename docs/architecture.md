@@ -72,10 +72,10 @@ API's own `data` volume.
    printer's network, which the worker container is denied. What bounds it is
    narrower than the sandbox and named here so it is not mistaken for it —
    a CPU rlimit like the code-execution child's, a file-size rlimit at
-   `CADLESS_SLICER_MAX_BYTES`, a wall-clock timeout, and one slice at a time
-   through `app.state.slice_gate`. Moving it behind the worker, with the G-code
-   returned rather than the socket opened there, is the stronger shape and is
-   not what this does.
+   `CADLESS_SLICER_MAX_BYTES`, a wall-clock timeout, one slice at a time through
+   `app.state.slice_gate`, and only a bounded head and tail of its output kept.
+   Moving it behind the worker, with the G-code returned rather than the socket
+   opened there, is the stronger shape and is not what this does.
 
    A build's meshes are also read in the `api` process by first-party code, with no
    rlimit or timeout: for the slicer, and for the critique and guide (data flow 7). Each

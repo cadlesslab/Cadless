@@ -14,6 +14,9 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
+import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -54,6 +57,19 @@ def _writes(text: str, code: int = 0):
         return subprocess.CompletedProcess(argv, code, "", "")
 
     return run
+
+
+def _started(monkeypatch) -> dict:
+    """What the slicer's process is started with, recorded where it is started;
+    the start then fails as a binary gone missing would."""
+    seen: dict = {}
+
+    def popen(argv, **kwargs):
+        seen["argv"], seen["kwargs"] = argv, kwargs
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(slicing.subprocess, "Popen", popen)
+    return seen
 
 
 class TestFindingTheBinary:
@@ -132,8 +148,8 @@ class TestSlicing:
 
     def test_the_slicers_own_words_reach_the_reader(self, installed, monkeypatch, mesh, out):
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(
                 argv, 1, "", "Object too tall for the print volume"
             ),
@@ -149,8 +165,8 @@ class TestSlicing:
         and the generic sentence is all there is to say.
         """
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(argv, 0, "", ""),
         )
         outcome = slicing.slice_mesh(mesh, out)
@@ -167,8 +183,8 @@ class TestSlicing:
         nothing the reader could act on.
         """
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(
                 argv, 0, "", "All objects are outside of the print volume."
             ),
@@ -183,8 +199,8 @@ class TestSlicing:
         # Same rule as the non-zero branch: stderr first, stdout when that is
         # empty. Which stream a slicer build chooses is not the reader's problem.
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(argv, 0, "nothing to slice", ""),
         )
         outcome = slicing.slice_mesh(mesh, out)
@@ -203,8 +219,8 @@ class TestSlicing:
         # killed did not refuse the model: saying so sends the user to fix a
         # model that may be fine.
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(argv, returncode, "", ""),
         )
         outcome = slicing.slice_mesh(mesh, out)
@@ -223,7 +239,7 @@ class TestSlicing:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         profile = printer_profile.profile_from_settings({"printer_bed_width": 300})
         slicing.slice_mesh(mesh, out, profile=profile)
 
@@ -239,7 +255,7 @@ class TestSlicing:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         slicing.slice_mesh(mesh, out, arrange=False)
 
         assert "--dont-arrange" in seen[0]
@@ -253,7 +269,7 @@ class TestSlicing:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         slicing.slice_mesh(mesh, out)
 
         assert "--dont-arrange" not in seen[0]
@@ -267,7 +283,7 @@ class TestSlicing:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         slicing.slice_mesh(mesh, out, center=(105.0, 100.0))
 
         assert seen[0][seen[0].index("--center") + 1] == "105,100"
@@ -276,15 +292,15 @@ class TestSlicing:
         def boom(*_a, **_k):
             raise subprocess.TimeoutExpired("prusa-slicer", 1)
 
-        monkeypatch.setattr(slicing.subprocess, "run", boom)
+        monkeypatch.setattr(slicing, "_run_bounded", boom)
         outcome = slicing.slice_mesh(mesh, out, timeout=1)
         assert not outcome.ok
         assert "did not finish" in outcome.detail
 
     def test_a_sliced_job_reports_its_stats(self, installed, monkeypatch, mesh, out):
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             _writes(
                 "G28\n"
                 "; estimated printing time (normal mode) = 1h 2m 3s\n"
@@ -299,14 +315,7 @@ class TestSlicing:
     def test_the_command_never_goes_through_a_shell(self, installed, monkeypatch, mesh, out):
         """A mesh path is a filename from disk; running it through a shell would
         make its contents executable."""
-        seen = {}
-
-        def capture(argv, **kwargs):
-            seen["argv"] = argv
-            seen["kwargs"] = kwargs
-            return subprocess.CompletedProcess(argv, 1, "", "no")
-
-        monkeypatch.setattr(slicing.subprocess, "run", capture)
+        seen = _started(monkeypatch)
         slicing.slice_mesh(mesh, out)
         assert isinstance(seen["argv"], list)
         assert seen["kwargs"].get("shell") in (None, False)
@@ -314,15 +323,9 @@ class TestSlicing:
     def test_the_child_is_cpu_limited(self, installed, monkeypatch, mesh, out):
         """The mesh is untrusted input to a large C++ parser, and a wall clock
         does not stop it burning a core."""
-        seen = {}
-
-        def capture(argv, **kwargs):
-            seen["preexec"] = kwargs.get("preexec_fn")
-            return subprocess.CompletedProcess(argv, 1, "", "no")
-
-        monkeypatch.setattr(slicing.subprocess, "run", capture)
+        seen = _started(monkeypatch)
         slicing.slice_mesh(mesh, out)
-        assert callable(seen["preexec"])
+        assert callable(seen["kwargs"].get("preexec_fn"))
 
 
 class TestAdviceAboutAPrintItStillMade:
@@ -352,7 +355,7 @@ Slicing result exported to /tmp/out.gcode"""
         return run
 
     def test_the_advice_reaches_the_outcome(self, installed, monkeypatch, mesh, out):
-        monkeypatch.setattr(slicing.subprocess, "run", self._writes_saying(self.REAL))
+        monkeypatch.setattr(slicing, "_run_bounded", self._writes_saying(self.REAL))
         outcome = slicing.slice_mesh(mesh, out)
         assert outcome.ok is True
         assert "stability issues" in outcome.warning
@@ -412,8 +415,8 @@ Slicing result exported to /tmp/out.gcode"""
 
     def test_a_clean_run_says_nothing(self, installed, monkeypatch, mesh, out):
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             self._writes_saying("10 => Processing\n90 => Exporting\nSlicing result exported."),
         )
         assert slicing.slice_mesh(mesh, out).warning == ""
@@ -429,7 +432,7 @@ class TestNothingHalfWrittenSurvives:
                 handle.write("G28\nG1 X1 ; cut off here")
             raise subprocess.TimeoutExpired("prusa-slicer", 1)
 
-        monkeypatch.setattr(slicing.subprocess, "run", die)
+        monkeypatch.setattr(slicing, "_run_bounded", die)
         outcome = slicing.slice_mesh(mesh, out, timeout=1)
         assert not outcome.ok
         assert not os.path.exists(out)
@@ -443,7 +446,7 @@ class TestNothingHalfWrittenSurvives:
                 handle.write("G28\nG1 X1 ; cut off here")
             raise subprocess.TimeoutExpired("prusa-slicer", 1)
 
-        monkeypatch.setattr(slicing.subprocess, "run", die)
+        monkeypatch.setattr(slicing, "_run_bounded", die)
 
         assert not slicing.slice_mesh(mesh, out, timeout=1).ok
         assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
@@ -456,7 +459,7 @@ class TestNothingHalfWrittenSurvives:
                 handle.write("G28\nG1 X1 ; cut off here")
             return subprocess.CompletedProcess(argv, -signal.SIGKILL, "", "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", die)
+        monkeypatch.setattr(slicing, "_run_bounded", die)
 
         assert not slicing.slice_mesh(mesh, out).ok
         assert not os.path.exists(out + slicing.PART_SUFFIX + ".tmp")
@@ -468,7 +471,7 @@ class TestNothingHalfWrittenSurvives:
         def refuse(argv, **_k):
             raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
 
-        monkeypatch.setattr(slicing.subprocess, "run", refuse)
+        monkeypatch.setattr(slicing, "_run_bounded", refuse)
 
         outcome = slicing.slice_mesh(mesh, out)
 
@@ -478,7 +481,7 @@ class TestNothingHalfWrittenSurvives:
     def test_a_refused_model_leaves_nothing_under_the_final_name(
         self, installed, monkeypatch, mesh, out
     ):
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\npartial", code=1))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G28\npartial", code=1))
         outcome = slicing.slice_mesh(mesh, out)
         assert not outcome.ok
         assert not os.path.exists(out)
@@ -490,7 +493,7 @@ class TestNothingHalfWrittenSurvives:
         # A stopped slice of an earlier release left its file past the cap.
         with open(out + slicing.PART_SUFFIX + ".tmp", "wb") as handle:
             handle.write(bytes(200))
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("", code=1))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("", code=1))
 
         outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
 
@@ -503,13 +506,13 @@ class TestNothingHalfWrittenSurvives:
         """A retry that fails must not take away what was already printable."""
         with open(out, "w") as handle:
             handle.write("G28\n; the good one\n")
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\npartial", code=1))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G28\npartial", code=1))
         assert not slicing.slice_mesh(mesh, out).ok
         with open(out) as handle:
             assert "the good one" in handle.read()
 
     def test_success_moves_the_part_file_into_place(self, installed, monkeypatch, mesh, out):
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\n; done\n"))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G28\n; done\n"))
         outcome = slicing.slice_mesh(mesh, out)
         assert outcome.ok, outcome.detail
         assert os.path.exists(out)
@@ -522,7 +525,7 @@ class TestTheGCodeCap:
     def test_g_code_past_the_cap_fails_names_the_cap_and_leaves_nothing(
         self, installed, monkeypatch, mesh, out
     ):
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G" * 101))
 
         outcome = slicing.slice_mesh(mesh, out, max_bytes=100)
 
@@ -533,7 +536,7 @@ class TestTheGCodeCap:
         assert not os.path.exists(out + slicing.PART_SUFFIX)
 
     def test_g_code_of_the_cap_s_size_is_kept(self, installed, monkeypatch, mesh, out):
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 100))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G" * 100))
 
         assert slicing.slice_mesh(mesh, out, max_bytes=100).ok
 
@@ -543,8 +546,8 @@ class TestTheGCodeCap:
     ):
         # Wherever it was writing: only the limit the cap sets sends that signal.
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **_k: subprocess.CompletedProcess(argv, -signal.SIGXFSZ, "", ""),
         )
 
@@ -552,7 +555,7 @@ class TestTheGCodeCap:
 
     def test_the_cap_is_the_setting_s_unless_one_is_given(self, installed, monkeypatch, mesh, out):
         monkeypatch.setattr(config.settings, "slicer_max_bytes", 100)
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G" * 101))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G" * 101))
 
         assert "100-byte cap" in slicing.slice_mesh(mesh, out).detail
 
@@ -614,6 +617,406 @@ def test_a_slicer_busy_on_every_processor_it_is_given_ends_on_the_clock(
     assert "did not finish" in outcome.detail
 
 
+def _script_slicer(tmp_path: Path, body: str) -> str:
+    """A slicer written as a Python script: ``body`` runs with ``out`` bound to
+    where it was told to write, and ``err`` and ``std`` to its streams as bytes."""
+    slicer = tmp_path / "script-slicer"
+    slicer.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "out = sys.argv[sys.argv.index('--output') + 1]\n"
+        "err, std = sys.stderr.buffer, sys.stdout.buffer\n" + body
+    )
+    slicer.chmod(0o755)
+    return str(slicer)
+
+
+def _kept_started(monkeypatch) -> list:
+    """Every process the slicer is started as, recorded as it is started."""
+    started: list = []
+    popen = subprocess.Popen
+
+    def recording(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(slicing.subprocess, "Popen", recording)
+    return started
+
+
+def _gone(pid: int, within: float = 3.0) -> bool:
+    """Whether process ``pid`` has ended within ``within`` seconds: no longer
+    there, or, where ``/proc`` shows it, a zombie left for whoever adopted it to
+    reap."""
+    until = time.monotonic() + within
+    while True:
+        try:
+            with open(f"/proc/{pid}/stat") as stat:
+                if stat.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except FileNotFoundError:
+            if os.path.isdir("/proc/self"):
+                return True
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+
+
+def _open_fds() -> int:
+    """How many file descriptors this process holds."""
+    return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+
+#: What a flood writes: well past anything kept, written a block at a time, and
+#: bounded, so a regression costs the test this much and no more.
+_FLOOD_BYTES = 64 * 1024 * 1024
+
+
+class TestWhatTheSlicerWritesBack:
+    """The slicer's streams are read in the API process, whose memory every request shares."""
+
+    @pytest.mark.parametrize("stream", ["err", "std"])
+    def test_a_flood_costs_a_bounded_amount_and_its_last_words_still_reach_the_reader(
+        self, monkeypatch, mesh, out, tmp_path, stream
+    ):
+        # A flood took the API to gigabytes. What the reader is told is the
+        # slicer's last lines, so those must survive whatever came before them.
+        slicer = _script_slicer(
+            tmp_path,
+            f"block = b'x' * (1024 * 1024) + b'\\n'\n"
+            f"for _ in range({_FLOOD_BYTES // (1024 * 1024)}):\n"
+            f"    {stream}.write(block)\n"
+            f"{stream}.write(b'Slicing failed.\\nError:\\nObject too tall for the print volume\\n')\n"
+            "sys.exit(1)\n",
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+
+        tracemalloc.start()
+        try:
+            outcome = slicing.slice_mesh(mesh, out)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak < 8 * 1024 * 1024, f"reading the slicer back held {peak} bytes"
+        assert "refused" in outcome.detail and "too tall" in outcome.detail
+
+    def test_bytes_that_are_not_utf_8_give_the_slicer_s_refusal(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        slicer = _script_slicer(
+            tmp_path, "err.write(b'\\xff\\xfe Object too tall\\n')\nsys.exit(1)\n"
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+
+        outcome = slicing.slice_mesh(mesh, out)
+
+        assert not outcome.ok
+        assert "refused" in outcome.detail and "Object too tall" in outcome.detail
+
+    def test_the_first_lines_of_a_flood_are_kept_as_well_as_its_last(self, tmp_path):
+        slicer = _script_slicer(
+            tmp_path,
+            "err.write(b'Reading the model\\n')\n"
+            f"err.write(b'x' * {4 * slicing.KEEP_BYTES})\n"
+            "err.write(b'\\nObject too tall\\n')\n",
+        )
+
+        done = slicing._run_bounded([slicer, "--output", "unused"], timeout=30, preexec_fn=None)
+
+        assert done.stderr.startswith("Reading the model\n")
+        assert done.stderr.endswith("\nObject too tall\n")
+
+    def test_a_slicer_past_its_clock_is_ended_on_it(self, monkeypatch, mesh, out, tmp_path):
+        mine = tmp_path / "pid"
+        slicer = _script_slicer(
+            tmp_path,
+            f"import os, time\nopen({str(mine)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n",
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        started = time.monotonic()
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=1)
+
+        assert "did not finish" in outcome.detail
+        assert time.monotonic() - started < 5
+        assert _gone(int(mine.read_text()))
+
+    def test_what_the_slicer_started_is_ended_with_it(self, monkeypatch, mesh, out, tmp_path):
+        # A program the slicer started holds its streams open past it. Read
+        # until they closed, the slice waited on that program, a thread and a
+        # pipe left behind for each slice; now it ends with the slicer.
+        theirs = tmp_path / "pid"
+        slicer = _script_slicer(
+            tmp_path,
+            "import os, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            f"open({str(theirs)!r}, 'w').write(str(pid))\n"
+            "open(out, 'w').write('G28\\n')\n",
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        started_as = _kept_started(monkeypatch)
+        threads, fds = threading.active_count(), _open_fds()
+        started = time.monotonic()
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert outcome.ok, outcome.detail
+        assert time.monotonic() - started < 5
+        assert _gone(int(theirs.read_text()))
+        assert threading.active_count() == threads
+        assert _open_fds() == fds
+        assert started_as[0].stdout.closed and started_as[0].stderr.closed
+
+    def test_what_a_slicer_that_closed_its_streams_started_is_ended_with_it(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        # Its streams closed before it exited, so the read ended first: its
+        # exit is still waited on, and its group killed, before it is reaped.
+        theirs = tmp_path / "pid"
+        slicer = _script_slicer(
+            tmp_path,
+            "import os, time\n"
+            "open(out, 'w').write('G28\\n')\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            f"open({str(theirs)!r}, 'w').write(str(pid))\n"
+            "time.sleep(0.5)\n"
+            "os._exit(0)\n",
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert outcome.ok, outcome.detail
+        assert _gone(int(theirs.read_text()))
+
+    def test_a_slicer_that_closed_its_streams_is_still_held_to_its_clock(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        mine = tmp_path / "pid"
+        slicer = _script_slicer(
+            tmp_path,
+            "import os, time\n"
+            f"open({str(mine)!r}, 'w').write(str(os.getpid()))\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
+            "time.sleep(60)\n",
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        started = time.monotonic()
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=1)
+
+        assert "did not finish" in outcome.detail
+        assert time.monotonic() - started < 5
+        assert _gone(int(mine.read_text()))
+
+    def test_a_slicer_reaped_elsewhere_is_read_as_having_exited(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        # Where SIGCHLD is ignored the kernel reaps it, and asking after it
+        # fails once it has exited: that is its exit, not a slicer that could
+        # not be started. Ignored for real, so a slicer still running is read
+        # as running, and is not killed part-way through.
+        slicer = _script_slicer(
+            tmp_path, "import time\ntime.sleep(0.2)\nopen(out, 'w').write('G28\\n')\n"
+        )
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        was = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            outcome = slicing.slice_mesh(mesh, out, timeout=10)
+        finally:
+            signal.signal(signal.SIGCHLD, was)
+
+        assert outcome.ok, outcome.detail
+
+    def test_a_group_that_cannot_be_signalled_once_the_slicer_exited_still_slices(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        # macOS answers a kill of a group holding only its exited, unreaped
+        # slicer with EPERM rather than ESRCH. The slice was made all the same.
+        slicer = _script_slicer(tmp_path, "open(out, 'w').write('G28\\n')\n")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+
+        def refused(_pgid, _sig):
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(slicing.os, "killpg", refused)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert outcome.ok, outcome.detail
+        assert Path(out).read_text() == "G28\n"
+
+    def test_a_fault_after_the_slicer_started_is_not_read_as_a_missing_slicer(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        # Only the start can say the slicer is not there; a fault while it is
+        # read back -- out of descriptors here -- leaves it reaped and is no
+        # install hint.
+        slicer = _script_slicer(tmp_path, "import time\ntime.sleep(60)\n")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        started_as = _kept_started(monkeypatch)
+
+        def no_descriptors():
+            raise OSError(24, "Too many open files")
+
+        monkeypatch.setattr(slicing.selectors, "DefaultSelector", no_descriptors)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert not outcome.ok
+        assert not outcome.missing, outcome.detail
+        assert started_as[0].returncode is not None
+
+    def test_a_cleanup_that_fails_still_reaps_the_slicer_and_reports_the_first_fault(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        slicer = _script_slicer(tmp_path, "import time\ntime.sleep(0.2)\n")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        started_as = _kept_started(monkeypatch)
+
+        def no_descriptors():
+            raise OSError(24, "Too many open files")
+
+        def refused(_pgid, _sig):
+            raise OSError(22, "Invalid argument")
+
+        monkeypatch.setattr(slicing.selectors, "DefaultSelector", no_descriptors)
+        monkeypatch.setattr(slicing.os, "killpg", refused)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert "Too many open files" in outcome.detail
+        assert started_as[0].returncode is not None
+
+    def test_a_slicer_not_there_when_started_is_reported_missing(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        gone = str(tmp_path / "vanished-slicer")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: gone)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert outcome.missing, outcome.detail
+        assert "could not be started" in outcome.detail
+
+    def test_a_running_slicer_is_ended_when_the_server_shuts_down(self, tmp_path):
+        # It runs in a worker thread and a session of its own, so neither an
+        # interrupt nor the terminal's SIGINT reaches it.
+        slicer = _script_slicer(tmp_path, "import time\ntime.sleep(60)\n")
+        done: list = []
+        reading = threading.Thread(
+            target=lambda: done.append(
+                slicing._run_bounded([slicer, "--output", "unused"], timeout=60, preexec_fn=None)
+            )
+        )
+        reading.start()
+        until = time.monotonic() + 5
+        while not slicing._running and time.monotonic() < until:
+            time.sleep(0.01)
+
+        slicing.end_running()
+        reading.join(1)
+
+        assert not reading.is_alive()
+        assert done[0].returncode == -signal.SIGKILL
+
+    def test_a_slice_of_absolute_paths_runs_where_the_working_directory_was_removed(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        slicer = _script_slicer(tmp_path, "open(out, 'w').write('G28\\n')\n")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+
+        outcome = slicing.slice_mesh(mesh, out)
+
+        assert outcome.ok, outcome.detail
+        assert Path(out).read_text() == "G28\n"
+
+
+def test_the_api_ends_running_slicers_as_it_shuts_down(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import backend.app as backend_app
+    from cadless.store import Store
+
+    ended: list[bool] = []
+    monkeypatch.setattr(slicing, "end_running", lambda: ended.append(True))
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    with TestClient(backend_app.create_app(store=store)):
+        assert ended == []
+
+    assert ended == [True]
+
+
+class TestWhatIsKeptOfAStream:
+    """Each of the slicer's streams is kept to its head and its tail."""
+
+    K = slicing.KEEP_BYTES
+
+    @staticmethod
+    def _kept(data: bytes) -> str:
+        kept = slicing._Kept()
+        for at in range(0, len(data), 1000):
+            kept.take(data[at : at + 1000])
+        return kept.text()
+
+    def test_a_stream_of_both_ends_size_is_kept_whole(self):
+        data = b"h" * self.K + b"t" * self.K
+        assert self._kept(data) == data.decode()
+
+    def test_one_byte_more_drops_the_middle_and_keeps_both_ends_on_lines_of_their_own(self):
+        data = b"H" + b"m" * (2 * self.K - 1) + b"T"
+        text = self._kept(data)
+        assert text == "H" + "m" * (self.K - 1) + "\n" + "m" * (self.K - 1) + "T"
+
+    def test_a_character_across_where_the_ends_meet_is_read_whole(self):
+        data = b"a" * (self.K - 1) + "\u00e9".encode() + b"\nObject too tall\n"
+        assert self._kept(data) == data.decode()
+
+    def test_a_byte_that_is_not_utf_8_in_the_tail_is_replaced(self):
+        data = b"a" * (3 * self.K) + b"\xff Object too tall\n"
+        assert self._kept(data).endswith("\ufffd Object too tall\n")
+
+    def test_control_characters_are_dropped_and_line_ends_read_as_newlines(self):
+        # What the slicer writes reaches a person: a terminal escape, a carriage
+        # return that rewrites the line before it or a NUL is never its sentence.
+        text = self._kept(b"one\r\ntwo\rthree\x1b[31m\x00\tfour\x1b[0m\n")
+        assert text == "one\ntwo\nthree\tfour\n"
+
+    def test_c1_controls_and_characters_that_reorder_text_are_dropped(self):
+        # A right-to-left override shows a sentence other than the one written.
+        written = "a\u009bb\u202ec\u2066d\u2069e\n"
+        assert self._kept(written.encode()) == "abcde\n"
+
+    def test_characters_that_break_a_line_are_read_as_line_ends(self):
+        # Where they were dropped, the two lines they part read as one.
+        written = "a\x0bb\x0cc\x1cd\x1de\x1ef\u0085g\u2028h\u2029i\n"
+        assert self._kept(written.encode()) == "a\nb\nc\nd\ne\nf\ng\nh\ni\n"
+
+    def test_where_the_middle_was_dropped_the_tail_starts_at_a_whole_line(self):
+        # Its first line is what was left of one cut in two, which an open
+        # warning block would read on as advice.
+        data = b"head\n" + b"x" * (3 * self.K) + b"print warning fragment\nlast\n"
+        assert self._kept(data) == "head\n" + "x" * (self.K - 5) + "\nlast\n"
+
+
 class TestReadingStats:
     def test_an_unreadable_file_yields_nothing(self, tmp_path):
         assert slicing.read_stats(str(tmp_path / "absent.gcode")) == {}
@@ -673,8 +1076,8 @@ class TestNoServerPathInWhatTheReaderIsTold:
         self, installed, monkeypatch, mesh, out, returncode
     ):
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(argv, returncode, "", self.SAID),
         )
         outcome = slicing.slice_mesh(mesh, out)
@@ -693,7 +1096,7 @@ class TestNoServerPathInWhatTheReaderIsTold:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, said, "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         outcome = slicing.slice_mesh(mesh, out)
         assert outcome.ok is True
         assert "/data" not in outcome.warning
@@ -702,7 +1105,7 @@ class TestNoServerPathInWhatTheReaderIsTold:
     def test_a_file_that_could_not_be_put_in_place_names_no_server_path(
         self, installed, monkeypatch, mesh, out
     ):
-        monkeypatch.setattr(slicing.subprocess, "run", _writes("G28\n"))
+        monkeypatch.setattr(slicing, "_run_bounded", _writes("G28\n"))
 
         def refuse(src, dst):
             raise PermissionError(13, "Permission denied", "/data/v/print.gcode.part", None, dst)
@@ -720,8 +1123,8 @@ class TestNoServerPathInWhatTheReaderIsTold:
         Path("runtime-db/7").mkdir(parents=True)
         Path("runtime-db/7/model.stl").write_text("solid m\nendsolid m\n")
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(
                 argv,
                 -11,
@@ -740,8 +1143,8 @@ class TestNoServerPathInWhatTheReaderIsTold:
         # What the slicer writes is as long as it likes; what the reader is told is not.
         said = "Loading of a model file failed: /data/projects/7/v3/model.stl " + "x" * 100_000
         monkeypatch.setattr(
-            slicing.subprocess,
-            "run",
+            slicing,
+            "_run_bounded",
             lambda argv, **k: subprocess.CompletedProcess(argv, 1, "", said),
         )
         outcome = slicing.slice_mesh(mesh, out)
@@ -757,7 +1160,7 @@ class TestNoServerPathInWhatTheReaderIsTold:
                 handle.write("G28\n")
             return subprocess.CompletedProcess(argv, 0, said, "")
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         outcome = slicing.slice_mesh(mesh, out)
         assert outcome.ok is True
         assert outcome.warning.startswith("Detected print stability issues")
@@ -769,7 +1172,7 @@ class TestNoServerPathInWhatTheReaderIsTold:
         def gone(argv, **_kwargs):
             raise FileNotFoundError(2, "No such file or directory", "/opt/slicer/bin/prusa-slicer")
 
-        monkeypatch.setattr(slicing.subprocess, "run", gone)
+        monkeypatch.setattr(slicing, "_run_bounded", gone)
         outcome = slicing.slice_mesh(mesh, out)
         assert not outcome.ok
         assert "/opt" not in outcome.detail
@@ -814,7 +1217,7 @@ class TestATurnedModelIsCentredFirst:
                 given.append((path, None))
             return (answer or _writes("G28\n"))(argv, **kwargs)
 
-        monkeypatch.setattr(slicing.subprocess, "run", run)
+        monkeypatch.setattr(slicing, "_run_bounded", run)
         return given
 
     @staticmethod
@@ -961,7 +1364,7 @@ def test_a_mesh_that_is_not_a_plain_file_is_refused_before_the_slicer_runs(
         os.mkfifo(mesh)
     else:
         mesh.symlink_to(box_stl(tmp_path / "real.stl", (0, 0, 0), (10, 10, 10)))
-    monkeypatch.setattr(slicing.subprocess, "run", lambda *a, **k: pytest.fail("it was sliced"))
+    monkeypatch.setattr(slicing, "_run_bounded", lambda *a, **k: pytest.fail("it was sliced"))
 
     with not_waited_on():
         outcome = slicing.slice_mesh(str(mesh), out)

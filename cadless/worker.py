@@ -37,7 +37,7 @@ from cadless.assembly_check import (
     read_check_request,
 )
 from cadless.assembly_tree import MAX_PARTS, parts_record
-from cadless.config import Settings, settings
+from cadless.config import Settings, file_size_limit, settings
 from cadless.exporters import read_kinds
 from cadless.held_files import hold_dir, is_named, write_new
 from cadless.item_key import helpers_called, is_toolchain, toolchain_identity
@@ -1154,9 +1154,7 @@ def _run_child(
         if check is None:
             cmd.append("")
         cmd.append(json.dumps(list(kinds)))
-    # One byte past the cap, so that a file cut at the limit is told from one
-    # that fits it exactly.
-    file_bytes = None if config is None else config.worker_file_max_bytes + 1
+    file_bytes = None if config is None else file_size_limit(config.worker_file_max_bytes)
     preexec = _limit_resources(cpu, file_bytes) if os.name == "posix" else None
     timeout = wall
     if _HOLDS:
