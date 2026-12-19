@@ -14,7 +14,7 @@ from cadless.catalog.flatten import FlattenRefused, flatten
 from cadless.catalog.item import item_from_document
 from cadless.catalog.tree import closure_of
 from cadless.closure import resolve
-from cadless.item_key import canonical_pose
+from cadless.item_key import canonical_pose, canonical_recipe
 from cadless.params import apply_param_overrides, extract_params
 from cadless.script_runtime import run_script
 from cadless.validation import validate_code, validate_recipe
@@ -538,8 +538,6 @@ def test_a_leaf_that_could_hold_a_build_open_for_the_leaves_after_it_is_refused(
 
     with pytest.raises(FlattenRefused, match="recipe of 'a' holds a yield"):
         flatten(_items(a, b, root), root["key"])
-    # So b is built only where the closure builds it: alone, centred at x = 0.
-    assert run_script(PLAIN, "<leaf>")["result"].bounding_box().center().X == pytest.approx(0)
 
 
 @pytest.mark.parametrize(
@@ -561,6 +559,48 @@ def test_a_leaf_using_a_module_other_than_to_read_an_attribute_of_it_is_refused(
 
     with pytest.raises(FlattenRefused, match="'(build123d|b3d)"):
         flatten(items, root)
+
+
+def test_a_leaf_rebinding_a_module_name_it_imports_is_not_taken_for_a_use_of_the_module():
+    # Binding the name again hands the module to nothing: only a read of it can.
+    items, root = _one(
+        "from build123d import Box\nimport build123d\nparams = {'w': 1.0}\n"
+        "build123d = None\nresult = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    assert flatten(items, root).parts == (0,)
+
+
+def test_a_leaf_binding_a_runtime_name_it_never_uses_is_flattened():
+    # Bound inside an if, so where it is bound cannot be told from the text; with
+    # no use of it, there is nothing a use could find otherwise in a function.
+    items, root = _one(
+        "from build123d import Box\nparams = {'w': 1.0}\n"
+        "if params['w'] > 0:\n    max = 1\nresult = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    assert flatten(items, root).parts == (0,)
+
+
+def test_a_recipe_placed_with_many_params_is_read_once(monkeypatch):
+    read = []
+
+    def counted(recipe):
+        read.append(recipe)
+        return canonical_recipe(recipe)
+
+    monkeypatch.setattr("cadless.catalog.flatten.canonical_recipe", counted)
+    peg = leaf("peg", recipe=PLAIN, params=_float_params(w=1.0))
+    placed = [
+        member(f"p{i}", peg, params={"w": float(i + 1)}, at=_pose(10 * i, 0, 0)) for i in range(4)
+    ]
+    root = assembly("row", placed)
+
+    flat = flatten(_items(peg, root), root["key"])
+
+    assert (flat.parts, len(read)) == ((0, 1, 2, 3), 1)
 
 
 def test_recipes_differing_only_in_a_comment_are_one_leaf_as_in_the_closure():

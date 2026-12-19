@@ -71,7 +71,7 @@ import functools
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from cadless.assembly_guide import motion_payload
@@ -171,7 +171,7 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
         item = items[root]
         if isinstance(item.body, SolidBody):
             return _solid(item)
-        resolved = resolve(closure, root, _identity)
+        resolved = resolve(closure, root, _identity())
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
     leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
@@ -188,13 +188,23 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     )
 
 
-def _identity(recipe: str, params: Mapping[str, object], types: Mapping[str, str]):
-    # What tells two leaves apart for the closure: a recipe as a leaf key reads
-    # it, and its typed params. So two recipes that differ only in a comment are
-    # one leaf, as they are to the closure. Not a leaf key, which needs a
-    # toolchain to name, and nothing here stores or builds.
-    text = canonical_recipe(recipe)
-    return hashlib.sha256(text + b"\0" + canonical_params(params, types)).hexdigest(), ""
+def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
+    """What tells two leaves apart for the closure, for one call of :func:`flatten`.
+
+    A recipe as a leaf key reads it, and its typed params: so two recipes that
+    differ only in a comment are one leaf, as they are to the closure. Not a leaf
+    key, which needs a toolchain to name, and nothing here stores or builds. Each
+    recipe is read once, however many params it is placed with.
+    """
+    canonical: dict[str, bytes] = {}
+
+    def identity(recipe: str, params: Mapping[str, object], types: Mapping[str, str]):
+        text = canonical.get(recipe)
+        if text is None:
+            text = canonical[recipe] = canonical_recipe(recipe)
+        return hashlib.sha256(text + b"\0" + canonical_params(params, types)).hexdigest(), ""
+
+    return identity
 
 
 def _solid(item: ItemV2) -> Flattened:
@@ -761,7 +771,12 @@ def _changes_an_import(body: list[ast.stmt]) -> str | None:
     would take everything reached through it past this check.
 
     By name, so not complete: a value reached through an attribute of an import
-    and kept under a name of the recipe's own is not followed. What stands behind
+    and kept under a name of the recipe's own is not followed. Nor are scopes, so
+    it also refuses some recipes that change nothing: a name an ``import`` binds
+    to a module is taken for that module wherever it is used, even as a
+    function's own parameter or once a later import binds it again --
+    ``import math`` with ``def f(math): return math + 1``, or ``import copy`` with
+    ``from copy import copy``. What stands behind
     it is the runtime's own check, which refuses a script that changed a class
     build123d hands it, or a table such a class holds.
     """
@@ -792,7 +807,8 @@ def _changes_an_import(body: list[ast.stmt]) -> str | None:
                 return f"writes into {root.id!r}, which it imports"
         if isinstance(node, ast.Name) and node.id in modules and isinstance(node.ctx, ast.Load):
             parent = parents.get(node)
-            if not (isinstance(parent, ast.Attribute) and parent.value is node):
+            # A name under an attribute is always the value it is read from.
+            if not isinstance(parent, ast.Attribute):
                 return f"uses the module {node.id!r} other than to read an attribute of it"
         mutable = None
         if isinstance(node, ast.Name) and isinstance(_value(node, imported), _MUTABLE):
