@@ -50,22 +50,17 @@ _ARRAY_BUFFER, _ELEMENT_ARRAY_BUFFER = 34962, 34963
 _GLB_OVERHEAD = 1024
 #: Bytes a merged vertex takes, with its normal and without, and an index.
 _WITH_NORMAL, _BARE, _INDEX = 24, 12, 4
-#: The most uses of a mesh one file's nodes may draw. A coarse mesh is one
-#: shape's, a handful of nodes; a file drawing more is no mesh the store wrote,
-#: and each use is a copy of the mesh's triangles in a merge.
-MOST_DRAWN = 4096
-#: The most nodes a file may hold, each walked whether it draws or not. A
-#: coarse mesh is one shape's handful; past this a file is no mesh the store
-#: wrote, and walking it would cost as much as one far larger drawing.
+#: The most nodes a file may hold, and the most its node lists may name
+#: altogether. A coarse mesh is one shape's handful; past this a file is no
+#: mesh the store wrote. Only nodes a list names are walked, each once, so this
+#: also bounds the walk and the uses of a mesh it draws.
 MOST_NODES = 4096
 #: The most primitives a file may draw over all its uses of its meshes. The
 #: kernel's writer gives each face of a shape a primitive, and a coarse mesh is
 #: drawn once, so a stored leaf's coarsest mesh holds as many as the shape has
-#: faces. Measured 2026-12-18: the bundled catalog's 160 baked meshes draw at
-#: most 78 (a spur gear), and a 550-cell honeycomb wall, built as the largest
-#: kind of part the catalogs hold, draws 3262 in one use. This is five times
-#: that wall, so real parts pass with room; a file past it is no mesh the
-#: store wrote, and walking it would cost every scene that boxes it.
+#: faces. Set well past the faces of the largest kind of part the catalogs
+#: hold, which a test draws whole, so real parts pass with room; a file past it
+#: is no mesh the store wrote, and walking it would cost every scene that boxes it.
 MOST_PRIMITIVE_USES = 16384
 #: Largest magnitude a number in a file is read as: far past any length a build
 #: places, and small enough that no product of two overflows a double.
@@ -173,10 +168,14 @@ def bounds(data: bytes) -> Box | None:
         # placing each one's box on its own would cost a matrix product a face.
         (x0, y0, z0), (x1, y1, z1) = np.min(lows, axis=0), np.max(highs, axis=0)
         box = np.array([[x, y, z, 1.0] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)])
-        corners.append((_FROM_GLTF @ world @ box.T).T[:, :3])
+        with np.errstate(over="ignore", invalid="ignore"):  # refused below, not warned of
+            corners.append((_FROM_GLTF @ world @ box.T).T[:, :3])
     if not corners:
         return None
     every = np.vstack(corners)
+    # Each number read is bounded, but not their product down a chain of nodes.
+    if not np.isfinite(every).all():
+        raise ValueError("a glTF's placed bounds are not finite numbers")
     return _as_box(every.min(axis=0), every.max(axis=0))
 
 
@@ -352,10 +351,9 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
     A node met twice -- a cycle, or a node shared, which glTF forbids -- is
     refused, so a file cannot hold the walk. So, before anything is walked, is
     a file of more than :data:`MOST_NODES` nodes; as each list is met, lists
-    naming more than that many altogether; and as it is walked, a file drawing more than
-    :data:`MOST_DRAWN` uses, or more than :data:`MOST_PRIMITIVE_USES`
-    primitives over all of them, since each use of a mesh is each of its
-    primitives again.
+    naming more than that many altogether; and as it is walked, a file drawing
+    more than :data:`MOST_PRIMITIVE_USES` primitives over all its uses of its
+    meshes, since each use of a mesh is each of its primitives again.
     """
     nodes, meshes, scenes = (_list(document, name) for name in ("nodes", "meshes", "scenes"))
     if len(nodes) > MOST_NODES:
@@ -374,8 +372,6 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
         seen.add(at)
         world = parent @ _local(node)
         if "mesh" in node:
-            if len(drawn) >= MOST_DRAWN:
-                raise ValueError(f"a glTF draws more than {MOST_DRAWN} meshes")
             mesh = _item(meshes, node["mesh"], "mesh")
             uses += len(_list(mesh, "primitives"))
             if uses > MOST_PRIMITIVE_USES:
