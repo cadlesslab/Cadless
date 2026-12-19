@@ -25,12 +25,13 @@ Both the slicer and the socket are blocking, so each runs off the event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import tempfile
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -105,6 +106,30 @@ router = APIRouter(
 
 #: The sliced file's name inside the version's artifact directory.
 GCODE_NAME = "print.gcode"
+
+
+def plate_job_name(plate: int, plates: int) -> str:
+    """The name of plate ``plate``'s job in a print of ``plates`` plates.
+
+    The count is in every name, so a set short of a plate -- a process stopped
+    while moving them into place -- is seen to be short rather than read as a
+    print of fewer plates.
+    """
+    return f"print-plate-{plate}-of-{plates}.gcode"
+
+
+def job_names() -> tuple[str, ...]:
+    """Every name a sliced job may take in a version's directory: the one job of a
+    print on one plate, then each plate's of a print on several."""
+    return (
+        GCODE_NAME,
+        *(
+            plate_job_name(plate, plates)
+            for plates in range(2, print_plate.MOST_PLATES + 1)
+            for plate in range(1, plates + 1)
+        ),
+    )
+
 
 #: The way forward for a model in parts whose files cannot be printed: building
 #: it writes a file for every part, where re-running one in parts is refused.
@@ -214,8 +239,46 @@ def _not_one_file_per_part(
     return None
 
 
-def _gcode_for(pieces: list[str], saved: dict | None = None) -> str:
-    """The sliced job for these parts, or a 409 saying what is wrong with it.
+def _jobs(directory: str) -> list[str]:
+    """The paths of the job a version's directory holds, one per plate, or a 409.
+
+    One job, or one complete set of plate jobs, and nothing else: a set short of
+    a plate, or a job of each kind, is not one print, and handing over any of it
+    could print part of a kit as though it were the kit.
+    """
+    one = os.path.exists(os.path.join(directory, GCODE_NAME))
+    sets = [
+        plates
+        for plates in range(2, print_plate.MOST_PLATES + 1)
+        if any(
+            os.path.exists(os.path.join(directory, plate_job_name(plate, plates)))
+            for plate in range(1, plates + 1)
+        )
+    ]
+    if not one and not sets:
+        raise HTTPException(status_code=409, detail="This version has not been sliced yet.")
+    if one and not sets:
+        return [os.path.join(directory, GCODE_NAME)]
+    if not one and len(sets) == 1:
+        paths = [os.path.join(directory, plate_job_name(k, sets[0])) for k in range(1, sets[0] + 1)]
+        if all(os.path.exists(path) for path in paths):
+            return paths
+    raise HTTPException(
+        status_code=409,
+        detail="This version's sliced plates are not one complete print. Slice it again.",
+    )
+
+
+def _gcode_for(
+    pieces: list[str], saved: dict | None = None, plate: int | None = None
+) -> tuple[str, str]:
+    """The sliced job for these parts, and what names its plate, or a 409 saying
+    what is wrong with it.
+
+    A print on one plate is its one job, asked for with no plate or plate 1,
+    and named by nothing. A print on several is asked for a plate at a time, and
+    each plate's job is named "plate k of n"; asking for none is a 409 saying
+    how many there are, and asking past them a 404.
 
     Newer than every part, not merely present. A failed re-slice discards its
     part-file and leaves the last good job under this name, and a rerun rewrites
@@ -231,9 +294,23 @@ def _gcode_for(pieces: list[str], saved: dict | None = None) -> str:
     a sequence the product actively invites. Without this check that sends the
     job cut for the old bed, whose moves run off the new one.
     """
-    path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
-    if not os.path.exists(path):
-        raise HTTPException(status_code=409, detail="This version has not been sliced yet.")
+    jobs = _jobs(os.path.dirname(pieces[0]))
+    plates = len(jobs)
+    if plates > 1 and plate is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This model prints as {plates} plates, each a job of its own: "
+                f"ask for one of plates 1 to {plates}."
+            ),
+        )
+    if plate is not None and plate > plates:
+        has = "one plate" if plates == 1 else f"{plates} plates"
+        raise HTTPException(
+            status_code=404, detail=f"This job has {has}, so there is no plate {plate}."
+        )
+    path = jobs[(plate or 1) - 1]
+    named = f"plate {plate} of {plates}" if plates > 1 else ""
     was = slicing.sliced_under(path)
     # An empty fingerprint is a job from a build that did not write one. Refusing
     # those would make an upgrade re-slice everything for a mismatch there is no
@@ -248,7 +325,7 @@ def _gcode_for(pieces: list[str], saved: dict | None = None) -> str:
             status_code=409,
             detail="This model has changed since it was sliced. Slice it again.",
         )
-    return path
+    return path, named
 
 
 @router.get("/filament", dependencies=[Depends(require_mode(printing.MODE_AUTO))])
@@ -404,7 +481,7 @@ async def slice_version(
     out_path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
     profile = printer_profile.profile_from_settings(saved)
     if len(pieces) > 1:
-        return await _slice_plate(request, pieces, version, volume, profile, out_path, scale_to_fit)
+        return await _slice_plate(request, pieces, version, volume, profile, scale_to_fit)
 
     fit_to = None
     rotate = 0.0
@@ -505,24 +582,84 @@ def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
     return part_labels(count, names)
 
 
+def _clear_jobs(directory: str, keep: str) -> None:
+    """Remove every job in ``directory`` but ``keep``, each with its fingerprint."""
+    for name in job_names():
+        if name == keep:
+            continue
+        for path in (name, name + slicing.PROFILE_SUFFIX):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(directory, path))
+
+
+Sliced = tuple[int, list[tuple[list[int], slicing.SliceOutcome]]]
+
+
 def _plate_then_slice(
     pieces: list[str],
     names: list[str],
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
-    out_path: str,
-) -> str | slicing.SliceOutcome:
-    """Build the plate and slice it, or return why the parts cannot share one.
+) -> str | Sliced:
+    """Lay the parts out, slice each plate, and put the jobs in place; or return
+    why the parts cannot be printed.
 
-    The plate is only the slicer's input, so it lives for this call alone and
-    nothing beside the version's files has to know about it.
+    Returns how many plates the parts take and, for each plate sliced, its
+    parts and what the slicer made of it. Slicing stops at the first plate the
+    slicer refuses.
+
+    The plates are only the slicer's input, so they live for this call alone,
+    in a scratch directory beside the parts. On one plate the job is written
+    where it always was. On several, each plate is sliced into the scratch
+    directory and the jobs are moved into place only once every plate has
+    sliced, so a print is replaced whole or not at all: a refused plate leaves
+    the earlier job as it was. Once a print is in place, the job of the other
+    kind goes, so the directory never holds two prints.
     """
-    with tempfile.TemporaryDirectory(prefix="cadless-plate-") as scratch:
-        plate = os.path.join(scratch, "plate.3mf")
-        refusal = print_plate.make_plate(pieces, names, volume, plate)
-        if refusal is not None:
-            return refusal
-        return slicing.slice_mesh(plate, out_path, profile=profile, arrange=False)
+    directory = os.path.dirname(pieces[0])
+    with tempfile.TemporaryDirectory(prefix=".cadless-plate-", dir=directory) as scratch:
+
+        def plate_path(number: int) -> str:
+            return os.path.join(scratch, f"plate-{number}.3mf")
+
+        made = print_plate.make_plates(pieces, names, volume, plate_path)
+        if isinstance(made, str):
+            return made
+        if len(made) == 1:
+            outcome = slicing.slice_mesh(
+                plate_path(1), os.path.join(directory, GCODE_NAME), profile=profile, arrange=False
+            )
+            if outcome.ok:
+                _clear_jobs(directory, keep=GCODE_NAME)
+            return 1, [(made[0], outcome)]
+        sliced: list[tuple[list[int], slicing.SliceOutcome]] = []
+        for number, parts in enumerate(made, start=1):
+            outcome = slicing.slice_mesh(
+                plate_path(number),
+                os.path.join(scratch, f"plate-{number}.gcode"),
+                profile=profile,
+                arrange=False,
+            )
+            sliced.append((parts, outcome))
+            if not outcome.ok:
+                return len(made), sliced
+        _clear_jobs(directory, keep="")
+        try:
+            for number in range(1, len(made) + 1):
+                job = os.path.join(directory, plate_job_name(number, len(made)))
+                done = os.path.join(scratch, f"plate-{number}.gcode")
+                # The fingerprint first: a job without one is read as one an
+                # older build left, and taken whatever printer it was cut for.
+                if os.path.exists(done + slicing.PROFILE_SUFFIX):
+                    os.replace(done + slicing.PROFILE_SUFFIX, job + slicing.PROFILE_SUFFIX)
+                os.replace(done, job)
+        except OSError:
+            _clear_jobs(directory, keep="")
+            failed = slicing.SliceOutcome(
+                False, "The sliced plates could not be put in place. Slice it again."
+            )
+            return len(made), [(parts, failed) for parts in made]
+        return len(made), sliced
 
 
 async def _slice_plate(
@@ -531,16 +668,21 @@ async def _slice_plate(
     version: ScriptVersion | None,
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
-    out_path: str,
     scale_to_fit: bool,
 ) -> dict:
-    """Slice a version built in parts as one plate holding one of each.
+    """Slice a version built in parts as plates holding one of each part between them.
 
     The fit is asked of each part against the bed rather than of the assembled
     box, which a model built in parts can overrun. Nothing is scaled or
-    turned as a whole: parts are made to fit each other, so shrinking one plate
+    turned as a whole: parts are made to fit each other, so shrinking a plate
     of them would print a set that no longer goes together, and no scale is ever
     offered for one.
+
+    Parts that share one plate answer exactly as a one-piece model does. Parts
+    that take several answer with the same fields and ``plates`` beside them:
+    each plate's number, the names of its parts, and what slicing it said. The
+    top-level ``stats`` stay empty then, since no one job's figures are the
+    print's.
     """
     if scale_to_fit:
         raise HTTPException(
@@ -549,9 +691,7 @@ async def _slice_plate(
         )
     names = _part_names(version, len(pieces))
     async with request.app.state.slice_gate:
-        result = await asyncio.to_thread(
-            _plate_then_slice, pieces, names, volume, profile, out_path
-        )
+        result = await asyncio.to_thread(_plate_then_slice, pieces, names, volume, profile)
     if isinstance(result, str):
         return {
             "ok": False,
@@ -560,13 +700,44 @@ async def _slice_plate(
             "stats": {},
             "scale_offer": None,
         }
+    count, sliced = result
+    if count == 1:
+        [(_, outcome)] = sliced
+        return {
+            "ok": outcome.ok,
+            "detail": outcome.detail,
+            "slicer_missing": outcome.missing,
+            "stats": outcome.stats,
+            "warning": outcome.warning,
+            "scaled": False,
+        }
+    failed = next(((number, o) for number, (_, o) in enumerate(sliced, start=1) if not o.ok), None)
+    if failed is None:
+        detail = f"The parts are laid out on {count} plates, each a print of its own."
+    else:
+        number, outcome = failed
+        detail = f"Plate {number} of {count} was not sliced, so no plate was kept: {outcome.detail}"
+    warnings = [
+        f"Plate {number}: {o.warning}" for number, (_, o) in enumerate(sliced, start=1) if o.warning
+    ]
     return {
-        "ok": result.ok,
-        "detail": result.detail,
-        "slicer_missing": result.missing,
-        "stats": result.stats,
-        "warning": result.warning,
+        "ok": failed is None,
+        "detail": detail,
+        "slicer_missing": failed is not None and failed[1].missing,
+        "stats": {},
+        "warning": " ".join(warnings),
         "scaled": False,
+        "plates": [
+            {
+                "plate": number,
+                "parts": [names[i] for i in parts],
+                "ok": o.ok,
+                "detail": o.detail,
+                "stats": o.stats,
+                "warning": o.warning,
+            }
+            for number, (parts, o) in enumerate(sliced, start=1)
+        ],
     }
 
 
@@ -574,8 +745,13 @@ async def _slice_plate(
     "/versions/{version_id}/send",
     dependencies=[Depends(require_mode(printing.MODE_AUTO))],
 )
-async def send_version(version_id: int, store: ScopedStore = Depends(get_store)) -> dict:
-    """Put the already-sliced job on the printer.
+async def send_version(
+    version_id: int,
+    plate: int | None = Query(default=None, ge=1),
+    store: ScopedStore = Depends(get_store),
+) -> dict:
+    """Put the already-sliced job on the printer: of a print on several plates,
+    the plate asked for.
 
     Refuses to slice implicitly. Reaching here without a sliced file means the
     confirmation step was skipped, and quietly slicing would send a print nobody
@@ -596,11 +772,10 @@ async def send_version(version_id: int, store: ScopedStore = Depends(get_store))
         )
 
     pieces = await _print_pieces(store, version_id)
-    gcode_path = _gcode_for(pieces, await asyncio.to_thread(user_settings.load))
+    gcode_path, named = _gcode_for(pieces, await asyncio.to_thread(user_settings.load), plate)
 
-    outcome = await asyncio.to_thread(
-        printing.send_gcode, address, gcode_path, name=f"cadless-{version_id}"
-    )
+    name = f"cadless-{version_id}" + (f"-plate-{plate}" if named else "")
+    outcome = await asyncio.to_thread(printing.send_gcode, address, gcode_path, name=name)
     return {
         "ok": outcome.ok,
         "detail": outcome.detail,
@@ -613,8 +788,13 @@ async def send_version(version_id: int, store: ScopedStore = Depends(get_store))
     "/versions/{version_id}/gcode",
     dependencies=[Depends(require_mode(printing.MODE_AUTO, printing.MODE_DOWNLOAD))],
 )
-async def download_gcode(version_id: int, store: ScopedStore = Depends(get_store)) -> FileResponse:
-    """Hand back the sliced job as a file.
+async def download_gcode(
+    version_id: int,
+    plate: int | None = Query(default=None, ge=1),
+    store: ScopedStore = Depends(get_store),
+) -> FileResponse:
+    """Hand back the sliced job as a file: of a print on several plates, the
+    plate asked for.
 
     The half of printing that works from anywhere. A deployment in a datacentre
     has no route to a printer on somebody's own network and no honest way to get
@@ -627,10 +807,10 @@ async def download_gcode(version_id: int, store: ScopedStore = Depends(get_store
     """
     pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
+    path, named = _gcode_for(pieces, saved, plate)
+    which = f"_{named.replace(' ', '_')}" if named else ""
     return FileResponse(
-        _gcode_for(pieces, saved),
-        media_type="text/x.gcode",
-        filename=f"model_{version_id}.gcode",
+        path, media_type="text/x.gcode", filename=f"model_{version_id}{which}.gcode"
     )
 
 

@@ -1301,14 +1301,25 @@ class TestAModelInParts:
 
     def test_it_is_laid_out_on_the_saved_bed(self, client, version_in_two_pieces, monkeypatch):
         """Both parts fit the default bed side by side and the saved one only in
-        two rows, which overrun it."""
+        two rows, which overrun it: one plate each."""
         user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
-        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
 
         body = client.post(f"/printing/versions/{version_in_two_pieces}/slice").json()
 
-        assert body["ok"] is False
-        assert "100 x 100 mm" in body["detail"]
+        assert body["ok"] is True
+        assert [plate["parts"] for plate in body["plates"]] == [["base"], ["lid"]]
+
+    def test_a_print_on_one_plate_answers_as_it_always_did(
+        self, client, version_in_two_pieces, monkeypatch
+    ):
+        """Policy lock: a caller reading one plate's answer -- the platform's print
+        panel among them -- sees no field it did not see before."""
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+
+        body = client.post(f"/printing/versions/{version_in_two_pieces}/slice").json()
+
+        assert set(body) == {"ok", "detail", "slicer_missing", "stats", "warning", "scaled"}
 
     def _sliced_then_one_part_changed(self, client, store, version_id, monkeypatch):
         monkeypatch.setattr(slicing, "slice_mesh", _slices())
@@ -1341,6 +1352,136 @@ class TestAModelInParts:
         assert response.status_code == 409
         assert "changed since it was sliced" in response.json()["detail"]
         assert sent == []
+
+
+def _plate_jobs(store, version_id) -> list[str]:
+    folder = _pieces(store, version_id)[0].parent
+    return sorted(p.name for p in folder.iterdir() if p.name.startswith("print"))
+
+
+class TestAKitOnSeveralPlates:
+    """Parts that overflow one plate print as several, each a job of its own."""
+
+    @pytest.fixture
+    def kit(self, store):
+        """Two parts that share the default bed but not a 100 mm one."""
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        return _version_in_pieces(store, [(80, 60, 30), (50, 40, 10)], names=["base", "lid"])
+
+    @staticmethod
+    def _numbered(seen):
+        def run(mesh_path, out_path, **kwargs):
+            seen.append((Path(mesh_path).suffix, _plate_objects(mesh_path), kwargs))
+            Path(out_path).write_bytes(f"; plate {len(seen)}\n".encode())
+            return slicing.SliceOutcome(True, "", gcode_path=out_path, stats={"n": len(seen)})
+
+        return run
+
+    def test_each_plate_is_sliced_and_together_they_hold_every_part_once(
+        self, client, store, kit, monkeypatch
+    ):
+        seen = []
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered(seen))
+
+        body = client.post(f"/printing/versions/{kit}/slice").json()
+
+        assert body["ok"] is True and body["stats"] == {} and body["scaled"] is False
+        assert "2 plates" in body["detail"]
+        assert [(s, objects) for s, objects, _ in seen] == [(".3mf", ["base"]), (".3mf", ["lid"])]
+        assert all(kwargs["arrange"] is False for _, _, kwargs in seen)
+        assert [(p["plate"], p["parts"], p["stats"]) for p in body["plates"]] == [
+            (1, ["base"], {"n": 1}),
+            (2, ["lid"], {"n": 2}),
+        ]
+        assert _plate_jobs(store, kit) == ["print-plate-1-of-2.gcode", "print-plate-2-of-2.gcode"]
+
+    def test_each_plate_downloads_when_asked_for_by_number(self, client, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered([]))
+        client.post(f"/printing/versions/{kit}/slice")
+
+        second = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 2})
+        unasked = client.get(f"/printing/versions/{kit}/gcode")
+        past = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 3})
+
+        assert second.status_code == 200 and second.content == b"; plate 2\n"
+        assert "plate_2_of_2" in second.headers["content-disposition"]
+        assert unasked.status_code == 409 and "2 plates" in unasked.json()["detail"]
+        assert past.status_code == 404 and "no plate 3" in past.json()["detail"]
+
+    def test_the_plate_asked_for_is_the_one_sent(self, client, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered([]))
+        client.post(f"/printing/versions/{kit}/slice")
+        _configure()
+        sent = []
+
+        def send(_address, path, name):
+            sent.append((Path(path).read_bytes(), name))
+            return printing.PrintOutcome(True, "sent")
+
+        monkeypatch.setattr(printing, "send_gcode", send)
+
+        unasked = client.post(f"/printing/versions/{kit}/send")
+        asked = client.post(f"/printing/versions/{kit}/send", params={"plate": 1})
+
+        assert unasked.status_code == 409
+        assert asked.status_code == 200
+        assert sent == [(b"; plate 1\n", f"cadless-{kit}-plate-1")]
+
+    def test_a_plate_the_slicer_refuses_keeps_the_earlier_print(
+        self, client, store, kit, monkeypatch
+    ):
+        user_settings.save({"printer_bed_width": 210.0, "printer_bed_depth": 200.0})
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; one plate\n"))
+        client.post(f"/printing/versions/{kit}/slice")
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        calls = []
+
+        def second_refused(mesh_path, out_path, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                return slicing.SliceOutcome(False, "The slicer refused this model: no.")
+            Path(out_path).write_bytes(b"; new\n")
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", second_refused)
+
+        body = client.post(f"/printing/versions/{kit}/slice").json()
+
+        assert body["ok"] is False and body["detail"].startswith("Plate 2 of 2 was not sliced")
+        assert _plate_jobs(store, kit) == [printing_routes.GCODE_NAME]
+
+    def test_a_print_replaces_the_other_kind_whole(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice")
+        assert len(_plate_jobs(store, kit)) == 2
+
+        user_settings.save({"printer_bed_width": 210.0, "printer_bed_depth": 200.0})
+        client.post(f"/printing/versions/{kit}/slice")
+        assert _plate_jobs(store, kit) == [printing_routes.GCODE_NAME]
+
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        client.post(f"/printing/versions/{kit}/slice")
+        assert _plate_jobs(store, kit) == ["print-plate-1-of-2.gcode", "print-plate-2-of-2.gcode"]
+
+    def test_a_set_short_of_a_plate_is_not_handed_over(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice")
+        (_pieces(store, kit)[0].parent / "print-plate-2-of-2.gcode").unlink()
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert response.status_code == 409 and "Slice it again" in response.json()["detail"]
+
+    def test_a_plate_older_than_a_part_is_refused(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice")
+        folder = _pieces(store, kit)[0].parent
+        os.utime(folder / "print-plate-2-of-2.gcode", (1000, 1000))
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 2})
+
+        assert response.status_code == 409
+        assert "changed since it was sliced" in response.json()["detail"]
 
 
 def _cut_before(store, version_id) -> None:

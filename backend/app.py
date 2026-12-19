@@ -44,11 +44,16 @@ def _files_a_version_keeps_without_a_row() -> tuple[str, ...]:
     this.
     """
     try:
-        from backend.routers.printing import GCODE_NAME
-        from cadless.slicing import PART_SUFFIX
+        from backend.routers.printing import GCODE_NAME, job_names
+        from cadless.slicing import PART_SUFFIX, PROFILE_SUFFIX
     except ImportError:
         return ()
-    return (GCODE_NAME, GCODE_NAME + PART_SUFFIX)
+    # Each job with the fingerprint written beside it; only the one-plate job is
+    # sliced in place, so only it can leave a part-file there.
+    return (
+        GCODE_NAME + PART_SUFFIX,
+        *(name + suffix for name in job_names() for suffix in ("", PROFILE_SUFFIX)),
+    )
 
 
 async def _settle_interrupted(store: Store, *, before: str) -> None:
