@@ -17,8 +17,10 @@ kernel and does not pay for one.
 
 from __future__ import annotations
 
+import logging
 import math
 import numbers
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
@@ -28,12 +30,15 @@ from cadless.assembly_motion import HEADING_EPSILON, SAME_HEADING_TOLERANCE, req
 from cadless.assembly_motion import MOTION_FILE as MOTION_FILE  # where callers have always found it
 from cadless.catalog.thumbnail import (
     DEFAULT_SIZE,
+    DrawingTooLarge,
     drawing_deadline,
     hold_drawn,
     isometric_basis,
     projected_window,
     render_bytes,
 )
+
+logger = logging.getLogger(__name__)
 
 #: At or above this many parts, the guide is drawn a step at a time rather than
 #: as one exploded view.
@@ -115,7 +120,9 @@ def motion_payload(
     is played by, by a viewer that predates it and by any viewer when nothing was
     measured: per part index, ``stretch`` counts how many of those fractions the
     part goes out once every part is apart, so pieces leaving the same way do not
-    stop at the same place.
+    stop at the same place. Beside a travel the fraction is the usual one; without
+    one it is cut so the furthest part goes no more than ``MAX_SPREAD`` of the
+    model, and never below ``MIN_EXPLODE_FRACTION``.
 
     ``steps`` and ``subassemblies`` group what the parts do, for a build whose
     author knows more than one order can say: ``steps`` cuts the order into runs
@@ -145,7 +152,7 @@ def motion_payload(
     payload = {
         "order": [int(index) for index in order],
         "releases": headings,
-        "stretch": [_stretch(index, order, headings) for index in range(len(order))],
+        "stretch": _stretches(order, headings),
         "explode_fraction": EXPLODE_FRACTION,
     }
     if part_meshes is not None and sorted(order) == list(range(len(part_meshes))):
@@ -155,6 +162,12 @@ def motion_payload(
         if np.isfinite(size) and size > 0:
             travels = _travels(part_meshes, order, headings)
             payload["travel"] = [travel / size for travel in travels]
+    if "travel" not in payload and payload["stretch"]:
+        # Played by the spacing alone, the furthest part goes its count of them:
+        # cut, as a measured travel's spacing is, so a long chain stays in frame.
+        payload["explode_fraction"] = max(
+            MIN_EXPLODE_FRACTION, min(EXPLODE_FRACTION, MAX_SPREAD / max(payload["stretch"]))
+        )
     if steps is None and subassemblies is None:
         return payload
     if steps is not None:
@@ -334,7 +347,15 @@ def guide_frames(
     frame rather than with all of them. ``most_seconds`` bounds the CPU time
     spent working out how far each part travels and fitting and painting the
     frames, all on one clock started before any of it, and past it the same is
-    raised part-way.
+    raised part-way. A guide drawn a step at a time stops its step frames early
+    only where they cannot fit: each holds every triangle of the one before it,
+    so the frames left cost at least as many times the cheapest frame painted,
+    and only that bound past the time left stops them; otherwise the clock ends
+    them. Stopped either way with time left, it draws the exploded view -- the
+    whole model, as the last step frame is -- instead, on the same clock, and
+    that is the guide's one frame, which is logged. So a guide of many parts
+    shows the parts apart rather than nothing, and step frames that fit are never
+    cut short for it.
     """
     count = len(part_meshes)
     if count < 2 or sorted(order) != list(range(count)):
@@ -344,10 +365,50 @@ def guide_frames(
         # a false exploded view. The written steps still stand on the order.
         return []
 
-    hold_drawn(sum(len(mesh) for mesh in part_meshes), most_drawn)
+    whole = sum(len(mesh) for mesh in part_meshes)
+    hold_drawn(whole, most_drawn)
+    if not np.isfinite(_largest_dimension(part_meshes)):
+        # A vertex out at infinity leaves no window to fit a frame to, and a
+        # picture of nothing would be filed as the guide's drawing.
+        return []
     deadline = drawing_deadline(most_seconds)
-    plans = _frame_plans(count, order)
     travels = _travels(part_meshes, order, releases)
+    exploded = [("exploded", list(order), set(order))]
+    if count < STEP_FRAME_MIN_PARTS:
+        return _drawn(exploded, part_meshes, releases, travels, size, deadline)
+    try:
+        return _drawn(_step_plans(order), part_meshes, releases, travels, size, deadline)
+    except DrawingTooLarge as exc:
+        if deadline is None:
+            raise
+        if time.thread_time() >= deadline:
+            raise
+        # A bound held is an expected answer, so one line and no traceback.
+        logger.warning("assembly guide: drawing the exploded view alone: %s", exc)
+        return _drawn(exploded, part_meshes, releases, travels, size, deadline)
+
+
+class _StepsPastTime(DrawingTooLarge):
+    """Step frames that cannot fit in the time left, stopped before they are begun."""
+
+
+def _drawn(
+    plans: Sequence[tuple[str, list[int], set[int]]],
+    part_meshes: Sequence[np.ndarray],
+    releases: Sequence[Sequence[float]],
+    travels: Sequence[float],
+    size: int,
+    deadline: float | None,
+) -> list[tuple[str, bytes]]:
+    """``plans`` drawn in one window, as ``(name, PNG bytes)``, on ``deadline``.
+
+    With a deadline, the clock is read after each frame but the last, and where
+    the frames left, each costing no less than the cheapest frame painted, could
+    not fit in the time left, :class:`_StepsPastTime` is raised before any of
+    them is begun. A bound from below rather than an estimate: it holds for
+    plans that each show what the one before showed and more, as step frames
+    do, and it never stops frames that would have fit.
+    """
     basis = isometric_basis()
 
     def drawings() -> Iterator[np.ndarray]:
@@ -365,26 +426,37 @@ def guide_frames(
     # that is growing, sliding a part that has not moved. Fitted per frame it
     # would also be blown up to fill the first frame it appears alone in.
     extent, centre = projected_window(drawings(), basis, deadline=deadline)
-    return [
-        (
-            name,
-            render_bytes(
-                drawing, size, basis=basis, extent=extent, centre=centre, deadline=deadline
-            ),
+    frames: list[tuple[str, bytes]] = []
+    cheapest = math.inf
+    begun = None if deadline is None else time.thread_time()
+    # Not through ``enumerate``, whose last pair would hold the frame before
+    # this one while the next is composed.
+    for (name, _, _), drawing in zip(plans, drawings(), strict=True):
+        position = len(frames)
+        painted = render_bytes(
+            drawing, size, basis=basis, extent=extent, centre=centre, deadline=deadline
         )
-        for (name, _, _), drawing in zip(plans, drawings(), strict=True)
-    ]
+        # Let go before the next is composed, so no more than one is ever held.
+        del drawing
+        frames.append((name, painted))
+        if deadline is None or begun is None or position + 1 == len(plans):
+            continue
+        now = time.thread_time()
+        cheapest = min(cheapest, now - begun)
+        begun = now
+        left = len(plans) - position - 1
+        if left * cheapest > deadline - now:
+            raise _StepsPastTime(f"{left} frames left cannot fit in its time")
+    return frames
 
 
-def _frame_plans(count: int, order: Sequence[int]) -> list[tuple[str, list[int], set[int]]]:
-    """Each frame's name, the parts it shows, and which of those are moved."""
-    if count < STEP_FRAME_MIN_PARTS:
-        return [("exploded", list(order), set(order))]
+def _step_plans(order: Sequence[int]) -> list[tuple[str, list[int], set[int]]]:
+    """Each step frame's name, the parts it shows, and which of those are moved."""
     # A step shows what is already together plus the one part going on next, so
     # a reader sees the joint being made rather than the finished object.
     return [
         (f"step{position + 1}", list(order[: position + 1]), {order[position]})
-        for position in range(count)
+        for position in range(len(order))
     ]
 
 
@@ -578,20 +650,55 @@ def _across(heading: np.ndarray) -> np.ndarray:
     return np.stack([first, np.cross(heading, first)])
 
 
-def _stretch(index: int, order: Sequence[int], releases: Sequence[Sequence[float]]) -> int:
-    """How many spacings a part goes out with every part apart, for a file
-    played without a measured travel; see :func:`motion_payload`."""
-    if index not in order or index >= len(releases) or not _is_heading(releases[index]):
-        return 1
-    heading = _unit(releases[index])
-    placed_before = list(order)[: list(order).index(index)]
-    return 1 + sum(
-        1
-        for other in placed_before
-        if other < len(releases)
-        and _is_heading(releases[other])
-        and float(np.dot(_unit(releases[other]), heading)) >= 1 - SAME_HEADING_TOLERANCE
-    )
+#: How many places in the order are compared at once when counting spacings:
+#: a block of this many rows against the whole order bounds what the count
+#: holds to this many times the part count, whatever the count.
+_STRETCH_ROWS = 256
+
+
+def _stretches(order: Sequence[int], releases: Sequence[Sequence[float]]) -> list[int]:
+    """How many spacings each part goes out with every part apart, per part
+    index, for a file played without a measured travel; see :func:`motion_payload`.
+
+    One more than the parts placed before it that leave along its heading, for a
+    part with a heading the order names; one for any other. Counted for a block
+    of rows at a time against the whole order with array arithmetic rather than
+    part by part: walked pair by pair in Python the count grew with the square
+    of the parts, in the process serving everyone.
+    """
+    count = len(order)
+    placed = [int(index) for index in order]
+    stretch = [1] * count
+    if not placed:
+        return stretch
+    named = [0 <= index < len(releases) and _is_heading(releases[index]) for index in placed]
+    units = np.zeros((len(placed), 3))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for position, index in enumerate(placed):
+            if named[position]:
+                units[position] = _unit(releases[index])
+    leaving = np.asarray(named)
+    # Where each part first comes in the order: as with ``list.index``, a part
+    # named twice is placed where it first goes on.
+    first: dict[int, int] = {}
+    for position, index in enumerate(placed):
+        first.setdefault(index, position)
+    rows = [(index, position) for index, position in first.items() if 0 <= index < count]
+    for start in range(0, len(rows), _STRETCH_ROWS):
+        block = rows[start : start + _STRETCH_ROWS]
+        positions = np.array([position for _, position in block])
+        mine = units[positions]
+        with np.errstate(invalid="ignore"):
+            # Summed by hand rather than as a matrix product, so the answer does
+            # not turn on the linear algebra library or the block's size.
+            dots = sum(mine[:, axis, None] * units[None, :, axis] for axis in range(3))
+            same = dots >= 1 - SAME_HEADING_TOLERANCE
+        before = np.arange(len(placed))[None, :] < positions[:, None]
+        counts = (same & before & leaving[None, :]).sum(axis=1)
+        for (index, position), many in zip(block, counts, strict=True):
+            if leaving[position]:
+                stretch[index] = 1 + int(many)
+    return stretch
 
 
 def _offset(

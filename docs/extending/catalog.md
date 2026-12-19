@@ -251,9 +251,8 @@ given. An imported item keeps no motion of its package's: the package's file is
 checked before anything is built and then dropped, and the item plays the motion
 its rebuild measured, a part at a time, or none where that rebuild established
 no order. The motion is measured in the API process from what the package's
-code built, so a step of more than 64 parts keeps no motion, and one whose part
-meshes hold more than a 200,000-triangle binary STL between them keeps its
-motion without `travel`.
+code built, so a step whose part meshes hold more than a 200,000-triangle
+binary STL between them keeps its motion without `travel`.
 
 The file is one JSON object. A part is named by its ordinal, the number of its
 `glb` file in the step (`glb` is 0, `glb:1` is 1, …). Every list indexed by part
