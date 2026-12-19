@@ -92,11 +92,35 @@ signer is removed or its key replaced. That returns the signed catalog items
 themselves to unverified previews; copies and branches already made from them
 are not recalled, and the operator retires those.
 
+- **Answered at once, finished as a job.** The route makes every refusal it can
+  without the rebuild in its request — type (415), size (413), arrival clock
+  (408), archive and digest (400), the code gate, the manifest, a taken id
+  (409) and, for a package no trusted signer signed, an engine with no build
+  worker (503) — and answers `202` with `{"id", "state": "pending"}`.
+  `GET /packages/import/{id}` reads the job: `pending`, `done` with `result` (the
+  item, as the route answered before it ran as a job), or `refused` with the
+  `status` and `detail` it would have answered, plus `retry_after` for a busy
+  one; never cached (`Cache-Control: no-store`). A refusal listed below as
+  "once a step is built" arrives this way. A job is readable only by the
+  principal that started it; with no principal resolver every caller is the
+  same principal, so the id itself, 256 random bits, is what keeps a job to
+  whoever was given it. Unknown, dropped and someone else's ids all answer
+  404, and so does every job after a restart: none outlives the process, so
+  look in the catalog for the item of an import a restart may have cut off. A
+  settled job is kept for 30 minutes. A running job keeps one of the route's
+  two admission places until it settles, so at most two run at once, and a
+  third import is refused (503, with a `Retry-After`) at admission, before its
+  body is read. A caller holds at most 8 jobs, running and settled; past that
+  its own oldest settled job is dropped for the new one, one it has already
+  read first. 256 are held in all, past which the oldest settled job of
+  anyone's is dropped the same way. A job that waits more than 1,800 s (900 s for each
+  admission place) for its turn at the import gate, or is still waiting when
+  the API shuts down, is refused (503) with nothing written; once it has its
+  turn, the budget below bounds it, and shutting down waits for it.
 - **Trusted callers only.** The route takes no credentials, and an import holds
   the import gate, an admission place and the worker's build slot for as long
   as its rebuild runs (see the budget below). Keep it reachable only by callers
-  you trust. Behind a proxy that times requests out sooner than that, run
-  imports off the request path instead of shortening them.
+  you trust.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 256 KiB, or steps whose code comes to more than 1 MiB
   together, a file counted once for every step that names it. Refused once a
@@ -117,7 +141,8 @@ are not recalled, and the operator retires those.
   (`degenerate solid (volume <= 0)`). Also a rebuilt item that would not load as
   the catalog loads it (`the rebuilt item would not load: ...`), such as one
   whose motion does not play over the parts the rebuild drew.
-- **Unavailable (503):** no `CADLESS_WORKER_URL`, or a worker whose answer was
+- **Unavailable (503):** no `CADLESS_WORKER_URL`, refused in the request
+  itself, or a worker whose answer was
   final — stopped, unreachable, a gateway answering for it — which asking again
   does not change; or a worker still busy with other builds when the step's wait
   ran out, answered with a `Retry-After`.
@@ -144,6 +169,17 @@ are not recalled, and the operator retires those.
   the package again.
 
 ## Upgrading
+
+### A package import answers with a job
+From the release that runs `POST /packages/import` as a job:
+
+- Upgrade the frontend with or before the API. The route now answers `202`
+  with a job id, read from `GET /packages/import/{id}`, where it answered `200`
+  with the item. An older frontend reads no item from that answer and says
+  "Imported ." for an import still running; the new frontend also takes the
+  older API's `200`.
+- A script that posts packages reads the job until it is `done` or `refused`
+  (see [Importing packages](#importing-packages)).
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:

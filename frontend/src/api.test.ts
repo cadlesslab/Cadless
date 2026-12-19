@@ -16,6 +16,32 @@ function mockFetch(status: number, body: unknown) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+/** A job already settled, for tests about what the import sends rather than
+ * about reading it. */
+const SETTLED_IMPORT = { id: "job-1", state: "done", result: { id: "l-bracket" } };
+
+/** Answers `fetch` with each of `answers` in turn: a status and a body, with
+ * headers if given, or an error for a request that never reached a server. */
+function answerInTurn(...answers: ([number, unknown, Record<string, string>?] | Error)[]) {
+  const fn = vi.fn();
+  for (const answer of answers) {
+    if (answer instanceof Error) {
+      fn.mockRejectedValueOnce(answer);
+      continue;
+    }
+    const [status, body, headers] = answer;
+    fn.mockResolvedValueOnce({
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: "x",
+      headers: new Headers(headers ?? {}),
+      json: async () => body,
+    });
+  }
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
 describe("REST client", () => {
   it("listProjects GETs /projects and returns parsed JSON", async () => {
     const fetchFn = mockFetch(200, [{ id: 1, name: "P" }]);
@@ -29,7 +55,7 @@ describe("REST client", () => {
     // what makes a browser ask permission before another site posts one. This
     // header looks removable — `req` supplies a default — and dropping it would
     // have the app's own import refused with a 415.
-    const fetchFn = mockFetch(200, { id: "l-bracket" });
+    const fetchFn = mockFetch(202, SETTLED_IMPORT);
     const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
 
     await api.importCatalog(file, "a".repeat(64));
@@ -44,6 +70,271 @@ describe("REST client", () => {
     // was also on the wire.
     expect(init.headers.get("content-type")).toBe("application/octet-stream");
     expect(init.body).toBe(file);
+  });
+
+  it("importCatalog reads the import's job until it is done", async () => {
+    // The route answers before the rebuild; the item arrives on a later read.
+    const fetchFn = answerInTurn(
+      [202, { id: "job/1", state: "pending" }],
+      [200, { id: "job/1", state: "pending" }],
+      [200, { id: "job/1", state: "done", result: { id: "l-bracket", name: "L" } }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    const out = await api.importCatalog(file, undefined, { pollMs: 0 });
+
+    expect(out.id).toBe("l-bracket");
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+    expect(fetchFn.mock.calls[1][0]).toMatch(/\/packages\/import\/job%2F1$/);
+  });
+
+  it("importCatalog reads past a connection or a proxy failing for now", async () => {
+    // A laptop that slept, or a proxy restarting, says nothing about the import:
+    // giving up on it there would report a failure for an import that lands.
+    const fetchFn = answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      new TypeError("Failed to fetch"),
+      [502, { detail: "Bad Gateway" }],
+      [504, { detail: "Gateway Timeout" }],
+      [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    const out = await api.importCatalog(file, undefined, { pollMs: 0 });
+
+    expect(out.id).toBe("l-bracket");
+    expect(fetchFn).toHaveBeenCalledTimes(5);
+  });
+
+  it("importCatalog waits as long as a busy answer asks before reading again", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        [503, { detail: "busy" }, { "Retry-After": "5" }],
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 10 });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect((await out).id).toBe("l-bracket");
+      expect(fetchFn).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog reads again within half a minute however long a busy answer asks", async () => {
+    // A Retry-After is the server's guess; a page that waited an hour on one
+    // would sit on an import long settled.
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        [503, { detail: "busy" }, { "Retry-After": "3600" }],
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 10 });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect((await out).id).toBe("l-bracket");
+      expect(fetchFn).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog stops reading a job the server no longer has", async () => {
+    const fetchFn = answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      [404, { detail: "There is no import by that id here." }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    await expect(api.importCatalog(file, undefined, { pollMs: 0 })).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it("importCatalog stops reading once its caller has stopped waiting", async () => {
+    const fetchFn = answerInTurn([202, { id: "job-1", state: "pending" }]);
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+    const stop = new AbortController();
+
+    const reading = api.importCatalog(file, undefined, { pollMs: 60_000, signal: stop.signal });
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    stop.abort();
+
+    await expect(reading).rejects.toBeDefined();
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("importCatalog takes a server's item answered in the request as the import", async () => {
+    // A server from before imports were jobs answers the POST with the item. Read
+    // as a job, that is one never settled — and nothing at all reaches the panel.
+    const fetchFn = answerInTurn([200, { id: "l-bracket", name: "L" }]);
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    const out = await api.importCatalog(file, undefined, { pollMs: 0 });
+
+    expect(out).toEqual({ id: "l-bracket", name: "L" });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("importCatalog throws the refusal a job settled on", async () => {
+    answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      [200, { id: "job-1", state: "refused", status: 409, detail: "Something here is l-bracket." }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    const refused = api.importCatalog(file, undefined, { pollMs: 0 });
+
+    await expect(refused).rejects.toMatchObject({
+      status: 409,
+      message: "Something here is l-bracket.",
+    });
+  });
+
+  it("importCatalog stops reading on an answer it cannot read, saying the import may still land", async () => {
+    // A proxy's HTML page under a 2xx: asking again only reads it again.
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        statusText: "x",
+        headers: new Headers(),
+        json: async () => ({ id: "job-1", state: "pending" }),
+      })
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: "x",
+        headers: new Headers(),
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      });
+    vi.stubGlobal("fetch", fetchFn);
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    const lost = await api.importCatalog(file, undefined, { pollMs: 0 }).catch((err) => err);
+    expect(lost).toBeInstanceOf(api.ImportLost);
+    expect(lost.reason).toBeInstanceOf(SyntaxError);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it("importCatalog gives up on a server gone for longer than it can keep an import", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 202,
+          statusText: "x",
+          headers: new Headers(),
+          json: async () => ({ id: "job-1", state: "pending" }),
+        })
+        .mockRejectedValue(new TypeError("Failed to fetch"));
+      vi.stubGlobal("fetch", fetchFn);
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      // Its turn, its rebuild and its keeping after: 75 minutes at most.
+      let settled = false;
+      const outcome = api
+        .importCatalog(file, undefined, { pollMs: 10 })
+        .catch((err) => err)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(70 * 60_000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+      const reads = fetchFn.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      const lost = await outcome;
+      expect(lost).toBeInstanceOf(api.ImportLost);
+      expect(lost.reason).toBeInstanceOf(TypeError);
+      expect(fetchFn).toHaveBeenCalledTimes(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog does not count time the machine was asleep as the server failing", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        new TypeError("Failed to fetch"),
+        new TypeError("Failed to fetch"),
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 10 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      // Asleep: the clock moves on and no timer runs.
+      vi.setSystemTime(Date.now() + 80 * 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect((await out).id).toBe("l-bracket");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog counts only the failing since the last read that answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: [number, unknown] = [200, { id: "job-1", state: "pending" }];
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        new TypeError("Failed to fetch"),
+        ...Array.from({ length: 80 }, () => pending),
+        new TypeError("Failed to fetch"),
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 60_000 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(90 * 60_000);
+
+      expect((await out).id).toBe("l-bracket");
+      expect(fetchFn).toHaveBeenCalledTimes(84);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog never throws an empty refusal", async () => {
+    // A detail that is empty or not a sentence reaches the panel as the status,
+    // as it does from every other route.
+    answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      [200, { id: "job-1", state: "refused", status: 422, detail: [{ msg: "x" }] }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    await expect(api.importCatalog(file, undefined, { pollMs: 0 })).rejects.toMatchObject({
+      status: 422,
+      message: "Request failed with status 422.",
+    });
   });
 
   it("fetchHeldOrigins asks for every item held from one origin at once", async () => {
@@ -600,7 +891,7 @@ describe("contributed request headers", () => {
     // server comma-joined under one name — which is a 422 rather than a
     // preference. The override has to answer to the name, not to the spelling.
     contribute({ "content-type": "application/json" });
-    const fetchFn = mockFetch(200, { id: "l-bracket" });
+    const fetchFn = mockFetch(202, SETTLED_IMPORT);
     const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
 
     await api.importCatalog(file, "a".repeat(64));

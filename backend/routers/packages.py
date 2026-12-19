@@ -24,10 +24,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 
 from backend.catalog_state import ledger_for
-from backend.deps import get_store
+from backend.deps import get_principal, get_store
+from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog.importer import (
     CatalogImportConflict,
@@ -38,6 +39,7 @@ from cadless.catalog.importer import (
     ImportResult,
     Occupation,
     StagedImport,
+    check_package,
     discard_item_dir,
     discard_set_aside,
     discard_staged,
@@ -56,6 +58,8 @@ from cadless.catalog.pack import (
     ClsPackage,
     read_cls,
 )
+from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
+from cadless.identity import Principal
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
@@ -97,6 +101,40 @@ MAX_IMPORT_BYTES = MAX_UNCOMPRESSED_BYTES
 # not imports that finish sooner.
 MAX_CONCURRENT_IMPORTS = 2
 
+# How many imports may be running as jobs at once, across every caller. A
+# running one holds an admission place, so it is `MAX_CONCURRENT_IMPORTS`, not
+# this, that bounds the packages held in memory; this is the registry's own
+# bound, kept in case that ever changes.
+MAX_IMPORT_JOBS = 64
+
+# How many imports one caller holds at once, running and settled together. A
+# caller at this bound has its own oldest settled import dropped for a new one,
+# so one caller sending import after import cannot fill the registry for
+# everybody else. A build with no principal resolver has one caller.
+MAX_IMPORT_JOBS_PER_CALLER = 8
+
+# How many imports this app holds at once, everybody's, running and settled. A
+# settled one is a few hundred bytes of answer; past this the oldest settled
+# one is dropped, one already read before one that was not.
+MAX_IMPORT_JOBS_HELD = 256
+
+# How long a settled import stays readable. Long enough for a page that lost
+# its connection while reading it — a laptop that slept — to come back to the
+# answer, and short enough that the registry empties itself without anyone
+# reading it.
+IMPORT_JOB_KEEP_SECS = 30 * 60.0
+
+# How long an import job may wait for its turn at `import_gate` before it is
+# refused as busy, with nothing written. Only the wait is cut there: once it has
+# its turn, its rebuild runs on the budget `IMPORT_BUDGET_SECS` sets, and
+# stopping it partway is exactly what `_place_read` is built to prevent. One
+# budget for each other import admitted alongside it, and one more for what
+# else takes the gate — a catalog removal, an import through `place_package` —
+# and for a rebuild running past its budget by one step's clock. Not a promise
+# that the wait ends in a turn: a gate busy for longer is answered with a busy
+# refusal, which says when to send it again.
+IMPORT_TURN_SECS = MAX_CONCURRENT_IMPORTS * IMPORT_BUDGET_SECS
+
 # How long a package waits for its turn before being turned away. A wait here
 # costs a connection and nothing else — the body has not been read yet — so it
 # is worth absorbing a short burst rather than refusing one.
@@ -131,14 +169,14 @@ PACKAGE_CONTENT_TYPES = frozenset(
 )
 
 
-@router.post("/import")
+@router.post("/import", status_code=202)
 async def import_catalog(
     request: Request,
     filename: str = "",
     expected_digest: str = "",
     store: ScopedStore = Depends(get_store),
 ) -> dict[str, Any]:
-    """Take a `.cls` someone sent, check it, and put it in the catalog.
+    """Take a `.cls` someone sent, check it, and start putting it in the catalog.
 
     No sign-in, deliberately. A package handed over directly — on a drive, over
     a chat — went through no upload gate anywhere, and that is exactly the
@@ -149,24 +187,146 @@ async def import_catalog(
     and a multipart parser is a dependency this project does not carry.
     ``expected_digest`` is what the sender says the package hashes to; it is the
     only thing that notices an edit made after whoever published it let go.
+
+    Answers with a job rather than with the item. Rebuilding every step takes
+    minutes, longer than a proxy in front of this holds a request open, and an
+    answer the edge timed out is a failure reported for an import that went on
+    to land. So everything a package can be refused for without its rebuild is
+    refused here, in this request — its type, its size, its archive and digest,
+    its code, its manifest and a taken id — and the rest runs as a job whose id
+    is the answer: ``GET /packages/import/{id}`` reads it.
     """
     _require_package_type(request.headers.get("content-type", ""))
-    async with _admitted(request):
-        # Handed over rather than closed here. This opened it, but it is not the
-        # one that finishes with it: the read runs in a worker thread, and a
-        # cancelled request reaches its own `finally` while that thread is still
-        # going — closing the file out from under a read whose failure then lands
-        # in a future nobody is waiting on. `place_package` closes it when the read is
-        # done, whether or not anyone is still listening. The other entrance
-        # passes bytes that own nothing.
-        return await place_package(
-            request,
-            store,
-            await _received(request),
-            origin=_origin(filename),
-            expected_digest=expected_digest or None,
-            closing=True,
+    jobs = import_jobs(request.app)
+    owner = store.principal.key
+    if not jobs.has_room(owner):
+        raise _too_many_jobs()
+    admissions = await _admission(request)
+    # The place is the job's once it starts, and given back when it settles:
+    # a pending import holds its package in memory, so the admission limit is
+    # what bounds those, as it bounded the imports a request used to wait on.
+    handed_over = False
+    try:
+        package = await _read(
+            await _received(request), expected_digest=expected_digest or None, closing=True
         )
+        # Held to its end like the read: the check runs in a worker thread
+        # with the package, and a cancelled request giving its place back then
+        # would let another package be read while this one is still held.
+        await to_completion(_check_now(store, package))
+        origin = _origin(filename)
+        app = request.app
+
+        async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
+            try:
+                return await _place_read(
+                    app,
+                    store,
+                    package,
+                    origin=origin,
+                    recorded=None,
+                    expected_digest=expected_digest or None,
+                    overwrite=False,
+                    turn_deadline=deadline,
+                    closing=closing,
+                )
+            finally:
+                admissions.release()
+
+        try:
+            job_id = jobs.start(owner, work)
+        except JobsFull:
+            raise _too_many_jobs() from None
+        handed_over = True
+    finally:
+        if not handed_over:
+            admissions.release()
+    return {"id": job_id, "state": "pending"}
+
+
+@router.get("/import/{job_id}")
+async def import_job(
+    request: Request,
+    response: Response,
+    job_id: str,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    """What an import started by ``POST /packages/import`` has come to.
+
+    ``state`` is ``pending``; ``done``, with ``result`` the item as it now
+    stands in the catalog; or ``refused``, with the ``status`` and ``detail``
+    the import would have been answered with had it run in its request, and
+    ``retry_after`` where that answer said when asking again may work.
+
+    Readable only by the principal that started it. One that did not, an id
+    never issued and one dropped after it settled get the same 404, so this
+    route cannot be used to learn whose imports exist.
+
+    Never stored by a cache: the answer changes from one read to the next, and
+    it is the caller's own.
+    """
+    view = import_jobs(request.app).read(principal.key, job_id)
+    if view is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "There is no import by that id here. A finished one is kept for a "
+                "while, not for good, and none across a restart of this machine: "
+                "for an import a restart may have cut off, look for its item in "
+                "the catalog."
+            ),
+            headers=_NOT_STORED,
+        )
+    response.headers.update(_NOT_STORED)
+    return view
+
+
+# What every answer about an import job carries.
+_NOT_STORED = {"Cache-Control": "no-store"}
+
+
+def import_jobs(app: FastAPI) -> Jobs:
+    """The import jobs of ``app``, made on first use and kept on it as
+    ``app.state.import_jobs``, which is where whoever shuts the app down finds
+    them to close.
+
+    Made here rather than where the app is built, so building one does not have
+    to reach into this optional module. Per app because a job is a task, and a
+    task belongs to one loop.
+    """
+    jobs = getattr(app.state, "import_jobs", None)
+    if jobs is None:
+        jobs = Jobs(
+            max_pending=MAX_IMPORT_JOBS,
+            max_per_owner=MAX_IMPORT_JOBS_PER_CALLER,
+            max_held=MAX_IMPORT_JOBS_HELD,
+            keep_secs=IMPORT_JOB_KEEP_SECS,
+            deadline_secs=IMPORT_TURN_SECS,
+        )
+        app.state.import_jobs = jobs
+    return jobs
+
+
+def _too_many_jobs() -> HTTPException:
+    """The busy answer for a registry with no room for another import."""
+    return HTTPException(
+        status_code=503,
+        detail="This machine is running as many imports as it will at once.",
+        headers=_retry_after(),
+    )
+
+
+async def _check_now(store: ScopedStore, package: ClsPackage) -> None:
+    """Every refusal of ``package`` that does not need its rebuild, made now.
+
+    A pass claims nothing: the job checks it all again inside the import gate,
+    where what is loaded cannot change underneath it.
+    """
+    already_loaded = set((await store.catalog_item_ids()).values())
+    try:
+        await _answered(check_package, package, already_loaded=already_loaded)
+    except CatalogImportConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 async def place_package(
@@ -206,6 +366,60 @@ async def place_package(
     it on the way out closes a file still being read. The other entrance passes
     bytes that own nothing and leaves this false.
     """
+    package = await _read(payload, expected_digest=expected_digest, closing=closing)
+    return await _place_read(
+        request.app,
+        store,
+        package,
+        origin=origin,
+        recorded=recorded,
+        expected_digest=expected_digest,
+        overwrite=overwrite,
+    )
+
+
+async def _read(
+    payload: bytes | BinaryIO, *, expected_digest: str | None, closing: bool
+) -> ClsPackage:
+    """Read a received package, or refuse it as one this machine cannot open.
+
+    Run as a task of its own, so a cancelled caller stops waiting for the read
+    rather than closing a file the read is still using: the read is in a worker
+    thread, which cancellation does not reach, and closing is left to whoever
+    finishes with the file, which after a cancellation is this task.
+    """
+
+    async def reading() -> ClsPackage:
+        try:
+            return await asyncio.to_thread(read_cls, payload, expected_digest=expected_digest)
+        except ClsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if closing:
+                payload.close()  # type: ignore[union-attr]
+
+    return await to_completion(reading())
+
+
+async def _place_read(
+    app: FastAPI,
+    store: ScopedStore,
+    package: ClsPackage,
+    *,
+    origin: str,
+    recorded: Mapping[str, Any] | None,
+    expected_digest: str | None,
+    overwrite: bool,
+    turn_deadline: float | None = None,
+    closing: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Put a package already read in the catalog, live, one import at a time.
+
+    ``turn_deadline``, a time on the running loop's clock, is when waiting for
+    the import gate gives up, with nothing written; ``closing``, once set, gives
+    the wait up the same way. Only the wait: once the gate is held the work runs
+    to its end, which is the point of holding it in a task.
+    """
     ledger = ledger_for(store)
 
     # Checking whether an id is already here, writing the item out and loading it
@@ -225,26 +439,85 @@ async def place_package(
     # than by the request going away, and that next import meets a refusal
     # instead of a collision.
     #
-    # The read is inside the task and outside the gate: it must not still be
-    # running when the payload is closed, and it must not make other imports
-    # queue behind it — overlapping reads are what the admission limit is for.
+    # The read happens before this, outside the gate: it must not make other
+    # imports queue behind it — overlapping reads are what the admission limit
+    # is for.
     async def guarded() -> dict[str, Any]:
-        try:
-            package = await asyncio.to_thread(read_cls, payload, expected_digest=expected_digest)
-        except ClsError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            if closing:
-                # Closed by whoever finished with it, which after a cancellation
-                # is this task and not the caller — a request that closed it on
-                # its way out would close a file the read is still using.
-                payload.close()  # type: ignore[union-attr]
-        async with request.app.state.import_gate:
+        async with _turn(app.state.import_gate, turn_deadline, closing):
             return await _write_in(
                 store, ledger, package, origin, recorded, overwrite, expected_digest
             )
 
     return await to_completion(guarded())
+
+
+@asynccontextmanager
+async def _turn(
+    gate: asyncio.Lock, deadline: float | None, closing: asyncio.Event | None
+) -> AsyncIterator[None]:
+    """Hold ``gate``, waiting for it no later than ``deadline`` and only until
+    ``closing`` is set, where either is given.
+
+    A wait cut short refuses the import as busy: nothing was written, and the
+    gate being held this long, or the app shutting down, is the machine's
+    state, not the package's fault. ``closing`` is read again once the gate is
+    held, since the gate may have come free in the same moment it was set.
+    """
+    try:
+        async with asyncio.timeout_at(deadline):
+            taken = await _acquired(gate, closing)
+    except TimeoutError:
+        raise _not_started(
+            "This import waited too long for its turn and was not started."
+        ) from None
+    if not taken:
+        raise _not_started("This machine is shutting down, so this import was not started.")
+    if closing is not None and closing.is_set():
+        gate.release()
+        raise _not_started("This machine is shutting down, so this import was not started.")
+    try:
+        yield
+    finally:
+        gate.release()
+
+
+async def _acquired(gate: asyncio.Lock, closing: asyncio.Event | None) -> bool:
+    """Take ``gate``, or give up waiting for it once ``closing`` is set; say which.
+
+    An acquire still waiting when this gives up is cancelled, and an
+    `asyncio.Lock` given a cancelled waiter's turn passes it on, so nothing is
+    left holding the gate.
+    """
+    if closing is None:
+        await gate.acquire()
+        return True
+    acquiring = asyncio.ensure_future(gate.acquire())
+    stopping = asyncio.ensure_future(closing.wait())
+    try:
+        await asyncio.wait({acquiring, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        # Cut short from outside — the deadline — perhaps just as the gate was
+        # handed over: then it is held here, and given back.
+        stopping.cancel()
+        if acquiring.done() and not acquiring.cancelled():
+            gate.release()
+        else:
+            acquiring.cancel()
+        raise
+    stopping.cancel()
+    if acquiring.done():
+        return True
+    acquiring.cancel()
+    return False
+
+
+def _not_started(why: str) -> HTTPException:
+    """The busy answer for an import that never got its turn."""
+    return HTTPException(
+        status_code=503,
+        detail=f"{why} Nothing was written; send it again.",
+        headers=_retry_after(),
+    )
 
 
 async def _write_in(
@@ -560,9 +833,11 @@ def _require_package_type(header: str) -> None:
         )
 
 
-@asynccontextmanager
-async def _admitted(request: Request) -> AsyncIterator[None]:
-    """A turn at receiving a package, or a refusal to take this one now.
+async def _admission(request: Request) -> asyncio.BoundedSemaphore:
+    """A place at receiving a package, or a refusal to take this one now.
+
+    Returns the semaphore the place was taken from; whoever ends up holding the
+    place releases it there, once.
 
     Taken before the read rather than after it, which is the whole point. A
     limit reached once the body is here has already let the memory be spent —
@@ -570,12 +845,12 @@ async def _admitted(request: Request) -> AsyncIterator[None]:
     different reason. A request waiting on this one has not been read from at
     all, so what it occupies is a connection.
 
-    The place is held for the whole import, not only the receiving: the caller
-    wraps writing to the catalog in this too, so a turn covers the read of the
-    archive and the wait on `import_gate` as well. Only the receiving has a
-    clock (`IMPORT_BODY_TIMEOUT`); what follows it is bounded by the rebuild's
-    own caps, a number of steps each on a clock and a budget for them all,
-    which can hold this place for many minutes.
+    The place is held for the whole import, not only the receiving: the request
+    hands it to the import's job, so a place covers the read of the archive,
+    the wait on `import_gate` and the write as well. Only the receiving has a
+    clock (`IMPORT_BODY_TIMEOUT`); what follows it is bounded by the job's wait
+    for its turn and the rebuild's own caps, a number of steps each on a clock
+    and a budget for them all, which can hold this place for many minutes.
 
     The semaphore is made on first use and kept on the app, because a process
     can build more than one app and the tests build one per case. That is not
@@ -589,7 +864,9 @@ async def _admitted(request: Request) -> AsyncIterator[None]:
     if admissions is None:
         # No await between the look and the set, so two requests arriving
         # together cannot each make one.
-        admissions = asyncio.Semaphore(MAX_CONCURRENT_IMPORTS)
+        # Bounded, so a place given back twice is an error rather than one
+        # more place than the limit says.
+        admissions = asyncio.BoundedSemaphore(MAX_CONCURRENT_IMPORTS)
         request.app.state.import_admissions = admissions
 
     if not admissions.locked():
@@ -608,10 +885,7 @@ async def _admitted(request: Request) -> AsyncIterator[None]:
                 headers=_retry_after(),
             ) from None
 
-    try:
-        yield
-    finally:
-        admissions.release()
+    return admissions
 
 
 def _retry_after() -> dict[str, str]:

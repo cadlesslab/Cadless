@@ -74,6 +74,7 @@ from cadless.catalog.rebuild import (
     refuse_past_code_cap,
     refuse_past_package_code_cap,
     refuse_past_step_cap,
+    require_builder,
 )
 from cadless.catalog.signing import SIGNATURE_NAME, Accepted, SignatureRefused, accepted
 from cadless.catalog.thumbnail import (
@@ -696,6 +697,46 @@ def stage_package(
     may replace what is there leaves it out and learns of the conflict from
     :func:`place_staged`.
     """
+    manifest, item_dir, signed = _checked(package, recorded, already_loaded, rebuild, config)
+    staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
+    try:
+        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config, signed)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return StagedImport(staging=staging, item_dir=item_dir, package=package, manifest=manifest)
+
+
+def check_package(
+    package: ClsPackage,
+    *,
+    recorded: Mapping[str, Any] | None = None,
+    already_loaded: Collection[str] | None = None,
+    rebuild: Rebuilder | None = None,
+    config: Settings | None = None,
+) -> None:
+    """Make every refusal :func:`stage_package` makes before it builds anything,
+    and write nothing. The arguments are :func:`stage_package`'s.
+
+    For a caller that answers at once and stages later: everything a package
+    can be refused for without its rebuild is refused here, in the time it
+    takes to read the manifest and parse the code, rather than at the end of a
+    job its sender is waiting on. Staging checks it all again, since what is
+    loaded can change in between; a pass here is not a claim on the id.
+    """
+    _checked(package, recorded, already_loaded, rebuild, config)
+
+
+def _checked(
+    package: ClsPackage,
+    recorded: Mapping[str, Any] | None,
+    already_loaded: Collection[str] | None,
+    rebuild: Rebuilder | None,
+    config: Settings | None,
+) -> tuple[CatalogManifest, Path, Accepted | None]:
+    """The refusals made before staging, in their order, and what staging needs
+    from them: the manifest, where the item will go and the signature it
+    carries, if one this engine trusts."""
     # Checked before anything is unpacked, and before the checks below, since
     # it costs one set intersection. A caller handing over a key this engine
     # writes itself is a build with a bug in it, and finding out after the whole
@@ -733,14 +774,17 @@ def stage_package(
 
     # Before staging, like every other refusal of what the package carries.
     signed = _signature(package, manifest, config or settings)
-
-    staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
-    try:
-        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config, signed)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return StagedImport(staging=staging, item_dir=item_dir, package=package, manifest=manifest)
+    if signed is None and rebuild is None:
+        # A package taken on a signature is not rebuilt, and a caller passing
+        # its own rebuild answers for where it runs; anything else needs the
+        # build worker, and whether this engine has one is known now.
+        try:
+            require_builder(config or settings)
+        except RebuildUnavailable as exc:
+            raise CatalogImportNoBuilder(
+                f"this package was not imported: {exc}", transient=exc.transient
+            ) from exc
+    return manifest, item_dir, signed
 
 
 def place_staged(staged: StagedImport, *, already_loaded: Collection[str] = ()) -> ImportResult:
