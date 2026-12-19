@@ -2712,8 +2712,9 @@ class Store:
 
         ``None`` where this owner cannot see the version, or its solid is not
         stored. The nodes are the installation's, reached here only through a
-        version the owner can read. Raises ``OverflowError`` past ``most``
-        nodes, before any more are read.
+        version the owner can read. Raises ``OverflowError`` once the nodes
+        read and those the next level names are past ``most``, before that
+        level is read.
         """
         version = await self.get_version(version_id, owner=owner)
         if version is None or version.root_key is None:
@@ -2722,11 +2723,11 @@ class Store:
         ahead = [version.root_key]
         while ahead:
             wanted = [key for key in dict.fromkeys(ahead) if key not in found]
+            if len(found) + len(wanted) > most:
+                raise OverflowError(f"version {version_id} holds more than {most} nodes")
             ahead = []
             for node in await self.nodes(wanted):
                 found[node.key] = node
-                if len(found) > most:
-                    raise OverflowError(f"version {version_id} holds more than {most} nodes")
                 if node.kind == "members":
                     ahead.extend(m.get("key") for m in node.doc.get("members", []))
         if version.root_key not in found:

@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -481,7 +482,7 @@ def test_a_mesh_nested_past_what_json_reads_is_refused_as_one():
 
 
 def test_a_merge_placing_a_mesh_past_what_a_float_holds_is_refused():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not a finite number"):
         scene_mesh.merge(
             [("a", scene_mesh.pose_matrix([1e140, 0, 0, 0, 0, 0, 1]))],
             {"a": _triangle_glb(2.0)},
@@ -585,7 +586,7 @@ def test_a_mesh_of_more_nodes_than_one_shape_holds_is_refused_before_they_are_wa
     document["nodes"][0]["children"] += extra
     document["nodes"] += [{} for _ in extra]
 
-    with pytest.raises(ValueError, match="nodes"):
+    with pytest.raises(ValueError, match="holds more than"):
         scene_mesh.bounds(_glb(document, binary))
 
 
@@ -643,8 +644,41 @@ def test_a_mesh_rewritten_while_it_is_served_is_cut_short(store, solids, tmp_pat
         return reader
 
     monkeypatch.setattr(solids, "open_mesh", open_mesh)
-    with TestClient(create_app(store=store)) as client, pytest.raises(MeshChanged):
-        client.get(f"/meshes/{body}/lod0.glb")
+    path = f"/meshes/{body}/lod0.glb"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"testserver")],
+        "client": ("testclient", 1),
+        "server": ("testserver", 80),
+    }
+    sent, asked = [], []
+
+    async def receive():
+        asked.append(1)
+        if len(asked) == 1:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await anyio.sleep_forever()  # the client stays: nothing disconnects
+
+    async def send(message):
+        sent.append(message)
+
+    app = create_app(store=store)
+    with TestClient(app) as client, pytest.raises(MeshChanged):
+        client.portal.call(app, scope, receive, send)
+
+    [start] = [m for m in sent if m["type"] == "http.response.start"]
+    length = int(dict(start["headers"])[b"content-length"])
+    body_bytes = sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body")
+    # The client is told the whole length and sent less: it sees a response cut short.
+    assert start["status"] == 200 and body_bytes < length
 
 
 def test_a_mesh_whose_json_is_past_the_bound_gives_no_head(store, solids, tmp_path):
@@ -738,3 +772,196 @@ def test_a_leaf_whose_coarse_mesh_holds_as_much_json_as_the_largest_part_has_its
         scene = client.get(f"/versions/{version.id}/scene").json()
 
     assert scene["items"][body]["bbox"] == [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]]
+
+
+def _identity_merge(data: bytes) -> bytes:
+    return scene_mesh.merge(
+        [("a", scene_mesh.pose_matrix([0, 0, 0, 0, 0, 0, 1]))], {"a": data}, most_bytes=1 << 20
+    )
+
+
+def test_a_mesh_whose_indices_reach_past_its_positions_is_not_merged():
+    document, binary = _triangle_document(2.0)
+    data = _glb(document, binary[:-12] + struct.pack("<3I", 0, 1, 7))
+
+    with pytest.raises(ValueError, match="reach past its positions"):
+        _identity_merge(data)
+
+
+def test_an_accessor_reading_past_its_view_is_refused_though_the_buffer_holds_it():
+    # The positions take 36 bytes; the view gives them 24 of a 48-byte buffer.
+    data = _malformed(lambda d: d["bufferViews"][0].update(byteLength=24))
+
+    with pytest.raises(ValueError, match="reaches past its buffer"):
+        _identity_merge(data)
+
+
+def test_a_view_whose_stride_is_shorter_than_an_item_is_refused():
+    data = _malformed(lambda d: d["bufferViews"][0].update(byteStride=4))
+
+    with pytest.raises(ValueError, match="stride is shorter"):
+        _identity_merge(data)
+
+
+def test_a_node_met_twice_is_refused():
+    data = _malformed(lambda d: d["nodes"][0].update(children=[1, 1]))
+
+    with pytest.raises(ValueError, match="not a tree"):
+        scene_mesh.bounds(data)
+
+
+def test_a_float_past_what_this_reads_is_refused():
+    data = _malformed(lambda d: d["nodes"][1].update(translation=[1e200, 0.0, 0.0]))
+
+    with pytest.raises(ValueError, match="placement is not numbers"):
+        scene_mesh.bounds(data)
+
+
+def _overflowing(size: float) -> bytes:
+    """A triangle whose nodes' scales, each within what is read, multiply past a double."""
+    document, binary = _triangle_document(size)
+    document["nodes"][0]["scale"] = [1e149] * 3
+    document["nodes"][1]["scale"] = [1e149] * 3
+    document["accessors"][0]["max"] = [1e149] * 3
+    # Every level one length: a coarser level is never stored larger.
+    document["extras"] = {"pad": "x" * (1000 - len(json.dumps(document)))}
+    return _glb(document, binary)
+
+
+def test_bounds_multiplied_past_a_double_are_refused():
+    with pytest.raises(ValueError, match="not finite"):
+        scene_mesh.bounds(_overflowing(2.0))
+
+
+def test_a_leaf_whose_box_overflows_has_none_and_leaves_its_assembly_s_box_whole(
+    store, solids, tmp_path, monkeypatch
+):
+    plain = _triangle_glb
+    # Every level of the body's, the wheel's as they were.
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_triangle_glb",
+        lambda size: _overflowing(size) if size >= _SIZES[b"body"] else plain(size),
+    )
+    version = _kept(store, solids, tmp_path, A)
+    (body, wheel), built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        items = client.get(f"/versions/{version.id}/scene").json()["items"]
+
+    assert items[body]["bbox"] is None
+    assert items[wheel]["bbox"] is not None
+    root = items[built.root]["bbox"]
+    assert root is not None and all(v is not None for corner in root for v in corner)
+
+
+def test_one_scene_reads_no_more_leaf_heads_than_its_bound(store, solids, tmp_path, monkeypatch):
+    from backend.routers import scene as scene_routes
+
+    version = _kept(store, solids, tmp_path, A)
+    (body, wheel), _built = _keys(solids)
+    # Room for either leaf's head, not both.
+    one = max(len(solids.mesh_head(key, "lod2.glb", 1 << 20)) for key in (body, wheel))
+    monkeypatch.setattr(scene_routes, "_HEADS_MOST", one)
+
+    with TestClient(create_app(store=store)) as client:
+        items = client.get(f"/versions/{version.id}/scene").json()["items"]
+
+    assert sorted(items[key]["bbox"] is None for key in (body, wheel)) == [False, True]
+
+
+def test_a_cached_copy_asked_for_by_any_tag_is_confirmed_to_a_reader_alone(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    path = f"/meshes/{body}/lod2.glb"
+
+    with TestClient(create_app(store=store)) as client:
+        mine = client.get(path, headers={"if-none-match": "*"})
+        theirs = client.get(path, headers={"if-none-match": "*", "x-who": B})
+
+    assert (mine.status_code, mine.content) == (304, b"")
+    assert theirs.status_code == 404
+
+
+def test_a_tree_past_its_cap_is_refused_before_the_level_past_it_is_read(
+    store, solids, tmp_path, monkeypatch
+):
+    version = _kept(store, solids, tmp_path, A)
+    read = []
+    original = store.nodes
+
+    async def nodes(keys):
+        read.extend(keys)
+        return await original(keys)
+
+    monkeypatch.setattr(store, "nodes", nodes)
+    with pytest.raises(OverflowError):
+        asyncio.run(store.version_nodes(version.id, most=1))
+
+    assert len(read) == 1  # the root, and no member of it
+
+
+def test_a_mesh_grown_past_the_cap_while_it_is_checked_is_not_served(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless import staging
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+    path = solids.entry(body) / LEVELS[0]
+    size = path.stat().st_size
+    grown = path.read_bytes() + b"x" * 64
+    original = staging.open_file
+
+    def open_file(held, name, cap):
+        reader = original(held, name, cap)
+        path.write_bytes(grown)  # after the size was checked at open, before it is read
+        return reader
+
+    monkeypatch.setattr(staging, "open_file", open_file)
+    # Named by the grown bytes' own digest: only the cap refuses them.
+    assert solids.open_mesh(body, LEVELS[0], hashlib.sha256(grown).hexdigest(), size) is None
+
+
+def test_a_tree_s_merged_meshes_stay_within_one_bound_for_the_whole_tree(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless import solid_store
+    from cadless.solid_store import MERGED_REFUSED_LOD
+    from cadless.store import MERGED_LOD
+
+    # The axle's merged mesh fits; the root's, a triangle more, would take the
+    # tree past it, whichever of the two is merged first.
+    bound = 760
+    monkeypatch.setattr(solid_store, "MERGED_BUILD_MOST_BYTES", bound)
+    _kept(store, solids, tmp_path, A)
+    _parts, built = _keys(solids)
+    [axle] = [node.key for node in built.nodes if node.key != built.root]
+
+    rows = {key: asyncio.run(store.get_node(key)).blobs for key in (built.root, axle)}
+    assert [blob.lod for blob in rows[built.root]] == [MERGED_REFUSED_LOD]
+    assert [blob.lod for blob in rows[axle]] == [MERGED_LOD]
+    assert sum(blob.bytes for blobs in rows.values() for blob in blobs) <= bound
+
+
+def test_once_a_tree_s_merged_meshes_are_at_their_bound_no_leaf_is_read_for_more(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless import solid_store
+    from cadless.solid_store import MERGED_REFUSED_LOD
+
+    read = []
+    original = solids.read_mesh
+
+    def read_mesh(key, *args, **kwargs):
+        read.append(key)
+        return original(key, *args, **kwargs)
+
+    monkeypatch.setattr(solid_store, "MERGED_BUILD_MOST_BYTES", 0)
+    monkeypatch.setattr(solids, "read_mesh", read_mesh)
+    _kept(store, solids, tmp_path, A)
+    _parts, built = _keys(solids)
+
+    for node in built.nodes:
+        assert [b.lod for b in asyncio.run(store.get_node(node.key)).blobs] == [MERGED_REFUSED_LOD]
+    assert read == []
