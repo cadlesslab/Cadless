@@ -1140,7 +1140,12 @@ if __name__ == "__main__":
         # same key could build another solid.
         _emit({"ok": False, "error": f"the build was started with {', '.join(unsettled)}"})
         sys.exit(1)
-    if os.environ.get(RUNTIME) != runtime_here():
+    if os.environ.get(RUNTIME) is None:
+        # Started otherwise than the launch starts a child: nothing says which
+        # engine files the parent keys with.
+        _emit({"ok": False, "error": "the build was started without naming its engine files"})
+        sys.exit(1)
+    if os.environ[RUNTIME] != runtime_here():
         # The parent keys with its own engine files; a child that imported a
         # copy of the engine differing in any file a key can hold would build
         # under the parent's key with its own.

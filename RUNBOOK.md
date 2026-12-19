@@ -193,6 +193,9 @@ From the release that holds a worker's toolchain to the API's own:
   the store keeps no solid from it, a closure is unavailable, and an import's
   steps are rebuilt unkeyed, each naming the parts of the toolchain that
   differ, or that the worker runs another engine release.
+- A release that changes only the API is an engine release all the same: until
+  the worker is rebuilt from it, closures are unavailable and the store keeps
+  no solid. Ship a hotfix to both images.
 
 ### Item key definitions 3
 From the release that carries item key definitions 3:
@@ -202,7 +205,8 @@ From the release that carries item key definitions 3:
   started in place of the whole worker, and a members document names `3`.
   Solids stored under the old keys are not found again and are built anew as
   they are asked for. After it, a release that changes only the worker keeps
-  every key.
+  every key, and one that changes the installed version of any package
+  build123d runs on (numpy, scipy, sympy and the rest) moves them all.
 - So a release that fixes how the worker carries a leaf's solid once the child
   has left it (reading it, sending it on, filing it under a leaf's number)
   moves no key, and the store keeps the first solid written under each. Such a

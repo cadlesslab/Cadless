@@ -2052,6 +2052,26 @@ def test_the_child_checks_every_file_a_key_can_hold():
     assert child_launch.child_environment()[_worker_child.RUNTIME] == runtime_digest(digests)
 
 
+def test_a_child_started_without_naming_its_engine_files_says_so(tmp_path):
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    env = child_launch.child_environment()
+    del env[_worker_child.RUNTIME]
+
+    proc = subprocess.run(
+        child_launch.child_command([code_file]),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+
+    payload = json.loads(proc.stdout.split(SENTINEL, 1)[1])
+    assert payload == {
+        "ok": False,
+        "error": "the build was started without naming its engine files",
+    }
+
+
 def test_a_child_importing_a_copy_differing_in_a_helper_builds_nothing(tmp_path):
     # From its working directory, say: the parent keys with its own files.
     package = Path(worker.__file__).parent
@@ -2091,6 +2111,28 @@ def test_an_engine_release_that_cannot_be_read_names_none(tmp_path, monkeypatch)
     assert worker._read_release() is None
     monkeypatch.setattr(worker, "_RELEASE", None)
     assert worker.release_refused(None) == "this API cannot name its own engine release"
+
+
+def test_two_engines_differing_only_in_a_module_left_out_of_every_key_are_two_releases(
+    tmp_path, monkeypatch
+):
+    # The digest is what refuses a worker of the same version but other code:
+    # code no key holds, such as how the API stages a build's files.
+    def release_of(staging: str) -> str | None:
+        package = tmp_path / staging / "cadless"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "staging.py").write_text(staging)
+        monkeypatch.setattr(
+            worker,
+            "cadless",
+            types.SimpleNamespace(__file__=str(package / "__init__.py"), __version__="9.9.9"),
+        )
+        return worker._read_release()
+
+    one, other = release_of("A = 1\n"), release_of("A = 2\n")
+
+    assert None not in (one, other) and one != other
 
 
 def test_the_engine_release_is_the_one_read_at_import_not_read_again(monkeypatch):

@@ -29,6 +29,7 @@ from cadless import params as params_module
 from cadless.item_key import (
     DEFINITIONS_VERSION,
     HELPER_SOURCES,
+    REQUIREMENTS_ENTRY,
     RUN_AND_BAKE_FILES,
     ItemKeyError,
     canonical_params,
@@ -41,6 +42,7 @@ from cadless.item_key import (
     leaf_key,
     location_pose,
     part_key,
+    requirements_digest,
     runtime_digest,
     toolchain_identity,
     typed_params,
@@ -908,11 +910,15 @@ def test_a_change_to_how_the_child_is_started_moves_every_vector_leaf_key(
 
 
 def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
-    """Left out of the key, the worker must make nothing it hands the child itself:
-    an interpreter setting, the child's module, a leaf's params written into its
-    recipe, or an environment other than the launch's would reach every solid with
-    no key moving. A source check, so it sees only what is written plainly; the
-    child's own refusal of other interpreter settings is the behaviour behind it."""
+    """Policy lock, not coverage: the worker, left out of the key, makes nothing it
+    hands the child itself. An interpreter setting, the child's module, a leaf's
+    params written into its recipe, or an environment other than the launch's
+    would reach every solid with no key moving; losing this lock lets a worker
+    edit do that unnoticed. A source check sees only what is written plainly --
+    not ``cwd``, ``stdin`` or ``preexec_fn``, the end of the argument list, the
+    holder's own ``Popen``, nor a ``-c`` string holding the module's name. The
+    child's own refusals of other interpreter settings and other engine files
+    are the behaviour behind it."""
     package = Path(item_key_module.__file__).parent
     tree = ast.parse((package / "worker.py").read_bytes())
     texts = {
@@ -1815,7 +1821,45 @@ def test_the_runtime_part_is_the_runtime_digest_of_the_files_beside_the_module()
         name: hashlib.sha256((package / name).read_bytes()).hexdigest()
         for name in VECTORS["run_and_bake_files"]
     }
+    digests[REQUIREMENTS_ENTRY] = requirements_digest()
     assert _parts(toolchain_identity())["runtime"] == runtime_digest(digests)
+
+
+@pytest.fixture
+def requirements_read_again():
+    """The requirements' digest read afresh, and again after: it is read once a process."""
+    requirements_digest.cache_clear()
+    yield
+    requirements_digest.cache_clear()
+
+
+def test_a_release_bumping_only_one_of_build123d_s_requirements_moves_the_toolchain(
+    monkeypatch, requirements_read_again
+) -> None:
+    before = toolchain_identity()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+
+    def version(name: str) -> str:
+        return "0.0.0+bumped" if name == "trianglesolver" else installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+
+    assert _parts(toolchain_identity())["runtime"] != _parts(before)["runtime"]
+
+
+def test_a_requirement_only_an_extra_asks_for_is_not_keyed(
+    monkeypatch, requirements_read_again
+) -> None:
+    before = requirements_digest()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+    # pytest is asked for by build123d's development extra alone.
+    monkeypatch.setattr(
+        metadata, "version", lambda name: "0.0.0" if name == "pytest" else installed(name)
+    )
+
+    assert requirements_digest() == before
 
 
 @pytest.mark.parametrize("case", _vectors("location"))

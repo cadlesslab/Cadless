@@ -224,7 +224,7 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `build123d`, `ocp` | the one installed distribution providing each kernel module, and its version, read from package metadata without importing the kernel; refused unless the file Python would import the module from is one that distribution installed |
 | `python` | major.minor |
 | `platform` | `sys.platform` and the machine |
-| `runtime` | `runtime_digest` of each of `RUN_AND_BAKE_FILES` mapped to the sha256 of its bytes, that is the sha256 of that mapping's canonical JSON: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, what a build's child is started with, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported |
+| `runtime` | `runtime_digest` of each of `RUN_AND_BAKE_FILES` mapped to the sha256 of its bytes, that is the sha256 of that mapping's canonical JSON: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, what a build's child is started with, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported; and beside them, under `build123d requirements` (`REQUIREMENTS_ENTRY`), `requirements_digest()`: the sha256 of the canonical JSON mapping each distribution build123d runs on -- its requirements and theirs in turn, as installed, by normalised name -- to its version, those only an extra asks for left out |
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
 | `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
 
@@ -246,17 +246,23 @@ The worker that starts a build (`worker.py`) is not hashed. It runs no recipe,
 but what it hands the child decides the solid: the script written out (for a
 leaf, the recipe with its params written into its literal), the environment,
 the interpreter and module, and a leaf build's arguments. All of those are made
-in `child_launch.py`, which is hashed; a leaf's script is made there whole
+in `child_launch.py`, which is hashed, but for what the worker still adds and
+no stored solid depends on today: the end of the child's arguments (its clock,
+the empty place of a check request, the kinds asked for), the holder's command,
+what a holder and a leaf's channel name in the environment, and the CPU and
+file-size limits. A leaf's script is made in `child_launch.py` whole
 (`leaf_script`), and the worker only hands it on, written to a file or on a
-leaf's channel. A leaf's memory budget and how a held leaf starts are set there
+leaf's channel; a leaf's memory budget and how a held leaf starts are set there
 too. The child
 refuses to run under other interpreter settings than the ones that file sets
 (`_worker_child.interpreter_unsettled`), or from a copy of the engine whose
 run-and-bake or helper files differ from the ones the parent keys with (it is
 handed their digest and works out its own), so a worker that overrode either
-would fail its builds rather than build another solid under the same key; and a
-source test fails if `worker.py` starts writing an interpreter setting, the
-child's module, a leaf's params or an environment of its own. So a release that
+would fail its builds rather than build another solid under the same key (one
+started without the digest says so, apart from one whose files differ); and a
+source test, a policy lock that sees only what is written plainly, fails if
+`worker.py` starts writing an interpreter setting, the child's module, a leaf's
+params or an environment of its own. So a release that
 changes only the worker's clocks, caps, messages, staging or transport keeps
 every key; until version 3, every such release moved them all.
 
@@ -272,9 +278,10 @@ at `/toolchain`, and beside the
 toolchain in the reply of the build that made the solid (`/run`, `/items`). A
 package that cannot be read names no release, so nothing is stored.
 
-Outside the toolchain, on purpose: the other packages build123d builds geometry
-with (scipy, sympy and others), which an engine release pins in its constraints
-but does not hash, so a release that changes only them keeps every key; and the
+The other packages build123d builds geometry with (numpy, scipy, sympy,
+trianglesolver and the others it requires) are in the `runtime` part by their
+installed versions, so a release that changes only one of them moves every key,
+as one could change a solid. Outside the toolchain, on purpose: the
 code gate, which refuses a recipe or lets it run but never shapes it. The
 exporters' module is in it whole, as the code there decides which parts share a
 solid and so what each part's solid is: a change to any format writer beside that
