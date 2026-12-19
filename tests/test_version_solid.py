@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -1896,3 +1897,109 @@ def test_an_app_collects_from_its_start_on_the_settings_it_is_given(store, monke
         pass
 
     assert asked == [(120.0, 5)]
+
+
+# ---- a clone of a nested project ----------------------------------------------
+
+
+def _stored_files(made) -> list[str]:
+    return sorted(str(p.relative_to(made.root)) for p in made.root.rglob("*") if p.is_file())
+
+
+def _nested_clone(store, solids, tmp_path):
+    """A project whose version keeps ``_CAR`` with its own export, and its clone."""
+    source = _version(store, A, parts=_CAR_PARTS)
+    root = _tree_kept(store, solids, source, _sources(tmp_path))
+    export = Path(store.version_artifact_dir(source.id)) / "model.glb"
+    export.write_bytes(b"the version's own export")
+    asyncio.run(store.add_artifact(source.id, "glb", str(export)))
+    made, measured = solids
+    before = (_stored_files(made), len(measured))
+    clone = asyncio.run(store.clone_project(source.project_id, owner=A))
+    (copied,) = asyncio.run(store.list_versions(clone.id))
+    return source, copied, root, before
+
+
+def test_a_clone_of_a_nested_project_has_its_root_and_holds_its_nodes(store, solids, tmp_path):
+    source, copied, root, _ = _nested_clone(store, solids, tmp_path)
+
+    assert copied.root_key == root
+    for key in [root, *_part_keys(solids)]:
+        assert asyncio.run(store.node_holders(key)) == [
+            f"version:{source.id}",
+            f"version:{copied.id}",
+        ]
+    # The version's own export is copied as before.
+    (artifact,) = asyncio.run(store.list_artifacts(copied.id))
+    assert Path(artifact.path).read_bytes() == b"the version's own export"
+
+
+def test_a_clone_of_a_nested_project_stores_nothing(store, solids, tmp_path):
+    """Policy lock: cloning never writes to the solid store. Losing it would
+    have a clone store and measure every part of its source again."""
+    made, measured = solids
+    _, _, _, before = _nested_clone(store, solids, tmp_path)
+
+    assert (_stored_files(made), len(measured)) == before
+
+
+def test_deleting_the_source_of_a_nested_clone_leaves_the_clone_complete(store, solids, tmp_path):
+    made, _ = solids
+    source, copied, root, _ = _nested_clone(store, solids, tmp_path)
+
+    assert _delete(store, source.project_id)
+    asyncio.run(solid_store.collect(store, made, grace=0, keep_bytes=0))
+
+    assert _read(store, copied.id).root_key == root
+    for key in [root, *_part_keys(solids)]:
+        assert asyncio.run(store.node_holders(key)) == [f"version:{copied.id}"]
+    for key in _part_keys(solids):
+        assert asyncio.run(store.get_node(key)) is not None and made.entry(key) is not None
+    assert asyncio.run(store.get_node(root)) is not None
+
+
+def test_a_clone_of_a_version_that_let_go_of_its_root_has_no_root(store, solids, tmp_path):
+    source = _version(store, A, parts=_CAR_PARTS)
+    root = _tree_kept(store, solids, source, _sources(tmp_path))
+    # The source's project is being deleted: its version has let go, its row remains.
+    for key in [root, *_part_keys(solids)]:
+        asyncio.run(store.release_node(key, f"version:{source.id}"))
+
+    clone = asyncio.run(store.clone_project(source.project_id, owner=A))
+
+    (copied,) = asyncio.run(store.list_versions(clone.id))
+    assert copied.root_key is None
+    for key in [root, *_part_keys(solids)]:
+        assert asyncio.run(store.node_holders(key)) == []
+
+
+def test_a_clone_deleted_while_it_is_copied_is_left_no_holds(store, solids, tmp_path, monkeypatch):
+    source = _version(store, A, parts=_CAR_PARTS)
+    root = _tree_kept(store, solids, source, _sources(tmp_path))
+    copies = []
+    holding = store._hold_as_clone
+
+    async def deleted_first(source_id, version_id):
+        copies.append(version_id)
+        assert await store.delete_project((await store.get_version(version_id)).project_id)
+        await holding(source_id, version_id)
+
+    monkeypatch.setattr(store, "_hold_as_clone", deleted_first)
+    with contextlib.suppress(Exception):  # the clone's own later writes find it gone
+        asyncio.run(store.clone_project(source.project_id, owner=A))
+
+    (copy,) = copies
+    for key in [root, *_part_keys(solids)]:
+        assert asyncio.run(store.node_holders(key)) == [f"version:{source.id}"]
+
+
+def test_a_clone_of_a_version_whose_root_was_retired_has_no_root(store, solids, tmp_path):
+    version = _version(store, A)
+    key = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    asyncio.run(store.forget_node(key))
+
+    clone = asyncio.run(store.clone_project(version.project_id, owner=A))
+
+    (copied,) = asyncio.run(store.list_versions(clone.id))
+    assert copied.root_key is None
+    assert asyncio.run(store.node_holders(key)) == []

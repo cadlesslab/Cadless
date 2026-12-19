@@ -103,11 +103,14 @@ not the build. Nor is a script no key names; with no worker nothing is stored,
 and a version whose solid is not stored keeps no root and is otherwise as
 before. Nor is a build whose layout lays out other parts than its version's
 part list names, or whose version keeps none, as one past the list's size does
-not; nor one whose groups would make more nodes than a build may have. A deleted
-project's versions let go of the nodes they held, and deleting
-it from its route retires each of those nodes that nothing holds or is keyed by
-any longer, a node before its members; so is a solid stored for a version whose
-project was deleted while it was being stored. A node records its recipe
+not; nor one whose groups would make more nodes than a build may have. A cloned
+project's version records its source version's root and holds every node that
+version holds, in one transaction that finds the source still holding the root
+and the copy still there; nothing is stored, and the nodes stay while either
+version is kept. A deleted project's versions let go of the nodes they held,
+and deleting it from its route retires each of those nodes that nothing holds
+or is keyed by any longer, a node before its members; so is a solid stored for
+a version whose project was deleted while it was being stored. A node records its recipe
 without the script's comments, and without its docstrings unless a body opens
 with two strings, as dropping the first would leave the second out of the key;
 so no writer's comments stay in a node another version still holds. So a
