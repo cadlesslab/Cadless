@@ -1,0 +1,1095 @@
+"""A schema-2 item flattened into one gated script: it builds what the closure builds."""
+
+from __future__ import annotations
+
+import json
+import math
+
+import pytest
+
+from cadless.assembly_motion import motion_problems
+from cadless.assembly_tree import bake, build_tree
+from cadless.catalog import flatten as flatten_module
+from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.item import item_from_document
+from cadless.catalog.tree import closure_of
+from cadless.closure import resolve
+from cadless.item_key import canonical_pose, canonical_recipe
+from cadless.params import apply_param_overrides, extract_params
+from cadless.script_runtime import run_script
+from cadless.validation import validate_code, validate_recipe
+from tests.item_fixtures import IDENTITY, assembly, leaf, member
+from tests.test_closure import _key_of
+
+#: The plate a fixture stands on, a jaw and a screw: three recipes, one param each or two.
+#: The jaw stands off its own origin, so a turn the wrong way places it elsewhere.
+PLATE = "from build123d import *\n\nparams = {'w': 30.0}\n\nresult = Box(params['w'], 20, 4)\n"
+JAW = (
+    "from build123d import Box, Pos\n\nparams = {'w': 4.0}\n\n"
+    "result = Pos(params['w'], 0, 0) * Box(params['w'], 2, 6)\n"
+)
+SCREW = (
+    "import math\nfrom build123d import Cylinder\n\n"
+    "params = {'r': 1.0, 'h': 8.0}\n\n"
+    "result = Cylinder(params['r'], params['h'] * math.cos(0))\n"
+)
+
+#: A quarter turn about z, and one about y, as a canonical pose writes each.
+_S, _C = math.sin(math.pi / 4), math.cos(math.pi / 4)
+QUARTER = list(canonical_pose([0, 0, 0, 0, 0, _S, _C]))
+QUARTER_Y = list(canonical_pose([0, 0, 0, 0, _S, 0, _C]))
+
+
+def _pose(x: float, y: float, z: float, turn: list[float] = IDENTITY) -> list[float]:
+    return list(canonical_pose([x, y, z, *turn[3:]]))
+
+
+def _float_params(**values: float) -> dict:
+    return {name: {"type": "float", "value": value} for name, value in values.items()}
+
+
+def _fixture_plate() -> tuple[dict, str]:
+    """A fixture plate, as three parts on two levels: a plate, and a clamp of a jaw and a
+    screw placed on it turned a quarter. Its items by key, and its root's key."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    clamp = assembly("clamp", [member("jaw", jaw), member("screw", screw, at=_pose(3, 0, 0))])
+    root = assembly(
+        "fixture-plate",
+        [member("plate", plate), member("clamp", clamp, at=_pose(5, 2, 4, QUARTER))],
+    )
+    return _items(plate, jaw, screw, clamp, root), root["key"]
+
+
+def _three_levels() -> tuple[dict, str]:
+    """Four parts on three levels: a jaw two groups deep, under two members each turned a
+    quarter about another axis and each opened, coming off along x in its own frame; a
+    screw beside it; and a pattern of two bolts at the root, which a step names."""
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    inner = assembly(
+        "inner",
+        [
+            member("jaw", jaw, release=[1.0, 0.0, 0.0]),
+            member("screw", screw, at=_pose(0, 6, 0), release=[0.0, 1.0, 0.0]),
+        ],
+    )
+    outer = assembly("outer", [member("inner", inner, at=_pose(2, 0, 0, QUARTER_Y), use="opened")])
+    root = assembly(
+        "rig",
+        [
+            member("outer", outer, at=_pose(0, 0, 9, QUARTER), use="opened"),
+            member("bolt", screw, pattern=[_pose(20, 0, 0), _pose(30, 0, 0)]),
+        ],
+        steps=[{"instruction": "Fit the bolts", "members": ["bolt"], "pose": {}}],
+    )
+    return _items(jaw, screw, inner, outer, root), root["key"]
+
+
+def _items(*documents: dict) -> dict:
+    return {document["key"]: item_from_document(document) for document in documents}
+
+
+def _one(recipe: str, **params: float) -> tuple[dict, str]:
+    """A root placing one leaf built by ``recipe``."""
+    piece = leaf("piece", recipe=recipe, params=_float_params(**params))
+    root = assembly("one", [member("piece", piece)])
+    return _items(piece, root), root["key"]
+
+
+def _built(code: str):
+    return build_tree(run_script(code, "<flattened>")["result"])
+
+
+def _width_alone(recipe: str, params: dict) -> float:
+    result = run_script(apply_param_overrides(recipe, params), "<leaf>")["result"]
+    return result.bounding_box().size.X
+
+
+def _grouping(group_ids) -> list[tuple[int, ...]]:
+    """Group ids renumbered by first appearance: which parts share a group, not its number."""
+    seen: dict[int, int] = {}
+    return [tuple(seen.setdefault(g, len(seen)) for g in ids) for ids in group_ids]
+
+
+def _alone(recipe: str, params: dict, location: list[float]):
+    """``recipe`` built on its own with ``params`` and moved by a closure part's location."""
+    from build123d import Solid
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Trsf
+
+    result = run_script(apply_param_overrides(recipe, params), "<leaf>")["result"]
+    (solid,) = result.solids()
+    moved = gp_Trsf()
+    moved.SetValues(*location)
+    return Solid(BRepBuilderAPI_Transform(bake(solid, 1.0).wrapped, moved, True).Shape())
+
+
+def _same_solid(built, expected) -> bool:
+    a, b = built.bounding_box(), expected.bounding_box()
+    return math.isclose(built.volume, expected.volume, rel_tol=1e-9) and all(
+        math.isclose(x, y, abs_tol=1e-6)
+        for x, y in zip((*a.min, *a.max), (*b.min, *b.max), strict=True)
+    )
+
+
+# --- it builds what its closure builds -----------------------------------------------
+
+
+@pytest.mark.parametrize("tree", [_fixture_plate, _three_levels], ids=["two-levels", "three"])
+def test_the_script_builds_the_closures_parts_named_grouped_and_placed_as_it_places_them(tree):
+    items, root = tree()
+    resolved = resolve(closure_of(items, root), root, _key_of)
+
+    built = _built(flatten(items, root).code)
+
+    assert [(p.name, list(p.path)) for p in built.parts] == [
+        (p["name"], p["path"]) for p in resolved.parts
+    ]
+    assert _grouping(p.group_ids for p in built.parts) == _grouping(
+        p["group_ids"] for p in resolved.parts
+    )
+    for part, closure_part in zip(built.parts, resolved.parts, strict=True):
+        leaf_built = resolved.leaves[closure_part["solid"]]
+        expected = _alone(leaf_built.recipe, leaf_built.params, closure_part["location"])
+        assert _same_solid(part.solid, expected), part.name
+
+
+def test_the_fixture_plate_reads_back_as_three_parts_on_two_levels():
+    items, root = _fixture_plate()
+
+    built = _built(flatten(items, root).code)
+
+    assert [(p.name, list(p.path)) for p in built.parts] == [
+        ("plate", []),
+        ("jaw", ["clamp"]),
+        ("screw", ["clamp"]),
+    ]
+
+
+def test_each_part_is_built_from_the_leaf_the_closure_keys_it_by():
+    items, root = _fixture_plate()
+    resolved = resolve(closure_of(items, root), root, _key_of)
+
+    flat = flatten(items, root)
+
+    literal = extract_params(flat.code)
+    assert literal == flat.params
+    keys = []
+    for ordinal in range(len(flat.parts)):
+        built = flat.leaves[flat.parts[ordinal]]
+        params = {name: literal[at] for name, at in built.keys.items()}
+        keys.append(_key_of(built.recipe, params, built.types)[0])
+    assert keys == [resolved.leaves[p["solid"]].key for p in resolved.parts]
+
+
+def test_the_flattened_script_passes_the_gate_a_generated_script_and_a_recipe_pass():
+    items, root = _fixture_plate()
+
+    code = flatten(items, root).code
+
+    assert validate_code(code).reasons == []
+    assert validate_recipe(code).reasons == []
+
+
+def test_a_leaf_that_builds_two_solids_fails_the_build_saying_so():
+    items, root = _one(
+        "from build123d import *\nparams = {'w': 1.0}\n"
+        "result = Box(params['w'], 1, 1) + Pos(5, 0, 0) * Box(1, 1, 1)\n",
+        w=1.0,
+    )
+
+    code = flatten(items, root).code
+
+    with pytest.raises(ValueError, match="exactly one solid"):
+        run_script(code, "<flattened>")
+
+
+# --- params: each leaf its own -----------------------------------------------------
+
+
+def test_placements_differing_only_in_params_build_their_own_solids_and_copies_share_one():
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    other = leaf("other", recipe=PLATE, params=_float_params(w=4.0))
+    root = assembly(
+        "rack",
+        [
+            member("narrow", bar),
+            member("wide", bar, params={"w": 9}, at=_pose(0, 10, 0)),
+            member("plate", other, at=_pose(0, 40, 0)),
+            member("bolt", bar, pattern=[_pose(20, 0, 0), _pose(30, 0, 0)]),
+        ],
+    )
+    items = _items(bar, other, root)
+
+    flat = flatten(items, root["key"])
+    tree = _built(flat.code)
+
+    assert [p.name for p in tree.parts] == ["narrow", "wide", "plate", "bolt[0]", "bolt[1]"]
+    widths = [p.solid.bounding_box().size.X for p in tree.parts]
+    assert widths == pytest.approx([4.0, 9.0, 4.0, 4.0, 4.0])
+    # The narrow bar and both bolts are one leaf, built once; the wide bar another.
+    assert flat.parts == (0, 1, 2, 0, 0)
+    assert len(flat.leaves) == 3
+
+
+def test_a_leaf_that_writes_into_its_params_changes_no_other_leaf():
+    grows = (
+        "from build123d import Box\n\nparams = {'w': 1.0}\n\n"
+        "params['w'] = params['w'] * 2\nresult = Box(params['w'], 1, 1)\n"
+    )
+    piece = leaf("piece", recipe=grows, params=_float_params(w=1.0))
+    root = assembly(
+        "pair",
+        [member("small", piece), member("large", piece, params={"w": 3.0}, at=_pose(10, 0, 0))],
+    )
+
+    tree = _built(flatten(_items(piece, root), root["key"]).code)
+
+    assert [p.solid.bounding_box().size.X for p in tree.parts] == pytest.approx([2.0, 6.0])
+
+
+def test_each_param_name_is_written_once_a_leaf_and_once_for_its_recipe():
+    name = "a_long_parameter_name"
+    recipe = f"from build123d import Box\nparams = {{'{name}': 1.0}}\nresult = Box(params['{name}'], 1, 1)\n"
+    piece = leaf("piece", recipe=recipe, params={name: {"type": "float", "value": 1.0}})
+    root = assembly(
+        "row",
+        [
+            member(f"p{n}", piece, params={name: float(n + 1)}, at=_pose(10 * n, 0, 0))
+            for n in range(3)
+        ],
+    )
+
+    code = flatten(_items(piece, root), root["key"]).code
+
+    assert code.count(name) == 3 + 1 + 1  # the literal, the recipe's names, its function
+
+
+def test_a_tree_whose_params_would_pass_the_cap_is_refused_before_a_recipe_is_read(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
+
+    # Ungated, so reading it would refuse it for that instead; under the cap
+    # itself, and past it by its declared value alone.
+    def unreached(*args, **kwargs):
+        raise AssertionError("resolved a tree already past the cap")
+
+    monkeypatch.setattr(flatten_module, "resolve", unreached)
+    recipe = "import os\nfrom build123d import Box\nparams = {'tag': 'p'}\nresult = Box(1, 1, 1)\n"
+    piece = leaf("piece", recipe=recipe, params={"tag": {"type": "str", "value": "t" * 300}})
+    root = assembly("one", [member("piece", piece)])
+
+    with pytest.raises(FlattenRefused, match="more than 200 bytes"):
+        flatten(_items(piece, root), root["key"])
+
+
+def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
+    # Above what is counted before writing, below what is written.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4500)
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("row", [member("bolt", bar, pattern=[_pose(10 * n, 0, 0) for n in range(40)])])
+
+    with pytest.raises(FlattenRefused, match="more than 4500 bytes"):
+        flatten(_items(bar, root), root["key"])
+
+
+def test_the_prefix_on_every_line_is_counted_before_a_line_is_written(monkeypatch):
+    # Past the cap only once the prefix each part and call line writes is counted.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4000)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("row", [member("bolt", bar, pattern=[_pose(0, 0, 0) for _ in range(40)])])
+
+    with pytest.raises(FlattenRefused, match="more than 4000 bytes"):
+        flatten(_items(bar, root), root["key"])
+
+
+def _deep_chain() -> tuple[dict, str]:
+    """Two leaves sixteen groups deep: a jaw and a pattern of eight screws."""
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    inner = assembly(
+        "l0", [member("jaw", jaw), member("screw", screw, pattern=[_pose(0, 0, 0)] * 8)]
+    )
+    documents = [jaw, screw, inner]
+    for depth in range(1, 16):
+        inner = assembly(f"l{depth}", [member(f"m{depth}", inner)])
+        documents.append(inner)
+    return _items(*documents), inner["key"]
+
+
+def test_a_tree_the_cap_holds_exactly_still_flattens(monkeypatch):
+    # What is counted before writing is never more than what is written: here a
+    # part line counted 129 bytes long, or a group indented one line more, would
+    # count past it.
+    items, root = _deep_chain()
+    written = len(flatten(items, root).code.encode())
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", written)
+
+    assert len(flatten(items, root).code.encode()) == written
+
+
+def test_what_a_deep_tree_brings_is_counted_in_full_before_a_line_is_written(monkeypatch):
+    # A byte under what is counted for it: its two recipes, its two calls, its nine
+    # parts and sixteen groups, each with the prefix as often as it is written.
+    # Leaving out any of them, or the prefix anywhere, counts it under the cap.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 8301)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    items, root = _deep_chain()
+
+    with pytest.raises(FlattenRefused, match="more than 8301 bytes"):
+        flatten(items, root)
+
+
+def test_a_recipe_naming_a_prefix_of_more_digits_than_any_count_still_flattens():
+    # More digits than Python reads as one integer; no prefix the script picks is spelled so.
+    name = "_flat" + "1" * 5000 + "_x"
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{name} = 1\n"
+        f"result = Box(params['w'] * {name}, 1, 1)\n"
+    )
+    items, root = _one(recipe, w=1.0)
+
+    assert "_flat_one(" in flatten(items, root).code
+
+
+def test_a_recipes_long_names_do_not_lengthen_the_names_the_script_writes():
+    long = "_flat_" + "_" * 2000
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{long} = 1\n"
+        f"result = Box(params['w'] * {long}, 1, 1)\n"
+    )
+    piece = leaf("piece", recipe=recipe, params=_float_params(w=1.0))
+    root = assembly(
+        "row", [member("bolt", piece, pattern=[_pose(10 * n, 0, 0) for n in range(50)])]
+    )
+
+    code = flatten(_items(piece, root), root["key"]).code
+
+    # The recipe once, and fifty part lines of their own size, whatever its names.
+    assert len(code) < len(recipe) + 50 * 200
+
+
+def test_a_tree_whose_literal_would_pass_the_cap_is_refused_before_a_line_is_written(
+    monkeypatch,
+):
+    # Past the cap by the literal's entries alone: without them the script is half of it.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 3000)
+
+    def unwritten(*args, **kwargs):
+        raise AssertionError("wrote a script already past the cap")
+
+    monkeypatch.setattr(flatten_module, "_Script", unwritten)
+    # Every leaf's params are keyed by its path, three long names deep.
+    recipe = (
+        "from build123d import Box\nparams = {'a': 1.0, 'b': 1.0, 'c': 1.0}\n"
+        "result = Box(params['a'], params['b'], params['c'])\n"
+    )
+    piece = leaf("piece", recipe=recipe, params=_float_params(a=1.0, b=1.0, c=1.0))
+    inner = assembly(
+        "inner",
+        [
+            member(f"p{n}", piece, params={"a": float(n + 1)}, at=_pose(10 * n, 0, 0))
+            for n in range(4)
+        ],
+    )
+    middle = assembly("middle", [member("m" * 100, inner)])
+    root = assembly("deep", [member("r" * 100, middle)])
+
+    with pytest.raises(FlattenRefused, match="more than 3000 bytes"):
+        flatten(_items(piece, inner, middle, root), root["key"])
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "_flat_params = 3\n",
+        "try:\n    raise ValueError\nexcept ValueError as _flat_params:\n    pass\n",
+    ],
+    ids=["assigned", "except-as"],
+)
+def test_a_recipe_naming_what_the_script_names_its_own_still_builds_as_alone(binding):
+    recipe = (
+        "from build123d import Box\n\nparams = {'w': 2.0}\n\n"
+        + binding
+        + "result = Box(params['w'] * 3, 1, 1)\n"
+    )
+    items, root = _one(recipe, w=2.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(6.0)
+
+
+#: A recipe binding what the script would name its params, to a value of its own.
+_CAPTURES = (
+    "from build123d import Box\nparams = {'w': 2.0}\n_flat_params = {'w': 5.0}\n"
+    "result = Box(params['w'], 1, 1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "import math\nfrom build123d import Box\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * math.cos(0), 1, 1)\n",
+        "# first\nfrom build123d import Box\nparams = {'w': 2.0}\nresult = Box(params['w'], 1, 1)\n",
+    ],
+    ids=["sorting-first", "sorting-last"],
+)
+def test_every_recipe_is_read_for_the_names_the_script_may_not_take(other):
+    # The capturing recipe sorts before the other one, then after it.
+    assert (_CAPTURES < other) == ("math" in other)
+    captures = leaf("captures", recipe=_CAPTURES, params=_float_params(w=2.0))
+    plain = leaf("plain", recipe=other, params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", captures), member("b", plain, at=_pose(10, 0, 0))])
+
+    tree = _built(flatten(_items(captures, plain, root), root["key"]).code)
+
+    assert [p.solid.bounding_box().size.X for p in tree.parts] == pytest.approx([2.0, 2.0])
+
+
+def test_the_script_takes_the_least_prefix_no_recipe_name_starts_with():
+    items, root = _one(
+        "from build123d import Box\nparams = {'w': 2.0}\n_flat_x = 1\n"
+        "_flat1_params = {'w': 5.0}\nresult = Box(params['w'] * _flat_x, 1, 1)\n",
+        w=2.0,
+    )
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(2.0)
+
+
+# --- one run for every leaf ---------------------------------------------------------
+
+
+def test_a_star_import_binds_only_its_own_leafs_names():
+    # The builtin pow of two ints is an int, which range takes; math's is a float.
+    counts = (
+        "from build123d import *\nparams = {'n': 3}\n"
+        "result = Box(len(list(range(pow(params['n'], 1)))), 1, 1)\n"
+    )
+    trig = (
+        "from math import *\nfrom build123d import Box\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * cos(0), 1, 1)\n"
+    )
+    a = leaf("a", recipe=counts, params={"n": {"type": "int", "value": 3}})
+    b = leaf("b", recipe=trig, params=_float_params(w=2.0))
+    root = assembly("two", [member("b", b), member("a", a, at=_pose(10, 0, 0))])
+
+    tree = _built(flatten(_items(a, b, root), root["key"]).code)
+
+    assert [p.solid.bounding_box().size.X for p in tree.parts] == pytest.approx(
+        [_width_alone(trig, {"w": 2.0}), _width_alone(counts, {"n": 3})]
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "UNITS_PER_METER[Unit.MM] = 2000",
+        "UNITS_PER_METER.update({})",
+        "table = UNITS_PER_METER",
+        "Box.label = 'shared'",
+        "UNITS_PER_METER |= {Unit.MM: 2000}",
+        "del UNITS_PER_METER",
+    ],
+    ids=["entry", "method", "alias", "attribute", "augmented", "deleted"],
+)
+def test_a_leaf_that_could_change_what_another_leaf_imports_is_refused(line):
+    items, root = _one(
+        f"from build123d import *\nparams = {{'w': 1.0}}\n{line}\nresult = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    with pytest.raises(FlattenRefused, match="'(UNITS_PER_METER|Box)'"):
+        flatten(items, root)
+
+
+#: A recipe that keeps a build context open past its call: a generator suspended
+#: inside ``with BuildPart()`` and ``with Locations(...)``, kept alive by a cycle
+#: through its own frame. Alone it builds at x = 0; any leaf built after it in one
+#: script would be built inside that context, at x = 100.
+HOLDS = (
+    "from build123d import Box, BuildPart, Locations\n"
+    "params = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+    "def hold():\n    with BuildPart():\n        with Locations((100, 0, 0)):\n"
+    "            me = yield 0\n            yield me\n"
+    "held = hold()\nnext(held)\nheld.send(held)\n"
+)
+PLAIN = "from build123d import Box\nparams = {'w': 2.0}\nresult = Box(params['w'], 1, 1)\n"
+
+
+def test_a_leaf_that_could_hold_a_build_open_for_the_leaves_after_it_is_refused():
+    assert validate_recipe(HOLDS).ok and validate_recipe(PLAIN).ok
+    a = leaf("a", recipe=HOLDS, params=_float_params(w=1.0))
+    b = leaf("b", recipe=PLAIN, params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", a), member("b", b, at=_pose(0, 10, 0))])
+
+    with pytest.raises(FlattenRefused, match="recipe of 'a' holds a yield"):
+        flatten(_items(a, b, root), root["key"])
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "import build123d\nt = build123d.UNITS_PER_METER\n",
+        "import build123d\nview = build123d\ntable = view.UNITS_PER_METER\n"
+        "table[view.Unit.MM] = 10.0\n",
+        "import build123d as b3d\nview = b3d\n",
+        "import build123d\nlabels = [build123d]\n",
+    ],
+    ids=["a-shared-attribute", "an-alias-writing-it", "an-alias-of-an-alias", "in-a-list"],
+)
+def test_a_leaf_using_a_module_other_than_to_read_an_attribute_of_it_is_refused(lines):
+    items, root = _one(
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{lines}result = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    with pytest.raises(FlattenRefused, match="'(build123d|b3d)"):
+        flatten(items, root)
+
+
+def test_a_leaf_rebinding_a_module_name_it_imports_is_not_taken_for_a_use_of_the_module():
+    # Binding the name again hands the module to nothing: only a read of it can.
+    items, root = _one(
+        "from build123d import Box\nimport build123d\nparams = {'w': 1.0}\n"
+        "build123d = None\nresult = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    assert flatten(items, root).parts == (0,)
+
+
+def test_a_leaf_binding_a_runtime_name_it_never_uses_is_flattened():
+    # Bound inside an if, so where it is bound cannot be told from the text; with
+    # no use of it, there is nothing a use could find otherwise in a function.
+    items, root = _one(
+        "from build123d import Box\nparams = {'w': 1.0}\n"
+        "if params['w'] > 0:\n    max = 1\nresult = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    assert flatten(items, root).parts == (0,)
+
+
+def test_a_recipe_placed_with_many_params_is_read_once(monkeypatch):
+    read = []
+
+    def counted(recipe):
+        read.append(recipe)
+        return canonical_recipe(recipe)
+
+    monkeypatch.setattr("cadless.catalog.flatten.canonical_recipe", counted)
+    peg = leaf("peg", recipe=PLAIN, params=_float_params(w=1.0))
+    placed = [
+        member(f"p{i}", peg, params={"w": float(i + 1)}, at=_pose(10 * i, 0, 0)) for i in range(4)
+    ]
+    root = assembly("row", placed)
+
+    flat = flatten(_items(peg, root), root["key"])
+
+    assert (flat.parts, len(read)) == ((0, 1, 2, 3), 1)
+
+
+def test_recipes_differing_only_in_a_comment_are_one_leaf_as_in_the_closure():
+    a = leaf("a", recipe=PLAIN, params=_float_params(w=2.0))
+    b = leaf("b", recipe=PLAIN + "# the same leaf\n", params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", a), member("b", b, at=_pose(10, 0, 0))])
+    items = _items(a, b, root)
+
+    flat = flatten(items, root["key"])
+    resolved = resolve(closure_of(items, root["key"]), root["key"], _key_of)
+
+    assert flat.parts == tuple(part["solid"] for part in resolved.parts) == (0, 0)
+    assert len(flat.leaves) == 1
+
+
+@pytest.mark.parametrize(
+    "type_parameter",
+    ["_flat_params", "**_flat_params", "*_flat_params"],
+    ids=["type-var", "param-spec", "type-var-tuple"],
+)
+def test_a_type_parameter_named_as_the_script_names_its_own_still_builds_as_alone(type_parameter):
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 2.0}}\n"
+        f"def g[{type_parameter}]():\n    return params['w']\nresult = Box(g(), 1, 1)\n"
+    )
+    assert validate_recipe(recipe).ok
+    items, root = _one(recipe, w=2.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(
+        _width_alone(recipe, {"w": 2.0})
+    )
+
+
+def test_a_star_import_is_written_out_as_the_names_its_recipe_uses_and_no_others():
+    items, root = _one(PLATE, w=30.0)
+
+    code = flatten(items, root).code
+
+    assert "    from build123d import Box\n" in code
+
+
+def test_a_turn_writes_no_negative_zero():
+    # -0.0 and 0.0 place alike, so each is written as 0.0: one placement, one text.
+    assert flatten_module._text((-0.0, 1, -2.5)) == "(0.0, 1.0, -2.5)"
+
+
+def test_a_leaf_reading_an_entry_of_a_shared_value_builds_as_alone():
+    reads = (
+        "from build123d import *\nparams = {'w': 100.0}\n"
+        "result = Box(UNITS_PER_METER[Unit.MM] / params['w'], 1, 1)\n"
+    )
+    items, root = _one(reads, w=100.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(
+        _width_alone(reads, {"w": 100.0})
+    )
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "row = [Pos(3 * i, 0, 0) * Box(params['w'], 1, 1) for i in range(2)]\n"
+        "result = row[0]\nfor i in range(1, 2):\n    result = result + row[i]\n"
+        "result = result.solids()[0]\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "for Pos in [Pos(1, 0, 0)]:\n    result = Pos * Box(params['w'], 1, 1)\n",
+        "params = {'w': 2.0}\nside = 2\nfrom build123d import *\n"
+        "result = Box(params['w'], side, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "def bar(x):\n    return Box(x, depth, 1)\ndepth = 1.0\nresult = bar(params['w'])\n",
+        "from math import *\nfrom build123d import *\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * pow(1, 1), 1, 1)\n",
+        "from math import pow\nfrom build123d import *\nparams = {'w': 2.0}\n"
+        "result = Box(params['w'] * pow(1, 1), 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "slice = Box(params['w'], 1, 1)\nresult = slice\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "sum = 0\nfor h in [params['w']]:\n    sum += h\nresult = Box(sum, 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "w = 0\nfor round in [params['w']]:\n    w = round\nresult = Box(w, 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "xs = [len for len in [params['w']]]\nresult = Box(xs[0], 1, 1)\n",
+        "from build123d import *\nparams = {'w': 2.0}\n"
+        "def f(max):\n    return max\nresult = Box(f(params['w']), 1, 1)\n",
+    ],
+    ids=[
+        "comprehension-target",
+        "imported-name-rebound",
+        "star-import-after-code",
+        "helper-defined-before-what-it-reads",
+        "builtin-imported-by-star-first",
+        "builtin-imported-by-name-first",
+        "builtin-assigned-first",
+        "builtin-accumulated",
+        "builtin-as-a-loop-variable",
+        "builtin-as-a-comprehension-target",
+        "builtin-as-an-argument",
+    ],
+)
+def test_a_leaf_whose_names_resolve_alike_in_a_function_builds_as_alone(recipe):
+    items, root = _one(recipe, w=2.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(
+        _width_alone(recipe, {"w": 2.0})
+    )
+
+
+# --- a solid item --------------------------------------------------------------------
+
+
+def test_a_solid_item_flattens_to_its_recipe_run_with_its_declared_values():
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=12))
+
+    flat = flatten(_items(plate), plate["key"])
+
+    assert extract_params(flat.code) == {"w": 12.0}
+    assert _built(flat.code).parts[0].solid.bounding_box().size.X == pytest.approx(12.0)
+    assert flat.motion is None
+
+
+def test_a_solid_item_whose_recipe_the_gate_refuses_is_refused():
+    plate = leaf(
+        "plate",
+        recipe="import os\nfrom build123d import Box\nparams = {'w': 1.0}\nresult = Box(1, 1, 1)\n",
+        params=_float_params(w=1.0),
+    )
+
+    with pytest.raises(FlattenRefused, match="gate"):
+        flatten(_items(plate), plate["key"])
+
+
+def test_a_solid_item_is_gated_as_its_declared_values_write_it():
+    # The literal's own value passes; the declared one formats a repr, which a recipe may not.
+    recipe = "from build123d import Box\nparams = {'tag': 'plain'}\nresult = Box(1, 1, 1)\n"
+    plate = leaf("plate", recipe=recipe, params={"tag": {"type": "str", "value": "as %r"}})
+
+    with pytest.raises(FlattenRefused, match="gate"):
+        flatten(_items(plate), plate["key"])
+
+
+# --- motion, version 1 over leaf ordinals -------------------------------------------
+
+
+def test_a_member_put_on_whole_carries_its_parts_along_its_own_release():
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    clamp = assembly(
+        "clamp",
+        [member("jaw", jaw), member("screw", screw, at=_pose(3, 0, 0), release=[1.0, 0.0, 0.0])],
+    )
+    root = assembly(
+        "fixture-plate",
+        [
+            member("plate", plate),
+            member("clamp", clamp, at=_pose(5, 2, 4, QUARTER), release=[0.0, 0.0, 1.0]),
+        ],
+        steps=[{"instruction": "Fit the clamp", "members": ["clamp"], "pose": {}}],
+    )
+
+    flat = flatten(_items(plate, jaw, screw, clamp, root), root["key"])
+
+    motion = flat.motion
+    assert motion_problems(motion, range(3)) == []
+    assert json.loads(flat.assembly_json()) == motion
+    # The clamp's step first, its two leaves at once; the plate, named by no step, after.
+    assert motion["order"] == [1, 2, 0]
+    assert motion["steps"] == [[1, 2], [0]]
+    assert motion["releases"][0] == []
+    assert motion["releases"][1] == pytest.approx([0.0, 0.0, 1.0])
+    assert motion["releases"][2] == pytest.approx([0.0, 0.0, 1.0])
+
+
+def test_an_opened_members_parts_come_off_along_their_own_releases_turned_into_the_world():
+    items, root = _three_levels()
+    resolved = resolve(closure_of(items, root), root, _key_of)
+
+    motion = flatten(items, root).motion
+
+    # The jaw comes off along x in its frame and the screw along y: in the world, the first
+    # and second columns of the turn the closure places each by.
+    jaw, screw = (resolved.parts[n]["location"] for n in (0, 1))
+    assert motion["releases"][0] == pytest.approx([jaw[0], jaw[4], jaw[8]], abs=1e-6)
+    assert motion["releases"][1] == pytest.approx([screw[1], screw[5], screw[9]], abs=1e-6)
+    assert motion_problems(motion, range(4)) == []
+
+
+def test_where_every_placement_is_opened_a_part_comes_off_along_its_nearest_release():
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    inner = assembly("inner", [member("jaw", jaw, release=[1.0, 0.0, 0.0], use="opened")])
+    root = assembly("outer", [member("inner", inner, release=[0.0, 0.0, 1.0], use="opened")])
+
+    motion = flatten(_items(jaw, inner, root), root["key"]).motion
+
+    assert motion["releases"] == [pytest.approx([1.0, 0.0, 0.0])]
+
+
+def test_a_step_naming_a_pattern_puts_on_every_copy_of_it():
+    items, root = _three_levels()
+
+    motion = flatten(items, root).motion
+
+    assert motion["steps"] == [[2, 3], [0, 1]]
+
+
+def test_a_tree_stating_no_release_has_no_motion():
+    items, root = _fixture_plate()
+
+    flat = flatten(items, root)
+
+    assert flat.motion is None
+    assert flat.assembly_json() is None
+
+
+def test_a_release_of_no_length_is_no_heading():
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly(
+        "pair",
+        [member("a", jaw, release=[0.0, 0.0, 0.0]), member("b", jaw, at=_pose(10, 0, 0))],
+        steps=[{"instruction": "Fit a", "members": ["a"], "pose": {}}],
+    )
+
+    assert flatten(_items(jaw, root), root["key"]).motion is None
+
+
+# --- refused ---------------------------------------------------------------------------
+
+
+def test_a_tree_past_the_cap_is_refused_before_it_is_resolved(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
+
+    def unreached(*args, **kwargs):
+        raise AssertionError("resolved a tree already past the cap")
+
+    monkeypatch.setattr(flatten_module, "resolve", unreached)
+    items, root = _fixture_plate()
+
+    with pytest.raises(FlattenRefused, match="more than 200 bytes"):
+        flatten(items, root)
+
+
+def test_a_solid_item_is_held_to_the_cap_in_bytes_not_characters(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 400)
+    # Under 400 characters, over 400 bytes.
+    recipe = PLATE + "# " + "\u20ac" * 150 + "\n"
+    plate = leaf("plate", recipe=recipe, params=_float_params(w=30.0))
+
+    with pytest.raises(FlattenRefused, match="more than 400 bytes"):
+        flatten(_items(plate), plate["key"])
+
+
+def test_a_solid_item_is_held_to_the_cap_as_its_declared_values_are_written(monkeypatch):
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 400)
+    # Two hundred characters, each written as four: under the cap as declared, past it
+    # as written into the recipe.
+    recipe = "from build123d import Box\nparams = {'tag': 'p'}\nresult = Box(1, 1, 1)\n"
+    plate = leaf("plate", recipe=recipe, params={"tag": {"type": "str", "value": "\x01" * 200}})
+
+    with pytest.raises(FlattenRefused, match="more than 400 bytes"):
+        flatten(_items(plate), plate["key"])
+
+
+def test_a_leaf_is_named_in_the_literal_by_the_first_part_it_builds():
+    bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("pair", [member("first", bar), member("second", bar, at=_pose(10, 0, 0))])
+
+    flat = flatten(_items(bar, root), root["key"])
+
+    assert flat.params == {"first:w": 4.0}
+
+
+def test_a_placed_value_the_gate_refuses_is_refused_with_the_script():
+    # The recipe's own literal passes; the value it is placed with formats a repr.
+    recipe = "from build123d import Box\nparams = {'tag': 'plain'}\nresult = Box(1, 1, 1)\n"
+    tagged = leaf("tagged", recipe=recipe, params={"tag": {"type": "str", "value": "plain"}})
+    root = assembly("one", [member("tagged", tagged, params={"tag": "as %r"})])
+
+    with pytest.raises(FlattenRefused, match="the script written does not pass"):
+        flatten(_items(tagged, root), root["key"])
+
+
+def test_a_tree_the_closure_refuses_is_refused():
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    root = assembly("loose", [member("jaw", jaw)])
+
+    with pytest.raises(FlattenRefused, match="not in the tree"):
+        flatten(_items(root), root["key"])
+
+
+@pytest.mark.parametrize(
+    ("recipe", "refusal"),
+    [
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "width = abs(-params['w'])\nabs = 1\nresult = Box(width, abs, 1)\n",
+            "binds 'abs'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "for abs in [abs(-params['w'])]:\n    result = Box(abs, 1, 1)\n",
+            "binds 'abs'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "def make():\n    return Box(abs(-params['w']), 1, 1)\n"
+            "result = make()\nabs = 1\n",
+            "binds 'abs'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "try:\n    w = max(params['w'], 1.0)\n    max = None\n"
+            "except Exception:\n    w = 5.0\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "if params['w'] > 0:\n    w = max(params['w'], 1.0)\n    max = None\n"
+            "result = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\nk = (max := 3)\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\nys = [(max := y) for y in [1]]\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "try:\n    k = 1\nexcept Exception as max:\n    k = 2\n"
+            "result = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = round(params['w'])\nfrom math import floor as round\nresult = Box(w, 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max: int\nresult = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = len([params['w'], 1])\ng = lambda a=(len := 3): a\nresult = Box(w, 1, 1)\n",
+            "binds 'len'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max = 1\ndel max\nresult = Box(max(params['w'], 1.0), 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "helper = split_and_join\nsplit_and_join = None\nresult = Box(params['w'], 1, 1)\n",
+            "binds 'split_and_join'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "max = max(params['w'], 1.0)\nresult = Box(max, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "for round in []:\n    pass\nresult = Box(round(params['w']), 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "d = {}\nd[max], max = 2, 1\nresult = Box(params['w'], 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nfrom math import floor as round\n"
+            "w = round(params['w'])\ntry:\n    k = 1\nexcept Exception as round:\n    k = 2\n"
+            "result = Box(w, 1, 1)\n",
+            "binds 'round'",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\n"
+            "w = max(params['w'], 1.0)\ndef f(a=(max := 3)):\n    return a\nresult = Box(w, 1, 1)\n",
+            "binds 'max'",
+        ),
+        (
+            "params = {'w': 1.0}\nif params['w'] > 0:\n    from build123d import *\n"
+            "result = Box(params['w'], 1, 1)\n",
+            "imports \\* inside a block",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "if result:\n    return\n",
+            "return outside",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "yield result\n",
+            "holds a yield",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "def later():\n    yield 0\n",
+            "holds a yield",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "def later():\n    yield from [0]\n",
+            "holds a yield from",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "later = lambda: (yield)\n",
+            "holds a yield",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "await result\n",
+            "await outside",
+        ),
+        (
+            "from build123d import *\nimport os\nparams = {'w': 1.0}\n"
+            "result = Box(params['w'], 1, 1)\n",
+            "'piece' does not pass the recipe gate",
+        ),
+    ],
+    ids=[
+        "read",
+        "for",
+        "in-a-function",
+        "later-in-a-try",
+        "later-in-an-if",
+        "walrus",
+        "walrus-in-a-comprehension",
+        "except-as",
+        "import-as",
+        "annotation-alone",
+        "walrus-in-a-lambda-default",
+        "deleted-then-read",
+        "runtime-helper",
+        "assigned-from-itself",
+        "loop-variable-read-after-its-loop",
+        "read-in-its-own-targets",
+        "except-as-after-an-import",
+        "walrus-in-a-def-default",
+        "star-in-a-block",
+        "return",
+        "yield",
+        "yield-in-a-function",
+        "yield-from-in-a-function",
+        "yield-in-a-lambda",
+        "await",
+        "ungated",
+    ],
+)
+def test_a_leaf_recipe_that_would_not_build_alike_inside_a_script_is_refused(recipe, refusal):
+    items, root = _one(recipe, w=1.0)
+
+    with pytest.raises(FlattenRefused, match=refusal):
+        flatten(items, root)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            "from build123d import *\nparams = {'w': 1.0}\ntype = 5\nresult = Box(params['w'], 1, 1)\n",
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(type(params['w'])(1), 1, 1)\n",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n",
+            "from build123d import *\nparams = {'w': 1.0}\nshape = Box(params['w'], 1, 1)\n",
+        ),
+    ],
+    ids=["a-name-another-binds", "no-result"],
+)
+def test_each_recipe_is_gated_alone_and_not_only_with_the_others(first, second):
+    a = leaf("a", recipe=first, params=_float_params(w=1.0))
+    b = leaf("b", recipe=second, params=_float_params(w=1.0))
+    root = assembly("two", [member("a", a), member("b", b, at=_pose(10, 0, 0))])
+
+    with pytest.raises(FlattenRefused, match="'b' does not pass the recipe gate"):
+        flatten(_items(a, b, root), root["key"])

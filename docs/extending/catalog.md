@@ -330,6 +330,27 @@ another unit, or a `params` literal holding a list or a mapping.
 it refuses a tree that builds more parts than a build may have, counting parts
 (not groups) over the items without expanding the tree.
 
+`cadless.catalog.flatten.flatten` writes a tree of schema-2 items as one standalone
+script, for a reader that knows only scripts. The script passes the recipe gate and
+builds what the closure builds: the same parts, under the same names and paths, at the
+same places, each built from its recipe with its own params (a solid item's one part
+reads back as `part0`, the name a build gives a part it did not label, where the
+closure names it by its key). Each recipe becomes a
+function of its params, called once for each distinct leaf; the one `params` literal
+holds every leaf's params as `<leaf path>:<name>`, so two placements of one recipe
+that differ only in params build as two solids. Beside the script it returns an
+`assembly.json` motion (version 1, over the parts' ordinals, played flat), or none
+where no placement states a release. It refuses a recipe that would build otherwise
+inside one script than alone: one that yields anywhere (a generator suspended inside
+a `with` would hold that build context open for every later leaf), returns or awaits
+at its top level, imports `*` inside a block, binds a name the runtime provides (a
+builtin) where a use of it may come first, changes, by name, anything it imports
+(every leaf of the script shares those), or uses an imported module other than by
+reading an attribute of it. The script is held to the code a step may hold, counted
+before any recipe is read and again before any line of it is written. It runs every
+leaf under one build's time and memory limits, where the closure gives each leaf its
+own, so a tree the closure builds can run out of either flattened.
+
 `load_manifest` reads `manifest.json`, or `item.json` where there is none. A
 `manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,
 as before, `2` a schema-2 item, anything else is refused. An `item.json` is only

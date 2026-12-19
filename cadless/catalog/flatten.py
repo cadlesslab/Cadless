@@ -1,0 +1,919 @@
+"""A schema-2 item as one standalone script: nested labelled compounds, a params literal, a motion.
+
+A reader that knows only scripts -- a version's ``code``, an older client --
+gets a nested item as one script that passes the gate as a generated script
+does, and builds what the item's closure builds: the same leaves, each built
+from its recipe with its own params, placed where the closure places it, named
+and grouped as the closure names and groups it. So the script is written from
+the closure rather than from the items: :func:`~cadless.catalog.tree.closure_of`
+and :func:`~cadless.closure.resolve` decide what is placed where, and refuse
+what they refuse, and nothing here decides it again. A solid item is the one
+exception: it is its own recipe, so its one part reads back under the name a
+build gives a part it did not label, where the closure names it by its key.
+
+The script:
+
+- **One function for each distinct recipe**, its body the recipe's own, called
+  once for each distinct leaf with a dict of its own holding that leaf's params.
+  Two placements of one recipe that differ only in params are two calls, and
+  two solids.
+- **Each recipe's imports in its own function**, a ``*`` written out as the
+  names the recipe reads from that module. Hoisted to the top, one recipe's
+  ``from math import *`` would put ``math.pow`` in place of the builtin every
+  other recipe calls.
+- **No recipe changes, by name, what it imports.** The closure builds each leaf
+  in a run of its own; one script runs every leaf in one, handing each the same
+  objects. So a recipe that writes into, augments or deletes from anything an
+  imported name reaches is refused, and so is one that uses an imported mutable
+  value -- a dict, list or set -- other than by reading an entry of it, or an
+  imported module other than by reading an attribute of it. The check follows
+  names only; the runtime's own check on build123d's classes stands behind it.
+- **No recipe yields**, in a function of its own or anywhere else. A generator
+  suspended inside a ``with`` keeps that context open after the recipe's call
+  returns, and every leaf built after it would be built inside it: moved,
+  turned or multiplied.
+- **One params literal**, every leaf's params under ``<leaf>:<name>``, the leaf
+  named by the path of the first part it builds. Each name is written once a
+  leaf: a call names its leaf, and its recipe's names are written once.
+- **Each part placed at its world placement**, as the closure's kit places it,
+  inside a ``Compound`` labelled for each member it sits in. The root is not
+  labelled: the closure's paths start below it.
+
+Rejected: placing each group relative to its parent, as the item does. The
+script would read closer to the item, but its placements would be composed a
+second time, by the kernel, apart from the closure's, and could differ from them
+in the last digits.
+
+Bounded by :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, the most a step's
+code may hold: the script is a version's code, and one past it could not be
+carried as a step. Every leaf's params are in the script, so a tree of a few
+small documents can ask for a script many times their size; what it must hold
+is counted from the closure before any recipe is read, and a tree past the cap
+is refused then.
+
+One script runs every leaf under one build's time and memory limits, where the
+closure builds each leaf in a child of its own under limits of its own; so a
+tree the closure builds could run out of either flattened. Accepted: the
+script is a reader's copy of the item, which the closure builds, and a limit
+per leaf would need a run per leaf, which a script cannot ask for.
+
+The motion is version 1, over the parts' ordinals, played flat: each part comes
+off along the release of the outermost placement on its path that puts what it
+places on whole (``use: "unit"``), or, where every placement on its path is
+opened, along the nearest release stated on it; each turned into the world, in
+the order the root's steps put its members on.
+"""
+
+from __future__ import annotations
+
+import ast
+import functools
+import hashlib
+import json
+import math
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+
+from cadless.assembly_guide import motion_payload
+from cadless.assembly_motion import HEADING_EPSILON, require_motion
+from cadless.catalog.item import ItemV2, Placement, SolidBody
+from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.catalog.tree import closure_of
+from cadless.closure import (
+    HERE,
+    ClosureRefused,
+    Leaf,
+    Members,
+    ResolvedLeaf,
+    composed,
+    resolve,
+    turn_rows,
+)
+from cadless.item_key import canonical_params, canonical_recipe, typed_params
+from cadless.params import PARAMS_VARIABLE, apply_param_overrides, extract_params
+from cadless.validation import validate_recipe
+
+#: What separates a leaf's name from a param's in the script's literal.
+PARAM_SEPARATOR = ":"
+
+#: What a leaf's name joins the names on its path with.
+PATH_SEPARATOR = "/"
+
+#: What a recipe may not hold at its top level: each is refused outside a
+#: function, and inside the one it is wrapped in would end it or turn it into
+#: something else than a build.
+_ONLY_IN_A_FUNCTION = {
+    ast.Return: "return",
+    ast.Await: "await",
+}
+
+#: What a recipe may not hold anywhere: a generator suspended inside a ``with``
+#: holds that context open past the recipe's call, for every leaf after it.
+_YIELDS = {ast.YieldFrom: "yield from", ast.Yield: "yield"}
+
+#: The kinds of value a module hands every script alike and a script can change.
+_MUTABLE = (dict, list, set, bytearray)
+
+
+class FlattenRefused(ValueError):
+    """The item cannot be written as one script; the message says why."""
+
+
+@dataclass(frozen=True)
+class FlatLeaf:
+    """A distinct leaf of the script: its recipe, the typed params it is built with,
+    and the entry of the script's literal each param is read from."""
+
+    name: str
+    recipe: str
+    params: dict[str, object]
+    types: dict[str, str]
+    keys: dict[str, str]
+
+
+@dataclass(frozen=True)
+class Flattened:
+    """An item as one script.
+
+    ``params`` is the script's params literal; ``parts`` the leaf, by its place in
+    ``leaves``, each part of the build is made from, by the part's ordinal; and
+    ``motion`` the motion over those ordinals, or ``None`` where no part has a
+    heading and so nothing would move.
+    """
+
+    code: str
+    params: dict[str, object]
+    leaves: tuple[FlatLeaf, ...]
+    parts: tuple[int, ...]
+    motion: dict | None
+
+    def assembly_json(self) -> bytes | None:
+        """The motion as the file a build writes it to, or ``None`` where there is none."""
+        if self.motion is None:
+            return None
+        return json.dumps(self.motion).encode("utf-8")
+
+
+def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
+    """The item ``root`` heads in ``items``, by key, as one script.
+
+    Raises :class:`FlattenRefused` for whatever the closure refuses; for a
+    script past ``MOST_CODE_BYTES``, counted from the closure before any recipe
+    is read; for a recipe, or the script, that does not pass the recipe gate;
+    and for a recipe that would build otherwise as the body of a function --
+    one that yields anywhere, returns or awaits at its top level, imports ``*``
+    inside a block, binds a name the runtime also provides where a use of it may
+    come first, or changes by name what it imports.
+    """
+    try:
+        closure = closure_of(items, root)
+        _bounded(_least_size(closure.values()))
+        item = items[root]
+        if isinstance(item.body, SolidBody):
+            return _solid(item)
+        resolved = resolve(closure, root, _identity())
+    except ClosureRefused as refused:
+        raise FlattenRefused(str(refused)) from None
+    leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
+    prefix = _prefix({leaf.recipe for leaf in leaves})
+    _bounded(_written_size(leaves, resolved.parts, prefix))
+    code = _Script(leaves, prefix).write(resolved.parts)
+    _gated(code, "the script written")
+    return Flattened(
+        code=code,
+        params=_literal(leaves),
+        leaves=tuple(leaves),
+        parts=ordinals,
+        motion=_motion(items, root, resolved.parts),
+    )
+
+
+def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
+    """What tells two leaves apart for the closure, for one call of :func:`flatten`.
+
+    A recipe as a leaf key reads it, and its typed params: so two recipes that
+    differ only in a comment are one leaf, as they are to the closure. Not a leaf
+    key, which needs a toolchain to name, and nothing here stores or builds. Each
+    recipe is read once, however many params it is placed with.
+    """
+    canonical: dict[str, bytes] = {}
+
+    def identity(recipe: str, params: Mapping[str, object], types: Mapping[str, str]):
+        text = canonical.get(recipe)
+        if text is None:
+            text = canonical[recipe] = canonical_recipe(recipe)
+        return hashlib.sha256(text + b"\0" + canonical_params(params, types)).hexdigest(), ""
+
+    return identity
+
+
+def _solid(item: ItemV2) -> Flattened:
+    recipe = item.body.recipe
+    types = item.declared_types()
+    params = typed_params({name: p.value for name, p in item.params.items()}, types)
+    code = apply_param_overrides(recipe, params) if params else recipe
+    _bounded(_size(code))
+    _gated(code, f"the recipe of {item.id!r}")
+    leaf = FlatLeaf(item.id, recipe, params, types, {name: name for name in params})
+    return Flattened(code, dict(params), (leaf,), (0,), None)
+
+
+def _gated(code: str, what: str) -> None:
+    reasons = validate_recipe(code).reasons
+    if reasons:
+        raise FlattenRefused(f"{what} does not pass the recipe gate: " + "; ".join(reasons))
+
+
+def _bounded(size: int) -> None:
+    if size > MOST_CODE_BYTES:
+        raise FlattenRefused(
+            f"the script would hold more than {MOST_CODE_BYTES} bytes, the most a step's code may"
+        )
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _least_size(closure: Iterable[Leaf | Members]) -> int:
+    """A first measure of a script of ``closure``, taken before anything is resolved:
+    each distinct recipe as written, and the name and value of each param of each of
+    the closure's leaves. Recipes are counted as written, comments and all, so it
+    is a cap on what the recipes bring rather than a bound below the script."""
+    recipes = set()
+    size = 0
+    for item in closure:
+        if isinstance(item, Leaf):
+            recipes.add(item.recipe)
+            size += sum(_size(name) + _size(str(v)) for name, v in item.params.items())
+    return size + sum(_size(recipe) for recipe in recipes)
+
+
+#: What the script writes on a part's line, on a group's own lines and on a leaf's
+#: call line, besides the depth a part or group is indented to, its names, its
+#: numbers past their shortest and each use of the prefix: the least each takes.
+_PART_LINE = 71
+_GROUP_LINES = 49
+_CALL_LINE = 39
+
+#: How far each level of groups indents the lines inside it, and how many of a
+#: group's own lines are indented at its depth.
+_INDENT = 8
+_GROUP_OWN_LINES = 5
+
+#: How many times each line uses the prefix: a call, a part's line, a group's lines.
+_PREFIX_IN_CALL = 4
+_PREFIX_IN_PART = 2
+_PREFIX_IN_GROUP = 1
+
+
+def _written_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict], prefix: str) -> int:
+    """A measure of the script of ``leaves`` placing ``parts``, taken before a line is
+    written: every recipe as written, every entry of the literal, and each call,
+    part and group line at the least it takes -- its fixed text, its names, its
+    indentation and the prefix as often as it is written there.
+
+    A cap on what the tree brings rather than a bound below the text: recipes are
+    counted with their comments, and numbers at their shortest. What passes it
+    can still be refused once the text is written and measured."""
+    p = _size(prefix)
+    size = sum(_size(recipe) for recipe in {leaf.recipe for leaf in leaves})
+    for leaf in leaves:
+        size += _CALL_LINE + _PREFIX_IN_CALL * p + _size(leaf.name)
+        size += sum(_size(repr(k)) + _size(repr(leaf.params[n])) for n, k in leaf.keys.items())
+    groups: set[tuple[int, ...]] = set()
+    for part in parts:
+        ids = tuple(part["group_ids"])
+        indent = _INDENT * (1 + len(ids))
+        size += _PART_LINE + _PREFIX_IN_PART * p + _size(part["name"]) + indent
+        for depth in range(len(ids)):
+            if ids[: depth + 1] not in groups:
+                groups.add(ids[: depth + 1])
+                own = _GROUP_OWN_LINES * _INDENT * (1 + depth)
+                size += _GROUP_LINES + _PREFIX_IN_GROUP * p + _size(part["path"][depth]) + own
+    return size
+
+
+#: The most digits a prefix's count is read with: past any count of names a
+#: recipe within the cap can hold.
+_MOST_PREFIX_DIGITS = 9
+
+
+def _prefix(recipes: Iterable[str]) -> str:
+    """What every name the script binds starts with: ``_flat_``, or ``_flat<n>_`` for
+    the least ``n`` from 1 that no name of ``recipes`` starts with.
+
+    One pass over the names, and only digits are added, so a recipe cannot make
+    the prefix -- written on every line -- any longer than its count of names."""
+    taken: set[int] = set()
+    for recipe in recipes:
+        for name in _identifiers(ast.parse(recipe)):
+            if not name.startswith("_flat"):
+                continue
+            rest = name[len("_flat") :]
+            digits = rest[: len(rest) - len(rest.lstrip("0123456789"))]
+            if rest[len(digits) : len(digits) + 1] != "_":
+                continue
+            if digits == "":
+                taken.add(0)
+            # Only a count no longer than the names could reach is read: a longer
+            # run of digits blocks no prefix this could choose.
+            elif len(digits) <= _MOST_PREFIX_DIGITS and not digits.startswith("0"):
+                taken.add(int(digits))
+    n = 0
+    while n in taken:
+        n += 1
+    return "_flat_" if n == 0 else f"_flat{n}_"
+
+
+def _leaves(
+    resolved: Sequence[ResolvedLeaf], parts: Sequence[dict]
+) -> tuple[list[FlatLeaf], tuple[int, ...]]:
+    """Each distinct leaf, named by the first part it builds, and each part's leaf."""
+    names: dict[int, str] = {}
+    for part in parts:
+        names.setdefault(part["solid"], PATH_SEPARATOR.join([*part["path"], part["name"]]))
+    # Each recipe's literal read once, however many leaves it builds.
+    orders: dict[str, list[str]] = {}
+    leaves = []
+    for n, leaf in enumerate(resolved):
+        order = orders.get(leaf.recipe)
+        if order is None:
+            order = orders[leaf.recipe] = list(extract_params(leaf.recipe))
+        keys = {name: f"{names[n]}{PARAM_SEPARATOR}{name}" for name in order}
+        params = {name: leaf.params[name] for name in order}
+        leaves.append(FlatLeaf(names[n], leaf.recipe, params, dict(leaf.types), keys))
+    # Leaf names are part paths, each a part's own, and hold no separator
+    # unless a member name does; checked rather than taken on trust, since two
+    # leaves reading one entry would build with one another's params. A
+    # defence: no member name the closure takes holds either separator, so no
+    # tree reaches it.
+    if len({key for leaf in leaves for key in leaf.keys.values()}) != sum(
+        len(leaf.keys) for leaf in leaves
+    ):
+        raise FlattenRefused("two leaves' params would share an entry of the script's literal")
+    return leaves, tuple(part["solid"] for part in parts)
+
+
+def _literal(leaves: Sequence[FlatLeaf]) -> dict[str, object]:
+    """The script's params literal: each leaf's params, under the entries it reads them from."""
+    return {key: leaf.params[name] for leaf in leaves for name, key in leaf.keys.items()}
+
+
+# --- the script ---------------------------------------------------------------------
+
+
+class _Script:
+    """The script's text, from its leaves and the parts the closure places."""
+
+    def __init__(self, leaves: list[FlatLeaf], prefix: str):
+        self.leaves = leaves
+        # Each recipe once, numbered, and named by the first leaf built from it.
+        self.number: dict[str, int] = {}
+        first: dict[str, str] = {}
+        for leaf in leaves:
+            self.number.setdefault(leaf.recipe, len(self.number))
+            first.setdefault(leaf.recipe, leaf.name)
+        for recipe, leaf_name in first.items():
+            _gated(recipe, f"the recipe of {leaf_name!r}")
+        # Every name the script binds starts with a prefix no recipe's name does,
+        # so no recipe reads one of them in place of a name of its own.
+        self.prefix = prefix
+        self.functions = [
+            _function(recipe, f"{prefix}recipe_{self.number[recipe]}", f"{prefix}params", name)
+            for recipe, name in first.items()
+        ]
+        orders = {leaf.recipe: tuple(leaf.keys) for leaf in leaves}
+        self.names = [
+            f"{prefix}names_{self.number[recipe]} = {_text(orders[recipe])}" for recipe in first
+        ]
+
+    def write(self, parts: Sequence[dict]) -> str:
+        p = self.prefix
+        calls = [
+            f"    {p}one({p}recipe_{self.number[leaf.recipe]}"
+            f"({p}given({_text(leaf.name)}, {p}names_{self.number[leaf.recipe]}))),"
+            for leaf in self.leaves
+        ]
+        text = "\n".join(
+            [
+                f"from build123d import Compound as {p}Compound",
+                f"from build123d import Location as {p}Location",
+                f"from build123d import Plane as {p}Plane",
+                "",
+                f"{PARAMS_VARIABLE} = {_text(_literal(self.leaves))}",
+                *self.names,
+                "",
+                *(f"\n{function}\n" for function in self.functions),
+                "",
+                f"def {p}given(leaf, names):",
+                f"    return {{name: {PARAMS_VARIABLE}[leaf + {_text(PARAM_SEPARATOR)} + name]"
+                " for name in names}",
+                "",
+                "",
+                f"def {p}one(shape):",
+                "    solids = shape.solids()",
+                "    if len(solids) != 1:",
+                "        raise ValueError('a leaf builds exactly one solid')",
+                "    return solids[0]",
+                "",
+                "",
+                f"def {p}part(solid, origin, x_dir, z_dir, name):",
+                f"    plane = {p}Plane(origin=origin, x_dir=x_dir, z_dir=z_dir)",
+                f"    part = {p}Location(plane) * solid",
+                "    part.label = name",
+                "    return part",
+                "",
+                "",
+                f"{p}solids = [",
+                *calls,
+                "]",
+                f"result = {p}Compound(",
+                "    children=[",
+                *self._children(_gather(list(enumerate(parts)), 0), parts, 2),
+                "    ],",
+                ")",
+                "",
+            ]
+        )
+        _bounded(_size(text))
+        return text
+
+    def _children(self, nodes: list, parts: Sequence[dict], depth: int) -> list[str]:
+        p = self.prefix
+        pad = "    " * depth
+        lines = []
+        for node in nodes:
+            if node[0] == "part":
+                part = parts[node[1]]
+                r = part["location"]
+                origin, x_dir, z_dir = (r[3], r[7], r[11]), (r[0], r[4], r[8]), (r[2], r[6], r[10])
+                lines.append(
+                    f"{pad}{p}part({p}solids[{part['solid']}], "
+                    f"{_text(origin)}, {_text(x_dir)}, {_text(z_dir)}, {_text(part['name'])}),"
+                )
+                continue
+            _, label, inner = node
+            lines += [
+                f"{pad}{p}Compound(",
+                f"{pad}    children=[",
+                *self._children(inner, parts, depth + 2),
+                f"{pad}    ],",
+                f"{pad}    label={_text(label)},",
+                f"{pad}),",
+            ]
+        return lines
+
+
+def _gather(parts: list[tuple[int, dict]], depth: int) -> list:
+    """``parts`` from ``depth`` down: each a ``("part", ordinal)``, or a ``("group",
+    label, members)`` for the parts that share a group at ``depth``, in order."""
+    found: list = []
+    start = 0
+    while start < len(parts):
+        ordinal, part = parts[start]
+        if len(part["group_ids"]) == depth:
+            found.append(("part", ordinal))
+            start += 1
+            continue
+        group = part["group_ids"][depth]
+        end = start
+        while (
+            end < len(parts)
+            and len(parts[end][1]["group_ids"]) > depth
+            and parts[end][1]["group_ids"][depth] == group
+        ):
+            end += 1
+        found.append(("group", part["path"][depth], _gather(parts[start:end], depth + 1)))
+        start = end
+    return found
+
+
+def _text(value: object) -> str:
+    """``value``, a literal of numbers, strings, tuples and dicts, as Python source.
+
+    A tuple of numbers is written as floats, a tuple of strings as strings.
+    """
+    if isinstance(value, dict):
+        node: ast.expr = ast.Dict(
+            keys=[ast.Constant(k) for k in value], values=[ast.Constant(v) for v in value.values()]
+        )
+    elif isinstance(value, tuple):
+        node = ast.Tuple(
+            elts=[ast.Constant(v if isinstance(v, str) else float(v) + 0.0) for v in value],
+            ctx=ast.Load(),
+        )
+    else:
+        node = ast.Constant(value)
+    return ast.unparse(node)
+
+
+# --- a recipe as a function -----------------------------------------------------------
+
+
+def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
+    """``recipe`` as the function ``name`` of its params, ``argument``, returning its ``result``.
+
+    Its params literal goes, and every read of ``params`` reads ``argument``.
+    """
+    module = ast.parse(recipe)
+    used = _uses(module)
+    body: list[ast.stmt] = []
+    for statement in module.body:
+        if _binds_params(statement):
+            continue
+        if _star_import(statement):
+            names = sorted(used & set(_exports(statement.module)))
+            if not names:
+                continue
+            statement = ast.ImportFrom(
+                module=statement.module, names=[ast.alias(name=n) for n in names], level=0
+            )
+        body.append(statement)
+    refusal = (
+        _yields(body)
+        or _only_in_a_function(body)
+        or _star_in_a_block(body)
+        or _shadows_the_runtime(body, used)
+        or _changes_an_import(body)
+    )
+    if refusal is not None:
+        raise FlattenRefused(f"the recipe of {leaf_name!r} {refusal}, so it cannot be one leaf")
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.Name) and node.id == PARAMS_VARIABLE:
+            node.id = argument
+    function = ast.parse(f"def {name}({argument}):\n    return result\n").body[0]
+    function.body[:0] = body
+    return ast.unparse(ast.fix_missing_locations(function))
+
+
+@functools.cache
+def _exports(module: str | None) -> dict[str, object]:
+    """What a script importing ``module`` is handed, by name: none for a module it is not."""
+    # The runtime's own import, so a written-out ``*`` names what the ``*`` would
+    # have bound, no more. Imported here: the runtime imports the kernel.
+    from cadless.script_runtime import script_globals  # noqa: PLC0415
+
+    try:
+        view = script_globals()["__builtins__"]["__import__"](module or "")
+    except ImportError:
+        return {}
+    return {name: getattr(view, name) for name in view.__all__}
+
+
+def _identifiers(module: ast.Module) -> Iterator[str]:
+    """Every name ``module`` reads or binds, in any scope: a ``match`` capture aside,
+    which the gate refuses."""
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name):
+            yield node.id
+        elif isinstance(node, ast.arg):
+            yield node.arg
+        elif isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.TypeVar,
+                ast.ParamSpec,
+                ast.TypeVarTuple,
+            ),
+        ):
+            yield node.name
+        elif isinstance(node, ast.alias):
+            yield node.asname or node.name.partition(".")[0]
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield node.name
+
+
+def _star_import(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.ImportFrom) and any(a.name == "*" for a in statement.names)
+
+
+def _binds_params(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == PARAMS_VARIABLE
+        for target in statement.targets
+    )
+
+
+def _yields(body: list[ast.stmt]) -> str | None:
+    """Why ``body`` cannot be one leaf among others: a ``yield`` or ``yield from``
+    anywhere in it, in a function or a lambda it defines too."""
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        for kind, word in _YIELDS.items():
+            if isinstance(node, kind):
+                return f"holds a {word}, which could hold a build open for the leaves after it"
+    return None
+
+
+def _only_in_a_function(body: list[ast.stmt]) -> str | None:
+    """Why ``body`` cannot be a function's: a ``return``, ``yield`` or ``await`` of its own."""
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        for kind, word in _ONLY_IN_A_FUNCTION.items():
+            if isinstance(node, kind):
+                return f"holds a {word} outside a function"
+        stack.extend(ast.iter_child_nodes(node))
+    return None
+
+
+def _star_in_a_block(body: list[ast.stmt]) -> str | None:
+    """Why ``body`` cannot be a function's: a ``*`` imported inside a block of its own.
+
+    One at the top level is written out where it stands; inside an ``if`` or a
+    loop, it is one a function may not hold.
+    """
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.ImportFrom) and _star_import(node):
+            return "imports * inside a block"
+    return None
+
+
+def _shadows_the_runtime(body: list[ast.stmt], used: set[str]) -> str | None:
+    """Why ``body`` uses a name otherwise inside a function than alone, or ``None``.
+
+    Each import keeps its place, so the only names a use finds otherwise in a
+    function are the ones the runtime hands every script: a builtin, or a
+    helper of its own. Used before the recipe binds it, such a name finds the
+    runtime's at the top level and nothing in a function, where binding it
+    anywhere makes it the function's own. So a recipe that binds one and uses it
+    is refused unless :func:`_bound_before_use` shows every use comes after it is
+    bound for good.
+    """
+    for name in sorted(_bound(body) & _runtime_names() & used):
+        if not _bound_before_use(body, name):
+            return f"binds {name!r}, which the runtime provides, where a use may come first"
+    return None
+
+
+def _bound_before_use(body: list[ast.stmt], name: str) -> bool:
+    """Whether every use of ``name`` in ``body`` comes once it is bound, and it stays so.
+
+    It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
+    nothing uses it before the first top-level statement that binds it (a
+    function counts as using what it uses where it is defined), and that
+    statement either binds it whatever happens -- an import, or an assignment
+    whose value does not touch it -- or is a ``for`` binding it whose body holds
+    every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
+    one by ``:=``, an annotation alone -- cannot be told from the text to come
+    first.
+    """
+    module = ast.Module(body=body, type_ignores=[])
+    for node in ast.walk(module):
+        if (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Del)) or (
+            isinstance(node, ast.ExceptHandler) and node.name == name
+        ):
+            return False
+    first = next(i for i, statement in enumerate(body) if name in _bound([statement]))
+    if any(name in _uses(statement) for statement in body[:first]):
+        return False
+    statement = body[first]
+    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        return True
+    if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        touched = [n for n in ast.walk(statement.value) if isinstance(n, ast.Name) and n.id == name]
+        read_in_targets = any(
+            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+            for target in targets
+            for n in ast.walk(target)
+        )
+        return not touched and not read_in_targets
+    if isinstance(statement, ast.For):
+        # A use in what it loops over is not in its body, so it is refused here too.
+        inside = {id(n) for part in statement.body for n in ast.walk(part)}
+        return all(id(n) in inside for n in _use_nodes(module, name))
+    return False
+
+
+def _use_nodes(node: ast.AST, name: str) -> Iterator[ast.AST]:
+    for found in ast.walk(node):
+        if isinstance(found, ast.Name) and found.id == name:
+            if isinstance(found.ctx, (ast.Load, ast.Del)):
+                yield found
+        elif (
+            isinstance(found, ast.AugAssign)
+            and isinstance(found.target, ast.Name)
+            and found.target.id == name
+        ):
+            yield found
+
+
+def _uses(node: ast.AST) -> set[str]:
+    """Every name ``node`` uses: each it reads, augments or deletes, anywhere under it."""
+    found = set()
+    for found_node in ast.walk(node):
+        if isinstance(found_node, ast.Name) and isinstance(found_node.ctx, (ast.Load, ast.Del)):
+            found.add(found_node.id)
+        elif isinstance(found_node, ast.AugAssign) and isinstance(found_node.target, ast.Name):
+            found.add(found_node.target.id)
+    return found
+
+
+@functools.cache
+def _runtime_names() -> frozenset[str]:
+    """The names every script is handed: its builtins and the runtime's helpers."""
+    from cadless.script_runtime import script_globals  # noqa: PLC0415 - imports the kernel
+
+    namespace = script_globals()
+    return frozenset(namespace) | frozenset(namespace["__builtins__"])
+
+
+def _bound(body: list[ast.stmt]) -> set[str]:
+    """Every name ``body`` binds in its own scope: by assignment, by a ``for``, ``with``
+    or ``except`` target, by a ``def``, an import or a match, or by ``:=`` -- not inside a
+    function it defines, nor a comprehension's own targets."""
+    found: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.add(node.name)
+            stack += node.decorator_list
+            if not isinstance(node, ast.ClassDef):
+                stack += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+            continue
+        if isinstance(node, ast.Lambda):
+            stack += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            found.update(
+                n.target.id
+                for n in ast.walk(node)
+                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name)
+            )
+            stack.append(node.generators[0].iter)
+            continue
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            found.add(node.id)
+        elif isinstance(node, ast.alias):
+            found.add(node.asname or node.name.partition(".")[0])
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            found.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            found.add(node.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _changes_an_import(body: list[ast.stmt]) -> str | None:
+    """Why ``body`` could change what it imports for whatever runs beside it, or ``None``.
+
+    It writes into, deletes from or augments anything an imported name reaches,
+    deletes an imported name, uses an imported mutable value other than by
+    reading an entry of it, or uses an imported module other than by reading an
+    attribute of it: a module bound to a name of the recipe's own, or handed on,
+    would take everything reached through it past this check.
+
+    By name, so not complete: a value reached through an attribute of an import
+    and kept under a name of the recipe's own is not followed. Nor are scopes, so
+    it also refuses some recipes that change nothing: a name an ``import`` binds
+    to a module is taken for that module wherever it is used, even as a
+    function's own parameter or once a later import binds it again --
+    ``import math`` with ``def f(math): return math + 1``, or ``import copy`` with
+    ``from copy import copy``. What stands behind
+    it is the runtime's own check, which refuses a script that changed a class
+    build123d hands it, or a table such a class holds.
+    """
+    module = ast.Module(body=body, type_ignores=[])
+    imported: dict[str, object] = {}
+    modules: dict[str, str] = {}
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported[alias.asname or alias.name] = _exports(node.module).get(alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.partition(".")[0]
+                imported[bound] = None
+                modules[bound] = alias.name
+    parents = {child: node for node in ast.walk(module) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(module):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in imported:
+                return f"augments {node.target.id!r}, which it imports"
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del) and node.id in imported:
+            return f"deletes {node.id!r}, which it imports"
+        if isinstance(node, (ast.Subscript, ast.Attribute)) and not isinstance(node.ctx, ast.Load):
+            root = node
+            while isinstance(root, (ast.Subscript, ast.Attribute)):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in imported:
+                return f"writes into {root.id!r}, which it imports"
+        if isinstance(node, ast.Name) and node.id in modules and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            # A name under an attribute is always the value it is read from.
+            if not isinstance(parent, ast.Attribute):
+                return f"uses the module {node.id!r} other than to read an attribute of it"
+        mutable = None
+        if isinstance(node, ast.Name) and isinstance(_value(node, imported), _MUTABLE):
+            mutable = node.id
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in modules
+            and isinstance(_exports(modules[node.value.id]).get(node.attr), _MUTABLE)
+        ):
+            mutable = f"{node.value.id}.{node.attr}"
+        if mutable is not None:
+            parent = parents.get(node)
+            # A write into the entry returned above, so this is a read.
+            read_entry = isinstance(parent, ast.Subscript) and parent.value is node
+            if not read_entry:
+                return f"uses {mutable!r}, which every leaf shares, other than to read an entry"
+    return None
+
+
+def _value(node: ast.Name, imported: Mapping[str, object]) -> object:
+    return imported.get(node.id) if isinstance(node.ctx, ast.Load) else None
+
+
+# --- the motion ---------------------------------------------------------------------
+
+#: Where the world's frame is: no move and no turn.
+_ORIGIN = (HERE[:3], HERE[3:])
+
+
+def _motion(items: Mapping[str, ItemV2], root: str, parts: Sequence[dict]) -> dict | None:
+    """The motion v1 of the parts, or ``None`` where no part has a heading."""
+    chains = list(_chains(items, root, _ORIGIN, ()))
+    if [[name for name, _, _ in chain] for chain in chains] != [
+        [*p["path"], p["name"]] for p in parts
+    ]:
+        # Walked as the closure walks a tree, so a difference is a fault here: a
+        # defence no tree reaches.
+        raise FlattenRefused("the item's leaves are not the closure's parts")
+    releases = [_heading(chain) for chain in chains]
+    if not any(releases):
+        return None
+    runs = _runs(items[root], [chain[0] for chain in chains])
+    order = [ordinal for run in runs for ordinal in run] if runs else list(range(len(chains)))
+    try:
+        return require_motion(
+            motion_payload(order, releases, steps=runs or None), range(len(chains))
+        )
+    except ValueError as refused:
+        raise FlattenRefused(f"the item's motion would not play: {refused}") from None
+
+
+def _heading(chain: Sequence[tuple[str, Placement, tuple]]) -> list[float]:
+    """The heading a part comes off along, in the world; ``[]`` for none.
+
+    A placement put on whole carries everything under it, so the outermost such
+    placement on the path is the one whose release counts; where every placement
+    is opened, the nearest release stated.
+    """
+    unit = next((link for link in chain if link[1].use == "unit"), None)
+    if unit is not None:
+        source = unit if unit[1].release is not None else None
+    else:
+        source = next((link for link in reversed(chain) if link[1].release is not None), None)
+    if source is None:
+        return []
+    _, placed, turn = source
+    rows = turn_rows(turn)
+    heading = [math.fsum(row[i] * placed.release[i] for i in range(3)) for row in rows]
+    return heading if math.sqrt(math.fsum(v * v for v in heading)) > HEADING_EPSILON else []
+
+
+def _chains(items, key, world, above) -> Iterator[tuple]:
+    """For each leaf under ``key``, in the closure's order: each placement down to it,
+    as (the name it places, the placement, the world turn of the item holding it)."""
+    for placed in items[key].body.members:
+        if placed.pattern is not None:
+            copies = zip(placed.copy_names(), placed.pattern, strict=True)
+        else:
+            copies = [(placed.name, placed.at if placed.at is not None else HERE)]
+        child = items[placed.ref.key]
+        for name, pose in copies:
+            chain = (*above, (name, placed, world[1]))
+            if isinstance(child.body, SolidBody):
+                yield chain
+            else:
+                yield from _chains(items, child.key, composed(world, tuple(pose)), chain)
+
+
+def _runs(root: ItemV2, heads: list[tuple[str, Placement, tuple]]) -> list[list[int]]:
+    """The root's steps as runs of ordinals, then a run of every part they name none of;
+    none where the root has no steps that name a part."""
+    taken: set[int] = set()
+    runs = []
+    for step in root.body.steps:
+        named = set(step.members)
+        run = [
+            ordinal
+            for ordinal, (name, placed, _) in enumerate(heads)
+            if ordinal not in taken and (name in named or placed.name in named)
+        ]
+        if run:
+            taken.update(run)
+            runs.append(run)
+    if not runs:
+        return []
+    rest = [ordinal for ordinal in range(len(heads)) if ordinal not in taken]
+    return [*runs, rest] if rest else runs

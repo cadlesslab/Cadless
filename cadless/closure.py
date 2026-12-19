@@ -206,7 +206,7 @@ class _Walk:
             except ItemKeyError as refused:
                 raise ClosureRefused(f"{placement.name!r} in {label!r}: {refused}") from None
             try:
-                placed = _composed(world, pose)
+                placed = composed(world, pose)
             except OverflowError:  # a move past any float, so past FARTHEST too
                 placed = None
             if placed is None or not all(abs(at) <= FARTHEST for at in placed[0]):
@@ -325,7 +325,7 @@ def _is_colour(colour: object) -> bool:
     )
 
 
-def _composed(world: _World, pose: tuple[float, ...]) -> _World:
+def composed(world: _World, pose: tuple[float, ...]) -> _World:
     """``pose``, relative to ``world``, as a world placement.
 
     The turn composed is made unit length again: a canonical pose is rounded,
@@ -333,7 +333,7 @@ def _composed(world: _World, pose: tuple[float, ...]) -> _World:
     place a part by.
     """
     move, turn = world
-    rows = _turn_rows(turn)
+    rows = turn_rows(turn)
     moved = tuple(move[i] + math.fsum(rows[i][j] * pose[j] for j in range(3)) for i in range(3))
     x1, y1, z1, w1 = turn
     x2, y2, z2, w2 = pose[3:]
@@ -347,7 +347,8 @@ def _composed(world: _World, pose: tuple[float, ...]) -> _World:
     return moved, tuple(v / length for v in product)
 
 
-def _turn_rows(turn: tuple[float, float, float, float]) -> tuple[tuple[float, ...], ...]:
+def turn_rows(turn: tuple[float, float, float, float]) -> tuple[tuple[float, ...], ...]:
+    """The rows of the matrix that turns as the unit quaternion ``turn`` (x, y, z, w) does."""
     x, y, z, w = turn
     return (
         (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
@@ -359,7 +360,7 @@ def _turn_rows(turn: tuple[float, float, float, float]) -> tuple[tuple[float, ..
 def _rows(world: _World) -> list[float]:
     """A world placement as a kit's location: three rows of a turn and a move."""
     move, turn = world
-    return [value for row, at in zip(_turn_rows(turn), move, strict=True) for value in (*row, at)]
+    return [value for row, at in zip(turn_rows(turn), move, strict=True) for value in (*row, at)]
 
 
 async def build_closure(
