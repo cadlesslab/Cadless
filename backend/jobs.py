@@ -43,7 +43,7 @@ State = Literal["pending", "done", "refused"]
 UNEXPECTED_FAILURE = "this machine failed on that request"
 
 #: What a job's reader is told when its work was cancelled before it answered.
-STOPPED = "this machine stopped that request before it finished"
+STOPPED = "this machine stopped that request, which may not have finished"
 
 # Work handed to :meth:`Jobs.start`: called with the job's deadline, as a time on
 # the running loop's clock, and the registry's closing signal, set once the app

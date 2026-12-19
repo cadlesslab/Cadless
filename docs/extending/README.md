@@ -399,8 +399,8 @@ route your own build adds, which this seam lets you do without editing this
 tree. An import answers with a job, and `GET /packages/import/{job_id}` reads it
 only for the principal your resolver named when it was started, so that read
 needs no gate of its own for access. It is still a route the engine serves: a
-gate that rules on every route, and refuses to start while one is unruled,
-must rule on it. `POST /packages/import` answers `202` with the job's id before
+gate that rules on every route, and refuses to start, or refuses requests,
+while one is unruled, must rule on it. `POST /packages/import` answers `202` with the job's id before
 the item is written, and the item it used to answer `200` with is now the
 job's `result`, so anything that posts a package and expects the item at once
 reads the job until it is `done` or `refused`.

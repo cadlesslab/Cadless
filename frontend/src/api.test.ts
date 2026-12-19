@@ -207,7 +207,7 @@ describe("REST client", () => {
     });
   });
 
-  it("importCatalog stops reading on an answer it cannot read", async () => {
+  it("importCatalog stops reading on an answer it cannot read, saying the import may still land", async () => {
     // A proxy's HTML page under a 2xx: asking again only reads it again.
     const fetchFn = vi
       .fn()
@@ -230,13 +230,13 @@ describe("REST client", () => {
     vi.stubGlobal("fetch", fetchFn);
     const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
 
-    await expect(api.importCatalog(file, undefined, { pollMs: 0 })).rejects.toBeInstanceOf(
-      SyntaxError,
-    );
+    const lost = await api.importCatalog(file, undefined, { pollMs: 0 }).catch((err) => err);
+    expect(lost).toBeInstanceOf(api.ImportLost);
+    expect(lost.reason).toBeInstanceOf(SyntaxError);
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  it("importCatalog gives up on a server gone for longer than it keeps an import", async () => {
+  it("importCatalog gives up on a server gone for longer than it can keep an import", async () => {
     vi.useFakeTimers();
     try {
       const fetchFn = vi
@@ -252,13 +252,71 @@ describe("REST client", () => {
       vi.stubGlobal("fetch", fetchFn);
       const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
 
-      const outcome = api.importCatalog(file, undefined, { pollMs: 10 }).catch((err) => err);
-      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      // Its turn, its rebuild and its keeping after: 75 minutes at most.
+      let settled = false;
+      const outcome = api
+        .importCatalog(file, undefined, { pollMs: 10 })
+        .catch((err) => err)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(70 * 60_000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
       const reads = fetchFn.mock.calls.length;
       await vi.advanceTimersByTimeAsync(10 * 60_000);
 
-      expect(await outcome).toBeInstanceOf(TypeError);
+      const lost = await outcome;
+      expect(lost).toBeInstanceOf(api.ImportLost);
+      expect(lost.reason).toBeInstanceOf(TypeError);
       expect(fetchFn).toHaveBeenCalledTimes(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog does not count time the machine was asleep as the server failing", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        new TypeError("Failed to fetch"),
+        new TypeError("Failed to fetch"),
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 10 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      // Asleep: the clock moves on and no timer runs.
+      vi.setSystemTime(Date.now() + 80 * 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect((await out).id).toBe("l-bracket");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog counts only the failing since the last read that answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: [number, unknown] = [200, { id: "job-1", state: "pending" }];
+      const fetchFn = answerInTurn(
+        [202, { id: "job-1", state: "pending" }],
+        new TypeError("Failed to fetch"),
+        ...Array.from({ length: 80 }, () => pending),
+        new TypeError("Failed to fetch"),
+        [200, { id: "job-1", state: "done", result: { id: "l-bracket" } }],
+      );
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const out = api.importCatalog(file, undefined, { pollMs: 60_000 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(90 * 60_000);
+
+      expect((await out).id).toBe("l-bracket");
+      expect(fetchFn).toHaveBeenCalledTimes(84);
     } finally {
       vi.useRealTimers();
     }

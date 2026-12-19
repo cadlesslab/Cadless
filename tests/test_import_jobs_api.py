@@ -16,6 +16,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 
 import httpx
@@ -281,7 +283,7 @@ def test_a_full_registry_refuses_an_import_before_reading_it(
     assert len(imported_items()) == 1
 
 
-def test_one_caller_filling_its_share_does_not_turn_another_away(
+def test_settled_jobs_do_not_count_against_the_room_another_caller_has(
     client, tmp_path, monkeypatch, two_callers
 ):
     monkeypatch.setattr(packages_router, "MAX_IMPORT_JOBS", 3)
@@ -517,7 +519,7 @@ def test_a_full_registry_starts_nothing_and_keeps_what_it_holds():
         with pytest.raises(JobsFull):
             jobs.start("bob", never)
         kept = jobs.read("alice", running)
-        await jobs.close()
+        await asyncio.wait_for(jobs.close(), ANSWER_WITHIN_SECS)
         return called, kept
 
     called, kept = asyncio.run(scenario())
@@ -605,6 +607,38 @@ async def _refuse_unreadably(deadline: float, closing: asyncio.Event) -> dict:
     raise HTTPException(status_code=503, detail="busy", headers={"Retry-After": "\u00b2"})
 
 
+def _refusing_with(retry_after: str):
+    async def refuse(deadline: float, closing: asyncio.Event) -> dict:
+        raise HTTPException(status_code=503, detail="busy", headers={"Retry-After": retry_after})
+
+    return refuse
+
+
+def test_a_retry_after_dated_ahead_is_counted_from_now():
+    ahead = format_datetime(datetime.now(UTC) + timedelta(seconds=120), usegmt=True)
+
+    async def scenario():
+        jobs = _jobs()
+        return await _settle(jobs, "alice", jobs.start("alice", _refusing_with(ahead)))
+
+    dated = asyncio.run(scenario())
+
+    assert dated["status"] == 503 and 118 <= dated["retry_after"] <= 120
+
+
+def test_a_retry_after_dated_in_no_zone_is_no_hint_and_still_a_503():
+    # A -0000 date reads as naive, which cannot be counted from an aware now.
+    async def scenario():
+        jobs = _jobs()
+        return await _settle(
+            jobs, "alice", jobs.start("alice", _refusing_with("Wed, 21 Oct 2015 07:28:00 -0000"))
+        )
+
+    zoneless = asyncio.run(scenario())
+
+    assert zoneless["status"] == 503 and "retry_after" not in zoneless
+
+
 def test_a_retry_after_given_as_a_date_still_settles_the_job():
     # HTTP allows a date there. Read as a number, it raised inside the handler
     # and left the job pending for good, holding its owner's place.
@@ -654,7 +688,7 @@ def test_a_caller_whose_own_jobs_are_all_running_is_refused_and_others_are_not()
             jobs.start("alice", _answer)
         bobs = jobs.start("bob", _answer)
         bobs_view = await _settle(jobs, "bob", bobs)
-        await jobs.close()
+        await asyncio.wait_for(jobs.close(), ANSWER_WITHIN_SECS)
         return room, bobs_view
 
     (alices_room, bobs_room), bobs = asyncio.run(scenario())

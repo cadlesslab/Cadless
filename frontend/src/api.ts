@@ -1000,11 +1000,24 @@ const IMPORT_POLL_MS = 1000;
  * keeps failing to answer about, whatever a busy answer asks for. */
 const IMPORT_RETRY_MOST_MS = 30_000;
 
-/** How long reads of an import may keep failing before the reading gives up.
- * The server keeps a settled import for half an hour and forgets every import
- * when it restarts, so reads failing for longer than that come back, if they
- * ever do, to an import it no longer has. */
-const IMPORT_GIVE_UP_MS = 30 * 60_000;
+/** How long reads of an import may keep failing before the reading gives up:
+ * the longest the server can hold one. It waits up to half an hour for its
+ * turn (`IMPORT_TURN_SECS`), rebuilds within a quarter of an hour
+ * (`IMPORT_BUDGET_SECS`) and is kept half an hour once settled
+ * (`IMPORT_JOB_KEEP_SECS`); a restart forgets every import. Counted as the
+ * waits between failing reads add up, not by the clock, so time the machine
+ * spends asleep is not taken for the server failing. */
+const IMPORT_GIVE_UP_MS = (30 + 15 + 30) * 60_000;
+
+/** The reading of an import stopped before it settled, for a reason that says
+ * nothing about how it ends: it may still land. Not a refusal, and not to be
+ * told as one. */
+export class ImportLost extends Error {
+  constructor(public reason: unknown) {
+    super("Lost track of this import while it ran; it may still land — look for it in the catalog.");
+    this.name = "ImportLost";
+  }
+}
 
 /** Answers that say nothing about the import itself — the way to the server, or
  * a proxy in front of it, failing for now — and are worth asking past. */
@@ -1050,10 +1063,12 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
  * did when the import ran in its request. A read that fails on the way there —
  * no connection, or a proxy's 502, 503 or 504 — is tried again, further apart
  * each time and no sooner than a busy answer asks, up to half a minute apart,
- * for as long as the server could still be keeping the job; past that, a
- * settled job, one the server no longer has or an answer this cannot read ends
- * the reading. `signal` ends it too, for a caller that has
- * truly stopped waiting — a page going away, not a panel closing.
+ * until those waits add up to the longest the server can hold a job. A settled
+ * job, or one the server no longer has (a 404), ends the reading as such; any
+ * other end — giving up, or an answer this cannot read — rejects with
+ * {@link ImportLost}, since the import may still land. `signal` ends it too,
+ * for a caller that has truly stopped waiting — a page going away, not a panel
+ * closing.
  *
  * A server from before imports were jobs answers the POST with the item
  * itself, which is returned as it is. */
@@ -1077,17 +1092,20 @@ export const importCatalog = async (
   if (!("state" in started)) return started;
   let job: ImportJob = started;
   let wait = pollMs;
-  let failingSince: number | undefined;
+  // How long the reads have been failing, as the waits between them add up.
+  let failing: number | undefined;
   while (job.state === "pending") {
     await pause(wait, signal);
+    if (failing !== undefined) failing += wait;
     try {
       job = await req<ImportJob>(`/packages/import/${encodeURIComponent(job.id)}`, { signal });
       wait = pollMs;
-      failingSince = undefined;
+      failing = undefined;
     } catch (err) {
-      if (signal?.aborted || !passing(err)) throw err;
-      failingSince ??= Date.now();
-      if (Date.now() - failingSince >= IMPORT_GIVE_UP_MS) throw err;
+      if (signal?.aborted || (err instanceof ApiError && err.status === 404)) throw err;
+      if (!passing(err)) throw new ImportLost(err);
+      failing ??= 0;
+      if (failing >= IMPORT_GIVE_UP_MS) throw new ImportLost(err);
       const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
       wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
     }

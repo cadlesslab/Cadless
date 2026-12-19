@@ -335,6 +335,19 @@ describe("ImportPanel layout", () => {
     expect(screen.getByText(/step 1 did not build/)).toBeInTheDocument();
   });
 
+  it("says an import it lost track of may still land, not that it failed", async () => {
+    vi.spyOn(api, "importCatalog").mockRejectedValue(new api.ImportLost(new TypeError("x")));
+
+    renderWithProviders(<ImportPanel />);
+    await screen.findByLabelText(/package file/i);
+    choose(clsFile());
+    fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+
+    expect(await screen.findByText("Lost track of this import")).toBeInTheDocument();
+    expect(screen.getByText(/it may still land/)).toBeInTheDocument();
+    expect(screen.queryByText(/Could not import this package/)).not.toBeInTheDocument();
+  });
+
   it("counts one byte as one byte", async () => {
     renderWithProviders(<ImportPanel />);
     await screen.findByLabelText(/package file/i);

@@ -72,7 +72,10 @@ export function ImportPanel() {
       // import" would leave someone with a package and no idea what is wrong
       // with it.
       setImported(null);
-      toast.error("Could not import this package", errMessage(err));
+      // Not a refusal: the import may still land, and saying it failed would
+      // send someone to import it again.
+      if (err instanceof api.ImportLost) toast.error("Lost track of this import", err.message);
+      else toast.error("Could not import this package", errMessage(err));
     } finally {
       setBusy(false);
     }
