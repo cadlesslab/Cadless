@@ -39,8 +39,13 @@ def opaque_document(house_dir: Path) -> dict:
     """The schema-2 document the schema-1 item in ``house_dir`` reads as, keyed.
 
     Raises ``ValueError`` naming why where the item cannot be one solid in
-    millimetres, where its directory holds no schema-1 manifest, or as
-    :func:`~cadless.catalog.manifest.load_manifest` refuses it.
+    millimetres, where its last script cannot be read or its document keyed,
+    where its directory holds no schema-1 manifest, or as
+    :func:`~cadless.catalog.manifest.load_manifest` refuses it. The document is
+    not checked as an item: a last script with no ``params`` literal reads here
+    as declaring no params, and only :func:`opaque_item`, through
+    :func:`~cadless.catalog.item.item_from_document`, refuses that and whatever
+    else no item may hold.
     """
     house_dir = Path(house_dir)
     manifest = load_manifest(house_dir)

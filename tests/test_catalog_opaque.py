@@ -125,6 +125,24 @@ def test_a_last_script_longer_than_an_items_code_may_be_is_refused_unread(tmp_pa
         opaque_item(_schema_1(tmp_path / "plate"))
 
 
+def test_a_last_script_as_long_as_an_items_code_may_be_is_read(tmp_path, monkeypatch):
+    monkeypatch.setattr("cadless.catalog.opaque.MOST_CODE_BYTES", len(PLATE.encode()))
+    assert opaque_item(_schema_1(tmp_path / "plate")).body.recipe == PLATE
+
+
+def test_a_last_script_that_is_not_utf_8_is_refused(tmp_path):
+    directory = _schema_1(tmp_path / "plate")
+    (directory / "step2.py").write_bytes(PLATE.encode() + b"# \xff\n")
+    with pytest.raises(ValueError, match="not UTF-8 text"):
+        opaque_item(directory)
+
+
+def test_a_last_script_the_key_library_refuses_is_refused_saying_so(tmp_path):
+    directory = _schema_1(tmp_path / "plate", last=PLATE.replace("'holes': 2", "'holes': 1e999"))
+    with pytest.raises(ValueError, match="'plate' cannot be keyed: inf"):
+        opaque_document(directory)
+
+
 def test_a_last_script_that_is_no_plain_file_is_refused_naming_no_path(tmp_path):
     directory = _schema_1(tmp_path / "plate")
     (directory / "step2.py").unlink()
@@ -231,13 +249,82 @@ def test_an_item_held_under_another_key_than_its_own_is_refused(tmp_path):
         closure_of(items, root)
 
 
-def test_a_tree_placing_more_than_a_build_may_have_is_refused_before_it_is_expanded(
+def test_a_tree_building_more_than_a_build_may_have_is_refused_each_pattern_copy_counted(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr("cadless.catalog.tree.MAX_PARTS", 4)
+    # Six parts, two of them one pattern's copies: one part over the cap only
+    # with both copies counted.
+    monkeypatch.setattr("cadless.catalog.tree.MAX_PARTS", 5)
     items, root, _, _ = _tree(tmp_path)
-    with pytest.raises(ClosureRefused, match="more than 4 members"):
+    with pytest.raises(ClosureRefused, match="more than 5 parts"):
         closure_of(items, root)
+
+
+def _kit_of_groups(groups: int, *, then: int = 0, pattern: int | None = None):
+    """A kit placing ``groups`` distinct groups of two leaves each, then ``then``
+    distinct leaves of its own; with ``pattern``, the first group alone, that many
+    times over."""
+    documents, placed = [], []
+    for g in range(groups):
+        left, right = (
+            leaf(f"l{g}", params={"w": {"type": "float", "value": float(g + 1)}}),
+            leaf(f"r{g}", params={"w": {"type": "float", "value": float(g + 100)}}),
+        )
+        group = assembly(f"g{g}", [member("a", left), member("b", right, at=MOVED)])
+        documents += [left, right, group]
+        placed.append(member(f"g{g}", group))
+    for n in range(then):
+        own = leaf(f"own{n}", params={"w": {"type": "float", "value": float(n + 200)}})
+        documents.append(own)
+        placed.append(member(f"own{n}", own))
+    if pattern is not None:
+        placed = [member("g", documents[2], pattern=[IDENTITY] * pattern)]
+        documents = documents[:3]
+    kit = assembly("kit", placed)
+    items = {d["key"]: item_from_document(d) for d in (*documents, kit)}
+    return items, kit["key"]
+
+
+@pytest.fixture
+def six_parts(monkeypatch):
+    """A build of at most six parts, for the tree's count and the closure's alike."""
+    monkeypatch.setattr("cadless.catalog.tree.MAX_PARTS", 6)
+    monkeypatch.setattr("cadless.closure.MAX_PARTS", 6)
+
+
+def test_a_tree_of_groups_is_held_to_its_parts_and_not_to_its_placements(six_parts):
+    # Nine placements, six parts: within the bound the closure holds it to.
+    items, root = _kit_of_groups(3)
+    resolved = resolve(closure_of(items, root), root, _key_of)
+    assert len(resolved.parts) == 6
+
+    items, root = _kit_of_groups(3, then=1)
+    with pytest.raises(ClosureRefused, match="more than 6 parts"):
+        closure_of(items, root)
+
+
+def test_a_group_placed_many_times_is_counted_as_many_times(six_parts):
+    # One group of two leaves, in a pattern of four: eight parts in three placements.
+    items, root = _kit_of_groups(1, pattern=4)
+    with pytest.raises(ClosureRefused, match="more than 6 parts"):
+        closure_of(items, root)
+
+
+def test_a_root_the_tree_does_not_hold_is_refused(tmp_path):
+    items, _, _, _ = _tree(tmp_path)
+    with pytest.raises(ClosureRefused, match="is no item of the tree"):
+        closure_of(items, "0" * 64)
+
+
+@pytest.mark.parametrize(
+    "params", [{"nope": 1.0}, {"w": "wide"}], ids=["undeclared", "of another type"]
+)
+def test_a_member_placed_with_params_its_item_does_not_take_is_refused(params):
+    peg = leaf("peg", recipe=PEG, params={"w": {"type": "float", "value": 6.0}})
+    kit = assembly("kit", [member("p", peg, params=params)])
+    items = {d["key"]: item_from_document(d) for d in (peg, kit)}
+    with pytest.raises(ClosureRefused, match="params it does not take"):
+        closure_of(items, kit["key"])
 
 
 def test_a_members_item_placed_with_params_is_refused(tmp_path):

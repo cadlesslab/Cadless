@@ -322,12 +322,14 @@ one solid built by its last step's script, with that script's `params` literal a
 its declared params and its last step's box as its envelope. It is keyed by the
 item key like any solid item, which a parent names it by, not by the content hash
 the ledger keeps, which moves with the manifest's record of its baked files. Its
-box is in its document, so a box measured again moves its key. It is placed as a unit and never opened. It is
-refused, saying why, where it cannot be one solid in millimetres: a last step
-declaring more than one body, a domain authored in another unit, or a `params`
-literal holding a list or a mapping. `cadless.catalog.tree.closure_of` turns a tree
-of schema-2 items into the items `cadless/closure.py` keys and builds, each pattern
-copy placed under its own name.
+box is in its document, so a box measured again moves its key. It is placed as a
+unit and never opened. It is refused, saying why, where it cannot be one solid in
+millimetres: a last step declaring more than one body, a domain authored in
+another unit, or a `params` literal holding a list or a mapping.
+`cadless.catalog.tree.closure_of` turns a tree of schema-2 items into the items
+`cadless/closure.py` keys and builds, each pattern copy placed under its own name;
+it refuses a tree that builds more parts than a build may have, counting parts
+(not groups) over the items without expanding the tree.
 
 `load_manifest` reads `manifest.json`, or `item.json` where there is none. A
 `manifest.json` is dispatched on `schema`: absent or `1` is a schema-1 manifest,

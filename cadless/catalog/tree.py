@@ -33,31 +33,26 @@ def closure_of(items: Mapping[str, ItemV2], root: str) -> dict[str, Leaf | Membe
     key ``items`` does not hold, for an item held under another key than its
     own, for a members item placed with params, which it has nothing to hand to,
     for placed params that do not fit the types the placed item declares, and
-    for a tree placing more members, each pattern copy counted, than a build may
-    have parts.
+    for a tree building more parts than a build may have, counted by
+    :func:`_parts_of` before anything is placed.
     """
     if root not in items:
         raise ClosureRefused(f"the root {root} is no item of the tree")
+    if _parts_of(items, root) > MAX_PARTS:
+        raise ClosureRefused(f"the tree builds more than {MAX_PARTS} parts")
     found: dict[str, Leaf | Members] = {}
     pending = [root]
-    placed_count = 0
     while pending:
         key = pending.pop()
         if key in found:
             continue
+        # Each key was checked against its item as the parts were counted.
         item = items[key]
-        if item.key != key:
-            raise ClosureRefused(f"the tree holds {item.id!r} under {key}, which is not its key")
         if isinstance(item.body, SolidBody):
             found[key] = _leaf(item, {})
             continue
         placements: list[Placement] = []
         for placed in item.body.members:
-            # Counted before each placement is made, so a tree placing more than
-            # a build may have is refused before it is expanded copy by copy.
-            placed_count += len(placed.pattern) if placed.pattern is not None else 1
-            if placed_count > MAX_PARTS:
-                raise ClosureRefused(f"the tree places more than {MAX_PARTS} members")
             ref = placed.ref
             child = items.get(ref.key)
             if child is None:
@@ -78,6 +73,59 @@ def closure_of(items: Mapping[str, ItemV2], root: str) -> dict[str, Leaf | Membe
                 placements.append(Placement(placed.name, label, at))
         found[key] = Members(tuple(placements))
     return found
+
+
+def _parts_of(items: Mapping[str, ItemV2], root: str) -> int:
+    """The parts the tree ``root`` heads builds, counted over its items without
+    expanding it, and capped at ``MAX_PARTS + 1``.
+
+    A solid item is one part, and a members item the sum, over its members, of
+    each one's copies times the parts of the item it places; each item is
+    counted once, however often it is placed. A member ``items`` does not hold
+    counts nothing here: :func:`closure_of` refuses it by name once this count
+    passes. Groups are not parts, so a kit of sub-assemblies is held to the bound
+    :func:`~cadless.closure.resolve` holds it to, and a group placed many times
+    is counted as many times.
+
+    Raises :class:`~cadless.closure.ClosureRefused` for an item held under
+    another key than its own, and for an item that holds itself.
+    """
+    counted: dict[str, int] = {}
+    walking: set[str] = set()
+    stack: list[tuple[str, bool]] = [(root, False)]
+    while stack:
+        key, children_counted = stack.pop()
+        if key in counted:
+            continue
+        item = items.get(key)
+        if item is None:
+            counted[key] = 0
+            continue
+        if item.key != key:
+            raise ClosureRefused(f"the tree holds {item.id!r} under {key}, which is not its key")
+        if isinstance(item.body, SolidBody):
+            counted[key] = 1
+            continue
+        if not children_counted:
+            walking.add(key)
+            stack.append((key, True))
+            for placed in item.body.members:
+                if placed.ref.key in walking:
+                    # A defence: an item's key covers the keys it places, so with
+                    # every key checked above no item can reach itself.
+                    raise ClosureRefused(f"{item.id!r} holds itself")
+                stack.append((placed.ref.key, False))
+            continue
+        walking.discard(key)
+        total = 0
+        for placed in item.body.members:
+            copies = len(placed.pattern) if placed.pattern is not None else 1
+            total += copies * counted[placed.ref.key]
+            if total > MAX_PARTS:
+                total = MAX_PARTS + 1
+                break
+        counted[key] = total
+    return counted[root]
 
 
 def _label(item: ItemV2, params: Mapping[str, object]) -> str:
