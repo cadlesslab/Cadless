@@ -1023,6 +1023,29 @@ describe("a print on several plates", () => {
     expect(screen.getByRole("button", { name: "Send plate 1" })).toBeInTheDocument();
   });
 
+  it("sends a plate once however fast it is pressed, and marks it sent", async () => {
+    let answer: (value: api.PrintResult) => void = () => undefined;
+    vi.mocked(api.sendVersionToPrinter).mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    await openPlates(LOCAL);
+    const send = screen.getByRole("button", { name: "Send plate 1" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await waitFor(() => expect(send).toBeDisabled());
+    answer({ ok: true, detail: "sent", reason: "", bytes_sent: 10 });
+    await waitFor(() => expect(screen.getByText(/Sent\./)).toBeInTheDocument());
+    expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(1);
+    expect(send).not.toBeDisabled();
+  });
+
+  it("says to clear the bed before the next plate", async () => {
+    await openPlates(LOCAL);
+    expect(screen.getByText(/Send the next plate once the bed is clear\./)).toBeInTheDocument();
+  });
+
   it("downloads the plate pressed", async () => {
     const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["G28"]) });
     vi.stubGlobal("fetch", fetchFn);

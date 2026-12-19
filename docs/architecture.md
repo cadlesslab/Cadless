@@ -73,7 +73,7 @@ API's own `data` volume.
    narrower than the sandbox and named here so it is not mistaken for it — a CPU
    rlimit like the code-execution child's, a file-size rlimit at `CADLESS_SLICER_MAX_BYTES`
    and a wall-clock timeout (each shared by all the plates of one print), and one slice
-   at a time through `app.state.slice_gate`, waited on for a bounded time. Moving it
+   at a time through `app.state.slice_gate` (a bounded wait behind plates). Moving it
    behind the worker, with the G-code returned rather than the socket opened there, is
    the stronger shape and is not what this does.
 

@@ -117,6 +117,12 @@ export function ExportShare({ version }: { version: Version }) {
   }, [sliced]);
   const [notice, setNotice] = useState<Notice>(null);
   const [tooBig, setTooBig] = useState<TooBig>(null);
+  /** Of a print on several plates: the plate whose request is in flight, whose
+   * buttons are disabled meanwhile so a double click sends it once, and the
+   * plates already sent. A click is a discrete event, so React renders the
+   * disabled button before the next click is handled. */
+  const [platePending, setPlatePending] = useState<number | null>(null);
+  const [sentPlates, setSentPlates] = useState<number[]>([]);
   // The USB flow keeps its own state: a chooser, a handshake and a stream are a
   // flow rather than a handler, and none of it is about offering formats.
   // `slicedNow` is what it reads to find out whether this dialog is still the
@@ -264,7 +270,18 @@ export function ExportShare({ version }: { version: Version }) {
       toast.error("Couldn't prepare this model", result.detail);
       return;
     }
+    setSentPlates([]);
     setSliced({ versionId: target, result, can: capability, level });
+  }
+
+  /** Run one plate's request with that plate's buttons disabled until it ends. */
+  async function onePlate(plate: SlicedPlate, request: () => Promise<void>) {
+    setPlatePending(plate.plate);
+    try {
+      await request();
+    } finally {
+      setPlatePending(null);
+    }
   }
 
   async function print() {
@@ -326,13 +343,26 @@ export function ExportShare({ version }: { version: Version }) {
    * open for the others. */
   async function confirmSend(plate?: SlicedPlate) {
     if (!sliced) return;
+    if (plate) {
+      const target = sliced.versionId;
+      await onePlate(plate, async () => {
+        try {
+          const result = await sendVersionToPrinter(target, plate.plate);
+          if (result.ok) {
+            setSentPlates((sent) => [...sent, plate.plate]);
+            toast.success(`Plate ${plate.plate} sent to the printer`, "Check the printer to start the job.");
+          } else toast.error("Couldn't reach the printer", result.detail);
+        } catch (err) {
+          toast.error("Couldn't reach the printer", errMessage(err));
+        }
+      });
+      return;
+    }
     const target = sliced.versionId;
-    if (!plate) setSliced(null);
+    setSliced(null);
     setPrintStep("sending");
     try {
-      const result = plate
-        ? await sendVersionToPrinter(target, plate.plate)
-        : await sendVersionToPrinter(target);
+      const result = await sendVersionToPrinter(target);
       if (result.ok) toast.success("Sent to the printer", "Check the printer to start the job.");
       else toast.error("Couldn't reach the printer", result.detail);
     } catch (err) {
@@ -348,14 +378,23 @@ export function ExportShare({ version }: { version: Version }) {
   async function confirmDownload(plate?: SlicedPlate) {
     if (!sliced) return;
     const target = sliced.versionId;
-    const count = sliced.result.plates?.length ?? 0;
-    if (!plate) setSliced(null);
+    if (plate) {
+      const name = `model_${target}_plate_${plate.plate}_of_${sliced.result.plates?.length ?? 0}.gcode`;
+      await onePlate(plate, async () => {
+        try {
+          await fetchAndSave(gcodeUrl(target, plate.plate), name, { headers: printHeaders() });
+          toast.success(`Plate ${plate.plate} downloaded`, "Send it to your printer the way you normally would.");
+        } catch (err) {
+          toast.error("Couldn't save the G-code", errMessage(err));
+        }
+      });
+      return;
+    }
+    setSliced(null);
     setPrintStep("saving");
     try {
-      const name = plate
-        ? `model_${target}_plate_${plate.plate}_of_${count}.gcode`
-        : `model_${target}.gcode`;
-      await fetchAndSave(gcodeUrl(target, plate?.plate), name, { headers: printHeaders() });
+      const name = `model_${target}.gcode`;
+      await fetchAndSave(gcodeUrl(target), name, { headers: printHeaders() });
       toast.success("G-code downloaded", "Send it to your printer the way you normally would.");
     } catch (err) {
       toast.error("Couldn't save the G-code", errMessage(err));
@@ -435,6 +474,11 @@ export function ExportShare({ version }: { version: Version }) {
           sliced && plates ? (
             <>
               {sliced.result.detail} {closingFor(sliced.can)}
+              {/* One plate on the bed at a time: the next is printed where the
+                  last one was, so it waits until that one is taken off. */}
+              {sliced.can.can_send && (
+                <span className="print-plate-next"> Send the next plate once the bed is clear.</span>
+              )}
               {sliced.result.warning && (
                 <span className="print-slicer-warning"> {sliced.result.warning}</span>
               )}
@@ -478,6 +522,9 @@ export function ExportShare({ version }: { version: Version }) {
                 <span className="print-plate-label">
                   Plate {plate.plate}: {plate.parts.join(", ")}.{" "}
                   {sliceSummary(plate.stats, "")}
+                  {sentPlates.includes(plate.plate) && (
+                    <span className="print-plate-sent"> Sent.</span>
+                  )}
                 </span>
                 {sliced.can.can_download && (
                   <Button
@@ -485,6 +532,7 @@ export function ExportShare({ version }: { version: Version }) {
                     size="sm"
                     variant="ghost"
                     aria-label={`Download plate ${plate.plate}`}
+                    disabled={platePending === plate.plate}
                     onClick={() => confirmDownload(plate)}
                   >
                     Download
@@ -495,7 +543,7 @@ export function ExportShare({ version }: { version: Version }) {
                     type="button"
                     size="sm"
                     variant="ghost"
-                    disabled={choosing}
+                    disabled={choosing || platePending === plate.plate}
                     aria-label={`Print plate ${plate.plate} over USB`}
                     onClick={() => confirmUsbPrint(plate)}
                   >
@@ -508,6 +556,7 @@ export function ExportShare({ version }: { version: Version }) {
                     size="sm"
                     variant="primary"
                     aria-label={`Send plate ${plate.plate}`}
+                    disabled={platePending === plate.plate}
                     onClick={() => confirmSend(plate)}
                   >
                     Send

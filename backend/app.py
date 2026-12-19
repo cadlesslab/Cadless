@@ -429,6 +429,9 @@ def create_app(store: Store | None = None) -> FastAPI:
     # it runs in this container rather than behind the execution sandbox. A
     # per-process CPU rlimit does not stop N of them arriving at once.
     app.state.slice_gate = asyncio.Lock()
+    # Set while a print of several plates holds the gate, so a slice waiting
+    # behind one is told to come back rather than left waiting for every plate.
+    app.state.slicing_plates = False
     # The chat turns running in this process. Held by the app rather than by the
     # response that started each one, so a client that goes away cannot end a turn;
     # per app for the same reason as the gates above, since a task belongs to a loop.
