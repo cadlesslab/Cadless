@@ -60,16 +60,19 @@ Defense in depth, three layers, each catching what the previous one cannot:
    leaf, on the worker. Each, as it starts and before its own module loads,
    asks the OOM killer to take it first and makes itself undumpable, so no
    other process of its user can open its descriptors or memory through
-   `/proc` past that moment; holds itself, once its kernel is loaded and where
-   it shares the worker with other leaves, to a data limit it cannot raise,
-   its slot's share of the worker's memory; reads its recipe from a memory
+   `/proc` past that moment; holds itself, once its kernel is loaded, to a
+   data limit it cannot raise, the same budget past its kernel whether it is
+   built alone or beside others, so a key names one solid; reads its recipe from a memory
    file sealed before it starts; and sends its result and its solid, the solid
    in a memory file it seals, on a socket where only what the process its
    holder names sent is taken. Its stdout says nothing its parent believes. A
    sibling that got past layer 1 can therefore change nothing another leaf is
    built from, leaves or reports. It can still end or stall one, which fails
-   that leaf; in the moment before a leaf is undumpable it can read its sealed
-   recipe, hold its pipes so it runs out of time, or write on its stderr. The
+   that leaf; from the start of a leaf's holder until the leaf is undumpable
+   and the holder has taken charge of it -- the holder holds the same sealed
+   recipe and output -- it can read its sealed recipe or write on its output.
+   That output is a file read once the holder ends, so holding it stalls
+   nothing. The
    data limit counts private memory only: memory a leaf shares (a shared
    mapping, a memory file, tmpfs) is held by the cgroup alone, so a hostile
    leaf built beside others can take the container past its memory cap, which

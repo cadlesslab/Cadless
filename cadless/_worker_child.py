@@ -48,8 +48,8 @@ MEASURE = "--measure"
 #: Where the parent names the most this run's files may hold in all, in bytes.
 RUN_BYTES = "CADLESS_CHILD_RUN_BYTES"
 
-#: Where the parent names the memory a closure's leaf may hold in all, in bytes;
-#: unset for any other build.
+#: Where the parent names the data a closure's leaf may hold past its loaded
+#: kernel, in bytes; unset for any other build.
 LEAF_MEMORY = "CADLESS_CHILD_LEAF_MEMORY"
 
 #: Where the parent names the socket a closure's leaf sends its solid on; unset
@@ -94,10 +94,33 @@ def _emit(payload: dict) -> None:
 
         try:
             with socket.socket(fileno=os.dup(_solid_socket)) as sock:
-                sock.send(b"result " + line.encode("utf-8"))
+                sock.send(b"result " + _sent_result(payload, line).encode("utf-8"))
         except OSError as unsent:
             # The parent then finds no result, and fails the leaf for it.
             print(f"a leaf's result could not be sent: {unsent}", file=sys.stderr)
+
+
+#: The most of a result a leaf sends on its socket: one message, well within
+#: what a socket's send buffer lets one hold.
+_SENT_MOST = 64 * 1024
+#: The most of a failed leaf's error sent where its result is past
+#: :data:`_SENT_MOST`: the parent keeps less of it than this.
+_SENT_ERROR_MOST = 4000
+
+
+def _sent_result(payload: dict, line: str) -> str:
+    """``line``, the result ``payload`` written, as a leaf sends it on its socket.
+
+    One past :data:`_SENT_MOST` would not be sent at all, and the leaf would be
+    failed for sending none: a failure is sent as its error cut short instead,
+    and anything else as a failure saying the result was too long to send.
+    """
+    if len(line) <= _SENT_MOST:
+        return line
+    error = payload.get("error") if payload.get("ok") is False else None
+    if not isinstance(error, str):
+        error = f"the leaf's result was {len(line)} characters, too long to send"
+    return json.dumps({"ok": False, "error": error[:_SENT_ERROR_MOST]})
 
 
 def _keep_stdout_for_the_result() -> TextIO:
@@ -810,41 +833,22 @@ def _load_kernel() -> None:
     BRepMesh_IncrementalMesh(build123d.Compound(boxes).wrapped, 0.5, False, 0.5, True)
 
 
-def _data_held() -> int:
-    """The bytes of private memory this process maps writable, touched or not: what
-    its data limit counts.
+def _hold_leaf(budget: int) -> None:
+    """Hold this process, a closure's leaf, to ``budget`` bytes of data past its loaded kernel.
 
-    Raises ``OSError`` where they cannot be read.
-    """
-    try:
-        with open("/proc/self/status", encoding="ascii") as fh:
-            return next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
-    except (OSError, StopIteration, ValueError, IndexError) as unread:
-        raise OSError(f"the memory this process holds cannot be read ({unread!r})") from None
+    The kernel is loaded first, so ``budget`` is what the build itself may
+    take, whatever the kernel holds on this machine; a limit the leaf cannot
+    raise. The same budget whether the leaf is built alone or beside others:
+    a recipe that asks for more than it has fails, or catches the failure, the
+    same way either way, so its key names one solid. Data counts the private
+    memory a process maps writable, touched or not; memory it shares -- a
+    shared mapping, a memory file -- is outside it, and the worker's cgroup is
+    what holds that, ending whichever process it chooses once past its cap.
 
-
-def _hold_leaf(share: int) -> None:
-    """Hold this process, a closure's leaf, to ``share`` bytes of its own memory in all.
-
-    The kernel is loaded first, and the data it holds already comes out of the
-    share; the rest is the data the build may take past it, a limit the leaf
-    cannot raise. Data counts the private memory a process maps writable,
-    touched or not, so the leaf's private memory stays within its share; memory
-    it shares -- a shared mapping, a memory file -- is outside it, and the
-    worker's cgroup is what holds that. A leaf's share is a slot's of the
-    worker's memory: so the private memory of leaves built side by side stays
-    within the worker's cap, and one past its share fails on its own limit
-    rather than the cgroup's. Memory a leaf shares can still take the cgroup
-    past its cap, which then ends whichever process it chooses.
-
-    Raises ``OSError`` where its memory cannot be read, and ``ValueError``
-    where the loaded kernel alone holds the share or more.
+    Raises ``OSError`` where its memory cannot be read.
     """
     _load_kernel()
-    left = share - _data_held()
-    if left <= 0:
-        raise ValueError(f"the kernel alone holds more than a leaf's {share} bytes")
-    _limit_memory(left, fixed=True)
+    _limit_memory(budget, fixed=True)
 
 
 def _undumpable() -> None:
@@ -1022,11 +1026,11 @@ def main(argv: list[str]) -> int:
     if asked is None:
         return 1
     request, kinds = asked
-    share = os.environ.get(LEAF_MEMORY)
-    if share is not None:
-        # Before the script is read or run: nothing it does is outside the share.
+    budget = os.environ.get(LEAF_MEMORY)
+    if budget is not None:
+        # Before the script is read or run: nothing it does is outside the budget.
         try:
-            _hold_leaf(int(share))
+            _hold_leaf(int(budget))
         except (OSError, ValueError) as unset:
             _emit({"ok": False, "error": f"a leaf's memory cannot be limited: {unset}"})
             return 1

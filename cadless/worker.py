@@ -447,8 +447,8 @@ def _child_environment(
     that could change what a script does, with the string hash seed fixed at 0 and
     UTF-8 mode on, so the child reads the script and writes its report in UTF-8,
     as this process writes and reads them, whatever the locale. ``run_bytes`` is
-    the most the child's files may hold in all, and ``leaf_memory`` the memory a
-    closure's leaf may hold in all, each named to it here rather than in an
+    the most the child's files may hold in all, and ``leaf_memory`` the data a
+    closure's leaf may hold past its kernel, each named to it here rather than in an
     argument, whose places the child's modes read by position."""
     env = {
         name: value
@@ -912,8 +912,9 @@ def build_items_locally(
     built as a script is, in a child of its own, as many side by side as the
     worker has slots for (:func:`_leaf_plan`), each handed over as a slot comes
     free; each child is on what is left, as its turn comes, of the one clock
-    ``config`` gives the whole build, holds itself to a slot's share of the
-    worker's memory, and is held apart from the others (:func:`_build_leaf`).
+    ``config`` gives the whole build, holds itself to
+    ``worker_leaf_memory_bytes`` past its loaded kernel whether it is built
+    alone or beside others, and is held apart from the others (:func:`_build_leaf`).
     ``settle`` stops everything the build started, so it is called only once no
     leaf's child is running: after each where one runs at a time, before its
     solid is read or the next starts. A leaf has to
@@ -951,7 +952,7 @@ def build_items_locally(
     )
     children = _Children(settle)
     to_build = [n for n, solid in enumerate(build["solids"]) if solid.get("recipe") is not None]
-    slots, share = _leaf_plan(config, len(to_build))
+    slots = _leaf_plan(config, len(to_build))
 
     def leaf(solid: dict) -> tuple[bytes | str, bool]:
         return _build_leaf(
@@ -961,7 +962,7 @@ def build_items_locally(
             room=room,
             children=children,
             config=config,
-            share=share,
+            budget=config.worker_leaf_memory_bytes,
         )
 
     made: dict[int, tuple[bytes | str, bool]] = {}
@@ -1081,8 +1082,16 @@ _LEAF_START = (
 )
 
 
-#: The memory a leaf's slot keeps beside the leaf's own share: its holder's process.
+#: The memory a leaf's slot keeps beside the leaf's own budget: its holder's process.
 _HOLDER_BYTES = 64 * 1024 * 1024
+#: The data a leaf's kernel holds once loaded, before its budget: a part of its
+#: own, and a part for each thread of its pool, one a processor. Set above what
+#: the kernel was seen to hold, so a slot is never counted short of it.
+_KERNEL_BYTES = 352 * 1024 * 1024
+_KERNEL_BYTES_PER_PROCESSOR = 12 * 1024 * 1024
+#: The files a leaf holds at once outside its data limit, each up to the largest
+#: a build may write: the file its build exports, and the solid it sends.
+_LEAF_FILES = 2
 
 #: Where the kernel says whether a process may trace another of its user that is
 #: not its descendant: 0, or no such file, where it may.
@@ -1096,25 +1105,26 @@ def _leaf_plan(
     own: str = "/proc/self/cgroup",
     ptrace_scope: str = _PTRACE_SCOPE,
     meminfo: str = "/proc/meminfo",
-) -> tuple[int, int | None]:
-    """How many of the ``wanted`` leaves of a closure the worker builds side by
-    side, and the memory each holds itself to, ``None`` for no limit of its own.
+) -> int:
+    """How many of the ``wanted`` leaves of a closure the worker builds side by side.
 
     Read from this process's own cgroup, version 2's files; a cgroup of
     version 1 names none of them, and is read as one whose memory cannot be.
     As many as the processors it is given, as many as its cap on processes
     holds of a leaf's (a thread on each processor and a few more), and as many
     as its memory has room for past what it holds already: each slot a leaf's
-    ``worker_leaf_memory_bytes``, the largest file it may write -- a worker's
-    temporary files are as a rule held in memory -- and its holder. The room is
-    the cgroup's memory cap, or where its cap is ``max``, the memory the host
-    has available. Where neither can be read, one at a time. At least
-    one. Each leaf's share is its slot's room, never less than
-    ``worker_leaf_memory_bytes``.
+    kernel, its ``worker_leaf_memory_bytes`` past it, the files it holds at
+    once (:data:`_LEAF_FILES`), each up to the largest a build may write -- a
+    worker's temporary files are as a rule held in memory -- and its holder.
+    The room is the least any cgroup it is in has left under its memory cap,
+    its own or one above it, or where none has a cap, the memory the host has
+    available. Where neither can be read, one at a time. At least one.
 
-    A leaf built alone holds itself to no limit of its own, as every leaf did
-    before leaves were built side by side: the cgroup holds it, as it holds
-    any build. A share is only for leaves that share the worker.
+    How many share the worker never changes what one is built with: each
+    holds itself to the same budget past the same kernel, alone or not, so a
+    recipe that asks for more memory than it has builds the same solid under
+    its key either way. Its kernel's pool is a thread a processor, as alone,
+    and its slot is counted so.
 
     One at a time where :mod:`cadless._held` does not hold each child, since
     only the settle after each then stops what a leaf left running; and where
@@ -1122,31 +1132,52 @@ def _leaf_plan(
     descendant, since a leaf is reachable so between its start and its making
     itself undumpable, and one leaf could then take another over.
     """
-    share = config.worker_leaf_memory_bytes
     if not _HOLDS:
-        return 1, None
+        return 1
     where = _own_cgroup(root, own)
     processors = _processors(os.path.join(where, "cpu.max"))
-    cap = _cgroup_value(os.path.join(where, "memory.max"))
     slots = min(processors, wanted)
     pids = _cgroup_value(os.path.join(where, "pids.max"))
     if isinstance(pids, int):
         held = _cgroup_value(os.path.join(where, "pids.current"))
         free = pids - (held if isinstance(held, int) else 0)
         slots = min(slots, free // (processors + 3))
-    if cap is None or _traceable(ptrace_scope):
-        slots = 1
-    if isinstance(cap, int):
-        used = _cgroup_value(os.path.join(where, "memory.current"))
-        room = cap - (used if isinstance(used, int) else 0)
-    else:
-        room = _available(meminfo) if cap == "max" else None
-    beside = config.worker_file_max_bytes + _HOLDER_BYTES
-    # Memory that cannot be told is not taken to be there.
-    slots = 1 if room is None else min(slots, room // (share + beside))
-    if slots <= 1:
-        return 1, None
-    return slots, max(share, room // slots - beside)
+    if _traceable(ptrace_scope):
+        return 1
+    room = _memory_room(where, root)
+    if room == "max":
+        room = _available(meminfo)
+    if not isinstance(room, int):
+        return 1  # memory that cannot be told is not taken to be there
+    slot = (
+        _KERNEL_BYTES
+        + _KERNEL_BYTES_PER_PROCESSOR * processors
+        + config.worker_leaf_memory_bytes
+        + _LEAF_FILES * config.worker_file_max_bytes
+        + _HOLDER_BYTES
+    )
+    return max(1, min(slots, room // slot))
+
+
+def _memory_room(where: str, root: str) -> int | str | None:
+    """The least room left under a memory cap of the cgroup ``where`` and each above
+    it up to ``root``: a pod's cap holds a container's too. ``"max"`` where none
+    of them has a cap; ``None`` where its own names none that reads, as a cgroup
+    of version 1 does."""
+    room: int | str | None = "max"
+    at = where
+    while True:
+        cap = _cgroup_value(os.path.join(at, "memory.max"))
+        if at == where and cap is None:
+            return None
+        if isinstance(cap, int):
+            used = _cgroup_value(os.path.join(at, "memory.current"))
+            left = cap - (used if isinstance(used, int) else 0)
+            room = left if not isinstance(room, int) else min(room, left)
+        above = os.path.dirname(at)
+        if os.path.normpath(at) == os.path.normpath(root) or above == at:
+            return room
+        at = above
 
 
 def _available(meminfo: str) -> int | None:
@@ -1263,9 +1294,15 @@ class _LeafChannel:
                 view = view[os.write(self.code, view) :]
             fcntl.fcntl(self.code, fcntl.F_ADD_SEALS, SEALED | fcntl.F_SEAL_SEAL)
             self.ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except BaseException:
+            os.close(self.code)
+            raise
+        try:
             self.ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         except BaseException:
             os.close(self.code)
+            self.ours.close()
+            self._theirs.close()
             raise
         self.holder: int | None = None
         self._read, self._solid, self._result = False, None, None
@@ -1380,15 +1417,15 @@ def _build_leaf(
     room: _Room,
     children: _Children,
     config: Settings | None = None,
-    share: int | None = None,
+    budget: int | None = None,
 ) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
 
     Its params written into its literal, then gated by the closed-recipe rules
     as the child will run it -- a param is text the recipe writes too -- run as
     a script is in a child of its own on what is left of the clock ending at
-    ``deadline`` once its turn among the leaves' children comes, held to the
-    memory ``share``, into a directory of its own that goes with it. The solid
+    ``deadline`` once its turn among the leaves' children comes, held to
+    ``budget`` bytes of data past its loaded kernel, into a directory of its own that goes with it. The solid
     is the one the child leaves for the store: the part as the recipe placed
     it, unscaled, and only where the recipe left exactly one and it fit the
     caps on a build's files, within the bytes left in ``room``, which it then
@@ -1415,7 +1452,7 @@ def _build_leaf(
         return f"the recipe is refused: {'; '.join(gated.reasons)}", False
     tmp = tempfile.mkdtemp(prefix="leaf-")
     try:
-        made = _built(code, tmp, deadline, room, children, config, share)
+        made = _built(code, tmp, deadline, room, children, config, budget)
     finally:
         try:
             shutil.rmtree(tmp)
@@ -1431,7 +1468,7 @@ def _built(
     room: _Room,
     children: _Children,
     config: Settings | None,
-    share: int | None,
+    budget: int | None,
 ) -> tuple[bytes | str, bool]:
     """:func:`_build_leaf` once the recipe is gated, in the directory ``tmp``."""
     out = os.path.join(tmp, "out")
@@ -1458,7 +1495,7 @@ def _built(
                 kinds=_LEAF_KIND,
                 tmp=tmp,
                 config=config,
-                leaf_memory=share if channel is not None else None,
+                leaf_memory=budget if channel is not None else None,
                 channel=channel,
             )
         if not ran.ok:
@@ -1531,7 +1568,7 @@ def _run_child(
     the child while it writes, rather than only once it has: what is checked
     after is already on the disk. ``memory_limited`` says the child holds itself
     to a memory limit, which changes what a signal that ended it says;
-    ``leaf_memory``, the memory a closure's leaf holds itself to in all, is one.
+    ``leaf_memory``, the data a closure's leaf holds itself to past its kernel, is one.
     ``channel`` is a leaf's, which the child and its holder are handed.
 
     Where a holder runs the child, it sets the child's limits, so they are not
@@ -1637,8 +1674,9 @@ def _ran(
     """Run ``cmd`` to its end on ``timeout``, its output read as text.
 
     A leaf's ``channel`` is told the process started, the holder whose messages
-    on it are believed. Raises ``subprocess.TimeoutExpired`` past ``timeout``,
-    the process killed and its pipes closed unread.
+    on it are believed; its run ends when the holder does, and only the last of
+    its output is read. Raises ``subprocess.TimeoutExpired`` past ``timeout``,
+    the process killed and its output unread.
     """
     # The kernel's own C code writes to these pipes too, past Python's
     # encoding, so a byte that is not UTF-8 is replaced rather than raised.
@@ -1652,25 +1690,34 @@ def _ran(
             env=env,
             **text,
         )
-    with subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        pass_fds=channel.passed(),
-        **text,
-    ) as proc:
-        channel.started(proc.pid)
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # Not drained: whatever the build left holding the pipes would hold
-            # this thread, and the worker's one build, as long as it liked. What
-            # it left is the build's settle's to stop.
-            proc.kill()
-            proc.wait()
-            raise
+    # Files with no name rather than pipes: a pipe is read to its end, which
+    # whatever else holds it -- what the build left, or a sibling that opened it
+    # before the leaf was undumpable -- can put off as long as it likes, and
+    # the result the leaf already sent would be dropped at the clock. A file is
+    # read once the holder has ended, whoever else still holds it.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(
+            cmd, stdout=out, stderr=err, env=env, pass_fds=channel.passed()
+        ) as proc:
+            channel.started(proc.pid)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+        stdout, stderr = (_tail(held).decode(**text) for held in (out, err))
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+#: The most of a leaf's stdout or stderr read: what is said of it is its last words.
+_TAIL_MOST = 64 * 1024
+
+
+def _tail(held) -> bytes:
+    """The last :data:`_TAIL_MOST` bytes written to the file ``held``."""
+    size = os.fstat(held.fileno()).st_size
+    return os.pread(held.fileno(), min(size, _TAIL_MOST), max(0, size - _TAIL_MOST))
 
 
 def _read_asked(check, kinds):
