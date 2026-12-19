@@ -11,7 +11,7 @@ import pytest
 
 from cadless.catalog.item import ItemV2, item_from_document
 from cadless.catalog.opaque import opaque_document, opaque_item
-from cadless.catalog.tree import closure_of
+from cadless.catalog.tree import _parts_of, closure_of
 from cadless.closure import ClosureRefused, resolve
 from cadless.item_key import canonical_pose, item_key
 from cadless.solid_store import SolidStore
@@ -308,6 +308,31 @@ def test_a_group_placed_many_times_is_counted_as_many_times(six_parts):
     items, root = _kit_of_groups(1, pattern=4)
     with pytest.raises(ClosureRefused, match="more than 6 parts"):
         closure_of(items, root)
+
+
+def test_a_sub_assembly_placed_under_two_parents_is_counted_under_each_and_not_taken_for_a_cycle():
+    # R places A and B, and both place C, which holds two pegs: C is walked twice,
+    # once under each parent, and is no cycle either time.
+    c = assembly("c", [member("p", leaf("peg"), pattern=[IDENTITY, MOVED])])
+    a, b = assembly("a", [member("c", c)]), assembly("b", [member("c", c)])
+    r = assembly("r", [member("a", a), member("b", b)])
+    items = {d["key"]: item_from_document(d) for d in (leaf("peg"), c, a, b, r)}
+
+    resolved = resolve(closure_of(items, r["key"]), r["key"], _key_of)
+
+    assert _parts_of(items, r["key"]) == len(resolved.parts) == 4
+
+
+def test_an_item_reached_from_itself_is_refused_where_keys_were_forged():
+    # No item read through item_from_document can reach itself, since its key
+    # covers the keys it places; a mapping of items built without that check can.
+    def forged(own: str, places: str) -> ItemV2:
+        document = assembly(own, [member(places, {"id": places, "key": places * 64})])
+        return ItemV2.model_validate({**document, "key": own * 64})
+
+    items = {"a" * 64: forged("a", "b"), "b" * 64: forged("b", "a")}
+    with pytest.raises(ClosureRefused, match="'b' places 'a', which already holds it"):
+        closure_of(items, "a" * 64)
 
 
 def test_a_root_the_tree_does_not_hold_is_refused(tmp_path):
