@@ -70,22 +70,22 @@ API's own `data` volume.
    egress and holds provider credentials — so the mesh is untrusted input where
    the sandbox does not reach. That is deliberate: the slicer has to reach the
    printer's network, which the worker container is denied. What bounds it is
-   narrower than the sandbox and named here so it is not mistaken for it —
-   a CPU rlimit like the code-execution child's, a file-size rlimit at
-   `CADLESS_SLICER_MAX_BYTES`, a wall-clock timeout, and one slice at a time
-   through `app.state.slice_gate`. Moving it behind the worker, with the G-code
-   returned rather than the socket opened there, is the stronger shape and is
-   not what this does.
+   narrower than the sandbox and named here so it is not mistaken for it — a CPU
+   rlimit like the code-execution child's, a file-size rlimit at `CADLESS_SLICER_MAX_BYTES`
+   and a wall-clock timeout (each shared by all the plates of one print), and one slice
+   at a time through `app.state.slice_gate` (a bounded wait behind plates). Moving it
+   behind the worker, with the G-code returned rather than the socket opened there, is
+   the stronger shape and is not what this does.
 
    A build's meshes are also read in the `api` process by first-party code, with no
    rlimit or timeout: for the slicer, and for the critique and guide (data flow 7). Each
    reader opens only a plain file, never a link, without waiting on it (`cadless/plain_file.py`),
    and refuses a length its header disagrees with (`cadless/binary_stl.py`), so what it
-   parses is a fixed-size record array. A version in parts reaches the slicer as one
-   plate, which `cadless/print_plate.py` reads and lays out, capped by triangles summed
-   from file sizes before any read; a turned model is first copied centred in its file
-   by `cadless/slicing.py`, a block at a time, so what it holds does not grow with the
-   mesh. Each lives in a temporary directory, under the same gate.
+   parses is a fixed-size record array. A version in parts reaches the slicer as plates
+   (several only when the caller asks, up to `MOST_PLATES`) that `cadless/print_plate.py`
+   reads and lays out, its triangles capped from file sizes before any read; a turned model is first
+   copied centred in its file by `cadless/slicing.py`, a block at a time, so what it holds
+   does not grow with the mesh. Each lives in a temporary directory, under the same gate.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the

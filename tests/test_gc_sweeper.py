@@ -377,10 +377,14 @@ class TestTheStartupReport:
     def test_the_names_come_from_the_modules_that_own_them(self):
         """Not repeated here: a second copy of a filename is a thing to keep in step."""
         from backend.app import _files_a_version_keeps_without_a_row
-        from backend.routers.printing import GCODE_NAME
-        from cadless.slicing import PART_SUFFIX
+        from backend.routers.printing import GCODE_NAME, plate_job_name
+        from cadless.print_plate import MOST_PLATES
+        from cadless.slicing import PART_SUFFIX, PROFILE_SUFFIX
 
-        assert _files_a_version_keeps_without_a_row() == (GCODE_NAME, GCODE_NAME + PART_SUFFIX)
+        kept = set(_files_a_version_keeps_without_a_row())
+        assert {GCODE_NAME, GCODE_NAME + PART_SUFFIX, GCODE_NAME + PROFILE_SUFFIX} <= kept
+        last = plate_job_name(MOST_PLATES, MOST_PLATES)
+        assert {plate_job_name(1, 2), last, last + PROFILE_SUFFIX} <= kept
 
 
 def test_grace_window_protects_recent_orphans(tmp_path):
