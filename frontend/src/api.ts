@@ -439,9 +439,16 @@ export async function errorDetail(res: Response): Promise<string> {
     // A body that is not JSON, or one whose read was cut short — by Stop, or by
     // the connection — leaves the fallbacks below to answer.
   }
+  return personSentence(detail, res.status, res.statusText);
+}
+
+/** `detail` when it is a sentence worth showing, else the reason phrase, else
+ * one naming the status: what `errorDetail` answers, for a detail that did not
+ * arrive in a response of its own. */
+function personSentence(detail: unknown, status: number, statusText = ""): string {
   if (typeof detail === "string" && detail.trim()) return detail;
-  if (res.statusText) return res.statusText;
-  return `Request failed with status ${res.status}.`;
+  if (statusText) return statusText;
+  return `Request failed with status ${status}.`;
 }
 
 /** `req`, under the name the plugin contract publishes it as.
@@ -983,7 +990,7 @@ export const sendVersionToPrinter = (versionId: number) =>
 export type ImportJob =
   | { id: string; state: "pending" }
   | { id: string; state: "done"; result: ImportResult }
-  | { id: string; state: "refused"; status: number; detail: string; retry_after?: number };
+  | { id: string; state: "refused"; status: number; detail: unknown; retry_after?: number };
 
 /** How often a pending import is read again. A rebuild takes seconds to
  * minutes, so a second apart is prompt without keeping a request in flight. */
@@ -993,15 +1000,24 @@ const IMPORT_POLL_MS = 1000;
  * keeps failing to answer about, whatever a busy answer asks for. */
 const IMPORT_RETRY_MOST_MS = 30_000;
 
+/** How long reads of an import may keep failing before the reading gives up.
+ * The server keeps a settled import for half an hour and forgets every import
+ * when it restarts, so reads failing for longer than that come back, if they
+ * ever do, to an import it no longer has. */
+const IMPORT_GIVE_UP_MS = 30 * 60_000;
+
 /** Answers that say nothing about the import itself — the way to the server, or
  * a proxy in front of it, failing for now — and are worth asking past. */
 const PASSING_STATUSES = new Set([502, 503, 504]);
 
 /** Whether a failed read of an import is the way there failing for now, rather
  * than an answer about the import. A `fetch` that never reached a server
- * rejects with something other than an `ApiError`. */
+ * rejects with a `TypeError`; anything else — a 2xx body that is not JSON, say
+ * a proxy's HTML page — is an answer this cannot read, and asking again would
+ * only read it again. */
 function passing(err: unknown): boolean {
-  return !(err instanceof ApiError) || PASSING_STATUSES.has(err.status);
+  if (err instanceof ApiError) return PASSING_STATUSES.has(err.status);
+  return err instanceof TypeError;
 }
 
 /** Wait `ms`, or reject with the signal's reason once it is aborted. */
@@ -1034,8 +1050,9 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
  * did when the import ran in its request. A read that fails on the way there —
  * no connection, or a proxy's 502, 503 or 504 — is tried again, further apart
  * each time and no sooner than a busy answer asks, up to half a minute apart,
- * for as long as the job is kept; only a settled job or one the server no
- * longer has ends the reading. `signal` ends it too, for a caller that has
+ * for as long as the server could still be keeping the job; past that, a
+ * settled job, one the server no longer has or an answer this cannot read ends
+ * the reading. `signal` ends it too, for a caller that has
  * truly stopped waiting — a page going away, not a panel closing.
  *
  * A server from before imports were jobs answers the POST with the item
@@ -1060,18 +1077,24 @@ export const importCatalog = async (
   if (!("state" in started)) return started;
   let job: ImportJob = started;
   let wait = pollMs;
+  let failingSince: number | undefined;
   while (job.state === "pending") {
     await pause(wait, signal);
     try {
       job = await req<ImportJob>(`/packages/import/${encodeURIComponent(job.id)}`, { signal });
       wait = pollMs;
+      failingSince = undefined;
     } catch (err) {
       if (signal?.aborted || !passing(err)) throw err;
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince >= IMPORT_GIVE_UP_MS) throw err;
       const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
       wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
     }
   }
-  if (job.state === "refused") throw new ApiError(job.status, job.detail, job.retry_after);
+  if (job.state === "refused") {
+    throw new ApiError(job.status, personSentence(job.detail, job.status), job.retry_after);
+  }
   return job.result;
 };
 export const rerunVersion = (id: number) =>

@@ -207,6 +207,78 @@ describe("REST client", () => {
     });
   });
 
+  it("importCatalog stops reading on an answer it cannot read", async () => {
+    // A proxy's HTML page under a 2xx: asking again only reads it again.
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        statusText: "x",
+        headers: new Headers(),
+        json: async () => ({ id: "job-1", state: "pending" }),
+      })
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: "x",
+        headers: new Headers(),
+        json: async () => {
+          throw new SyntaxError("Unexpected token '<'");
+        },
+      });
+    vi.stubGlobal("fetch", fetchFn);
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    await expect(api.importCatalog(file, undefined, { pollMs: 0 })).rejects.toBeInstanceOf(
+      SyntaxError,
+    );
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it("importCatalog gives up on a server gone for longer than it keeps an import", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 202,
+          statusText: "x",
+          headers: new Headers(),
+          json: async () => ({ id: "job-1", state: "pending" }),
+        })
+        .mockRejectedValue(new TypeError("Failed to fetch"));
+      vi.stubGlobal("fetch", fetchFn);
+      const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+      const outcome = api.importCatalog(file, undefined, { pollMs: 10 }).catch((err) => err);
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      const reads = fetchFn.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(await outcome).toBeInstanceOf(TypeError);
+      expect(fetchFn).toHaveBeenCalledTimes(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("importCatalog never throws an empty refusal", async () => {
+    // A detail that is empty or not a sentence reaches the panel as the status,
+    // as it does from every other route.
+    answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      [200, { id: "job-1", state: "refused", status: 422, detail: [{ msg: "x" }] }],
+    );
+    const file = new File([new Uint8Array([80, 75, 3, 4])], "l-bracket.cls");
+
+    await expect(api.importCatalog(file, undefined, { pollMs: 0 })).rejects.toMatchObject({
+      status: 422,
+      message: "Request failed with status 422.",
+    });
+  });
+
   it("fetchHeldOrigins asks for every item held from one origin at once", async () => {
     // Its own route, and no paging: a panel marks a whole page of search results
     // against this, and a window over the catalog would silently mark only the
