@@ -20,7 +20,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it) |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
-| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked and stored under `imported-items/`. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
+| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), and a tree of them turned into the closure's items (`tree`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked and stored under `imported-items/`. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 and puts the worker on no network: the API reaches it through a Unix socket on
