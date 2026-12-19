@@ -25,9 +25,13 @@ The script:
   in a run of its own; one script runs every leaf in one, handing each the same
   objects. So a recipe that writes into, augments or deletes from anything an
   imported name reaches is refused, and so is one that uses an imported mutable
-  value -- a dict, list or set -- other than by reading an entry of it. The check
-  follows names only; the runtime's own check on build123d's classes stands
-  behind it.
+  value -- a dict, list or set -- other than by reading an entry of it, or an
+  imported module other than by reading an attribute of it. The check follows
+  names only; the runtime's own check on build123d's classes stands behind it.
+- **No recipe yields**, in a function of its own or anywhere else. A generator
+  suspended inside a ``with`` keeps that context open after the recipe's call
+  returns, and every leaf built after it would be built inside it: moved,
+  turned or multiplied.
 - **One params literal**, every leaf's params under ``<leaf>:<name>``, the leaf
   named by the path of the first part it builds. Each name is written once a
   leaf: a call names its leaf, and its recipe's names are written once.
@@ -46,6 +50,12 @@ carried as a step. Every leaf's params are in the script, so a tree of a few
 small documents can ask for a script many times their size; what it must hold
 is counted from the closure before any recipe is read, and a tree past the cap
 is refused then.
+
+One script runs every leaf under one build's time and memory limits, where the
+closure builds each leaf in a child of its own under limits of its own; so a
+tree the closure builds could run out of either flattened. Accepted: the
+script is a reader's copy of the item, which the closure builds, and a limit
+per leaf would need a run per leaf, which a script cannot ask for.
 
 The motion is version 1, over the parts' ordinals, played flat: each part comes
 off along the release of the outermost placement on its path that puts what it
@@ -79,7 +89,7 @@ from cadless.closure import (
     resolve,
     turn_rows,
 )
-from cadless.item_key import canonical_params, typed_params
+from cadless.item_key import canonical_params, canonical_recipe, typed_params
 from cadless.params import PARAMS_VARIABLE, apply_param_overrides, extract_params
 from cadless.validation import validate_recipe
 
@@ -94,10 +104,12 @@ PATH_SEPARATOR = "/"
 #: something else than a build.
 _ONLY_IN_A_FUNCTION = {
     ast.Return: "return",
-    ast.Yield: "yield",
-    ast.YieldFrom: "yield from",
     ast.Await: "await",
 }
+
+#: What a recipe may not hold anywhere: a generator suspended inside a ``with``
+#: holds that context open past the recipe's call, for every leaf after it.
+_YIELDS = {ast.YieldFrom: "yield from", ast.Yield: "yield"}
 
 #: The kinds of value a module hands every script alike and a script can change.
 _MUTABLE = (dict, list, set, bytearray)
@@ -149,9 +161,9 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     script past ``MOST_CODE_BYTES``, counted from the closure before any recipe
     is read; for a recipe, or the script, that does not pass the recipe gate;
     and for a recipe that would build otherwise as the body of a function --
-    one that returns, yields or awaits at its top level, imports ``*`` inside a
-    block, binds a name the runtime also provides where a use of it may come
-    first, or changes by name what it imports.
+    one that yields anywhere, returns or awaits at its top level, imports ``*``
+    inside a block, binds a name the runtime also provides where a use of it may
+    come first, or changes by name what it imports.
     """
     try:
         closure = closure_of(items, root)
@@ -177,10 +189,11 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
 
 
 def _identity(recipe: str, params: Mapping[str, object], types: Mapping[str, str]):
-    # What tells two leaves apart for the closure: a recipe and its typed
-    # params. Not a leaf key, which needs a toolchain to name, and nothing here
-    # stores or builds.
-    text = json.dumps(recipe).encode("ascii")
+    # What tells two leaves apart for the closure: a recipe as a leaf key reads
+    # it, and its typed params. So two recipes that differ only in a comment are
+    # one leaf, as they are to the closure. Not a leaf key, which needs a
+    # toolchain to name, and nothing here stores or builds.
+    text = canonical_recipe(recipe)
     return hashlib.sha256(text + b"\0" + canonical_params(params, types)).hexdigest(), ""
 
 
@@ -322,7 +335,9 @@ def _leaves(
         leaves.append(FlatLeaf(names[n], leaf.recipe, params, dict(leaf.types), keys))
     # Leaf names are part paths, each a part's own, and hold no separator
     # unless a member name does; checked rather than taken on trust, since two
-    # leaves reading one entry would build with one another's params.
+    # leaves reading one entry would build with one another's params. A
+    # defence: no member name the closure takes holds either separator, so no
+    # tree reaches it.
     if len({key for leaf in leaves for key in leaf.keys.values()}) != sum(
         len(leaf.keys) for leaf in leaves
     ):
@@ -506,7 +521,8 @@ def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
             )
         body.append(statement)
     refusal = (
-        _only_in_a_function(body)
+        _yields(body)
+        or _only_in_a_function(body)
         or _star_in_a_block(body)
         or _shadows_the_runtime(body, used)
         or _changes_an_import(body)
@@ -543,7 +559,17 @@ def _identifiers(module: ast.Module) -> Iterator[str]:
             yield node.id
         elif isinstance(node, ast.arg):
             yield node.arg
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.TypeVar,
+                ast.ParamSpec,
+                ast.TypeVarTuple,
+            ),
+        ):
             yield node.name
         elif isinstance(node, ast.alias):
             yield node.asname or node.name.partition(".")[0]
@@ -560,6 +586,16 @@ def _binds_params(statement: ast.stmt) -> bool:
         isinstance(target, ast.Name) and target.id == PARAMS_VARIABLE
         for target in statement.targets
     )
+
+
+def _yields(body: list[ast.stmt]) -> str | None:
+    """Why ``body`` cannot be one leaf among others: a ``yield`` or ``yield from``
+    anywhere in it, in a function or a lambda it defines too."""
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        for kind, word in _YIELDS.items():
+            if isinstance(node, kind):
+                return f"holds a {word}, which could hold a build open for the leaves after it"
+    return None
 
 
 def _only_in_a_function(body: list[ast.stmt]) -> str | None:
@@ -719,8 +755,10 @@ def _changes_an_import(body: list[ast.stmt]) -> str | None:
     """Why ``body`` could change what it imports for whatever runs beside it, or ``None``.
 
     It writes into, deletes from or augments anything an imported name reaches,
-    deletes an imported name, or uses an imported mutable value other than by
-    reading an entry of it.
+    deletes an imported name, uses an imported mutable value other than by
+    reading an entry of it, or uses an imported module other than by reading an
+    attribute of it: a module bound to a name of the recipe's own, or handed on,
+    would take everything reached through it past this check.
 
     By name, so not complete: a value reached through an attribute of an import
     and kept under a name of the recipe's own is not followed. What stands behind
@@ -752,6 +790,10 @@ def _changes_an_import(body: list[ast.stmt]) -> str | None:
                 root = root.value
             if isinstance(root, ast.Name) and root.id in imported:
                 return f"writes into {root.id!r}, which it imports"
+        if isinstance(node, ast.Name) and node.id in modules and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Attribute) and parent.value is node):
+                return f"uses the module {node.id!r} other than to read an attribute of it"
         mutable = None
         if isinstance(node, ast.Name) and isinstance(_value(node, imported), _MUTABLE):
             mutable = node.id
@@ -764,11 +806,8 @@ def _changes_an_import(body: list[ast.stmt]) -> str | None:
             mutable = f"{node.value.id}.{node.attr}"
         if mutable is not None:
             parent = parents.get(node)
-            read_entry = (
-                isinstance(parent, ast.Subscript)
-                and parent.value is node
-                and isinstance(parent.ctx, ast.Load)
-            )
+            # A write into the entry returned above, so this is a read.
+            read_entry = isinstance(parent, ast.Subscript) and parent.value is node
             if not read_entry:
                 return f"uses {mutable!r}, which every leaf shares, other than to read an entry"
     return None
@@ -790,7 +829,8 @@ def _motion(items: Mapping[str, ItemV2], root: str, parts: Sequence[dict]) -> di
     if [[name for name, _, _ in chain] for chain in chains] != [
         [*p["path"], p["name"]] for p in parts
     ]:
-        # Walked as the closure walks a tree, so a difference is a fault here.
+        # Walked as the closure walks a tree, so a difference is a fault here: a
+        # defence no tree reaches.
         raise FlattenRefused("the item's leaves are not the closure's parts")
     releases = [_heading(chain) for chain in chains]
     if not any(releases):

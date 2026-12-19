@@ -516,6 +516,99 @@ def test_a_leaf_that_could_change_what_another_leaf_imports_is_refused(line):
         flatten(items, root)
 
 
+#: A recipe that keeps a build context open past its call: a generator suspended
+#: inside ``with BuildPart()`` and ``with Locations(...)``, kept alive by a cycle
+#: through its own frame. Alone it builds at x = 0; any leaf built after it in one
+#: script would be built inside that context, at x = 100.
+HOLDS = (
+    "from build123d import Box, BuildPart, Locations\n"
+    "params = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+    "def hold():\n    with BuildPart():\n        with Locations((100, 0, 0)):\n"
+    "            me = yield 0\n            yield me\n"
+    "held = hold()\nnext(held)\nheld.send(held)\n"
+)
+PLAIN = "from build123d import Box\nparams = {'w': 2.0}\nresult = Box(params['w'], 1, 1)\n"
+
+
+def test_a_leaf_that_could_hold_a_build_open_for_the_leaves_after_it_is_refused():
+    assert validate_recipe(HOLDS).ok and validate_recipe(PLAIN).ok
+    a = leaf("a", recipe=HOLDS, params=_float_params(w=1.0))
+    b = leaf("b", recipe=PLAIN, params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", a), member("b", b, at=_pose(0, 10, 0))])
+
+    with pytest.raises(FlattenRefused, match="recipe of 'a' holds a yield"):
+        flatten(_items(a, b, root), root["key"])
+    # So b is built only where the closure builds it: alone, centred at x = 0.
+    assert run_script(PLAIN, "<leaf>")["result"].bounding_box().center().X == pytest.approx(0)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "import build123d\nt = build123d.UNITS_PER_METER\n",
+        "import build123d\nview = build123d\ntable = view.UNITS_PER_METER\n"
+        "table[view.Unit.MM] = 10.0\n",
+        "import build123d as b3d\nview = b3d\n",
+        "import build123d\nlabels = [build123d]\n",
+    ],
+    ids=["a-shared-attribute", "an-alias-writing-it", "an-alias-of-an-alias", "in-a-list"],
+)
+def test_a_leaf_using_a_module_other_than_to_read_an_attribute_of_it_is_refused(lines):
+    items, root = _one(
+        f"from build123d import Box\nparams = {{'w': 1.0}}\n{lines}result = Box(params['w'], 1, 1)\n",
+        w=1.0,
+    )
+
+    with pytest.raises(FlattenRefused, match="'(build123d|b3d)"):
+        flatten(items, root)
+
+
+def test_recipes_differing_only_in_a_comment_are_one_leaf_as_in_the_closure():
+    a = leaf("a", recipe=PLAIN, params=_float_params(w=2.0))
+    b = leaf("b", recipe=PLAIN + "# the same leaf\n", params=_float_params(w=2.0))
+    root = assembly("pair", [member("a", a), member("b", b, at=_pose(10, 0, 0))])
+    items = _items(a, b, root)
+
+    flat = flatten(items, root["key"])
+    resolved = resolve(closure_of(items, root["key"]), root["key"], _key_of)
+
+    assert flat.parts == tuple(part["solid"] for part in resolved.parts) == (0, 0)
+    assert len(flat.leaves) == 1
+
+
+@pytest.mark.parametrize(
+    "type_parameter",
+    ["_flat_params", "**_flat_params", "*_flat_params"],
+    ids=["type-var", "param-spec", "type-var-tuple"],
+)
+def test_a_type_parameter_named_as_the_script_names_its_own_still_builds_as_alone(type_parameter):
+    recipe = (
+        f"from build123d import Box\nparams = {{'w': 2.0}}\n"
+        f"def g[{type_parameter}]():\n    return params['w']\nresult = Box(g(), 1, 1)\n"
+    )
+    assert validate_recipe(recipe).ok
+    items, root = _one(recipe, w=2.0)
+
+    tree = _built(flatten(items, root).code)
+
+    assert tree.parts[0].solid.bounding_box().size.X == pytest.approx(
+        _width_alone(recipe, {"w": 2.0})
+    )
+
+
+def test_a_star_import_is_written_out_as_the_names_its_recipe_uses_and_no_others():
+    items, root = _one(PLATE, w=30.0)
+
+    code = flatten(items, root).code
+
+    assert "    from build123d import Box\n" in code
+
+
+def test_a_turn_writes_no_negative_zero():
+    # -0.0 and 0.0 place alike, so each is written as 0.0: one placement, one text.
+    assert flatten_module._text((-0.0, 1, -2.5)) == "(0.0, 1.0, -2.5)"
+
+
 def test_a_leaf_reading_an_entry_of_a_shared_value_builds_as_alone():
     reads = (
         "from build123d import *\nparams = {'w': 100.0}\n"
@@ -875,7 +968,22 @@ def test_a_tree_the_closure_refuses_is_refused():
         (
             "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
             "yield result\n",
-            "yield outside",
+            "holds a yield",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "def later():\n    yield 0\n",
+            "holds a yield",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "def later():\n    yield from [0]\n",
+            "holds a yield from",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
+            "later = lambda: (yield)\n",
+            "holds a yield",
         ),
         (
             "from build123d import *\nparams = {'w': 1.0}\nresult = Box(params['w'], 1, 1)\n"
@@ -910,6 +1018,9 @@ def test_a_tree_the_closure_refuses_is_refused():
         "star-in-a-block",
         "return",
         "yield",
+        "yield-in-a-function",
+        "yield-from-in-a-function",
+        "yield-in-a-lambda",
         "await",
         "ungated",
     ],
