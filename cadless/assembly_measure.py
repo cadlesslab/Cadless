@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from cadless.assembly_check import (
     _GAP_UNCHECKED_PREFIX,
@@ -47,7 +47,7 @@ _AXES = (
 #:
 #: Each of these counts one: a pairwise overlap or distance, building a sweep,
 #: one boolean of a sweep's piece against a part, a bore test's distance, a
-#: walk's probe. The executor's wall clock covers the build, this measurement and
+#: walk's probe, a pair's depths tried on the line along a heading. The executor's wall clock covers the build, this measurement and
 #: the export together, and a blown clock returns no summary at all rather than a
 #: partial one -- so the search needs a bound of its own rather than borrowing
 #: that one. It bounds the *number* of those and nothing else, and they differ
@@ -132,6 +132,7 @@ def measure_assembly(
     order: Sequence[int] | None = None,
     releases: Sequence[Sequence[float]] | None = None,
     binds: bool = True,
+    known: Mapping[tuple[int, int], tuple[float | None, float | None, bool]] | None = None,
 ) -> AssemblyMeasurements:
     """Measure the relations between ``parts``, which must already be in millimetres.
 
@@ -148,7 +149,17 @@ def measure_assembly(
     searched for, unless ``binds`` is false and the order does not hold. What is
     handed in is held to the parts here, since a request is read before there is
     a build to count.
+
+    ``known`` answers pairs ``(i, j)``, ``i < j``, already measured elsewhere:
+    the volume they share, how far apart they stand, and whether that distance
+    was measured rather than bounded. A known pair costs no probe and its
+    answer is taken as the kernel's would be, except a bounded distance within
+    the largest mating tolerance, which says nothing of whether the two mate
+    and is asked of the kernel; a pair whose boxes stand apart is still settled
+    by them first. So parts measured elsewhere, piece by piece, need not be
+    asked of the kernel whole.
     """
+    known = known or {}
     boxes = [_extent(part) for part in parts]
     labels = part_labels(len(parts), names)
     unchecked: list[str] = []
@@ -203,8 +214,19 @@ def measure_assembly(
             try:
                 budget.check()
                 apart = scene.apart(first, second)
-                if apart is None:
-                    budget.spend()  # the shared-volume probe
+                answered = known.get((first, second)) if apart is None else None
+                # A bound within the tolerance a gap is read at says nothing of
+                # whether the two mate: the kernel is asked instead.
+                if (
+                    answered is not None
+                    and not answered[2]
+                    and (answered[1] is None or answered[1] <= MATING_TOLERANCE_MOST_MM)
+                ):
+                    answered = None
+                if apart is None and answered is None:
+                    disjoint = scene.disjoint(first, second)
+                    if not disjoint:
+                        budget.spend()  # the shared-volume probe
                     budget.spend()  # the distance probe
             except _BudgetSpent:
                 unchecked.append(
@@ -221,7 +243,14 @@ def measure_assembly(
                 gaps.append([first, second, apart])
                 done += 1
                 continue
-            shared = _shared_volume(parts[first], parts[second])
+            if answered is not None:
+                shared, distance, measured = answered
+            else:
+                # Boxes that hold them and do not meet leave the two no room to
+                # share any of their volume, so the kernel is asked only how close
+                # they come.
+                shared = 0.0 if disjoint else _shared_volume(parts[first], parts[second])
+                distance, measured = _distance(parts[first], parts[second]), True
             scene.at_rest[(first, second)] = shared
             if shared is None:
                 unchecked.append(
@@ -237,7 +266,9 @@ def measure_assembly(
                         overlap_boxes.append([first, second, *place])
 
             done += 1
-            distance = _distance(parts[first], parts[second])
+            # A bound is no distance to walk from: only a measured one is kept.
+            if measured:
+                scene.gap_at_rest[(first, second)] = distance
             if distance is None:
                 unchecked.append(
                     f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and "
@@ -250,7 +281,9 @@ def measure_assembly(
     if order is None:
         found, declared = _disassembly_order(parts, budget, scene, labels), None
     else:
-        found, declared = _declared_order(parts, budget, scene, labels, order, releases, binds)
+        found, declared, budget = _declared_order(
+            parts, budget, scene, labels, order, releases, binds
+        )
     established, trapped, order_unchecked, proved = found
     unchecked.extend(order_unchecked)
     return AssemblyMeasurements(
@@ -463,21 +496,38 @@ def _disassembly_order(parts, budget, scene=None, labels=None, ignoring=None):
 def _declared_order(parts, budget, scene, labels, order, releases, binds):
     """Rule an order the caller declared, and say how it came out.
 
-    Returns what :func:`_disassembly_order` returns, and beside it the record of
-    the declared order. An order that binds is the answer however it came out,
-    and nothing is searched for: an author's order that does not hold is a
-    fault for the author to hear of, where an order found in its place would
-    send the kit out with steps nobody wrote. One that does not bind is a hint.
-    Where it does not hold the search runs after it, on what trying it left of
-    the budget, and only the record says what became of it.
+    Returns what :func:`_disassembly_order` returns, the record of the declared
+    order beside it, and the budget whatever runs after the order is to spend
+    from. An order that binds is the answer however it came out, and nothing is
+    searched for: an author's order that does not hold is a fault for the
+    author to hear of, where an order found in its place would send the kit out
+    with steps nobody wrote.
+
+    One that does not bind is a hint, and where it does not hold the search runs
+    after it -- on probes of its own, as many as were left before the hint was
+    tried, never on what trying it left. A hint is handed in by a caller that is
+    not the build's author, from a file that may be stale or another build's,
+    and one that spent the search's probes turned an order the search would
+    have found into one not established. So with a hint the order may take up
+    to twice the probes the search alone is given -- once trying the hint, once
+    searching -- and the pairs ahead of both, once.
+
+    The clock is not given twice: the search keeps the deadline the hint was
+    tried on. The time is a share of the worker's clock that the export comes
+    after, and a measurement that ran past it would cost the whole build its
+    summary. So a stale hint never costs a verdict through its probes, but at
+    the edge of the clock the time it spent can still leave the order not
+    established, as any slow ruling can.
     """
+    probes = budget.left()
     proved, record, reasons = _confirm_order(parts, budget, scene, labels, order, releases)
     record = {"binds": bool(binds), **record}
     if proved is not None:
-        return (list(order), [], [], proved), record
+        return (list(order), [], [], proved), record, budget
     if binds:
-        return (None, [], reasons, []), record
-    return _disassembly_order(parts, budget, scene, labels), record
+        return (None, [], reasons, []), record, budget
+    searching = budget.with_probes(probes)
+    return _disassembly_order(parts, searching, scene, labels), record, searching
 
 
 def _confirm_order(parts, budget, scene, labels, order, releases):
@@ -667,6 +717,20 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
     A pair where one part sits strictly inside a round bore of the other, about an
     axis along the heading, is settled before any of that: the two can never
     meet along that line, whatever surfaces the ends of the inner part have.
+
+    Before any sweep, a part the moving one is shown to run into at one instant
+    of the slide -- its middle inside the other part, deep enough that what
+    the two share there is past any noise -- is ruled blocking without one. A
+    sweep and a boolean of it are the dearest work a heading costs, and in a
+    build of many close parts most headings end at the first neighbour in the
+    way.
+
+    Before the bore test, a part whose box the moving part's box never meets on
+    the way -- off to the side of its path, or behind it -- is dropped like one
+    whose sphere is never met: what holds them never meets, so neither do they.
+    The spheres alone kept every neighbour within a sphere's reach, which in a
+    build of many close parts is most of them, and each one kept cost a sweep
+    or the bore test's probes.
     """
     scene = scene or _Scene(parts)
     # A heading with no part in the way is ruled without a probe, and a build of
@@ -674,14 +738,15 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
     # stops them too.
     budget.check()
     centre, radius = spheres[index]
+    heading = (float(direction.X), float(direction.Y), float(direction.Z))
     windows = {}
     for other in others:
         other_centre, other_radius = spheres[other]
-        window = _travel_window(centre, radius, other_centre, other_radius, direction)
-        if window is not None:
+        window = _window(centre, radius, other_centre, other_radius, heading)
+        if window is not None and scene.can_meet(index, other, heading):
             windows[other] = window
     if not windows:
-        # No bounding sphere in the way anywhere along the heading, so no solid.
+        # No bounding sphere or box in the way anywhere along the heading, so no solid.
         return _FREE
 
     length = max(stop for _, stop in windows.values())
@@ -697,6 +762,9 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
             refused.append(other)
             continue
         if at_rest > OVERLAP_EPSILON_MM3:
+            scene.blocking.add((index, other))
+            return _BLOCKED
+        if scene.meets_on_the_line(index, other, heading, spheres, budget):
             scene.blocking.add((index, other))
             return _BLOCKED
         if own is _UNBUILT:
@@ -718,7 +786,13 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
     undecided = []
     if walked:
         verdict, undecided, unmeasured, clashed = _walk(
-            parts, {other: windows[other] for other in walked}, index, direction, look_ahead, budget
+            parts,
+            {other: windows[other] for other in walked},
+            index,
+            direction,
+            look_ahead,
+            budget,
+            scene,
         )
         if verdict == _BLOCKED:
             scene.blocking.add((index, clashed))
@@ -732,6 +806,71 @@ def _rule_heading(parts, spheres, index, others, direction, look_ahead, budget, 
 #: A sweep not built yet: built on first need, since a heading every other part
 #: is excluded from needs none.
 _UNBUILT = object()
+
+#: How far inside both parts, in millimetres, a point has to lie for the two to
+#: be shown clashing there without a boolean. A ball this wide holds some four
+#: millionths of a cubic millimetre, far past the noise a shared volume is read
+#: above, and the margin is far wider than the kernel's own tolerances, so a
+#: distance a hair off cannot carry a point on a surface across this line.
+_CLASH_DEPTH_MM = 0.01
+
+
+def _inside(point, corners) -> bool:
+    """Whether ``point`` lies in the box ``corners`` gives, six floats; ``False`` for no box."""
+    if corners is None:
+        return False
+    return all(corners[axis] <= point[axis] <= corners[axis + 3] for axis in range(3))
+
+
+def _one_solid(shape):
+    """The one solid ``shape`` holds, or ``None`` where it holds none or several."""
+    from OCP.TopAbs import TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+
+    if shape is None:
+        return None
+    try:
+        solids = TopExp_Explorer(shape, TopAbs_SOLID)
+        if not solids.More():
+            return None
+        found = solids.Current()
+        solids.Next()
+        return None if solids.More() else found
+    except Exception:  # noqa: BLE001 - nothing read, nothing shown: the pair is swept
+        return None
+
+
+def _depth(solid, point) -> float:
+    """How far ``point`` lies inside ``solid`` from its nearest surface; ``0.0`` where it is not inside.
+
+    Inside by the kernel's classifier, then the distance to every shell the solid
+    has, an inner one round a void included. Anything the kernel will not answer
+    is ``0.0``: no depth, so nothing shown.
+    """
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+    from OCP.Precision import Precision
+    from OCP.TopAbs import TopAbs_IN, TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+
+    try:
+        at = gp_Pnt(*point)
+        if BRepClass3d_SolidClassifier(solid, at, Precision.Confusion_s()).State() != TopAbs_IN:
+            return 0.0
+        vertex = BRepBuilderAPI_MakeVertex(at).Vertex()
+        nearest = math.inf
+        shells = TopExp_Explorer(solid, TopAbs_SHELL)
+        while shells.More():
+            distance = BRepExtrema_DistShapeShape(vertex, shells.Current())
+            if not distance.IsDone():
+                return 0.0
+            nearest = min(nearest, distance.Value())
+            shells.Next()
+    except Exception:  # noqa: BLE001 - no answer, no depth
+        return 0.0
+    return nearest if math.isfinite(nearest) else 0.0
 
 
 class _Scene:
@@ -748,6 +887,12 @@ class _Scene:
     and the pairs the current round left undecided, which are what that round
     reports if it frees nothing, with the pairs it saw clash, which are what a
     declared order that stops there reports.
+
+    Beside those, kept for the search's shortcuts: each part's box as six plain
+    floats, which the box test along a heading reads for every pair; each part's
+    one solid, and how deep its sphere's middle lies inside it, which the test
+    on the line reads; and how far apart each pair the pairwise phase measured
+    stands, which a walk starting from rest reads rather than asks again.
     """
 
     def __init__(self, parts) -> None:
@@ -755,12 +900,19 @@ class _Scene:
         self._nested: dict[tuple, bool] = {}
         self._axes: dict[int, list] = {}
         self._boxes: dict[int, object] = {}
+        self._corners: dict[int, tuple | None] = {}
+        self._solids: dict[int, object] = {}
+        self._middle_depths: dict[int, float] = {}
         self._sweeps: dict[tuple, tuple[float, object]] = {}
         #: The volume each pair ``(i, j)``, ``i < j``, shares where it stands --
         #: ``None`` where the kernel could not say. Filled by the pairwise phase,
         #: which asked already or saw the pair's boxes apart, so no heading asks
         #: again.
         self.at_rest: dict[tuple[int, int], float | None] = {}
+        #: How far apart each pair ``(i, j)``, ``i < j``, measured by the kernel
+        #: stands -- ``None`` where it could not say. Only the pairs the pairwise
+        #: phase measured: a pair settled by its boxes has a bound, not a distance.
+        self.gap_at_rest: dict[tuple[int, int], float | None] = {}
         #: Pairs ``(moving, other)`` a walk stopped at undecided: touching where no
         #: sweep could rule them, so nothing showed the path past the contact clear
         #: or blocked.
@@ -819,6 +971,87 @@ class _Scene:
         if distance is None or distance <= MATING_TOLERANCE_MOST_MM:
             return None
         return distance
+
+    def disjoint(self, first, second) -> bool:
+        """Whether the two parts' boxes are known and do not meet.
+
+        Each box holds its part for certain, so boxes that do not meet hold parts
+        that share no volume. ``False`` where either box is unknown: that says
+        nothing, and the pair is asked of the kernel.
+        """
+        boxes = self.box(first), self.box(second)
+        if boxes[0] is None or boxes[1] is None:
+            return False
+        try:
+            return bool(boxes[0].IsOut(boxes[1]))
+        except Exception:  # noqa: BLE001 - no answer, no shortcut: the pair is probed
+            return False
+
+    def corners(self, index):
+        """The part's box as six floats, lowest corner then highest; ``None`` where none is known."""
+        if index not in self._corners:
+            box = self.box(index)
+            self._corners[index] = None if box is None else tuple(float(v) for v in box.Get())
+        return self._corners[index]
+
+    def can_meet(self, moving, other, heading) -> bool:
+        """Whether ``moving``'s box, slid any distance along ``heading``, can meet ``other``'s.
+
+        ``True`` where either box is unknown, since nothing then shows they miss.
+        ``heading`` is three floats.
+        """
+        first, second = self.corners(moving), self.corners(other)
+        if first is None or second is None:
+            return True
+        return _box_can_meet(first, second, heading)
+
+    def solid(self, index):
+        """The part's one solid, taken once; ``None`` for a part of none or of several."""
+        if index not in self._solids:
+            self._solids[index] = _one_solid(_shape_of(self.parts[index]))
+        return self._solids[index]
+
+    def meets_on_the_line(self, moving, other, heading, spheres, budget) -> bool:
+        """Whether ``moving``, slid along ``heading``, is shown to run into ``other``.
+
+        Shown at one instant: the slide that brings the moving part's middle
+        level with the other's along the heading -- to the point on its line of
+        travel nearest the other's middle. Where the other's middle, carried back
+        by that slide, is inside the moving part, and the other's middle is
+        inside the other, each at least ``_CLASH_DEPTH_MM`` from its surface, the
+        moving part slid that far holds a ball round the other's middle that the
+        other holds too: the two share its volume, far past the noise a clash is
+        read above. ``False`` says only that this showed nothing; the pair is
+        then ruled as before.
+
+        How deep the other's middle lies in the other does not depend on the
+        moving part or the heading, so it is asked once a part and kept.
+
+        The middles are the spheres' own, so the instant lies in the window the
+        sphere test gave the pair, which every sweep of the heading covers: a
+        clash shown here is one the sweep would have met.
+        """
+        (ax, ay, az), _ = spheres[moving]
+        (bx, by, bz), _ = spheres[other]
+        hx, hy, hz = heading
+        travel = (bx - ax) * hx + (by - ay) * hy + (bz - az) * hz
+        if travel < 0.0:
+            return False
+        point = (bx - travel * hx, by - travel * hy, bz - travel * hz)
+        if not (
+            _inside(point, self.corners(moving)) and _inside((bx, by, bz), self.corners(other))
+        ):
+            return False
+        solids = self.solid(moving), self.solid(other)
+        if solids[0] is None or solids[1] is None:
+            return False
+        budget.spend()
+        if other not in self._middle_depths:
+            self._middle_depths[other] = _depth(solids[1], (bx, by, bz))
+        return (
+            self._middle_depths[other] >= _CLASH_DEPTH_MM
+            and _depth(solids[0], point) >= _CLASH_DEPTH_MM
+        )
 
     def swept(self, index, direction, length, budget):
         """The part's sweep along ``direction`` over at least ``length``, built once a heading.
@@ -1745,7 +1978,12 @@ def _cut_volume(part, tool) -> float | None:
         return None
 
 
-def _walk(parts, windows, index, direction, look_ahead, budget):
+#: What the scene holds for a pair it has no answer for, apart from an answer of
+#: ``None``, which is the kernel's refusal and is kept as one.
+_UNKNOWN = object()
+
+
+def _walk(parts, windows, index, direction, look_ahead, budget, scene=None):
     """Walk one part along the heading past the others in ``windows``.
 
     For the pairs no sweep could rule. It advances by the
@@ -1764,8 +2002,20 @@ def _walk(parts, windows, index, direction, look_ahead, budget):
     the verdict; when it is undecided, the other parts the walk stopped at a
     contact and those it could not measure; and, when it is blocked, the part
     the clash was found with.
+
+    A probe where the part stands, before it has moved at all, asks what the
+    pairwise phase already asked of the same two solids, so ``scene`` answers it
+    where it holds the answer: two parts touching are walked from there along
+    every heading tried, and each such probe is a boolean or a distance search
+    on the very same pair.
     """
     from build123d import Location
+
+    def at_rest(known, other):
+        """What ``scene`` holds in ``known`` for the pair, or ``_UNKNOWN`` where nothing."""
+        if scene is None:
+            return _UNKNOWN
+        return getattr(scene, known).get((min(index, other), max(index, other)), _UNKNOWN)
 
     part = parts[index]
     walks = [[start, stop, other] for other, (start, stop) in windows.items()]
@@ -1776,8 +2026,10 @@ def _walk(parts, windows, index, direction, look_ahead, budget):
             if position > stop:
                 walks.remove(walk)
                 continue
-            budget.spend()
-            separation = _distance(part.moved(Location(direction * position)), parts[other])
+            separation = at_rest("gap_at_rest", other) if position == 0.0 else _UNKNOWN
+            if separation is _UNKNOWN:
+                budget.spend()
+                separation = _distance(part.moved(Location(direction * position)), parts[other])
             if separation is None:
                 # A probe the kernel refused: this pair goes unmeasured from here,
                 # which frees nothing and blames nothing.
@@ -1789,8 +2041,10 @@ def _walk(parts, windows, index, direction, look_ahead, budget):
                 continue
             looked = []
             for ahead in (position, position + look_ahead):
-                budget.spend()
-                shared = _shared_volume(part.moved(Location(direction * ahead)), parts[other])
+                shared = at_rest("at_rest", other) if ahead == 0.0 else _UNKNOWN
+                if shared is _UNKNOWN:
+                    budget.spend()
+                    shared = _shared_volume(part.moved(Location(direction * ahead)), parts[other])
                 if shared is not None and shared > OVERLAP_EPSILON_MM3:
                     return _BLOCKED, [], [], other
                 looked.append(shared)
@@ -1800,12 +2054,57 @@ def _walk(parts, windows, index, direction, look_ahead, budget):
     return verdict, undecided, refused, None
 
 
-def _travel_window(centre, radius, other_centre, other_radius, direction):
-    """The distances along ``direction`` where two bounding spheres could meet.
+def _box_can_meet(moving, other, heading) -> bool:
+    """Whether a box slid any distance forward along ``heading`` can meet another box.
 
-    ``direction`` must be a unit vector; every caller passes one, and a longer one
-    would scale ``along`` and quietly falsify the arithmetic below rather than
-    fail.
+    Each box is six floats, lowest corner then highest, and ``heading`` three.
+    The box slid over every distance from none on is one convex solid, and two
+    convex solids that do not meet are parted by a plane square to one of a few
+    axes: for a box and a box slid along a line those are the three box axes and
+    the three crossings of the heading with them. So each is tried, and ``False``
+    -- the two never meet -- answers only where one of them parts the two.
+
+    Along a box axis the slid box's shadow runs on without end the way the
+    heading leans, which is how a box wholly behind the moving one is told
+    apart; across the heading it does not move at all, which is how one off to
+    the side of its path is: there the two shadows are parted where their
+    middles stand farther apart than their half-widths together.
+
+    The test is on boxes that hold the parts for certain, so two boxes that never
+    meet hold parts that never meet. That is the sphere windows' argument, on a
+    bound that hugs a box-shaped part far closer than its sphere, and like it a
+    pruning test only: a pair it keeps is still ruled on the solids.
+    """
+    for axis, lean in enumerate(heading):
+        low, high = moving[axis], moving[axis + 3]
+        if lean > 0.0:
+            high = math.inf
+        elif lean < 0.0:
+            low = -math.inf
+        if other[axis + 3] < low or other[axis] > high:
+            return False
+    hx, hy, hz = heading
+    dx, dy, dz = (
+        other[axis] + other[axis + 3] - moving[axis] - moving[axis + 3] for axis in range(3)
+    )
+    sx, sy, sz = (
+        other[axis + 3] - other[axis] + moving[axis + 3] - moving[axis] for axis in range(3)
+    )
+    # The middles' offset and the widths, both doubled, on each crossing of the
+    # heading with a box axis: (0, hz, -hy), (-hz, 0, hx) and (hy, -hx, 0).
+    return not (
+        abs(dy * hz - dz * hy) > sy * abs(hz) + sz * abs(hy)
+        or abs(dz * hx - dx * hz) > sx * abs(hz) + sz * abs(hx)
+        or abs(dx * hy - dy * hx) > sx * abs(hy) + sy * abs(hx)
+    )
+
+
+def _window(centre, radius, other_centre, other_radius, heading):
+    """The distances along ``heading`` where two bounding spheres could meet.
+
+    ``heading`` is three floats and must be a unit vector; every caller passes
+    one, and a longer one would scale ``along`` and quietly falsify the
+    arithmetic below rather than fail.
 
     Moving one centre by ``t`` along the heading, the two spheres overlap while
     ``|heading * t - delta| <= reach``. Squaring gives
@@ -1820,14 +2119,20 @@ def _travel_window(centre, radius, other_centre, other_radius, direction):
     bounding sphere contains its solid -- spheres that miss guarantee solids that
     miss. The converse does not hold, which is why a window that exists is then
     ruled against the solids -- swept or walked -- rather than believed.
-    """
-    from build123d import Vector
 
-    delta = Vector(*other_centre) - Vector(*centre)
-    heading = Vector(*direction)
-    along = delta.dot(heading)
+    Worked in plain floats, in the order the kernel's vectors work it, rather
+    than in those vectors: a search asks this of every other part at every
+    heading it rules, and making two vectors per pair was most of what a build
+    of many parts spent its clock on.
+    """
+    hx, hy, hz = heading
+    dx = other_centre[0] - centre[0]
+    dy = other_centre[1] - centre[1]
+    dz = other_centre[2] - centre[2]
+    along = dx * hx + dy * hy + dz * hz
     reach = radius + other_radius
-    perpendicular = (delta - heading * along).length
+    px, py, pz = dx - hx * along, dy - hy * along, dz - hz * along
+    perpendicular = math.sqrt(px * px + py * py + pz * pz)
     if perpendicular > reach:
         return None
     half = (reach**2 - perpendicular**2) ** 0.5
@@ -1971,6 +2276,16 @@ class _Budget:
         if self._left <= 0 or time.monotonic() >= self._deadline:
             raise _BudgetSpent
         self._left -= 1
+
+    def left(self) -> int:
+        """The probes still left."""
+        return self._left
+
+    def with_probes(self, probes: int) -> _Budget:
+        """A budget of ``probes`` that runs out at this one's deadline."""
+        fresh = _Budget(probes, 0.0)
+        fresh._deadline = self._deadline
+        return fresh
 
     def check(self) -> None:
         """Raise once the clock has run out, spending nothing.
