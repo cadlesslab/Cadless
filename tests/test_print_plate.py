@@ -512,7 +512,7 @@ def test_one_mesh_past_the_limit_is_refused_by_name(tmp_path, monkeypatch):
     monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 10)
     box = _box(tmp_path / "p.stl", (0, 0, 0), (10, 10, 10))
 
-    with pytest.raises(print_plate.PlateError, match="lid.*larger than one plate takes.*10"):
+    with pytest.raises(print_plate.PlateError, match="lid.*larger than one print takes.*10"):
         print_plate.read_stl(box, "lid")
 
 
@@ -557,10 +557,8 @@ def test_a_part_reaching_past_what_the_slicer_fills_is_refused_and_named(tmp_pat
     assert "more than 1052 mm" in why
 
 
-def _plates(tmp_path, paths, names, volume=BED, most=0):
-    made = print_plate.make_plates(
-        paths, names, volume, lambda k: str(tmp_path / f"plate-{k}.3mf"), most=most
-    )
+def _plates(tmp_path, paths, names, volume=BED):
+    made = print_plate.make_plates(paths, names, volume, lambda k: str(tmp_path / f"plate-{k}.3mf"))
     return made, sorted(tmp_path.glob("plate-*.3mf"))
 
 
@@ -634,9 +632,35 @@ def test_a_part_no_plate_takes_still_refuses_the_whole_print(tmp_path):
 
 
 def test_parts_needing_more_plates_than_a_print_takes_are_refused(tmp_path):
-    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 90, 10)) for i in range(9)]
+    """Two 100 x 90 panels to a plate, so 33 of them need 17 plates."""
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (100, 90, 10)) for i in range(33)]
 
-    made, files = _plates(tmp_path, paths, [f"panel {i}" for i in range(9)], most=4)
+    made, files = _plates(tmp_path, paths, [f"panel {i}" for i in range(33)])
 
-    assert made == "The 9 parts need 5 plates laid out in rows, and one print takes at most 4."
+    assert made == "The 33 parts need 17 plates laid out in rows, and one print takes at most 16."
     assert files == []
+
+
+def test_parts_keep_their_order_on_a_plate(tmp_path):
+    """Set in rows deepest first, but listed on the plate in the model's order."""
+    depths = [20, 50, 35]
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (40, d, 10)) for i, d in enumerate(depths)]
+    names = ["shallow", "deep", "middling"]
+
+    made, files = _plates(tmp_path, paths, names)
+
+    assert made == [[0, 1, 2]]
+    assert list(_objects(str(files[0]))) == names
+
+
+def test_parts_keep_their_order_on_each_of_several_plates(tmp_path):
+    """On a 100 mm bed each plate holds one 80 mm-deep part and the shallow ones."""
+    small = BuildVolume(width=100.0, depth=100.0, height=195.0)
+    depths = [10, 80, 15, 70]
+    paths = [_box(tmp_path / f"p{i}.stl", (0, 0, 0), (20, d, 10)) for i, d in enumerate(depths)]
+
+    made, files = _plates(tmp_path, paths, ["a", "b", "c", "d"], volume=small)
+
+    assert not isinstance(made, str)
+    assert all(plate == sorted(plate) for plate in made)
+    assert [list(_objects(str(f))) for f in files] == [["abcd"[i] for i in p] for p in made]
