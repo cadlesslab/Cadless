@@ -88,7 +88,7 @@ def _parts_of(items: Mapping[str, ItemV2], root: str) -> int:
     is counted as many times.
 
     Raises :class:`~cadless.closure.ClosureRefused` for an item held under
-    another key than its own, and for an item that holds itself.
+    another key than its own, and for an item placed inside itself.
     """
     counted: dict[str, int] = {}
     walking: set[str] = set()
@@ -111,9 +111,12 @@ def _parts_of(items: Mapping[str, ItemV2], root: str) -> int:
             stack.append((key, True))
             for placed in item.body.members:
                 if placed.ref.key in walking:
-                    # A defence: an item's key covers the keys it places, so with
-                    # every key checked above no item can reach itself.
-                    raise ClosureRefused(f"{item.id!r} holds itself")
+                    # An item's key covers the keys it places, so no tree of items
+                    # read through item_from_document reaches this: a mapping of
+                    # items validated without that check can.
+                    raise ClosureRefused(
+                        f"{item.id!r} places {placed.ref.id!r}, which already holds it"
+                    )
                 stack.append((placed.ref.key, False))
             continue
         walking.discard(key)
