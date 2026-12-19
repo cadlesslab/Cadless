@@ -1449,6 +1449,9 @@ class Store:
         """
         source = f"{_VERSION_HOLDER}{source_id}"
         async with self._connect() as db:
+            # IMMEDIATE, not deferred: the read below then runs inside the write
+            # lock, so a source delete cannot commit between it and the writes,
+            # which would leave the copy a root and no holds.
             await db.execute("BEGIN IMMEDIATE")
             row = await (
                 await db.execute(

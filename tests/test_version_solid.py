@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import itertools
 import json
 import logging
@@ -1973,6 +1972,27 @@ def test_a_clone_of_a_version_that_let_go_of_its_root_has_no_root(store, solids,
         assert asyncio.run(store.node_holders(key)) == []
 
 
+def test_a_clone_takes_no_root_its_source_let_go_of_while_another_project_holds_it(
+    store, solids, tmp_path
+):
+    # The store keeps one copy of a node however many hold it, so another
+    # project holding the same root is the ordinary case: the source letting go
+    # must still leave the clone without it, or it records a root it never holds.
+    other = _version(store, A, parts=_CAR_PARTS)
+    root = _tree_kept(store, solids, other, _sources(tmp_path / "o"))
+    source = _version(store, A, parts=_CAR_PARTS)
+    assert _tree_kept(store, solids, source, _sources(tmp_path / "s")) == root
+    for key in [root, *_part_keys(solids)]:
+        asyncio.run(store.release_node(key, f"version:{source.id}"))
+
+    clone = asyncio.run(store.clone_project(source.project_id, owner=A))
+
+    (copied,) = asyncio.run(store.list_versions(clone.id))
+    assert copied.root_key is None
+    for key in [root, *_part_keys(solids)]:
+        assert asyncio.run(store.node_holders(key)) == [f"version:{other.id}"]
+
+
 def test_a_clone_deleted_while_it_is_copied_is_left_no_holds(store, solids, tmp_path, monkeypatch):
     source = _version(store, A, parts=_CAR_PARTS)
     root = _tree_kept(store, solids, source, _sources(tmp_path))
@@ -1985,7 +2005,8 @@ def test_a_clone_deleted_while_it_is_copied_is_left_no_holds(store, solids, tmp_
         await holding(source_id, version_id)
 
     monkeypatch.setattr(store, "_hold_as_clone", deleted_first)
-    with contextlib.suppress(Exception):  # the clone's own later writes find it gone
+    # The clone's own later writes find its project gone.
+    with pytest.raises(LookupError, match="no project"):
         asyncio.run(store.clone_project(source.project_id, owner=A))
 
     (copy,) = copies
