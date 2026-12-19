@@ -410,3 +410,61 @@ def test_the_text_is_matched_without_its_surrounding_space(world):
     store, keys, _ = world
     found = run(find_item(ScopedStore(store, Principal(A)), "  hub  ", InterfaceQuery()))
     assert [item.key for item in found.items] == [keys["mine"]]
+
+
+def _budgeted(tmp_path, monkeypatch, b_holds, a_holds):
+    """A store where B privately holds the nodes numbered ``b_holds`` and A
+    ``a_holds``, every one with an interface and none with a bore; the search's
+    budget cut to five nodes in batches of two."""
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await store.init()
+        theirs = await store.create_project("B's", owner=B)
+        mine = await store.create_project("A's", owner=A)
+        for n in b_holds:
+            await _node(store, n, theirs.id, B, _interface([1, 1, 1]))
+        for n in a_holds:
+            await _node(store, n, mine.id, A, _interface([1, 1, 1]))
+
+    run(seed())
+    monkeypatch.setattr("cadless.store.MOST_NODES_SCANNED", 5)
+    monkeypatch.setattr("cadless.store._FIND_BATCH", 2)
+    return ScopedStore(store, Principal(A))
+
+
+def test_a_page_never_ends_on_a_node_the_caller_cannot_read(tmp_path, monkeypatch):
+    scoped = _budgeted(tmp_path, monkeypatch, b_holds=range(1, 7), a_holds=())
+    found = run(find_item(scoped, None, InterfaceQuery(features=(BORE,))))
+    assert (found.items, found.more, found.after) == ((), False, None)
+
+
+def test_where_a_page_ends_tells_nothing_of_which_keys_another_holds(tmp_path, monkeypatch):
+    # B holds 1 to 10, A 20 to 30. Were B's nodes walked, a page going on after
+    # 4 would end on 9 and one after 5 on 10: a difference that says 5 is held.
+    scoped = _budgeted(tmp_path, monkeypatch, b_holds=range(1, 11), a_holds=range(20, 31))
+    bore = InterfaceQuery(features=(BORE,))
+    before = run(find_item(scoped, None, bore, after=_key(4)))
+    at = run(find_item(scoped, None, bore, after=_key(5)))
+    assert (before.more, before.after) == (at.more, at.after) == (True, _key(24))
+
+
+def test_a_holder_spelled_otherwise_than_a_version_reads_as_none(world):
+    store, keys, _ = world
+
+    async def held_oddly():
+        project = await store.create_project("A's other", owner=A)
+        version = await store.add_version(project.id, "p", "code", True, owner=A)
+        await store.hold_node(keys["theirs"], f"version:0{version.id}")
+        await store.hold_node(keys["theirs"], f"imports:{version.id}x")
+
+    run(held_oddly())
+    found = run(find_item(ScopedStore(store, Principal(A)), None, InterfaceQuery())).items
+    assert keys["theirs"] not in {item.key for item in found}
+
+
+def test_a_page_holding_every_answer_says_there_are_no_more(world):
+    store, _, _ = world
+    found = run(find_item(ScopedStore(store, Principal(A)), None, InterfaceQuery(), limit=4))
+    assert len(found.items) == 4
+    assert (found.more, found.after) == (False, None)

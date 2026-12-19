@@ -254,6 +254,29 @@ def _owner_sql(
     return f"{column} IN ({placeholders})", allowed
 
 
+def _readable_through(owner: Owner, holder: str) -> tuple[str, tuple]:
+    """The joins from the ``node_owners`` row aliased ``holder`` to a version ``v`` it
+    holds the node through and that version's project ``p``, which ``owner`` may read;
+    and their parameters, in the order the joins name them.
+
+    The one spelling of "a node this owner can read", so the routes that answer
+    by it cannot drift apart. The version is found by the id the holder names,
+    by its primary key, and the holder is then compared whole against the
+    version's own spelling: ``version:07`` or ``version:7abc`` casts to an id it
+    does not name, and a holder of any other kind names none.
+
+    ``holder`` is never caller-supplied: a literal alias at each call site.
+    """
+    pred, params = _owner_sql(owner, "p.owner")
+    return (
+        f" JOIN script_versions v ON {holder}.owner LIKE ?"
+        f" AND v.id = CAST(substr({holder}.owner, ?) AS INTEGER)"
+        f" AND {holder}.owner = ? || v.id"
+        f" JOIN projects p ON p.id = v.project_id AND {pred}",
+        (f"{_VERSION_HOLDER}%", len(_VERSION_HOLDER) + 1, _VERSION_HOLDER, *params),
+    )
+
+
 @dataclass
 class Project:
     id: int
@@ -2844,30 +2867,14 @@ class Store:
         nothing. ``None`` alike where there is no such node, no such mesh or no
         such version, so the answer never says which.
         """
-        pred, params = _owner_sql(owner)
+        readable, params = _readable_through(owner, "o")
         async with self._connect() as db:
             row = await (
                 await db.execute(
                     "SELECT b.kind, b.path, b.bytes, b.sha256, b.lod FROM blobs b"
                     " WHERE b.key = ? AND b.kind = 'glb' AND b.path = ?"
-                    " AND EXISTS (SELECT 1 FROM node_owners o"
-                    # By the id the holder names, so the version is found by
-                    # its primary key rather than by building every holder's name.
-                    " JOIN script_versions ON o.owner LIKE ?"
-                    " AND script_versions.id = CAST(substr(o.owner, ?) AS INTEGER)"
-                    # And spelled as a holder is written: `version:07` or
-                    # `version:7abc` casts to a version's id it does not name.
-                    " AND o.owner = ? || script_versions.id"
-                    " JOIN projects ON projects.id = script_versions.project_id"
-                    f" WHERE o.key = b.key AND {pred})",
-                    (
-                        key,
-                        f"{key[:2]}/{key}/{file}",
-                        f"{_VERSION_HOLDER}%",
-                        len(_VERSION_HOLDER) + 1,
-                        _VERSION_HOLDER,
-                        *params,
-                    ),
+                    f" AND EXISTS (SELECT 1 FROM node_owners o{readable} WHERE o.key = b.key)",
+                    (key, f"{key[:2]}/{key}/{file}", *params),
                 )
             ).fetchone()
         return None if row is None else Blob(*row)
@@ -2924,20 +2931,21 @@ class Store:
         hold one node, and neither learns the other's project from it. A node no
         readable version holds is never an answer.
 
-        Nodes with an interface are walked in key order from past ``after``,
-        along the node table's key, a batch at a time; only then are the
-        readable holders of that batch's keys read, by key, and the batch parsed
-        and matched off the event loop. The walk stops once it has one answer
-        more than ``limit``, or once it has examined
-        :data:`~cadless.find_item.MOST_NODES_SCANNED` nodes with an interface,
-        so the interfaces one request parses, and the holders it reads, are
-        bounded by that budget; a node with no interface is passed over on the
-        key's index and never read further. Where it stops short of the end,
-        ``more`` says so and ``after`` is the key to go on from: the last
-        answer's, or the last node examined. A search that reached the end
-        answers ``after`` as ``None``.
+        Only nodes ``owner`` can read are walked, those with an interface, in
+        key order from past ``after``, a batch at a time; their readable holders
+        are then read by key, and the batch parsed and matched off the event
+        loop. The walk stops once it has one answer more than ``limit``, or once
+        it has examined :data:`~cadless.find_item.MOST_NODES_SCANNED` readable
+        nodes, so the interfaces one request parses, and the holders it reads,
+        are bounded by that budget. Where it stops short of the end, ``more``
+        says so and ``after`` is the key to go on from: the last answer's, or
+        the last node examined. A search that reached the end answers ``after``
+        as ``None``. Each is a key the caller can read, and no node the caller
+        cannot read is counted, examined or answered: another owner's work never
+        changes where a page ends or what it says, so a page tells nothing of
+        which keys anyone else holds.
         """
-        pred, owner_params = _owner_sql(owner, "p.owner")
+        readable, params = _readable_through(owner, "o")
         found: list[FoundItem] = []
         scanned = 0
         last = after or ""
@@ -2945,9 +2953,11 @@ class Store:
             while scanned < MOST_NODES_SCANNED:
                 nodes = await (
                     await db.execute(
-                        "SELECT key, kind, interface_json FROM nodes"
-                        " WHERE interface_json IS NOT NULL AND key > ? ORDER BY key LIMIT ?",
-                        (last, min(_FIND_BATCH, MOST_NODES_SCANNED - scanned)),
+                        "SELECT n.key, n.kind, n.interface_json FROM nodes n"
+                        " WHERE n.interface_json IS NOT NULL AND n.key > ?"
+                        f" AND EXISTS (SELECT 1 FROM node_owners o{readable} WHERE o.key = n.key)"
+                        " ORDER BY n.key LIMIT ?",
+                        (last, *params, min(_FIND_BATCH, MOST_NODES_SCANNED - scanned)),
                     )
                 ).fetchall()
                 if not nodes:
@@ -2956,17 +2966,10 @@ class Store:
                 holders = await (
                     await db.execute(
                         "SELECT o.key, p.id AS project_id, p.name, p.catalog_item_id,"
-                        " MAX(v.id) AS version_id"
-                        " FROM node_owners o"
-                        # The id read out of the holder finds the version by its
-                        # key; the holder compared whole keeps any other holder
-                        # from matching.
-                        " JOIN script_versions v ON v.id = CAST(substr(o.owner, ?) AS INTEGER)"
-                        " AND o.owner = ? || v.id"
-                        " JOIN projects p ON p.id = v.project_id"
-                        f" WHERE o.key IN ({','.join('?' * len(keys))}) AND {pred}"
+                        f" MAX(v.id) AS version_id FROM node_owners o{readable}"
+                        f" WHERE o.key IN ({','.join('?' * len(keys))})"
                         " GROUP BY o.key, p.id",
-                        (len(_VERSION_HOLDER) + 1, _VERSION_HOLDER, *keys, *owner_params),
+                        (*params, *keys),
                     )
                 ).fetchall()
                 sources: dict[str, list[ItemSource]] = {}
