@@ -1,0 +1,383 @@
+"""A version's tree of nodes: addressed by path, changed in memory, re-keyed above its leaves."""
+
+import asyncio
+
+import pytest
+
+from cadless import closure
+from cadless.closure import ClosureRefused, Leaf, Members, Stored, build_closure, resolve
+from cadless.config import Settings
+from cadless.members import build_nodes
+from cadless.node_tree import (
+    LeafNode,
+    Member,
+    MembersNode,
+    NodeConflict,
+    NodeNotFound,
+    NodeRefused,
+    find,
+    leaf_places,
+    locate,
+    member_name,
+    parse_path,
+    part_names,
+    placed,
+    rekeyed,
+    reparametrized,
+    same_tree,
+    to_closure,
+    with_member,
+    without_member,
+)
+from cadless.store import Store
+
+BOX = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(params['w'], 1, 1)\n"
+K = [f"{n:064x}" for n in range(1, 8)]
+AWAY = (5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+
+def _leaf(key, **params):
+    return LeafNode(key, BOX, {"w": 3.0, **params}, {"w": "float"})
+
+
+def _tree():
+    """root: body, axle (wheel, wheel, hub)."""
+    axle = MembersNode(
+        K[4],
+        (
+            Member("wheel", _leaf(K[1]), AWAY),
+            Member("wheel", _leaf(K[1])),
+            Member("hub", _leaf(K[2])),
+        ),
+    )
+    return MembersNode(K[5], (Member("body", _leaf(K[0])), Member("axle", axle, AWAY)))
+
+
+# ---- paths -------------------------------------------------------------------
+
+
+def test_the_empty_path_is_the_root_and_an_empty_segment_is_refused():
+    assert parse_path("") == ()
+    assert locate(_tree(), "") == ()
+    for bad in ("axle//hub", "axle/", "/axle"):
+        with pytest.raises(NodeRefused, match="empty segment"):
+            parse_path(bad)
+
+
+def test_a_segment_names_a_member_and_name_n_the_nth_of_one_name():
+    tree = _tree()
+
+    assert locate(tree, "axle/hub") == (1, 2)
+    assert locate(tree, "axle/wheel[0]") == (1, 0)
+    assert locate(tree, "axle/wheel[1]") == (1, 1)
+    assert find(tree, "body").key == K[0]
+
+
+def test_a_name_two_members_share_is_refused_and_a_missing_one_is_not_found():
+    tree = _tree()
+
+    with pytest.raises(NodeRefused, match="2 members are named 'wheel'"):
+        locate(tree, "axle/wheel")
+    for missing in ("axle/wheel[2]", "axle/tyre", "body/inside", "axle/wheel[01]"):
+        with pytest.raises(NodeNotFound):
+            locate(tree, missing)
+
+
+# ---- changes -----------------------------------------------------------------
+
+
+def test_a_move_unkeys_the_member_s_parents_and_keeps_every_other_key():
+    moved = placed(_tree(), "axle/hub", at=AWAY)
+
+    axle = moved.members[1].node
+    assert (moved.key, axle.key) == (None, None)
+    assert axle.members[2].pose == AWAY
+    # The hub itself is not changed: it is placed elsewhere.
+    assert axle.members[2].node.key == K[2]
+    assert moved.members[0].node.key == K[0]
+    assert [m.node.key for m in axle.members[:2]] == [K[1], K[1]]
+
+
+def test_a_move_takes_a_pose_only_as_a_pose():
+    with pytest.raises(NodeRefused, match="pose"):
+        placed(_tree(), "body", at=(0, 0, 0, 0, 0, 0, 0))
+    with pytest.raises(NodeRefused, match="root"):
+        placed(_tree(), "", at=AWAY)
+
+
+def test_a_reparametrized_leaf_loses_its_key_with_its_parents_and_keeps_its_other_params():
+    changed = reparametrized(_tree(), "axle/hub", {"w": 4.0})
+
+    hub = changed.members[1].node.members[2].node
+    assert (hub.key, hub.params) == (None, {"w": 4.0})
+    assert changed.members[0].node.key == K[0]
+
+
+def test_only_a_leaf_with_a_recipe_of_its_own_is_reparametrized():
+    with pytest.raises(NodeConflict, match="made of members"):
+        reparametrized(_tree(), "axle", {"w": 1.0})
+    part = MembersNode(K[5], (Member("a", LeafNode(K[0], BOX, {"w": 3.0}, part=0)),))
+    with pytest.raises(NodeConflict, match="one part of a script"):
+        reparametrized(part, "a", {"w": 1.0})
+    with pytest.raises(NodeRefused, match="no parameter named 'depth'"):
+        reparametrized(_tree(), "body", {"depth": 1.0})
+
+
+def test_members_are_added_under_a_new_name_and_removed_but_never_the_last():
+    added = with_member(_tree(), "", Member("spare", _leaf(K[3]), AWAY))
+    assert [m.name for m in added.members] == ["body", "axle", "spare"]
+    with pytest.raises(NodeConflict, match="already named 'body'"):
+        with_member(_tree(), "", Member("body", _leaf(K[3])))
+    with pytest.raises(NodeConflict, match="leaf holds no members"):
+        with_member(_tree(), "body", Member("x", _leaf(K[3])))
+
+    removed = without_member(_tree(), "axle/hub")
+    assert [m.name for m in removed.members[1].node.members] == ["wheel", "wheel"]
+    lone = MembersNode(K[5], (Member("a", _leaf(K[0])),))
+    with pytest.raises(NodeRefused, match="placing nothing"):
+        without_member(lone, "a")
+
+
+# ---- building and re-keying --------------------------------------------------
+
+
+def test_a_tree_is_sent_with_each_node_under_a_label_of_its_own():
+    # Nested members each label their own members: none may take another's label.
+    inner = MembersNode(None, (Member("x", _leaf(None)), Member("y", _leaf(None, w=5.0))))
+    middle = MembersNode(None, (Member("inner", inner), Member("z", _leaf(None, w=6.0))))
+    tree = MembersNode(None, (Member("middle", middle), Member("last", _leaf(None, w=7.0))))
+
+    sent = to_closure(tree)
+    items, root = sent.items, sent.root
+    resolved = resolve(items, root, lambda r, p, t: (f"{p['w']:064.0f}", "tc"))
+
+    assert [(i["path"], i["name"]) for i in resolved.instances] == [
+        (["middle", "inner"], "x"),
+        (["middle", "inner"], "y"),
+        (["middle"], "z"),
+        ([], "last"),
+    ]
+    assert len(list(leaf_places(tree))) == len(resolved.instances)
+
+
+def test_one_part_of_a_script_is_sent_by_its_key_and_a_leaf_with_a_recipe_as_it():
+    tree = MembersNode(
+        None, (Member("a", LeafNode(K[0], BOX, {"w": 3.0}, part=1)), Member("b", _leaf(K[1])))
+    )
+
+    sent = to_closure(tree)
+    items, root = sent.items, sent.root
+
+    sent = [items[p.ref] for p in items[root].placements]
+    assert sent[0] == Stored(K[0])
+    assert isinstance(sent[1], Leaf) and sent[1].params == {"w": 3.0}
+    with pytest.raises(NodeConflict):
+        to_closure(MembersNode(None, (Member("a", LeafNode(K[0], None)),)))
+
+
+def test_an_unchanged_tree_read_from_a_build_re_keys_to_the_root_the_build_recorded():
+    # The documents written here are the ones a build of several parts records:
+    # read back unchanged, a tree must key to the root it was read from.
+    location = [1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    parts = [
+        {"name": "a", "path": [], "group_ids": [], "color": None, "solid": 0, "location": location},
+        {
+            "name": "b",
+            "path": ["g"],
+            "group_ids": [1],
+            "color": [1.0, 0.0, 0.0, 1.0],
+            "solid": 1,
+            "location": location,
+        },
+    ]
+    built = build_nodes(parts, [K[0], K[1]])
+    docs = {node.key: node.document for node in built.nodes}
+
+    def read(key):
+        if key not in docs:
+            return LeafNode(key, BOX, {"w": 3.0})
+        # Unkeyed, as a tree changed throughout is: every document is written again.
+        return MembersNode(
+            None,
+            tuple(
+                Member(
+                    m["name"],
+                    read(m["key"]),
+                    tuple(m["pose"]),
+                    None if m.get("color") is None else tuple(m["color"]),
+                )
+                for m in docs[key]["members"]
+            ),
+        )
+
+    tree = read(built.root)
+    again = rekeyed(tree, {})
+
+    assert again.key == built.root
+    assert dict(again.documents) == docs
+    assert set(again.rows) == {(r.parent, r.name, r.child, r.pose) for r in built.rows}
+    assert set(again.leaves) == {K[0], K[1]}
+
+
+def test_re_keying_takes_each_built_leaf_s_key_by_its_place():
+    changed = reparametrized(_tree(), "body", {"w": 9.0})
+
+    keyed = rekeyed(changed, {(0,): K[6]})
+
+    assert keyed.root.members[0].node.key == K[6]
+    # The axle is not under the body: it keeps the key it was read with.
+    assert keyed.root.members[1].node.key == K[4]
+    assert keyed.key not in (None, K[5])
+    with pytest.raises(NodeConflict, match="not built"):
+        rekeyed(changed, {})
+
+
+# ---- a stored leaf in a closure ----------------------------------------------
+
+
+def test_a_stored_leaf_is_sent_by_its_key_and_one_named_by_no_key_is_refused():
+    items = {"root": Members((closure.Placement("a", "s"),)), "s": Stored(K[0])}
+
+    resolved = resolve(items, "root", lambda *a: pytest.fail("a stored leaf was keyed"))
+
+    assert [(leaf.key, leaf.stored) for leaf in resolved.leaves] == [(K[0], True)]
+    with pytest.raises(ClosureRefused, match="named by no key"):
+        resolve({"root": Stored("../elsewhere")}, "root", lambda *a: None)
+
+
+def test_a_stored_leaf_the_store_does_not_hold_fails_the_closure_with_nothing_sent(
+    tmp_path, monkeypatch
+):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    asyncio.run(store.init())
+    cfg = Settings(worker_url="http://w.invalid", data_dir=tmp_path / "data")
+
+    class Empty:
+        def key_of(self, *a, **k):
+            pytest.fail("a stored leaf was keyed")
+
+        def held(self, key, cap):
+            return None
+
+    monkeypatch.setattr(closure, "run_items", lambda *a, **k: pytest.fail("the closure was sent"))
+    items = {"root": Members((closure.Placement("a", "s"),)), "s": Stored(K[0])}
+
+    result = asyncio.run(
+        build_closure(
+            items, "root", store=store, solids=Empty(), export_dir=str(tmp_path), config=cfg
+        )
+    )
+
+    assert not result.ok
+    assert f"no longer holds the leaf {K[0]}" in result.error
+
+
+# ---- members of one name, and names a path cannot spell ----------------------
+
+
+def test_members_of_one_name_are_built_apart_and_listed_as_they_were_built():
+    tree = placed(_tree(), "body", at=AWAY)
+
+    sent = to_closure(tree)
+    items, root = sent.items, sent.root
+    resolved = resolve(items, root, lambda r, p, t: (f"{p['w']:064.0f}", "tc"))
+
+    assert [(i["path"], i["name"]) for i in resolved.instances] == [
+        ([], "body"),
+        (["axle"], "wheel[0]"),
+        (["axle"], "wheel[1]"),
+        (["axle"], "hub"),
+    ]
+    assert part_names(tree) == [
+        ("body", []),
+        ("wheel[0]", ["axle"]),
+        ("wheel[1]", ["axle"]),
+        ("hub", ["axle"]),
+    ]
+
+
+def test_members_of_one_name_that_would_be_built_as_another_member_is_named_conflict():
+    clash = MembersNode(
+        None,
+        (
+            Member("c", _leaf(K[0])),
+            Member("c", _leaf(K[1])),
+            Member("c[0]", _leaf(K[2])),
+        ),
+    )
+
+    with pytest.raises(NodeConflict, match="cannot be built apart"):
+        to_closure(clash)
+
+
+def test_a_build_s_refusal_names_the_node_by_its_path():
+    bad = with_member(_tree(), "axle", Member("tyre", LeafNode(None, BOX, {"depth": 1.0})))
+
+    sent = to_closure(bad)
+    items, root = sent.items, sent.root
+
+    with pytest.raises(ClosureRefused) as refused:
+        resolve(items, root, lambda r, p, t: ("0" * 64, "tc"))
+    assert "'axle/tyre'" in sent.told(str(refused.value))
+
+
+def test_a_member_is_reached_by_its_place_whatever_it_is_named():
+    stored = MembersNode(K[5], (Member("a/b", _leaf(K[0])), Member("c[0]", _leaf(K[1]))))
+
+    assert locate(stored, "[0]") == (0,)
+    assert locate(stored, "c[0]") == (1,)
+    with pytest.raises(NodeNotFound, match="holds 2"):
+        locate(stored, "[2]")
+
+
+def test_a_new_member_is_named_as_a_path_can_spell_it():
+    for bad in ("a/b", "wheel[0]", "[1]", " spaced", ""):
+        with pytest.raises(NodeRefused):
+            member_name(bad)
+        with pytest.raises(NodeRefused):
+            with_member(_tree(), "", Member(bad, _leaf(K[3])))
+    assert member_name("wheel 2") == "wheel 2"
+
+
+# ---- changes that change nothing ---------------------------------------------
+
+
+def test_a_placement_change_that_names_nothing_to_change_is_refused():
+    with pytest.raises(NodeRefused, match="nothing to change"):
+        placed(_tree(), "body")
+    with pytest.raises(NodeRefused, match="not both"):
+        placed(_tree(), "body", color=(1, 0, 0, 1), uncolored=True)
+
+
+def test_a_tree_changed_back_to_itself_is_the_same_tree_whatever_its_keys():
+    tree = _tree()
+
+    assert same_tree(placed(tree, "body", at=tree.members[0].pose), tree)
+    assert not same_tree(placed(tree, "body", at=AWAY), tree)
+    assert not same_tree(reparametrized(tree, "body", {"w": 4.0}), tree)
+
+
+def test_nodes_are_built_under_labels_no_member_s_name_can_spell():
+    # A member named "a/b", and a member "b" of a member "a": by names alone,
+    # one path. A member named "root", as the root is labelled.
+    tree = MembersNode(
+        None,
+        (
+            Member("a/b", _leaf(K[0], w=1.0)),
+            Member("a", MembersNode(None, (Member("b", _leaf(K[1], w=2.0)),))),
+            Member("root", _leaf(K[2], w=3.0)),
+        ),
+    )
+
+    sent = to_closure(tree)
+    resolved = resolve(sent.items, sent.root, lambda r, p, t: (f"{p['w']:064.0f}", "tc"))
+
+    assert [i["solid"] for i in resolved.instances] == [f"{w:064.0f}" for w in (1.0, 2.0, 3.0)]
+
+
+def test_a_refusal_quotes_an_unknown_param_s_name_cut_short():
+    with pytest.raises(NodeRefused) as refused:
+        reparametrized(_tree(), "body", {"x" * 200: 1.0})
+
+    assert "x" * 40 + "..." in str(refused.value)
+    assert "x" * 41 not in str(refused.value)

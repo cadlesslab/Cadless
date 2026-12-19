@@ -62,6 +62,17 @@ class BuildNodes:
 MAX_NODES = 2 * MAX_PARTS
 
 
+def members_document(members: Sequence[dict]) -> tuple[str, dict]:
+    """The key and document of a members node placing ``members``.
+
+    Each member is ``{"name", "key", "pose"}``, with ``"color"`` where it has
+    one, in the node's order. One form for every writer of a members node, so
+    the same members key alike however they were reached.
+    """
+    document = {"definitions": DEFINITIONS_VERSION, "kind": "members", "members": list(members)}
+    return item_key(document), document
+
+
 def node_count(parts: Sequence[dict]) -> int:
     """The most members nodes :func:`build_nodes` makes of ``parts``: the build,
     and each group of its parts, though two groups alike make one node."""
@@ -117,8 +128,7 @@ def build_nodes(parts: Sequence[dict], part_keys: Sequence[str]) -> BuildNodes:
                     member["color"] = list(part["color"])
             members.append(member)
             placed.append((member["key"], tuple(member["pose"])))
-        document = {"definitions": DEFINITIONS_VERSION, "kind": "members", "members": members}
-        key = item_key(document)
+        key, document = members_document(members)
         if key not in nodes:
             nodes[key] = MembersNode(key, document)
             for at, (child, pose) in enumerate(placed):
