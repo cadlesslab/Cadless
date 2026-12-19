@@ -81,12 +81,12 @@ API's own `data` volume.
    rlimit or timeout: for the slicer, and for the critique and guide (data flow 7). Each
    reader opens only a plain file, never a link, without waiting on it (`cadless/plain_file.py`),
    and refuses a length its header disagrees with (`cadless/binary_stl.py`), so what it
-   parses is a fixed-size record array. A version in parts reaches the slicer as one
-   plate, which `cadless/print_plate.py` reads and lays out, capped by triangles summed
-   from file sizes before any read; a turned model is first copied centred in its file
-   by `cadless/slicing.py`, a block at a time, so what it holds does not grow with the
-   mesh. Each lives in a temporary directory, under the same gate. A scene's box
-   reads a stored mesh's JSON alone, within a bound; a merge (`cadless/scene_mesh.py`)
+   parses is a fixed-size record array. A version in parts reaches the slicer as plates
+   (up to `MOST_PLATES`, a run each) that `cadless/print_plate.py` reads and lays out,
+   capped by triangles summed from file sizes before any read; a turned model is first
+   copied centred in its file by `cadless/slicing.py`, a block at a time, so what it holds
+   does not grow with the mesh. Each lives in a temporary directory, under the same gate.
+   A scene's box reads a stored mesh's JSON alone, within a bound; a merge (`cadless/scene_mesh.py`)
    sizes itself from accessor counts, within `MERGED_MOST_BYTES`, before decoding.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that

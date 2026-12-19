@@ -1,8 +1,9 @@
-"""One plate holding one of each part of a version built in several parts.
+"""The plates holding one of each part of a version built in several parts.
 
 A printer takes one job, and a part's mesh can sit anywhere, including well past
 the bed. Here each part is moved onto the bed and the parts are laid out side by
-side.
+side: on one plate where they share one, else over as many plates as the rows
+take, each plate a job of its own.
 
 The layout is decided here rather than left to the slicer's own arranging, so
 that parts which cannot share one plate are refused in a sentence before the
@@ -27,7 +28,7 @@ import logging
 import os
 import re
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import IO
 from xml.sax.saxutils import quoteattr
@@ -62,6 +63,11 @@ GAP_MM = 5.0
 #: The most triangles one plate may hold, which is what bounds the memory and
 #: time a plate costs this process.
 MOST_TRIANGLES = 500_000
+
+#: The most plates one print is laid out over. Each plate is a slicer run of its
+#: own under the one slice gate and a job of its own on disk, so a kit past this
+#: is refused in a sentence rather than holding the slicer for hours.
+MOST_PLATES = 16
 
 
 #: Rows formatted at a time on their way into the archive.
@@ -203,23 +209,16 @@ def read_stl(path: str, name: str) -> PartMesh:
     return PartMesh(name, points.astype(np.float64), index.reshape(-1, 3))
 
 
-def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) -> list[Slot]:
-    """Each part's slot on the bed, in part order, or a :class:`PlateError`.
+def _sides(
+    sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume
+) -> list[tuple[float, float]]:
+    """Each part's width and depth, once each part is known to go on some plate.
 
-    The parts are set in rows, deepest first, left to right with
-    :data:`GAP_MM` between them, and the whole block is centred on the bed.
-    The block is held to the width and depth of :func:`~cadless.print_fit.room`
-    rather than to the bed, since the slicer draws one skirt round the whole of
-    it, and each part's last layer to the build height. They are laid out first
-    as modelled, each turned a quarter only where that is the one way it fits
-    the room, and where that overruns the room, once more with each part's
-    shorter side along the bed's width where it fits that way, which stands
-    narrow parts side by side. A refusal names the size of each layout tried.
-    Each part is also held to the reach the slicer fills from a part's middle,
-    which is the part's own and not the block's, since each is its own object.
-    Rows rather than a closer packing because the question asked of a plate is
-    whether one of each part fits, and a layout a reader can predict makes a
-    refusal one they can check.
+    Raises :class:`PlateError` naming the first part that fits no plate: one
+    taller than the printer builds, one whose last layer would end above it,
+    one larger either way round than the room, or one reaching farther from
+    its middle than the slicer fills. Such a part refuses the whole job, since
+    a set printed without it is not the set.
     """
     space = room(volume)
     width, depth, height = space.width, space.depth, volume.height
@@ -253,22 +252,65 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
                 "its middle."
             )
         sides.append((w, d))
+    return sides
 
+
+def _layouts(sides: Sequence[tuple[float, float]], volume: BuildVolume) -> list[list[Footprint]]:
+    """The footprints of each layout tried: as modelled, then shorter side along
+    the width where that differs."""
+    space = room(volume)
+    width, depth = space.width, space.depth
     layouts = [[_as_modelled(w, d, width, depth) for w, d in sides]]
     narrow = [_shorter_along_x(w, d, width, depth) for w, d in sides]
     if narrow != layouts[0]:
         layouts.append(narrow)
-    tried: list[tuple[float, float]] = []
+    return layouts
+
+
+def _centred(footprints: Sequence[Footprint], volume: BuildVolume) -> list[Slot] | None:
+    """The footprints set in rows on one plate and the block centred on the bed,
+    or ``None`` where the rows overrun the room's depth."""
+    space = room(volume)
+    corners, block_width, block_depth = _rows(footprints, space.width)
+    if block_depth > space.depth + SLACK_MM:
+        return None
+    left = (volume.width - block_width) / 2
+    front = (volume.depth - block_depth) / 2
+    return [
+        Slot(left + x, front + y, turned)
+        for (x, y), (_, _, turned) in zip(corners, footprints, strict=True)
+    ]
+
+
+def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) -> list[Slot]:
+    """Each part's slot on one plate, in part order, or a :class:`PlateError`.
+
+    The parts are set in rows, deepest first, left to right with
+    :data:`GAP_MM` between them, and the whole block is centred on the bed.
+    The block is held to the width and depth of :func:`~cadless.print_fit.room`
+    rather than to the bed, since the slicer draws one skirt round the whole of
+    it, and each part's last layer to the build height. They are laid out first
+    as modelled, each turned a quarter only where that is the one way it fits
+    the room, and where that overruns the room, once more with each part's
+    shorter side along the bed's width where it fits that way, which stands
+    narrow parts side by side. A refusal names the size of each layout tried.
+    Each part is also held to the reach the slicer fills from a part's middle,
+    which is the part's own and not the block's, since each is its own object.
+    Rows rather than a closer packing because the question asked of a plate is
+    whether one of each part fits, and a layout a reader can predict makes a
+    refusal one they can check.
+    """
+    sides = _sides(sizes, names, volume)
+    layouts = _layouts(sides, volume)
     for footprints in layouts:
-        corners, block_width, block_depth = _rows(footprints, width)
-        if block_depth <= depth + SLACK_MM:
-            left = (volume.width - block_width) / 2
-            front = (volume.depth - block_depth) / 2
-            return [
-                Slot(left + x, front + y, turned)
-                for (x, y), (_, _, turned) in zip(corners, footprints, strict=True)
-            ]
-        tried.append((block_width, block_depth))
+        slots = _centred(footprints, volume)
+        if slots is not None:
+            return slots
+    space = room(volume)
+    width, depth = space.width, space.depth
+    bed = f"{printer_size(volume.width, volume.depth)} mm bed"
+    skirt = f"the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round the parts"
+    tried = [_rows(footprints, width)[1:] for footprints in layouts]
     # The room's depth as finely as the nearest overrun needs it.
     nearest = min(block_depth for _, block_depth in tried)
     _, most_depth = mm_against(nearest, depth)
@@ -284,6 +326,67 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
         f"{said}, and one plate holds at most {mm_within(width)} x {most_depth} mm of the {bed}, "
         f"which keeps room for {skirt}."
     )
+
+
+def _packed(footprints: Sequence[Footprint], width: float, depth: float) -> list[list[int]]:
+    """The parts, by number, on as many plates as the rows :func:`_rows` sets
+    take: deepest first, a new plate wherever the next row would overrun the
+    room's depth. Each plate's parts come in the order :func:`_rows` sets them,
+    so that laid out alone each plate's rows are the ones counted here."""
+    plates: list[list[int]] = [[]]
+    x = y = row = 0.0
+    for i in sorted(range(len(footprints)), key=lambda i: -footprints[i][1]):
+        w, d, _ = footprints[i]
+        if x > 0 and x + w > width + SLACK_MM:
+            y, x, row = y + row + GAP_MM, 0.0, 0.0
+        # Deepest first, so a part opening a row is the deepest in it, and only
+        # a new row can overrun the depth.
+        if plates[-1] and y + d > depth + SLACK_MM:
+            plates.append([])
+            x = y = row = 0.0
+        plates[-1].append(i)
+        x, row = x + w + GAP_MM, max(row, d)
+    return plates
+
+
+def lay_out_plates(
+    sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume, most: int = 0
+) -> list[list[tuple[int, Slot]]]:
+    """The parts over as few plates as rows take, each part by number on exactly one.
+
+    Parts that share one plate are laid out exactly as :func:`lay_out` lays
+    them. Parts that do not are packed in the same rows over as many plates as
+    the room's depth needs, under whichever of :func:`lay_out`'s two rules for
+    turning a part takes fewer plates (as modelled where both take as many),
+    and each plate's block is centred on the bed. A part is turned a quarter
+    about Z at most and never scaled, on any plate.
+
+    Raises :class:`PlateError` for a part no plate takes, as :func:`lay_out`
+    does, and where the parts need more than ``most`` plates, :data:`MOST_PLATES`
+    unless given: with ``most`` of one, the refusal is :func:`lay_out`'s own.
+    """
+    sides = _sides(sizes, names, volume)
+    layouts = _layouts(sides, volume)
+    space = room(volume)
+    packs = [(_packed(footprints, space.width, space.depth), footprints) for footprints in layouts]
+    # The first rule taking the fewest plates: on one plate, the first layout
+    # lay_out finds room in.
+    numbers, footprints = min(packs, key=lambda pack: len(pack[0]))
+    most = most or MOST_PLATES
+    if len(numbers) > most:
+        if most == 1:
+            lay_out(sizes, names, volume)  # raises the one-plate refusal, naming each layout
+        raise PlateError(
+            f"The {len(sides)} parts need {len(numbers)} plates laid out in rows, and one "
+            f"print takes at most {most}."
+        )
+    plates = []
+    for plate in numbers:
+        slots = _centred([footprints[i] for i in plate], volume)
+        if slots is None:
+            raise AssertionError("a packed plate overran the room")
+        plates.append(list(zip(plate, slots, strict=True)))
+    return plates
 
 
 def _placed(part: PartMesh, slot: Slot) -> np.ndarray:
@@ -333,13 +436,21 @@ def write_3mf(parts: Sequence[PartMesh], slots: Sequence[Slot], path: str) -> No
             stream.write(b"</build></model>")
 
 
-def make_plate(
-    paths: Sequence[str], names: Sequence[str], volume: BuildVolume, out_path: str
-) -> str | None:
-    """Write the plate to ``out_path``, or return why the parts cannot share one.
+def make_plates(
+    paths: Sequence[str],
+    names: Sequence[str],
+    volume: BuildVolume,
+    out_for: Callable[[int], str],
+    most: int = 0,
+) -> list[list[int]] | str:
+    """Write each plate to ``out_for(k)``, k from 1, or return why the parts cannot be printed.
 
-    Nothing is written when the answer is a refusal, so a refusal never leaves a
-    plate behind for anything to pick up.
+    Returns the parts on each plate, by number, in plate order. Every part is
+    on exactly one plate, so a kit placing one solid several times prints it as
+    many times. ``most`` is as :func:`lay_out_plates` takes it. Nothing is
+    written when the answer is a refusal, so a refusal never leaves a plate
+    behind for anything to pick up. The triangle cap is the whole print's,
+    since every part is read before any is laid out.
     """
     names = [
         f"part {number}" if _NOT_XML.search(name) else name
@@ -363,7 +474,7 @@ def make_plate(
                     f"The parts' meshes hold more than {MOST_TRIANGLES:,} triangles together, "
                     "which is the most one plate takes."
                 )
-        slots = lay_out([part.size for part in parts], names, volume)
+        plates = lay_out_plates([part.size for part in parts], names, volume, most)
     except PlateError as refusal:
         return str(refusal)
     except OSError as error:
@@ -372,5 +483,6 @@ def make_plate(
         # runs this, since the sentence leaves the reason out.
         logger.warning("a plate could not read a part's mesh: %s", error)
         return "A part's mesh could not be read from disk, so no plate was made. Slice it again."
-    write_3mf(parts, slots, out_path)
-    return None
+    for number, plate in enumerate(plates, start=1):
+        write_3mf([parts[i] for i, _ in plate], [slot for _, slot in plate], out_for(number))
+    return [[i for i, _ in plate] for plate in plates]
