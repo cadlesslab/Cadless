@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import os
 import re
 import shutil
@@ -112,10 +113,21 @@ router = APIRouter(
 GCODE_NAME = "print.gcode"
 
 
-#: How long a slice waits for the slice gate before it is told to come back. A
-#: print of several plates holds the gate for each of its runs, and a request
-#: left waiting behind that is worse than a sentence saying so.
+#: How long a slice waits for the slice gate, while a print of several plates
+#: holds it, before it is told to come back. Such a print holds the gate for
+#: each of its runs, and a request left waiting behind all of them is worse
+#: than a sentence saying so. Behind any other slice a request queues without a
+#: limit, as it always did: that wait is one slicer run at most.
 GATE_WAIT_SECS = 30.0
+
+#: How often a slice waiting for the gate looks again at what holds it.
+_GATE_LOOK_SECS = 1.0
+
+#: What the plates' G-code passing the shared cap is said as.
+_PAST_THE_CAP = (
+    "the plates' G-code together passed the {cap}-byte cap this deployment holds one "
+    "print to (CADLESS_SLICER_MAX_BYTES)."
+)
 
 #: The longest a print of several plates may take, all its slicer runs
 #: together; each run gets the slicer's own timeout or what is left of this,
@@ -630,21 +642,46 @@ def _part_names(version: ScriptVersion | None, count: int) -> list[str]:
     return part_labels(count, names)
 
 
+def _plates_hold_the_gate(app: Any) -> bool:
+    return bool(getattr(app.state, "slicing_plates", False))
+
+
 @contextlib.asynccontextmanager
 async def _slice_gate(request: Request) -> AsyncIterator[None]:
-    """Hold the app's slice gate, or answer 503 when it stays taken past
-    :data:`GATE_WAIT_SECS`."""
-    gate: asyncio.Lock = request.app.state.slice_gate
-    try:
-        await asyncio.wait_for(gate.acquire(), GATE_WAIT_SECS)
-    except TimeoutError:
-        raise HTTPException(
-            status_code=503,
-            detail="The slicer is busy with another print. Try again in a few minutes.",
-        ) from None
+    """Hold the app's slice gate, queueing behind whatever holds it.
+
+    Behind a print of several plates -- marked on the app while one runs, see
+    :func:`_slice_plate` -- the wait is held to :data:`GATE_WAIT_SECS`, counted
+    from when the waiter first sees one, and past it the answer is a 503. Behind
+    anything else the wait has no limit, as before plates existed. The holder is
+    looked at again every :data:`_GATE_LOOK_SECS`, since a print of plates can
+    take the gate after this request began to wait.
+    """
+    app = request.app
+    gate: asyncio.Lock = app.state.slice_gate
+    behind_plates_since: float | None = None
+    while True:
+        if behind_plates_since is None and _plates_hold_the_gate(app):
+            behind_plates_since = time.monotonic()
+        look = _GATE_LOOK_SECS
+        if behind_plates_since is not None:
+            left = behind_plates_since + GATE_WAIT_SECS - time.monotonic()
+            if left <= 0:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The slicer is busy with a print of several plates. "
+                    "Try again in a few minutes.",
+                )
+            look = min(look, left)
+        try:
+            await asyncio.wait_for(gate.acquire(), look)
+            break
+        except TimeoutError:
+            continue
     try:
         yield
     finally:
+        app.state.slicing_plates = False
         gate.release()
 
 
@@ -699,13 +736,15 @@ def _plate_then_slice(
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
     most: int,
+    on_plates: Callable[[], None] = lambda: None,
 ) -> str | Sliced:
     """Lay the parts out, slice each plate, and put the jobs in place; or return
     why the parts cannot be printed.
 
     Returns how many plates the parts take and, for each plate sliced, its
     parts and what the slicer made of it. Slicing stops at the first plate the
-    slicer refuses. ``most`` is the most plates the caller can take.
+    slicer refuses. ``most`` is the most plates the caller can take, and
+    ``on_plates`` is called once the parts are known to take several.
 
     The plates are only the slicer's input, so they live for this call alone,
     in a scratch directory inside the version's (:data:`PLATE_SCRATCH_PREFIX`).
@@ -735,20 +774,20 @@ def _plate_then_slice(
             if outcome.ok:
                 _clear_jobs(directory, keep=GCODE_NAME)
             return 1, [(made[0], outcome)]
+        on_plates()
         sliced: list[tuple[list[int], slicing.SliceOutcome]] = []
         deadline = time.monotonic() + PLATES_DEADLINE_SECS
         bytes_left = settings.slicer_max_bytes
         for number, parts in enumerate(made, start=1):
             time_left = deadline - time.monotonic()
             if time_left <= 0 or bytes_left <= 0:
-                spent = (
-                    f"the {PLATES_DEADLINE_SECS:.0f}s a print of plates is given"
+                said = (
+                    f"slicing stopped, having used up the {PLATES_DEADLINE_SECS:.0f}s a print "
+                    "of plates is given."
                     if time_left <= 0
-                    else f"the {settings.slicer_max_bytes}-byte cap on a print's G-code "
-                    "(CADLESS_SLICER_MAX_BYTES)"
+                    else _PAST_THE_CAP.format(cap=settings.slicer_max_bytes)
                 )
-                outcome = slicing.SliceOutcome(False, f"slicing stopped, having used up {spent}.")
-                sliced.append((parts, outcome))
+                sliced.append((parts, slicing.SliceOutcome(False, said)))
                 return len(made), sliced
             job = os.path.join(scratch, f"plate-{number}.gcode")
             outcome = slicing.slice_mesh(
@@ -759,6 +798,16 @@ def _plate_then_slice(
                 timeout=min(slicing.DEFAULT_TIMEOUT, time_left),
                 max_bytes=bytes_left,
             )
+            if (
+                not outcome.ok
+                and bytes_left < settings.slicer_max_bytes
+                and (f"{bytes_left}-byte cap" in outcome.detail)
+            ):
+                # Stopped at what the plates before it left of the cap: said as
+                # the print's cap, which is the one the reader can look up.
+                outcome = dataclasses.replace(
+                    outcome, detail=_PAST_THE_CAP.format(cap=settings.slicer_max_bytes)
+                )
             sliced.append((parts, outcome))
             if not outcome.ok:
                 return len(made), sliced
@@ -812,8 +861,16 @@ async def _slice_plate(
         )
     names = _part_names(version, len(pieces))
     most = print_plate.MOST_PLATES if plates else 1
+
+    def mark() -> None:
+        # Read by the requests waiting for the gate, which bound their wait
+        # behind a print of plates; cleared when the gate is let go.
+        request.app.state.slicing_plates = True
+
     async with _slice_gate(request):
-        result = await asyncio.to_thread(_plate_then_slice, pieces, names, volume, profile, most)
+        result = await asyncio.to_thread(
+            _plate_then_slice, pieces, names, volume, profile, most, mark
+        )
     if isinstance(result, str):
         return {
             "ok": False,

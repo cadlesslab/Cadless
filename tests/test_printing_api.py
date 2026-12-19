@@ -1579,7 +1579,7 @@ class TestAKitOnSeveralPlates:
 
         assert calls == [1]
         assert body["ok"] is False and body["detail"].startswith("Plate 2 of 2 was not sliced")
-        assert "byte cap" in body["detail"]
+        assert "together passed the 50-byte cap" in body["detail"]
         assert _plate_jobs(store, kit) == []
 
     def test_the_plates_share_one_deadline(self, client, kit, monkeypatch):
@@ -1604,11 +1604,85 @@ class TestAKitOnSeveralPlates:
 
         monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.05)
         client.app.state.slice_gate = Held()
+        # What a print of several plates marks while it holds the gate.
+        client.app.state.slicing_plates = True
         monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
 
         response = client.post(f"/printing/versions/{kit}/slice", params=PLATES)
 
         assert response.status_code == 503 and "busy" in response.json()["detail"]
+
+    def test_a_slice_behind_one_that_is_not_a_print_of_plates_queues(
+        self, client, version_in_two_pieces, monkeypatch
+    ):
+        """Held past the bounded wait by an ordinary slice, it waits its turn."""
+
+        class Slow(asyncio.Lock):
+            async def acquire(self):
+                await asyncio.sleep(0.3)
+                return await super().acquire()
+
+        monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.05)
+        client.app.state.slice_gate = Slow()
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+
+        response = client.post(f"/printing/versions/{version_in_two_pieces}/slice", params=PLATES)
+
+        assert response.status_code == 200 and response.json()["ok"] is True
+
+    def test_a_print_of_plates_marks_the_gate_while_it_holds_it(self, client, kit, monkeypatch):
+        seen = []
+
+        def run(_mesh, out_path, *, profile=None, **_kwargs):
+            seen.append(client.app.state.slicing_plates)
+            _leave_job(out_path, b"G28\n", profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+
+        assert seen == [True, True]
+        assert client.app.state.slicing_plates is False
+
+    def test_a_plate_stopped_at_what_is_left_of_the_cap_names_the_print_s_cap(
+        self, client, kit, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "slicer_max_bytes", 100)
+
+        def run(_mesh, out_path, *, profile=None, max_bytes=None, **_kwargs):
+            if max_bytes < 100:
+                return slicing.SliceOutcome(
+                    False,
+                    f"The slicer stopped: its G-code passed the {max_bytes}-byte cap this "
+                    "deployment holds it to (CADLESS_SLICER_MAX_BYTES).",
+                )
+            _leave_job(out_path, b"x" * 60, profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        detail = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()["detail"]
+
+        assert "together passed the 100-byte cap" in detail and "40-byte" not in detail
+
+    def test_a_plate_removed_while_it_is_read_is_sliced_again(
+        self, client, store, kit, monkeypatch
+    ):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        listed = printing_routes._jobs
+
+        def listed_then_gone(directory):
+            paths = listed(directory)
+            os.remove(paths[0])
+            return paths
+
+        monkeypatch.setattr(printing_routes, "_jobs", listed_then_gone)
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert response.status_code == 409 and "replaced" in response.json()["detail"]
 
 
 def test_only_old_plate_scratch_directories_are_removed(tmp_path):
