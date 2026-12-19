@@ -335,9 +335,14 @@ _READ_BYTES = 64 * 1024
 #: group, and the read ends when the streams close.
 _LOOK_EVERY_SECS = 0.05
 
-#: A whole terminal escape sequence, such as a colour. Taken out before the
-#: controls below, which would drop its escape and leave the rest as text.
-_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: A whole terminal escape sequence: a control sequence such as a colour, begun
+#: by ``ESC [`` or the one-character CSI, or an operating-system command such as
+#: a window title, begun by ``ESC ]`` or OSC and ended by BEL or ST. Taken out
+#: before the controls below, which would drop its escape and leave the rest as
+#: text.
+_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+)
 
 #: Every line break but ``\n``, as ``str.splitlines`` reads them. Read as a
 #: ``\n``, so the lines they part stay apart.
@@ -356,6 +361,9 @@ class _Kept:
         self.head = bytearray()
         self.tail = bytearray()
         self.dropped = False
+        #: Whether the tail starts where a line does: the last byte dropped
+        #: before it ended a line.
+        self.at_line_start = False
 
     def take(self, chunk: bytes) -> None:
         room = KEEP_BYTES - len(self.head)
@@ -363,8 +371,10 @@ class _Kept:
             self.head += chunk[:room]
             chunk = chunk[room:]
         self.tail += chunk
-        if len(self.tail) > KEEP_BYTES:
-            del self.tail[: len(self.tail) - KEEP_BYTES]
+        over = len(self.tail) - KEEP_BYTES
+        if over > 0:
+            self.at_line_start = self.tail[over - 1] == ord("\n")
+            del self.tail[:over]
             self.dropped = True
 
     def text(self) -> str:
@@ -374,26 +384,29 @@ class _Kept:
 
         Where the middle was dropped, the head and the tail are decoded apart and
         put on lines of their own, so a character cut at either edge is not read
-        as running on into the other. The tail then starts after its first line
-        end: what comes before it is what was left of a line cut in two, which a
-        warning block still open at the end of the head would read on as advice.
-        Where nothing but line ends follows it, the tail is all the end of one
-        long line, and is kept whole: that end is the slicer's last words.
-        Where nothing was dropped, they are one stream and are decoded as one.
+        as running on into the other. Unless the middle ended a line, the tail then
+        starts after its first line end: what comes before it is what was left of
+        a line cut in two, which a warning block still open at the end of the
+        head would read on as advice. That is decided on the text as it is read,
+        so where nothing but whitespace, line ends and escapes follows that line
+        end, the tail is all the end of one long line, and is kept whole: that
+        end is the slicer's last words. Where nothing was dropped, they are one
+        stream and are decoded as one.
         """
-        if self.dropped:
-            tail = self.tail
-            cut = tail.find(b"\n")
-            if 0 <= cut < len(tail.rstrip(b"\n")):
+        if not self.dropped:
+            return _plain(self.head + self.tail)
+        tail = _plain(self.tail)
+        if not self.at_line_start:
+            cut = tail.find("\n")
+            if 0 <= cut < len(tail.rstrip()):
                 tail = tail[cut + 1 :]
-            raw = (
-                self.head.decode("utf-8", errors="replace")
-                + "\n"
-                + tail.decode("utf-8", errors="replace")
-            )
-        else:
-            raw = (self.head + self.tail).decode("utf-8", errors="replace")
-        return _CONTROL.sub("", _LINE_BREAK.sub("\n", _ESCAPE.sub("", raw)))
+        return _plain(self.head) + "\n" + tail
+
+
+def _plain(kept: bytes | bytearray) -> str:
+    """``kept`` as text: see :meth:`_Kept.text`."""
+    raw = bytes(kept).decode("utf-8", errors="replace")
+    return _CONTROL.sub("", _LINE_BREAK.sub("\n", _ESCAPE.sub("", raw)))
 
 
 class _NotStarted(Exception):
@@ -401,8 +414,10 @@ class _NotStarted(Exception):
 
 
 #: The slicers running now, so that a server shutting down can end them: see
-#: :func:`end_running`. Taken out under the lock before a slicer is reaped, so
-#: its group's ID is never signalled once it could be another's.
+#: :func:`end_running`. Taken out under the lock before this process reaps a
+#: slicer, so its group's ID is not signalled once it could be another's. Where
+#: SIGCHLD is ignored the kernel reaps it unasked, while it may still be here;
+#: nothing in the API ignores SIGCHLD.
 _running: set[subprocess.Popen] = set()
 _running_lock = threading.Lock()
 
@@ -473,9 +488,9 @@ def _run_bounded(
 
     While it runs it is one of :data:`_running`, for :func:`end_running` to
     end. Under uvicorn that runs at the lifespan's shutdown, which comes after
-    the requests in flight, a slice among them, unless a graceful-shutdown
-    timeout cancels them first; a forced quit skips it, and a slicer then left
-    running is bounded by its CPU limit alone.
+    the requests in flight, a slice among them, once the graceful-shutdown
+    timeout the API is served with cancels them; a forced quit skips it, and a
+    slicer then left running is bounded by its CPU limit alone.
 
     An :class:`OSError` from starting it is raised as :class:`_NotStarted`, so
     that only that one reads as a slicer that is not there; one from reading it

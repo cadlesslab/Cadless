@@ -32,6 +32,15 @@ from cadless.store import Store, get_store
 
 logger = logging.getLogger(__name__)
 
+#: How long a stopping server waits on the requests in flight before it cancels
+#: them, as uvicorn's ``timeout_graceful_shutdown``: the entry point and the image
+#: both set it. Without it uvicorn waits on them for as long as they take, and
+#: runs the lifespan's shutdown only after: a slice, which no request can cut
+#: short, then held a Ctrl-C for up to its clock, and a chat stream held it until
+#: its turn ended. Short, because the shutdown then drains the chat turns, and
+#: both are meant to fit in the ten seconds a container is commonly given to stop.
+GRACEFUL_SHUTDOWN_SECS = 1
+
 
 def _files_a_version_keeps_without_a_row() -> tuple[str, ...]:
     """Names the sweep must not mistake for litter.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.app import create_app
+from backend.app import GRACEFUL_SHUTDOWN_SECS, create_app
 from cadless import user_settings
 from cadless.config import settings
 
@@ -19,7 +19,7 @@ def main() -> None:
     # Loopback only: the /settings endpoint stores API keys unauthenticated.
     # The Docker api container binds 0.0.0.0 internally and is reached via
     # the proxy, whose published host port is pinned to 127.0.0.1.
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000, timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECS)
 
 
 if __name__ == "__main__":
