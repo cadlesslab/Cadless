@@ -481,6 +481,7 @@ ROUTER_MODULES = (
     "projects",
     "generation",
     "versions",
+    "nodes",
     "artifacts",
     "previews",
     "messages",

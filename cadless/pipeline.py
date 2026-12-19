@@ -1255,6 +1255,22 @@ class Rebuild:
     guide: dict | None
 
 
+def judge_rebuilt(
+    res: ExecResult, assembly: AssemblySpec | None, export_scale: float = 1.0
+) -> tuple[dict | None, str | None]:
+    """The verdict on the parts of a build no model repairs, and why it is refused, if it is.
+
+    Judged as a build's last attempt is: one that asked for an assembly
+    (``assembly`` given) is refused when its parts fail or cannot be checked,
+    and any other is handed over with its verdict on it.
+    """
+    verdict, report = _judge_parts(res, assembly, 1, export_scale)
+    signal = report.repair_signal() if report is not None else None
+    if signal is not None and assembly is not None:
+        return verdict, "assembly: " + signal
+    return verdict, None
+
+
 def rebuild(
     code: str,
     *,
@@ -1289,13 +1305,12 @@ def rebuild(
     )
     if not res.ok:
         return Rebuild(res, False, res.error, None, None)
-    verdict, report = _judge_parts(res, assembly, 1, export_scale)
-    signal = report.repair_signal() if report is not None else None
-    if signal is not None and assembly is not None:
+    verdict, refusal = judge_rebuilt(res, assembly, export_scale)
+    if refusal is not None:
         # Swept rather than left: the export directory is shared by a turn's builds,
         # and a refused build must not hand on an earlier build's motion as its own.
         _write_guide(None, "", code, None, export_dir, 1)
-        return Rebuild(res, False, "assembly: " + signal, verdict, None)
+        return Rebuild(res, False, refusal, verdict, None)
     names = _part_names(res.parts, len(res.assembly.part_bboxes)) if res.assembly else None
     guide = _write_guide(
         None,

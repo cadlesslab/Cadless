@@ -159,6 +159,16 @@ async def _resolve_refinement(
         raise HTTPException(status_code=404, detail="prior version not found")
     if not prior.code:
         raise HTTPException(status_code=400, detail="prior version has no code to refine")
+    if prior.from_tree:
+        # Its script is its parent's and does not hold the change that wrote it.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This version was changed part by part, and its script does not hold that "
+                "change, so it is not refined: refine the version it was made from, or "
+                "generate the model again."
+            ),
+        )
     project = await store.get_project(project_id)
     try:
         scale = None if project is None else await scale_to_build(store, project, prior)

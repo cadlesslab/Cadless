@@ -44,7 +44,9 @@ from cadless.store import (
 )
 
 if TYPE_CHECKING:
+    from cadless.node_tree import Node, Rekeyed
     from cadless.solid_store import SolidStore
+    from cadless.worker import ExecResult
 
 
 class ScopedStore:
@@ -159,6 +161,8 @@ class ScopedStore:
         parts: list[dict] | None = None,
         *,
         export_scale: float | None = None,
+        from_tree: bool = False,
+        tree: Rekeyed | None = None,
     ) -> ScriptVersion:
         return await self._store.add_version(
             project_id,
@@ -176,6 +180,8 @@ class ScopedStore:
             parts,
             owner=self._owner,
             export_scale=export_scale,
+            from_tree=from_tree,
+            tree=tree,
         )
 
     async def list_versions(self, project_id: int) -> list[ScriptVersion]:
@@ -260,6 +266,22 @@ class ScopedStore:
             types=types,
             built_on=built_on,
             owner=self._owner,
+        )
+
+    async def version_tree(self, version_id: int) -> Node | None:
+        return await self._store.version_tree(version_id, owner=self._owner)
+
+    async def build_version_tree(
+        self,
+        version_id: int,
+        items: Mapping[str, Any],
+        root: str,
+        *,
+        solids: SolidStore,
+        export_dir: str,
+    ) -> ExecResult:
+        return await self._store.build_version_tree(
+            version_id, items, root, solids=solids, export_dir=export_dir, owner=self._owner
         )
 
     # ---- artifacts ------------------------------------------------------

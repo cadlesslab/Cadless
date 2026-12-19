@@ -246,6 +246,9 @@ class VersionOut(BaseModel):
     # Its volume and box are then the package's claims, and are not sent as if
     # they had been measured.
     unverified: bool = False
+    # Set on a version a change to its tree of nodes wrote: its code is its
+    # parent's, so it is changed only by node edits, never as a whole script.
+    from_tree: bool = False
 
     @classmethod
     def of(
@@ -271,4 +274,5 @@ class VersionOut(BaseModel):
             parts=_parts_of(v, artifacts or []),
             parts_held=parts_held(v.parts, [a.kind for a in artifacts or []]),
             unverified=unverified,
+            from_tree=v.from_tree,
         )

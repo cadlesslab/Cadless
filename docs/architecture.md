@@ -239,9 +239,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    are written in millimetres: a copy or branch of a catalog item authored in
    another unit may keep a size an earlier release filed in that unit, which
    cannot be read as millimetres.
-   What the assembly framing says differs by round, and deliberately: a fresh
-   run is entitled to
-   decide the split, so it carries the whole brief — how few parts, along which
+   What the assembly framing says differs by round, and deliberately: a fresh run is
+   entitled to decide the split, so it carries the whole brief — how few parts, along which
    axes, where the seams fall, each made with `split_and_join` so the joint is
    built from the cut rather than written by the model; an edit is not, because the
    split already exists and asking for it again argues with that same message's
@@ -337,21 +336,22 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
    order of a set of shapes). Edits build at the version's scale, else the files',
-   or refuse; a re-run too, but a marked version of item code at its item's. The
-   exception to a plain re-run of a version's own code is a version in several
-   pieces, or one that turns out to rebuild into them: a single file per kind
-   matches none of the pieces recorded, and choosing between filing it as one more
-   piece and leaving every recorded piece stale would be inventing a contract
-   rather than reading one. The second case is knowable only after rebuilding — a
-   version recorded before a build could hold several files of a kind has one row
-   per kind whatever its geometry — so a rebuild runs into a staging directory,
-   never over a version's own artifacts, and is discarded there. A parameter
+   or refuse; a re-run too, but a marked version of item code at its item's. A
+   version in several pieces, or one that rebuilds into them (shown only after a
+   rebuild, which runs into staging), is not re-run from its code: no one file
+   matches its pieces. One built in mm that records its tree (a root key), or any
+   `from_tree` one, is rebuilt from that tree into a new version. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —
    held to every check when the turn asked for an assembly or the model was
    built as one, and to an overall size pinned earlier in the same turn, and
    refused when its parts fail or cannot be checked; any other is kept with the
    verdict on it — and its findings go back to where the edit was made.
+   The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
+   a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
+   stored leaves are read, only a touched leaf is built. A lone leaf's script takes
+   its new params; a members tree's keeps its parent's, marked `from_tree` against
+   whole-script edits. One built at another scale is not node-edited yet.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than
