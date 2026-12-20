@@ -591,6 +591,29 @@ class SolidStore:
             return False
         return True
 
+    def measured(self, key: str) -> Measured | None:
+        """What was measured of the solid stored under ``key``, without reading the solid.
+
+        ``None`` where no entry stands under ``key`` or its record cannot be read,
+        which is logged, as :meth:`held` logs it.
+        """
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            directory = staging.hold(found)
+        except (StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            _files, measured, _meshes = _read_meta(directory, key)
+        except (SolidRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        finally:
+            os.close(directory)
+        return measured
+
     def held(self, key: str, cap: int) -> tuple[bytes, Measured] | None:
         """The solid stored under ``key`` and what was measured of it, to build with.
 

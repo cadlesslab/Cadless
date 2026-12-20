@@ -1,15 +1,16 @@
 """A nested project written one leaf or placement at a time, in a chat turn.
 
-The agent's node tools (``settings.agent_node_tools``) work on a :class:`Draft`:
-a tree of :mod:`cadless.node_tree` nodes whose leaves not yet written have no
-recipe. Each leaf's interface is its envelope -- the three sides, in
+The node tools work on a :class:`Draft`: a tree of :mod:`cadless.node_tree`
+nodes whose leaves not yet written have no recipe. Each leaf's interface is its envelope -- the three sides, in
 millimetres, it is to be built within -- so an outline is checked before any
 geometry exists, and a leaf built past its envelope is reported at its path.
 Once every leaf is written and none misses, the tree is written as a new
 version through a :class:`NodePort`, which the caller supplies.
 
 Kept free of the store, the worker and the model, so each operation can be
-checked on its own; the agent supplies the generation, the chat route the port.
+checked on its own: a generation, a measurement and the port are handed in.
+Every path is kept as :func:`canonical` writes it, so a leaf named by its place
+(``[1]/[0]``) or as ``name[n]`` is known by one path.
 """
 
 from __future__ import annotations
@@ -65,8 +66,13 @@ class NodePort(Protocol):
     def read(self) -> Node | None:
         """The tree of the project's current version, or ``None`` where it has none."""
 
-    def write(self, tree: Node) -> tuple[dict, Node | None]:
+    def write(
+        self, tree: Node, envelopes: Mapping[tuple[int, ...], Sides]
+    ) -> tuple[dict, Node | None]:
         """Build ``tree`` and write it as the project's new current version.
+
+        ``envelopes`` gives each leaf's envelope by its place; a tree with a leaf
+        built past one is refused, not written.
 
         Returns what to tell the model -- ``ok``, and ``version_id``,
         ``root_key`` and ``assembly_findings``, or ``error`` -- and the tree
@@ -98,7 +104,8 @@ class Draft:
     envelopes: dict[str, Sides] = field(default_factory=dict)
     misses: dict[str, str] = field(default_factory=dict)
     # TECH-DEBT: a node tree records no assembly steps yet, so steps live in the
-    # draft only / recording steps with a version's tree resolves it.
+    # draft only and are lost when the turn ends / recording steps with a
+    # version's tree resolves it.
     steps: dict[str, list[dict]] = field(default_factory=dict)
     loaded: bool = False
 
@@ -125,10 +132,19 @@ class Draft:
         """The path of each leaf with nothing to build it from."""
         root = self.tree()
         return [
-            _path_of(root, at)
+            path_at(root, at)
             for at in leaf_places(root)
             if _unbuildable(node_at(root, at))  # type: ignore[arg-type]
         ]
+
+    def envelopes_by_place(self) -> dict[tuple[int, ...], Sides]:
+        """Each leaf's envelope, by the leaf's place in the tree."""
+        root = self.tree()
+        return {
+            at: self.envelopes[path]
+            for at in leaf_places(root)
+            if (path := path_at(root, at)) in self.envelopes
+        }
 
     def complete(self) -> bool:
         return self.root is not None and not self.unwritten() and not self.misses
@@ -138,14 +154,20 @@ def _unbuildable(leaf: LeafNode) -> bool:
     return leaf.recipe is None and not (leaf.part is not None and leaf.key is not None)
 
 
-def _path_of(root: Node, at: tuple[int, ...]) -> str:
+def path_at(root: Node, at: tuple[int, ...]) -> str:
     """The path that names the node at the place ``at``, as :func:`locate` reads it."""
     names, node = [], root
     for index in at:
-        assert isinstance(node, MembersNode)
+        if not isinstance(node, MembersNode):
+            raise NodeConflict("the place goes on past a leaf")
         names.append(sent_names(node)[index])
         node = node.members[index].node
     return "/".join(names)
+
+
+def canonical(root: Node, path: str) -> str:
+    """The one path of the node ``path`` names, however it names it."""
+    return path_at(root, locate(root, path))
 
 
 def _sides(value: object, what: str) -> Sides:
@@ -240,7 +262,7 @@ def outline(
     name leaves whose envelopes overlap where they stand.
     """
     read = _Read()
-    base = "" if under is None else under
+    base = "" if under is None else canonical(draft.tree(), under)
     made = _node_from(spec, base, 0 if under is None else len(locate(draft.tree(), base)), read)
     if room is not None:
         for path, sides in read.envelopes.items():
@@ -254,12 +276,8 @@ def outline(
         draft.root = made
         draft.forget_under("")
     else:
-        at = locate(draft.tree(), under)
-        if not at:
-            draft.root = made
-        else:
-            draft.root = _replaced(draft.tree(), at, made)
-        draft.forget_under(under)
+        draft.root = _replaced(draft.tree(), locate(draft.tree(), base), made)
+        draft.forget_under(base)
     draft.envelopes.update(read.envelopes)
     return _overlaps(draft)
 
@@ -267,7 +285,8 @@ def outline(
 def _replaced(root: Node, at: tuple[int, ...], made: Node) -> Node:
     if not at:
         return made
-    assert isinstance(root, MembersNode)
+    if not isinstance(root, MembersNode):
+        raise NodeConflict("the place goes on past a leaf")
     members = list(root.members)
     member = members[at[0]]
     members[at[0]] = Member(
@@ -373,11 +392,17 @@ def take(draft: Draft, path: str, made: Generated) -> str:
     """Put a generation of the leaf ``path`` into the draft; what became of it, in a sentence."""
     if not made.ok or not made.code:
         return f"failed: {made.error or 'no recipe was written'}"
+    path = canonical(draft.tree(), path)
     draft.root = rewritten(draft.tree(), path, made.code, dict(made.params))
+    return _held_to_envelope(draft, path, made.sides)
+
+
+def _held_to_envelope(draft: Draft, path: str, sides: Sides | None) -> str:
+    # The leaf at ``path`` as it was just built, measured against its envelope.
     draft.misses.pop(path, None)
     envelope = draft.envelopes.get(path)
-    if envelope is not None and made.sides is not None:
-        missed = misses(made.sides, envelope)
+    if envelope is not None and sides is not None:
+        missed = misses(sides, envelope)
         if missed is not None:
             draft.misses[path] = missed
             return f"misses its interface: {missed}"
@@ -401,7 +426,7 @@ def write_leaves(
     for leaf in leaves:
         if not isinstance(leaf, Mapping) or not isinstance(leaf.get("brief"), str):
             raise NodeRefused("each leaf is {path, brief}")
-        path = str(leaf.get("path", ""))
+        path = canonical(draft.tree(), str(leaf.get("path", "")))
         _leaf_at(draft, path)
         asked.append((path, leaf_brief(path, leaf["brief"], draft.envelopes.get(path))))
     if len({path for path, _ in asked}) != len(asked):
@@ -422,24 +447,26 @@ def recipe_of(draft: Draft, path: str) -> str:
 
 
 def place(draft: Draft, path: str, at: object) -> None:
-    draft.root = placed(draft.tree(), path, at=_pose(at))
+    draft.root = placed(draft.tree(), canonical(draft.tree(), path), at=_pose(at))
 
 
 def add_member(draft: Draft, path: str, name: object, at: object, envelope: object) -> None:
     """Add an unwritten leaf named ``name`` with ``envelope`` to the members node ``path`` names."""
     sides = _sides(envelope, "the envelope")
     draft.root = with_member(draft.tree(), path, Member(str(name), LeafNode(None, None), _pose(at)))
-    child = f"{path}/{name}" if path else str(name)
+    child = canonical(draft.root, f"{path}/{name}" if path else str(name))
     draft.envelopes[child] = sides
 
 
 def remove_member(draft: Draft, path: str) -> None:
+    path = canonical(draft.tree(), path)
     draft.root = without_member(draft.tree(), path)
     draft.forget_under(path)
 
 
 def set_step(draft: Draft, path: str, index: object, instruction: object, members: object) -> None:
     """Set the assembly step at ``index`` (from 1; one past the last adds one) of the node ``path`` names."""
+    path = canonical(draft.tree(), path)
     node = find(draft.tree(), path)
     if not isinstance(node, MembersNode):
         raise NodeConflict(f"{path or 'the root'} is a leaf: a step belongs to an assembly")
@@ -463,15 +490,36 @@ def set_step(draft: Draft, path: str, index: object, instruction: object, member
         steps[index - 1] = step
 
 
-def set_parameters(draft: Draft, path: str, params: object) -> None:
+def set_parameters(
+    draft: Draft,
+    path: str,
+    params: object,
+    measure: Callable[[str, Mapping[str, object]], Generated],
+) -> str:
+    """Build the leaf ``path`` names with ``params`` over its own; what became of it.
+
+    ``measure`` builds the leaf's recipe with the params it would then have and
+    gives its sides, so the leaf is held to its envelope as a written one is: a
+    miss stays until a build fits, and one that did fit is caught passing it.
+    A build that fails leaves the leaf as it was.
+    """
     if not isinstance(params, Mapping):
         raise NodeRefused("params map each parameter's name to its value")
-    draft.root = reparametrized(draft.tree(), path, params)
-    draft.misses.pop(path, None)
+    path = canonical(draft.tree(), path)
+    changed = reparametrized(draft.tree(), path, params)
+    leaf = find(changed, path)
+    if not isinstance(leaf, LeafNode) or leaf.recipe is None:
+        raise NodeConflict(f"{path} has no recipe to be built again from")
+    made = measure(leaf.recipe, dict(leaf.params))
+    if not made.ok:
+        return f"failed: {made.error or 'the leaf did not build'}"
+    draft.root = changed
+    return _held_to_envelope(draft, path, made.sides)
 
 
 def split_member(draft: Draft, path: str, seam: Mapping[str, object]) -> None:
     """Cut the leaf ``path`` names at a seam into two members, as :func:`cadless.node_tree.split` does."""
+    path = canonical(draft.tree(), path)
     draft.root = split(
         draft.tree(),
         path,

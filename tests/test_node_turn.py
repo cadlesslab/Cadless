@@ -11,6 +11,7 @@ from cadless.node_turn import (
     outline,
     outline_lines,
     remove_member,
+    set_parameters,
     set_step,
     write_leaves,
 )
@@ -203,3 +204,59 @@ def test_a_step_names_members_of_its_assembly():
         set_step(draft, "clamp", 2, "Fit the nut", ["nut"])
     with pytest.raises(NodeRefused, match="index is from 1 to 2"):
         set_step(draft, "clamp", 3, "Later", ["jaw"])
+
+
+def _measured(sides):
+    measured = []
+
+    def measure(recipe, params):
+        measured.append((recipe, dict(params)))
+        return Generated(True, recipe, params, sides)
+
+    return measured, measure
+
+
+def test_a_leaf_reparametrized_is_measured_again_and_a_miss_stays_until_it_fits():
+    draft = _drafted()
+    write_leaves(
+        draft,
+        [{"path": "plate", "brief": "a plate"}],
+        _writes(Generated(True, PLATE, {"w": 30.0}, (60.0, 20.0, 4.0)))[1],
+    )
+    measured, still_wide = _measured((45.0, 20.0, 4.0))
+
+    said = set_parameters(draft, "plate", {"w": 45.0}, still_wide)
+
+    assert measured == [(PLATE, {"w": 45.0})]
+    assert said.startswith("misses its interface: built past its envelope: X 45 mm")
+    assert "plate" in draft.misses
+    _measured_ok, fits = _measured((30.0, 20.0, 4.0))
+    assert set_parameters(draft, "plate", {"w": 30.0}, fits) == "written"
+    assert "plate" not in draft.misses
+
+
+def test_a_fitting_leaf_reparametrized_past_its_envelope_is_reported():
+    draft = _drafted()
+    write_leaves(
+        draft,
+        [{"path": "plate", "brief": "a plate"}],
+        _writes(Generated(True, PLATE, {"w": 30.0}, (30.0, 20.0, 4.0)))[1],
+    )
+
+    said = set_parameters(draft, "plate", {"w": 80.0}, _measured((80.0, 20.0, 4.0))[1])
+
+    assert said.startswith("misses its interface")
+    assert find(draft.root, "plate").params == {"w": 80.0}
+
+
+def test_a_leaf_named_by_its_place_is_known_by_its_one_path():
+    draft = _drafted()
+
+    said = write_leaves(
+        draft,
+        [{"path": "[1]/[0]", "brief": "a jaw"}],
+        _writes(Generated(True, PLATE, {"w": 30.0}, (30.0, 20.0, 4.0)))[1],
+    )
+
+    assert list(said) == ["clamp/jaw"]
+    assert "clamp/jaw" in draft.misses

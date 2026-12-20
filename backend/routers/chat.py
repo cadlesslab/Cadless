@@ -587,10 +587,10 @@ class _TurnNodes:
             return None
         return tree
 
-    def write(self, tree):
+    def write(self, tree, envelopes):
         held: dict = {}
         try:
-            version_id = self._bridge(self._written(tree, held), keeps_version=True)
+            version_id = self._bridge(self._written(tree, envelopes, held), keeps_version=True)
         except (NodeNotFound, NodeRefused, NodeConflict, ClosureRefused, BuildFailed) as refused:
             return {"ok": False, "error": str(refused)}, None
         changed = held.get("changed")
@@ -606,7 +606,7 @@ class _TurnNodes:
             changed.tree,
         )
 
-    async def _written(self, tree, held: dict) -> int:
+    async def _written(self, tree, envelopes, held: dict) -> int:
         project = await self._store.get_project(self._project_id)
         parent = (
             None
@@ -620,6 +620,7 @@ class _TurnNodes:
             parent=parent,
             prompt=self._prompt,
             built_as_assembly=self._assembly,
+            envelopes=envelopes,
         )
         held["changed"] = changed
         return changed.version.id

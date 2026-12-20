@@ -18,6 +18,7 @@ from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.node_tree import LeafNode, Member, MembersNode, leaf_places, rekeyed, to_closure
 from cadless.params import extract_params
+from cadless.scoped_store import ScopedStore
 from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import Store
 from tests.glb_bounds import glb_parts
@@ -1231,3 +1232,51 @@ def test_a_tree_is_built_for_a_new_version_only_of_a_project_its_asker_may_write
         )
         == "built"
     )
+
+
+@measures
+def test_a_tree_with_a_leaf_built_past_its_envelope_is_never_written(store, client):
+
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    scoped = ScopedStore(store, Principal("user-a"))
+    tree = MembersNode(None, (Member("jaw", LeafNode(None, _WIDE_JAW, {"w": 40.0})),))
+    before = _rows(store, "script_versions")
+
+    with pytest.raises(node_edits.BuildFailed, match="jaw: misses its interface"):
+        asyncio.run(
+            node_edits.write_tree(
+                scoped,
+                pid,
+                tree,
+                parent=None,
+                prompt="a jaw",
+                built_as_assembly=False,
+                envelopes={(0,): (4.0, 2.0, 6.0)},
+            )
+        )
+
+    assert _rows(store, "script_versions") == before
+
+
+@measures
+def test_a_miss_a_parameter_edit_leaves_too_large_writes_no_version(store, client, monkeypatch):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline(jaw=_WIDE_JAW)
+    provider = _node_turn(
+        monkeypatch,
+        pipeline,
+        ("outline", {"tree": _FIXTURE_PLATE}),
+        ("write_leaf", _WRITE_ALL),
+        ("set_parameters", {"path": "clamp/jaw", "params": {"w": 30.0}}),
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results][-1] == ("set_parameters", False)
+    assert all(r["version_id"] is None for r in results)
+    told = json.loads(provider.calls[3]["messages"][-1].content[0].content)
+    assert told["leaves"]["clamp/jaw"].startswith(
+        "misses its interface: built past its envelope: X 30"
+    )
+    assert client.get(f"/projects/{pid}", headers=A).json()["current_version_id"] is None

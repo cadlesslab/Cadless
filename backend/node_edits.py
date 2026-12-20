@@ -48,6 +48,7 @@ from cadless.node_tree import (
     with_member,
     without_member,
 )
+from cadless.node_turn import misses, path_at
 from cadless.params import apply_param_overrides
 from cadless.pipeline import judge_rebuilt
 from cadless.scoped_store import ScopedStore
@@ -163,6 +164,7 @@ async def write_tree(
     built_as_assembly: bool,
     was: Node | None = None,
     unchanged: bool = False,
+    envelopes: Mapping[tuple[int, ...], tuple[float, float, float]] | None = None,
 ) -> Changed:
     """Build ``made`` as a closure in mm and write it as a new version of ``project_id``.
 
@@ -224,9 +226,11 @@ async def write_tree(
             raise BuildFailed(
                 "a leaf was built but not kept, so the tree has no key: " + _keys(unstored)
             )
-        keyed = rekeyed(
-            made, {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
-        )
+        built = {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
+        missed = _past_envelopes(made, built, envelopes or {})
+        if missed:
+            raise BuildFailed("; ".join(missed))
+        keyed = rekeyed(made, built)
         if parent is None:
             code, parameters, from_tree = None, {}, True
         elif was is not None and same_tree(made, was):
@@ -267,6 +271,36 @@ async def write_tree(
         list(res.solids or []),
         assembly_findings(verdict),
     )
+
+
+def _past_envelopes(
+    made: Node,
+    built: Mapping[tuple[int, ...], str],
+    envelopes: Mapping[tuple[int, ...], tuple[float, float, float]],
+) -> list[str]:
+    """Each leaf whose stored solid is past the envelope given for its place, as a sentence.
+
+    Read from what the store measured of each built solid, so no tree is written
+    with a leaf that misses its interface, whatever was said of it before. A
+    solid whose measurement cannot be read is a miss: it cannot be shown to fit.
+    """
+    solids = SolidStore.for_settings()
+    found = []
+    for at, sides in envelopes.items():
+        key = built.get(at)
+        measured = None if key is None else solids.measured(key)
+        missed = (
+            "its size cannot be read"
+            if measured is None
+            else misses(tuple(measured.bbox), tuple(sides))  # type: ignore[arg-type]
+        )
+        if missed is not None:
+            found.append(f"{_place_name(made, at)}: misses its interface: {missed}")
+    return found
+
+
+def _place_name(root: Node, at: tuple[int, ...]) -> str:
+    return path_at(root, at) or "the root"
 
 
 def _keys(entries: list[dict]) -> str:

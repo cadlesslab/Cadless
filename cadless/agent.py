@@ -885,6 +885,18 @@ def _generated(res: GenerationResult) -> Generated:
     )
 
 
+def _measured_leaf(recipe: str, params: dict, context: ToolContext) -> Generated:
+    """``recipe`` built with ``params``, as a parameter edit builds a script, for its sides."""
+    out = _default_reparametrize(recipe, params, export_dir=_candidate_dir(context.export_dir, 0))
+    return Generated(
+        ok=bool(out.get("ok")),
+        code=recipe,
+        params=params,
+        sides=_three_lengths(out.get("bbox")),
+        error=out.get("error"),
+    )
+
+
 def _generate_leaves(asked: list[tuple[str, str]], context: ToolContext) -> list[Generated]:
     """One generation for each leaf ``asked`` names, run at once as forge runs its candidates.
 
@@ -2378,7 +2390,14 @@ class Agent:
             clearance = args.get("clearance", spec.clearance_mm if spec is not None else None)
             split_member(draft, path, {**args, "clearance": clearance})
         else:  # set_parameters with a path
-            set_leaf_parameters(draft, path, args.get("params"))
+            leaves = {
+                path: set_leaf_parameters(
+                    draft,
+                    path,
+                    args.get("params"),
+                    lambda recipe, params: _measured_leaf(recipe, params, context),
+                )
+            }
         if leaves is not None:
             payload["leaves"] = leaves
             failed = {p: said for p, said in leaves.items() if said != "written"}
@@ -2389,7 +2408,7 @@ class Agent:
         if unwritten:
             payload["unwritten"] = unwritten
         if draft.root is not before and draft.complete():
-            said, keyed = context.nodes.write(draft.tree())
+            said, keyed = context.nodes.write(draft.tree(), draft.envelopes_by_place())
             payload["written"] = said
             if keyed is None:
                 payload["ok"] = False
