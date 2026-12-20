@@ -48,6 +48,9 @@ __all__ = [
     "leaf_key",
     "location_pose",
     "part_key",
+    "REQUIREMENTS_ENTRY",
+    "requirements_digest",
+    "runtime_digest",
     "toolchain_identity",
     "typed_params",
 ]
@@ -93,7 +96,7 @@ def _cut(text: str) -> str:
 #: The version of the definitions this module implements, which the vector file
 #: beside it records too. A change to any canonical form or key ships as a new
 #: version with new vectors.
-DEFINITIONS_VERSION = 2
+DEFINITIONS_VERSION = 3
 
 
 # JSON numbers are IEEE 754 doubles: an integer past this magnitude cannot be
@@ -548,16 +551,22 @@ _NAMED_BINDINGS = (
 
 #: The engine files beside this module that run a recipe and bake its solid: the
 #: runtime and its allow-list, the code that writes the declared values into the
-#: recipe, the worker that starts the run, the child that bakes the result, the
-#: tree that places and scales a build's parts, and the code that decides which
-#: parts share a solid and what each is at no location, and encodes it. A leaf is
-#: keyed on their whole bytes rather than on chosen functions in them, so no change
-#: to them can slip past the key, a part's key included.
+#: recipe, what a build's child is started with, the child that bakes the result,
+#: the tree that places and scales a build's parts, and the code that decides
+#: which parts share a solid and what each is at no location, and encodes it. A
+#: leaf is keyed on their whole bytes rather than on chosen functions in them, so
+#: no change to them can slip past the key, a part's key included. The worker that
+#: starts the child is not among them: it runs no recipe, and what it hands the
+#: child -- the script, the environment, the command and a leaf's arguments -- is
+#: made in ``child_launch.py``, which is; the child refuses to run under any other
+#: interpreter settings than the ones that file sets. So a change to the worker's
+#: clocks, caps, messages or transport keeps every key, and so does a change to how
+#: it carries a solid the child left, which is not keyed at all.
 RUN_AND_BAKE_FILES = (
     "script_runtime.py",
     "api_subset.py",
     "params.py",
-    "worker.py",
+    "child_launch.py",
     "_worker_child.py",
     "assembly_tree.py",
     "exporters.py",
@@ -606,14 +615,17 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     Each kernel part names the installed distribution that provides the module and
     its version, read from package metadata without importing the kernel.
     ``runtime`` is the sha256 of the canonical JSON that maps each of
-    ``RUN_AND_BAKE_FILES`` to the sha256 of its bytes; ``helpers`` is the same over
+    ``RUN_AND_BAKE_FILES`` to the sha256 of its bytes, and
+    :data:`REQUIREMENTS_ENTRY` to :func:`requirements_digest`; ``helpers`` is the same over
     the files ``HELPER_SOURCES`` lists for ``helpers`` (the names ``helpers_called``
     returns), or ``-`` when there are none. No fonts ship for recipes, so ``fonts``
     is ``-`` and ``leaf_key`` refuses a recipe that draws text. The engine's version
-    number is left out: a change to the engine's code that can alter a shape changes
-    a hashed file, and a kernel upgrade a kernel part. The other packages build123d
-    builds with are pinned by an engine release but not hashed, so a release that
-    changes only them, or nothing that is hashed, keeps every key.
+    number is left out: a change to the code that builds a solid changes a hashed
+    file, and a kernel upgrade a kernel part. Code that only starts, holds or
+    carries a build (the worker, its clocks, caps and transport) is not hashed.
+    The other packages build123d builds with are, by their installed versions:
+    a release that changes one of them can change a solid, so it moves every
+    key, and one that changes nothing hashed keeps them all.
 
     Raises ``ItemKeyError`` when ``helpers`` is not a collection of names, for a
     helper ``HELPER_SOURCES`` does not list, a kernel module that no installed
@@ -637,7 +649,8 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     parts = _kernel_parts()
     parts.append(f"python={sys.version_info.major}.{sys.version_info.minor}")
     parts.append(f"platform={sys.platform}-{platform.machine()}")
-    parts.append(f"runtime={_files_digest(RUN_AND_BAKE_FILES)}")
+    runtime = {**_file_digests(RUN_AND_BAKE_FILES), REQUIREMENTS_ENTRY: requirements_digest()}
+    parts.append(f"runtime={runtime_digest(runtime)}")
     helper_files = {file for name in names for file in HELPER_SOURCES[name]}
     parts.append(f"helpers={_files_digest(helper_files) if helper_files else '-'}")
     parts.append("fonts=-")
@@ -693,9 +706,58 @@ def _check_installed_by(module: str, name: str) -> None:
         )
 
 
+#: The name the runtime part maps :func:`requirements_digest` under beside the
+#: run-and-bake files: no file of the package is named so.
+REQUIREMENTS_ENTRY = "build123d requirements"
+_REQUIREMENT_NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_FOR_AN_EXTRA = re.compile(r";.*\bextra\s*==")
+
+
+@functools.cache
+def requirements_digest() -> str:
+    """The sha256, as lowercase hex, of the canonical JSON mapping each distribution
+    build123d runs on -- its requirements, theirs in turn, and so on -- to the
+    version installed here, each by its normalised name.
+
+    Read from package metadata, nothing imported. An engine release pins these,
+    and a release that changes only one of them can change what a recipe builds,
+    so the runtime part holds them. A requirement only an extra asks for is left
+    out; one whose marker does not hold here is in where it is installed all the
+    same, which only ever keys more finely. One not installed is left out.
+    Read once a process, as the engine's own files are as it imports them.
+    """
+    found: dict[str, str] = {}
+    ahead = ["build123d"]
+    seen = {"build123d"}
+    while ahead:
+        try:
+            requires = metadata.distribution(ahead.pop()).requires or []
+        except metadata.PackageNotFoundError:
+            continue
+        for requirement in requires:
+            named = _REQUIREMENT_NAME.match(requirement)
+            if named is None or _FOR_AN_EXTRA.search(requirement):
+                continue
+            name = re.sub(r"[-_.]+", "-", named.group(1)).lower()
+            if name in seen:
+                continue
+            seen.add(name)
+            try:
+                found[name] = metadata.version(name)
+            except metadata.PackageNotFoundError:
+                continue
+            ahead.append(name)
+    return hashlib.sha256(jcs(found)).hexdigest()
+
+
 def _files_digest(names: Iterable[str]) -> str:
-    # The sha256 of the canonical JSON mapping each file name to its bytes' sha256,
-    # the files read in name order so a refusal names the same file every time.
+    # The sha256 of the canonical JSON mapping each file name to its bytes' sha256.
+    return runtime_digest(_file_digests(names))
+
+
+def _file_digests(names: Iterable[str]) -> dict[str, str]:
+    # Each file name mapped to its bytes' sha256, the files read in name order so
+    # a refusal names the same file every time.
     digests = {}
     for name in sorted(names):
         try:
@@ -703,7 +765,28 @@ def _files_digest(names: Iterable[str]) -> str:
         except OSError as error:
             raise ItemKeyError(f"cannot read {name} beside the item key module: {error}") from error
         digests[name] = hashlib.sha256(data).hexdigest()
-    return hashlib.sha256(jcs(digests)).hexdigest()
+    return digests
+
+
+@_refused_when_too_deep
+def runtime_digest(digests: Mapping[str, str]) -> str:
+    """The ``runtime`` (or ``helpers``) part of a toolchain, from each file's digest.
+
+    ``digests`` maps each file name to the sha256 of its bytes, as lowercase hex;
+    the part is the sha256, as lowercase hex, of its canonical JSON. So a reader
+    holding the files' digests, rather than the files, can check the part.
+
+    Raises ``ItemKeyError`` unless ``digests`` is a mapping from names to 64
+    lowercase hex digits, naming at least one file.
+    """
+    if not isinstance(digests, Mapping) or not digests:
+        raise ItemKeyError(f"digests map file names to sha256 digests, not {_shown(digests)}")
+    for name, digest in digests.items():
+        if not isinstance(name, str) or not (
+            isinstance(digest, str) and re.fullmatch(_DIGEST, digest)
+        ):
+            raise ItemKeyError(f"{_shown(name)} is not mapped to a sha256 digest: {_shown(digest)}")
+    return hashlib.sha256(jcs(dict(digests))).hexdigest()
 
 
 @_refused_when_too_deep

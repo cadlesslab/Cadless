@@ -47,7 +47,7 @@ def _key(document: dict) -> str:
 
 
 def _members(*members):
-    return {"definitions": 2, "kind": "members", "members": list(members)}
+    return {"definitions": 3, "kind": "members", "members": list(members)}
 
 
 def test_each_group_is_a_node_and_the_build_is_its_root():

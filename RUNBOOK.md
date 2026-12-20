@@ -194,10 +194,31 @@ From the release that holds a worker's toolchain to the API's own:
 - Build the API and the worker from the same engine release and constraints,
   on the same Python and platform, as the compose stack's two images are. The
   API keys a stored solid, and an imported step, only with the toolchain the
-  worker names where it is the API's own. A worker built from another tree is
-  not refused a build, but the store keeps no solid from it, a closure is
-  unavailable, and an import's steps are rebuilt unkeyed, each naming the parts
-  of the toolchain that differ.
+  worker names where it is the API's own, and only from a worker that names
+  the API's own engine release (its version and a digest of every module of
+  the package). A worker built from another tree is not refused a build, but
+  the store keeps no solid from it, a closure is unavailable, and an import's
+  steps are rebuilt unkeyed, each naming the parts of the toolchain that
+  differ, or that the worker runs another engine release.
+- A release that changes only the API is an engine release all the same: until
+  the worker is rebuilt from it, closures are unavailable and the store keeps
+  no solid. Ship a hotfix to both images.
+
+### Item key definitions 3
+From the release that carries item key definitions 3:
+
+- Every leaf and part key moves once, and so does every members key: the
+  toolchain's `runtime` part covers the file that says how a build's child is
+  started in place of the whole worker, and a members document names `3`.
+  Solids stored under the old keys are not found again and are built anew as
+  they are asked for. After it, a release that changes only the worker keeps
+  every key, and one that changes the installed version of any package
+  build123d runs on (numpy, scipy, sympy and the rest) moves them all.
+- So a release that fixes how the worker carries a leaf's solid once the child
+  has left it (reading it, sending it on, filing it under a leaf's number)
+  moves no key, and the store keeps the first solid written under each. Such a
+  release must say which entries the fault could have stored, and they are
+  retired before it is relied on.
 
 ### A stored solid carries its coarser meshes
 From backend 2.1.0:
