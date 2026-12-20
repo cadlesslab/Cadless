@@ -1280,3 +1280,21 @@ def test_a_miss_a_parameter_edit_leaves_too_large_writes_no_version(store, clien
         "misses its interface: built past its envelope: X 30"
     )
     assert client.get(f"/projects/{pid}", headers=A).json()["current_version_id"] is None
+
+
+@measures
+def test_a_lone_leaf_rewritten_by_a_node_tool_is_the_version_s_script(store, client, monkeypatch):
+    pid, vid = asyncio.run(
+        _planted(store, LeafNode(None, _PLATE, {"w": 30.0}), code=_PLATE, parameters={"w": 30.0})
+    )
+    pipeline = _LeafPipeline()
+    _node_turn(monkeypatch, pipeline, ("edit_leaf", {"path": "", "change": "make it a jaw"}))
+
+    events = _chat(client, pid, "make it a jaw")
+
+    [result] = [e for e in events if e["event"] == "tool_result"]
+    assert result["ok"], result
+    written = client.get(f"/versions/{result['version_id']}", headers=A).json()
+    # A later edit of the script, or of its params, builds what the tree holds.
+    assert "Pos(params['w'], 0, 0)" in written["code"]
+    assert written["from_tree"] is False

@@ -168,14 +168,13 @@ async def write_tree(
 ) -> Changed:
     """Build ``made`` as a closure in mm and write it as a new version of ``project_id``.
 
-    ``parent`` is the version it changes, ``was`` that version's tree, or both
-    ``None`` for a tree written afresh, as a chat turn's node tools write one.
-    Each leaf the store holds is read, not built; the build is held to the
-    assembly check where ``built_as_assembly`` asks for it; the tree is re-keyed
-    above its leaves and recorded with the version. A tree left as ``was`` keeps
-    the parent's script, params and mark; any other's script is the parent's
-    (marked, or a lone leaf's with its params written in) or, with no parent,
-    none, marked so it is changed only by node edits. Made current, except
+    ``parent`` is the version it changes (``None`` for a project with none yet)
+    and ``was`` that version's tree, where it records one. Each leaf the store
+    holds is read, not built; the build is held to the assembly check where
+    ``built_as_assembly`` asks for it, and to ``envelopes`` (each leaf's, by its
+    place); the tree is re-keyed above its leaves and recorded with the version.
+    A tree left as ``was`` keeps the parent's script, params and mark; any
+    other's script is as :func:`_script_of` writes it. Made current, except
     where ``unchanged`` and the parent was not current.
 
     Raises :class:`NodeNotFound` where this owner may not write the parent or
@@ -231,12 +230,10 @@ async def write_tree(
         if missed:
             raise BuildFailed("; ".join(missed))
         keyed = rekeyed(made, built)
-        if parent is None:
-            code, parameters, from_tree = None, {}, True
-        elif was is not None and same_tree(made, was):
+        if parent is not None and was is not None and same_tree(made, was):
             code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
-            code, parameters, from_tree = _script_of(parent, made)
+            code, parameters, from_tree = _script_of(parent, made, was)
         try:
             written = await store.add_version(
                 project_id,
@@ -324,24 +321,38 @@ def _failed(res) -> BuildFailed:
     return BuildFailed("the build failed" + (" at the leaves " + _keys(failed) if failed else ""))
 
 
-def _script_of(version: ScriptVersion, made: Node) -> tuple[str | None, dict, bool]:
-    """The script, parameters and mark of the version a change of ``version``'s tree to ``made`` writes.
+def _script_of(
+    version: ScriptVersion | None, made: Node, was: Node | None
+) -> tuple[str | None, dict, bool]:
+    """The script, parameters and mark of the version that writes ``made`` over ``version``.
 
     A tree that is one leaf with a recipe of its own is that recipe with its
-    params, so its script is the version's with those params written over its
-    own, and it is not marked. Any other keeps the version's script, which then
-    does not hold the change, and is marked so it is changed only by node
-    edits.
+    params, so its script holds it unmarked: the version's script with those
+    params written over its own where the recipe is the one ``was`` held, and
+    otherwise the leaf's own recipe, rewritten since, with its params. Any other
+    tree keeps the version's script (none, without a version), which then does
+    not hold the change, and is marked so it is changed only by node edits.
     """
-    if isinstance(made, LeafNode) and made.part is None and version.code and not version.from_tree:
+    if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
+        kept = (
+            version is not None
+            and version.code
+            and not version.from_tree
+            and isinstance(was, LeafNode)
+            and was.recipe == made.recipe
+        )
+        base = version.code if kept else made.recipe
         try:
-            code = apply_param_overrides(version.code, dict(made.params))
+            code = apply_param_overrides(base, dict(made.params))
         except ValueError:
             # A literal that cannot take these params as written: the script is
             # kept as it is, and marked, as any other tree's is.
             code = None
         if code is not None:
-            return code, {**version.parameters, **made.params}, False
+            held = {**version.parameters} if kept and version is not None else {}
+            return code, {**held, **made.params}, False
+    if version is None:
+        return None, {}, True
     # TECH-DEBT: the script is the parent's until the tree is flattened back
     # into one / writing a version's script from its tree resolves it.
     return version.code, version.parameters, True

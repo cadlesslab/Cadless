@@ -613,11 +613,18 @@ class _TurnNodes:
             if project is None or project.current_version_id is None
             else await self._store.get_version(project.current_version_id)
         )
+        was = None
+        if parent is not None:
+            try:
+                _version, was = await node_edits.read_tree(self._store, parent.id)
+            except (NodeNotFound, NodeConflict):
+                was = None
         changed = await node_edits.write_tree(
             self._store,
             self._project_id,
             tree,
             parent=parent,
+            was=was,
             prompt=self._prompt,
             built_as_assembly=self._assembly,
             envelopes=envelopes,
