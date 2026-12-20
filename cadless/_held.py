@@ -7,6 +7,15 @@ then stops every process it started. Made a child subreaper first, through
 double fork -- is reparented here rather than to the system's init, and is
 still among this process's descendants once the child has ended.
 
+Where the caller names them in the environment, it sets the child's limits
+before starting it (:func:`apply_limits`), here rather than in the caller, which
+may run several builds from as many threads and so cannot safely run code
+between its fork and the child's start; it hands the child the descriptors the
+caller names; and on the socket the caller names it says, under its own
+credentials, which process the child is and when it has ended, so the caller
+can tell what the child itself sent there from what anything else did. All
+three are taken out of the environment before the child starts.
+
 It ends as its child ended: with the child's code, or on the signal the child
 ended on. Three codes are its own: :data:`RAN_OUT` where the clock ran out, the
 code ``timeout(1)`` gives; :data:`SHORT` where what the build started could not
@@ -30,13 +39,25 @@ raised, which end this with :data:`SHORT` while they run on.
 
 from __future__ import annotations
 
+import os
 import resource
 import signal
+import socket
 import subprocess
 import sys
 from typing import NoReturn
 
 from cadless import reaper
+
+#: Where the caller names the child's limits: its CPU seconds, and the largest
+#: file it may write, or nothing for none, as ``<cpu>,<file>``.
+LIMITS = "CADLESS_HELD_LIMITS"
+
+#: Where the caller names the descriptors handed on to the child, comma-separated.
+PASSED = "CADLESS_HELD_FDS"
+
+#: Where the caller names the socket this says the child's process, and its end, on.
+REPORT = "CADLESS_HELD_REPORT"
 
 #: The code this ends with where the child's clock ran out.
 RAN_OUT = 124
@@ -46,6 +67,66 @@ SHORT = 125
 
 #: The code this ends with where nothing could be held or started, so nothing ran.
 UNHELD = 126
+
+
+def apply_limits(cpu_secs: int, file_bytes: int | None = None) -> None:
+    """Cap this process's CPU seconds, and the size of any one file it writes, for
+    it and every process it starts.
+
+    ``file_bytes`` is set as the hard limit too, so the child can lower it but
+    never raise it. Python ignores the signal a write past it sends, so the
+    write fails instead, and the child with it.
+
+    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more.
+    Past the soft limit the kernel sends SIGXCPU, which ends the child, so
+    running out of CPU time ends it on a signal of its own rather than on the
+    SIGKILL the hard limit sends: that is also how a container's memory limit
+    ends a process, and the two are then told apart. The child is given
+    SIGXCPU's default action, unblocked, whatever it inherited from the process
+    that started it. That default is to dump core, where SIGKILL's is not, and a
+    core holds the process's environment, so no core is written at all.
+
+    SIGXFSZ, which a write past ``file_bytes`` sends, is given the same. A
+    native program such as the slicer then ends on it, which is how a caller tells its
+    cap from a refusal; inheriting it blocked, the program would see the write
+    fail and exit as if it had refused its input. Python still ignores it.
+    """
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU, signal.SIGXFSZ})
+    if file_bytes is not None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
+
+
+def _taken() -> tuple[tuple[int, int | None] | None, tuple[int, ...], int | None]:
+    """The limits, the descriptors to hand on and the socket to report on the caller
+    named, each taken out of the environment, so the child is started without them."""
+    limits = os.environ.pop(LIMITS, None)
+    passed = os.environ.pop(PASSED, "")
+    report = os.environ.pop(REPORT, None)
+    cpu, _, file_bytes = limits.partition(",") if limits is not None else ("", "", "")
+    return (
+        (int(cpu), int(file_bytes) if file_bytes else None) if limits is not None else None,
+        tuple(int(fd) for fd in passed.split(",") if fd),
+        int(report) if report is not None else None,
+    )
+
+
+def _say(report: int | None, said: bytes) -> None:
+    """Say ``said`` on the socket ``report``, sent with this process's credentials.
+
+    Never waited on: a socket something else filled fails the child's report,
+    which the caller then finds missing, rather than holding the build.
+    """
+    if report is None:
+        return
+    with socket.socket(fileno=os.dup(report)) as sock:
+        try:
+            sock.send(said, socket.MSG_DONTWAIT)
+        except OSError as unsaid:
+            print(f"the holder could not report on its child: {unsaid}", file=sys.stderr)
 
 
 def _left_to_the_build(number, frame) -> None:
@@ -61,11 +142,15 @@ def main(argv: list[str]) -> int:
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, _left_to_the_build)
     try:
+        limits, passed, report = _taken()
         reaper.take_charge()
-        child = subprocess.Popen(program)
-    except OSError as refused:
+        if limits is not None:
+            apply_limits(*limits)
+        child = subprocess.Popen(program, pass_fds=passed)
+    except (OSError, ValueError) as refused:
         print(f"a build could not be held or started: {refused}", file=sys.stderr)
         return UNHELD
+    _say(report, b"child %d" % child.pid)
     try:
         status = child.wait(timeout=clock)
         ran_out = False
@@ -73,6 +158,10 @@ def main(argv: list[str]) -> int:
         child.kill()
         status = child.wait()
         ran_out = True
+    # Said at once, before anything here can be slow: the child's process
+    # number is free again from here, so whatever comes from it after this
+    # is not the child.
+    _say(report, b"ended")
     # The stop holds a descriptor for each process it kills, and the build
     # decides how many there are: raised only now, so the child ran under the
     # limit it was given. Not raised, the stop is still made, under the lower one.

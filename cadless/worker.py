@@ -7,6 +7,7 @@ boundary at the process level; the container adds network/FS isolation.
 
 from __future__ import annotations
 
+import array
 import base64
 import http.client
 import json
@@ -14,8 +15,10 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,12 +26,22 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from cadless import _held, reaper
-from cadless._worker_child import MEASURE, RUN_BYTES, SENTINEL, _processors
+from cadless._worker_child import (
+    LEAF_MEMORY,
+    LEAF_SOLID,
+    MEASURE,
+    RUN_BYTES,
+    SEALED,
+    SENTINEL,
+    _processors,
+)
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
@@ -352,25 +365,8 @@ def _cpu_secs(wall: float) -> int:
 
 
 def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
-    """preexec_fn: cap CPU seconds in the child (POSIX), and the size of any one file it writes.
-
-    ``file_bytes`` is set as the hard limit too, so the child can lower it but
-    never raise it. Python ignores the signal a write past it sends, so the
-    write fails instead, and the child with it.
-
-    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more.
-    Past the soft limit the kernel sends SIGXCPU, which ends the child, so
-    running out of CPU time ends it on a signal of its own rather than on the
-    SIGKILL the hard limit sends: that is also how a container's memory limit
-    ends a process, and the two are then told apart. The child is given
-    SIGXCPU's default action, unblocked, whatever it inherited from the process
-    that started it. That default is to dump core, where SIGKILL's is not, and a
-    core holds the process's environment, so no core is written at all.
-
-    SIGXFSZ, which a write past ``file_bytes`` sends, is given the same. A
-    native program such as the slicer then ends on it, which is how a caller tells its
-    cap from a refusal; inheriting it blocked, the program would see the write
-    fail and exit as if it had refused its input. Python still ignores it.
+    """preexec_fn: :func:`cadless._held.apply_limits` in the child, for a child run
+    with no holder to set them (off Linux, and by the tests of the limits).
 
     Note: we deliberately do NOT set RLIMIT_AS. OCCT reserves a very large
     virtual address space, so an AS cap makes it thrash rather than fail cleanly.
@@ -380,15 +376,7 @@ def _limit_resources(cpu_secs: int, file_bytes: int | None = None):
     """
 
     def _apply():
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        signal.signal(signal.SIGXCPU, signal.SIG_DFL)
-        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU, signal.SIGXFSZ})
-        if file_bytes is not None:
-            resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
+        _held.apply_limits(cpu_secs, file_bytes)
 
     return _apply
 
@@ -452,13 +440,16 @@ _KEPT_PYTHON_SETTINGS = frozenset(
 )
 
 
-def _child_environment(run_bytes: int | None = None) -> dict[str, str]:
+def _child_environment(
+    run_bytes: int | None = None, leaf_memory: int | None = None
+) -> dict[str, str]:
     """The environment a build's child runs in: this process's, less the settings
     that could change what a script does, with the string hash seed fixed at 0 and
     UTF-8 mode on, so the child reads the script and writes its report in UTF-8,
     as this process writes and reads them, whatever the locale. ``run_bytes`` is
-    the most the child's files may hold in all, named to it here rather than in
-    an argument, whose places the child's modes read by position."""
+    the most the child's files may hold in all, and ``leaf_memory`` the data a
+    closure's leaf may hold past its kernel, each named to it here rather than in an
+    argument, whose places the child's modes read by position."""
     env = {
         name: value
         for name, value in os.environ.items()
@@ -471,9 +462,12 @@ def _child_environment(run_bytes: int | None = None) -> dict[str, str]:
     # module for every later import of it. What the child imports is already
     # cached, or is compiled again.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.pop(RUN_BYTES, None)
+    for named in (RUN_BYTES, LEAF_MEMORY, LEAF_SOLID, _held.LIMITS, _held.PASSED, _held.REPORT):
+        env.pop(named, None)
     if run_bytes is not None:
         env[RUN_BYTES] = str(run_bytes)
+    if leaf_memory is not None:
+        env[LEAF_MEMORY] = str(leaf_memory)
     return env
 
 
@@ -915,10 +909,16 @@ def build_items_locally(
     it.
 
     Each recipe is gated by the closed-recipe rules here, whoever sent it, then
-    built as a script is, in a child of its own, one at a time, on what is left
-    of the one clock ``config`` gives the whole build; ``settle`` is called after
-    each child, to stop whatever it left running before its solid is read or the
-    next starts. A leaf has to leave exactly one solid, and the leaves built no
+    built as a script is, in a child of its own, as many side by side as the
+    worker has slots for (:func:`_leaf_plan`), each handed over as a slot comes
+    free; each child is on what is left, as its turn comes, of the one clock
+    ``config`` gives the whole build, holds itself to
+    ``worker_leaf_memory_bytes`` past its loaded kernel whether it is built
+    alone or beside others, and is held apart from the others (:func:`_build_leaf`).
+    ``settle`` stops everything the build started, so it is called only once no
+    leaf's child is running: after each where one runs at a time, before its
+    solid is read or the next starts. A leaf has to
+    leave exactly one solid, and the leaves built no
     more bytes than a measurement may send beside the stored solids sent with
     them. When every leaf is had, the parts are put
     together in a child that runs no code, as a measurement's are, at scale 1:
@@ -926,9 +926,11 @@ def build_items_locally(
     ``export_dir`` under :func:`~cadless.artifact_kinds.leaf_file`, for the api
     to store.
 
-    A leaf that is not built fails only itself: the others are still built and
-    written, nothing is put together, and the result names each leaf with what
-    became of it in ``solids``.
+    A leaf that is not built -- refused, failed, killed, past its clock or its
+    memory -- fails only itself: the others are still built and written,
+    nothing is put together, and the result names each leaf with what became
+    of it in ``solids``. Leaves the clock ran out before are named as not
+    reached.
 
     Raises ``RuntimeError`` where ``config`` names a worker: like a measurement,
     a closure is only ever built on one.
@@ -942,39 +944,67 @@ def build_items_locally(
     deadline = time.monotonic() + config.exec_timeout_secs
     # What the leaves built may add to the kit: what a measurement may send,
     # less the stored solids sent with them, base64 being a third larger.
-    room = config.worker_measure_max_bytes - sum(
-        len(solid["brep"]) * 3 // 4 for solid in build["solids"] if solid.get("recipe") is None
+    room = _Room(
+        config.worker_measure_max_bytes
+        - sum(
+            len(solid["brep"]) * 3 // 4 for solid in build["solids"] if solid.get("recipe") is None
+        )
     )
+    children = _Children(settle)
+    to_build = [n for n, solid in enumerate(build["solids"]) if solid.get("recipe") is not None]
+    slots = _leaf_plan(config, len(to_build))
+
+    def leaf(solid: dict) -> tuple[bytes | str, bool]:
+        return _build_leaf(
+            solid["recipe"],
+            solid["params"],
+            deadline=deadline,
+            room=room,
+            children=children,
+            config=config,
+            budget=config.worker_leaf_memory_bytes,
+        )
+
+    made: dict[int, tuple[bytes | str, bool]] = {}
+    if to_build:
+        # Each leaf handed over only as a slot comes free: one that raises then
+        # stops the closure with only the leaves already running left to end.
+        waiting = iter(to_build)
+        with ThreadPoolExecutor(max_workers=min(slots, len(to_build))) as pool:
+            running: dict[Future, int] = {}
+
+            def hand_over() -> None:
+                n = next(waiting, None)
+                if n is not None:
+                    running[pool.submit(leaf, build["solids"][n])] = n
+
+            for _ in range(min(slots, len(to_build))):
+                hand_over()
+            while running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    made[running.pop(future)] = future.result()
+                    hand_over()
     sent, reported, built, ran_out = [], [], {}, False
     named: dict[frozenset[str], str] = {}
     for n, solid in enumerate(build["solids"]):
-        if solid.get("recipe") is None:
+        if n not in made:
             sent.append(solid["brep"])
             reported.append({"key": solid["key"], "hit": True, "error": None, "toolchain": None})
             continue
-        left = deadline - time.monotonic()
-        if left <= 0:
-            made, ran_out = "the build's clock ran out before this leaf was reached", True
-        else:
-            made, timed_out = _build_leaf(
-                solid["recipe"],
-                solid["params"],
-                wall=left,
-                room=room,
-                settle=settle,
-                config=config,
-            )
-            ran_out = ran_out or timed_out
-        if isinstance(made, bytes):
-            room -= len(made)
-            built[n] = made
-            sent.append(base64.b64encode(made).decode("ascii"))
+        made_of, timed_out = made[n]
+        ran_out = ran_out or timed_out
+        if isinstance(made_of, bytes):
+            built[n] = made_of
+            sent.append(base64.b64encode(made_of).decode("ascii"))
         reported.append(
             {
                 "key": solid["key"],
                 "hit": False,
-                "error": None if isinstance(made, bytes) else made[:_SAID_OF_A_LEAF],
-                "toolchain": built_on(solid["recipe"], named) if isinstance(made, bytes) else None,
+                "error": None if isinstance(made_of, bytes) else made_of[:_SAID_OF_A_LEAF],
+                "toolchain": built_on(solid["recipe"], named)
+                if isinstance(made_of, bytes)
+                else None,
             }
         )
     failed = [entry for entry in reported if entry["error"] is not None]
@@ -1033,27 +1063,381 @@ def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]
 #: its file, never read, costs no mesh.
 _LEAF_KIND = ("step",)
 
+#: How a leaf's child starts, before its own module is loaded: the interpreter
+#: and the little this runs load first, so for the moment that takes another
+#: process of its user can still open what it holds -- read its sealed recipe,
+#: hold its pipes so it runs out of time, write on its stderr -- though not
+#: change its recipe, its solid or the result it reports. It first asks the
+#: OOM killer to end it before a process that asks less, which helps where a
+#: leaf is not hostile: one can ask otherwise again, so it is no guarantee. It
+#: has to be asked first: once undumpable, the process cannot ask it.
+_UNREACHABLE = (
+    "import ctypes\n"
+    "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
+    "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+)
+_LEAF_START = (
+    _UNREACHABLE
+    + "import runpy\nrunpy.run_module('cadless._worker_child', run_name='__main__', alter_sys=True)\n"
+)
+
+
+#: The memory a leaf's slot keeps beside the leaf's own budget: its holder's process.
+_HOLDER_BYTES = 64 * 1024 * 1024
+#: The data a leaf's kernel holds once loaded, before its budget: a part of its
+#: own, and a part for each thread of its pool, one a processor. Set above what
+#: the kernel was seen to hold, so a slot is never counted short of it.
+_KERNEL_BYTES = 352 * 1024 * 1024
+_KERNEL_BYTES_PER_PROCESSOR = 12 * 1024 * 1024
+#: The files a leaf holds at once outside its data limit, each up to the largest
+#: a build may write: the file its build exports, and the solid it sends.
+_LEAF_FILES = 2
+
+#: Where the kernel says whether a process may trace another of its user that is
+#: not its descendant: 0, or no such file, where it may.
+_PTRACE_SCOPE = "/proc/sys/kernel/yama/ptrace_scope"
+
+
+def _leaf_plan(
+    config: Settings,
+    wanted: int,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+    ptrace_scope: str = _PTRACE_SCOPE,
+    meminfo: str = "/proc/meminfo",
+) -> int:
+    """How many of the ``wanted`` leaves of a closure the worker builds side by side.
+
+    Read from this process's own cgroup, version 2's files; a cgroup of
+    version 1 names none of them, and is read as one whose memory cannot be.
+    As many as the processors it is given, as many as its cap on processes
+    holds of a leaf's (a thread on each processor and a few more), and as many
+    as its memory has room for past what it holds already: each slot a leaf's
+    kernel, its ``worker_leaf_memory_bytes`` past it, the files it holds at
+    once (:data:`_LEAF_FILES`), each up to the largest a build may write -- a
+    worker's temporary files are as a rule held in memory -- and its holder.
+    The room is the least any cgroup it is in has left under its memory cap,
+    its own or one above it, or where none has a cap, the memory the host has
+    available. Where neither can be read, one at a time. At least one.
+
+    How many share the worker never changes what one is built with: each
+    holds itself to the same budget past the same kernel, alone or not, so a
+    recipe that asks for more memory than it has builds the same solid under
+    its key either way. Its kernel's pool is a thread a processor, as alone,
+    and its slot is counted so.
+
+    One at a time where :mod:`cadless._held` does not hold each child, since
+    only the settle after each then stops what a leaf left running; and where
+    the kernel lets a process trace another of its user that is not its
+    descendant, since a leaf is reachable so between its start and its making
+    itself undumpable, and one leaf could then take another over.
+    """
+    if not _HOLDS:
+        return 1
+    where = _own_cgroup(root, own)
+    processors = _processors(os.path.join(where, "cpu.max"))
+    slots = min(processors, wanted)
+    pids = _cgroup_value(os.path.join(where, "pids.max"))
+    if isinstance(pids, int):
+        held = _cgroup_value(os.path.join(where, "pids.current"))
+        free = pids - (held if isinstance(held, int) else 0)
+        slots = min(slots, free // (processors + 3))
+    if _traceable(ptrace_scope):
+        return 1
+    room = _memory_room(where, root)
+    if room == "max":
+        room = _available(meminfo)
+    if not isinstance(room, int):
+        return 1  # memory that cannot be told is not taken to be there
+    slot = (
+        _KERNEL_BYTES
+        + _KERNEL_BYTES_PER_PROCESSOR * processors
+        + config.worker_leaf_memory_bytes
+        + _LEAF_FILES * config.worker_file_max_bytes
+        + _HOLDER_BYTES
+    )
+    return max(1, min(slots, room // slot))
+
+
+def _memory_room(where: str, root: str) -> int | str | None:
+    """The least room left under a memory cap of the cgroup ``where`` and each above
+    it up to ``root``: a pod's cap holds a container's too. ``"max"`` where none
+    of them has a cap; ``None`` where its own names none that reads, as a cgroup
+    of version 1 does."""
+    room: int | str | None = "max"
+    at = where
+    while True:
+        cap = _cgroup_value(os.path.join(at, "memory.max"))
+        if at == where and cap is None:
+            return None
+        if isinstance(cap, int):
+            used = _cgroup_value(os.path.join(at, "memory.current"))
+            left = cap - (used if isinstance(used, int) else 0)
+            room = left if not isinstance(room, int) else min(room, left)
+        above = os.path.dirname(at)
+        if os.path.normpath(at) == os.path.normpath(root) or above == at:
+            return room
+        at = above
+
+
+def _available(meminfo: str) -> int | None:
+    """The memory the host has available for new work, or ``None`` where it does not say."""
+    try:
+        with open(meminfo, encoding="ascii") as fh:
+            return next(
+                int(line.split()[1]) * 1024 for line in fh if line.startswith("MemAvailable:")
+            )
+    except (OSError, StopIteration, ValueError, IndexError, UnicodeDecodeError):
+        return None
+
+
+def _own_cgroup(root: str, own: str) -> str:
+    """The directory of this process's own cgroup under ``root``, or ``root`` where
+    ``own`` names none, as inside a container that sees only its own."""
+    try:
+        with open(own, encoding="ascii") as fh:
+            path = next(line[3:].strip() for line in fh if line.startswith("0::"))
+    except (OSError, StopIteration, UnicodeDecodeError):
+        return root
+    where = os.path.join(root, path.lstrip("/"))
+    return where if os.path.isdir(where) else root
+
+
+def _cgroup_value(path: str) -> int | str | None:
+    """What a cgroup file names: a number, ``"max"`` for none, or ``None`` where it
+    cannot be read or names neither."""
+    try:
+        with open(path, encoding="ascii") as fh:
+            text = fh.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if text == "max":
+        return text
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _traceable(ptrace_scope: str) -> bool:
+    """Whether a process may trace another of its user that is not its descendant."""
+    try:
+        with open(ptrace_scope, encoding="ascii") as fh:
+            return int(fh.read().strip()) < 1
+    except (OSError, ValueError, UnicodeDecodeError):
+        return True
+
+
+class _Room:
+    """The bytes the leaves built may still add to a closure, taken by one leaf at a time."""
+
+    def __init__(self, left: int) -> None:
+        self.left = left
+        self.lock = threading.Lock()
+
+
+class _Children:
+    """The leaves' children running at once, and the build's settle once none is.
+
+    The settle stops everything the build started, so run while a leaf's child
+    is, it would end that child too. It is made with the count held, so no
+    child starts while it runs.
+    """
+
+    def __init__(self, settle: Callable[[], None] | None) -> None:
+        self._settle = settle
+        self._lock = threading.Lock()
+        self._running = 0
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        with self._lock:
+            self._running += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+                if self._running == 0 and self._settle is not None:
+                    self._settle()
+
+
+#: How many descriptors one message on a leaf's socket is read with at most.
+_MOST_PASSED = 4
+
+#: The most of one message on a leaf's socket read: more than a socket's send
+#: buffer lets one message hold, so a result is read whole or not sent at all.
+_SAID_MOST = 512 * 1024
+
+
+class _LeafChannel:
+    """A leaf's recipe and its solid, carried by nothing another process can name.
+
+    The recipe is a memory file, sealed before the child starts, so no process
+    can change it; the child reads it through its own descriptor. The solid
+    comes back on a socket, in a memory file the child sealed once undumpable.
+    Every message there carries the credentials of the process that sent it,
+    which no process can forge: the holder, the one process this one started,
+    says which process the child is and when it ended, and only a solid the
+    child sent between the two is taken. Another process can still send on
+    the socket, having opened it through the child or its holder before either
+    was undumpable, but nothing it sends is taken.
+    """
+
+    def __init__(self, code: str) -> None:
+        import fcntl  # noqa: PLC0415 - POSIX, and only where a holder runs the child
+
+        self.code = os.memfd_create("leaf-recipe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            view = memoryview(code.encode("utf-8"))
+            while view:
+                view = view[os.write(self.code, view) :]
+            fcntl.fcntl(self.code, fcntl.F_ADD_SEALS, SEALED | fcntl.F_SEAL_SEAL)
+            self.ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except BaseException:
+            os.close(self.code)
+            raise
+        try:
+            self.ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        except BaseException:
+            os.close(self.code)
+            self.ours.close()
+            self._theirs.close()
+            raise
+        self.holder: int | None = None
+        self._read, self._solid, self._result = False, None, None
+
+    @property
+    def recipe(self) -> str:
+        """Where the child reads its recipe: its own descriptor of the sealed file."""
+        return f"/dev/fd/{self.code}"
+
+    def passed(self) -> tuple[int, int]:
+        return self.code, self._theirs.fileno()
+
+    def environment(self) -> dict[str, str]:
+        theirs = str(self._theirs.fileno())
+        return {
+            _held.PASSED: ",".join(map(str, self.passed())),
+            _held.REPORT: theirs,
+            LEAF_SOLID: theirs,
+        }
+
+    def started(self, holder: int) -> None:
+        """The holder is ``holder``; the child's end of the socket is now the child's alone."""
+        self.holder = holder
+        self._theirs.close()
+
+    def read(self) -> None:
+        """Take what the child sent: its result and its solid, each the first it sent
+        between the holder naming it and the holder saying it ended. Read once,
+        after the child's run; everything else sent is dropped."""
+        if self._read:
+            return
+        self._read = True
+        child, ended = None, False
+        # Room for a message's descriptors and the credentials of its sender.
+        ancillary_room = socket.CMSG_SPACE(4 * _MOST_PASSED) + socket.CMSG_SPACE(12)
+        while True:
+            try:
+                said, ancillary, flags, _ = self.ours.recvmsg(
+                    _SAID_MOST, ancillary_room, socket.MSG_DONTWAIT
+                )
+            except (BlockingIOError, InterruptedError):
+                break
+            if not said and not ancillary:
+                break  # every end but this one closed
+            sender, passed = None, []
+            for level, kind, data in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    passed.extend(array.array("i", data[: len(data) - len(data) % 4]))
+                elif level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS:
+                    sender = struct.unpack("3i", data[:12])[0]
+            if sender is not None and sender == self.holder:
+                if said.startswith(b"child ") and child is None:
+                    child = int(said[6:]) if said[6:].isdigit() else None
+                elif said == b"ended":
+                    ended = True
+            keep = None
+            from_the_child = sender is not None and sender == child and not ended
+            if from_the_child and not flags & socket.MSG_TRUNC:
+                if said == b"solid" and len(passed) == 1 and self._solid is None:
+                    keep = self._solid = passed[0]
+                elif said.startswith(b"result ") and self._result is None:
+                    self._result = said[len(b"result ") :].decode("utf-8", "replace")
+            for fd in passed:
+                if fd != keep:
+                    os.close(fd)
+
+    def solid(self) -> int | None:
+        """The memory file holding the solid the child sent, or ``None`` where it sent
+        none; the caller closes it."""
+        self.read()
+        held, self._solid = self._solid, None
+        return held
+
+    def result(self) -> dict | None:
+        """The result the child sent, or ``None`` where it sent none that reads."""
+        self.read()
+        return None if self._result is None else _parse_payload(f"{SENTINEL} {self._result}")
+
+    def close(self) -> None:
+        os.close(self.code)
+        if self._solid is not None:
+            os.close(self._solid)
+        self.ours.close()
+        self._theirs.close()
+
+
+def _read_sealed(held: int, most: int) -> bytes:
+    """The bytes of the sealed memory file ``held``, at most ``most`` of them.
+
+    Raises ``OSError`` where it is not sealed against every change, or holds more.
+    """
+    import fcntl  # noqa: PLC0415 - POSIX, and only where a holder runs the child
+
+    if fcntl.fcntl(held, fcntl.F_GET_SEALS) & SEALED != SEALED:
+        raise OSError("the solid sent was not sealed")
+    size = os.fstat(held).st_size
+    if size > most:
+        raise OSError(
+            f"the solid is {size} bytes, past the {max(most, 0)} the closure has room for"
+        )
+    data = os.pread(held, size, 0)
+    if len(data) != size:
+        raise OSError("the solid sent could not be read whole")
+    return data
+
 
 def _build_leaf(
     recipe: str,
     params: dict,
     *,
-    wall: float,
-    room: int,
-    settle: Callable[[], None] | None = None,
+    deadline: float,
+    room: _Room,
+    children: _Children,
     config: Settings | None = None,
+    budget: int | None = None,
 ) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
 
     Its params written into its literal, then gated by the closed-recipe rules
     as the child will run it -- a param is text the recipe writes too -- run as
-    a script is in a child of its own on the clock ``wall``, into a directory of
-    its own that goes with it. The solid is the one the child leaves for the
-    store: the part as the recipe placed it, unscaled, and only where the recipe
-    left exactly one and it fit the caps on a build's files. It is read as a
-    build's files are taken -- without
-    following a link, a plain file within ``room`` bytes -- and only once
-    ``settle`` has stopped whatever the child left running, which could
+    a script is in a child of its own on what is left of the clock ending at
+    ``deadline`` once its turn among the leaves' children comes, held to
+    ``budget`` bytes of data past its loaded kernel, into a directory of its own that goes with it. The solid
+    is the one the child leaves for the store: the part as the recipe placed
+    it, unscaled, and only where the recipe left exactly one and it fit the
+    caps on a build's files, within the bytes left in ``room``, which it then
+    takes.
+
+    Where :mod:`cadless._held` holds the child, the recipe and the solid travel
+    by :class:`_LeafChannel`, by nothing another leaf's child could name, so
+    leaves built side by side cannot change what each other is built from or
+    leaves. Elsewhere, where leaves are built one at a time, the recipe is a
+    file and the solid one the child leaves, read as a build's files are taken
+    -- without following a link, a plain file -- and only once the settle
+    ``children`` makes has stopped whatever the child left running, which could
     otherwise change it as it is read.
     """
     from cadless.params import apply_param_overrides  # noqa: PLC0415 - only a closure needs it
@@ -1066,43 +1450,90 @@ def _build_leaf(
     gated = validate_recipe(code)
     if not gated:
         return f"the recipe is refused: {'; '.join(gated.reasons)}", False
-    with tempfile.TemporaryDirectory() as tmp:
-        code_file, out = os.path.join(tmp, "model.py"), os.path.join(tmp, "out")
-        with open(code_file, "w", encoding="utf-8") as fh:
-            fh.write(code)
-        os.mkdir(out)
+    tmp = tempfile.mkdtemp(prefix="leaf-")
+    try:
+        made = _built(code, tmp, deadline, room, children, config, budget)
+    finally:
         try:
+            shutil.rmtree(tmp)
+        except OSError as left:
+            made = f"its directory could not be removed: {left}", False
+    return made
+
+
+def _built(
+    code: str,
+    tmp: str,
+    deadline: float,
+    room: _Room,
+    children: _Children,
+    config: Settings | None,
+    budget: int | None,
+) -> tuple[bytes | str, bool]:
+    """:func:`_build_leaf` once the recipe is gated, in the directory ``tmp``."""
+    out = os.path.join(tmp, "out")
+    os.mkdir(out)
+    try:
+        channel = _LeafChannel(code) if _HOLDS else None
+    except OSError as refused:
+        return f"its recipe cannot be handed to its child: {refused}", False
+    try:
+        if channel is None:
+            code_file = os.path.join(tmp, "model.py")
+            with open(code_file, "w", encoding="utf-8") as fh:
+                fh.write(code)
+        with children.running():
+            # Read once its turn has come: the settle that stops a turn coming
+            # can take a while.
+            wall = deadline - time.monotonic()
+            if wall <= 0:
+                return "the build's clock ran out before this leaf was reached", True
             ran = _run_child(
-                [code_file, out, "1.0", ""],
+                [code_file if channel is None else channel.recipe, out, "1.0", ""],
                 wall=wall,
                 check=None,
                 kinds=_LEAF_KIND,
                 tmp=tmp,
                 config=config,
+                leaf_memory=budget if channel is not None else None,
+                channel=channel,
             )
-        finally:
-            if settle is not None:
-                settle()
         if not ran.ok:
             return ran.error or "the leaf did not build", ran.timed_out
         try:
-            if SOLID_FILE not in os.listdir(out):
-                if ran.part_count != 1:
-                    return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
-                return (
-                    "a leaf leaves exactly one solid, within the caps on a build's files; "
-                    "this one left none it could keep",
-                    False,
-                )
-            held = hold(Path(out))
-            try:
-                return read_file(held, SOLID_FILE, max(room, 0)), False
-            finally:
-                os.close(held)
+            if channel is not None:
+                held = channel.solid()
+                if held is not None:
+                    try:
+                        with room.lock:
+                            data = _read_sealed(held, room.left)
+                            room.left -= len(data)
+                    finally:
+                        os.close(held)
+                    return data, False
+            elif SOLID_FILE in os.listdir(out):
+                held = hold(Path(out))
+                try:
+                    with room.lock:
+                        data = read_file(held, SOLID_FILE, max(room.left, 0))
+                        room.left -= len(data)
+                    return data, False
+                finally:
+                    os.close(held)
         # The child could reach its own output, so what it left there may be
         # gone or unreadable: that fails this leaf, not the closure.
         except (StagingRefused, OSError) as refused:
             return f"its solid cannot be sent with the closure: {refused}", False
+        if ran.part_count != 1:
+            return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
+        return (
+            "a leaf leaves exactly one solid, within the caps on a build's files; "
+            "this one left none it could keep",
+            False,
+        )
+    finally:
+        if channel is not None:
+            channel.close()
 
 
 #: Whether a build's child runs held by :mod:`cadless._held`, which stops all it
@@ -1126,6 +1557,8 @@ def _run_child(
     tmp: str,
     config: Settings | None = None,
     memory_limited: bool = False,
+    leaf_memory: int | None = None,
+    channel: _LeafChannel | None = None,
 ) -> ExecResult:
     """Run the child with ``args`` on the clock ``wall``, under the limits every run has.
 
@@ -1134,10 +1567,21 @@ def _run_child(
     Where there is a ``config``, its caps on one file and on a run's files hold
     the child while it writes, rather than only once it has: what is checked
     after is already on the disk. ``memory_limited`` says the child holds itself
-    to a memory limit, which changes what a signal that ended it says.
+    to a memory limit, which changes what a signal that ended it says;
+    ``leaf_memory``, the data a closure's leaf holds itself to past its kernel, is one.
+    ``channel`` is a leaf's, which the child and its holder are handed.
+
+    Where a holder runs the child, it sets the child's limits, so they are not
+    set between this process's fork and the child's start, which Python
+    documents as unsafe while other threads run, and a closure's leaves are run
+    from threads. Off Linux, where there is no holder, they are still set so,
+    as they were before leaves were built from threads; there only one runs at
+    a time.
     """
+    memory_limited = memory_limited or leaf_memory is not None
     cpu = _cpu_secs(wall)
-    cmd = [sys.executable, "-m", "cadless._worker_child", *args, str(wall)]
+    start = ["-c", _LEAF_START] if channel is not None else ["-m", "cadless._worker_child"]
+    cmd = [sys.executable, *start, *args, str(wall)]
     if check is not None:
         # A file rather than an argument: a request grows with the number of
         # parts, and how long one argument may be is the system's to set.
@@ -1155,7 +1599,8 @@ def _run_child(
             cmd.append("")
         cmd.append(json.dumps(list(kinds)))
     file_bytes = None if config is None else file_size_limit(config.worker_file_max_bytes)
-    preexec = _limit_resources(cpu, file_bytes) if os.name == "posix" else None
+    env = _child_environment(None if config is None else config.worker_run_max_bytes, leaf_memory)
+    preexec = None
     timeout = wall
     if _HOLDS:
         # Run through a process that holds what the build starts and keeps its
@@ -1163,21 +1608,16 @@ def _run_child(
         # the build detached running. This clock is only for one that cannot.
         cmd = [sys.executable, "-m", "cadless._held", str(wall), *cmd]
         timeout = wall + _HELD_SLACK_SECS
+        env[_held.LIMITS] = f"{cpu},{'' if file_bytes is None else file_bytes}"
+        if channel is not None:
+            env.update(channel.environment())
+    elif os.name == "posix":
+        preexec = _limit_resources(cpu, file_bytes)
     ran_out = ExecResult(
         ok=False, timed_out=True, error=f"execution exceeded {wall:g}s wall-clock limit"
     )
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            encoding="utf-8",
-            # The kernel's own C code writes to these pipes too, past Python's
-            # encoding, so a byte that is not UTF-8 is replaced rather than raised.
-            errors="replace",
-            timeout=timeout,
-            preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
-            env=_child_environment(None if config is None else config.worker_run_max_bytes),
-        )
+        proc = _ran(cmd, env=env, timeout=timeout, preexec=preexec, channel=channel)
     except subprocess.TimeoutExpired:
         return ran_out
     if _HOLDS and proc.returncode == _held.RAN_OUT:
@@ -1196,7 +1636,9 @@ def _run_child(
             ok=False, error="what the build started could not all be held to it and stopped"
         )
 
-    payload = _parse_payload(proc.stdout)
+    # A leaf's result is the one on its socket: its stdout is a pipe another
+    # process could have opened before the leaf was undumpable.
+    payload = channel.result() if channel is not None else _parse_payload(proc.stdout)
     ended = (
         ended_on_signal(proc.returncode, memory_limited=memory_limited)
         if proc.returncode < 0
@@ -1219,6 +1661,63 @@ def _run_child(
             said = f"the build's process reported success, then ended: {ended[0]}"
         return ExecResult(ok=False, error=said, timed_out=ended is not None and ended[1])
     return _read_result(payload, _repair_context_from_payload(payload))
+
+
+def _ran(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float,
+    preexec: Callable[[], None] | None,
+    channel: _LeafChannel | None,
+) -> subprocess.CompletedProcess:
+    """Run ``cmd`` to its end on ``timeout``, its output read as text.
+
+    A leaf's ``channel`` is told the process started, the holder whose messages
+    on it are believed; its run ends when the holder does, and only the last of
+    its output is read. Raises ``subprocess.TimeoutExpired`` past ``timeout``,
+    the process killed and its output unread.
+    """
+    # The kernel's own C code writes to these pipes too, past Python's
+    # encoding, so a byte that is not UTF-8 is replaced rather than raised.
+    text = {"encoding": "utf-8", "errors": "replace"}
+    if channel is None:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            preexec_fn=preexec,  # noqa: PLW1509 - intentional resource limiting
+            env=env,
+            **text,
+        )
+    # Files with no name rather than pipes: a pipe is read to its end, which
+    # whatever else holds it -- what the build left, or a sibling that opened it
+    # before the leaf was undumpable -- can put off as long as it likes, and
+    # the result the leaf already sent would be dropped at the clock. A file is
+    # read once the holder has ended, whoever else still holds it.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(
+            cmd, stdout=out, stderr=err, env=env, pass_fds=channel.passed()
+        ) as proc:
+            channel.started(proc.pid)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+        stdout, stderr = (_tail(held).decode(**text) for held in (out, err))
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+#: The most of a leaf's stdout or stderr read: what is said of it is its last words.
+_TAIL_MOST = 64 * 1024
+
+
+def _tail(held) -> bytes:
+    """The last :data:`_TAIL_MOST` bytes written to the file ``held``."""
+    size = os.fstat(held.fileno()).st_size
+    return os.pread(held.fileno(), min(size, _TAIL_MOST), max(0, size - _TAIL_MOST))
 
 
 def _read_asked(check, kinds):

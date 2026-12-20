@@ -161,3 +161,52 @@ def test_an_interrupt_to_the_build_s_group_leaves_the_holder_to_stop_what_it_sta
             holder.kill()
 
     assert not running(int(sleeper.read_text()))
+
+
+#: A child that says its CPU and file limits, what of the holder's settings it
+#: was left, and whether it holds the descriptor it was handed.
+_SAYS_ITS_LIMITS = (
+    "import os, resource, sys\n"
+    "print(resource.getrlimit(resource.RLIMIT_CPU)[0], resource.getrlimit(resource.RLIMIT_FSIZE)[0])\n"
+    "print(sorted(name for name in os.environ if name.startswith('CADLESS_HELD')))\n"
+    "os.fstat(int(sys.argv[1]))\n"
+    "print('handed')\n"
+)
+
+
+def test_the_holder_sets_the_child_s_limits_and_hands_on_what_it_is_named():
+    import socket
+
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    fd = theirs.fileno()
+    env = {
+        **os.environ,
+        _held.LIMITS: "7,1000",
+        _held.PASSED: str(fd),
+        _held.REPORT: str(fd),
+    }
+    with ours, theirs:
+        holder = subprocess.Popen(
+            [sys.executable, "-c", _RUN, "60", sys.executable, "-c", _SAYS_ITS_LIMITS, str(fd)],
+            stdout=subprocess.PIPE,
+            text=True,
+            env=env,
+            pass_fds=(fd,),
+        )
+        out, _ = holder.communicate(timeout=120)
+        reports = []
+        while True:
+            try:
+                said, ancillary, _, _ = ours.recvmsg(64, socket.CMSG_SPACE(12), socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                break
+            [(_, _, creds)] = ancillary
+            reports.append((said, int.from_bytes(creds[:4], sys.byteorder)))
+
+    assert holder.returncode == 0
+    assert out.splitlines() == ["7 1000", "[]", "handed"]
+    # Each under the holder's own credentials, which nothing else can send with.
+    child = int(reports[0][0].split()[1])
+    assert reports == [(b"child %d" % child, holder.pid), (b"ended", holder.pid)]
+    assert child != holder.pid

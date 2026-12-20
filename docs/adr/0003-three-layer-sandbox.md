@@ -54,7 +54,33 @@ Defense in depth, three layers, each catching what the previous one cannot:
    bytes it makes room for on trust, so that process holds itself to a data
    limit: what it holds once the kernel is loaded, plus
    `CADLESS_WORKER_MEASURE_MEMORY_BYTES`. Past it the process ends, writing
-   no core, and the measurement fails.
+   no core, and the measurement fails. On Linux a holder (`cadless/_held.py`)
+   sets these limits before it starts the child, and stops whatever the child
+   starts. A closure's leaves the store lacks run side by side, one child a
+   leaf, on the worker. Each, as it starts and before its own module loads,
+   asks the OOM killer to take it first and makes itself undumpable, so no
+   other process of its user can open its descriptors or memory through
+   `/proc` past that moment; holds itself, once its kernel is loaded, to a
+   data limit it cannot raise, the same budget past its kernel whether it is
+   built alone or beside others, so a key names one solid; reads its recipe from a memory
+   file sealed before it starts; and sends its result and its solid, the solid
+   in a memory file it seals, on a socket where only what the process its
+   holder names sent is taken. Its stdout says nothing its parent believes. A
+   sibling that got past layer 1 can therefore change nothing another leaf is
+   built from, leaves or reports. It can still end or stall one, which fails
+   that leaf; from the start of a leaf's holder until the leaf is undumpable
+   and the holder has taken charge of it -- the holder holds the same sealed
+   recipe and output -- it can read its sealed recipe or write on its output.
+   That output is a file read once the holder ends, so holding it stalls
+   nothing. The
+   data limit counts private memory only: memory a leaf shares (a shared
+   mapping, a memory file, tmpfs) is held by the cgroup alone, so a hostile
+   leaf built beside others can take the container past its memory cap, which
+   then ends a sibling or the worker (which restarts). The OOM score helps
+   leaves that are not hostile and is no guarantee: a leaf can ask otherwise
+   again. Before a leaf is undumpable another process of its user could trace
+   it, which the kernel refuses where its Yama `ptrace_scope` is 1 or more;
+   elsewhere, and where no holder runs, leaves are built one at a time.
 3. **Container** — in the compose stack the worker runs with no egress (an
    internal-only network), a read-only filesystem with tmpfs `/tmp`, cgroup
    memory/CPU/pid limits, and a non-root user. The cgroup is where the real

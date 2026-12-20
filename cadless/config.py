@@ -256,6 +256,18 @@ class Settings(BaseSettings):
     # costs most, and that goes by the solid's surface, not its bytes: a solid
     # whose mesh needs more than this is not written here.
     worker_measure_memory_bytes: int = 512 * 1024 * 1024
+    # The private data one leaf of a closure may map past the kernel it loads,
+    # on Linux: past it the leaf's own allocations fail. The same whether the
+    # leaf is built alone or beside others, so how many share the worker never
+    # changes the solid a recipe builds. Memory a leaf shares is outside it,
+    # held by the cgroup alone. The worker builds leaves side by side on Linux,
+    # no more at once than its cgroup (version 2) has processors, room under
+    # its cap on processes, and memory for slots of a leaf's kernel, this, two
+    # of the largest file a build may write and a holder -- the host's
+    # available memory where no cgroup above it has a cap -- and only where the
+    # kernel refuses one process tracing another of its user. Else, and where
+    # the memory cannot be read, one at a time.
+    worker_leaf_memory_bytes: int = Field(1024 * 1024 * 1024, gt=0)
 
     # The least time a stored node no one holds is kept after it was last
     # stored, found or read, and how old what a cut-short put or retirement left

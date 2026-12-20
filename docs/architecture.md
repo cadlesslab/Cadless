@@ -456,10 +456,10 @@ catalog content read-only.
   A kit (`cadless.solid_bytes`) is put together, measured and exported by the
   build child running no code, under its own memory limit and `/run`'s guards; a
   body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused unparsed. A closure's
-  leaf the store lacks goes as a recipe, gated by `validate_recipe`, built one
-  child at a time on the closure's clock, and comes back through staging as
-  `leaf_<n>.brep`. `/toolchain` names the toolchain a solid is keyed with where
-  it is the API's own, and its build must name. Their 404 reads as no worker.
+  leaf the store lacks goes as a recipe, gated by `validate_recipe`, a held child
+  a leaf side by side (cgroup slots, `CADLESS_WORKER_LEAF_MEMORY_BYTES`) on the closure's
+  clock, back through staging as `leaf_<n>.brep`. `/toolchain` names the key's toolchain
+  where it is the API's own, and its build must name. Their 404 reads as no worker.
 - `CADLESS_WORKER_URL` changes the process boundary, not the pipeline contract.
   Empty, it selects the path tests use: the child runs as a subprocess of the
   API, in its container, with the whole data directory and its environment, so
