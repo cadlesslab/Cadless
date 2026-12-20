@@ -810,6 +810,22 @@ def test_a_changed_tree_s_members_nodes_get_their_merged_coarse_meshes(hosted):
     assert MERGED_LOD in [blob.lod for blob in root.blobs]
 
 
+def test_a_change_saved_is_answered_as_made_though_its_merged_meshes_fail(hosted, monkeypatch):
+    from cadless import solid_store
+
+    client, store, (pid, vid) = hosted
+
+    async def locked(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(solid_store, "store_merged", locked)
+    moved = client.patch(f"/versions/{vid}/nodes/body", json={"at": AWAY}, headers=A)
+
+    assert moved.status_code == 200, moved.text
+    project = asyncio.run(store.get_project(pid))
+    assert project.current_version_id == moved.json()["version"]["id"]
+
+
 def test_a_copy_of_past_any_path_is_refused_before_anything_is_read(store, client, monkeypatch):
     from backend.routers import nodes as node_routes
 
