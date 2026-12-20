@@ -1003,9 +1003,9 @@ def test_frames_of_nearly_one_cost_that_fit_exactly_are_all_drawn(monkeypatch):
 
 
 def test_a_frame_slowed_once_does_not_stand_for_the_frames_after_it(monkeypatch):
-    """The second frame takes 100 s more than it holds, as a first drawing of
-    something can: the frames left are bounded by the cheapest frame painted,
-    which still fits them, not by the one just slowed, which would not."""
+    """The second frame takes 100 s more than it holds, as a pass of the
+    garbage collector can: the frames left are bounded by the cheapest frame
+    painted, which still fits them, not by the one just slowed, which would not."""
     now = _paint_by_the_triangle(monkeypatch, per_frame=100.0, once={2: 100.0})
     meshes, order, releases = _eight_in_steps()
 
@@ -1015,11 +1015,26 @@ def test_a_frame_slowed_once_does_not_stand_for_the_frames_after_it(monkeypatch)
     assert now[0] == 1332.0
 
 
+def test_a_first_frame_slowed_once_does_not_stand_for_the_frames_after_it(monkeypatch):
+    """The first frame takes 60 s more than it holds, as a first drawing of
+    something can: 1,292 s in all fits 1,300, so every step is drawn. Bounded
+    by the first frame alone, the seven left looked to cost 1,204 s where
+    1,128 were left, and the guide showed one exploded view instead."""
+    now = _paint_by_the_triangle(monkeypatch, per_frame=100.0, once={1: 60.0})
+    meshes, order, releases = _eight_in_steps()
+
+    frames = guide_frames(meshes, order, releases, size=64, most_seconds=1300.0)
+
+    assert [name for name, _ in frames] == [f"step{i + 1}" for i in range(8)]
+    assert now[0] == 1292.0
+
+
 def test_a_guide_whose_first_part_is_small_still_draws_every_step(monkeypatch):
     """A frame costs something however few triangles it holds. Read off a
     12-triangle base plate alone, that cost made every later triangle look
-    slow, and a guide that fitted its time with room to spare drew nothing:
-    two frames are needed to tell the frame's part from the triangles'."""
+    slow, and a guide that fitted its time with room to spare drew nothing.
+    Bounded by the cheapest frame rather than by a cost per triangle, the
+    12-triangle frame bounds the frames after it from below."""
     now = _paint_by_the_triangle(monkeypatch, per_frame=100.0)
     plate = _cube()
     bigger = [np.concatenate([_cube((0.0, 0.0, 20.0 * (i + 1)))] * 10) for i in range(3)]
@@ -1035,8 +1050,8 @@ def test_a_guide_whose_first_part_is_small_still_draws_every_step(monkeypatch):
 
 
 def test_a_guide_near_its_time_is_left_to_the_clock_rather_than_stopped(monkeypatch):
-    """At 36 s of 119, the fit says 84 more where 83 are left: within the margin,
-    so the frames go on and the clock decides, as it did before any estimate."""
+    """At 36 s of 119, the two frames left cost at least 24 s where 83 are
+    left, so they go on and the clock decides, stopping the last part-way."""
     now = _paint_by_the_triangle(monkeypatch)
     meshes, order, releases = _four_in_steps()
 
@@ -1070,8 +1085,8 @@ def test_a_guide_whose_second_part_is_large_and_coarse_still_draws_every_step(mo
 
 
 def test_a_guide_whose_steps_cannot_fit_draws_its_exploded_view(monkeypatch, caplog):
-    """A frame costs 100 s and more, so the seven left after the first cost at
-    least 784 s where 388 are left: the steps stop there, before spending the
+    """A frame costs 100 s and more, so the six left after the first two cost
+    at least 672 s where 264 are left: the steps stop there, before spending the
     time, and the exploded view is drawn in what is left. A guide of many parts
     near the bound spent its whole time on step frames and showed nothing."""
     now = _paint_by_the_triangle(monkeypatch, per_frame=100.0)
@@ -1081,21 +1096,21 @@ def test_a_guide_whose_steps_cannot_fit_draws_its_exploded_view(monkeypatch, cap
         frames = guide_frames(meshes, order, releases, size=64, most_seconds=500.0)
 
     assert [name for name, _ in frames] == ["exploded"]
-    assert now[0] == 112.0 + 196.0
+    assert now[0] == 112.0 + 124.0 + 196.0
     (line,) = caplog.records
     assert "cannot fit" in line.getMessage() and line.exc_info is None
 
 
 def test_a_guide_out_of_time_for_its_exploded_view_draws_nothing_more(monkeypatch):
-    """Stopped at 112 s of 250, the exploded view is tried on the clock and runs
-    past it at 308: nothing is drawn, as when the steps ran out."""
+    """Stopped at 236 s of 250, the exploded view is tried on the clock and runs
+    past it at 432: nothing is drawn, as when the steps ran out."""
     now = _paint_by_the_triangle(monkeypatch, per_frame=100.0)
     meshes, order, releases = _eight_in_steps()
 
     with pytest.raises(DrawingTooLarge, match="past its time"):
         guide_frames(meshes, order, releases, size=64, most_seconds=250.0)
 
-    assert now[0] == 308.0
+    assert now[0] == 432.0
 
 
 def _sphere(triangles: int, centre, radius: float) -> np.ndarray:

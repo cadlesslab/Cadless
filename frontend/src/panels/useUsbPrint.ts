@@ -61,8 +61,10 @@ export function useUsbPrint(
    *    be a printer should cost one exchange rather than a whole download.
    * 3. Only then does the job leave the server, and it is the same job the
    *    Download button would have saved.
+   *
+   * @param plate of a print on several plates, which plate to print.
    */
-  async function start(versionId: number): Promise<Notice> {
+  async function start(versionId: number, plate?: number): Promise<Notice> {
     if (choosing) return null;
 
     let port: PrinterPort;
@@ -98,7 +100,8 @@ export function useUsbPrint(
         };
       }
 
-      const gcode = await fetchGcode(gcodeUrl(versionId));
+      // Of a print on several plates, the plate asked for and no other.
+      const gcode = await fetchGcode(gcodeUrl(versionId, plate));
       setJob({ phase: "printing", sent: 0, total: 0, controller });
 
       let shownPercent = -1;

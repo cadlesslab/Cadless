@@ -141,11 +141,20 @@ def _configure(address="192.168.4.4"):
     user_settings.save({"printer_address": address})
 
 
+def _leave_job(out_path, text: bytes, profile) -> None:
+    """Leave a finished job as the real ``slice_mesh`` does: the G-code, and the
+    fingerprint of the profile it was cut under beside it."""
+    Path(out_path).write_bytes(text)
+    Path(out_path + slicing.PROFILE_SUFFIX).write_text(
+        slicing.profile_fingerprint(profile or printer_profile.DEFAULT_PROFILE)
+    )
+
+
 def _slices(text: bytes = b"G28\n"):
     """A stand-in slicer that leaves a finished file where it was asked to."""
 
-    def run(_mesh_path, out_path, **_kwargs):
-        Path(out_path).write_bytes(text)
+    def run(_mesh_path, out_path, *, profile=None, **_kwargs):
+        _leave_job(out_path, text, profile)
         return slicing.SliceOutcome(True, "", gcode_path=out_path)
 
     return run
@@ -1155,7 +1164,7 @@ def _must_not_run(*args, **kwargs):
 
 
 class TestAModelInParts:
-    """A version built in parts prints as one plate holding one of each part."""
+    """A version built in parts prints as a plate holding one of each part."""
 
     def test_it_slices_once_as_a_plate_kept_where_it_was_laid_out(
         self, client, store, version_in_two_pieces, monkeypatch
@@ -1301,14 +1310,28 @@ class TestAModelInParts:
 
     def test_it_is_laid_out_on_the_saved_bed(self, client, version_in_two_pieces, monkeypatch):
         """Both parts fit the default bed side by side and the saved one only in
-        two rows, which overrun it."""
+        two rows, which overrun it. Not asked for plates, so refused as before."""
         user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
         monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
 
         body = client.post(f"/printing/versions/{version_in_two_pieces}/slice").json()
 
         assert body["ok"] is False
-        assert "100 x 100 mm" in body["detail"]
+        assert "100 x 100 mm" in body["detail"] and "plates" not in body
+
+    def test_a_print_on_one_plate_answers_as_it_always_did(
+        self, client, version_in_two_pieces, monkeypatch
+    ):
+        """Regression guard: a caller reading one plate's answer -- the platform's
+        print panel among them -- sees no field it did not see before, asked for
+        plates or not."""
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+
+        for params in ({}, {"plates": "true"}):
+            body = client.post(
+                f"/printing/versions/{version_in_two_pieces}/slice", params=params
+            ).json()
+            assert set(body) == {"ok", "detail", "slicer_missing", "stats", "warning", "scaled"}
 
     def _sliced_then_one_part_changed(self, client, store, version_id, monkeypatch):
         monkeypatch.setattr(slicing, "slice_mesh", _slices())
@@ -1341,6 +1364,385 @@ class TestAModelInParts:
         assert response.status_code == 409
         assert "changed since it was sliced" in response.json()["detail"]
         assert sent == []
+
+
+PLATES = {"plates": "true"}
+
+
+def _plate_jobs(store, version_id) -> list[str]:
+    folder = _pieces(store, version_id)[0].parent
+    return sorted(p.name for p in folder.glob("print*.gcode"))
+
+
+class TestAKitOnSeveralPlates:
+    """Parts that overflow one plate print as several, each a job of its own."""
+
+    @pytest.fixture
+    def kit(self, store):
+        """Two parts that share the default bed but not a 100 mm one."""
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        return _version_in_pieces(store, [(80, 60, 30), (50, 40, 10)], names=["base", "lid"])
+
+    @staticmethod
+    def _numbered(seen):
+        def run(mesh_path, out_path, **kwargs):
+            seen.append((Path(mesh_path).suffix, _plate_objects(mesh_path), kwargs))
+            _leave_job(out_path, f"; plate {len(seen)}\n".encode(), kwargs.get("profile"))
+            return slicing.SliceOutcome(True, "", gcode_path=out_path, stats={"n": len(seen)})
+
+        return run
+
+    def test_each_plate_is_sliced_and_together_they_hold_every_part_once(
+        self, client, store, kit, monkeypatch
+    ):
+        seen = []
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered(seen))
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert body["ok"] is True and body["stats"] == {} and body["scaled"] is False
+        assert "2 plates" in body["detail"]
+        assert [(s, objects) for s, objects, _ in seen] == [(".3mf", ["base"]), (".3mf", ["lid"])]
+        assert all(kwargs["arrange"] is False for _, _, kwargs in seen)
+        assert [(p["plate"], p["parts"], p["stats"]) for p in body["plates"]] == [
+            (1, ["base"], {"n": 1}),
+            (2, ["lid"], {"n": 2}),
+        ]
+        assert _plate_jobs(store, kit) == ["print-plate-1-of-2.gcode", "print-plate-2-of-2.gcode"]
+
+    def test_each_plate_downloads_when_asked_for_by_number(self, client, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered([]))
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+
+        second = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 2})
+        unasked = client.get(f"/printing/versions/{kit}/gcode")
+        past = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 3})
+
+        assert second.status_code == 200 and second.content == b"; plate 2\n"
+        assert "plate_2_of_2" in second.headers["content-disposition"]
+        assert unasked.status_code == 409 and "2 plates" in unasked.json()["detail"]
+        assert "plate=1" in unasked.json()["detail"]
+        assert past.status_code == 404 and "no plate 3" in past.json()["detail"]
+
+    def test_the_plate_asked_for_is_the_one_sent(self, client, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", self._numbered([]))
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        _configure()
+        sent = []
+
+        def send(_address, path, name):
+            sent.append((Path(path).read_bytes(), name))
+            return printing.PrintOutcome(True, "sent")
+
+        monkeypatch.setattr(printing, "send_gcode", send)
+
+        unasked = client.post(f"/printing/versions/{kit}/send")
+        asked = client.post(f"/printing/versions/{kit}/send", params={"plate": 1})
+
+        assert unasked.status_code == 409
+        assert asked.status_code == 200
+        assert sent == [(b"; plate 1\n", f"cadless-{kit}-plate-1")]
+
+    def test_a_plate_the_slicer_refuses_keeps_the_earlier_print(
+        self, client, store, kit, monkeypatch
+    ):
+        user_settings.save({"printer_bed_width": 210.0, "printer_bed_depth": 200.0})
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; one plate\n"))
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        calls = []
+
+        def second_refused(mesh_path, out_path, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                return slicing.SliceOutcome(False, "The slicer refused this model: no.")
+            _leave_job(out_path, b"; new\n", kwargs.get("profile"))
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", second_refused)
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert body["ok"] is False and body["detail"].startswith("Plate 2 of 2 was not sliced")
+        assert _plate_jobs(store, kit) == [printing_routes.GCODE_NAME]
+
+    def test_a_print_replaces_the_other_kind_whole(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert len(_plate_jobs(store, kit)) == 2
+
+        user_settings.save({"printer_bed_width": 210.0, "printer_bed_depth": 200.0})
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert _plate_jobs(store, kit) == [printing_routes.GCODE_NAME]
+
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 100.0})
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert _plate_jobs(store, kit) == ["print-plate-1-of-2.gcode", "print-plate-2-of-2.gcode"]
+
+    def test_a_set_short_of_a_plate_is_not_handed_over(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        (_pieces(store, kit)[0].parent / "print-plate-2-of-2.gcode").unlink()
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert response.status_code == 409 and "Slice it again" in response.json()["detail"]
+
+    def test_a_plate_older_than_a_part_is_refused(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        folder = _pieces(store, kit)[0].parent
+        os.utime(folder / "print-plate-2-of-2.gcode", (1000, 1000))
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 2})
+
+        assert response.status_code == 409
+        assert "changed since it was sliced" in response.json()["detail"]
+
+    def test_a_caller_not_asking_for_plates_is_refused_as_before(
+        self, client, store, kit, monkeypatch
+    ):
+        """The platform's panel and older callers know of one job only."""
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        body = client.post(f"/printing/versions/{kit}/slice").json()
+
+        assert body["ok"] is False and "need more than one plate" in body["detail"]
+        assert "plates" not in body
+        assert _plate_jobs(store, kit) == []
+
+    def test_plates_cut_for_another_printer_are_refused(self, client, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1}).status_code == 200
+
+        user_settings.save({"printer_bed_width": 100.0, "printer_bed_depth": 99.0})
+
+        answer = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+        assert answer.status_code == 409 and "different printer" in answer.json()["detail"]
+
+    def test_a_one_plate_job_beside_a_set_is_not_handed_over(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        (_pieces(store, kit)[0].parent / printing_routes.GCODE_NAME).write_bytes(b"G28\n")
+
+        stray = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        again = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert stray.status_code == 409 and "Slice it again" in stray.json()["detail"]
+        assert again.status_code == 200
+
+    def test_a_link_in_place_of_a_plate_is_not_a_plate(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        folder = _pieces(store, kit)[0].parent
+        elsewhere = folder / "elsewhere.gcode"
+        (folder / "print-plate-2-of-2.gcode").replace(elsewhere)
+        (folder / "print-plate-2-of-2.gcode").symlink_to(elsewhere)
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert response.status_code == 409 and "Slice it again" in response.json()["detail"]
+
+    def test_the_plates_share_one_byte_cap(self, client, store, kit, monkeypatch):
+        monkeypatch.setattr(settings, "slicer_max_bytes", 100)
+        given = []
+
+        def run(_mesh, out_path, *, profile=None, max_bytes=None, timeout=None, **_kwargs):
+            given.append((max_bytes, timeout))
+            _leave_job(out_path, b"x" * 60, profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert [cap for cap, _ in given] == [100, 40]
+        assert all(t <= slicing.DEFAULT_TIMEOUT for _, t in given)
+        assert body["ok"] is True
+
+    def test_a_print_past_the_byte_cap_stops_and_keeps_nothing(
+        self, client, store, kit, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "slicer_max_bytes", 50)
+        calls = []
+
+        def run(_mesh, out_path, *, profile=None, **_kwargs):
+            calls.append(1)
+            _leave_job(out_path, b"x" * 60, profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert calls == [1]
+        assert body["ok"] is False and body["detail"].startswith("Plate 2 of 2 was not sliced")
+        assert "together passed the 50-byte cap" in body["detail"]
+        assert _plate_jobs(store, kit) == []
+
+    def test_the_plates_share_one_deadline(self, client, kit, monkeypatch):
+        monkeypatch.setattr(printing_routes, "PLATES_DEADLINE_SECS", 50.0)
+        given = []
+
+        def run(_mesh, out_path, *, profile=None, timeout=None, **_kwargs):
+            given.append(timeout)
+            _leave_job(out_path, b"G28\n", profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+
+        assert len(given) == 2 and all(0 < t <= 50.0 for t in given)
+
+    def test_a_slice_kept_waiting_for_the_gate_is_told_to_come_back(self, client, kit, monkeypatch):
+        class Held(asyncio.Lock):
+            async def acquire(self):
+                # Bounded, so a wait the route does not bound fails rather than hangs.
+                await asyncio.wait_for(asyncio.Event().wait(), 5.0)
+
+        monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.05)
+        client.app.state.slice_gate = Held()
+        # What a print of several plates marks while it holds the gate.
+        client.app.state.slicing_plates = True
+        monkeypatch.setattr(slicing, "slice_mesh", _must_not_run)
+
+        response = client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+
+        assert response.status_code == 503 and "busy" in response.json()["detail"]
+
+    def test_a_slice_behind_one_that_is_not_a_print_of_plates_queues(
+        self, client, version_in_two_pieces, monkeypatch
+    ):
+        """Held past the bounded wait by an ordinary slice, it waits its turn."""
+
+        class Slow(asyncio.Lock):
+            async def acquire(self):
+                await asyncio.sleep(0.3)
+                return await super().acquire()
+
+        monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.05)
+        client.app.state.slice_gate = Slow()
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+
+        response = client.post(f"/printing/versions/{version_in_two_pieces}/slice", params=PLATES)
+
+        assert response.status_code == 200 and response.json()["ok"] is True
+
+    def test_a_plate_that_cannot_be_moved_in_keeps_the_earlier_print(
+        self, client, store, kit, monkeypatch
+    ):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; earlier\n"))
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        folder = _pieces(store, kit)[0].parent
+        earlier = {name: (folder / name).read_bytes() for name in _plate_jobs(store, kit)}
+        assert len(earlier) == 2
+        real = os.replace
+
+        def second_fails(src, dst, *args, **kwargs):
+            if str(src).endswith("plate-2.gcode"):
+                raise OSError("the disk refused")
+            return real(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(slicing, "slice_mesh", _slices(b"; new\n"))
+        monkeypatch.setattr(printing_routes.os, "replace", second_fails)
+
+        body = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()
+
+        assert body["ok"] is False
+        assert {name: (folder / name).read_bytes() for name in _plate_jobs(store, kit)} == earlier
+
+    def test_the_plates_are_cut_inside_the_version_s_directory(
+        self, client, store, kit, monkeypatch
+    ):
+        # So the jobs are moved into place by a rename on one filesystem.
+        homes = []
+
+        def run(mesh_path, out_path, **kwargs):
+            homes.append(Path(mesh_path).parent.parent)
+            _leave_job(out_path, b"G28\n", kwargs.get("profile"))
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        assert homes == [_pieces(store, kit)[0].parent] * 2
+
+    def test_a_print_of_plates_marks_the_gate_while_it_holds_it(self, client, kit, monkeypatch):
+        seen = []
+
+        def run(_mesh, out_path, *, profile=None, **_kwargs):
+            seen.append(client.app.state.slicing_plates)
+            _leave_job(out_path, b"G28\n", profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+
+        assert seen == [True, True]
+        assert client.app.state.slicing_plates is False
+
+    def test_a_plate_stopped_at_what_is_left_of_the_cap_names_the_print_s_cap(
+        self, client, kit, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "slicer_max_bytes", 100)
+
+        def run(_mesh, out_path, *, profile=None, max_bytes=None, **_kwargs):
+            if max_bytes < 100:
+                return slicing.SliceOutcome(
+                    False,
+                    f"The slicer stopped: its G-code passed the {max_bytes}-byte cap this "
+                    "deployment holds it to (CADLESS_SLICER_MAX_BYTES).",
+                )
+            _leave_job(out_path, b"x" * 60, profile)
+            return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+        monkeypatch.setattr(slicing, "slice_mesh", run)
+
+        detail = client.post(f"/printing/versions/{kit}/slice", params=PLATES).json()["detail"]
+
+        assert "together passed the 100-byte cap" in detail and "40-byte" not in detail
+
+    def test_a_plate_removed_while_it_is_read_is_sliced_again(
+        self, client, store, kit, monkeypatch
+    ):
+        monkeypatch.setattr(slicing, "slice_mesh", _slices())
+        client.post(f"/printing/versions/{kit}/slice", params=PLATES)
+        listed = printing_routes._jobs
+
+        def listed_then_gone(directory):
+            paths = listed(directory)
+            os.remove(paths[0])
+            return paths
+
+        monkeypatch.setattr(printing_routes, "_jobs", listed_then_gone)
+
+        response = client.get(f"/printing/versions/{kit}/gcode", params={"plate": 1})
+
+        assert response.status_code == 409 and "replaced" in response.json()["detail"]
+
+
+def test_only_old_plate_scratch_directories_are_removed(tmp_path):
+    version = tmp_path / "7"
+    old, fresh, other = (version / n for n in (".cadless-plate-a", ".cadless-plate-b", "keep"))
+    for d in (old, fresh, other):
+        d.mkdir(parents=True)
+        (d / "plate-1.3mf").write_bytes(b"x")
+    target = tmp_path / "target"
+    target.mkdir()
+    link = version / ".cadless-plate-link"
+    link.symlink_to(target)
+    os.utime(link, (1000, 1000), follow_symlinks=False)
+    os.utime(target, (1000, 1000))
+    os.utime(old, (1000, 1000))
+    os.utime(other, (1000, 1000))
+
+    removed = printing_routes.remove_plate_leftovers(str(tmp_path), 3600)
+
+    assert removed == [str(old)]
+    assert not old.exists() and fresh.exists() and other.exists() and target.exists()
 
 
 def _cut_before(store, version_id) -> None:
@@ -1621,3 +2023,60 @@ def test_the_entry_point_and_the_image_serve_with_the_graceful_timeout(tmp_path)
     command = (root / "backend" / "Dockerfile").read_text().split("\nCMD ")[-1]
     argv = json.loads(command.replace("\\\n", " "))
     assert argv[argv.index("--timeout-graceful-shutdown") + 1] == str(GRACEFUL_SHUTDOWN_SECS)
+
+
+def _gate_request(plates: bool = False):
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(slice_gate=asyncio.Lock(), slicing_plates=plates)
+    return SimpleNamespace(app=SimpleNamespace(state=state))
+
+
+def test_slices_waiting_for_the_gate_are_served_in_the_order_they_came(monkeypatch):
+    monkeypatch.setattr(printing_routes, "_GATE_LOOK_SECS", 0.05)
+
+    async def scenario():
+        request = _gate_request()
+        gate = request.app.state.slice_gate
+        await gate.acquire()
+        served = []
+
+        async def wait(name, after):
+            await asyncio.sleep(after)
+            async with printing_routes._slice_gate(request):
+                served.append(name)
+
+        waiting = [
+            asyncio.create_task(wait("first", 0.0)),
+            asyncio.create_task(wait("second", 0.03)),
+        ]
+        await asyncio.sleep(0.12)
+        gate.release()
+        await asyncio.wait_for(asyncio.gather(*waiting), 5.0)
+        return served
+
+    assert asyncio.run(scenario()) == ["first", "second"]
+
+
+def test_a_slice_behind_an_ordinary_one_after_a_print_of_plates_is_not_turned_away(monkeypatch):
+    monkeypatch.setattr(printing_routes, "_GATE_LOOK_SECS", 0.05)
+    monkeypatch.setattr(printing_routes, "GATE_WAIT_SECS", 0.2)
+
+    async def scenario():
+        request = _gate_request(plates=True)
+        state = request.app.state
+        await state.slice_gate.acquire()
+
+        async def holders():
+            await asyncio.sleep(0.1)
+            # The print of plates is done; an ordinary slice holds the gate on.
+            state.slicing_plates = False
+            await asyncio.sleep(0.3)
+            state.slice_gate.release()
+
+        held = asyncio.create_task(holders())
+        async with printing_routes._slice_gate(request):
+            pass
+        await held
+
+    asyncio.run(asyncio.wait_for(scenario(), 5.0))

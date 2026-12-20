@@ -107,6 +107,11 @@
 /* The one that says what a scaled model is not. It is the reason to say no, so
    it does not blend into the sentence proposing the scale. */
 .print-scale-warning { display: block; margin-top: var(--space-2); color: var(--warn, var(--fg)); }
+/* A print on several plates: one row per plate, its parts and figures, then
+   what can be done with that plate alone. */
+.print-plates { list-style: none; margin: var(--space-2) 0; padding: 0; }
+.print-plate { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
+.print-plate-label { flex: 1; }
 
 .modal-form { display: flex; flex-direction: column; gap: var(--space-4); }
 .modal-label { display: flex; flex-direction: column; gap: var(--space-2); font-size: var(--text-sm); color: var(--muted); }

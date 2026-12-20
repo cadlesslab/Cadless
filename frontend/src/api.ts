@@ -864,6 +864,21 @@ export interface SliceResult {
   warning?: string;
   /** Whether this job was scaled down to fit. */
   scaled?: boolean;
+  /** A model in parts that takes several plates: each plate's own job, sent or
+   * downloaded a plate at a time. Only when the slice asked for plates; absent
+   * for a print on one plate. */
+  plates?: SlicedPlate[];
+}
+
+/** One plate of a print that takes several: a job of its own. */
+export interface SlicedPlate {
+  plate: number;
+  /** The names of the parts on this plate. */
+  parts: string[];
+  ok: boolean;
+  detail: string;
+  stats: Record<string, string>;
+  warning?: string;
 }
 
 /** What came of putting a job on the wire. */
@@ -941,8 +956,9 @@ export interface FilamentLevel {
 export const fetchFilamentLevel = () =>
   req<FilamentLevel>("/printing/filament", { headers: PRINT_HEADERS });
 
-export const gcodeUrl = (versionId: number) =>
-  `${BASE}/printing/versions/${versionId}/gcode`;
+/** Of a print on several plates, `plate` says which plate's job. */
+export const gcodeUrl = (versionId: number, plate?: number) =>
+  `${BASE}/printing/versions/${versionId}/gcode${plate ? `?plate=${plate}` : ""}`;
 
 /** The headers a fetch of that URL needs. Exported so the caller does not have
  * to know the header's name to download a file. */
@@ -970,17 +986,25 @@ export const forgetPrinterProfile = () =>
  * scaled whatever the flag says, because the offer is what makes scaling
  * legitimate and a model that fits was never made one.
  */
-export const sliceVersion = (versionId: number, options?: { scaleToFit?: boolean }) =>
-  req<SliceResult>(
-    `/printing/versions/${versionId}/slice${options?.scaleToFit ? "?scale_to_fit=true" : ""}`,
-    {
-      method: "POST",
-      headers: PRINT_HEADERS,
-    },
-  );
+/** `plates` says this caller can offer a print of several plates, a plate at a
+ * time; without it, a model in parts that overflows one plate is refused. */
+export const sliceVersion = (
+  versionId: number,
+  options?: { scaleToFit?: boolean; plates?: boolean },
+) => {
+  const query = new URLSearchParams();
+  if (options?.scaleToFit) query.set("scale_to_fit", "true");
+  if (options?.plates) query.set("plates", "true");
+  const asked = query.toString();
+  return req<SliceResult>(`/printing/versions/${versionId}/slice${asked ? `?${asked}` : ""}`, {
+    method: "POST",
+    headers: PRINT_HEADERS,
+  });
+};
 
-export const sendVersionToPrinter = (versionId: number) =>
-  req<PrintResult>(`/printing/versions/${versionId}/send`, {
+/** Of a print on several plates, `plate` says which plate to send. */
+export const sendVersionToPrinter = (versionId: number, plate?: number) =>
+  req<PrintResult>(`/printing/versions/${versionId}/send${plate ? `?plate=${plate}` : ""}`, {
     method: "POST",
     headers: PRINT_HEADERS,
   });
