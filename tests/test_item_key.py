@@ -31,6 +31,7 @@ from cadless.item_key import (
     HELPER_SOURCES,
     REQUIREMENTS_ENTRY,
     RUN_AND_BAKE_FILES,
+    SHIPPED_FONTS,
     ItemKeyError,
     canonical_params,
     canonical_pose,
@@ -821,6 +822,7 @@ def engine_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     package = Path(item_key_module.__file__).parent
     for name in {*RUN_AND_BAKE_FILES, *(f for files in HELPER_SOURCES.values() for f in files)}:
         shutil.copy(package / name, tmp_path / name)
+    shutil.copytree(package / "fonts", tmp_path / "fonts")
     monkeypatch.setattr(item_key_module, "_PACKAGE_DIR", tmp_path)
     return tmp_path
 
@@ -977,8 +979,29 @@ def test_the_helpers_part_is_a_marker_until_a_helper_is_called() -> None:
     assert re.fullmatch("[0-9a-f]{64}", _parts(toolchain_identity({"split_and_join"}))["helpers"])
 
 
-def test_the_fonts_part_is_a_marker() -> None:
-    assert _parts(toolchain_identity())["fonts"] == "-"
+def test_the_fonts_part_is_the_digest_of_each_shipped_family_and_its_file() -> None:
+    fonts = Path(item_key_module.__file__).parent / "fonts"
+    digests = {
+        family: hashlib.sha256((fonts / file).read_bytes()).hexdigest()
+        for family, file in SHIPPED_FONTS.items()
+    }
+    assert _parts(toolchain_identity())["fonts"] == runtime_digest(digests)
+    assert _parts(toolchain_identity({"split_and_join"}))["fonts"] == runtime_digest(digests)
+
+
+def test_a_changed_byte_in_a_shipped_font_moves_the_fonts_part(engine_copy: Path) -> None:
+    before = _parts(toolchain_identity())
+    _change_one_byte(engine_copy / "fonts" / next(iter(SHIPPED_FONTS.values())))
+    after = _parts(toolchain_identity())
+    assert after["fonts"] != before["fonts"]
+    assert {**after, "fonts": None} == {**before, "fonts": None}
+
+
+def test_the_shipped_fonts_carry_the_licence_that_lets_them_be_redistributed() -> None:
+    fonts = Path(item_key_module.__file__).parent / "fonts"
+    licence = (fonts / "LICENSE").read_text(encoding="utf-8")
+    assert "Permission is hereby granted, free of charge" in licence
+    assert sorted(p.name for p in fonts.iterdir()) == sorted(["LICENSE", *SHIPPED_FONTS.values()])
 
 
 def test_a_kernel_version_change_changes_the_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1101,7 +1124,7 @@ _NOT_HASHED = {
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
     "artifact_kinds": "names the files a build writes; a key names the solid",
-    "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
+    "item_key": "computes the keys, names what wrote a stored mesh, and names the shipped fonts, whose families and bytes the fonts part keys",
     "_held": "the holder; the launch takes only the names of what it sets, to leave them out",
 }
 
@@ -1137,6 +1160,7 @@ def test_the_files_hashed_are_the_ones_beside_the_module_as_imported(tmp_path: P
     for name in RUN_AND_BAKE_FILES:
         shutil.copy(package / name, copy / name)
     _change_one_byte(copy / "params.py")
+    shutil.copytree(package / "fonts", copy / "fonts")
     (copy / "item_key.py").symlink_to(package / "item_key.py")
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],
@@ -1159,6 +1183,7 @@ def test_a_change_to_what_decides_a_part_s_solid_moves_every_key(tmp_path: Path,
     for hashed in RUN_AND_BAKE_FILES:
         shutil.copy(package / hashed, copy / hashed)
     _change_one_byte(copy / name)
+    shutil.copytree(package / "fonts", copy / "fonts")
     (copy / "item_key.py").symlink_to(package / "item_key.py")
     run = subprocess.run(
         [sys.executable, "-I", "-B", "-c", _THROUGH_A_LINK, str(tmp_path)],
@@ -1268,7 +1293,7 @@ def test_the_module_works_without_importing_the_kernel() -> None:
 PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"
 TOOLCHAIN = (
     f"build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python={PYTHON};"
-    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=-"
+    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=" + "ef" * 32
 )
 TOOLCHAIN_WITH_HELPER = TOOLCHAIN.replace("helpers=-", "helpers=" + "cd" * 32)
 PLATE_TYPES = {"width": "float", "height": "float", "label": "str"}
@@ -1344,10 +1369,57 @@ def test_a_leaf_calling_a_helper_is_keyed_on_the_helpers_digest() -> None:
     ],
 )
 def test_a_leaf_that_draws_text_gets_no_key(body: str) -> None:
-    # No font ships with the engine for recipes, so the key could not say which drew it.
+    # Each draws in a font no part of the key names: one the machine finds, or
+    # build123d's own, which an installed font of that family can override.
     source = f"from build123d import *\nparams = {{'w': 5.0}}\n{body}\n"
     with pytest.raises(ItemKeyError, match="draws text"):
         leaf_key(source, {"w": 5.0}, {"w": "float"}, TOOLCHAIN)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "result = extrude(Text('Hi', params['w'], font='DejaVu Sans'), 2)",
+        "result = extrude(Text('Hi', params['w'], 'DejaVu Sans Mono'), 2)",
+        "import build123d\nresult = extrude(build123d.Text('Hi', 5, font='DejaVu Sans'), 2)",
+        "result = extrude(Text('Hi', 5, font='DejaVu Sans', align=(Align.MIN, Align.MIN)), 2)",
+    ],
+)
+def test_a_leaf_that_draws_text_in_a_shipped_font_is_keyed(body: str) -> None:
+    source = f"from build123d import *\nparams = {{'w': 5.0}}\n{body}\n"
+    assert re.fullmatch("[0-9a-f]{64}", leaf_key(source, {"w": 5.0}, {"w": "float"}, TOOLCHAIN))
+
+
+def test_a_leaf_that_names_a_font_not_shipped_is_refused_naming_it() -> None:
+    source = "from build123d import *\nparams = {'w': 5.0}\nt = Text('Hi', 5, font='Arial')\n"
+    with pytest.raises(ItemKeyError) as refused:
+        leaf_key(source, {"w": 5.0}, {"w": "float"}, TOOLCHAIN)
+    said = str(refused.value)
+    assert "'Arial'" in said
+    assert all(repr(family) in said for family in SHIPPED_FONTS)
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        ("t = Text('Hi', 5)", "without naming its font"),
+        ("t = Text('Hi', 5, font=params['f'])", "written as a literal"),
+        ("t = Text('Hi', 5, font='DejaVu Sans', font_path='x.ttf')", "font_path"),
+        ("t = Text('Hi', 5, font='DejaVu Sans', font_style=FontStyle.BOLD)", "font_style"),
+        ("t = Text('Hi', 5, 'DejaVu Sans', 'x.ttf')", "font_path"),
+        ("t = Text(*('Hi', 5, 'DejaVu Sans'))", "unpacked"),
+        ("t = Text('Hi', 5, **{'font': 'DejaVu Sans'})", "unpacked"),
+        ("draw = Text\nt = draw('Hi', 5, font='DejaVu Sans')", "called by name"),
+        ("from build123d import Text as T\nt = T('Hi', 5, font='DejaVu Sans')", "called by name"),
+    ],
+)
+def test_text_drawn_otherwise_than_by_a_call_naming_a_shipped_font_is_refused(
+    body: str, said: str
+) -> None:
+    source = f"from build123d import *\nparams = {{'w': 5.0, 'f': 'DejaVu Sans'}}\n{body}\n"
+    with pytest.raises(ItemKeyError, match="draws text") as refused:
+        leaf_key(source, {"w": 5.0, "f": "DejaVu Sans"}, {"w": "float", "f": "str"}, TOOLCHAIN)
+    assert said in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -1531,7 +1603,7 @@ def test_the_toolchain_must_hold_no_helpers_a_recipe_does_not_call() -> None:
     "toolchain",
     [
         pytest.param(TOOLCHAIN.encode(), id="bytes"),
-        pytest.param("build123d=build123d==0.11.1;fonts=-", id="no-helpers-part"),
+        pytest.param("build123d=build123d==0.11.1;fonts=" + "ef" * 32, id="no-helpers-part"),
         pytest.param(TOOLCHAIN + "\ud800", id="lone-surrogate"),
         pytest.param(TOOLCHAIN + "\x00", id="nul"),
     ],

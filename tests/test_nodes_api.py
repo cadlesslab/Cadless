@@ -994,3 +994,51 @@ def test_a_seam_whose_halves_the_assembly_check_refuses_writes_no_version(
     assert cut.status_code == 422, cut.text
     assert cut.json()["detail"].startswith("assembly:")
     assert _rows(store, "script_versions") == before
+
+
+_LABEL = (
+    "from build123d import *\nparams = {'h': 8.0}\n"
+    "result = Box(30, 14, 2) + Pos(0, 0, 1) * extrude(Text('A1', params['h'], font=FONT), 1)\n"
+)
+
+
+@measures
+def test_a_leaf_that_draws_text_in_a_shipped_font_is_built_and_stored_under_its_key(hosted):
+    from cadless.item_key import leaf_key, toolchain_identity
+
+    client, _store, (_pid, vid) = hosted
+    recipe = _LABEL.replace("FONT", repr("DejaVu Sans"))
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={"name": "label", "recipe": recipe, "params": {"h": 8.0}},
+        headers=A,
+    )
+
+    assert added.status_code == 200, added.text
+    key = _leaf_keys(added.json()["tree"])["label"]
+    # The key any host of this toolchain computes for the leaf.
+    assert key == leaf_key(recipe, {"h": 8.0}, {"h": "float"}, toolchain_identity())
+    [stored] = [s for s in added.json()["solids"] if s["key"] == key]
+    assert not stored.get("error")
+    assert SolidStore.for_settings().entry(key) is not None
+
+
+@measures
+def test_a_leaf_that_names_a_font_not_shipped_is_refused_naming_it(hosted):
+    client, store, (_pid, vid) = hosted
+    before = _rows(store, "script_versions")
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={
+            "name": "label",
+            "recipe": _LABEL.replace("FONT", repr("Arial")),
+            "params": {"h": 8.0},
+        },
+        headers=A,
+    )
+
+    assert added.status_code in (400, 422), added.text
+    assert "'Arial'" in added.json()["detail"]
+    assert _rows(store, "script_versions") == before

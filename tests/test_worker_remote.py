@@ -928,7 +928,7 @@ def test_worker_service_keeps_a_build_whose_toolchain_it_cannot_name(monkeypatch
 # A toolchain in the form the key library writes, for a reader that checks no more.
 NAMED = (
     "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;"
-    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=-"
+    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=" + "ef" * 32
 )
 
 

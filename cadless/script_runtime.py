@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import builtins
 import copy
+import functools
 import math
 import sys
 import types
+from pathlib import Path
 
 import build123d
 
@@ -41,6 +43,7 @@ from cadless.api_subset import (
     SCRIPT_BUILTINS,
     WRITABLE_ATTRIBUTES,
 )
+from cadless.item_key import FONTS_DIR, SHIPPED_FONTS
 from cadless.joinery import script_namespace
 from cadless.validation import validate_code
 
@@ -86,12 +89,85 @@ def _own_copy(value: object) -> object:
     return dict(value) if isinstance(value, dict) else value
 
 
+# Where the shipped fonts are: beside the key module, which keys their bytes.
+_FONTS = Path(__file__).absolute().parent / FONTS_DIR
+_SHIPPED = ", ".join(repr(family) for family in SHIPPED_FONTS)
+
+# The characters Text lays out rather than draws.
+_LAID_OUT = frozenset("\n")
+
+
+@functools.cache
+def _characters(family: str) -> frozenset[str]:
+    """The characters the shipped file of ``family`` draws."""
+    from fontTools.ttLib import TTFont  # noqa: PLC0415 - read only where text is drawn
+
+    with TTFont(_FONTS / SHIPPED_FONTS[family], lazy=True) as font:
+        return frozenset(map(chr, font.getBestCmap()))
+
+
+def _shipped_text() -> type:
+    """build123d's ``Text``, drawing only in a font the engine ships.
+
+    The family a script names is drawn from its shipped file, registered over
+    any installed font of that family, and only in its regular face; a font not
+    shipped, none named, a file or a face of the script's own, and a character
+    the file does not draw (which the kernel would fill in from whatever font
+    the machine has) are refused. So what a text leaf draws is what the
+    toolchain's ``fonts`` part keys. A new class for every script, as a view's
+    values are, so what one script sets on it reaches no other.
+    """
+
+    class Text(build123d.Text):
+        def __init__(
+            self,
+            txt,
+            font_size,
+            font=None,
+            *,
+            font_path=None,
+            font_style=build123d.FontStyle.REGULAR,
+            **kwargs,
+        ):
+            if font is None:
+                raise ValueError(f"Text must name its font: font= one of {_SHIPPED}")
+            if font not in SHIPPED_FONTS:
+                raise ValueError(
+                    f"Text draws only in the fonts the engine ships, not {font!r}: "
+                    f"name one of {_SHIPPED}"
+                )
+            if font_path is not None or font_style != build123d.FontStyle.REGULAR:
+                raise ValueError(
+                    "Text draws only the regular face of a shipped font: give no font_path "
+                    "or font_style"
+                )
+            missing = sorted({c for c in str(txt) if c not in _LAID_OUT} - _characters(font))
+            if missing:
+                shown = "".join(missing[:8])
+                raise ValueError(
+                    f"{font!r} does not draw {shown!r}, and no other font may: "
+                    "write the text in characters it draws"
+                )
+            super().__init__(
+                txt,
+                font_size,
+                font,
+                str(_FONTS / SHIPPED_FONTS[font]),
+                build123d.FontStyle.REGULAR,
+                **kwargs,
+            )
+
+    Text.__qualname__ = "Text"
+    return Text
+
+
 def _views() -> dict[str, types.ModuleType]:
     copies = {"Error": copy.Error, "copy": copy.copy, "deepcopy": _deepcopy}
+    shown = {name: _own_copy(getattr(build123d, name)) for name in _shown()}
+    if "Text" in shown:
+        shown["Text"] = _shipped_text()
     return {
-        "build123d": _view(
-            "build123d", {name: _own_copy(getattr(build123d, name)) for name in _shown()}
-        ),
+        "build123d": _view("build123d", shown),
         "math": _view(
             "math", {name: getattr(math, name) for name in dir(math) if not name.startswith("_")}
         ),

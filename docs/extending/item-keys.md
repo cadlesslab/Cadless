@@ -26,7 +26,7 @@ These are **definitions version 4** (`DEFINITIONS_VERSION`).
 | 1 | leaf and item keys |
 | 2 | added part keys, locations and the members document; every key version 1 gave is unchanged |
 | 3 | the `runtime` part covers `child_launch.py` in place of `worker.py`, so a release that changes only the worker keeps every key; a members document is written with `3`; `runtime_digest` and the `runtime` vectors |
-| 4 | a seam `split_and_join` makes is two leaves, each its part's recipe closed by a call that keeps one half (`keep=`), so each half is keyed and rebuilt on its own; a members document is written with `4`; leaf vectors for half of a seam |
+| 4 | a seam `split_and_join` makes is two leaves, each its part's recipe closed by a call that keeps one half (`keep=`), so each half is keyed and rebuilt on its own; fonts ship for recipes: the `fonts` part is `fonts_digest()` rather than `-`, and a leaf that draws text with `Text` naming a shipped font is keyed; a members document is written with `4`; every leaf vector re-keyed under the new toolchain form, with cases for half of a seam and for text |
 
 ## What each key covers
 
@@ -219,7 +219,7 @@ it imports.
 
 ```text
 build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;
-platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
+platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=<sha256>
 ```
 
 (on one line). The parts:
@@ -231,7 +231,7 @@ platform=linux-x86_64;runtime=<sha256>;helpers=<sha256 or ->;fonts=-
 | `platform` | `sys.platform` and the machine |
 | `runtime` | `runtime_digest` of each of `RUN_AND_BAKE_FILES` mapped to the sha256 of its bytes, that is the sha256 of that mapping's canonical JSON: the whole engine files that run a recipe and bake its solid (the runtime and its allow-list, the code that writes the declared values into the recipe, what a build's child is started with, the child that bakes it, the tree that places and scales a build's parts and keeps each as the build placed it, and the code that decides which parts share a solid and what each is at no location, and encodes it), read from beside the module as imported; and beside them, under `build123d requirements` (`REQUIREMENTS_ENTRY`), `requirements_digest()`: the sha256 of the canonical JSON mapping each distribution build123d runs on -- its requirements and theirs in turn, as installed, by normalised name -- to its version, those only an extra asks for left out |
 | `helpers` | the same over the `HELPER_SOURCES` files of the helpers named, or `-` for none |
-| `fonts` | `-`: no fonts ship for recipes, so `leaf_key` refuses a recipe that uses `Text`, `DimensionLine`, `ExtensionLine` or `TechnicalDrawing` (by name, as an attribute such as `build123d.Text`, or through an import under another name), or a `make_text`, `make_triad` or `symbol` attribute: its solid would depend on whichever font the machine finds. `make_triad` and the symbol of a rigid or ball joint draw letters in the font build123d bundles, which it registers without overriding a font of that family already installed, so what they draw depends on the machine as well; every `symbol` is refused, since the name cannot say whose it is |
+| `fonts` | `fonts_digest()`: `runtime_digest` of each family of `SHIPPED_FONTS` (DejaVu Sans and DejaVu Sans Mono, regular faces, in `cadless/fonts/` with their licence) mapped to the sha256 of its file, so which file a family names is keyed too. The same for every recipe, whether it draws text or not: a font is changed as rarely as a kernel. See [Text](#text) |
 
 `is_toolchain(text)` says whether text is in that form: the seven parts in that
 order, joined by `;`, with nothing before or after. Each kernel part is a
@@ -239,7 +239,7 @@ distribution name, `==` and its version, each 1 to 128 characters starting with
 a letter or digit, the name drawn from `A-Z a-z 0-9 . _ -` and the version from
 those and `+ !`; `python` is 1 to 4 digits, a dot and 1 to 4 digits; `platform`
 1 to 128 of `A-Z a-z 0-9 . _ -`; `runtime` 64 lowercase hex digits; `helpers`
-the same or `-`; `fonts` `-`. `leaf_key` refuses a toolchain in any other form,
+the same or `-`; `fonts` 64 lowercase hex digits. `leaf_key` refuses a toolchain in any other form,
 so one another process names, such as a build worker, is keyed with only in it.
 
 There is no engine version number. A change to the engine's own code that can
@@ -313,7 +313,28 @@ Beyond the refusals of its parts, it refuses:
 - a toolchain naming another Python than the one running, whose `ast.unparse`
   could write the recipe otherwise;
 - a toolchain not in the form `toolchain_identity` writes;
-- a recipe that draws text, until fonts ship with the engine and are hashed.
+- a recipe that draws text otherwise than [Text](#text) allows.
+
+### Text
+
+A recipe draws text only by calling `Text`, by that name or as an attribute
+(`build123d.Text`), naming one of `SHIPPED_FONTS` as a string literal, by `font=`
+or as its third argument, and giving no `font_path` or `font_style`. `leaf_key`
+refuses, with a sentence saying which: a font not shipped (naming it and the
+shipped ones), none named, one not written as a literal, arguments unpacked
+(`*args`, `**kwargs`), and `Text` used any other way (stored, passed, imported
+under another name), since it could then be called with any font. It refuses
+`DimensionLine`, `ExtensionLine`, `TechnicalDrawing`, and a `make_text`,
+`make_triad` or `symbol` attribute, as before: each takes its font from
+elsewhere (the machine, or the font build123d bundles, which an installed font
+of that family overrides).
+
+What a recipe is handed as `Text` (`script_runtime.py`, which the `runtime`
+part covers) draws the named family from its shipped file, registered over any
+installed font of that family, in its regular face, and refuses a character the
+file does not draw, which the kernel would otherwise fill in from whatever font
+the machine has. So a text leaf's solid depends on the shipped file's bytes,
+which the `fonts` part keys, and on nothing the machine has installed.
 
 ### What a keyed build relies on
 
@@ -394,7 +415,8 @@ enforced yet. Keys assume what they will require:
 - leaves are in millimetres; an item from a metre domain is converted where it
   enters;
 - `math` is allowed beside build123d;
-- text is drawn only in fonts the engine ships, and none ship yet;
+- text is drawn only in fonts the engine ships ([Text](#text)), which `leaf_key`
+  applies now;
 - nothing depends on object identity (`repr()` of a function or an object, `id`,
   the order of a set of shapes).
 
@@ -417,7 +439,8 @@ enforced yet. Keys assume what they will require:
 | `leaf_key(source, params, types, toolchain)` | a leaf's key |
 | `part_key(leaf, solid)` | the key of one solid of a leaf that builds several |
 | `item_key(document)` | an item's key |
-| `PARAM_TYPES`, `HELPER_SOURCES`, `RUN_AND_BAKE_FILES` | the constants above |
+| `fonts_digest()` | the `fonts` part, from the shipped fonts' files |
+| `PARAM_TYPES`, `HELPER_SOURCES`, `RUN_AND_BAKE_FILES`, `SHIPPED_FONTS`, `FONTS_DIR` | the constants above |
 
 ## The vectors
 

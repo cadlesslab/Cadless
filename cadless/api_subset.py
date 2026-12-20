@@ -23,6 +23,8 @@ Policy shape (see ADR-0003):
 
 from __future__ import annotations
 
+from cadless.item_key import SHIPPED_FONTS
+
 # Modules the generated script is permitted to import.
 ALLOWED_IMPORT_MODULES: frozenset[str] = frozenset(
     {
@@ -261,6 +263,10 @@ _BUILTINS_LISTED = ", ".join(
     sorted(SCRIPT_BUILTINS, key=lambda name: (name[0].isupper(), name.lower()))
 )
 
+# The fonts a recipe may draw text in, named as the model is to name them.
+_FONTS_LISTED = " or ".join(f'"{family}"' for family in SHIPPED_FONTS)
+_FIRST_FONT = next(iter(SHIPPED_FONTS))
+
 # Curated description of the allowed build123d surface, injected into the system
 # prompt so the model targets exactly what the validator permits.
 API_SUBSET_DOC = f"""\
@@ -288,6 +294,9 @@ Rules the generated code MUST follow:
   * The only attributes a script sets are `.label`, `.color`, `.location`,
     `.position`, `.orientation`, `.parent` and `.children`, on objects it made.
   * Build text with f-strings: `.format()` is not available.
+  * Text draws only in a font the engine ships -- {_FONTS_LISTED} -- named as a
+    literal: Text("A1", 8, font="{_FIRST_FONT}"). No font_path or font_style, and
+    only characters that font draws.
   * The only builtins are {_BUILTINS_LISTED}; there is no type(), getattr() or
     hasattr().
   * Use millimetres as the unit.

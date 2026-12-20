@@ -34,13 +34,16 @@ from types import MappingProxyType
 
 __all__ = [
     "DEFINITIONS_VERSION",
+    "FONTS_DIR",
     "HELPER_SOURCES",
     "PARAM_TYPES",
     "RUN_AND_BAKE_FILES",
+    "SHIPPED_FONTS",
     "ItemKeyError",
     "canonical_params",
     "canonical_pose",
     "canonical_recipe",
+    "fonts_digest",
     "helpers_called",
     "is_toolchain",
     "item_key",
@@ -316,13 +319,32 @@ _NESTING_LIMIT = 100
 # literal whatever the setting, and the key cannot depend on it.
 _HUGE_INTEGER = 10**640
 
-# The build123d names and attributes that draw text. Text needs a font, and no
-# font ships with the engine for recipes, so a leaf that draws text has nothing in
-# its key to say which font built it. make_triad and the symbol of a rigid or ball
-# joint draw letters in the font build123d bundles, which it registers without
-# overriding a font of that family already installed, so what they draw depends on
-# the machine too. Every symbol is refused, since the name cannot say whose it is.
-_DRAWS_TEXT = frozenset({"Text", "DimensionLine", "ExtensionLine", "TechnicalDrawing"})
+#: The fonts a recipe may draw text in: each family a recipe names, and its file
+#: in :data:`FONTS_DIR` beside this module, a regular face. The script runtime draws
+#: a family from its file alone, and the toolchain's ``fonts`` part keys each
+#: family with its file's bytes.
+SHIPPED_FONTS: Mapping[str, str] = MappingProxyType(
+    {"DejaVu Sans": "DejaVuSans.ttf", "DejaVu Sans Mono": "DejaVuSansMono.ttf"}
+)
+
+#: The directory beside this module that holds :data:`SHIPPED_FONTS`.
+FONTS_DIR = "fonts"
+
+# The one build123d name a recipe draws text with: a call naming a shipped font.
+_TEXT = "Text"
+
+# Text's parameters up to the font, by position, and the ones that would draw it
+# from elsewhere than a shipped file.
+_TEXT_FONT_AT = 2
+_TEXT_FONT_ELSEWHERE = ("font_path", "font_style")
+
+# The build123d names and attributes that draw text otherwise. DimensionLine,
+# ExtensionLine and TechnicalDrawing pick their own font, and make_text takes one
+# from the machine. make_triad and the symbol of a rigid or ball joint draw
+# letters in the font build123d bundles, which it registers without overriding a
+# font of that family already installed, so what they draw depends on the
+# machine too. Every symbol is refused, since the name cannot say whose it is.
+_DRAWS_TEXT = frozenset({"DimensionLine", "ExtensionLine", "TechnicalDrawing"})
 _DRAWS_TEXT_ATTRIBUTES = frozenset({"make_text", "make_triad", "symbol"})
 
 #: Each engine helper a recipe is handed, by name, and the files beside this
@@ -590,7 +612,7 @@ _DIGEST = r"[0-9a-f]{64}"
 _TOOLCHAIN_FORM = re.compile(
     "".join(f"{part}={_DISTRIBUTION};" for part, _ in _KERNEL)
     + r"python=[0-9]{1,4}\.[0-9]{1,4};platform=[A-Za-z0-9._-]{1,128};"
-    + f"runtime={_DIGEST};helpers=(?:{_DIGEST}|-);fonts=-"
+    + f"runtime={_DIGEST};helpers=(?:{_DIGEST}|-);fonts={_DIGEST}"
 )
 
 
@@ -610,7 +632,7 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
 
     ``build123d=<distribution>==<version>;ocp=<distribution>==<version>;
     python=<major>.<minor>;platform=<sys.platform>-<machine>;runtime=<sha256>;
-    helpers=<sha256 or ->;fonts=-``
+    helpers=<sha256 or ->;fonts=<sha256>``
 
     Each kernel part names the installed distribution that provides the module and
     its version, read from package metadata without importing the kernel.
@@ -618,8 +640,9 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     ``RUN_AND_BAKE_FILES`` to the sha256 of its bytes, and
     :data:`REQUIREMENTS_ENTRY` to :func:`requirements_digest`; ``helpers`` is the same over
     the files ``HELPER_SOURCES`` lists for ``helpers`` (the names ``helpers_called``
-    returns), or ``-`` when there are none. No fonts ship for recipes, so ``fonts``
-    is ``-`` and ``leaf_key`` refuses a recipe that draws text. The engine's version
+    returns), or ``-`` when there are none. ``fonts`` is :func:`fonts_digest`, for
+    every recipe, so a leaf that draws text in a shipped font is keyed on that
+    font's bytes. The engine's version
     number is left out: a change to the code that builds a solid changes a hashed
     file, and a kernel upgrade a kernel part. Code that only starts, holds or
     carries a build (the worker, its clocks, caps and transport) is not hashed.
@@ -630,8 +653,8 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     Raises ``ItemKeyError`` when ``helpers`` is not a collection of names, for a
     helper ``HELPER_SOURCES`` does not list, a kernel module that no installed
     distribution provides, that more than one does, or that Python would import
-    from a file its distribution did not install, or a hashed file that cannot be
-    read.
+    from a file its distribution did not install, or a hashed file or a shipped
+    font that cannot be read.
     """
     if isinstance(helpers, (str, bytes)):
         raise ItemKeyError(
@@ -653,8 +676,22 @@ def toolchain_identity(helpers: Iterable[str] = ()) -> str:
     parts.append(f"runtime={runtime_digest(runtime)}")
     helper_files = {file for name in names for file in HELPER_SOURCES[name]}
     parts.append(f"helpers={_files_digest(helper_files) if helper_files else '-'}")
-    parts.append("fonts=-")
+    parts.append(f"fonts={fonts_digest()}")
     return ";".join(parts)
+
+
+@_refused_when_too_deep
+def fonts_digest() -> str:
+    """The ``fonts`` part of a toolchain: :func:`runtime_digest` of each family of
+    :data:`SHIPPED_FONTS` mapped to the sha256 of its file's bytes.
+
+    Keyed by family rather than by file, so which file a family names is keyed
+    too. Raises ``ItemKeyError`` where a shipped font cannot be read.
+    """
+    files = _file_digests(f"{FONTS_DIR}/{file}" for file in SHIPPED_FONTS.values())
+    return runtime_digest(
+        {family: files[f"{FONTS_DIR}/{file}"] for family, file in SHIPPED_FONTS.items()}
+    )
 
 
 def _kernel_parts() -> list[str]:
@@ -809,16 +846,16 @@ def leaf_key(
     calls a helper (so one leaf has one key); when its ``python`` part is not the
     running interpreter's major.minor, since the canonical recipe is that
     interpreter's ``ast.unparse``; when it is not in the form
-    ``toolchain_identity`` writes; and when the recipe draws text, since the font
-    it would be drawn in is in no part of the key.
+    ``toolchain_identity`` writes; and when the recipe draws text otherwise than
+    by calling ``Text`` with a literal family of :data:`SHIPPED_FONTS` and no
+    ``font_path`` or ``font_style``, since the font it would be drawn in would be
+    in no part of the key.
     """
     recipe, names = _canonical_recipe(source)
     canonical = canonical_params(params, types)
-    if _draws_text(source):
-        raise ItemKeyError(
-            "the recipe draws text, and no font ships with the engine for recipes, so no "
-            "key can say which font built it"
-        )
+    refused = _text_refusal(source)
+    if refused is not None:
+        raise ItemKeyError(refused)
     undeclared, absent = sorted(set(names) - set(types)), sorted(set(types) - set(names))
     if undeclared or absent:
         raise ItemKeyError(
@@ -830,19 +867,89 @@ def leaf_key(
     ).hexdigest()
 
 
-def _draws_text(source: str) -> bool:
-    # A text-drawing name counts used as a name (a store included), as an attribute
-    # (build123d.Text) or through an import under another name (from build123d
-    # import Text as T). Telling a recipe's own name from build123d's is not worth
-    # the risk of keying a font-dependent solid.
-    for node in ast.walk(_parse_recipe(source)):
-        if isinstance(node, ast.Name) and node.id in _DRAWS_TEXT:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr in _DRAWS_TEXT | _DRAWS_TEXT_ATTRIBUTES:
-            return True
-        if isinstance(node, ast.alias) and node.name.rpartition(".")[2] in _DRAWS_TEXT:
-            return True
-    return False
+def _text_refusal(source: str) -> str | None:
+    # Why the recipe's text could be drawn in a font no part of the key names, or
+    # None. Text is drawn only by a call to Text, by that name or as an attribute
+    # (build123d.Text), naming a shipped family as a literal. Any other use of the
+    # name -- stored, passed, imported under another -- could be called with any
+    # font, and telling a recipe's own name from build123d's is not worth the risk
+    # of keying a font-dependent solid.
+    shipped = ", ".join(repr(family) for family in SHIPPED_FONTS)
+    tree = _parse_recipe(source)
+    called = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _names_text(node.func):
+            called.add(id(node.func))
+            refused = _text_call_refusal(node, shipped)
+            if refused is not None:
+                return refused
+    for node in ast.walk(tree):
+        if _names_text(node) and id(node) not in called:
+            return (
+                "the recipe draws text: Text is called by name, Text(...), or as an "
+                "attribute, never stored, passed or imported under another name"
+            )
+        if isinstance(node, ast.alias) and node.name.rpartition(".")[2] == _TEXT:
+            if node.asname not in (None, _TEXT):
+                return "the recipe draws text: Text is called by name, not imported as another"
+        named = (
+            node.id
+            if isinstance(node, ast.Name)
+            else node.attr
+            if isinstance(node, ast.Attribute)
+            else node.name.rpartition(".")[2]
+            if isinstance(node, ast.alias)
+            else None
+        )
+        if named in _DRAWS_TEXT or (
+            isinstance(node, ast.Attribute) and named in _DRAWS_TEXT_ATTRIBUTES
+        ):
+            return (
+                f"the recipe draws text with {named}, which takes its font from elsewhere "
+                f"than the fonts the engine ships ({shipped}): draw it with Text naming one"
+            )
+    return None
+
+
+def _names_text(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == _TEXT) or (
+        isinstance(node, ast.Attribute) and node.attr == _TEXT
+    )
+
+
+def _text_call_refusal(call: ast.Call, shipped: str) -> str | None:
+    # Why one call to Text could draw in a font no part of the key names, or None.
+    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+        keyword.arg is None for keyword in call.keywords
+    ):
+        return "the recipe draws text with Text's arguments unpacked, so its font cannot be read"
+    elsewhere = [
+        name
+        for at, name in enumerate(_TEXT_FONT_ELSEWHERE, start=_TEXT_FONT_AT + 1)
+        if len(call.args) > at
+    ] + [keyword.arg for keyword in call.keywords if keyword.arg in _TEXT_FONT_ELSEWHERE]
+    if elsewhere:
+        return (
+            f"the recipe draws text with {elsewhere[0]} given, which can draw it from elsewhere "
+            f"than the fonts the engine ships: name one of {shipped} as font, and nothing else"
+        )
+    given = [keyword.value for keyword in call.keywords if keyword.arg == "font"]
+    if len(call.args) > _TEXT_FONT_AT:
+        given.append(call.args[_TEXT_FONT_AT])
+    if not given:
+        return f"the recipe draws text without naming its font: give font= one of {shipped}"
+    (font,) = given[:1]
+    if not (isinstance(font, ast.Constant) and isinstance(font.value, str)):
+        return (
+            "the recipe draws text in a font that is not written as a literal, so the key "
+            f"cannot say which: write font= as one of {shipped}"
+        )
+    if font.value not in SHIPPED_FONTS:
+        return (
+            f"the recipe draws text in the font {_shown(font.value)}, which the engine does not "
+            f"ship: name one of {shipped}"
+        )
+    return None
 
 
 def _toolchain(toolchain: object, source: str) -> bytes:
