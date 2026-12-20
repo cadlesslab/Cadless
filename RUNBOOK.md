@@ -94,7 +94,8 @@ are not recalled, and the operator retires those.
 
 - **Format 2.** A closure is kept by key under `imported-items/`, held by the
   principal that imported it (at most 1,250 keys and 128 MiB each, an eighth
-  of the store; 413 past it), and its root opened as one catalog item whose step is the flattened
+  of the store; 413 past it; the store's caps count each holder's hold, so a key
+  held by two callers counts twice), and its root opened as one catalog item whose step is the flattened
   script, rebuilt like any step. A format-2 package carrying a signature is
   refused. `GET /packages/items` lists the caller's keys and
   `DELETE /packages/items/{key}` lets go of one; files go once nobody holds it.

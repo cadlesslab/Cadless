@@ -28,7 +28,7 @@ export interface SceneView {
 }
 
 /** How many pixels across a sphere of `radius` at `centre` is on screen. */
-function pixelsAcross(centre: THREE.Vector3, radius: number, camera: THREE.Camera, height: number): number {
+export function pixelsAcross(centre: THREE.Vector3, radius: number, camera: THREE.Camera, height: number): number {
   const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion).multiplyScalar(radius);
   const a = centre.clone().project(camera);
   const b = centre.clone().add(up).project(camera);
@@ -36,7 +36,7 @@ function pixelsAcross(centre: THREE.Vector3, radius: number, camera: THREE.Camer
 }
 
 /** Each item's largest size on screen, of the leaves not hidden. */
-function largestOnScreen(view: SceneView, hidden: readonly number[], camera: THREE.Camera, height: number): Map<string, number> {
+export function largestOnScreen(view: SceneView, hidden: readonly number[], camera: THREE.Camera, height: number): Map<string, number> {
   const largest = new Map<string, number>();
   view.leaves.forEach((leaf, i) => {
     const bbox = view.doc.items[leaf.item]?.bbox;
@@ -50,6 +50,17 @@ function largestOnScreen(view: SceneView, hidden: readonly number[], camera: THR
     largest.set(leaf.item, Math.max(largest.get(leaf.item) ?? 0, px));
   });
   return largest;
+}
+
+/** The level each item asks for at its largest size on screen, of the levels
+ * it is served at: what a still camera has the model load. */
+export function levelsWanted(view: SceneView, hidden: readonly number[], camera: THREE.Camera, height: number): Map<string, string> {
+  const wanted = new Map<string, string>();
+  for (const [key, px] of largestOnScreen(view, hidden, camera, height)) {
+    const lod = lodFor(px, Object.keys(view.doc.items[key]?.mesh ?? {}));
+    if (lod) wanted.set(key, lod);
+  }
+  return wanted;
 }
 
 export function InstancedScene({ view, color }: { view: SceneView; color: () => THREE.Color }) {
@@ -85,10 +96,7 @@ export function InstancedScene({ view, color }: { view: SceneView; color: () => 
     }
     if (at.done || ++at.frames < STILL_FRAMES) return;
     at.done = true;
-    for (const [key, px] of largestOnScreen(view, viewportStore.get().hiddenParts, camera, height)) {
-      const lod = lodFor(px, Object.keys(view.doc.items[key]?.mesh ?? {}));
-      if (lod) model.want(key, lod);
-    }
+    for (const [key, lod] of levelsWanted(view, viewportStore.get().hiddenParts, camera, height)) model.want(key, lod);
   });
 
   const pick = (e: ThreeEvent<MouseEvent>, twice: boolean) => {

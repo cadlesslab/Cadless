@@ -430,9 +430,10 @@ then goes the format-1 way: checked, rebuilt on the build worker, placed and
 loaded, so the item's version code is the flattened script. The flattened
 motion is not written into the opened item yet.
 
-The store holds at most 10,000 items and 1 GiB, and every item of a closure is
-charged against that, held already or not, so a refusal says nothing of what
-anyone else imported. Each key it keeps is held by whoever imported it
+The store holds at most 10,000 items and 1 GiB, counted by holds: each
+holder's hold counts, so a key held by two callers counts twice. Every item of
+a closure is charged against that, held already or not, so a refusal says
+nothing of what anyone else imported. Each key it keeps is held by whoever imported it
 (`imported_holds`), and one source (the importing principal) holds at most an
 eighth of the store (1,250 keys, 128 MiB), counted on keys new to it. Both are
 checked before anything is written, in the request and again under the import
