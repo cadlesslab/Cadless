@@ -117,7 +117,9 @@ WRITABLE_ATTRIBUTES: frozenset[str] = frozenset(
 
 # build123d names a script is never handed, as a name or as an attribute: its
 # file and network functions, and its font manager, which scans and opens font
-# files wherever it is pointed.
+# files wherever it is pointed. So too ``make_text``, which opens any font file
+# it is given, and the ``font_path`` keyword that names one: a script draws text
+# through ``Text``, which draws in the shipped fonts.
 BUILD123D_WITHHELD: frozenset[str] = frozenset(
     {
         "Export2D",
@@ -126,6 +128,8 @@ BUILD123D_WITHHELD: frozenset[str] = frozenset(
         "FontManager",
         "Mesher",
         "available_fonts",
+        "font_path",
+        "make_text",
         "export_brep",
         "export_gltf",
         "export_step",

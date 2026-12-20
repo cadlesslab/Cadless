@@ -1825,12 +1825,13 @@ def test_a_forged_result_line_and_an_exit_never_pass_for_a_build():
 def test_a_kernel_message_never_reaches_the_result_line(tmp_path):
     # The kernel writes its messages to the process's stdout itself, and an
     # unknown font's name comes back in one: run as run_code runs the child.
-    # make_text, since the Text a script is handed refuses a font not shipped
-    # before the kernel looks for it.
+    # A dimension line's draft, since the Text a script is handed refuses a
+    # font not shipped before the kernel looks for it.
     code_file = tmp_path / "model.py"
     code_file.write_text(
         "from build123d import *\n"
-        "result = extrude(Compound.make_text('A', 10, font='MARK-no-such-font'), 1)\n"
+        "line = DimensionLine([(0, 0, 0), (40, 0, 0)], draft=Draft(font='MARK-no-such-font'))\n"
+        "result = extrude(line, 1)\n"
     )
 
     proc = subprocess.run(

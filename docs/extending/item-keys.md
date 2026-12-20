@@ -327,7 +327,10 @@ under another name), since it could then be called with any font. It refuses
 `DimensionLine`, `ExtensionLine`, `TechnicalDrawing`, and a `make_text`,
 `make_triad` or `symbol` attribute, as before: each takes its font from
 elsewhere (the machine, or the font build123d bundles, which an installed font
-of that family overrides).
+of that family overrides). The script gate withholds `make_text` and the
+`font_path` keyword from every script, keyed or not; a script that is not a
+leaf (a chat build, which is not keyed) may still draw a dimension line, in a
+font the machine finds by its name.
 
 What a recipe is handed as `Text` (`script_runtime.py`, which the `runtime`
 part covers) draws the named family from its shipped file, registered over any
@@ -415,8 +418,8 @@ enforced yet. Keys assume what they will require:
 - leaves are in millimetres; an item from a metre domain is converted where it
   enters;
 - `math` is allowed beside build123d;
-- text is drawn only in fonts the engine ships ([Text](#text)), which `leaf_key`
-  applies now;
+- a leaf draws text only in fonts the engine ships ([Text](#text)), which
+  `leaf_key` applies now;
 - nothing depends on object identity (`repr()` of a function or an object, `id`,
   the order of a set of shapes).
 
