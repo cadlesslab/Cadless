@@ -507,3 +507,25 @@ def test_a_shell_whose_dovetails_found_no_room_is_not_offered_pegs():
 def test_a_clearance_outside_what_a_printer_holds_is_refused(clearance):
     with pytest.raises(JoineryError, match="clearance"):
         split_and_join(_plate(), SEAM, Axis.Z, clearance)
+
+
+@pytest.mark.parametrize(("keep", "index"), [("behind", 0), ("ahead", 1)])
+def test_keep_returns_the_one_half_the_pair_holds_at_that_place(keep, index):
+    pair = split_and_join(_plate(), SEAM, Axis.Z, CLEARANCE)
+
+    half = split_and_join(_plate(), SEAM, Axis.Z, CLEARANCE, keep=keep)
+
+    assert half.volume == pytest.approx(pair[index].volume, rel=1e-9)
+    assert half.label == pair[index].label
+    expected, got = pair[index].bounding_box(), half.bounding_box()
+    assert (*got.min, *got.max) == pytest.approx((*expected.min, *expected.max), abs=1e-9)
+
+
+@pytest.mark.parametrize("keep", ["both", "", 1, "Behind"])
+def test_keep_names_one_half_or_is_refused_before_anything_is_cut(keep, monkeypatch):
+    monkeypatch.setattr(
+        "cadless.joinery._halves", lambda *args: pytest.fail("cut before keep was read")
+    )
+
+    with pytest.raises(JoineryError, match="keep must be 'behind' or 'ahead'"):
+        split_and_join(_plate(), SEAM, Axis.Z, CLEARANCE, keep=keep)

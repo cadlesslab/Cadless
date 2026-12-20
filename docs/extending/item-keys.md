@@ -19,13 +19,14 @@ below are what it does, written down so that they can be reviewed, and pinned by
 the shared vectors in `cadless/item_key_vectors.json`, which hold leaf cases for
 Python 3.12, 3.13 and 3.14.
 
-These are **definitions version 3** (`DEFINITIONS_VERSION`).
+These are **definitions version 4** (`DEFINITIONS_VERSION`).
 
 | Version | What it changed |
 | --- | --- |
 | 1 | leaf and item keys |
 | 2 | added part keys, locations and the members document; every key version 1 gave is unchanged |
 | 3 | the `runtime` part covers `child_launch.py` in place of `worker.py`, so a release that changes only the worker keeps every key; a members document is written with `3`; `runtime_digest` and the `runtime` vectors |
+| 4 | a seam `split_and_join` makes is two leaves, each its part's recipe closed by a call that keeps one half (`keep=`), so each half is keyed and rebuilt on its own; a members document is written with `4`; leaf vectors for half of a seam |
 
 ## What each key covers
 
@@ -201,7 +202,11 @@ a leaf key is computed on the Python its toolchain names.
 ### Helpers
 
 A recipe is handed engine helpers rather than importing them; today the only one
-is `split_and_join`. `helpers_called` names the helpers a recipe loads by their
+is `split_and_join`. Its `keep` argument, `"behind"` or `"ahead"`, returns one half
+of the seam rather than the pair: a seam made as a change to a tree of nodes
+(`node_tree.split`) is two leaves, each the part's recipe closed by one call
+that keeps its own half, so each half has a leaf key of its own and a change to
+one half rebuilds it alone. `helpers_called` names the helpers a recipe loads by their
 bare name. A load counts even where the recipe binds that name itself: telling a
 recipe's own function from the engine's is not worth the risk of leaving a
 helper's source out of its key. `HELPER_SOURCES` lists, for each helper, the files
@@ -363,7 +368,7 @@ The engine stores a build of several parts as one item with members, written as 
 **members document**:
 
 ```json
-{"definitions": 3, "kind": "members", "members": [
+{"definitions": 4, "kind": "members", "members": [
   {"name": "wheel", "key": "<part key>", "pose": [60, 0, 0, 0, 0, 0, 1], "color": [0.2, 0.2, 0.2, 1]},
   {"name": "body", "key": "<members key>", "pose": [0, 0, 0, 0, 0, 0, 1]}
 ]}

@@ -352,9 +352,9 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    verdict on it — and its findings go back to where the edit was made.
    The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
    a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
-   stored leaves are read, only a touched leaf is built. A lone leaf's script takes
-   its new params; a members tree's keeps its parent's, marked `from_tree` against
-   whole-script edits. One built at another scale is not node-edited yet.
+   stored leaves are read, only a touched leaf is built; `split` cuts a leaf into two
+   members, each its recipe keeping one half (`keep=`). A lone leaf's script takes
+   its new params; a members tree's keeps its parent's, marked `from_tree` against whole-script edits. One built at another scale is not node-edited yet.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

@@ -1,6 +1,6 @@
 {
-  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version. From definitions 3, run_and_bake_files names the engine files a toolchain's runtime part covers, and each runtime case gives that part from each file's sha256 digest.",
-  "definitions": 3,
+  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version. From definitions 3, run_and_bake_files names the engine files a toolchain's runtime part covers, and each runtime case gives that part from each file's sha256 digest. From definitions 4, a seam split_and_join makes is two leaves, each its part's recipe closed by a call that keeps one half (split_and_join's keep).",
+  "definitions": 4,
   "run_and_bake_files": [
     "script_runtime.py",
     "api_subset.py",
@@ -957,6 +957,19 @@
       "key": "fafc87b936634c287201e7adfd9b67535e8f6c79d5721163934b7072786374de"
     },
     {
+      "name": "half-of-a-seam-py3.13",
+      "python": "3.13",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "key": "1d2c0a1dc3e84cb28ea89c9fbc7134ee97fb9c3dd73b8e6faeaa5411d364a995"
+    },
+    {
       "name": "refused-helper-missing-from-toolchain-py3.13",
       "python": "3.13",
       "source": "from build123d import *\nparams = {'length': 300.0, 'clearance': 0.2}\nbeam = Box(params['length'], 20, 10)\nplane = Plane(origin=(0, 0, 0), z_dir=(1, 0, 0))\nleft, right = split_and_join(beam, plane, (0, 0, 1), params['clearance'])\n",
@@ -1230,6 +1243,19 @@
       "key": "f8824c59b12b80e664a580f7ad3197f649b2d4048e14b39e36fa44be47231027"
     },
     {
+      "name": "half-of-a-seam-py3.12",
+      "python": "3.12",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "key": "cf058298e519d5f5f59f035f5920fc8753458e70cd7e8ea1ae00291447e7d83e"
+    },
+    {
       "name": "refused-helper-missing-from-toolchain-py3.12",
       "python": "3.12",
       "source": "from build123d import *\nparams = {'length': 300.0, 'clearance': 0.2}\nbeam = Box(params['length'], 20, 10)\nplane = Plane(origin=(0, 0, 0), z_dir=(1, 0, 0))\nleft, right = split_and_join(beam, plane, (0, 0, 1), params['clearance'])\n",
@@ -1501,6 +1527,19 @@
       },
       "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
       "key": "25e20c433bf8135a8cb1cc5d2e372c3d72d0df183fc380d82e4d2a55fe634719"
+    },
+    {
+      "name": "half-of-a-seam-py3.14",
+      "python": "3.14",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "key": "3468628be02755ce142cf0223e79e5e51ed81a6a60d6fbeb53bb9116470f6793"
     },
     {
       "name": "refused-helper-missing-from-toolchain-py3.14",
@@ -1917,6 +1956,42 @@
         ]
       },
       "key": "a6233286d633bf88661093b127152c9f9adf58c507078e3b362b7b7865779f63"
+    },
+    {
+      "name": "members-document-a-seam-definitions-4",
+      "document": {
+        "definitions": 4,
+        "kind": "members",
+        "members": [
+          {
+            "name": "behind",
+            "key": "4497026c45cb1abd4f38eda28c426ac7b20eab872668f8bd5341bb854ba256c4",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          {
+            "name": "ahead",
+            "key": "a7eb54ccf4151fc5df5c2499c28e084feff0a06d46b0378c8484fcb05e22ee37",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "cf4a6720ec9016b031b32c7ccdf8022600f39213571522adc97ad943d3840c7a"
     }
   ],
   "part": [

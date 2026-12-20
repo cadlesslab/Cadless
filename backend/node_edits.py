@@ -43,6 +43,7 @@ from cadless.node_tree import (
     rekeyed,
     reparametrized,
     same_tree,
+    split,
     to_closure,
     with_member,
     without_member,
@@ -348,6 +349,36 @@ async def add_member(
         return with_member(tree, path, Member(name, node, at, color))  # type: ignore[arg-type]
 
     return await change(store, version_id, edit, action="add a member")
+
+
+async def split_leaf(
+    store: ScopedStore,
+    version_id: int,
+    path: str,
+    *,
+    origin: object,
+    normal: object,
+    insert_along: object,
+    clearance: object,
+) -> Changed:
+    """Cut the leaf ``path`` names at a seam into two members, each built as a leaf of its own.
+
+    As :func:`cadless.node_tree.split` makes the change; the halves are then
+    built and checked as any other change's members are.
+    """
+    return await change(
+        store,
+        version_id,
+        lambda tree: split(
+            tree,
+            path,
+            origin=origin,
+            normal=normal,
+            insert_along=insert_along,
+            clearance=clearance,
+        ),
+        action="cut it at a seam",
+    )
 
 
 async def remove_member(store: ScopedStore, version_id: int, path: str) -> Changed:

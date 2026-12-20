@@ -941,3 +941,56 @@ def test_a_tree_whose_node_is_gone_is_not_read(hosted):
 
     assert answered.status_code == 404
     assert "is gone" in answered.json()["detail"]
+
+
+def _plate(width: float) -> str:
+    return f"from build123d import Box\nparams = {{'w': {width!r}}}\nresult = Box(params['w'], 100, 10)\n"
+
+
+_SEAM = {"origin": [0, 0, 0], "normal": [1, 0, 0], "insert_along": [0, 0, 1], "clearance": 0.2}
+
+
+@measures
+def test_a_seam_cut_by_route_is_two_members_built_apart_and_checked_as_a_pair(
+    store, client, monkeypatch
+):
+    monkeypatch.setattr(settings, "assembly_enabled", True)
+    plate = MembersNode(None, (Member("plate", LeafNode(None, _plate(300.0), {"w": 300.0})),))
+    _pid, vid = asyncio.run(_planted(store, plate, assembly=True))
+    built = _counting_builds(monkeypatch)
+
+    cut = client.post(f"/versions/{vid}/nodes/plate/split", json=_SEAM, headers=A)
+
+    assert cut.status_code == 200, cut.text
+    out = cut.json()
+    halves = out["tree"]["members"][0]["members"]
+    assert [h["name"] for h in halves] == ["behind", "ahead"]
+    assert len({h["key"] for h in halves}) == 2
+    assert len(built) == 2
+    assert out["assembly_findings"] is None
+    # Each half is a leaf of its own: reparametrizing one builds it alone.
+    built.clear()
+    again = client.post(
+        f"/versions/{out['version']['id']}/nodes/plate/behind/reparametrize",
+        json={"params": {"w": 280.0}},
+        headers=A,
+    )
+    assert again.status_code == 200, again.text
+    assert len(built) == 1
+
+
+@measures
+def test_a_seam_whose_halves_the_assembly_check_refuses_writes_no_version(
+    store, client, monkeypatch
+):
+    monkeypatch.setattr(settings, "assembly_enabled", True)
+    plate = MembersNode(None, (Member("plate", LeafNode(None, _plate(900.0), {"w": 900.0})),))
+    _pid, vid = asyncio.run(_planted(store, plate, assembly=True))
+    before = _rows(store, "script_versions")
+
+    # Cut in two, each half is still past any printer's bed.
+    cut = client.post(f"/versions/{vid}/nodes/plate/split", json=_SEAM, headers=A)
+
+    assert cut.status_code == 422, cut.text
+    assert cut.json()["detail"].startswith("assembly:")
+    assert _rows(store, "script_versions") == before

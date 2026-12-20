@@ -96,7 +96,7 @@ def _cut(text: str) -> str:
 #: The version of the definitions this module implements, which the vector file
 #: beside it records too. A change to any canonical form or key ships as a new
 #: version with new vectors.
-DEFINITIONS_VERSION = 3
+DEFINITIONS_VERSION = 4
 
 
 # JSON numbers are IEEE 754 doubles: an integer past this magnitude cannot be
