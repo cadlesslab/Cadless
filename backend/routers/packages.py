@@ -31,28 +31,37 @@ from backend.deps import get_principal, get_store
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog.importer import (
+    MOST_HELD_BYTES_PER_SOURCE,
+    MOST_HELD_ITEMS_PER_SOURCE,
     CatalogImportConflict,
     CatalogImportError,
     CatalogImportNoBuilder,
     CatalogImportTooLarge,
     CatalogImportUnavailable,
+    ClosureOpening,
     ImportResult,
     Occupation,
     StagedImport,
     check_package,
+    closure_as_item,
     discard_item_dir,
     discard_set_aside,
     discard_staged,
+    import_closure,
     keep_unrestored,
     occupants_of,
     place_staged,
     put_back,
+    refuse_past_source_quota,
+    refuse_past_store_caps,
+    remove_stored_item,
     set_aside,
     stage_package,
 )
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import clear_house, load_house
 from cadless.catalog.pack import (
+    CLOSURE_FORMAT,
     MAX_UNCOMPRESSED_BYTES,
     ClsError,
     ClsPackage,
@@ -210,28 +219,47 @@ async def import_catalog(
         package = await _read(
             await _received(request), expected_digest=expected_digest or None, closing=True
         )
+        origin = _origin(filename)
+        app = request.app
         # Held to its end like the read: the check runs in a worker thread
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
-        await to_completion(_check_now(store, package))
-        origin = _origin(filename)
-        app = request.app
+        if package.format_version == CLOSURE_FORMAT:
+            opening = await to_completion(_check_closure_now(app, store, package))
 
-        async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
-            try:
-                return await _place_read(
-                    app,
-                    store,
-                    package,
-                    origin=origin,
-                    recorded=None,
-                    expected_digest=expected_digest or None,
-                    overwrite=False,
-                    turn_deadline=deadline,
-                    closing=closing,
-                )
-            finally:
-                admissions.release()
+            async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
+                try:
+                    return await _place_closure(
+                        app,
+                        store,
+                        package,
+                        opening,
+                        origin=origin,
+                        expected_digest=expected_digest or None,
+                        turn_deadline=deadline,
+                        closing=closing,
+                    )
+                finally:
+                    admissions.release()
+
+        else:
+            await to_completion(_check_now(store, package))
+
+            async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
+                try:
+                    return await _place_read(
+                        app,
+                        store,
+                        package,
+                        origin=origin,
+                        recorded=None,
+                        expected_digest=expected_digest or None,
+                        overwrite=False,
+                        turn_deadline=deadline,
+                        closing=closing,
+                    )
+                finally:
+                    admissions.release()
 
         try:
             job_id = jobs.start(owner, work)
@@ -285,6 +313,52 @@ async def import_job(
 _NOT_STORED = {"Cache-Control": "no-store"}
 
 
+@router.get("/items")
+async def imported_items(
+    response: Response, store: ScopedStore = Depends(get_store)
+) -> dict[str, Any]:
+    """The keys the caller holds in the format-2 store, each with the bytes it counts
+    against their quota, and that quota.
+
+    Only the caller's: whether anyone else holds a key, or what else the store
+    holds, is never told, so a key cannot be used to learn what someone imported.
+    Never stored by a cache: it is the caller's own, and changes with each import.
+    """
+    held = await store.imported_held()
+    response.headers.update(_NOT_STORED)
+    return {
+        "items": [{"key": key, "bytes": size} for key, size in held.items()],
+        "most_items": MOST_HELD_ITEMS_PER_SOURCE,
+        "most_bytes": MOST_HELD_BYTES_PER_SOURCE,
+    }
+
+
+@router.delete("/items/{key}", status_code=204)
+async def remove_imported_item(
+    request: Request, key: str, store: ScopedStore = Depends(get_store)
+) -> Response:
+    """Let go of the caller's hold on ``key``, and remove its files once nobody holds it.
+
+    A key the caller does not hold is a 404, the same whether someone else holds
+    it or nobody does. The catalog item an import opened is its own copy and
+    stays: this frees what the store keeps, not what was opened from it. Taken
+    under the import gate, so no import can be holding the key it is removing;
+    a gate held past :data:`IMPORT_ADMISSION_TIMEOUT` is a busy refusal (503).
+    """
+    deadline = asyncio.get_running_loop().time() + IMPORT_ADMISSION_TIMEOUT
+
+    async def guarded() -> None:
+        async with _turn(request.app.state.import_gate, deadline, None, what="removal"):
+            if key not in await store.imported_held():
+                raise HTTPException(
+                    status_code=404, detail="You hold no imported item by that key."
+                )
+            await _let_go(store, [key])
+
+    await to_completion(guarded())
+    return Response(status_code=204)
+
+
 def import_jobs(app: FastAPI) -> Jobs:
     """The import jobs of ``app``, made on first use and kept on it as
     ``app.state.import_jobs``, which is where whoever shuts the app down finds
@@ -327,6 +401,93 @@ async def _check_now(store: ScopedStore, package: ClsPackage) -> None:
         await _answered(check_package, package, already_loaded=already_loaded)
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+async def _check_closure_now(
+    app: FastAPI, store: ScopedStore, package: ClsPackage
+) -> ClosureOpening:
+    """Every refusal of the format-2 ``package`` that does not need its rebuild, made
+    now: the closure read and gated, its root flattened, the caller's quota and
+    the store's caps, and the format-1 checks of the package that opens the root.
+
+    A pass claims nothing, as :func:`_check_now`'s does not: the job checks the
+    quota and the caps again inside the import gate.
+    """
+    opening = await _answered(closure_as_item, package)
+    await _refuse_past_room(app, store, opening)
+    await _check_now(store, opening.package)
+    return opening
+
+
+async def _refuse_past_room(app: FastAPI, store: ScopedStore, opening: ClosureOpening) -> None:
+    """Refuse a closure past the caller's quota or the store's caps, counted from the
+    holds; the caps are the installation's, so read from the store unscoped."""
+    await _answered(refuse_past_source_quota, await store.imported_held(), opening.sizes)
+    await _answered(refuse_past_store_caps, await app.state.store.imported_totals(), opening.sizes)
+
+
+async def _let_go(store: ScopedStore, keys: list[str]) -> None:
+    """Let go of the caller's holds on ``keys``, and remove each key nobody holds then.
+
+    A key whose files cannot be removed is logged and left for the sweep at the
+    next start, which removes what nobody holds.
+    """
+    for unheld in await store.release_imported(keys):
+        try:
+            await asyncio.to_thread(remove_stored_item, unheld)
+        except OSError:
+            logger.exception("could not remove the imported item %s", unheld)
+
+
+async def _place_closure(
+    app: FastAPI,
+    store: ScopedStore,
+    package: ClsPackage,
+    opening: ClosureOpening,
+    *,
+    origin: str,
+    expected_digest: str | None,
+    turn_deadline: float | None = None,
+    closing: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Keep a format-2 package's items under their keys for the caller, and open its
+    root as a catalog item, one import at a time.
+
+    Under the gate, in order: the caller's quota and the store's caps, checked
+    again, so nothing is written past either; the caller's holds, recorded before
+    any file is written, so no item is kept that nobody holds; the items kept
+    (:func:`import_closure`); and the root written in as a format-1 package is
+    (:func:`_write_in`). Where either of those last two refuses, the holds this
+    import added are let go and the keys nobody holds then are removed, so a
+    refused import leaves the caller's quota as it was.
+
+    The answer is :func:`_write_in`'s, with the closure's digest, its root key and
+    every key it carries; never which keys the store held before, which would
+    tell the caller what someone else imported.
+    """
+    ledger = ledger_for(store)
+
+    async def guarded() -> dict[str, Any]:
+        async with _turn(app.state.import_gate, turn_deadline, closing):
+            await _refuse_past_room(app, store, opening)
+            totals = await app.state.store.imported_totals()
+            added = await store.hold_imported(opening.sizes)
+            try:
+                await _answered(import_closure, package, stored=totals)
+                placed = await _write_in(
+                    store, ledger, opening.package, origin, None, False, expected_digest
+                )
+            except BaseException:
+                await _let_go(store, added)
+                raise
+            return {
+                **placed,
+                "digest": package.canonical_digest,
+                "root": opening.root,
+                "keys": list(opening.sizes),
+            }
+
+    return await to_completion(guarded())
 
 
 async def place_package(
@@ -453,7 +614,11 @@ async def _place_read(
 
 @asynccontextmanager
 async def _turn(
-    gate: asyncio.Lock, deadline: float | None, closing: asyncio.Event | None
+    gate: asyncio.Lock,
+    deadline: float | None,
+    closing: asyncio.Event | None,
+    *,
+    what: str = "import",
 ) -> AsyncIterator[None]:
     """Hold ``gate``, waiting for it no later than ``deadline`` and only until
     ``closing`` is set, where either is given.
@@ -468,13 +633,13 @@ async def _turn(
             taken = await _acquired(gate, closing)
     except TimeoutError:
         raise _not_started(
-            "This import waited too long for its turn and was not started."
+            f"This {what} waited too long for its turn and was not started."
         ) from None
     if not taken:
-        raise _not_started("This machine is shutting down, so this import was not started.")
+        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
     if closing is not None and closing.is_set():
         gate.release()
-        raise _not_started("This machine is shutting down, so this import was not started.")
+        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
     try:
         yield
     finally:

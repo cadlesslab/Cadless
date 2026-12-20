@@ -20,7 +20,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`; nothing records an interface yet, so it answers only once something does; `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
-| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked and stored under `imported-items/`. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
+| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked, stored under `imported-items/` and held per importer, its root opened as a format-1 item of one flattened step. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 and puts the worker on no network: the API reaches it through a Unix socket on
@@ -310,10 +310,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    part by its place among the file's mesh-carrying nodes, depth first, and from
    the part files where it has none, or the file will not load, does not hold
    the parts the version numbers, or names them otherwise than the version
-   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each
-   placement a node relative to its parent; its meshes by key, served only where
-   a version the caller can read holds the key, and each members node's one
-   merged coarse mesh, an entry the collection counts as holding no files.
+   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
+   a node relative to its parent; meshes by key, served only where a readable version holds
+   the key, and a members node's merged coarse mesh (an entry holding no files). A version
+   with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
    A thumbnail, a guide's drawings and the motion an assembly is played from are
    made *about* a build, and the whole-assembly files are one per build: all are
    served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST

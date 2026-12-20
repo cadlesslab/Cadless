@@ -1232,6 +1232,48 @@ export const getAssemblyMotion = (version: Pick<Version, "id" | "unverified">) =
 export const hasAssemblyMotion = (version: Version): boolean =>
   version.artifacts.some((a) => (a.kind as string) === ASSEMBLY_KIND);
 
+/** A version's scene document: its tree of placements over each distinct item once.
+ *
+ * `nodes[root]` is the version's own item, unplaced; every other node places
+ * its item by `m`, sixteen numbers column by column, relative to its parent,
+ * in the build's frame (Z up, the build's units, which `scale` takes to
+ * millimetres). A node with `children` is an assembly's; `use` is `"opened"`
+ * where the parent opens what it places, else a whole unit. An item's `bbox`
+ * is its least and greatest corners in its own frame, and `mesh` the levels it
+ * can be fetched at by {@link meshUrl}. */
+export interface SceneItem {
+  name: string;
+  kind: string;
+  bbox: [[number, number, number], [number, number, number]] | null;
+  mesh: Record<string, { bytes: number }>;
+}
+
+export interface SceneNode {
+  item: string;
+  name: string;
+  children?: number[];
+  m?: number[];
+  use?: string;
+}
+
+export interface SceneDocument {
+  scene: number;
+  unit: string;
+  scale: number;
+  up: string;
+  root: number;
+  items: Record<string, SceneItem>;
+  nodes: SceneNode[];
+}
+
+/** The scene document of a version; a refusal is thrown as an {@link ApiError}. */
+export const getScene = (versionId: number): Promise<SceneDocument> =>
+  req<SceneDocument>(`/versions/${versionId}/scene`);
+
+/** Where the stored mesh of `key` is served at level `lod` (`lod0` finest). */
+export const meshUrl = (key: string, lod: string): string =>
+  `${BASE}/meshes/${encodeURIComponent(key)}/${encodeURIComponent(lod)}.glb`;
+
 /** The whole build as one file of each. Not {@link ArtifactKind}s: an
  * ArtifactKind is a per-part format fetched by part number, and each of these
  * is one file for the whole build, fetched at an address of its own. */

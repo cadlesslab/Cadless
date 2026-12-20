@@ -1,0 +1,515 @@
+"""Importing a format-2 package through the app and the CLI, and opening its root.
+
+A closure is kept by key under the format-2 store, held by whoever imported it,
+and its root opened as one catalog item whose version's code is the closure's
+flattened script. These tests send the fixture plate, a root placing a plate and
+a clamp of two parts, and read back what each caller can see and remove.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import re
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.routers import packages as packages_router
+from cadless.catalog import cli as cli_module
+from cadless.catalog import importer
+from cadless.catalog.cli import main
+from cadless.catalog.flatten import flatten
+from cadless.catalog.importer import imported_catalog_root, imported_item_store
+from cadless.catalog.item import item_from_document
+from cadless.catalog.ledger import Ledger
+from cadless.catalog.pack import pack_closure
+from cadless.config import settings
+from cadless.identity import (
+    LOCAL,
+    Principal,
+    register_principal_resolver,
+    unregister_principal_resolver,
+)
+from cadless.script_runtime import run_script
+from cadless.store import Store
+from tests.cls_fixtures import FakeRebuild, rebuild_without_a_worker
+from tests.import_jobs import send
+from tests.item_fixtures import assembly, leaf, member
+from tests.test_catalog_flatten import JAW, PLATE, QUARTER, SCREW, _float_params, _pose
+
+META = {"content_version": "1.0.0", "license": "MIT", "title": "Fixture plate"}
+
+
+@pytest.fixture(autouse=True)
+def rebuilt(monkeypatch):
+    """Every import here rebuilds its step through a stand-in for the build worker."""
+    return rebuild_without_a_worker(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def isolate(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+
+@pytest.fixture
+def client(store):
+    with TestClient(create_app(store=store)) as c:
+        yield c
+
+
+@pytest.fixture
+def two_callers():
+    """A build whose resolver tells callers apart by a header it trusts."""
+
+    def resolve(request):
+        return Principal(request.headers.get("x-test-user", "alice"), "Test user")
+
+    register_principal_resolver(resolve)
+    yield
+    unregister_principal_resolver()
+
+
+def plate_documents() -> dict[str, dict]:
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    clamp = assembly("clamp", [member("jaw", jaw), member("screw", screw, at=_pose(3, 0, 0))])
+    root = assembly(
+        "fixture-plate",
+        [member("plate", plate), member("clamp", clamp, at=_pose(5, 2, 4, QUARTER))],
+    )
+    return {"plate": plate, "jaw": jaw, "screw": screw, "clamp": clamp, "root": root}
+
+
+def fixture_plate() -> tuple[bytes, dict[str, dict]]:
+    """The fixture plate as a format-2 package, and its documents by role."""
+    docs = plate_documents()
+    order = [docs[name] for name in ("root", "clamp", "plate", "jaw", "screw")]
+    return pack_closure(order, docs["root"]["key"], meta=META), docs
+
+
+def a_vise() -> tuple[bytes, dict[str, dict]]:
+    """Another root, placing the fixture plate's plate and nothing else."""
+    plate = plate_documents()["plate"]
+    root = assembly("vise", [member("plate", plate)])
+    return pack_closure([root, plate], root["key"], meta=META), {"plate": plate, "root": root}
+
+
+def as_user(user: str) -> dict[str, str]:
+    return {"x-test-user": user}
+
+
+def held(client: TestClient, user: str = "alice") -> set[str]:
+    answer = client.get("/packages/items", headers=as_user(user))
+    assert answer.status_code == 200, answer.text
+    return {item["key"] for item in answer.json()["items"]}
+
+
+def stored_keys() -> set[str]:
+    store = imported_item_store()
+    return {path.name for path in store.iterdir()} if store.is_dir() else set()
+
+
+def test_the_fixture_plate_imported_by_route_opens_as_an_item_whose_version_builds_it(
+    client, store, rebuilt
+):
+    payload, docs = fixture_plate()
+    items = {doc["key"]: item_from_document(doc) for doc in docs.values()}
+    flat = flatten(items, docs["root"]["key"])
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    result = answer.json()
+    assert result["id"] == "fixture-plate"
+    assert result["root"] == docs["root"]["key"]
+    assert set(result["keys"]) == {doc["key"] for doc in docs.values()}
+    assert stored_keys() == set(result["keys"])
+    assert held(client) == set(result["keys"])
+    # The version's code is the flattened script, and it is what the import rebuilt.
+    (version,) = asyncio.run(store.list_versions(result["project_id"]))
+    assert version.code == flat.code
+    assert rebuilt.codes == [flat.code]
+    parts = run_script(version.code, "<opened>")["result"].solids()
+    assert len(parts) == 3
+
+
+@pytest.mark.parametrize("quota", ["MOST_HELD_ITEMS_PER_SOURCE", "MOST_HELD_BYTES_PER_SOURCE"])
+def test_an_import_past_the_sources_quota_is_refused_before_anything_is_written(
+    client, monkeypatch, rebuilt, quota
+):
+    payload, docs = fixture_plate()
+    vise, _ = a_vise()
+    assert send(client, vise).status_code == 200
+    # The vise's plate is held already, so only the four keys new to this source
+    # count; one short of what it would then hold is past the quota.
+    if quota == "MOST_HELD_ITEMS_PER_SOURCE":
+        monkeypatch.setattr(importer, quota, 5)
+    else:
+        holding = client.get("/packages/items").json()["items"]
+        new = importer.closure_as_item(importer.read_cls(payload)).sizes
+        total = sum(item["bytes"] for item in holding) + sum(
+            size for key, size in new.items() if key not in {i["key"] for i in holding}
+        )
+        monkeypatch.setattr(importer, quota, total - 1)
+    before = stored_keys()
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 413, answer.text
+    assert "remove some of yours first" in answer.json()["detail"]
+    assert stored_keys() == before
+    assert held(client) == before
+    assert not list(imported_catalog_root().glob("*/fixture-plate"))
+    assert len(rebuilt.codes) == 1
+
+
+def test_one_callers_held_keys_are_neither_seen_nor_removed_by_another(client, two_callers):
+    payload, docs = fixture_plate()
+    assert send(client, payload).status_code == 200
+    keys = {doc["key"] for doc in docs.values()}
+
+    assert held(client, "alice") == keys
+    assert held(client, "bob") == set()
+    plate = docs["plate"]["key"]
+    refused = client.delete(f"/packages/items/{plate}", headers=as_user("bob"))
+    assert refused.status_code == 404
+    assert stored_keys() == keys
+    assert held(client, "alice") == keys
+
+
+def test_a_key_another_caller_holds_stays_stored_when_one_lets_go(client, two_callers):
+    payload, docs = fixture_plate()
+    vise, vise_docs = a_vise()
+    assert send(client, payload).status_code == 200
+    started = client.post(
+        "/packages/import",
+        content=vise,
+        headers={"Content-Type": "application/octet-stream", **as_user("bob")},
+    )
+    assert settled_as(client, started, "bob").status_code == 200
+    plate, clamp = docs["plate"]["key"], docs["clamp"]["key"]
+    assert held(client, "bob") == {plate, vise_docs["root"]["key"]}
+
+    assert client.delete(f"/packages/items/{plate}", headers=as_user("alice")).status_code == 204
+    assert client.delete(f"/packages/items/{clamp}", headers=as_user("alice")).status_code == 204
+
+    assert plate not in held(client, "alice")
+    assert plate in stored_keys()  # bob still holds it
+    assert clamp not in stored_keys()  # nobody does
+    assert held(client, "bob") == {plate, vise_docs["root"]["key"]}
+
+
+def settled_as(client: TestClient, started, user: str):
+    """The answer the import ``started`` by ``user`` settles on, read as ``user``."""
+    if started.status_code != 202:
+        return started
+    job_id = started.json()["id"]
+    give_up = time.monotonic() + 60
+    while time.monotonic() < give_up:
+        job = client.get(f"/packages/import/{job_id}", headers=as_user(user)).json()
+        if job["state"] == "done":
+            return httpx.Response(200, json=job["result"])
+        if job["state"] == "refused":
+            return httpx.Response(job["status"], json={"detail": job["detail"]})
+        time.sleep(0.01)
+    raise AssertionError(f"import job {job_id} never settled")
+
+
+def test_an_opening_whose_rebuild_fails_lets_go_of_the_holds_it_added(
+    client, two_callers, monkeypatch
+):
+    vise, vise_docs = a_vise()
+    assert send(client, vise).status_code == 200
+    payload, docs = fixture_plate()
+
+    def broken(self, code, *, export_dir, describe, config, export_scale):
+        from cadless.pipeline import Rebuild  # noqa: PLC0415
+        from cadless.worker import ExecResult  # noqa: PLC0415
+
+        return Rebuild(ExecResult(ok=False, error="boom"), False, "boom", None, None)
+
+    # The build worker is the boundary: a build of the root that fails there.
+    monkeypatch.setattr(FakeRebuild, "__call__", broken)
+    started = client.post(
+        "/packages/import",
+        content=payload,
+        headers={"Content-Type": "application/octet-stream", **as_user("bob")},
+    )
+
+    # The items are kept and held before the root is rebuilt; once that is
+    # refused, bob holds nothing and only the key alice still holds stays stored.
+    answer = settled_as(client, started, "bob")
+
+    assert answer.status_code == 400, answer.text
+    assert held(client, "bob") == set()
+    assert stored_keys() == {vise_docs["root"]["key"], vise_docs["plate"]["key"]}
+    assert held(client, "alice") == stored_keys()
+
+
+def test_the_cli_imports_the_fixture_plate_and_holds_it_for_this_machine(store, tmp_path, capsys):
+    payload, docs = fixture_plate()
+    path = tmp_path / "fixture-plate.cls"
+    path.write_bytes(payload)
+
+    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert code == 0, capsys.readouterr().out
+    assert "fixture-plate: imported" in capsys.readouterr().out
+    assert set(asyncio.run(store.imported_held(owner=LOCAL.key))) == {
+        d["key"] for d in docs.values()
+    }
+    assert "fixture-plate" in asyncio.run(store.catalog_item_ids()).values()
+
+
+def test_the_cli_refuses_past_the_quota_and_writes_nothing(store, tmp_path, monkeypatch, capsys):
+    payload, _ = fixture_plate()
+    path = tmp_path / "fixture-plate.cls"
+    path.write_bytes(payload)
+    monkeypatch.setattr(importer, "MOST_HELD_ITEMS_PER_SOURCE", 4)
+
+    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert code == 1
+    assert "refused" in capsys.readouterr().out
+    assert stored_keys() == set()
+    assert asyncio.run(store.imported_held(owner=LOCAL.key)) == {}
+
+
+def test_the_stores_cap_says_nothing_of_what_another_caller_imported(
+    client, two_callers, monkeypatch
+):
+    vise, _ = a_vise()
+    assert send(client, vise).status_code == 200  # alice now holds the plate and the vise
+    monkeypatch.setattr(importer, "MOST_STORED_ITEMS", 3)
+    plate = plate_documents()["plate"]
+    sharing = assembly("vise2", [member("plate", plate)])
+    other = leaf("other", params={"w": {"type": "float", "value": 3}})
+    apart = assembly("vise3", [member("other", other)])
+
+    # Two closures of two items each, one sharing alice's plate and one sharing
+    # nothing: bob is answered alike, so he learns nothing of what alice holds.
+    # Read as the route first answers, before any job: a 202 for one and a 413
+    # for the other would tell as much as the settled answers would.
+    answers = [
+        client.post(
+            "/packages/import",
+            content=pack_closure(documents, documents[0]["key"], meta=META),
+            headers={"Content-Type": "application/octet-stream", **as_user("bob")},
+        )
+        for documents in ([sharing, plate], [apart, other])
+    ]
+
+    assert [a.status_code for a in answers] == [413, 413]
+    for answer in answers:
+        # The package's own size and the caps, and nothing the store holds.
+        assert re.fullmatch(
+            r"this package was not imported: its 2 items of \d+ bytes would take the "
+            r"imported item store past what it keeps, at most 3 items and \d+ bytes",
+            answer.json()["detail"],
+        )
+
+
+def test_an_import_the_store_cannot_take_lets_go_of_the_holds_it_added(client, tmp_path):
+    payload, _ = fixture_plate()
+    # A file where the store's directory goes: nothing can be kept in it.
+    imported_item_store().write_bytes(b"in the way")
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 500, answer.text
+    assert held(client) == set()
+
+
+def test_the_cli_lets_go_of_its_holds_when_the_root_does_not_build(
+    store, tmp_path, monkeypatch, capsys
+):
+    payload, _ = fixture_plate()
+    path = tmp_path / "fixture-plate.cls"
+    path.write_bytes(payload)
+
+    def broken(self, code, *, export_dir, describe, config, export_scale):
+        from cadless.pipeline import Rebuild  # noqa: PLC0415
+        from cadless.worker import ExecResult  # noqa: PLC0415
+
+        return Rebuild(ExecResult(ok=False, error="boom"), False, "boom", None, None)
+
+    # The build worker is the boundary: a build of the root that fails there.
+    monkeypatch.setattr(FakeRebuild, "__call__", broken)
+
+    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert code == 1
+    assert "refused" in capsys.readouterr().out
+    assert asyncio.run(store.imported_held(owner=LOCAL.key)) == {}
+    assert stored_keys() == set()
+
+
+def test_a_start_removes_the_items_nobody_holds(store):
+    docs = plate_documents()
+    kept, left = docs["plate"]["key"], docs["jaw"]["key"]
+    for key in (kept, left):
+        (imported_item_store() / key).mkdir(parents=True)
+        (imported_item_store() / key / "item.json").write_text("{}")
+    asyncio.run(store.init())
+    asyncio.run(store.hold_imported({kept: 2}, owner="alice"))
+
+    with TestClient(create_app(store=store)):
+        pass
+
+    assert stored_keys() == {kept}
+
+
+def test_a_removal_waiting_past_its_turn_is_refused_as_busy(client, monkeypatch):
+    payload, docs = fixture_plate()
+    assert send(client, payload).status_code == 200
+    monkeypatch.setattr(packages_router, "IMPORT_ADMISSION_TIMEOUT", 0.05)
+    gate = client.app.state.import_gate
+    client.portal.call(gate.acquire)
+    try:
+        answer = client.delete(f"/packages/items/{docs['plate']['key']}")
+    finally:
+        client.portal.call(gate.release)
+
+    assert answer.status_code == 503, answer.text
+    assert "Retry-After" in answer.headers
+    assert docs["plate"]["key"] in held(client)
+
+
+def test_the_held_keys_are_never_cached(client):
+    answer = client.get("/packages/items")
+
+    assert answer.headers["Cache-Control"] == "no-store"
+
+
+def test_the_stores_totals_count_holds_not_keys(store):
+    asyncio.run(store.init())
+    asyncio.run(store.hold_imported({"a" * 64: 5}, owner="alice"))
+    asyncio.run(store.hold_imported({"a" * 64: 5, "b" * 64: 7}, owner="bob"))
+
+    # Alice's hold of a key bob holds too counts as his does: what bob imports
+    # moves the total the same whether or not anyone else holds its keys.
+    assert asyncio.run(store.imported_totals()) == (3, 17)
+
+
+def test_the_quota_and_caps_are_checked_again_once_the_import_has_its_turn(
+    client, monkeypatch, rebuilt
+):
+    payload, _ = fixture_plate()
+    monkeypatch.setattr(importer, "MOST_HELD_ITEMS_PER_SOURCE", 5)
+    gate = client.app.state.import_gate
+    client.portal.call(gate.acquire)
+    try:
+        started = client.post(
+            "/packages/import",
+            content=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert started.status_code == 202, started.text
+        # The quota fills while the import waits for its turn.
+        filler = {f"{n:064x}": 1 for n in range(5)}
+        client.portal.call(
+            functools.partial(client.app.state.store.hold_imported, filler, owner=LOCAL.key)
+        )
+    finally:
+        client.portal.call(gate.release)
+
+    answer = settled_as(client, started, "alice")
+
+    assert answer.status_code == 413, answer.text
+    assert stored_keys() == set()
+    assert rebuilt.codes == []
+
+
+def test_keys_the_caller_already_holds_do_not_count_against_its_quota(client, monkeypatch):
+    vise, _ = a_vise()
+    assert send(client, vise).status_code == 200  # the plate and the vise
+    payload, docs = fixture_plate()
+    # The fixture plate's five keys, the plate among them: four new to this
+    # caller, so six held in all, which this quota just allows.
+    monkeypatch.setattr(importer, "MOST_HELD_ITEMS_PER_SOURCE", 6)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert len(held(client)) == 6
+
+
+def test_a_refused_import_keeps_the_holds_the_caller_had_before(client, monkeypatch):
+    vise, vise_docs = a_vise()
+    assert send(client, vise).status_code == 200
+    payload, _ = fixture_plate()
+
+    def broken(self, code, *, export_dir, describe, config, export_scale):
+        from cadless.pipeline import Rebuild  # noqa: PLC0415
+        from cadless.worker import ExecResult  # noqa: PLC0415
+
+        return Rebuild(ExecResult(ok=False, error="boom"), False, "boom", None, None)
+
+    # The build worker is the boundary: a build of the root that fails there.
+    monkeypatch.setattr(FakeRebuild, "__call__", broken)
+
+    assert send(client, payload).status_code == 400
+
+    # The plate is the fixture plate's too: the refused import let go only of
+    # what it added, so the caller still holds the plate it had.
+    assert held(client) == {vise_docs["plate"]["key"], vise_docs["root"]["key"]}
+    assert stored_keys() == held(client)
+
+
+def test_a_store_failing_partway_leaves_nothing_kept_and_nothing_held(client, monkeypatch):
+    payload, docs = fixture_plate()
+    third = [docs[r]["key"] for r in ("plate", "jaw", "screw", "clamp", "root")]
+    real = Path.rename
+    placed: list[str] = []
+
+    def rename(self, target):
+        # The filesystem is the boundary: every move of the third item into the
+        # store fails, however often it is tried.
+        if Path(target).parent == imported_item_store():
+            name = Path(target).name
+            if name not in placed:
+                placed.append(name)
+            if len(placed) >= 3 and name == placed[2]:
+                raise OSError(28, "No space left on device")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 500, answer.text
+    assert len(placed) == 3 and set(placed) <= set(third)
+    assert stored_keys() == set()
+    assert held(client) == set()
+
+
+def test_the_cli_takes_back_the_item_it_placed_when_loading_it_fails(store, tmp_path, monkeypatch):
+    payload, _ = fixture_plate()
+    path = tmp_path / "fixture-plate.cls"
+    path.write_bytes(payload)
+
+    async def failing(store, ledger, item_dir, **kwargs):
+        raise RuntimeError("the database went away")
+
+    # Loading is where it fails, after the item is placed in the catalog.
+    monkeypatch.setattr(cli_module, "load_house", failing)
+
+    with pytest.raises(RuntimeError, match="went away"):
+        main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert not list(imported_catalog_root().glob("*/fixture-plate"))
+    assert asyncio.run(store.imported_held(owner=LOCAL.key)) == {}
+    assert stored_keys() == set()

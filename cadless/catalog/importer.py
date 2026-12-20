@@ -32,6 +32,7 @@ from pydantic_core import PydanticSerializationError
 from cadless import binary_stl
 from cadless.catalog import rebuild as _rebuild_caps
 from cadless.catalog.domains import get_domain
+from cadless.catalog.flatten import FlattenRefused, flatten
 from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
     NOT_OPENABLE,
@@ -55,14 +56,21 @@ from cadless.catalog.origins import (
 from cadless.catalog.pack import (
     CLOSURE_FORMAT,
     DIGEST_EXCLUDED,
+    FORMAT_ONE,
     ITEM_DOCUMENT,
     ITEM_RECIPE,
+    KEY_SHAPE,
+    MANIFEST_KEY,
     META_NAME,
     ClosureItem,
+    ClsError,
     ClsPackage,
+    PackError,
     document_bytes,
+    read_cls,
     read_document,
     verify_steps,
+    zipped,
 )
 from cadless.catalog.rebuild import (
     IMPORT_BUDGET_SECS,
@@ -101,10 +109,8 @@ ITEM_STORE_DIRNAME = "imported-items"
 # members body lists every placement; this is far past any tree a person builds
 # and bounds what one parse costs.
 MOST_ITEM_DOCUMENT_BYTES = 1024 * 1024
-# The most items, and the most bytes, the format-2 store keeps. Nothing removes an
-# item from it yet, so without these every import would grow it for good; a route
-# that takes packages from more than one person adds its own quota per source
-# before it offers `import_closure` at all.
+# The most items, and the most bytes, the format-2 store keeps, whoever holds
+# them: the store's own bound, under each source's quota.
 MOST_STORED_ITEMS = 10_000
 MOST_STORED_BYTES = 1024 * 1024 * 1024
 # How many times an import tries to place one item before it reports the store as
@@ -1627,7 +1633,7 @@ class _Checked:
         return found
 
 
-def import_closure(package: ClsPackage) -> ClosureImport:
+def import_closure(package: ClsPackage, *, stored: tuple[int, int] | None = None) -> ClosureImport:
     """Check a format-2 package whole, then keep each of its items under its key.
 
     Nothing is written until every item is read and checked (:func:`_read_closure`),
@@ -1641,6 +1647,9 @@ def import_closure(package: ClsPackage) -> ClosureImport:
     artifacts are not kept, since a part file is kept only from a rebuild and no
     schema-2 item is rebuilt yet.
 
+    ``stored`` is how many items, and how many bytes, the store holds, from a
+    caller that keeps that count; left out, the store is measured.
+
     Raises :class:`CatalogImportError` for a package refused for what it carries,
     :class:`CatalogImportTooLarge` past a code cap or the store's caps, and
     :class:`CatalogImportUnavailable` where the store cannot be written.
@@ -1652,8 +1661,11 @@ def import_closure(package: ClsPackage) -> ClosureImport:
         raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
     store = imported_item_store()
     _ensure_writable(store)
+    refuse_past_store_caps(
+        _measured(store) if stored is None else stored,
+        {key: sum(map(len, found.files().values())) for key, found in checked.items()},
+    )
     wanted = [listed.key for listed in package.closure() if not _holds(store / listed.key)]
-    _refuse_past_store_caps(store, [checked[key] for key in wanted])
     stored: list[str] = []
     held: list[str] = [key for key in checked if key not in wanted]
     staged: dict[str, Path] = {}
@@ -1678,6 +1690,158 @@ def import_closure(package: ClsPackage) -> ClosureImport:
         held=tuple(sorted(held, key=list(checked).index)),
         items={key: found.item for key, found in checked.items()},
     )
+
+
+#: Where the step that opens a closure's root keeps its code, in the package
+#: that opens it.
+OPENED_STEP = "steps/01.py"
+
+#: How many sources it takes to fill the format-2 store: each holds at most this
+#: share of its items and of its bytes. A source is whoever imports: the store
+#: is shared, and without a bound of its own one source could take all of it
+#: from everyone else. A key counts once for each source holding it, and only
+#: once for one.
+SOURCES_TO_FILL_THE_STORE = 8
+MOST_HELD_ITEMS_PER_SOURCE = MOST_STORED_ITEMS // SOURCES_TO_FILL_THE_STORE
+MOST_HELD_BYTES_PER_SOURCE = MOST_STORED_BYTES // SOURCES_TO_FILL_THE_STORE
+
+
+@dataclass(frozen=True)
+class ClosureOpening:
+    """A format-2 package as the format-1 package that opens its root, and what the
+    store keeps of each of its items.
+
+    ``package`` is the root as one catalog item: one step, whose code is the
+    closure's flattened script (:func:`~cadless.catalog.flatten.flatten`), so a
+    version of it builds what the closure builds and every reader of a script
+    reads it. ``sizes`` gives, by key, the bytes the store keeps for each item;
+    ``root`` is the closure's root key.
+    """
+
+    package: ClsPackage
+    sizes: Mapping[str, int]
+    root: str
+
+
+def closure_as_item(package: ClsPackage) -> ClosureOpening:
+    """Read and check the closure ``package`` carries, and write its root as a
+    format-1 package of one step.
+
+    Every refusal :func:`import_closure` makes for what the package carries is
+    made here too, and so is the flatten's, before anything is written. The
+    package written is the import's own: its step is the engine's script, never
+    the sender's bytes, and it is gated and rebuilt as any format-1 package is.
+    Its ``cls.json`` records the closure it opens (``closure``: the root's key and
+    the format-2 package's digest), inside its own digest.
+
+    Raises :class:`CatalogImportError` for a package refused for what it carries,
+    and :class:`CatalogImportTooLarge` past a code cap or where the script would
+    be.
+    """
+    checked = _read_closure(package)
+    refused = verify_steps(package)
+    if refused:
+        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
+        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+    root_key = package.root or ""
+    try:
+        flat = flatten({key: found.item for key, found in checked.items()}, root_key)
+    except FlattenRefused as exc:
+        raise CatalogImportError(
+            f"this package's root cannot be opened as one script: {exc}"
+        ) from exc
+    except RebuildRefused as exc:
+        raise CatalogImportTooLarge(f"this package was not imported: {exc}") from exc
+    root = checked[root_key].item
+    manifest = {
+        "id": root.id,
+        "name": root.name,
+        "domain": root.domain,
+        "steps": [{"index": 1, "instruction": f"Build {root.name}", "code": OPENED_STEP}],
+    }
+    meta = {
+        "format_version": FORMAT_ONE,
+        "content_version": package.meta["content_version"],
+        "license": package.meta["license"],
+        "title": root.name,
+        "domain": root.domain,
+        "included_fields": ["steps"],
+        MANIFEST_KEY: manifest,
+        "closure": {"root": root_key, "digest": package.canonical_digest},
+    }
+    entries = {
+        META_NAME: json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        OPENED_STEP: flat.code.encode("utf-8"),
+    }
+    try:
+        opened = read_cls(zipped(entries))
+    except (ClsError, PackError) as exc:
+        raise CatalogImportError(f"this package's root cannot be opened: {exc}") from exc
+    sizes = {key: sum(map(len, found.files().values())) for key, found in checked.items()}
+    return ClosureOpening(package=opened, sizes=sizes, root=root_key)
+
+
+def refuse_past_source_quota(held: Mapping[str, int], sizes: Mapping[str, int]) -> None:
+    """Refuse an import that would take one source past its quota.
+
+    ``held`` gives, by key, the bytes of each key the source holds now; ``sizes``
+    those of the closure it imports. Only keys new to the source count, so
+    importing again what it holds costs it nothing. Raises
+    :class:`CatalogImportTooLarge` past :data:`MOST_HELD_ITEMS_PER_SOURCE` keys or
+    :data:`MOST_HELD_BYTES_PER_SOURCE` bytes.
+    """
+    adding = {key: size for key, size in sizes.items() if key not in held}
+    items = len(held) + len(adding)
+    size = sum(held.values()) + sum(adding.values())
+    if items > MOST_HELD_ITEMS_PER_SOURCE or size > MOST_HELD_BYTES_PER_SOURCE:
+        raise CatalogImportTooLarge(
+            f"this package was not imported: you hold {len(held)} imported items of "
+            f"{sum(held.values())} bytes, and one source holds at most "
+            f"{MOST_HELD_ITEMS_PER_SOURCE} items and {MOST_HELD_BYTES_PER_SOURCE} bytes, "
+            f"which {len(adding)} more of {sum(adding.values())} bytes would pass; "
+            "remove some of yours first"
+        )
+
+
+def remove_unheld_items(held: Collection[str]) -> list[str]:
+    """Take every item out of the format-2 store whose key is not in ``held``; the keys
+    taken out.
+
+    For an import cut short between keeping its items and letting go of its holds,
+    whose items nobody would otherwise ever remove. Only an entry named as a key
+    is touched: anything else in the store is no item.
+    """
+    store = imported_item_store()
+    try:
+        with os.scandir(store) as entries:
+            names = [entry.name for entry in entries]
+    except FileNotFoundError:
+        return []
+    removed = []
+    for name in sorted(names):
+        if KEY_SHAPE.match(name) and name not in held and remove_stored_item(name):
+            removed.append(name)
+    return removed
+
+
+def remove_stored_item(key: str) -> bool:
+    """Take the item keyed ``key`` out of the format-2 store; whether one was there.
+
+    Moved out of the store in one step and then deleted, as a catalog item is
+    (:func:`discard_item_dir`), so the key is either held whole or not at all.
+    Raises ``ValueError`` for a ``key`` that is not one, before anything is touched.
+    """
+    if not KEY_SHAPE.match(key):
+        raise ValueError(f"{key!r} is not an item key")
+    target = imported_item_store() / key
+    if not os.path.lexists(target):
+        return False
+    try:
+        aside = set_aside(target, prefix=REMOVING_PREFIX)
+    except FileNotFoundError:
+        return False
+    discard_set_aside(aside)
+    return True
 
 
 def _holds(target: Path) -> bool:
@@ -1729,11 +1893,8 @@ def _plain_entries(directory: Path) -> dict[str, str]:
     return found
 
 
-def _refuse_past_store_caps(store: Path, adding: list[_Checked]) -> None:
-    """Refuse an import that would take the store past :data:`MOST_STORED_ITEMS` items
-    or :data:`MOST_STORED_BYTES` bytes."""
-    if not adding:
-        return
+def _measured(store: Path) -> tuple[int, int]:
+    """How many items ``store`` holds, and how many bytes their files hold."""
     items, size = 0, 0
     try:
         with os.scandir(store) as entries:
@@ -1747,12 +1908,25 @@ def _refuse_past_store_caps(store: Path, adding: list[_Checked]) -> None:
     except OSError as exc:
         logger.exception("could not measure the imported item store")
         raise CatalogImportUnavailable("could not measure the imported item store") from exc
-    more = sum(len(blob) for found in adding for blob in found.files().values())
-    if items + len(adding) > MOST_STORED_ITEMS or size + more > MOST_STORED_BYTES:
+    return items, size
+
+
+def refuse_past_store_caps(stored: tuple[int, int], sizes: Mapping[str, int]) -> None:
+    """Refuse an import that would take the store past :data:`MOST_STORED_ITEMS` items
+    or :data:`MOST_STORED_BYTES` bytes.
+
+    ``stored`` is what the store holds, as (items, bytes), and ``sizes`` the bytes
+    of each item of the closure. Every item of the closure is charged, held
+    already or not: charged only for what the store lacks, the answer would tell
+    whoever imports which of their items someone else imported. So the refusal
+    names the package's own size and the caps, and nothing the store holds.
+    """
+    items, size = stored
+    if items + len(sizes) > MOST_STORED_ITEMS or size + sum(sizes.values()) > MOST_STORED_BYTES:
         raise CatalogImportTooLarge(
-            f"this package was not imported: the imported item store holds {items} items "
-            f"of {size} bytes, and it keeps at most {MOST_STORED_ITEMS} items and "
-            f"{MOST_STORED_BYTES} bytes, which {len(adding)} more of {more} bytes would pass"
+            f"this package was not imported: its {len(sizes)} items of {sum(sizes.values())} "
+            f"bytes would take the imported item store past what it keeps, at most "
+            f"{MOST_STORED_ITEMS} items and {MOST_STORED_BYTES} bytes"
         )
 
 

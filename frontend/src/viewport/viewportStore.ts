@@ -60,6 +60,15 @@ export interface ViewportState {
   highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
   selectedPart: number | null; // picked in the viewport, until another is or a click lands on nothing
   partTree: PublishedPartTree | null; // the parts as the mounted whole-assembly file groups them; null for a flat list
+  /** What is selected in an instanced scene: the nodes from the root's first
+   * member down to it, by their place in the scene's node list; null for none. */
+  selectedPath: readonly number[] | null;
+  /** Counts each change to what the model is drawn from after it was mounted:
+   * whatever applies itself to the model's meshes applies itself again. */
+  modelRevision: number;
+  /** Whether what is drawn still stands in for the model, its meshes on their
+   * way: a picture or a count taken now would be of the stand-ins. */
+  modelPending: boolean;
 }
 
 /** No parts: one list, so an unchanged "none" never reads as a change. */
@@ -85,6 +94,9 @@ const initial: ViewportState = {
   highlightedParts: NONE,
   selectedPart: null,
   partTree: null,
+  selectedPath: null,
+  modelRevision: 0,
+  modelPending: false,
 };
 
 type Listener = () => void;
@@ -206,8 +218,28 @@ export class ViewportStore {
     if (now.length === parts.length && now.every((p, i) => p === parts[i])) return;
     this.set({ highlightedParts: parts.length ? [...parts] : NONE });
   }
+  // A part chosen by ordinal is no scene node chosen: the two never disagree.
   selectPart(part: number | null) {
-    if (this.state.selectedPart !== part) this.set({ selectedPart: part });
+    if (this.state.selectedPart !== part || this.state.selectedPath !== null) {
+      this.set({ selectedPart: part, selectedPath: null });
+    }
+  }
+  /** Select the scene node at the end of `path`, and the part it is where it is
+   * one: a group selected is no one part. */
+  selectPath(path: readonly number[] | null, part: number | null) {
+    const same =
+      this.state.selectedPath === path ||
+      (path !== null &&
+        this.state.selectedPath !== null &&
+        path.length === this.state.selectedPath.length &&
+        path.every((node, i) => this.state.selectedPath![i] === node));
+    if (same && this.state.selectedPart === part) return;
+    this.set({ selectedPath: path, selectedPart: part });
+  }
+  /** Say that what the model is drawn from has changed, and whether it still
+   * stands in for the model. */
+  modelChanged(pending: boolean) {
+    this.set({ modelRevision: this.state.modelRevision + 1, modelPending: pending });
   }
   setPartTree(partTree: PublishedPartTree | null) {
     if (this.state.partTree !== partTree) this.set({ partTree });
@@ -215,9 +247,9 @@ export class ViewportStore {
   /** Forget what was hidden, picked out and selected. Each names parts by
    * ordinal, and the same ordinal on another model is another part. */
   resetParts() {
-    const { hiddenParts, highlightedParts, selectedPart } = this.state;
-    if (hiddenParts.length || highlightedParts.length || selectedPart !== null) {
-      this.set({ hiddenParts: [], highlightedParts: NONE, selectedPart: null });
+    const { hiddenParts, highlightedParts, selectedPart, selectedPath } = this.state;
+    if (hiddenParts.length || highlightedParts.length || selectedPart !== null || selectedPath !== null) {
+      this.set({ hiddenParts: [], highlightedParts: NONE, selectedPart: null, selectedPath: null });
     }
   }
 

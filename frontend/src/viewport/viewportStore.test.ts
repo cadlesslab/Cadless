@@ -242,4 +242,15 @@ describe("ViewportStore", () => {
     s.clearPreview();
     expect(calls).toBe(2);
   });
+
+  it("keeps a scene node selected apart from a part chosen by ordinal, and forgets it with the parts", () => {
+    const s = new ViewportStore();
+    s.selectPath([1, 3], null);
+    expect(s.get().selectedPath).toEqual([1, 3]);
+    s.selectPart(2);
+    expect(s.get()).toMatchObject({ selectedPart: 2, selectedPath: null });
+    s.selectPath([1, 3, 5], 4);
+    s.resetParts();
+    expect(s.get()).toMatchObject({ selectedPart: null, selectedPath: null });
+  });
 });

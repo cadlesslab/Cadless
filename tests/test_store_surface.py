@@ -89,6 +89,12 @@ UNSCOPED_BY_DESIGN = {
     "record_node_interface",
     # Which database this is, for the solids it records beside it.
     "identity",
+    # The format-2 store's totals and every key held in it: the store's caps are
+    # the installation's, and the sweep of what nobody holds must see every
+    # holder. Scoped, the caps would be per owner and the sweep would remove
+    # every other owner's items.
+    "imported_totals",
+    "imported_keys",
 }
 
 # On the scoped view but taking no owner, because they read no rows.

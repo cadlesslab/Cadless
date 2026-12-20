@@ -26,7 +26,7 @@ file answers is "is anything missing".
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -131,6 +131,16 @@ class ScopedStore:
 
     async def catalog_item_ids(self) -> dict[int, str]:
         return await self._store.catalog_item_ids(owner=self._owner)
+
+    # ---- the format-2 store's holds ---------------------------------------
+    async def hold_imported(self, sizes: Mapping[str, int]) -> list[str]:
+        return await self._store.hold_imported(sizes, owner=self._owner)
+
+    async def imported_held(self) -> dict[str, int]:
+        return await self._store.imported_held(owner=self._owner)
+
+    async def release_imported(self, keys: Iterable[str]) -> list[str]:
+        return await self._store.release_imported(keys, owner=self._owner)
 
     # ---- per-build project records --------------------------------------
     async def record_plugin_data(

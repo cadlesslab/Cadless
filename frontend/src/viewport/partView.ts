@@ -152,3 +152,9 @@ export function pickedPart<T extends { object: THREE.Object3D; eventObject: THRE
 export function showsModelAsItIs(state: PartViewState): boolean {
   return state.hiddenParts.length === 0 && state.highlightedParts.length === 0 && state.selectedPart === null;
 }
+
+/** Whether a picture taken now is of the model: shown as it is, and drawn from
+ * its own meshes rather than the boxes standing in while they arrive. */
+export function picturesTheModel(state: PartViewState & { modelPending: boolean }): boolean {
+  return showsModelAsItIs(state) && !state.modelPending;
+}

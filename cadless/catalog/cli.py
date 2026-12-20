@@ -4,7 +4,11 @@
 list and their flags; ``--house`` and ``--part`` are interchangeable id
 selectors.
 
-Every verb here reads catalog content and writes only to the live database.
+Every verb here reads catalog content and writes only to the live database,
+except ``import``, which takes a `.cls` into this machine's imported catalog as
+the app's import route does (format 2 kept by key and its root opened as one
+item), held by this machine's own principal. It does not take the app's import
+gate: run it with the app stopped, or with no import arriving through it.
 Authoring — turning source material into catalog items — is not part of this
 tool; it runs in a private pipeline. See ``README.md`` beside this file.
 """
@@ -16,6 +20,16 @@ import asyncio
 import time
 from pathlib import Path
 
+from cadless.catalog.importer import (
+    CatalogImportError,
+    closure_as_item,
+    discard_item_dir,
+    import_closure,
+    import_package,
+    refuse_past_source_quota,
+    refuse_past_store_caps,
+    remove_stored_item,
+)
 from cadless.catalog.ledger import Ledger, default_ledger
 from cadless.catalog.loader import (
     clear_all,
@@ -24,7 +38,9 @@ from cadless.catalog.loader import (
     load_house,
 )
 from cadless.catalog.manifest import discover_houses, load_manifest, openable
+from cadless.catalog.pack import CLOSURE_FORMAT, ClsError, read_cls
 from cadless.config import settings
+from cadless.identity import LOCAL
 from cadless.store import Store
 
 # Catalog content lives under settings.catalog_root (outside the repo, bind-mounted
@@ -50,6 +66,9 @@ def _build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--house", action="append", default=None)
     cp.add_argument("--part", action="append", default=None)
     cp.add_argument("--all", action="store_true")
+    ip = sub.add_parser("import")
+    ip.add_argument("file", help="the .cls to import")
+    ip.add_argument("--digest", default="", help="the digest it was published under")
     lp = sub.add_parser("list")
     lp.add_argument("--catalog-dir", default=DEFAULT_CATALOG_DIR)
     return parser
@@ -125,6 +144,48 @@ async def _run_clear(args: argparse.Namespace, store: Store, ledger: Ledger) -> 
     return 0
 
 
+async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) -> int:
+    """Import one `.cls`; a format-2 package's items are held by this machine's principal.
+
+    A closure is read, gated and flattened, held to the quota and the store's
+    caps, its holds recorded before any item is kept, its items kept, and its
+    root imported as the format-1 package that opens it. Whatever stops it after
+    that, a refusal or anything else, takes back what it wrote: the item placed
+    in the catalog where its load fails, and the holds it added, with the items
+    nobody holds then.
+    """
+    await store.init()
+    path = Path(args.file)
+    added: list[str] = []
+    placed: Path | None = None
+    try:
+        with path.open("rb") as fp:
+            package = read_cls(fp, expected_digest=args.digest or None)
+        if package.format_version == CLOSURE_FORMAT:
+            opening = closure_as_item(package)
+            refuse_past_source_quota(await store.imported_held(owner=LOCAL.key), opening.sizes)
+            totals = await store.imported_totals()
+            refuse_past_store_caps(totals, opening.sizes)
+            added = await store.hold_imported(opening.sizes, owner=LOCAL.key)
+            import_closure(package, stored=totals)
+            package = opening.package
+        already = set((await store.catalog_item_ids()).values())
+        result = import_package(package, origin=f"the file {path.name}", already_loaded=already)
+        placed = result.item_dir
+        pid = await load_house(store, ledger, placed)
+    except BaseException as exc:
+        if placed is not None:
+            discard_item_dir(placed)
+        for unheld in await store.release_imported(added, owner=LOCAL.key):
+            remove_stored_item(unheld)
+        if not isinstance(exc, (CatalogImportError, ClsError, OSError)):
+            raise
+        print(f"{path.name}: refused: {exc}")
+        return 1
+    print(f"{result.manifest.id}: imported pid={pid}")
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -145,4 +206,6 @@ def main(
         return asyncio.run(_run_load(args, store, ledger, args.catalog_dir))
     if args.command == "clear":
         return asyncio.run(_run_clear(args, store, ledger))
+    if args.command == "import":
+        return asyncio.run(_run_import(args, store, ledger))
     return 2

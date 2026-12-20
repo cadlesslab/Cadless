@@ -417,17 +417,33 @@ write being the one kept. Anything else under the key (a damaged or foreign
 item, a stray file, a link, dangling or not) is replaced. Two imports of one key
 at once both succeed and keep one copy: each tries its move first, and moves
 what is in the way aside only once it is found not to hold the key. No artifact is kept, since a part file is kept only from
-a rebuild and no schema-2 item is rebuilt yet. The result says the items are
-stored and why they cannot be opened. `stage_package` and the import route
-refuse a format-2 package with that sentence.
+a rebuild. `import_closure` alone opens nothing: its result says the items are
+stored and why they cannot be opened, and `stage_package` refuses a format-2
+package with that sentence.
 
-The store holds at most 10,000 items and 1 GiB, and an import that would pass
-either is refused. Nothing removes an item from it yet, and the caps are one
-store's, not one person's. The result also says which keys were already held,
-which tells whoever imports what the store had before. So a route that takes
-packages from more than one person must add its own quota per source, a way to
-remove what a source stored, and scope what it reports, before it offers
-`import_closure`.
+**Opening one.** `POST /packages/import` and `python -m cadless.catalog import`
+take a format-2 package whole. `closure_as_item` reads and gates the closure as
+above, flattens its root (`flatten`) and writes the root as a format-1 package
+of one step, whose code is the flattened script and whose `cls.json` records the
+closure it opens (`closure`: the root key and the format-2 digest). That package
+then goes the format-1 way: checked, rebuilt on the build worker, placed and
+loaded, so the item's version code is the flattened script. The flattened
+motion is not written into the opened item yet.
+
+The store holds at most 10,000 items and 1 GiB, counted by holds: each
+holder's hold counts, so a key held by two callers counts twice. Every item of
+a closure is charged against that, held already or not, so a refusal says
+nothing of what anyone else imported. Each key it keeps is held by whoever imported it
+(`imported_holds`), and one source (the importing principal) holds at most an
+eighth of the store (1,250 keys, 128 MiB), counted on keys new to it. Both are
+checked before anything is written, in the request and again under the import
+gate, and the holds are recorded before any item is kept. A refused import
+lets go of the holds it added and removes the keys nobody holds then; a start
+removes any key nobody holds, which only a process stopped in between leaves. `GET /packages/items` lists the caller's own keys and
+`DELETE /packages/items/{key}` lets go of one, removing its files once nobody
+holds it; another caller's key is a 404 either way, and the import's answer
+names the closure's keys, never which ones the store held before. Removing a
+key leaves the catalog item opened from it, which is its own copy.
 
 **Signatures.** Format 1 is unchanged: its `signature` entry stays outside the
 digest. A format-2 package carrying `signature` is **refused**, not read as
@@ -447,9 +463,11 @@ python -m cadless.catalog <verb> [flags]
 | `list` | show discoverable items and whether each is loaded |
 | `load` / `reload` | load items into the running store |
 | `clear` | drop loaded items |
+| `import FILE [--digest D]` | import a `.cls` as the import route does, held by this machine's principal; run it with no import arriving through the app |
 
 None of them needs a model or a key, and none writes to the catalog root — they
-read content and write to the live database. Which is why they run inside the
+read content and write to the live database (`import` also writes the imported
+catalog and the format-2 store under the data directory). Which is why they run inside the
 api container while the root stays mounted read-only; see
 [`cadless/catalog/README.md`](../../cadless/catalog/README.md).
 
