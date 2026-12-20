@@ -1094,6 +1094,7 @@ _NOT_HASHED = {
     "print_fit": "reads the sizes a build reports",
     "artifact_kinds": "names the files a build writes; a key names the solid",
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
+    "_held": "the holder; the launch takes only the names of what it sets, to leave them out",
 }
 
 
