@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from collections.abc import Iterator
 from typing import BinaryIO
 
@@ -32,6 +33,7 @@ from cadless.scoped_store import ScopedStore
 from cadless.solid_store import MERGED, SolidStore, coarsest_mesh
 from cadless.store import StoredNode
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["scene"])
 
 #: The most distinct items one scene reads: every node a build may make, and
@@ -42,11 +44,15 @@ MOST_ITEMS = MAX_NODES + MAX_PARTS
 #: holds, and a document past this is refused rather than written.
 MOST_PLACEMENTS = 2 * MOST_ITEMS
 #: The most of a leaf's mesh's JSON read for its box; one past this has no box.
-#: The kernel's writer spends about 420 bytes of JSON a face: measured
-#: 2026-12-18, a 550-cell honeycomb wall's coarse mesh holds 1,379,268 bytes of
-#: it for 3262 faces. This holds a file of as many primitives as the reader
-#: takes (``MOST_PRIMITIVE_USES``), so no mesh it reads is left without a box.
+#: The kernel's writer spends a few hundred bytes of JSON a face, so this holds
+#: a file of as many primitives as the reader takes (``MOST_PRIMITIVE_USES``):
+#: no mesh it reads is left without a box.
 _HEAD_MOST = 8 * 1024 * 1024
+#: The most leaf JSON one scene reads for its boxes, all leaves together. Each
+#: GET reads every distinct leaf's head again, and a build may place thousands:
+#: past this the remaining leaves have no box, drawn once their meshes arrive,
+#: so no one request costs more than a few of the largest heads.
+_HEADS_MOST = 8 * _HEAD_MOST
 _CACHE = {"Cache-Control": "private, no-cache", "Vary": "Cookie, Authorization"}
 _NOT_FOUND = "mesh not found"
 _CHUNK = 256 * 1024
@@ -100,7 +106,7 @@ async def get_mesh(
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     tag = f'"{blob.sha256}"'
     headers = {**_CACHE, "ETag": tag}
-    if tag in request.headers.get("if-none-match", ""):
+    if _matches(request.headers.get("if-none-match", ""), tag):
         return Response(status_code=304, headers=headers)
     solids = SolidStore.for_settings()
     reader = await asyncio.to_thread(solids.open_mesh, key, file, blob.sha256)
@@ -111,6 +117,12 @@ async def get_mesh(
         media_type="model/gltf-binary",
         headers={**headers, "Content-Length": str(blob.bytes)},
     )
+
+
+def _matches(header: str, tag: str) -> bool:
+    """Whether ``If-None-Match`` names ``tag``, weakly or not, or is ``*``."""
+    named = {value.strip() for value in header.split(",")}
+    return "*" in named or tag in named or f"W/{tag}" in named
 
 
 class MeshChanged(RuntimeError):
@@ -156,14 +168,24 @@ def _scene(
 
 def _leaf_boxes(solids: SolidStore, nodes: dict[str, StoredNode]) -> dict[str, Box | None]:
     """Each leaf's box, from its coarsest mesh's head alone: a stand-in to draw until a
-    mesh arrives, not a measurement, so no triangle is read or hashed for it."""
+    mesh arrives, not a measurement, so no triangle is read or hashed for it.
+
+    Within :data:`_HEADS_MOST` read for the whole scene: each head is read only
+    where what is left of it holds the head's JSON, and a leaf past it has no box.
+    """
     boxes: dict[str, Box | None] = {}
+    left = _HEADS_MOST
     for node in nodes.values():
         if node.kind != "solid" or coarsest_mesh(node.blobs) is None:
             continue
-        head = solids.mesh_head(node.key, MERGED, _HEAD_MOST)
+        head = solids.mesh_head(node.key, MERGED, min(_HEAD_MOST, left)) if left > 0 else None
+        if head is None:
+            boxes[node.key] = None
+            continue
+        left -= len(head)
         try:
-            boxes[node.key] = None if head is None else bounds(head)
-        except ValueError:
+            boxes[node.key] = bounds(head)
+        except ValueError as unread:
+            logger.warning("the mesh %s stored under %s has no box: %s", MERGED, node.key, unread)
             boxes[node.key] = None
     return boxes

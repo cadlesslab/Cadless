@@ -204,6 +204,14 @@ MERGED_REFUSED_LOD = f"{MERGED_LOD};refused"
 #: than they are; past this, the members themselves are the cheaper draw. It
 #: also bounds what one merge holds in memory, and each members node's file.
 MERGED_MOST_BYTES = 4 * 1024 * 1024
+#: The most one keeping of a tree writes of merged meshes, all its members
+#: nodes together. Each node's own bound does not bound a tree's: nodes nest,
+#: each one merging every leaf under it again, and these files are written by
+#: the API, outside a build's own disk bound. Past this, a node is marked as
+#: too large, as one past its own bound is, and is drawn by its members: a mark
+#: kept with the node, so another tree placing it does not merge it either --
+#: a preview given up, where unmarked every keeping would merge it again.
+MERGED_BUILD_MOST_BYTES = 16 * MERGED_MOST_BYTES
 #: The most a merge reads of its leaves' coarsest meshes, all together: files
 #: this size hold more triangles than a merged mesh of :data:`MERGED_MOST_BYTES`
 #: can carry, so leaves past it are refused as too large before any is read.
@@ -1990,7 +1998,8 @@ async def store_merged(
     in place under the node's key and its key's lock, and recorded as the node's
     blob row. A node already holding one, or marked as too large for one, is
     passed over; a node found too large is marked so, and is not merged again
-    each time its tree is kept.
+    each time its tree is kept. So is a node met once this call has written
+    :data:`MERGED_BUILD_MOST_BYTES`, or whose mesh would take it past them.
 
     Best effort, node by node: the build is kept whether or not a viewer can
     draw it coarse first, so a node whose mesh cannot be made -- a leaf with no
@@ -2028,11 +2037,14 @@ async def store_merged(
         return data
 
     given = []
+    left = MERGED_BUILD_MOST_BYTES
     for key in documents:
         node = rows.get(key)
         if node is None or any(blob.lod.startswith(MERGED_LOD) for blob in node.blobs):
             continue
         try:
+            if left <= 0:
+                raise scene_mesh.MergeTooLarge("its tree's merged meshes are past their bound")
             parts = _leaves_under(key, documents, scene_mesh.pose_matrix)
             # Read for this node alone and let go after it: held across nodes,
             # every leaf of the build would be in memory at once.
@@ -2041,11 +2053,16 @@ async def store_merged(
             data = await asyncio.to_thread(
                 scene_mesh.merge, parts, meshes, most_bytes=MERGED_MOST_BYTES
             )
+            if len(data) > left:
+                raise scene_mesh.MergeTooLarge(
+                    f"it is {len(data)} bytes, past the {left} its tree has left"
+                )
             async with _locked(solids, key) as lock:
                 kept = await _in_thread(lock, solids.put_merged, key, data)
                 path = f"{key[:2]}/{key}/{MERGED}"
                 blob = Blob("glb", path, kept.bytes, kept.sha256, MERGED_LOD)
                 recorded = await store.record_merged(key, blob)
+            left -= kept.bytes
             if recorded:
                 given.append(key)
         except scene_mesh.MergeTooLarge as large:
@@ -2061,7 +2078,8 @@ def coarsest_mesh(blobs: Sequence[Blob]) -> Blob | None:
     return next((blob for blob in blobs if blob.path.endswith(f"/{MERGED}") and blob.lod), None)
 
 
-#: The most leaves one merged mesh places: a build places no more parts than this.
+#: The most leaves one merged mesh places. A build's own layout places no more
+#: parts than this; the bound holds a tree written otherwise, part by part.
 _MERGED_MOST = MAX_PARTS
 
 
