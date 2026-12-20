@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cadless import held_files
-from cadless.closure import _composed, _turn_rows
+from cadless.closure import composed, turn_rows
 from cadless.item_key import ItemKeyError, canonical_pose, jcs
 from cadless.plain_file import open_plain
 
@@ -347,7 +347,7 @@ def compose(outer: Sequence[float], inner: Sequence[float]) -> tuple[float, ...]
 
     Not rounded: composing down a tree rounds once, at the question.
     """
-    move, turn = _composed((tuple(outer[:3]), unit(outer[3:])), tuple(inner))
+    move, turn = composed((tuple(outer[:3]), unit(outer[3:])), tuple(inner))
     return (*move, *turn)
 
 
@@ -367,7 +367,7 @@ def invert(pose: Sequence[float]) -> tuple[float, ...]:
     """The pose that undoes ``pose``."""
     x, y, z, w = unit(pose[3:])
     back = (-x, -y, -z, w)
-    rows = _turn_rows(back)
+    rows = turn_rows(back)
     moved = [math.fsum(row[i] * pose[i] for i in range(3)) for row in rows]
     return (-moved[0], -moved[1], -moved[2], *back)
 

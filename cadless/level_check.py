@@ -60,7 +60,7 @@ from typing import Protocol
 from cadless.assembly_check import MATING_TOLERANCE_MOST_MM, OVERLAP_EPSILON_MM3
 from cadless.assembly_measure import MEASUREMENT_TIME_BUDGET_SECONDS, ORDER_PROBE_BUDGET
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS
-from cadless.closure import _turn_rows
+from cadless.closure import turn_rows
 from cadless.item_key import canonical_pose, jcs
 from cadless.pair_facts import EXACT, FactStore, PairFact, compose, invert, question, unit
 
@@ -307,7 +307,7 @@ class _Check:
         low, high = [], []
         # On the turn at unit length, as the kernel places it: off unit length
         # the rows scale, and a box far from its origin comes out too small.
-        for row, at in zip(_turn_rows(unit(pose[3:])), pose[:3], strict=True):
+        for row, at in zip(turn_rows(unit(pose[3:])), pose[:3], strict=True):
             low.append(at + sum(r * (box[i] if r >= 0 else box[i + 3]) for i, r in enumerate(row)))
             high.append(at + sum(r * (box[i + 3] if r >= 0 else box[i]) for i, r in enumerate(row)))
         return (*low, *high)
