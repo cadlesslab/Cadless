@@ -1,5 +1,7 @@
 """A build read as the tree build123d makes. Marked build123d: builds shapes in process."""
 
+import math
+
 import pytest
 from build123d import Box, Color, Compound, Cylinder, Pos, Rot, Shell
 
@@ -338,6 +340,78 @@ _RECORD = [
     {"index": 0, "name": "chassis", "path": ["car"], "color": None},
     {"index": 1, "name": "wheel", "path": ["car"], "color": [1, 0, 0, 1]},
 ]
+
+
+_MOVED = [1, 0, 0, 4.0, 0, 1, 0, 0, 0, 0, 1, 0]
+_TURNED = [0, -1, 0, 0, 1, 0, 0, 2.0, 0, 0, 1, 0]
+
+
+def test_a_part_record_of_a_build_kept_in_solids_keeps_each_part_s_solid_and_place():
+    raw = [
+        dict(_RECORD[0], solid=0, location=_MOVED),
+        dict(_RECORD[1], solid=1, location=_TURNED),
+        dict(_RECORD[1], index=2, solid=1, location=[*_MOVED[:3], 9, *_MOVED[4:]]),
+    ]
+
+    record = assembly_tree.parts_record(raw)
+
+    assert [(p["solid"], p["location"]) for p in record] == [
+        (0, [float(v) for v in _MOVED]),
+        (1, [float(v) for v in _TURNED]),
+        (1, [1.0, 0.0, 0.0, 9.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"solid": 1},
+        {"location": _MOVED},
+        {"solid": 2, "location": _MOVED},
+        {"solid": -1, "location": _MOVED},
+        {"solid": True, "location": _MOVED},
+        {"solid": 1, "location": [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]},
+        {"solid": 1, "location": [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]},
+        {"solid": 1, "location": [1, 0, 0, 2.0e6, 0, 1, 0, 0, 0, 0, 1, 0]},
+        {"solid": 1, "location": _MOVED[:11]},
+    ],
+    ids=[
+        "no-location",
+        "no-solid",
+        "solid-past-the-next",
+        "negative-solid",
+        "true-for-a-solid",
+        "scaled",
+        "mirrored",
+        "too-far",
+        "eleven-numbers",
+    ],
+)
+def test_a_part_record_with_a_part_placed_unreadably_keeps_its_names_but_no_placement(second):
+    raw = [dict(_RECORD[0], solid=0, location=_MOVED), dict(_RECORD[1], **second)]
+
+    # Read as a version that kept no solids: from its world-frame part files.
+    assert assembly_tree.parts_record(raw) == assembly_tree.parts_record(_RECORD)
+
+
+def _turned(n: int) -> list[float]:
+    """A placement turned by an angle of its own, as a build's float arithmetic leaves one."""
+    c, s = math.cos(0.1 * n + 0.01), math.sin(0.1 * n + 0.01)
+    return [c, -s, 0.0, 3.123456789 * n, s, c, 0.0, -1.987654321 * n, 0.0, 0.0, 1.0, 0.5]
+
+
+def test_a_part_record_of_the_most_parts_each_turned_keeps_names_and_placements():
+    raw = [
+        {"index": n, "name": f"link {n}", "path": ["chain"], "color": None, "solid": 0}
+        | {"location": _turned(n)}
+        for n in range(assembly_tree.MAX_PARTS)
+    ]
+
+    record = assembly_tree.parts_record(raw)
+
+    assert record is not None and len(record) == assembly_tree.MAX_PARTS
+    assert record[-1]["name"] == f"link {assembly_tree.MAX_PARTS - 1}"
+    assert record[-1]["location"] == _turned(assembly_tree.MAX_PARTS - 1)
 
 
 def test_a_part_record_keeps_the_four_fields_in_their_shape():

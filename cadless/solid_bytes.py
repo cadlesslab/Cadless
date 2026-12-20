@@ -130,7 +130,10 @@ def encode_kit(tree) -> dict:
     """
     from build123d import Solid  # noqa: PLC0415 - the kernel, only once there is a solid
 
-    from cadless.exporters import prepare  # noqa: PLC0415 - lazy, as the kernel is
+    from cadless.exporters import (  # noqa: PLC0415 - lazy, as the kernel is
+        location_numbers,
+        prepare,
+    )
 
     prepared = prepare(tree, mesh=False)
     sent: dict[int, int] = {}
@@ -141,7 +144,6 @@ def encode_kit(tree) -> dict:
         if definition not in sent:
             sent[definition] = len(solids)
             solids.append(encode(Solid(prepared.definitions[definition])))
-        at = prepared.where[place].Transformation()
         parts.append(
             {
                 "name": part.name,
@@ -149,7 +151,7 @@ def encode_kit(tree) -> dict:
                 "group_ids": list(part.group_ids),
                 "color": list(part.color) if part.color is not None else None,
                 "solid": sent[definition],
-                "location": [at.Value(row, column) for row in (1, 2, 3) for column in (1, 2, 3, 4)],
+                "location": location_numbers(prepared, place),
             }
         )
     return {"name": tree.name, "solids": solids, "parts": parts}

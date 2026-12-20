@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 
 from backend.catalog_state import preview_refusal
 from backend.deps import get_store
-from cadless.artifact_kinds import PART_KINDS, parts_held
+from cadless.artifact_kinds import PART_KINDS, SOLID_KINDS, parts_held
 from cadless.exporters import ASSEMBLY_FILES
 from cadless.scoped_store import ScopedStore
 
@@ -33,6 +33,10 @@ _MEDIA = {
     # part, so not in EXPORTERS either, and not served by part number below.
     "assembly_glb": "model/gltf-binary",
     "assembly_step": "application/step",
+    # Each distinct solid once, at its own origin, served by its number below:
+    # a part says which it places and where.
+    "solid_glb": "model/gltf-binary",
+    "solid_step": "application/step",
 }
 
 
@@ -40,7 +44,7 @@ _MEDIA = {
 #: mesh and reads an assembly's motion, and an ``<img>`` tag loads a thumbnail.
 #: Named here rather than left to each route, so every route serves a given
 #: kind the same way.
-_INLINE = {"glb", "thumbnail", "guide", "assembly", "assembly_glb"}
+_INLINE = {"glb", "thumbnail", "guide", "assembly", "assembly_glb", "solid_glb"}
 
 #: The largest value SQLite stores as an integer. Anything above it raises out of
 #: the driver at bind time rather than answering, so it is refused at the edge.
@@ -191,4 +195,6 @@ async def get_part(
     artifact = await store.get_artifact_part(version_id, kind, part)
     if not artifact or not os.path.exists(artifact.path):
         raise HTTPException(status_code=404, detail=f"{kind} part {part} not found")
+    if kind in SOLID_KINDS:
+        return _serve(artifact.path, kind, f"model_{version_id}_solid{part}.{SOLID_KINDS[kind]}")
     return _serve(artifact.path, kind, f"model_{version_id}_p{part}.{kind}")

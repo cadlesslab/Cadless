@@ -23,10 +23,11 @@ from pathlib import Path
 
 from backend.run_dir import in_thread
 from cadless import staging
+from cadless.artifact_kinds import SOLID_KINDS
 from cadless.assembly_guide import MOTION_FILE
 from cadless.assembly_motion import MAX_MOTION_BYTES
 from cadless.config import settings
-from cadless.exporters import ASSEMBLY_FILES, EXPORTERS, exported_parts
+from cadless.exporters import ASSEMBLY_FILES, EXPORTERS, exported_parts, solid_files
 from cadless.held_files import held_dir
 from cadless.plain_file import open_plain
 from cadless.scoped_store import AnyStore
@@ -111,6 +112,11 @@ def _take_each(src: Path, take: Callable[[str, Path], None]) -> None:
         whole = src / name
         if os.path.lexists(whole):
             take(kind, whole)
+    # Each distinct solid's files last, in the solids' order: the number each
+    # is filed under is the one a part names the solid it places by.
+    for kind in SOLID_KINDS:
+        for path in solid_files(src, kind):
+            take(kind, path)
 
 
 def refile(path: Path, dest: Path) -> Path:

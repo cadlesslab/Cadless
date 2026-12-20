@@ -467,6 +467,28 @@ class _Budget:
                 if self.left < 0:
                     raise PastTheCap(f"the build's files passed the run's cap of {self.run} bytes")
 
+    def kept_if_it_fits(self, paths, write) -> bool:
+        """Run ``write``, which writes the files ``paths`` names, held to the caps; whether
+        they were kept.
+
+        Where one of them reached a limit, every one of them is removed again and
+        what they took of the run's cap is given back, so the run stands as if they
+        had never been asked for. For files a build may do without, which must never
+        fail it.
+        """
+        left = self.left
+        try:
+            with self.writing(*paths):
+                write()
+        except PastTheCap:
+            for path in paths:
+                for written in (path, os.path.splitext(os.fspath(path))[0] + ".bin.tmp"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(written)
+            self.left = left
+            return False
+        return True
+
     def fits(self, size: int) -> bool:
         """Whether a file of ``size`` bytes fits both caps as they stand."""
         return self.all_fit([size])
@@ -504,6 +526,7 @@ def _finish(
     keeps_solid: bool,
     levels: bool = False,
     soundness: bool = False,
+    solid_files: bool = False,
 ) -> int:
     """Measure, export and report ``result``: what every run does once it has a shape.
 
@@ -511,7 +534,10 @@ def _finish(
     every other file is written, and reports them as ``levels``. ``soundness``
     reports whether every solid would be read back to be measured again: a
     build's question, which a measurement, having read its solids back already,
-    does not pay the kernel's checker again to answer.
+    does not pay the kernel's checker again to answer. ``solid_files`` keeps
+    each distinct solid of a build once as well, at its own origin, and says in
+    each part which it places and where: a build's question, which a stored
+    solid measured again, kept by the store as it is, does not ask.
 
     One function for a build and for a measurement made again, so a verdict made
     again is made exactly as the build's was. ``export_scale`` scales the parts
@@ -581,8 +607,11 @@ def _finish(
                 KIT_FILE,
                 LEVEL_FILES,
                 SOLID_FILE,
+                SOLID_KINDS,
                 earlier_part_solid,
+                earlier_solid_file,
                 part_solid_file,
+                solid_file,
             )
 
             # The solid a build of one part made, for the solid store, which
@@ -598,11 +627,11 @@ def _finish(
             # Written last, only where it fits what the files before it leave
             # of the caps, as staging takes it: the solid is the store's alone,
             # and a build that fits without it is not failed for it.
-            solid_file = Path(export_dir) / SOLID_FILE
-            if solid_file.is_symlink() or solid_file.exists():
-                solid_file.unlink()
-            for earlier in Path(export_dir).glob("solid_*.brep"):
-                if earlier_part_solid(earlier.name):
+            stored_solid = Path(export_dir) / SOLID_FILE
+            if stored_solid.is_symlink() or stored_solid.exists():
+                stored_solid.unlink()
+            for earlier in Path(export_dir).glob("solid_*"):
+                if earlier_part_solid(earlier.name) or earlier_solid_file(earlier.name):
                     earlier.unlink()
             kit_file = Path(export_dir) / KIT_FILE
             if kit_file.is_symlink() or kit_file.exists():
@@ -700,9 +729,9 @@ def _finish(
                 if _solid_socket is not None:
                     _send_solid(solid)
                 else:
-                    solid_file.parent.mkdir(parents=True, exist_ok=True)
-                    with budget.writing(solid_file):
-                        solid_file.write_bytes(solid)
+                    stored_solid.parent.mkdir(parents=True, exist_ok=True)
+                    with budget.writing(stored_solid):
+                        stored_solid.write_bytes(solid)
             if kit is not None:
                 # The layout last of them: a reader that finds it finds every
                 # solid it places already written.
@@ -712,6 +741,37 @@ def _finish(
                     with budget.writing(*written, kit_file):
                         for path, data in zip([*written, kit_file], contents, strict=True):
                             path.write_bytes(data)
+            # Each distinct solid once, at its own origin, and each part's place
+            # in the summary: for a build of several parts that is its solids and
+            # nothing else, as its parts are then the whole of it. Kept only where
+            # they fit what the files above leave of the caps, and said in the
+            # parts only where kept: the part files above still hold every part,
+            # so a build is never failed for these. Written after the store's
+            # files, which no build is failed for either, so near the cap these
+            # are the ones left out rather than those. A build of one part keeps
+            # none yet: its model files are already its one solid, and meshing it
+            # a second time would cost every such build for nothing read.
+            kept = [kind for kind, written in SOLID_KINDS.items() if written in writers]
+            if (
+                solid_files
+                and kept
+                and 1 < len(tree.parts) <= MAX_PARTS
+                and _solids_alone(result, len(tree.parts))
+            ):
+                solids = prepared
+                if solids is None or (solids.meshed is None and "solid_glb" in kept):
+                    solids = exporters.prepare(tree, mesh="solid_glb" in kept)
+                files = [
+                    Path(export_dir) / solid_file(kind, number)
+                    for kind in kept
+                    for number in range(len(solids.definitions))
+                ]
+                if budget.kept_if_it_fits(
+                    files, lambda: exporters.export_solids(solids, export_dir, kept)
+                ):
+                    for place, part in enumerate(summary["parts"]):
+                        part["solid"] = solids.owner[place]
+                        part["location"] = exporters.location_numbers(solids, place)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1
@@ -1074,6 +1134,7 @@ def main(argv: list[str]) -> int:
         wall_secs=wall_secs,
         keeps_solid=True,
         soundness=True,
+        solid_files=True,
     )
 
 

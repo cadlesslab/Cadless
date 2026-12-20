@@ -390,6 +390,19 @@ def _is_colour(value: Any) -> bool:
     return isinstance(value, list) and len(value) == 4 and all(map(_is_component, value))
 
 
+def placed_at(location: Any) -> bool:
+    """Whether ``location`` is where a build places a part: twelve numbers, three rows
+    of a turn and a move, that neither scale, shear nor mirror, moving no farther
+    than :data:`FARTHEST` from the origin."""
+    from cadless.item_key import ItemKeyError, location_pose  # noqa: PLC0415 - kept off import
+
+    try:
+        location_pose(location)
+    except ItemKeyError:
+        return False
+    return not any(abs(location[at]) > FARTHEST for at in (3, 7, 11))
+
+
 def parts_record(raw: Any) -> list[dict] | None:
     """``raw`` as a part list to keep, or ``None`` where it is not one.
 
@@ -401,10 +414,26 @@ def parts_record(raw: Any) -> list[dict] | None:
     a list past the bounds above -- refuses the whole list rather than the
     entry, because a list with a hole in it numbers the parts after the hole
     wrongly.
+
+    A list whose first entry carries a ``solid`` or a ``location`` is of a
+    build that kept its solids, and each entry then comes back with both: the
+    distinct solid it places, numbered as the parts first place them, and where
+    it places it, as :func:`placed_at` reads one. Such a list may take a kit's
+    layout's room, :data:`MAX_LAYOUT_BYTES`, since every part carries twelve
+    numbers more. Where an entry lacks either, places a solid out of that order
+    or past :data:`FARTHEST`, or the placements take more than that room, every
+    entry comes back without them rather than the list being refused: the names
+    still number the parts, and a version whose parts say nothing of solids is
+    read from its world-frame part files, where a part with no placement among
+    parts placed would be drawn at a guess.
     """
     if not isinstance(raw, list) or len(raw) > MAX_PARTS:
         return None
     record: list[dict] = []
+    first = raw[0] if raw and isinstance(raw[0], dict) else {}
+    placed = "solid" in first or "location" in first
+    placings: list[dict] = []
+    solids = 0
     for position, entry in enumerate(raw):
         if not isinstance(entry, dict):
             return None
@@ -415,14 +444,24 @@ def parts_record(raw: Any) -> list[dict] | None:
             return None
         if color is not None and not _is_colour(color):
             return None
-        record.append(
-            {
-                "index": index,
-                "name": name,
-                "path": list(path),
-                "color": None if color is None else [float(c) for c in color],
-            }
-        )
+        kept = {
+            "index": index,
+            "name": name,
+            "path": list(path),
+            "color": None if color is None else [float(c) for c in color],
+        }
+        if placed:
+            solid, location = entry.get("solid"), entry.get("location")
+            if type(solid) is not int or not 0 <= solid <= solids or not placed_at(location):
+                placed = False
+            else:
+                solids += solid == solids
+                placings.append({"solid": solid, "location": [float(v) for v in location]})
+        record.append(kept)
+    if placed:
+        with_placings = [kept | placing for kept, placing in zip(record, placings, strict=True)]
+        if len(json.dumps(with_placings)) <= MAX_LAYOUT_BYTES:
+            return with_placings
     if len(json.dumps(record)) > MAX_RECORD_BYTES:
         return None
     return record

@@ -35,10 +35,11 @@ from backend.deps import get_store
 from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
+from cadless.artifact_kinds import SOLID_KINDS
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.catalog.domains import MM_PER_UNIT
 from cadless.catalog.manifest import StepGeometry
-from cadless.exporters import EXPORTERS
+from cadless.exporters import EXPORTERS, solid_files
 from cadless.mesh_text import coordinates, obj_vertices
 from cadless.params import apply_param_overrides
 from cadless.pipeline import rebuild
@@ -339,7 +340,8 @@ async def _built_in(
     )
     if not res.ok:
         return res, {}
-    return res, {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
+    files = {kind: artifact_io.exported_parts(staging, kind) for kind in EXPORTERS}
+    return res, files | {kind: solid_files(staging, kind) for kind in SOLID_KINDS}
 
 
 class ScaleUnmeasured(Exception):

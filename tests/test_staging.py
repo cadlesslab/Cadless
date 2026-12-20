@@ -106,6 +106,11 @@ def test_names_a_build_does_not_write_are_left(run):
         ("model_p007.stl", False),
         ("model_p1\n.stl", False),
         ("model_p1.json", False),
+        ("solid_0.glb", True),
+        ("solid_12.step", True),
+        ("solid_01.glb", False),
+        ("solid_.step", False),
+        ("solid_1.stl", False),
     ],
 )
 def test_build_file_takes_only_the_writer_s_own_spelling(name, taken):

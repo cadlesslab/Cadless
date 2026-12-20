@@ -207,6 +207,35 @@ def test_the_whole_assembly_files_reach_the_store_as_part_0_of_their_kinds(store
     assert written == 5
 
 
+def test_each_solid_s_files_reach_the_store_under_the_solid_s_number(store, tmp_path):
+    """A part names the solid it places by number, so the files of solid n are
+    filed as part n of their kinds, ten past two as everywhere a number is read."""
+    src = tmp_path / "staging"
+    src.mkdir()
+    solids = [*(f"solid_{n}.glb" for n in range(12)), *(f"solid_{n}.step" for n in range(12))]
+    _touch(src, "model_p0.stl", *solids)
+
+    written, rows = _copy_in(store, src)
+
+    for kind, suffix in (("solid_glb", "glb"), ("solid_step", "step")):
+        kept = sorted((a.part, Path(a.path).name) for a in rows if a.kind == kind)
+        assert kept == [(n, f"solid_{n}.{suffix}") for n in range(12)]
+    assert written == 25
+
+
+def test_solid_files_with_a_gap_in_their_numbers_are_none_of_them_filed(store, tmp_path):
+    """Filed past a gap, solid 2 would be part 1 of its kind and every part
+    placing it would place another solid."""
+    src = tmp_path / "staging"
+    src.mkdir()
+    _touch(src, "model_p0.stl", "solid_0.glb", "solid_2.glb", "solid_0.step", "solid_1.step")
+
+    _, rows = _copy_in(store, src)
+
+    assert [a for a in rows if a.kind == "solid_glb"] == []
+    assert sorted(a.part for a in rows if a.kind == "solid_step") == [0, 1]
+
+
 def test_a_build_with_no_assembly_motion_registers_none(store, tmp_path):
     src = tmp_path / "staging"
     src.mkdir()

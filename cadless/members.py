@@ -13,8 +13,8 @@ from typing import Any
 
 # The tree's own checks of a name and a colour, so a layout's are held to what
 # a part list's are.
-from cadless.assembly_tree import FARTHEST, MAX_DEPTH, MAX_PARTS, _is_colour, _is_name
-from cadless.item_key import DEFINITIONS_VERSION, ItemKeyError, item_key, location_pose
+from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, _is_colour, _is_name, placed_at
+from cadless.item_key import DEFINITIONS_VERSION, item_key, location_pose
 
 #: Where a group is placed in the node holding it: nowhere else, since each of
 #: its parts carries its whole location.
@@ -137,7 +137,7 @@ def kit_record(raw: Any) -> list[dict] | None:
     them; keys it does not know are dropped. ``solid`` is the place of the
     distinct solid the part places, the solids numbered as the parts first place
     them, so that a solid's number is the one its key is made from; and
-    ``location`` is a turn and a move, no farther than :data:`FARTHEST` from the
+    ``location`` is a turn and a move, no farther than :data:`~cadless.assembly_tree.FARTHEST` from the
     origin, as the engine places a part. Each group id stands for one group, with
     one name under one parent wherever it appears. Anything else refuses the
     whole layout, as :func:`~cadless.assembly_tree.parts_record` refuses its
@@ -163,15 +163,9 @@ def kit_record(raw: Any) -> list[dict] | None:
         for depth, (label, group) in enumerate(zip(path, ids, strict=True)):
             if groups.setdefault(group, (label, tuple(ids[:depth]))) != (label, tuple(ids[:depth])):
                 return None
-        if not _is_count(solid) or solid > solids:
+        if not _is_count(solid) or solid > solids or not placed_at(location):
             return None
         solids += solid == solids
-        try:
-            location_pose(location)
-        except ItemKeyError:
-            return None
-        if any(abs(location[at]) > FARTHEST for at in (3, 7, 11)):
-            return None
         record.append(
             {
                 "name": name,

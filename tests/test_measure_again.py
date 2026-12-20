@@ -258,7 +258,10 @@ def test_a_kit_measured_again_has_the_build_s_names_groups_and_colours(staging, 
     measured = _measure(staging, **_kit_of(script)).json()
 
     assert measured["ok"], measured["error"]
-    assert measured["parts"] == built(script).parts
+    # A measurement keeps no solid of its own, so its parts say nothing of one;
+    # the build's say where each places its kept solid as well.
+    named = [{k: p[k] for k in ("index", "name", "path", "color")} for p in built(script).parts]
+    assert measured["parts"] == named
 
 
 #: A build of one solid, unnamed: the build most scripts are.

@@ -33,12 +33,13 @@ import re
 import shutil
 import struct
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from cadless.artifact_kinds import ASSEMBLY_FILES as ASSEMBLY_FILES
-from cadless.artifact_kinds import LEVEL_FILES
+from cadless.artifact_kinds import LEVEL_FILES, SOLID_KINDS, solid_file, solid_file_number
 from cadless.config import settings
 
 #: How one part of a build is named, and how that name is read back.
@@ -104,6 +105,29 @@ def exported_parts(src_dir: Path, kind: str) -> list[Path]:
         if index is not None:
             numbered.append((index, path))
     return [path for _, path in sorted(numbered)]
+
+
+def solid_files(src_dir: Path, kind: str) -> list[Path]:
+    """Every file of ``kind``, one of ``SOLID_KINDS``, a build kept of its distinct
+    solids, in the solids' order; none where they are not numbered from nought
+    without a gap.
+
+    Beside :func:`exported_parts` for the reason it gives. The store numbers a
+    kind's files in the order they are added, and a part names the solid it
+    places by that number, so a list with a gap in it would have every part
+    after the gap place another part's solid. Such a list is taken as no list:
+    the parts' placements then have no files, and their readers keep to the
+    part files.
+    """
+    numbered: list[tuple[int, Path]] = []
+    for path in Path(src_dir).iterdir():
+        number = solid_file_number(kind, path.name)
+        if number is not None:
+            numbered.append((number, path))
+    numbered.sort()
+    if [number for number, _ in numbered] != list(range(len(numbered))):
+        return []
+    return [path for _, path in numbered]
 
 
 #: The length one unit of a build stands for, in metres: builds are in mm.
@@ -1040,6 +1064,41 @@ def prepare(tree, *, mesh: bool) -> Prepared:
         solid.mesh_is_prepared = True
         meshed.append(solid)
     return Prepared(tree, definitions, owner, where, meshed)
+
+
+def location_numbers(prepared: Prepared, place: int) -> list[float]:
+    """Where the part at ``place`` in the tree's list places its solid, as twelve
+    numbers: the three rows of the transformation, each three of the turn and then
+    one of the move, in the units the files are written in."""
+    at = prepared.where[place].Transformation()
+    return [at.Value(row, column) for row in (1, 2, 3) for column in (1, 2, 3, 4)]
+
+
+def export_solids(prepared: Prepared, out_dir: str, kinds: Sequence[str]) -> dict[str, list[str]]:
+    """Write each distinct solid of ``prepared`` once, at its own origin, as a file of
+    each of ``kinds``, kinds of ``SOLID_KINDS``; return each kind's paths in the
+    solids' order.
+
+    Every part placing a solid is then that file placed at the part's
+    :func:`location_numbers`. A solid ``prepare`` meshed is written to GLB from
+    that one mesh, the one its parts' mesh files were cut from, so the stored
+    mesh and the files written of a part agree; one it did not mesh is meshed
+    here as any shape is. The STEP is written from the solid itself.
+    """
+    from build123d import Solid
+
+    written: dict[str, list[str]] = {kind: [] for kind in kinds}
+    meshed = prepared.meshed is not None
+    for number, definition in enumerate(prepared.definitions):
+        for kind in kinds:
+            stem = Path(solid_file(kind, number)).stem
+            solid = Solid(definition)
+            if SOLID_KINDS[kind] == "glb":
+                solid.mesh_is_prepared = meshed
+                written[kind].append(export_glb(solid, out_dir, stem))
+            else:
+                written[kind].append(export_step(solid, out_dir, stem))
+    return written
 
 
 def assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):
