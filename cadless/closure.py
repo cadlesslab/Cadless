@@ -20,6 +20,7 @@ import base64
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -59,6 +60,18 @@ class Leaf:
 
 
 @dataclass(frozen=True)
+class Stored:
+    """A solid the store holds under ``key``, sent as it is read and never built.
+
+    For a solid that has no recipe of its own to be built from: one part of a
+    recipe that builds several is keyed with the whole recipe, which builds
+    them all. The key is the store's, which the engine keyed when it stored it.
+    """
+
+    key: str
+
+
+@dataclass(frozen=True)
 class Placement:
     """The item labelled ``ref``, named ``name`` where it is placed, at the pose ``at``.
 
@@ -92,6 +105,8 @@ class ResolvedLeaf:
     recipe: str
     params: dict[str, object]
     types: dict[str, str]
+    #: Sent only from the store, as a :class:`Stored` leaf is: it has no recipe.
+    stored: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,7 +129,7 @@ KeyOf = Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]
 
 
 def resolve(
-    items: Mapping[str, Leaf | Members],
+    items: Mapping[str, Leaf | Members | Stored],
     root: str,
     key_of: KeyOf,
     *,
@@ -147,8 +162,8 @@ def resolve(
     item = items[root]
     if isinstance(item, Members):
         walk.members(root, item, path=(), ids=(), color=None, world=_HERE, within=(root,))
-    elif isinstance(item, Leaf):
-        _check_name(root, "the root")
+    elif isinstance(item, (Leaf, Stored)):
+        check_name(root, "the root")
         walk.leaf(root, item, name=root, path=(), ids=(), color=None, world=_HERE)
     else:
         raise ClosureRefused(f"{root!r} is neither a leaf nor a members item")
@@ -190,7 +205,7 @@ class _Walk:
         if len(item.placements) > MAX_PARTS:
             raise ClosureRefused(f"the closure places more than {MAX_PARTS} parts")
         for placement in item.placements:
-            _check_name(placement.name, f"a member of {label!r}")
+            check_name(placement.name, f"a member of {label!r}")
         twice = sorted(
             name for name, n in Counter(p.name for p in item.placements).items() if n > 1
         )
@@ -235,7 +250,7 @@ class _Walk:
                     world=placed,
                     within=(*within, ref),
                 )
-            elif isinstance(child, Leaf):
+            elif isinstance(child, (Leaf, Stored)):
                 self.leaf(
                     ref, child, name=placement.name, path=path, ids=ids, color=tint, world=placed
                 )
@@ -272,9 +287,14 @@ class _Walk:
             }
         )
 
-    def _key(self, label: str, item: Leaf) -> ResolvedLeaf:
+    def _key(self, label: str, item: Leaf | Stored) -> ResolvedLeaf:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise TimeoutError("the closure's clock ran out before its leaves were keyed")
+        if isinstance(item, Stored):
+            # Checked as a key is written, since it names an entry in the store.
+            if not isinstance(item.key, str) or _KEY.fullmatch(item.key) is None:
+                raise ClosureRefused(f"the stored leaf {label!r} is named by no key")
+            return ResolvedLeaf(item.key, label, "", {}, {}, stored=True)
         if not isinstance(item.recipe, str):
             raise ClosureRefused(f"the leaf {label!r} has no recipe")
         try:
@@ -301,7 +321,11 @@ class _Walk:
         return ResolvedLeaf(key, label, item.recipe, params, types)
 
 
-def _check_name(name: object, what: str) -> None:
+#: A key as the engine writes one: sha256, lowercase hex.
+_KEY = re.compile(r"[0-9a-f]{64}")
+
+
+def check_name(name: object, what: str) -> None:
     """Refuse ``name`` unless a part or group would read back under it as it is."""
     if (
         not isinstance(name, str)
@@ -364,7 +388,7 @@ def _rows(world: _World) -> list[float]:
 
 
 async def build_closure(
-    items: Mapping[str, Leaf | Members],
+    items: Mapping[str, Leaf | Members | Stored],
     root: str,
     *,
     store: Store,
@@ -397,6 +421,9 @@ async def build_closure(
     closure is unavailable; with more bytes of stored solids to send than a
     measurement may, or a request larger than the worker reads, it is refused;
     either before anything is sent.
+
+    A :class:`Stored` leaf the store does not hold fails the closure with
+    nothing sent: it has no recipe to be built from.
 
     Raises :class:`ClosureRefused` where the closure cannot be built as given,
     before anything is read or sent.
@@ -438,6 +465,12 @@ async def build_closure(
         if found is not None:
             held[n] = found
             size += len(found[0])
+        elif leaf.stored:
+            # Nothing else could build it: its recipe, where it has one, builds a whole.
+            return ExecResult(
+                ok=False,
+                error=f"the closure cannot be sent: the store no longer holds the leaf {leaf.key}",
+            )
     # Read is used: the store collects the solids no one holds least recently
     # used first, and a closure holds none of them. Not recording it costs only
     # how long they are kept, never the closure.

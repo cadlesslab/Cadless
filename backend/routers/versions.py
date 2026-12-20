@@ -18,7 +18,7 @@ import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from backend import artifact_io
+from backend import artifact_io, node_edits
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import (
     authoring_units,
@@ -132,6 +132,21 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
 
 _SCALE_UNREAD = scale_unread("Its parameters were not edited.")
 _RERUN_SCALE_UNREAD = scale_unread("Nothing was written.")
+
+
+def _from_tree(version: ScriptVersion) -> str:
+    """Why ``version``, which a node edit wrote, is not built or edited from its script, and what will do."""
+    said = (
+        "This version was changed part by part, and its script does not hold that "
+        "change: building or editing the script would undo it. "
+    )
+    if version.root_key is not None:
+        return said + f"Change it part by part instead, under /versions/{version.id}/nodes."
+    return said + (
+        "Its parts are not kept with it, so edit the version it was made from, or "
+        "generate the model again."
+    )
+
 
 _UNIT_UNREAD = (
     "The unit this copy's catalog item was written in cannot be read: the copy can no "
@@ -467,7 +482,24 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
     # Neither is an answer, and choosing between them here would be inventing a
     # contract rather than reading one.
     recorded = await store.list_artifacts(version_id)
-    if len(recorded) > len({a.kind for a in recorded}):
+    in_pieces = len(recorded) > len({a.kind for a in recorded})
+    if version.root_key is not None and (version.from_tree or in_pieces):
+        # One that records its tree is rebuilt from it instead, its stored
+        # pieces read rather than run, into a new version: its pieces' files
+        # come from the tree, so none is matched against what is recorded. One
+        # a node edit wrote is rebuilt from it always, as its script does not
+        # hold the edit; any other only where it is built in millimetres, as its
+        # stored solids are, which the rebuild refuses otherwise.
+        project = await store.get_project(version.project_id)
+        if version.from_tree or (
+            project is not None and await built_scale(store, project, version) == 1.0
+        ):
+            with node_edits.answered():
+                changed = await node_edits.rerun(store, version_id)
+            return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+    if version.from_tree:
+        raise HTTPException(status_code=409, detail=_from_tree(version))
+    if in_pieces:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -593,6 +625,8 @@ async def reparametrize_version(
     if not version:
         raise HTTPException(status_code=404, detail="version not found")
     await reject_if_catalog(store, version.project_id, "edit its parameters")
+    if version.from_tree:
+        raise HTTPException(status_code=409, detail=_from_tree(version))
     if not version.code:
         raise HTTPException(status_code=400, detail="version has no code to re-run")
     if not version.parameters:
