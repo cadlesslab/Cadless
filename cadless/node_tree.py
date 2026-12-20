@@ -308,10 +308,18 @@ _AXES = frozenset(
 )
 
 
+def _finite(number: float) -> bool:
+    # An int past what a float holds is no more a length than infinity is.
+    try:
+        return math.isfinite(number)
+    except OverflowError:
+        return False
+
+
 def _three(value: object, what: str) -> tuple[float, float, float]:
     try:
         numbers = tuple(float(v) for v in value)  # type: ignore[union-attr]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         numbers = ()
     if len(numbers) != 3 or not all(math.isfinite(n) for n in numbers):
         raise NodeRefused(f"{what} is three finite numbers, in millimetres along X, Y and Z")
@@ -380,7 +388,7 @@ def split(
     if (
         isinstance(clearance, bool)
         or not isinstance(clearance, (int, float))
-        or not math.isfinite(clearance)
+        or not _finite(clearance)
     ):
         raise NodeRefused("the clearance is a finite number of millimetres")
     at = locate(root, path)

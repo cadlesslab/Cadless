@@ -219,7 +219,7 @@ def canonical(root: Node, path: str) -> str:
 def _sides(value: object, what: str) -> Sides:
     try:
         numbers = tuple(float(v) for v in value)  # type: ignore[union-attr]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         numbers = ()
     if len(numbers) != 3 or not all(math.isfinite(n) and n > 0 for n in numbers):
         raise NodeRefused(f"{what} is three positive lengths in millimetres, along X, Y and Z")

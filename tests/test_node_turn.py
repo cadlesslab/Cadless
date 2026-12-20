@@ -10,6 +10,7 @@ from cadless.node_turn import (
     add_member,
     outline,
     outline_lines,
+    place,
     remove_member,
     set_parameters,
     set_step,
@@ -260,3 +261,14 @@ def test_a_leaf_named_by_its_place_is_known_by_its_one_path():
 
     assert list(said) == ["clamp/jaw"]
     assert "clamp/jaw" in draft.misses
+
+
+def test_a_number_too_large_for_a_float_is_refused_as_any_unreadable_one():
+    from cadless.node_tree import NodeRefused
+
+    draft = _drafted()
+
+    with pytest.raises(NodeRefused, match="three positive lengths"):
+        add_member(draft, "clamp", "pin", None, [10**400, 1, 1])
+    with pytest.raises(NodeRefused):
+        place(draft, "plate", [10**400, 0, 0])

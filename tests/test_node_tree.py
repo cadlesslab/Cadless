@@ -478,6 +478,8 @@ def test_each_half_s_recipe_builds_the_half_split_and_join_gives():
         ({"normal": (0.0, 0.0, 0.0)}, "the seam's normal"),
         ({"origin": (0.0, float("nan"), 0.0)}, "three finite numbers"),
         ({"clearance": float("inf")}, "clearance"),
+        ({"origin": (10**400, 0.0, 0.0)}, "three finite numbers"),
+        ({"clearance": 10**400}, "clearance"),
     ],
 )
 def test_a_seam_that_cannot_be_written_is_refused(change, said):
