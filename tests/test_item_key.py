@@ -1849,6 +1849,21 @@ def test_a_release_bumping_only_one_of_build123d_s_requirements_moves_the_toolch
     assert _parts(toolchain_identity())["runtime"] != _parts(before)["runtime"]
 
 
+def test_a_requirement_of_a_requirement_is_keyed(monkeypatch, requirements_read_again) -> None:
+    from importlib.metadata import distribution
+
+    # mpmath is asked for by sympy alone, not by build123d itself.
+    assert not any(r.startswith("mpmath") for r in distribution("build123d").requires or [])
+    before = requirements_digest()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+    monkeypatch.setattr(
+        metadata, "version", lambda name: "0.0.0+bumped" if name == "mpmath" else installed(name)
+    )
+
+    assert requirements_digest() != before
+
+
 def test_a_requirement_only_an_extra_asks_for_is_not_keyed(
     monkeypatch, requirements_read_again
 ) -> None:
