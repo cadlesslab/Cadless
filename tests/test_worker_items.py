@@ -16,7 +16,7 @@ import pytest
 from build123d import Box
 from fastapi.testclient import TestClient
 
-from cadless import worker
+from cadless import _worker_child, child_launch, worker
 from cadless.assembly_tree import bake
 from cadless.config import Settings
 from cadless.item_key import helpers_called, toolchain_identity
@@ -760,7 +760,7 @@ def test_a_sibling_writing_over_a_leaf_s_recipe_or_solid_by_path_changes_nothing
     tried = []
 
     def sibling_meddling(args, **kwargs):
-        if kwargs.get("kinds") != worker._LEAF_KIND:
+        if kwargs.get("kinds") != worker.LEAF_KINDS:
             return real(args, **kwargs)  # the parts put together: no leaf's
         try:
             with open(args[0], "r+b") as fh:
@@ -918,14 +918,20 @@ def test_a_leaf_s_memory_limit_cannot_be_raised_again():
 def test_what_names_a_leaf_s_share_and_socket_is_never_inherited(monkeypatch):
     from cadless import _held
 
-    for name in (worker.LEAF_MEMORY, worker.LEAF_SOLID, _held.LIMITS, _held.PASSED, _held.REPORT):
+    for name in (
+        _worker_child.LEAF_MEMORY,
+        worker.LEAF_SOLID,
+        _held.LIMITS,
+        _held.PASSED,
+        _held.REPORT,
+    ):
         monkeypatch.setenv(name, "7")
 
-    env = worker._child_environment()
+    env = child_launch.child_environment()
 
-    assert not {worker.LEAF_MEMORY, worker.LEAF_SOLID, _held.LIMITS} & set(env)
+    assert not {_worker_child.LEAF_MEMORY, worker.LEAF_SOLID, _held.LIMITS} & set(env)
     assert not {_held.PASSED, _held.REPORT} & set(env)
-    assert worker._child_environment(leaf_memory=5)[worker.LEAF_MEMORY] == "5"
+    assert child_launch.child_environment(leaf_memory=5)[_worker_child.LEAF_MEMORY] == "5"
 
 
 def test_a_leaf_ended_on_a_crash_may_have_been_past_its_memory(monkeypatch, tmp_path):
@@ -1161,13 +1167,13 @@ def test_a_leaf_s_child_is_started_unreachable_before_anything_is_loaded(monkeyp
 
     [cmd] = seen
     child = cmd[cmd.index(sys.executable, 1) :]
-    assert child[1:3] == ["-c", worker._LEAF_START]
-    assert worker._LEAF_START.startswith(worker._UNREACHABLE)
+    assert child[1:3] == ["-c", child_launch.LEAF_START]
+    assert child_launch.LEAF_START.startswith(_worker_child.UNREACHABLE)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the OOM killer's score is Linux's")
 def test_a_leaf_s_child_is_the_oom_killer_s_first_choice_and_undumpable():
-    probe = worker._UNREACHABLE + (
+    probe = _worker_child.UNREACHABLE + (
         "print(open('/proc/self/oom_score_adj').read().strip(), "
         "ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
     )

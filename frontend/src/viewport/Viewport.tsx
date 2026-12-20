@@ -7,13 +7,16 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import {
   Component,
   Suspense,
+  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import * as THREE from "three";
 
+import { drawnUrl } from "../api";
 import { setThumbnail } from "../panels/thumbnails";
 
 import { useActiveVersion, useStoreSelector } from "../state";
@@ -28,14 +31,17 @@ import {
   START_CAMERA,
 } from "./effects";
 import { Measure, SectionPlane, TriangleCounter } from "./inspectionScene";
+import { InstancedScene, type SceneView } from "./InstancedScene";
 import { ModelParts } from "./ModelParts";
-import { firstDrawnHitOn, pickedPart, showsModelAsItIs } from "./partView";
+import { firstDrawnHitOn, pickedPart, picturesTheModel } from "./partView";
 import { PreviewBanner } from "./PreviewBanner";
 import { Readout } from "./Readout";
 import { UnverifiedBanner } from "./UnverifiedBanner";
 import { useAssemblyMotion } from "./useAssemblyMotion";
 import { usePartGroups } from "./usePartGroups";
 import { usePreviewSubject } from "./usePreviewSubject";
+import { sceneTree } from "./scene";
+import { useSceneView, viewerDrawing } from "./useSceneView";
 import { FitToModel, ViewCommands } from "./ViewCommands";
 import { ViewportToolbar } from "./ViewportToolbar";
 import { useViewport, viewportStore } from "./viewportStore";
@@ -87,7 +93,7 @@ function ThumbnailCapture({ versionId }: { versionId: number }) {
   const done = useRef(false);
   useFrame(() => {
     if (done.current) return;
-    if (!showsModelAsItIs(viewportStore.get())) {
+    if (!picturesTheModel(viewportStore.get())) {
       frames.current = 0;
       return;
     }
@@ -119,6 +125,20 @@ export function Viewport() {
   const motion = useAssemblyMotion(version, subject.previewing, subject.parts);
   const accent = useCssVar("--accent");
   const { partGroups, onPartGroup } = usePartGroups(version?.id ?? null, accent);
+  const scene = useSceneView(version, subject.previewing);
+  const sceneView = scene.view;
+  const drawing = viewerDrawing(urls.length > 0, scene);
+  const lit = useMemo(() => new THREE.Color(accent), [accent]);
+  const litColor = useCallback(() => lit, [lit]);
+  // The part list shows the scene's tree while the scene is what is drawn.
+  useEffect(() => {
+    if (!sceneView || !version) return;
+    viewportStore.setPartTree({
+      url: drawnUrl(version, "assembly_glb"),
+      nodes: sceneTree(sceneView.doc, sceneView.leaves, sceneView.ordinals),
+    });
+    return () => viewportStore.setPartTree(null);
+  }, [sceneView, version]);
   // Where the parts reach fully apart, for the ground to cover as well.
   const [apartExtent, setApartExtent] = useState<THREE.Box3 | null>(null);
   // The model framed last, which the grid, the axes and the ground are sized
@@ -160,7 +180,12 @@ export function Viewport() {
         )}
         {axesVisible && <axesHelper args={[grid.axes]} />}
 
-        {urls.length > 0 && (
+        {drawing === "loading" && (
+          <Html center>
+            <span className="vp-loading">Loading model…</span>
+          </Html>
+        )}
+        {(drawing === "scene" || drawing === "files") && (
           <GltfErrorBoundary onFailed={onFailed}>
             <Suspense
               fallback={
@@ -193,15 +218,19 @@ export function Viewport() {
                     viewportStore.selectPart(picked);
                   }}
                 >
-                  <ModelParts
-                    urls={urls}
-                    parts={subject.parts}
-                    fromAssemblyFile={subject.fromAssemblyFile}
-                    names={subject.names}
-                    placements={subject.placements}
-                    onPartGroup={onPartGroup}
-                    onUnusable={onFailed}
-                  />
+                  {drawing === "scene" && sceneView ? (
+                    <InstancedScene view={sceneView as SceneView} color={litColor} />
+                  ) : (
+                    <ModelParts
+                      urls={urls}
+                      parts={subject.parts}
+                      fromAssemblyFile={subject.fromAssemblyFile}
+                      names={subject.names}
+                      placements={subject.placements}
+                      onPartGroup={onPartGroup}
+                      onUnusable={onFailed}
+                    />
+                  )}
                 </group>
                 <FitToModel modelRef={modelRef} />
                 <ViewCommands modelRef={modelRef} />

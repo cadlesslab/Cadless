@@ -20,7 +20,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`; nothing records an interface yet, so it answers only once something does; `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
-| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked and stored under `imported-items/`. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
+| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked, stored under `imported-items/` and held per importer, its root opened as a format-1 item of one flattened step. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 and puts the worker on no network: the API reaches it through a Unix socket on
@@ -242,9 +242,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    are written in millimetres: a copy or branch of a catalog item authored in
    another unit may keep a size an earlier release filed in that unit, which
    cannot be read as millimetres.
-   What the assembly framing says differs by round, and deliberately: a fresh
-   run is entitled to
-   decide the split, so it carries the whole brief — how few parts, along which
+   What the assembly framing says differs by round, and deliberately: a fresh run is
+   entitled to decide the split, so it carries the whole brief — how few parts, along which
    axes, where the seams fall, each made with `split_and_join` so the joint is
    built from the cut rather than written by the model; an edit is not, because the
    split already exists and asking for it again argues with that same message's
@@ -298,22 +297,22 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    STEP, from the same parts, naming each part and labelled group. A solid
    several parts place is in each of them once: those parts' nodes in the GLB
    read one mesh's data, each under its own placement, name and colour, and the
-   STEP places one product once per part. A build of its solids alone also keeps
-   each distinct solid once at its own origin (`solid_<n>.glb`, `.step`); each
-   part names it in `solid` and `location` (a mirrored or unplaced part's is its
-   world shape, at identity); a version without them reads its world-frame part
-   files. The API persists metadata — the part
+   STEP places one product once per part. A build of several parts, its solids alone, also
+   keeps each distinct solid once at its own origin (`solid_<n>.glb`, `.step`); each part names
+   it in `solid` and `location` (a mirrored or unplaced part's is its world shape, at identity);
+   a version without them reads its world-frame part files. The API persists metadata — the part
    names with the version, checked and bounded where they are stored, and
    returned only where they number the files the version holds — and serves the
    artifacts, copying a build's files only from the route's own staging
    directory, never from a directory a worker's report names. The viewport draws
    a version in parts from its one GLB where the version has it, finding each
-   part by its place among the file's mesh-carrying nodes, depth first; where it
-   has none, or the file will not do, from each part's kept solid placed by its
-   location, else from the part files. A stored tree is also a scene (`cadless/scene.py`): each item once, each
-   placement a node relative to its parent; its meshes by key, served only where
-   a version the caller can read holds the key, and each members node's one
-   merged coarse mesh, an entry the collection counts as holding no files.
+   part by its place among the file's mesh-carrying nodes, depth first; where it has none,
+   or the file will not load, does not hold the parts the version numbers, or names them
+   otherwise, from each part's kept solid placed by its location, else from the part files.
+   A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
+   a node relative to its parent; meshes by key, served only where a readable version holds
+   the key, and a members node's merged coarse mesh (an entry holding no files). A version
+   with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
    A thumbnail, a guide's drawings and the motion an assembly is played from are
    made *about* a build, and the whole-assembly files are one per build: all are
    served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST
@@ -340,21 +339,22 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    remains available for parameter changes and rebuilds, which are deterministic
    unless the script depends on object identity (a function's `repr()`, the
    order of a set of shapes). Edits build at the version's scale, else the files',
-   or refuse; a re-run too, but a marked version of item code at its item's. The
-   exception to a plain re-run of a version's own code is a version in several
-   pieces, or one that turns out to rebuild into them: a single file per kind
-   matches none of the pieces recorded, and choosing between filing it as one more
-   piece and leaving every recorded piece stale would be inventing a contract
-   rather than reading one. The second case is knowable only after rebuilding — a
-   version recorded before a build could hold several files of a kind has one row
-   per kind whatever its geometry — so a rebuild runs into a staging directory,
-   never over a version's own artifacts, and is discarded there. A parameter
+   or refuse; a re-run too, but a marked version of item code at its item's. A
+   version in several pieces, or one that rebuilds into them (shown only after a
+   rebuild, which runs into staging), is not re-run from its code: no one file
+   matches its pieces. One built in mm that records its tree (a root key), or any
+   `from_tree` one, is rebuilt from that tree into a new version. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —
    held to every check when the turn asked for an assembly or the model was
    built as one, and to an overall size pinned earlier in the same turn, and
    refused when its parts fail or cannot be checked; any other is kept with the
    verdict on it — and its findings go back to where the edit was made.
+   The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
+   a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
+   stored leaves are read, only a touched leaf is built. A lone leaf's script takes
+   its new params; a members tree's keeps its parent's, marked `from_tree` against
+   whole-script edits. One built at another scale is not node-edited yet.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

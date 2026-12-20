@@ -10,6 +10,7 @@ point `CADLESS_CATALOG_ROOT` elsewhere to read your own content.
 |---|---|
 | `load`, `reload` | Read item directories and write them into the live database; a manifest naming a path outside its item is refused |
 | `clear` | Remove loaded items from that database |
+| `import` | Import a `.cls` (format 1, or a format-2 closure opened as one item) as the app's import route does |
 | `list` | Show which discovered items are loaded |
 
 **Authoring is not here.** Turning source material into a catalog item —

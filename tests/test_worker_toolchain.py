@@ -30,8 +30,11 @@ def test_the_worker_names_the_toolchain_a_set_of_helpers_builds_on():
         none = client.post("/toolchain", json={"helpers": []})
         one = client.post("/toolchain", json={"helpers": [helper]})
 
-    assert none.status_code == 200 and none.json() == {"toolchain": toolchain_identity()}
-    assert one.status_code == 200 and one.json() == {"toolchain": toolchain_identity({helper})}
+    release = worker.engine_release()
+    assert none.status_code == 200
+    assert none.json() == {"toolchain": toolchain_identity(), "release": release}
+    assert one.status_code == 200
+    assert one.json() == {"toolchain": toolchain_identity({helper}), "release": release}
 
 
 def test_the_worker_refuses_to_name_a_toolchain_for_a_helper_it_does_not_hold():
@@ -92,6 +95,23 @@ def test_a_store_set_up_for_a_worker_asks_it_for_the_helpers_a_recipe_calls(tmp_
 
     assert toolchain == toolchain_identity(helpers_called(_JOINED)) != toolchain_identity()
     assert key == leaf_key(_JOINED, {"x": 50.0}, {"x": "float"}, toolchain)
+
+
+@pytest.mark.parametrize(
+    "release", [None, "0.0.0+another"], ids=["an earlier worker, naming none", "another"]
+)
+def test_a_store_set_up_for_a_worker_of_another_engine_release_keys_nothing(
+    monkeypatch, tmp_path, release
+):
+    # It names this API's toolchain: no key holds how a worker carries a solid,
+    # so only one release's worker is believed to carry it as this API expects.
+    monkeypatch.setattr(service, "engine_release", lambda: release)
+    live, cfg = _served(service.app)
+    try:
+        with pytest.raises(SolidRefused, match="another engine release than this API's$"):
+            _store_for(cfg, tmp_path).key_of(_BOX, {"w": 1.0}, {"w": "float"})
+    finally:
+        live.stop()
 
 
 def test_a_store_whose_worker_names_no_toolchain_keys_nothing(tmp_path):
@@ -196,9 +216,17 @@ def test_a_closure_s_leaf_is_read_with_the_toolchain_it_names_where_it_names_one
     if named is not None:
         entry["toolchain"] = named
 
-    (reported,) = worker._leaves_reported([entry])
+    (reported,) = worker._leaves_reported([entry], worker.engine_release())
 
     assert reported["toolchain"] == read
+
+
+def test_no_closure_leaf_s_toolchain_is_read_beside_another_engine_release():
+    entry = {"key": _KEY, "hit": False, "error": None, "toolchain": toolchain_identity()}
+
+    (reported,) = worker._leaves_reported([entry], "0.0.0+another")
+
+    assert reported["toolchain"] is None
 
 
 def _with(**parts):

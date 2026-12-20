@@ -26,7 +26,7 @@ file answers is "is anything missing".
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -47,7 +47,9 @@ from cadless.store import (
 )
 
 if TYPE_CHECKING:
+    from cadless.node_tree import Node, Rekeyed
     from cadless.solid_store import SolidStore
+    from cadless.worker import ExecResult
 
 
 class ScopedStore:
@@ -132,6 +134,16 @@ class ScopedStore:
     async def catalog_item_ids(self) -> dict[int, str]:
         return await self._store.catalog_item_ids(owner=self._owner)
 
+    # ---- the format-2 store's holds ---------------------------------------
+    async def hold_imported(self, sizes: Mapping[str, int]) -> list[str]:
+        return await self._store.hold_imported(sizes, owner=self._owner)
+
+    async def imported_held(self) -> dict[str, int]:
+        return await self._store.imported_held(owner=self._owner)
+
+    async def release_imported(self, keys: Iterable[str]) -> list[str]:
+        return await self._store.release_imported(keys, owner=self._owner)
+
     # ---- per-build project records --------------------------------------
     async def record_plugin_data(
         self, project_id: int, plugin: str, data: Mapping[str, Any]
@@ -162,6 +174,8 @@ class ScopedStore:
         parts: list[dict] | None = None,
         *,
         export_scale: float | None = None,
+        from_tree: bool = False,
+        tree: Rekeyed | None = None,
     ) -> ScriptVersion:
         return await self._store.add_version(
             project_id,
@@ -179,6 +193,8 @@ class ScopedStore:
             parts,
             owner=self._owner,
             export_scale=export_scale,
+            from_tree=from_tree,
+            tree=tree,
         )
 
     async def list_versions(self, project_id: int) -> list[ScriptVersion]:
@@ -191,6 +207,9 @@ class ScopedStore:
         self, version_id: int, *, most: int
     ) -> tuple[str, dict[str, StoredNode]] | None:
         return await self._store.version_nodes(version_id, most=most, owner=self._owner)
+
+    async def merge_version_meshes(self, version_id: int, solids: SolidStore) -> list[str]:
+        return await self._store.merge_version_meshes(version_id, solids, owner=self._owner)
 
     async def readable_mesh(self, key: str, file: str) -> Blob | None:
         return await self._store.readable_mesh(key, file, owner=self._owner)
@@ -271,6 +290,22 @@ class ScopedStore:
             types=types,
             built_on=built_on,
             owner=self._owner,
+        )
+
+    async def version_tree(self, version_id: int) -> Node | None:
+        return await self._store.version_tree(version_id, owner=self._owner)
+
+    async def build_version_tree(
+        self,
+        version_id: int,
+        items: Mapping[str, Any],
+        root: str,
+        *,
+        solids: SolidStore,
+        export_dir: str,
+    ) -> ExecResult:
+        return await self._store.build_version_tree(
+            version_id, items, root, solids=solids, export_dir=export_dir, owner=self._owner
         )
 
     # ---- artifacts ------------------------------------------------------

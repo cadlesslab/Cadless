@@ -17,10 +17,14 @@ import { useViewport, viewportStore, type Point3 } from "./viewportStore";
 
 /** Count triangles of the loaded model into the store; clear on unmount. */
 export function TriangleCounter({ modelRef }: { modelRef: RefObject<THREE.Group> }) {
+  // Counted again whenever what the model is drawn from changes, and not at all
+  // while it is stand-ins for the model.
+  const revision = useViewport((s) => s.modelRevision);
+  const pending = useViewport((s) => s.modelPending);
   useEffect(() => {
-    viewportStore.setTriangleCount(countTriangles(modelRef.current));
+    viewportStore.setTriangleCount(pending ? null : countTriangles(modelRef.current));
     return () => viewportStore.setTriangleCount(null);
-  }, [modelRef]);
+  }, [modelRef, revision, pending]);
   return null;
 }
 
@@ -29,6 +33,7 @@ export function SectionPlane({ modelRef }: { modelRef: RefObject<THREE.Group> })
   const tool = useViewport((s) => s.tool);
   const axis = useViewport((s) => s.sectionAxis);
   const offset = useViewport((s) => s.sectionOffset);
+  const revision = useViewport((s) => s.modelRevision);
   const gl = useThree((s) => s.gl);
 
   useEffect(() => {
@@ -53,7 +58,7 @@ export function SectionPlane({ modelRef }: { modelRef: RefObject<THREE.Group> })
     const { normal, constant } = sectionPlane(axis, offset, box);
     apply([new THREE.Plane(new THREE.Vector3(...normal), constant)]);
     return () => apply([]);
-  }, [tool, axis, offset, gl, modelRef]);
+  }, [tool, axis, offset, gl, modelRef, revision]);
 
   return null;
 }

@@ -29,6 +29,7 @@ from cadless import params as params_module
 from cadless.item_key import (
     DEFINITIONS_VERSION,
     HELPER_SOURCES,
+    REQUIREMENTS_ENTRY,
     RUN_AND_BAKE_FILES,
     ItemKeyError,
     canonical_params,
@@ -41,6 +42,8 @@ from cadless.item_key import (
     leaf_key,
     location_pose,
     part_key,
+    requirements_digest,
+    runtime_digest,
     toolchain_identity,
     typed_params,
 )
@@ -851,7 +854,7 @@ def test_the_toolchain_names_the_kernel_and_interpreter_it_runs_on() -> None:
         "script_runtime.py",
         "api_subset.py",
         "params.py",
-        "worker.py",
+        "child_launch.py",
         "_worker_child.py",
         "assembly_tree.py",
     ],
@@ -862,6 +865,94 @@ def test_a_run_and_bake_file_changes_the_runtime_part_alone(engine_copy: Path, n
     after = _parts(toolchain_identity())
     assert after.pop("runtime") != before.pop("runtime")
     assert after == before
+
+
+def _vector_leaf_keys() -> list[str]:
+    # Every leaf vector this Python can key, keyed with this machine's toolchain
+    # rather than the text the case names: the keys a store here files under.
+    keys = []
+    for case in VECTORS["leaf"]:
+        if case.get("refused") or case.get("python", PYTHON) != PYTHON:
+            continue
+        try:
+            toolchain = toolchain_identity(helpers_called(case["source"]))
+            keys.append(leaf_key(case["source"], case["params"], case["types"], toolchain))
+        except ItemKeyError:
+            keys.append("refused")
+    assert any(key != "refused" for key in keys)
+    return keys
+
+
+def test_a_release_changing_only_the_worker_keeps_every_vector_leaf_key(
+    engine_copy: Path,
+) -> None:
+    """The worker runs no recipe: its clocks, caps, messages and transport changed
+    in release after release, and each such change built every stored solid again."""
+    package = Path(item_key_module.__file__).parent
+    shutil.copy(package / "worker.py", engine_copy / "worker.py")
+    before = _vector_leaf_keys()
+    worker = engine_copy / "worker.py"
+    worker.write_text(worker.read_text() + "\n_A_LATER_CAP = 1\n")
+    assert _vector_leaf_keys() == before
+
+
+def test_a_change_to_how_the_child_is_started_moves_every_vector_leaf_key(
+    engine_copy: Path,
+) -> None:
+    """What the worker hands the child decides the solid: it is keyed, though the
+    worker is not. The other hashed files are held by the runtime-part test above."""
+    name = "child_launch.py"
+    shutil.copy(Path(item_key_module.__file__).parent / name, engine_copy / name)
+    before = _vector_leaf_keys()
+    _change_one_byte(engine_copy / name)
+    after = _vector_leaf_keys()
+    assert all(a != b for a, b in zip(after, before, strict=True) if b != "refused")
+
+
+def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
+    """Policy lock, not coverage: the worker, left out of the key, makes nothing it
+    hands the child itself. An interpreter setting, the child's module, a leaf's
+    params written into its recipe, or an environment other than the launch's
+    would reach every solid with no key moving; losing this lock lets a worker
+    edit do that unnoticed. A source check sees only what is written plainly --
+    not ``cwd``, ``stdin`` or ``preexec_fn``, the end of the argument list, the
+    holder's own ``Popen``. The child's own refusals of another start, other
+    interpreter settings and other engine files are the behaviour behind it."""
+    package = Path(item_key_module.__file__).parent
+    tree = ast.parse((package / "worker.py").read_bytes())
+    texts = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not {text for text in texts if text.startswith("PYTHON")}
+    assert not {text for text in texts if "_worker_child" in text or "runpy" in text}
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    assert "apply_param_overrides" not in names
+    assert {"child_environment", "child_command", "leaf_arguments", "leaf_script"} <= names
+    # The child's environment is made by the launch, then handed on: a holder adds
+    # only what it and a leaf's channel name, which the launch leaves out.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"run", "Popen"}:
+            (env,) = [keyword.value for keyword in node.keywords if keyword.arg == "env"]
+            assert isinstance(env, ast.Name) and env.id == "env", ast.unparse(env)
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "env" for target in node.targets
+        ):
+            made = node.value
+            assert isinstance(made, ast.Call) and getattr(made.func, "id", None) in (
+                "child_environment",
+                "with_transport",
+            ), ast.unparse(made)
+        # Nor is anything set in it here, but through the launch's allow-list.
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                assert not (
+                    isinstance(target, ast.Subscript) and getattr(target.value, "id", None) == "env"
+                ), ast.unparse(node)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "update":
+            assert getattr(node.func.value, "id", None) != "env", ast.unparse(node)
 
 
 def test_an_engine_file_that_is_not_hashed_changes_nothing(engine_copy: Path) -> None:
@@ -1009,13 +1100,9 @@ _NOT_HASHED = {
     "assembly_check": "the record of those measurements",
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
-    "staging": "moves the files a build wrote, or refuses them; a key names the solid",
-    "held_files": "writes bytes already built, as they are; it shapes nothing",
     "artifact_kinds": "names the files a build writes; a key names the solid",
     "item_key": "computes the keys, and names what wrote a stored mesh; it shapes nothing",
-    "_held": "holds a build's processes and ends with its child's code; it shapes nothing",
-    "reaper": "stops the processes a build leaves; it shapes nothing",
-    "server_paths": "cuts where the server keeps a file out of what a failure says",
+    "_held": "the holder; the launch takes only the names of what it sets, to leave them out",
     "mesh_files": "writes a mesh already cut, or reads one back; a key names the solid",
 }
 
@@ -1653,6 +1740,7 @@ _OUTCOME = {
     "item": "key",
     "part": "key",
     "location": "output",
+    "runtime": "runtime",
 }
 
 
@@ -1673,7 +1761,7 @@ def test_the_vectors_are_for_these_definitions() -> None:
 
 
 def test_every_vector_names_one_outcome() -> None:
-    assert set(VECTORS) == {"about", "definitions", *_OUTCOME}
+    assert set(VECTORS) == {"about", "definitions", "run_and_bake_files", *_OUTCOME}
     for section, field in _OUTCOME.items():
         names = [case["name"] for case in VECTORS[section]]
         assert len(names) == len(set(names)), section
@@ -1726,6 +1814,77 @@ def test_item_vectors(case: dict) -> None:
 @pytest.mark.parametrize("case", _vectors("part"))
 def test_part_vectors(case: dict) -> None:
     _expect(case, "key", lambda: part_key(case["leaf"], case["solid"]))
+
+
+def test_the_vectors_name_the_files_the_runtime_part_covers() -> None:
+    assert VECTORS["run_and_bake_files"] == list(RUN_AND_BAKE_FILES)
+
+
+@pytest.mark.parametrize("case", _vectors("runtime"))
+def test_runtime_vectors(case: dict) -> None:
+    _expect(case, "runtime", lambda: runtime_digest(case["digests"]))
+
+
+def test_the_runtime_part_is_the_runtime_digest_of_the_files_beside_the_module() -> None:
+    package = Path(item_key_module.__file__).parent
+    digests = {
+        name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+        for name in VECTORS["run_and_bake_files"]
+    }
+    digests[REQUIREMENTS_ENTRY] = requirements_digest()
+    assert _parts(toolchain_identity())["runtime"] == runtime_digest(digests)
+
+
+@pytest.fixture
+def requirements_read_again():
+    """The requirements' digest read afresh, and again after: it is read once a process."""
+    requirements_digest.cache_clear()
+    yield
+    requirements_digest.cache_clear()
+
+
+def test_a_release_bumping_only_one_of_build123d_s_requirements_moves_the_toolchain(
+    monkeypatch, requirements_read_again
+) -> None:
+    before = toolchain_identity()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+
+    def version(name: str) -> str:
+        return "0.0.0+bumped" if name == "trianglesolver" else installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+
+    assert _parts(toolchain_identity())["runtime"] != _parts(before)["runtime"]
+
+
+def test_a_requirement_of_a_requirement_is_keyed(monkeypatch, requirements_read_again) -> None:
+    from importlib.metadata import distribution
+
+    # mpmath is asked for by sympy alone, not by build123d itself.
+    assert not any(r.startswith("mpmath") for r in distribution("build123d").requires or [])
+    before = requirements_digest()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+    monkeypatch.setattr(
+        metadata, "version", lambda name: "0.0.0+bumped" if name == "mpmath" else installed(name)
+    )
+
+    assert requirements_digest() != before
+
+
+def test_a_requirement_only_an_extra_asks_for_is_not_keyed(
+    monkeypatch, requirements_read_again
+) -> None:
+    before = requirements_digest()
+    requirements_digest.cache_clear()
+    installed = metadata.version
+    # pytest is asked for by build123d's development extra alone.
+    monkeypatch.setattr(
+        metadata, "version", lambda name: "0.0.0" if name == "pytest" else installed(name)
+    )
+
+    assert requirements_digest() == before
 
 
 @pytest.mark.parametrize("case", _vectors("location"))

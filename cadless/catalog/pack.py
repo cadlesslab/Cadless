@@ -1147,7 +1147,7 @@ def pack_closure(
         sort_keys=True,
         ensure_ascii=False,
     ).encode("utf-8")
-    return _zipped(entries)
+    return zipped(entries)
 
 
 # A package written twice is the same bytes, so zip's times cannot come from the
@@ -1200,7 +1200,7 @@ def _no_constant(constant: str) -> Any:
     raise ValueError(f"an item document holds {constant}, which is not a JSON number")
 
 
-def _zipped(entries: Mapping[str, bytes]) -> bytes:
+def zipped(entries: Mapping[str, bytes]) -> bytes:
     """``entries`` as a zip, in name order, deflated, each name checked as the reader checks it."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:

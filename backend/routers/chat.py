@@ -323,6 +323,15 @@ def _blind_role(provider) -> str | None:
     return None
 
 
+def _refuse_from_tree() -> float | None:
+    """Refuse to build from a script a node edit left behind, saying why."""
+    raise ValueError(
+        "this model was last changed part by part, which its script does not hold, so its "
+        "script is not edited or rebuilt: tell the user it can be edited from the version "
+        "before it, and offer to generate a new model"
+    )
+
+
 def _measured_scale(
     bridge: Callable[..., Any],
     store: ScopedStore,
@@ -793,6 +802,11 @@ async def chat(
             if scale is not None or project is None or current is None
             else partial(_measured_scale, bridge, store, project, current)
         )
+        if current is not None and current.from_tree:
+            # Its script is its parent's and does not hold the node edit that
+            # wrote it, so nothing is built from it: an edit of that script, or
+            # its parameters changed, would undo the edit. A new model is free.
+            scale, measure_scale = None, _refuse_from_tree
         # Stream fresh-generation codegen tokens to the client live as the model
         # writes the build123d code: the agent pushes each delta here, and we map it
         # to a ``codegen_delta`` SSE event onto the same queue the UI events use.

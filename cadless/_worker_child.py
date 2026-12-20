@@ -65,6 +65,32 @@ _PR_SET_DUMPABLE = 4
 # The socket a leaf sends its solid on, once read from the environment.
 _solid_socket: int | None = None
 
+#: The module a build's child runs as.
+CHILD_MODULE = "cadless._worker_child"
+
+#: How a held leaf's child starts, before its own module is loaded: the
+#: interpreter and the little this runs load first, so for the moment that
+#: takes another process of its user can still open what it holds -- read its
+#: sealed recipe, write on its output -- though not change its recipe, its
+#: solid or the result it reports. It first asks the OOM killer to end it before
+#: a process that asks less, which helps where a leaf is not hostile: one can
+#: ask otherwise again, so it is no guarantee. It has to be asked first: once
+#: undumpable, the process cannot ask it.
+UNREACHABLE = (
+    "import ctypes\n"
+    "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
+    "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+)
+LEAF_START = (
+    UNREACHABLE
+    + f"import runpy\nrunpy.run_module({CHILD_MODULE!r}, run_name='__main__', alter_sys=True)\n"
+)
+
+
+#: Where the parent names the engine files a key can hold, as :func:`runtime_here`
+#: works them out.
+RUNTIME = "CADLESS_CHILD_RUNTIME"
+
 # Where the result line goes: stdout, unless the program's entry point below has
 # kept stdout for it alone.
 _result_stream: TextIO | None = None
@@ -82,8 +108,8 @@ def _emit(payload: dict) -> None:
     """Write the child's result line where the parent reads it.
 
     A leaf also sends it on its socket, which is where its parent reads it: its
-    stdout is a pipe another process could have opened before the leaf was
-    undumpable, and so says nothing the parent believes.
+    stdout is a file another process could have opened and written on before
+    the leaf was undumpable, and so says nothing the parent believes.
     """
     stream = _result_stream if _result_stream is not None else sys.stdout
     line = json.dumps(payload)
@@ -1035,19 +1061,29 @@ def measure(argv: list[str]) -> int:
     )
 
 
-def main(argv: list[str]) -> int:
+def _hold_apart() -> bool:
+    """Take a leaf's socket, where its parent names one, and make this process
+    undumpable; whether it could be. Once only: the result goes on that socket
+    from then on, so a refusal at the entry point reaches the parent too."""
     global _solid_socket
     leaf_socket = os.environ.get(LEAF_SOLID)
-    if leaf_socket is not None:
-        # First of all: until it is undumpable, another process of its user can
-        # open what it holds. Its parent made it so already, before this module
-        # was loaded; made so again here, it is so however it was started.
-        try:
-            _solid_socket = int(leaf_socket)
-            _undumpable()
-        except (OSError, ValueError) as refused:
-            _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
-            return 1
+    if leaf_socket is None or _solid_socket is not None:
+        return True
+    # First of all: until it is undumpable, another process of its user can
+    # open what it holds. Its parent made it so already, before this module
+    # was loaded; made so again here, it is so however it was started.
+    try:
+        _solid_socket = int(leaf_socket)
+        _undumpable()
+    except (OSError, ValueError) as refused:
+        _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
+        return False
+    return True
+
+
+def main(argv: list[str]) -> int:
+    if not _hold_apart():
+        return 1
     # numpy and scipy each load a copy of the linear algebra (OpenBLAS), and
     # each copy starts a pool as it loads: a thread for each processor this
     # process may run on, whatever quota it is held to, each holding data of
@@ -1138,6 +1174,92 @@ def main(argv: list[str]) -> int:
     )
 
 
+def runtime_here() -> str:
+    """The digest, as the runtime part of a toolchain is taken, of every engine file a
+    leaf key can hold -- the run-and-bake files and every helper's sources -- as
+    they sit beside this file as it was imported: the engine this process runs,
+    whichever copy of it that is."""
+    import hashlib  # noqa: PLC0415 - only the entry point and the parent need it
+    from pathlib import Path  # noqa: PLC0415 - as above
+
+    from cadless.item_key import (  # noqa: PLC0415
+        HELPER_SOURCES,
+        RUN_AND_BAKE_FILES,
+        runtime_digest,
+    )
+
+    here = Path(__file__).absolute().parent
+    keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
+    return runtime_digest(
+        {name: hashlib.sha256((here / name).read_bytes()).hexdigest() for name in sorted(keyed)}
+    )
+
+
+def started_otherwise() -> bool:
+    """Whether this process was started otherwise than the launch starts a child:
+    as :data:`CHILD_MODULE` by ``-m``, or by ``-c`` with :data:`LEAF_START`.
+
+    What the interpreter ran before this module is outside its own file, so the
+    child holds itself to the two starts this file names rather than trusting
+    the process that started it: one that ran other code first could have
+    changed what a script builds.
+    """
+    return sys.orig_argv[1:3] not in (["-m", CHILD_MODULE], ["-c", LEAF_START])
+
+
+def interpreter_unsettled() -> list[str]:
+    """The interpreter settings this process runs under that can change what a script
+    builds, each described, where they are not the ones every build runs under.
+
+    A leaf's key holds this file and not the code that started the process, so
+    the child holds itself to them rather than trusting whoever started it: a
+    string hash seed of 0 (a set of strings is iterated in its order), no
+    optimisation (which strips an ``assert``), UTF-8 mode (the script is read in
+    it), the default digit limit (which decides whether ``str()`` of a large
+    integer raises), no warning filters or byte warnings (either can make a
+    warning an error) and no development mode (which changes the filters too).
+    """
+    unsettled = []
+    if sys.flags.hash_randomization:
+        unsettled.append("a string hash seed other than 0")
+    if sys.flags.optimize:
+        unsettled.append("optimisation on")
+    if not sys.flags.utf8_mode:
+        unsettled.append("UTF-8 mode off")
+    if sys.get_int_max_str_digits() != sys.int_info.default_max_str_digits:
+        unsettled.append("another integer digit limit")
+    if sys.warnoptions:
+        unsettled.append("warning filters")
+    if sys.flags.bytes_warning:
+        unsettled.append("byte warnings")
+    if sys.flags.dev_mode:
+        unsettled.append("development mode")
+    return unsettled
+
+
 if __name__ == "__main__":
     _result_stream = _keep_stdout_for_the_result()
+    if not _hold_apart():
+        sys.exit(1)
+    unsettled = interpreter_unsettled()
+    if unsettled:
+        # Before anything is read or run: under these, the same script under the
+        # same key could build another solid.
+        _emit({"ok": False, "error": f"the build was started with {', '.join(unsettled)}"})
+        sys.exit(1)
+    if started_otherwise():
+        # After the settings, whose refusal says more where an option was added.
+        _emit({"ok": False, "error": "the build was started otherwise than its launch starts it"})
+        sys.exit(1)
+    if os.environ.get(RUNTIME) is None:
+        # Started otherwise than the launch starts a child: nothing says which
+        # engine files the parent keys with.
+        _emit({"ok": False, "error": "the build was started without naming its engine files"})
+        sys.exit(1)
+    if os.environ[RUNTIME] != runtime_here():
+        # The parent keys with its own engine files; a child that imported a
+        # copy of the engine differing in any file a key can hold would build
+        # under the parent's key with its own.
+        _emit({"ok": False, "error": "the build was started from other engine files than its own"})
+        sys.exit(1)
     sys.exit(main(sys.argv))

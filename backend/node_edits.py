@@ -1,0 +1,373 @@
+"""Reading and changing a version's tree of nodes.
+
+A change reads the version's tree from its root key, makes the change in memory
+(:mod:`cadless.node_tree`), and builds the changed tree as a closure: each leaf
+the store holds is read, not run, so only a leaf the change touched is built.
+What it builds is a new version of the same project, made current as a chat
+edit's is, written in one transaction with its tree re-keyed above its leaves
+as its root. The version changed is never written.
+
+Kept out of the router so that every caller of a change takes one path, and the
+checks a change passes -- the version readable, not a catalog item's, built in
+millimetres, writable before anything is keyed or built -- are made once, here.
+
+``store`` is always the request's scoped view.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+from fastapi import HTTPException
+
+from backend import artifact_io
+from backend.assembly import assembly_findings, assembly_spec_for
+from backend.catalog_state import built_scale, reject_if_catalog
+from backend.run_dir import made_run
+from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.closure import ClosureRefused
+from cadless.node_tree import (
+    LeafNode,
+    Member,
+    Node,
+    NodeConflict,
+    NodeNotFound,
+    NodeRefused,
+    find,
+    leaf_places,
+    part_names,
+    placed,
+    rekeyed,
+    reparametrized,
+    same_tree,
+    to_closure,
+    with_member,
+    without_member,
+)
+from cadless.params import apply_param_overrides
+from cadless.pipeline import judge_rebuilt
+from cadless.scoped_store import ScopedStore
+from cadless.solid_store import SolidStore
+from cadless.store import ScriptVersion
+from cadless.validation import validate_code
+
+logger = logging.getLogger(__name__)
+
+
+class BuildFailed(Exception):
+    """The changed tree was built and failed, or was refused as built; nothing was written."""
+
+    def __init__(self, error: str, *, unavailable: bool = False) -> None:
+        super().__init__(error)
+        self.unavailable = unavailable
+
+
+@dataclass(frozen=True)
+class Changed:
+    """The version a change wrote, its tree keyed, what became of each leaf, and what the check found."""
+
+    version: ScriptVersion
+    tree: Node
+    solids: list[dict]
+    assembly_findings: dict | None = None
+
+
+async def read_tree(store: ScopedStore, version_id: int) -> tuple[ScriptVersion, Node]:
+    """The version ``version_id`` and its tree, on the version's read rules.
+
+    Raises :class:`NodeNotFound` where this owner cannot read the version, or
+    where a node under its root is gone, and :class:`NodeConflict` where the
+    version records no tree.
+    """
+    version = await store.get_version(version_id)
+    if version is None:
+        raise NodeNotFound("version not found")
+    try:
+        tree = await store.version_tree(version_id)
+    except LookupError as gone:
+        raise NodeNotFound(str(gone)) from None
+    if tree is None:
+        raise NodeConflict("this version records no tree of nodes")
+    return version, tree
+
+
+async def change(
+    store: ScopedStore,
+    version_id: int,
+    edit: Callable[[Node], Node],
+    *,
+    action: str,
+    unchanged: bool = False,
+) -> Changed:
+    """Make ``edit`` to the tree of ``version_id``, build it, and write it as a new version.
+
+    ``action`` completes the catalog refusal's "Clone the item to ...".
+    ``unchanged`` lets the edit leave the tree as it is, as a re-run does; any
+    other edit that does is refused, since it would write a version that is
+    its parent again. A tree left as it was keeps the version's script, params
+    and mark, which hold it as they did; and it is made the project's current
+    version only where the version re-run was, as a re-run in place left the
+    current version alone. Every other change is made current, as a chat
+    edit is.
+
+    Each members node of the version written is then given its merged coarse
+    mesh, as a kept build's are, where it has none yet.
+
+    Raises :class:`NodeNotFound`, :class:`NodeRefused` or :class:`NodeConflict`
+    as reading the tree and making the edit do, and :class:`NodeConflict` where
+    the version's script is built at another scale than millimetres -- its
+    stored solids are its script's units, and a closure builds in millimetres;
+    :class:`ClosureRefused` where the changed tree cannot be built as it stands;
+    :class:`BuildFailed` where it was built and failed, or the assembly check
+    refused it, or no worker could build it; and the catalog's 403. Each of
+    them before anything is written.
+    """
+    version, tree = await read_tree(store, version_id)
+    await reject_if_catalog(store, version.project_id, action)
+    project = await store.get_project(version.project_id)
+    scale = await built_scale(store, project, version) if project is not None else None
+    if scale != 1.0:
+        # TECH-DEBT: a closure builds stored solids at 1.0 / carrying the
+        # version's scale into the closure resolves it.
+        raise NodeConflict(
+            "this model's script is not built in millimetres, or the scale it is built at "
+            "cannot be told, and a node edit builds in millimetres: it is not changed by node "
+            "edits yet"
+        )
+    made = edit(tree)
+    if not unchanged and same_tree(made, tree):
+        raise NodeRefused("the change leaves the tree as it is, so nothing was written")
+    sent = to_closure(made)
+    spec = await assembly_spec_for(version.built_as_assembly)
+    with made_run(store.artifacts_dir) as staging:
+        try:
+            res = await store.build_version_tree(
+                version_id,
+                sent.items,
+                sent.root,
+                solids=SolidStore.for_settings(),
+                export_dir=str(staging),
+            )
+        except LookupError:
+            # Readable but not writable: nothing was keyed or built for it.
+            raise NodeNotFound("version not found") from None
+        except ClosureRefused as refused:
+            raise ClosureRefused(sent.told(str(refused))) from None
+        if not res.ok:
+            raise _failed(res)
+        verdict, refusal = judge_rebuilt(res, spec)
+        if refusal is not None:
+            raise BuildFailed(refusal)
+        places = list(leaf_places(made))
+        instances = res.instances or []
+        if len(instances) != len(places):
+            raise BuildFailed("the build did not place each leaf of the tree once")
+        unstored = [entry for entry in res.solids or [] if entry.get("error")]
+        if unstored:
+            # Logged, not answered: what the store said can name its paths.
+            logger.warning("a node edit's leaves were not kept: %r", unstored)
+            raise BuildFailed(
+                "a leaf was built but not kept, so the tree has no key: " + _keys(unstored)
+            )
+        keyed = rekeyed(
+            made, {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
+        )
+        if same_tree(made, tree):
+            code, parameters, from_tree = version.code, version.parameters, version.from_tree
+        else:
+            code, parameters, from_tree = _script_of(version, made)
+        try:
+            written = await store.add_version(
+                version.project_id,
+                version.prompt,
+                code,
+                True,
+                None,
+                res.volume,
+                res.bbox,
+                parameters=parameters,
+                parent_version_id=version.id,
+                built_as_assembly=version.built_as_assembly,
+                parts=_listed(res.parts, made),
+                # A closure builds in millimetres, as every leaf is keyed in them.
+                export_scale=1.0,
+                from_tree=from_tree,
+                tree=keyed,
+            )
+        except LookupError as gone:
+            raise NodeConflict(f"nothing was written: {gone}") from None
+        await artifact_io.copy_and_register(store, written.id, staging)
+    if not unchanged or (project is not None and project.current_version_id == version.id):
+        await store.set_current_version(version.project_id, written.id)
+    await store.merge_version_meshes(written.id, SolidStore.for_settings())
+    return Changed(
+        await store.get_version(written.id) or written,
+        keyed.root,
+        list(res.solids or []),
+        assembly_findings(verdict),
+    )
+
+
+def _keys(entries: list[dict]) -> str:
+    """The leaves ``entries`` name, by the start of each key."""
+    shown = ", ".join(entry["key"][:12] for entry in entries[:3])
+    return shown + (f" and {len(entries) - 3} more" if len(entries) > 3 else "")
+
+
+def _failed(res) -> BuildFailed:
+    """What a build that failed is answered with: never the build's own words.
+
+    A worker's or the store's error can name paths on this machine, so it is
+    logged, and the answer says only how the build failed and at which leaves.
+    """
+    logger.warning("a node edit's build failed: %s", res.error)
+    if res.unavailable:
+        return BuildFailed("no worker could build the change", unavailable=True)
+    if res.timed_out:
+        return BuildFailed("the build ran out of time")
+    failed = [entry for entry in res.solids or [] if entry.get("error")]
+    return BuildFailed("the build failed" + (" at the leaves " + _keys(failed) if failed else ""))
+
+
+def _script_of(version: ScriptVersion, made: Node) -> tuple[str | None, dict, bool]:
+    """The script, parameters and mark of the version a change of ``version``'s tree to ``made`` writes.
+
+    A tree that is one leaf with a recipe of its own is that recipe with its
+    params, so its script is the version's with those params written over its
+    own, and it is not marked. Any other keeps the version's script, which then
+    does not hold the change, and is marked so it is changed only by node
+    edits.
+    """
+    if isinstance(made, LeafNode) and made.part is None and version.code and not version.from_tree:
+        try:
+            code = apply_param_overrides(version.code, dict(made.params))
+        except ValueError:
+            # A literal that cannot take these params as written: the script is
+            # kept as it is, and marked, as any other tree's is.
+            code = None
+        if code is not None:
+            return code, {**version.parameters, **made.params}, False
+    # TECH-DEBT: the script is the parent's until the tree is flattened back
+    # into one / writing a version's script from its tree resolves it.
+    return version.code, version.parameters, True
+
+
+def _listed(parts: list[dict] | None, made: Node) -> list[dict] | None:
+    """The build's part list, each part named as its member is, or ``None`` for a lone leaf.
+
+    A build names a part as it was sent, and two members of one name are sent
+    apart; the list says what the tree names them.
+    """
+    if isinstance(made, LeafNode) or parts is None:
+        return None
+    names = part_names(made)
+    if len(names) != len(parts):
+        return parts
+    return [
+        {**part, "name": name, "path": path}
+        for part, (name, path) in zip(parts, names, strict=True)
+    ]
+
+
+async def move(
+    store: ScopedStore,
+    version_id: int,
+    path: str,
+    *,
+    at: object = None,
+    color: tuple[float, ...] | None = None,
+    uncolored: bool = False,
+) -> Changed:
+    """Place the member ``path`` names at ``at``, coloured ``color``; what is not given is kept."""
+    return await change(
+        store,
+        version_id,
+        lambda tree: placed(tree, path, at=at, color=color, uncolored=uncolored),
+        action="move its members",
+    )
+
+
+async def reparametrize(
+    store: ScopedStore, version_id: int, path: str, params: Mapping[str, object]
+) -> Changed:
+    """Build the leaf ``path`` names with ``params`` over its own: only it is built again."""
+    return await change(
+        store,
+        version_id,
+        lambda tree: reparametrized(tree, path, params),
+        action="edit its parameters",
+    )
+
+
+async def rerun(store: ScopedStore, version_id: int) -> Changed:
+    """Build the version's tree as it is: a leaf the store no longer holds is built again."""
+    return await change(
+        store, version_id, lambda tree: tree, action="re-run its code", unchanged=True
+    )
+
+
+async def add_member(
+    store: ScopedStore,
+    version_id: int,
+    path: str,
+    *,
+    name: str,
+    at: object,
+    color: tuple[float, ...] | None = None,
+    copy_of: str | None = None,
+    recipe: str | None = None,
+    params: Mapping[str, object] | None = None,
+) -> Changed:
+    """Add a member named ``name`` to the members node ``path`` names, at ``at``.
+
+    It places either the node ``copy_of`` names in the same tree, or a new leaf
+    built from ``recipe`` with ``params``, held to the code gate a script is.
+    Never a node by key alone: a key could name another owner's node, whose
+    recipe the tree would then show.
+
+    Raises :class:`NodeRefused` where both or neither are given, or where the
+    recipe does not pass the gate, before anything is read or built.
+    """
+    if (copy_of is None) == (recipe is None):
+        raise NodeRefused("a member places a copy of a node of this tree or a recipe: give one")
+    if recipe is not None:
+        if len(recipe.encode("utf-8", "surrogatepass")) > MOST_CODE_BYTES:
+            raise NodeRefused(f"the recipe is past {MOST_CODE_BYTES} bytes")
+        verdict = validate_code(recipe)
+        if not verdict.ok:
+            raise NodeRefused("the recipe was refused: " + "; ".join(verdict.reasons))
+
+    def edit(tree: Node) -> Node:
+        if copy_of is not None:
+            node = find(tree, copy_of)
+        else:
+            node = LeafNode(None, recipe, dict(params or {}))
+        return with_member(tree, path, Member(name, node, at, color))  # type: ignore[arg-type]
+
+    return await change(store, version_id, edit, action="add a member")
+
+
+async def remove_member(store: ScopedStore, version_id: int, path: str) -> Changed:
+    """Remove the member ``path`` names."""
+    return await change(
+        store, version_id, lambda tree: without_member(tree, path), action="remove a member"
+    )
+
+
+@contextmanager
+def answered() -> Iterator[None]:
+    """Answer what a read or a change of a tree refuses with the status that says why."""
+    try:
+        yield
+    except NodeNotFound as gone:
+        raise HTTPException(status_code=404, detail=str(gone)) from None
+    except (NodeRefused, ClosureRefused) as refused:
+        raise HTTPException(status_code=400, detail=str(refused)) from None
+    except NodeConflict as conflict:
+        raise HTTPException(status_code=409, detail=str(conflict)) from None
+    except BuildFailed as failed:
+        status = 503 if failed.unavailable else 422
+        raise HTTPException(status_code=status, detail=str(failed)) from None
