@@ -673,12 +673,12 @@ def test_a_tool_result_s_files_are_taken_from_a_candidate_s_directory_in_the_sta
     store, tmp_path
 ):
     # Named as the race names one, so the two spellings cannot drift apart.
-    from cadless.pipeline import _candidate_dir
+    from cadless.pipeline import candidate_dir
 
     staging = tmp_path / "staging"
     staging.mkdir()
 
-    assert _filed(store, staging, _built(Path(_candidate_dir(str(staging), 3)))) != []
+    assert _filed(store, staging, _built(Path(candidate_dir(str(staging), 3)))) != []
 
 
 @pytest.mark.parametrize("name", ["elsewhere", "0", "candidate-00", "candidate-x", "candidate-"])

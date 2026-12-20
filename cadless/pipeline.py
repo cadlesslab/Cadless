@@ -862,7 +862,7 @@ class Pipeline:
         # the hard filter — a race settled before then needs no tie broken.
 
         def _one(idx: int) -> GenerationResult:
-            cand_dir = _candidate_dir(export_dir, idx)
+            cand_dir = candidate_dir(export_dir, idx)
             try:
                 return self.run(
                     intent,
@@ -1154,12 +1154,12 @@ _CANDIDATE = "candidate-"
 
 
 def is_candidate_dir(name: str) -> bool:
-    """Whether ``name`` is one :func:`_candidate_dir` gives a candidate's directory."""
+    """Whether ``name`` is one :func:`candidate_dir` gives a candidate's directory."""
     number = name.removeprefix(_CANDIDATE)
     return number != name and number.isascii() and number.isdigit() and str(int(number)) == number
 
 
-def _candidate_dir(export_dir: str | None, idx: int) -> str | None:
+def candidate_dir(export_dir: str | None, idx: int) -> str | None:
     """Per-candidate export dir so fan-out artifacts never collide.
 
     ``None`` in (no export requested) -> ``None`` out. Otherwise nest a

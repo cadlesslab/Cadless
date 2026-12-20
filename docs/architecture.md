@@ -194,11 +194,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    SSE. A chat turn may carry reference images alongside its text, or instead of
    it; they are gated at the request boundary — format, size, count, and whether
    the configured models can read one — and refused there when they cannot work.
-   The turn belongs to the app rather than to its response (`backend/turns.py`).
-   A client that goes away stops reading, and the turn still settles. Stop
-   (`POST /projects/{id}/chat/stop`) ends it at its next boundary as `stopped`.
-   A turn the server's going away ends is settled `interrupted`, by the
-   shutdown drain or by the next start (see `docs/pipeline.md`). With `CADLESS_AGENT_NODE_TOOLS` on, a turn writes a nested project one leaf or placement at a time (`cadless/node_turn.py`: an outline checked on envelopes, one generation per leaf), written as a version through `node_edits.write_tree`.
+   The turn belongs to the app (`backend/turns.py`): a client that goes away
+   stops reading and the turn still settles; Stop (`POST /projects/{id}/chat/stop`)
+   ends it at its next boundary as `stopped`; one the server's going away ends is
+   settled `interrupted`, by the shutdown drain or the next start (`docs/pipeline.md`).
 2. The engine assembles the prompt and asks the selected provider for build123d
    source through the provider-neutral interface. An attached image travels with
    that prompt to every code-generating call of the turn: the fresh run, a
@@ -353,8 +352,9 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
    a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
    stored leaves are read, only a touched leaf is built; `split` cuts a leaf into two
-   members, each its recipe keeping one half (`keep=`). A lone leaf's script takes
-   its new params; a members tree's keeps its parent's, marked `from_tree` against whole-script edits. One built at another scale is not node-edited yet.
+   members, each its recipe keeping one half (`keep=`). A lone leaf is its version's
+   script; a members tree keeps its parent's, marked `from_tree`; none at another
+   scale yet. Chat's node tools (`CADLESS_AGENT_NODE_TOOLS`, `node_turn.py`) write here.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

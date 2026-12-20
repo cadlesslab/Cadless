@@ -90,7 +90,7 @@ from cadless.node_turn import (
 )
 from cadless.node_turn import set_parameters as set_leaf_parameters
 from cadless.params import apply_param_overrides, extract_params
-from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline, _candidate_dir
+from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline, candidate_dir
 from cadless.print_fit import room
 from cadless.printer_profile import AssemblySpec, fmt, requested_lengths
 from cadless.server_paths import told_logged
@@ -887,7 +887,7 @@ def _generated(res: GenerationResult) -> Generated:
 
 def _measured_leaf(recipe: str, params: dict, context: ToolContext) -> Generated:
     """``recipe`` built with ``params``, as a parameter edit builds a script, for its sides."""
-    out = _default_reparametrize(recipe, params, export_dir=_candidate_dir(context.export_dir, 0))
+    out = _default_reparametrize(recipe, params, export_dir=candidate_dir(context.export_dir, 0))
     return Generated(
         ok=bool(out.get("ok")),
         code=recipe,
@@ -906,7 +906,7 @@ def _generate_leaves(asked: list[tuple[str, str]], context: ToolContext) -> list
 
     def one(index: int, brief: str) -> Generated:
         try:
-            res = context.pipeline.run(brief, export_dir=_candidate_dir(context.export_dir, index))
+            res = context.pipeline.run(brief, export_dir=candidate_dir(context.export_dir, index))
         except Exception as exc:  # noqa: BLE001 - one leaf failing leaves the others standing
             said = told_logged(f"{type(exc).__name__}: {exc}", logger, "a leaf failed")
             return Generated(False, error=said)

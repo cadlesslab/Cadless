@@ -998,6 +998,12 @@ def test_a_changed_byte_in_a_shipped_font_moves_the_fonts_part(engine_copy: Path
 
 
 def test_the_shipped_fonts_carry_the_licence_that_lets_them_be_redistributed() -> None:
+    """Policy lock: the licence ships beside the fonts, and nothing else does.
+
+    Decision held: the DejaVu fonts are redistributed only with the licence that
+    permits it. Cost of losing it: a release carries the fonts in breach of their
+    redistribution terms.
+    """
     fonts = Path(item_key_module.__file__).parent / "fonts"
     licence = (fonts / "LICENSE").read_text(encoding="utf-8")
     assert "Permission is hereby granted, free of charge" in licence
