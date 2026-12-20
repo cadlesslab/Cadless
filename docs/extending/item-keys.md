@@ -249,12 +249,15 @@ the interpreter and module, and a leaf build's arguments. All of those are made
 in `child_launch.py`, which is hashed, but for what the worker still adds and
 no stored solid depends on today: the end of the child's arguments (its clock,
 the empty place of a check request, the kinds asked for), the holder's command,
-what a holder and a leaf's channel name in the environment, and the CPU and
+what a holder and a leaf's channel name in the environment (only the names on
+`child_launch.TRANSPORT`, added by `with_transport`), and the CPU and
 file-size limits. A leaf's script is made in `child_launch.py` whole
-(`leaf_script`), and the worker only hands it on, written to a file or on a
-leaf's channel; a leaf's memory budget and how a held leaf starts are set there
-too. The child
-refuses to run under other interpreter settings than the ones that file sets
+(`leaf_script`), and the worker only hands it on, written to a file or sealed
+into a memory file there (`sealed_script`); a leaf's memory budget is set there
+too. The child refuses to run where it was started otherwise than by `-m` as
+its module or by `-c` with `_worker_child.LEAF_START`
+(`_worker_child.started_otherwise`, read from `sys.orig_argv`), under other
+interpreter settings than the launch sets
 (`_worker_child.interpreter_unsettled`), or from a copy of the engine whose
 run-and-bake or helper files differ from the ones the parent keys with (it is
 handed their digest and works out its own), so a worker that overrode either

@@ -1168,12 +1168,12 @@ def test_a_leaf_s_child_is_started_unreachable_before_anything_is_loaded(monkeyp
     [cmd] = seen
     child = cmd[cmd.index(sys.executable, 1) :]
     assert child[1:3] == ["-c", child_launch.LEAF_START]
-    assert child_launch.LEAF_START.startswith(child_launch.UNREACHABLE)
+    assert child_launch.LEAF_START.startswith(_worker_child.UNREACHABLE)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the OOM killer's score is Linux's")
 def test_a_leaf_s_child_is_the_oom_killer_s_first_choice_and_undumpable():
-    probe = child_launch.UNREACHABLE + (
+    probe = _worker_child.UNREACHABLE + (
         "print(open('/proc/self/oom_score_adj').read().strip(), "
         "ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))\n"
     )

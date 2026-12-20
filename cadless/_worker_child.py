@@ -65,6 +65,28 @@ _PR_SET_DUMPABLE = 4
 # The socket a leaf sends its solid on, once read from the environment.
 _solid_socket: int | None = None
 
+#: The module a build's child runs as.
+CHILD_MODULE = "cadless._worker_child"
+
+#: How a held leaf's child starts, before its own module is loaded: the
+#: interpreter and the little this runs load first, so for the moment that
+#: takes another process of its user can still open what it holds -- read its
+#: sealed recipe, write on its output -- though not change its recipe, its
+#: solid or the result it reports. It first asks the OOM killer to end it before
+#: a process that asks less, which helps where a leaf is not hostile: one can
+#: ask otherwise again, so it is no guarantee. It has to be asked first: once
+#: undumpable, the process cannot ask it.
+UNREACHABLE = (
+    "import ctypes\n"
+    "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
+    "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+)
+LEAF_START = (
+    UNREACHABLE
+    + f"import runpy\nrunpy.run_module({CHILD_MODULE!r}, run_name='__main__', alter_sys=True)\n"
+)
+
+
 #: Where the parent names the engine files a key can hold, as :func:`runtime_here`
 #: works them out.
 RUNTIME = "CADLESS_CHILD_RUNTIME"
@@ -86,8 +108,8 @@ def _emit(payload: dict) -> None:
     """Write the child's result line where the parent reads it.
 
     A leaf also sends it on its socket, which is where its parent reads it: its
-    stdout is a pipe another process could have opened before the leaf was
-    undumpable, and so says nothing the parent believes.
+    stdout is a file another process could have opened and written on before
+    the leaf was undumpable, and so says nothing the parent believes.
     """
     stream = _result_stream if _result_stream is not None else sys.stdout
     line = json.dumps(payload)
@@ -1112,6 +1134,18 @@ def runtime_here() -> str:
     )
 
 
+def started_otherwise() -> bool:
+    """Whether this process was started otherwise than the launch starts a child:
+    as :data:`CHILD_MODULE` by ``-m``, or by ``-c`` with :data:`LEAF_START`.
+
+    What the interpreter ran before this module is outside its own file, so the
+    child holds itself to the two starts this file names rather than trusting
+    the process that started it: one that ran other code first could have
+    changed what a script builds.
+    """
+    return sys.orig_argv[1:3] not in (["-m", CHILD_MODULE], ["-c", LEAF_START])
+
+
 def interpreter_unsettled() -> list[str]:
     """The interpreter settings this process runs under that can change what a script
     builds, each described, where they are not the ones every build runs under.
@@ -1145,6 +1179,9 @@ def interpreter_unsettled() -> list[str]:
 if __name__ == "__main__":
     _result_stream = _keep_stdout_for_the_result()
     if not _hold_apart():
+        sys.exit(1)
+    if started_otherwise():
+        _emit({"ok": False, "error": "the build was started otherwise than its launch starts it"})
         sys.exit(1)
     unsettled = interpreter_unsettled()
     if unsettled:

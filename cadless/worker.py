@@ -51,6 +51,8 @@ from cadless.child_launch import (
     child_environment,
     leaf_arguments,
     leaf_script,
+    sealed_script,
+    with_transport,
     write_script,
 )
 from cadless.config import Settings, file_size_limit, settings
@@ -1278,14 +1280,8 @@ class _LeafChannel:
     """
 
     def __init__(self, code: str) -> None:
-        import fcntl  # noqa: PLC0415 - POSIX, and only where a holder runs the child
-
-        self.code = os.memfd_create("leaf-recipe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        self.code = sealed_script(code)
         try:
-            view = memoryview(code.encode("utf-8"))
-            while view:
-                view = view[os.write(self.code, view) :]
-            fcntl.fcntl(self.code, fcntl.F_ADD_SEALS, SEALED | fcntl.F_SEAL_SEAL)
             self.ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         except BaseException:
             os.close(self.code)
@@ -1594,9 +1590,10 @@ def _run_child(
         # the build detached running. This clock is only for one that cannot.
         cmd = [sys.executable, "-m", "cadless._held", str(wall), *cmd]
         timeout = wall + _HELD_SLACK_SECS
-        env[_held.LIMITS] = f"{cpu},{'' if file_bytes is None else file_bytes}"
+        transport = {_held.LIMITS: f"{cpu},{'' if file_bytes is None else file_bytes}"}
         if channel is not None:
-            env.update(channel.environment())
+            transport.update(channel.environment())
+        env = with_transport(env, transport)
     elif os.name == "posix":
         preexec = _limit_resources(cpu, file_bytes)
     ran_out = ExecResult(

@@ -2100,6 +2100,42 @@ def test_a_held_leaf_refused_at_its_start_says_why_on_its_socket(tmp_path):
     }
 
 
+def test_a_child_started_otherwise_than_its_launch_builds_nothing(tmp_path):
+    """Code run before the child's module could change what a script builds, and
+    the child's own file is what the key holds, not what started it."""
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    first = (
+        "import math\nmath.radians = lambda x: x\nimport runpy\n"
+        "runpy.run_module('cadless._worker_child', run_name='__main__', alter_sys=True)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", first, code_file],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=child_launch.child_environment(),
+    )
+
+    payload = json.loads(proc.stdout.split(SENTINEL, 1)[1])
+    assert payload == {
+        "ok": False,
+        "error": "the build was started otherwise than its launch starts it",
+    }
+
+
+def test_a_child_is_handed_only_transport_beside_its_launch_s_environment():
+    env = child_launch.child_environment()
+
+    assert (
+        child_launch.with_transport(env, {_worker_child.LEAF_SOLID: "5"})[_worker_child.LEAF_SOLID]
+        == "5"
+    )
+    with pytest.raises(ValueError, match="PYTHONHASHSEED"):
+        child_launch.with_transport(env, {"PYTHONHASHSEED": "1"})
+    with pytest.raises(ValueError, match=_worker_child.RUNTIME):
+        child_launch.with_transport(env, {_worker_child.RUNTIME: "0" * 64})
+
+
 def test_a_child_importing_a_copy_differing_in_a_helper_builds_nothing(tmp_path):
     # From its working directory, say: the parent keys with its own files.
     package = Path(worker.__file__).parent

@@ -27,11 +27,17 @@ import sys
 from collections.abc import Mapping
 
 from cadless import _held
-from cadless._worker_child import LEAF_MEMORY, LEAF_SOLID, RUN_BYTES, RUNTIME, runtime_here
+from cadless._worker_child import (
+    CHILD_MODULE,
+    LEAF_MEMORY,
+    LEAF_SOLID,
+    LEAF_START,
+    RUN_BYTES,
+    RUNTIME,
+    SEALED,
+    runtime_here,
+)
 from cadless.params import apply_param_overrides
-
-#: The module a build's child runs as.
-CHILD_MODULE = "cadless._worker_child"
 
 #: The name the script is written under, in a directory of its own.
 SCRIPT = "model.py"
@@ -60,24 +66,6 @@ LEAF_KINDS = ("step",)
 
 #: The scale a leaf is built at: none, so its solid is the one its recipe made.
 _LEAF_SCALE = "1.0"
-
-#: How a held leaf's child starts, before its own module is loaded: the
-#: interpreter and the little this runs load first, so for the moment that
-#: takes another process of its user can still open what it holds -- read its
-#: sealed recipe, write on its output -- though not change its recipe, its
-#: solid or the result it reports. It first asks the OOM killer to end it before
-#: a process that asks less, which helps where a leaf is not hostile: one can
-#: ask otherwise again, so it is no guarantee. It has to be asked first: once
-#: undumpable, the process cannot ask it.
-UNREACHABLE = (
-    "import ctypes\n"
-    "with open('/proc/self/oom_score_adj', 'w') as fh:\n    fh.write('1000')\n"
-    "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
-)
-LEAF_START = (
-    UNREACHABLE
-    + f"import runpy\nrunpy.run_module({CHILD_MODULE!r}, run_name='__main__', alter_sys=True)\n"
-)
 
 
 def child_environment(
@@ -115,6 +103,45 @@ def child_environment(
     # any of them builds nothing. A copy differing only elsewhere still runs.
     env[RUNTIME] = runtime_here()
     return env
+
+
+#: What a holder and a leaf's channel may add to :func:`child_environment`'s
+#: environment: the limits the holder sets, the descriptors it passes on and
+#: reports on, and the socket a leaf sends its solid on. Nothing else.
+TRANSPORT = frozenset({_held.LIMITS, _held.PASSED, _held.REPORT, LEAF_SOLID})
+
+
+def with_transport(env: Mapping[str, str], transport: Mapping[str, str]) -> dict[str, str]:
+    """``env``, as :func:`child_environment` made it, with ``transport`` added.
+
+    Raises ``ValueError`` for a name outside :data:`TRANSPORT`, or one ``env``
+    holds already, so nothing outside this file sets what a child builds under.
+    """
+    unknown = sorted(set(transport) - TRANSPORT) or sorted(set(transport) & set(env))
+    if unknown:
+        raise ValueError(f"not a transport setting a child may be handed: {', '.join(unknown)}")
+    return {**env, **transport}
+
+
+def sealed_script(code: str) -> int:
+    """``code`` as UTF-8 in a memory file no process can change, sealed before any
+    child is started; its descriptor, which the caller closes. The script a held
+    leaf's key names, handed over by nothing another process can name.
+
+    Raises ``OSError`` where the file cannot be made or sealed.
+    """
+    import fcntl  # noqa: PLC0415 - POSIX, and only where a holder runs the child
+
+    fd = os.memfd_create("leaf-recipe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(code.encode("utf-8"))
+        while view:
+            view = view[os.write(fd, view) :]
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALED | fcntl.F_SEAL_SEAL)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def child_command(args: list[str], *, held_leaf: bool = False) -> list[str]:

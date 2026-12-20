@@ -916,9 +916,8 @@ def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
     would reach every solid with no key moving; losing this lock lets a worker
     edit do that unnoticed. A source check sees only what is written plainly --
     not ``cwd``, ``stdin`` or ``preexec_fn``, the end of the argument list, the
-    holder's own ``Popen``, nor a ``-c`` string holding the module's name. The
-    child's own refusals of other interpreter settings and other engine files
-    are the behaviour behind it."""
+    holder's own ``Popen``. The child's own refusals of another start, other
+    interpreter settings and other engine files are the behaviour behind it."""
     package = Path(item_key_module.__file__).parent
     tree = ast.parse((package / "worker.py").read_bytes())
     texts = {
@@ -927,7 +926,7 @@ def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
     assert not {text for text in texts if text.startswith("PYTHON")}
-    assert "cadless._worker_child" not in texts
+    assert not {text for text in texts if "_worker_child" in text or "runpy" in text}
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     assert "apply_param_overrides" not in names
@@ -942,9 +941,18 @@ def test_the_worker_starts_the_child_only_as_the_hashed_launch_says() -> None:
             isinstance(target, ast.Name) and target.id == "env" for target in node.targets
         ):
             made = node.value
-            assert isinstance(made, ast.Call) and getattr(made.func, "id", None) == (
-                "child_environment"
+            assert isinstance(made, ast.Call) and getattr(made.func, "id", None) in (
+                "child_environment",
+                "with_transport",
             ), ast.unparse(made)
+        # Nor is anything set in it here, but through the launch's allow-list.
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                assert not (
+                    isinstance(target, ast.Subscript) and getattr(target.value, "id", None) == "env"
+                ), ast.unparse(node)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "update":
+            assert getattr(node.func.value, "id", None) != "env", ast.unparse(node)
 
 
 def test_an_engine_file_that_is_not_hashed_changes_nothing(engine_copy: Path) -> None:
