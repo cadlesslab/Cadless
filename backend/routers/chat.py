@@ -550,11 +550,24 @@ def _built_in(staging: Path, thumbnail: object) -> Path | None:
     return found
 
 
+_STILL_WRITING = (
+    "the tree is still being written, and becomes the current version once it is: write "
+    "no other tree this turn, and tell the user to look again in a moment"
+)
+
+
+def _tree_write_wait() -> float:
+    """How long a node tool waits for its tree to be written: its builds' clocks, and the store's."""
+    return settings.exec_timeout_secs + settings.assembly_exec_timeout_secs + _BRIDGE_TIMEOUT_S
+
+
 class _TurnNodes:
     """The node tools' way to a chat turn's project: its current tree, and a finished tree written.
 
     Each call runs on the turn's loop through its ``bridge``, as a persisted
     version does, and a written tree is recorded as the turn's latest version.
+    A write waits as long as its builds may take; one still running when the
+    wait ends goes on and is made current, so no other is written this turn.
     """
 
     def __init__(
@@ -565,6 +578,7 @@ class _TurnNodes:
         self._project_id = project_id
         self._prompt = prompt
         self._assembly = built_as_assembly
+        self._unsettled = False
 
     def read(self):
         return self._bridge(self._current_tree())
@@ -588,9 +602,18 @@ class _TurnNodes:
         return tree
 
     def write(self, tree, envelopes):
+        if self._unsettled:
+            return {"ok": False, "error": _STILL_WRITING}, None
         held: dict = {}
         try:
-            version_id = self._bridge(self._written(tree, envelopes, held), keeps_version=True)
+            version_id = self._bridge(
+                self._written(tree, envelopes, held),
+                keeps_version=True,
+                timeout=_tree_write_wait(),
+            )
+        except TimeoutError:
+            self._unsettled = True
+            return {"ok": False, "error": _STILL_WRITING}, None
         except (NodeNotFound, NodeRefused, NodeConflict, ClosureRefused, BuildFailed) as refused:
             return {"ok": False, "error": str(refused)}, None
         changed = held.get("changed")
@@ -788,7 +811,7 @@ async def chat(
             return
         loop.call_soon_threadsafe(queue.put_nowait, event)
 
-    def bridge(work, *, keeps_version: bool = False):
+    def bridge(work, *, keeps_version: bool = False, timeout: float | None = None):
         """Run ``work`` on the loop from the turn's thread and wait for what it returns.
 
         Dropped, returning ``None``, once the turn's reply has settled: a version
@@ -800,7 +823,7 @@ async def chat(
         With ``keeps_version``, ``work`` saves a version and returns its id, which is
         recorded as the turn's latest in the same locked step: a settle that cuts the
         turn short a moment later still finds it, though this thread has not yet
-        been told.
+        been told. ``timeout`` replaces the usual wait, for work that builds.
         """
         if turn.finished.is_set():
             work.close()
@@ -810,7 +833,7 @@ async def chat(
         if handed is None:
             work.close()
             return None
-        return handed.result(timeout=_BRIDGE_TIMEOUT_S)
+        return handed.result(timeout=_BRIDGE_TIMEOUT_S if timeout is None else timeout)
 
     # The reviewer's rounds, going two ways at once. Every round streams to the
     # client verbatim — the payload is already the shape it reads, and

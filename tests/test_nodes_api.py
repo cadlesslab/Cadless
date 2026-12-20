@@ -1298,3 +1298,25 @@ def test_a_lone_leaf_rewritten_by_a_node_tool_is_the_version_s_script(store, cli
     # A later edit of the script, or of its params, builds what the tree holds.
     assert "Pos(params['w'], 0, 0)" in written["code"]
     assert written["from_tree"] is False
+
+
+def test_a_tree_still_being_written_when_the_wait_ends_is_never_written_twice():
+    from backend.routers.chat import _TurnNodes
+
+    handed: list = []
+
+    def bridge(work, *, keeps_version=False, timeout=None):
+        handed.append((work, timeout))
+        work.close()
+        raise TimeoutError
+
+    nodes = _TurnNodes(bridge, None, 1, "a jaw", built_as_assembly=False)
+    tree = LeafNode(None, _PLATE, {"w": 30.0})
+
+    said, keyed = nodes.write(tree, {})
+    again, _ = nodes.write(tree, {})
+
+    assert keyed is None and "still being written" in said["error"]
+    assert "still being written" in again["error"]
+    [(_work, waited)] = handed
+    assert waited is not None and waited > 120.0
