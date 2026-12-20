@@ -1320,3 +1320,42 @@ def test_a_tree_still_being_written_when_the_wait_ends_is_never_written_twice():
     assert "still being written" in again["error"]
     [(_work, waited)] = handed
     assert waited is not None and waited > 120.0
+
+
+def _first_context(store, client, monkeypatch, on: bool) -> str:
+    from tests.chat_api_helpers import ScriptedProvider, _install, _text_turn
+
+    tree = MembersNode(
+        None,
+        (
+            Member("plate", LeafNode(None, _PLATE, {"w": 30.0})),
+            Member("jaw", LeafNode(None, _JAW, {"w": 4.0}), (0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)),
+        ),
+    )
+    pid, _vid = asyncio.run(_planted(store, tree, code="result = 1  # SCRIPT-MARK"))
+    monkeypatch.setattr(settings, "agent_node_tools", on)
+    provider = ScriptedProvider([_text_turn("Done.")])
+    _install(monkeypatch, provider, _LeafPipeline())
+
+    _chat(client, pid, "what is in it?")
+
+    return str(provider.calls[0]["messages"])
+
+
+@measures
+def test_with_the_node_tools_off_a_nested_project_is_shown_by_its_script(
+    store, client, monkeypatch
+):
+    shown = _first_context(store, client, monkeypatch, False)
+
+    assert "SCRIPT-MARK" in shown and "a tree of members" not in shown
+
+
+@measures
+def test_with_the_node_tools_on_a_nested_project_is_shown_by_its_outline(
+    store, client, monkeypatch
+):
+    shown = _first_context(store, client, monkeypatch, True)
+
+    assert "a tree of members" in shown and "SCRIPT-MARK" not in shown
+    assert "plate" in shown and "jaw" in shown
