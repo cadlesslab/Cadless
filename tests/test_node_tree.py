@@ -83,6 +83,43 @@ def test_a_name_two_members_share_is_refused_and_a_missing_one_is_not_found():
             locate(tree, missing)
 
 
+_LONG = "y" * 6000
+
+
+@pytest.mark.parametrize(
+    ("path", "says"),
+    [
+        (f"{_LONG}//b", "holds an empty segment"),
+        (f"body/{_LONG}", "is a leaf"),
+        (f"axle/[{'9' * 6000}]", "no member is named"),
+        (f"axle/{_LONG}", "no member is named"),
+    ],
+)
+def test_a_path_past_any_name_is_quoted_short_in_its_refusal(path, says):
+    with pytest.raises((NodeRefused, NodeNotFound)) as refused:
+        locate(_tree(), path)
+
+    assert says in str(refused.value)
+    assert len(str(refused.value)) < 300
+
+
+def test_a_shared_name_and_a_new_member_s_name_are_quoted_short():
+    shared = MembersNode(K[5], (Member(_LONG, _leaf(K[0])), Member(_LONG, _leaf(K[1]))))
+    with pytest.raises(NodeRefused) as refused:
+        locate(shared, _LONG)
+    assert len(str(refused.value)) < 300
+    # The leaf a path goes on past is named as the tree names it, still short.
+    named = MembersNode(K[5], (Member("y" * 128, _leaf(K[0])),))
+    with pytest.raises(NodeNotFound, match="is a leaf") as refused:
+        locate(named, "y" * 128 + "/x")
+    assert "y" * 128 not in str(refused.value)
+    # A route caps a new member's name at a name's most; within it, the name is
+    # still quoted short.
+    with pytest.raises(NodeRefused, match=r"does not end in \[n\]") as refused:
+        member_name("y" * 120 + "[3]")
+    assert "y" * 120 not in str(refused.value)
+
+
 # ---- changes -----------------------------------------------------------------
 
 
