@@ -350,7 +350,7 @@ def guide_frames(
     raised part-way. A guide drawn a step at a time stops its step frames early
     only where they cannot fit: each holds every triangle of the one before it,
     so the frames left cost at least as many times the cheapest frame painted,
-    and only that bound past the time left stops them; otherwise the clock ends
+    read from two frames on, and only that bound past the time left stops them; otherwise the clock ends
     them. Stopped either way with time left, it draws the exploded view -- the
     whole model, as the last step frame is -- instead, on the same clock, and
     that is the guide's one frame, which is logged. So a guide of many parts
@@ -378,10 +378,10 @@ def guide_frames(
         return _drawn(exploded, part_meshes, releases, travels, size, deadline)
     try:
         return _drawn(_step_plans(order), part_meshes, releases, travels, size, deadline)
-    except DrawingTooLarge as exc:
-        if deadline is None:
-            raise
-        if time.thread_time() >= deadline:
+    except _StepsPastTime as exc:
+        # Every other bound met while drawing is the clock run out, and that
+        # leaves no time for the exploded view either.
+        if deadline is None or time.thread_time() >= deadline:
             raise
         # A bound held is an expected answer, so one line and no traceback.
         logger.warning("assembly guide: drawing the exploded view alone: %s", exc)
@@ -402,10 +402,11 @@ def _drawn(
 ) -> list[tuple[str, bytes]]:
     """``plans`` drawn in one window, as ``(name, PNG bytes)``, on ``deadline``.
 
-    With a deadline, the clock is read after each frame but the last, and where
-    the frames left, each costing no less than the cheapest frame painted, could
-    not fit in the time left, :class:`_StepsPastTime` is raised before any of
-    them is begun. A bound from below rather than an estimate: it holds for
+    With a deadline, the clock is read after each frame but the last, and from
+    the second frame on, where the frames left, each costing no less than the
+    cheapest frame painted, could not fit in the time left,
+    :class:`_StepsPastTime` is raised before any of them is begun. Two frames
+    at least, so that one frame slowed once does not stand for all of them. A bound from below rather than an estimate: it holds for
     plans that each show what the one before showed and more, as step frames
     do, and it never stops frames that would have fit.
     """
@@ -444,6 +445,10 @@ def _drawn(
         now = time.thread_time()
         cheapest = min(cheapest, now - begun)
         begun = now
+        if position == 0:
+            # One frame alone is no bound: a first frame slowed by something
+            # other than its triangles would stand for every frame after it.
+            continue
         left = len(plans) - position - 1
         if left * cheapest > deadline - now:
             raise _StepsPastTime(f"{left} frames left cannot fit in its time")

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from cadless.assembly_check import (
     _GAP_UNCHECKED_PREFIX,
@@ -132,6 +132,7 @@ def measure_assembly(
     order: Sequence[int] | None = None,
     releases: Sequence[Sequence[float]] | None = None,
     binds: bool = True,
+    known: Mapping[tuple[int, int], tuple[float | None, float | None, bool]] | None = None,
 ) -> AssemblyMeasurements:
     """Measure the relations between ``parts``, which must already be in millimetres.
 
@@ -148,7 +149,17 @@ def measure_assembly(
     searched for, unless ``binds`` is false and the order does not hold. What is
     handed in is held to the parts here, since a request is read before there is
     a build to count.
+
+    ``known`` answers pairs ``(i, j)``, ``i < j``, already measured elsewhere:
+    the volume they share, how far apart they stand, and whether that distance
+    was measured rather than bounded. A known pair costs no probe and its
+    answer is taken as the kernel's would be, except a bounded distance within
+    the largest mating tolerance, which says nothing of whether the two mate
+    and is asked of the kernel; a pair whose boxes stand apart is still settled
+    by them first. So parts measured elsewhere, piece by piece, need not be
+    asked of the kernel whole.
     """
+    known = known or {}
     boxes = [_extent(part) for part in parts]
     labels = part_labels(len(parts), names)
     unchecked: list[str] = []
@@ -203,7 +214,16 @@ def measure_assembly(
             try:
                 budget.check()
                 apart = scene.apart(first, second)
-                if apart is None:
+                answered = known.get((first, second)) if apart is None else None
+                # A bound within the tolerance a gap is read at says nothing of
+                # whether the two mate: the kernel is asked instead.
+                if (
+                    answered is not None
+                    and not answered[2]
+                    and (answered[1] is None or answered[1] <= MATING_TOLERANCE_MOST_MM)
+                ):
+                    answered = None
+                if apart is None and answered is None:
                     disjoint = scene.disjoint(first, second)
                     if not disjoint:
                         budget.spend()  # the shared-volume probe
@@ -223,9 +243,14 @@ def measure_assembly(
                 gaps.append([first, second, apart])
                 done += 1
                 continue
-            # Boxes that hold them and do not meet leave the two no room to share
-            # any of their volume, so the kernel is asked only how close they come.
-            shared = 0.0 if disjoint else _shared_volume(parts[first], parts[second])
+            if answered is not None:
+                shared, distance, measured = answered
+            else:
+                # Boxes that hold them and do not meet leave the two no room to
+                # share any of their volume, so the kernel is asked only how close
+                # they come.
+                shared = 0.0 if disjoint else _shared_volume(parts[first], parts[second])
+                distance, measured = _distance(parts[first], parts[second]), True
             scene.at_rest[(first, second)] = shared
             if shared is None:
                 unchecked.append(
@@ -241,8 +266,9 @@ def measure_assembly(
                         overlap_boxes.append([first, second, *place])
 
             done += 1
-            distance = _distance(parts[first], parts[second])
-            scene.gap_at_rest[(first, second)] = distance
+            # A bound is no distance to walk from: only a measured one is kept.
+            if measured:
+                scene.gap_at_rest[(first, second)] = distance
             if distance is None:
                 unchecked.append(
                     f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and "
