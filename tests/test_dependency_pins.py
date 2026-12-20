@@ -104,3 +104,13 @@ def test_the_build_backend_is_bounded_too():
         if not any(s.operator in ("<", "<=", "==", "~=") for s in Requirement(line).specifier)
     ]
     assert not unbounded, f"build-system requirement has no upper bound: {unbounded}"
+
+
+def test_a_distribution_the_engine_imports_itself_is_declared():
+    """fontTools reads which characters a shipped font draws (``script_runtime``).
+
+    It arrives through build123d today, but what the engine imports is declared,
+    so a build123d that stops requiring it cannot take it away unnoticed.
+    """
+    runtime = tomllib.loads(_PYPROJECT.read_text())["project"]["dependencies"]
+    assert "fonttools" in {canonicalize_name(Requirement(line).name) for line in runtime}
