@@ -51,6 +51,13 @@ OUTLINE_MOST = 64
 #: The most leaves one ``write_leaf`` call writes.
 WRITE_MOST = 8
 
+#: The most node tools one reply of the model runs, the most a turn runs, and
+#: the most times a turn writes its tree as a version: each call can build, and
+#: a written tree is a version, so a reply asking for more is refused, not run.
+NODE_CALLS_PER_REPLY = 8
+NODE_CALLS_MOST = 40
+TREE_WRITES_MOST = 6
+
 #: How far a built side may pass its envelope and still fit it: half a millimetre,
 #: or one part in a hundred of the side, whichever is more.
 FIT_MM = 0.5
@@ -108,6 +115,45 @@ class Draft:
     # version's tree resolves it.
     steps: dict[str, list[dict]] = field(default_factory=dict)
     loaded: bool = False
+    # What the turn has spent: node tools run, in all and in the reply now
+    # running, and trees written. ``written`` is whether a tree was.
+    calls: int = 0
+    reply_calls: int = 0
+    writes: int = 0
+    written: bool = False
+
+    def new_reply(self) -> None:
+        """Start counting the node tools of the model's next reply."""
+        self.reply_calls = 0
+
+    def count_call(self) -> None:
+        """Count one node tool run, refusing it past what a reply or a turn runs."""
+        if self.reply_calls >= NODE_CALLS_PER_REPLY:
+            raise NodeRefused(
+                f"at most {NODE_CALLS_PER_REPLY} node tools in one reply: call the rest after "
+                "reading these results"
+            )
+        if self.calls >= NODE_CALLS_MOST:
+            raise NodeRefused(
+                f"at most {NODE_CALLS_MOST} node tools in a turn: tell the user what is left to do"
+            )
+        self.reply_calls += 1
+        self.calls += 1
+
+    def count_write(self) -> None:
+        """Count one tree written, refusing it past what a turn writes."""
+        if self.writes >= TREE_WRITES_MOST:
+            raise NodeRefused(
+                f"a turn writes a tree at most {TREE_WRITES_MOST} times: finish the changes "
+                "and tell the user, who can ask for more in the next turn"
+            )
+        self.writes += 1
+
+    def restart(self) -> None:
+        """Forget the tree, as a fresh model replaces it, keeping what the turn spent."""
+        self.root, self.loaded, self.written = None, True, False
+        for known in (self.envelopes, self.misses, self.steps):
+            known.clear()
 
     def start(self, port: NodePort | None) -> None:
         """Read the current version's tree once, where there is a port and no tree yet."""

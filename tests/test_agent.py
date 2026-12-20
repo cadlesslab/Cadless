@@ -2511,3 +2511,202 @@ def test_with_the_node_tools_on_they_are_offered_beside_today_s(monkeypatch):
         "path"
         in next(t for t in on["tools"] if t.name == "set_parameters").input_schema["properties"]
     )
+
+
+def _calls_turn(*calls: tuple[str, dict]) -> list[StreamChunk]:
+    """A scripted assistant turn that calls each tool of ``calls`` at once, then stops."""
+    from cadless.llm.types import ContentBlock
+
+    chunks = [StreamChunk(StreamEvent.TURN_START)]
+    for i, (name, tool_input) in enumerate(calls):
+        block = ContentBlock.of_tool_use(id=f"tu-{i}", name=name, input=tool_input)
+        chunks.append(
+            StreamChunk(
+                StreamEvent.TOOL_USE_STOP,
+                {"id": f"tu-{i}", "name": name, "input": tool_input, "block": block},
+            )
+        )
+    chunks += [
+        StreamChunk(StreamEvent.TURN_DELTA, {"stop_reason": "tool_use"}),
+        StreamChunk(StreamEvent.USAGE, {"input_tokens": 10, "output_tokens": 5}),
+        StreamChunk(StreamEvent.TURN_STOP),
+    ]
+    return chunks
+
+
+class _Port:
+    """A node port that writes every tree it is handed, numbering the versions."""
+
+    def __init__(self) -> None:
+        self.written: list = []
+
+    def read(self):
+        return None
+
+    def write(self, tree, envelopes):
+        self.written.append(tree)
+        return {"ok": True, "version_id": len(self.written)}, tree
+
+
+_RECIPE = "from build123d import Box\nparams = {'w': 4.0}\nresult = Box(params['w'], 2, 6)\n"
+
+
+def _two_leaves():
+    from cadless.node_tree import LeafNode, Member, MembersNode
+
+    return MembersNode(
+        None,
+        (
+            Member("a", LeafNode("a" * 64, _RECIPE, {"w": 4.0})),
+            Member("b", LeafNode("b" * 64, _RECIPE, {"w": 4.0})),
+        ),
+    )
+
+
+def _node_context(pipeline=None) -> ToolContext:
+    from cadless.node_turn import Draft
+
+    context = _context(pipeline=pipeline)
+    context.nodes = _Port()
+    context.draft = Draft(root=_two_leaves(), loaded=True)
+    return context
+
+
+def _results(result) -> list:
+    return [b for b in result.blocks if b.kind == "tool_result"]
+
+
+def test_after_a_tree_is_written_the_script_it_does_not_hold_is_not_edited(monkeypatch):
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    pipeline = SpyPipeline()
+    context = _node_context(pipeline)
+    provider = ScriptedProvider(
+        [
+            _calls_turn(("place", {"path": "b", "at": [10, 0, 0]})),
+            _calls_turn(
+                ("edit_model", {"change": "make it taller"}),
+                ("set_parameters", {"params": {"size": 20}}),
+            ),
+            _text_turn("Done."),
+        ]
+    )
+
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="move b", context=context
+    )
+
+    placed, edited, reparametrized = _results(result)
+    assert not placed.is_error and len(context.nodes.written) == 1
+    for refused in (edited, reparametrized):
+        assert refused.is_error and "changed part by part" in refused.content
+    assert pipeline.calls == []
+
+
+def test_a_reply_runs_at_most_its_share_of_node_tools(monkeypatch):
+    from cadless import node_turn
+
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    context = _node_context()
+    most = node_turn.NODE_CALLS_PER_REPLY
+    provider = ScriptedProvider(
+        [
+            _calls_turn(*[("place", {"path": "b", "at": [i, 0, 0]}) for i in range(most + 1)]),
+            _text_turn("Done."),
+        ]
+    )
+
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="move b", context=context
+    )
+
+    *ran, refused = _results(result)
+    assert len(ran) == most
+    assert refused.is_error and f"at most {most} node tools in one reply" in refused.content
+
+
+def test_a_turn_writes_at_most_its_share_of_trees_and_runs_at_most_its_node_tools(monkeypatch):
+    from cadless import node_turn
+
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    monkeypatch.setattr(node_turn, "TREE_WRITES_MOST", 2)
+    monkeypatch.setattr(node_turn, "NODE_CALLS_MOST", 4)
+    context = _node_context()
+    provider = ScriptedProvider(
+        [
+            _calls_turn(*[("place", {"path": "b", "at": [i, 0, 0]}) for i in range(3)]),
+            _calls_turn(*[("place", {"path": "a", "at": [i, 0, 0]}) for i in range(2)]),
+            _text_turn("Done."),
+        ]
+    )
+
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="move b", context=context
+    )
+
+    results = _results(result)
+    assert len(context.nodes.written) == 2
+    assert results[2].is_error and "writes a tree at most 2 times" in results[2].content
+    assert results[4].is_error and "at most 4 node tools in a turn" in results[4].content
+
+
+def test_a_turn_out_of_time_runs_no_further_tool_of_the_reply():
+    pipeline = SpyPipeline()
+    provider = ScriptedProvider(
+        [
+            _calls_turn(
+                ("generate_model", {"spec": "a cube"}), ("generate_model", {"spec": "a ball"})
+            ),
+            _text_turn("never reached"),
+        ]
+    )
+
+    result = Agent(provider=provider, model="fake-model", time_budget_secs=0.0).run_turn(
+        user_text="make two", context=_context(pipeline=pipeline)
+    )
+
+    assert [intent for intent, _ in pipeline.calls] == ["a cube"]
+    assert "Not run: the turn time budget is spent" in _results(result)[1].content
+
+
+def test_a_streamed_turn_out_of_time_runs_no_further_tool_of_the_reply():
+    pipeline = SpyPipeline()
+    provider = ScriptedProvider(
+        [
+            _calls_turn(
+                ("generate_model", {"spec": "a cube"}), ("generate_model", {"spec": "a ball"})
+            ),
+            _text_turn("never reached"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model", time_budget_secs=0.0)
+
+    list(agent.stream_turn(user_text="make two", context=_context(pipeline=pipeline)))
+
+    assert [intent for intent, _ in pipeline.calls] == ["a cube"]
+
+
+def test_a_stopped_turn_that_only_outlined_says_nothing_was_built(monkeypatch):
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    context = _node_context()
+    context.draft.root = None
+    provider = ScriptedProvider(
+        [
+            _calls_turn(
+                ("outline", {"tree": {"members": [{"name": "a", "envelope": [4, 2, 6]}]}}),
+                ("outline", {"tree": {"members": [{"name": "b", "envelope": [4, 2, 6]}]}}),
+            ),
+            _text_turn("never reached"),
+        ]
+    )
+    agent = Agent(provider=provider, model="fake-model")
+
+    # Asked once the first outline is drawn, before the second.
+    events = list(
+        agent.stream_turn(
+            user_text="outline it", context=context, stop=lambda: context.draft.root is not None
+        )
+    )
+
+    assert context.draft.root is not None
+    said = "".join(e.data.get("text", "") for e in events if e.kind == "text_delta")
+    assert "Stopped before anything was built." in said
