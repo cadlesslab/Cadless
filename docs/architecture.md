@@ -310,10 +310,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    part by its place among the file's mesh-carrying nodes, depth first, and from
    the part files where it has none, or the file will not load, does not hold
    the parts the version numbers, or names them otherwise than the version
-   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each
-   placement a node relative to its parent; its meshes by key, served only where
-   a version the caller can read holds the key, and each members node's one
-   merged coarse mesh, an entry the collection counts as holding no files.
+   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
+   a node relative to its parent; meshes by key, served only where a readable version holds
+   the key, and a members node's merged coarse mesh (an entry holding no files). A version
+   with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
    A thumbnail, a guide's drawings and the motion an assembly is played from are
    made *about* a build, and the whole-assembly files are one per build: all are
    served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST

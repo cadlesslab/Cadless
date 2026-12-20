@@ -19,13 +19,15 @@ export function SceneEnvironment() {
   );
 }
 
-/** Apply display mode + opacity to the model's materials, live. */
+/** Apply display mode + opacity to the model's materials, live, and again to
+ * whatever the model is drawn from once it changes. */
 export function Appearance({ modelRef }: { modelRef: RefObject<THREE.Group> }) {
   const mode = useViewport((s) => s.displayMode);
   const opacity = useViewport((s) => s.opacity);
+  const revision = useViewport((s) => s.modelRevision);
   useEffect(() => {
     applyAppearance(modelRef.current, mode, opacity);
-  }, [mode, opacity, modelRef]);
+  }, [mode, opacity, modelRef, revision]);
   return null;
 }
 

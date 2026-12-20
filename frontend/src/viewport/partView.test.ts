@@ -6,6 +6,7 @@ import {
   firstDrawnHitOn,
   partUnder,
   pickedPart,
+  picturesTheModel,
   followPartView,
   restorePart,
   showPart,
@@ -188,5 +189,15 @@ describe("picking a part in the canvas", () => {
     expect(pickedPart([hit(meshes[0])], model, groups, { delta: 2, tool: "none" })).toBe(0);
     expect(pickedPart([hit(meshes[0])], model, groups, { delta: 3, tool: "none" })).toBeUndefined();
     expect(pickedPart([hit(meshes[0])], model, groups, { delta: 0, tool: "measure" })).toBeUndefined();
+  });
+});
+
+describe("picturesTheModel", () => {
+  const asItIs = { hiddenParts: [], highlightedParts: [], selectedPart: null };
+
+  it("takes no picture while boxes stand in for meshes on their way", () => {
+    expect(picturesTheModel({ ...asItIs, modelPending: false })).toBe(true);
+    expect(picturesTheModel({ ...asItIs, modelPending: true })).toBe(false);
+    expect(picturesTheModel({ ...asItIs, hiddenParts: [1], modelPending: false })).toBe(false);
   });
 });
