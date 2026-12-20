@@ -1,5 +1,39 @@
 # Changelog
 
+## [3.0.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.3.0...backend-v3.0.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* POST /packages/import answers 202 with {"id", "state": "pending"} instead of 200 with the imported item. A client written for the old answer finds no item in it: the bundled frontend from before this change reports "Imported ." for an import that is still running. Read the outcome from GET /packages/import/{id}. The new frontend still accepts the old 200 answer, so deploy the frontend with or before the backend.
+
+### Features
+
+* check an assembly one level at a time, keeping each meeting of two solids ([#218](https://github.com/cadlesslab/Cadless/issues/218)) ([4ad6feb](https://github.com/cadlesslab/Cadless/commit/4ad6feb814fcf12fc346d77996c67c85236ef58f))
+* find a stored item by its interface ([#214](https://github.com/cadlesslab/Cadless/issues/214)) ([46ce3a0](https://github.com/cadlesslab/Cadless/commit/46ce3a0a843598e46977d2e10716561673323ac1))
+* flatten a schema-2 item into one gated script, its motion and a params literal ([#206](https://github.com/cadlesslab/Cadless/issues/206)) ([5c535ea](https://github.com/cadlesslab/Cadless/commit/5c535ea149c4e849b75a8c5be5001a937ffc341d))
+* import a format-2 package and draw a nested version as instances ([#225](https://github.com/cadlesslab/Cadless/issues/225)) ([51729d8](https://github.com/cadlesslab/Cadless/commit/51729d899bc51c8d2bd039e1015cef6d8dd1bbc3))
+* place a schema-1 item in a schema-2 tree as a solid item ([#205](https://github.com/cadlesslab/Cadless/issues/205)) ([9e4e887](https://github.com/cadlesslab/Cadless/commit/9e4e8877a984d924f9dd5eea0e637e4454cab4d6))
+* print a kit that overflows one plate as several plates ([#217](https://github.com/cadlesslab/Cadless/issues/217)) ([9dfe182](https://github.com/cadlesslab/Cadless/commit/9dfe182feaa0b7d1f3f9663990d8d0c3f76159b8))
+* run a package import as a job, off the request path ([#208](https://github.com/cadlesslab/Cadless/issues/208)) ([c2caec4](https://github.com/cadlesslab/Cadless/commit/c2caec4c0bd7b27aa6636775423f5d81efd03c91))
+* serve a version's scene document and its meshes by key ([#209](https://github.com/cadlesslab/Cadless/issues/209)) ([d6d7329](https://github.com/cadlesslab/Cadless/commit/d6d73295c24656d672c55122777afa3a4d6b0dff))
+
+
+### Fixes
+
+* bound a guide's step frames on the cheaper of two frames at least ([#222](https://github.com/cadlesslab/Cadless/issues/222)) ([1a22d97](https://github.com/cadlesslab/Cadless/commit/1a22d97cd66774b380819e1832575351449654b1))
+* bound a tree's merged meshes and a scene's leaf reads, and refuse a box past a double ([#221](https://github.com/cadlesslab/Cadless/issues/221)) ([f266dbf](https://github.com/cadlesslab/Cadless/commit/f266dbff505da96b5465856ef075d1c22159d749))
+* bound what the API reads back from the slicer, and refuse file caps past the hard limit at start ([#207](https://github.com/cadlesslab/Cadless/issues/207)) ([82941be](https://github.com/cadlesslab/Cadless/commit/82941bea7a5311c3e0f1dd21af8c7abff69fd692))
+* give a kit of more than 64 parts its motion, and a slow guide its exploded view ([#211](https://github.com/cadlesslab/Cadless/issues/211)) ([aa68891](https://github.com/cadlesslab/Cadless/commit/aa68891db8974294671fc67450b993856c1f1778))
+* keep a cloned project's stored nodes once its source is deleted ([#213](https://github.com/cadlesslab/Cadless/issues/213)) ([d74bd7f](https://github.com/cadlesslab/Cadless/commit/d74bd7f73b57d8fe60692ca4f3ff0b89a4981d53))
+* stop the API within a second of a Ctrl-C mid-slice, and pin the slicer registry ([#224](https://github.com/cadlesslab/Cadless/issues/224)) ([2a8d21d](https://github.com/cadlesslab/Cadless/commit/2a8d21d29b285c6ae4dace40417629ca228edaef))
+
+
+### Performance
+
+* build a closure's missing leaves side by side, held apart, up to the worker's cap ([#210](https://github.com/cadlesslab/Cadless/issues/210)) ([2178db5](https://github.com/cadlesslab/Cadless/commit/2178db59d7be11bda58a24b9efee6b0109df4af7))
+* rule the assembly order of many close parts within the clock, and confirm a stored order on a parameter edit ([#212](https://github.com/cadlesslab/Cadless/issues/212)) ([227d584](https://github.com/cadlesslab/Cadless/commit/227d584ebaa2ec92dad6e1581dd81605c8a0fd36))
+
 ## [2.3.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.2.4...backend-v2.3.0) (2026-12-16)
 
 
