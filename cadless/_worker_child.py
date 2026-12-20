@@ -979,19 +979,29 @@ def measure(argv: list[str]) -> int:
     )
 
 
-def main(argv: list[str]) -> int:
+def _hold_apart() -> bool:
+    """Take a leaf's socket, where its parent names one, and make this process
+    undumpable; whether it could be. Once only: the result goes on that socket
+    from then on, so a refusal at the entry point reaches the parent too."""
     global _solid_socket
     leaf_socket = os.environ.get(LEAF_SOLID)
-    if leaf_socket is not None:
-        # First of all: until it is undumpable, another process of its user can
-        # open what it holds. Its parent made it so already, before this module
-        # was loaded; made so again here, it is so however it was started.
-        try:
-            _solid_socket = int(leaf_socket)
-            _undumpable()
-        except (OSError, ValueError) as refused:
-            _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
-            return 1
+    if leaf_socket is None or _solid_socket is not None:
+        return True
+    # First of all: until it is undumpable, another process of its user can
+    # open what it holds. Its parent made it so already, before this module
+    # was loaded; made so again here, it is so however it was started.
+    try:
+        _solid_socket = int(leaf_socket)
+        _undumpable()
+    except (OSError, ValueError) as refused:
+        _emit({"ok": False, "error": f"a leaf cannot be held apart: {refused}"})
+        return False
+    return True
+
+
+def main(argv: list[str]) -> int:
+    if not _hold_apart():
+        return 1
     # numpy and scipy each load a copy of the linear algebra (OpenBLAS), and
     # each copy starts a pool as it loads: a thread for each processor this
     # process may run on, whatever quota it is held to, each holding data of
@@ -1134,6 +1144,8 @@ def interpreter_unsettled() -> list[str]:
 
 if __name__ == "__main__":
     _result_stream = _keep_stdout_for_the_result()
+    if not _hold_apart():
+        sys.exit(1)
     unsettled = interpreter_unsettled()
     if unsettled:
         # Before anything is read or run: under these, the same script under the

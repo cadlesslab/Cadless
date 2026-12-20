@@ -2072,6 +2072,34 @@ def test_a_child_started_without_naming_its_engine_files_says_so(tmp_path):
     }
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="a leaf's socket is Linux's")
+def test_a_held_leaf_refused_at_its_start_says_why_on_its_socket(tmp_path):
+    """A held leaf's parent reads its result from its socket alone, so a refusal
+    made before the build is sent there too, not only on stdout."""
+    import socket  # noqa: PLC0415 - only this test needs it
+
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    code_file = child_launch.write_script(str(tmp_path), "result = 1\n")
+    env = child_launch.child_environment()
+    del env[_worker_child.RUNTIME]
+    env[_worker_child.LEAF_SOLID] = str(theirs.fileno())
+    with ours, theirs:
+        subprocess.run(
+            child_launch.child_command(child_launch.leaf_arguments(code_file, str(tmp_path))),
+            capture_output=True,
+            timeout=120,
+            env=env,
+            pass_fds=(theirs.fileno(),),
+        )
+        ours.settimeout(5)
+        sent = ours.recv(1 << 16)
+
+    assert json.loads(sent.removeprefix(b"result ")) == {
+        "ok": False,
+        "error": "the build was started without naming its engine files",
+    }
+
+
 def test_a_child_importing_a_copy_differing_in_a_helper_builds_nothing(tmp_path):
     # From its working directory, say: the parent keys with its own files.
     package = Path(worker.__file__).parent
