@@ -1449,6 +1449,13 @@ _UNAVAILABLE_NOTE = (
 )
 
 
+# What set_step tells the model while steps live in the draft only (node_turn.Draft.steps).
+_STEPS_LAST_THE_TURN = (
+    "steps are kept in this turn's outline only, not with the version, and are lost when "
+    "this turn ends: say them in your reply too"
+)
+
+
 def _refuse_after_tree(context: ToolContext) -> None:
     """Refuse to edit the script once the node tools wrote a tree it does not hold."""
     if context.draft.written:
@@ -2430,6 +2437,7 @@ class Agent:
             remove_member(draft, path)
         elif name == SET_STEP:
             set_step(draft, path, args.get("index"), args.get("instruction"), args.get("members"))
+            payload["notes"] = [_STEPS_LAST_THE_TURN]
         elif name == SPLIT_MEMBER:
             spec = context.assembly or context.inherited_assembly
             clearance = args.get("clearance", spec.clearance_mm if spec is not None else None)

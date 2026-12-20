@@ -2710,3 +2710,16 @@ def test_a_stopped_turn_that_only_outlined_says_nothing_was_built(monkeypatch):
     assert context.draft.root is not None
     said = "".join(e.data.get("text", "") for e in events if e.kind == "text_delta")
     assert "Stopped before anything was built." in said
+
+
+def test_a_step_set_says_it_lasts_only_the_turn(monkeypatch):
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    step = {"path": "", "index": 1, "instruction": "Put b on a.", "members": ["a", "b"]}
+    provider = ScriptedProvider([_calls_turn(("set_step", step)), _text_turn("Done.")])
+
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="say how it goes together", context=_node_context()
+    )
+
+    [said] = _results(result)
+    assert not said.is_error and "lost when this turn ends" in said.content
