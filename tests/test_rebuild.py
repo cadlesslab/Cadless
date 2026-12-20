@@ -6,6 +6,7 @@ asks of the worker and what it does with the verdict.
 
 import json
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 from cadless import pipeline
@@ -433,3 +434,85 @@ def test_a_build_s_guide_whose_step_frames_fail_otherwise_than_on_a_bound_keeps_
     (line,) = [r for r in caplog.records if "drawing failed" in r.getMessage()]
     assert line.exc_info is not None
     assert not [r for r in caplog.records if "exploded view alone" in r.getMessage()]
+
+
+# --- the stored motion handed on as a hint ----------------------------------
+
+
+def _asking(monkeypatch, result: ExecResult) -> list:
+    """What each run was asked to check, ``None`` for a run asked nothing."""
+    asked: list = []
+
+    def fake(code, **kwargs):
+        asked.append(kwargs.get("check"))
+        return result
+
+    monkeypatch.setattr("cadless.pipeline.run_code", fake)
+    return asked
+
+
+def _stored(**fields) -> bytes:
+    return json.dumps(
+        {"order": [1, 0], "releases": [[0, 0, 1], []], "stretch": [1, 1], **fields}
+    ).encode()
+
+
+def test_a_rebuild_hands_a_stored_motion_s_order_on_as_a_hint(monkeypatch):
+    # Not binding: the motion was proved of the code before the edit, so the
+    # edited build is held to an order only where one is proved of it.
+    asked = _asking(monkeypatch, _built(_sound()))
+
+    rebuild("code", motion=_stored())
+
+    assert [(c.order, c.releases, c.binds) for c in asked] == [
+        ([1, 0], [[0.0, 0.0, 1.0], []], False)
+    ]
+
+
+def test_a_rebuild_with_no_motion_asks_the_worker_nothing_more(monkeypatch):
+    asked = _asking(monkeypatch, _built(_sound()))
+
+    rebuild("code")
+
+    assert asked == [None]
+
+
+def test_a_motion_that_holds_no_order_is_no_hint(monkeypatch):
+    # Each would refuse the run before it began if it were handed on as asked.
+    unreadable = [
+        b"not json",
+        b"[]",
+        json.dumps({"releases": []}).encode(),
+        _stored(order=[0, 0]),
+        _stored(releases=[[0, 0, 0], []]),
+    ]
+    asked = _asking(monkeypatch, _built(_sound()))
+
+    for raw in unreadable:
+        assert rebuild("code", motion=raw).ok is True
+
+    assert asked == [None] * len(unreadable)
+
+
+def test_a_motion_of_more_parts_than_the_check_measures_is_no_hint(monkeypatch):
+    # 500 is handed on: a motion of a kit that large is still a hint the check
+    # can confirm. 501 is not: the check measures no build of that many parts.
+    asked = _asking(monkeypatch, _built(_sound()))
+
+    rebuild("code", motion=json.dumps({"order": list(range(500))}).encode())
+    rebuild("code", motion=json.dumps({"order": list(range(501))}).encode())
+
+    assert [None if c is None else len(c.order) for c in asked] == [500, None]
+
+
+def test_a_hinted_rebuild_that_comes_back_in_one_part_is_judged_as_one_part(monkeypatch):
+    # The worker measures a lone part only because an order was declared for it;
+    # judged as an assembly of one, it would skip the bed a lone part is held to.
+    lone = AssemblyMeasurements(part_bboxes=[[300.0, 250.0, 18.0]], order=[0], releases=[])
+    result = ExecResult(ok=True, volume=2000.0, bbox=(300.0, 250.0, 18.0), part_count=1)
+    _asking(monkeypatch, replace(result, assembly=lone))
+
+    rb = rebuild("code", assembly=SPEC, motion=_stored())
+
+    assert rb.ok is False
+    assert "one part" in rb.assembly["failures"][0]

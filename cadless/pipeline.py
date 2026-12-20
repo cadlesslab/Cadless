@@ -37,7 +37,7 @@ import logging
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cadless import binary_stl
@@ -46,11 +46,14 @@ from cadless.assembly_check import (
     PARTS_CHECKS,
     SIZE_CHECK,
     AssemblyReport,
+    CheckRequest,
     evaluate_assembly,
     evaluate_lone_part,
     evaluate_requested_size,
+    read_check_request,
 )
 from cadless.assembly_measure import MEASURED_PARTS_MOST
+from cadless.assembly_motion import parse_motion
 from cadless.assertions import (
     GeometryAssertions,
     GeometrySignature,
@@ -1265,6 +1268,7 @@ def rebuild(
     describe: bool = True,
     config: Settings | None = None,
     export_scale: float = 1.0,
+    motion: bytes | None = None,
 ) -> Rebuild:
     """Run ``code`` once and judge its parts as :meth:`Pipeline.run` judges a build.
 
@@ -1280,7 +1284,20 @@ def rebuild(
     a guide: its drawings are rendered on the CPU and would be made for nobody.
     ``config`` and ``export_scale`` reach the run unchanged: a caller rebuilding
     code it received sets its own clock and the units it was authored in.
+
+    ``motion`` is the motion file stored with the version the code came from, as
+    its bytes. Its order and headings are handed to the check as a hint, which
+    is confirmed in a ruling a part rather than searched for, and searched past
+    where it no longer holds -- on probes of its own, so the order takes at
+    most twice the probes it would without the hint, and never more time than
+    the measurement's share of the clock. The order is the check's to prove
+    either way, so a stale or foreign file costs time, and a verdict only where
+    that time runs the measurement out of its clock. One that cannot be
+    read as an order is no hint, and the order is searched for as without one.
     """
+    hint = _hint_from(motion)
+    # Passed only when there is one, so a run with no hint asks what it always did.
+    hinted = {} if hint is None else {"check": hint}
     res = run_code(
         code,
         export_dir=export_dir,
@@ -1288,7 +1305,13 @@ def rebuild(
         assembly_turn=assembly is not None,
         config=config,
         export_scale=export_scale,
+        **hinted,
     )
+    if hint is not None and res.assembly is not None and len(res.assembly.part_bboxes) < 2:
+        # A build that came back in one part has no order to hint at, and is
+        # judged as a lone part, as it is without a hint; the worker measures
+        # one part only because an order was declared for it.
+        res = replace(res, assembly=None)
     if not res.ok:
         return Rebuild(res, False, res.error, None, None)
     verdict, report = _judge_parts(res, assembly, 1, export_scale)
@@ -1310,6 +1333,33 @@ def rebuild(
         describe=describe,
     )
     return Rebuild(res, True, None, verdict, guide)
+
+
+def _hint_from(motion: bytes | None) -> CheckRequest | None:
+    """The order a stored motion file holds, as a hint to the check; ``None`` where there is none.
+
+    Only the order and the headings are read. Whatever else the file says is
+    about how the parts are shown, not whether they go together.
+
+    An order of more parts than :data:`~cadless.assembly_measure.MEASURED_PARTS_MOST`
+    is no hint: the check measures no build of more parts than that, so no such
+    order could be confirmed, and handing it on would only have the check read
+    a list in full to find it cannot rule it.
+    """
+    if motion is None:
+        return None
+    try:
+        payload = parse_motion(motion)
+        if not isinstance(payload, dict) or payload.get("order") is None:
+            raise ValueError("the motion holds no order")
+        if isinstance(payload["order"], list) and len(payload["order"]) > MEASURED_PARTS_MOST:
+            raise ValueError(f"the motion's order names more than {MEASURED_PARTS_MOST} parts")
+        return read_check_request(
+            {"order": payload.get("order"), "releases": payload.get("releases"), "binds": False}
+        )
+    except ValueError as exc:
+        logger.warning("stored motion not used as a hint: %s", exc)
+        return None
 
 
 def _signature(res) -> GeometrySignature:
