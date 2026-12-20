@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.8.0...frontend-v2.0.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* POST /packages/import answers 202 with {"id", "state": "pending"} instead of 200 with the imported item. A client written for the old answer finds no item in it: the bundled frontend from before this change reports "Imported ." for an import that is still running. Read the outcome from GET /packages/import/{id}. The new frontend still accepts the old 200 answer, so deploy the frontend with or before the backend.
+
+### Features
+
+* import a format-2 package and draw a nested version as instances ([#225](https://github.com/cadlesslab/Cadless/issues/225)) ([51729d8](https://github.com/cadlesslab/Cadless/commit/51729d899bc51c8d2bd039e1015cef6d8dd1bbc3))
+* print a kit that overflows one plate as several plates ([#217](https://github.com/cadlesslab/Cadless/issues/217)) ([9dfe182](https://github.com/cadlesslab/Cadless/commit/9dfe182feaa0b7d1f3f9663990d8d0c3f76159b8))
+* run a package import as a job, off the request path ([#208](https://github.com/cadlesslab/Cadless/issues/208)) ([c2caec4](https://github.com/cadlesslab/Cadless/commit/c2caec4c0bd7b27aa6636775423f5d81efd03c91))
+
 ## [1.8.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.7.0...frontend-v1.8.0) (2026-12-10)
 
 
