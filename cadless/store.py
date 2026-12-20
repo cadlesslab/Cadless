@@ -204,6 +204,13 @@ CREATE TABLE IF NOT EXISTS node_owners (
     PRIMARY KEY (key, owner)
 );
 CREATE INDEX IF NOT EXISTS idx_node_owners_owner ON node_owners(owner);
+CREATE TABLE IF NOT EXISTS imported_holds (
+    key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    PRIMARY KEY (owner, key)
+);
+CREATE INDEX IF NOT EXISTS idx_imported_holds_key ON imported_holds(key);
 """
 
 
@@ -2733,6 +2740,86 @@ class Store:
         async with self._connect() as db:
             await db.execute("DELETE FROM node_owners WHERE key = ? AND owner = ?", (key, owner))
             await db.commit()
+
+    # ---- the format-2 store's holds ---------------------------------------
+    # Who holds each key a format-2 import kept, and what it cost them. The files
+    # are kept elsewhere; these rows decide who sees a key and when nobody holds
+    # it any longer. Keyed by the principal's key, never by visibility: a hold is
+    # one person's, and no one else's view of it.
+    async def hold_imported(self, sizes: Mapping[str, int], *, owner: str) -> list[str]:
+        """Record that ``owner`` holds each key of ``sizes`` (key -> bytes kept); the
+        keys it did not hold before, in the order given."""
+        if not owner:
+            raise ValueError("an imported item is held by someone: the owner is empty")
+        added: list[str] = []
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            for key, size in sizes.items():
+                cur = await db.execute(
+                    "INSERT OR IGNORE INTO imported_holds (key, owner, bytes) VALUES (?, ?, ?)",
+                    (key, owner, size),
+                )
+                if cur.rowcount > 0:
+                    added.append(key)
+            await db.commit()
+        return added
+
+    async def imported_held(self, *, owner: str) -> dict[str, int]:
+        """Each key ``owner`` holds, with the bytes it counts against them, by key."""
+        async with self._connect() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT key, bytes FROM imported_holds WHERE owner = ? ORDER BY key", (owner,)
+                )
+            ).fetchall()
+        return {row["key"]: row["bytes"] for row in rows}
+
+    async def release_imported(self, keys: Iterable[str], *, owner: str) -> list[str]:
+        """Let go of ``owner``'s hold on each of ``keys``; the keys nobody holds now.
+
+        A key ``owner`` did not hold is passed over, and is among those returned
+        only where nobody else holds it either.
+        """
+        keys = list(dict.fromkeys(keys))
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await db.executemany(
+                "DELETE FROM imported_holds WHERE owner = ? AND key = ?",
+                [(owner, key) for key in keys],
+            )
+            unheld = [
+                key
+                for key in keys
+                if await (
+                    await db.execute("SELECT 1 FROM imported_holds WHERE key = ? LIMIT 1", (key,))
+                ).fetchone()
+                is None
+            ]
+            await db.commit()
+        return unheld
+
+    async def imported_totals(self) -> tuple[int, int]:
+        """How many holds there are, and the bytes they count, a key held twice twice.
+
+        Installation-wide: the format-2 store's caps are the store's, whoever
+        holds what is in it. Holds rather than keys, so the total moves with the
+        caller's own import whether or not anyone else holds its keys, and a
+        refusal at the caps cannot be used to learn which keys are stored; it
+        only ever counts more than the store holds.
+        """
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT COUNT(*) AS items, COALESCE(SUM(bytes), 0) AS size FROM imported_holds"
+                )
+            ).fetchone()
+        return row["items"], row["size"]
+
+    async def imported_keys(self) -> set[str]:
+        """Every key anyone holds. Installation-wide, for the sweep of what nobody does."""
+        async with self._connect() as db:
+            rows = await (await db.execute("SELECT DISTINCT key FROM imported_holds")).fetchall()
+        return {row["key"] for row in rows}
 
     async def node_keys(self) -> set[str]:
         """The key of every node recorded."""

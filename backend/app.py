@@ -203,6 +203,25 @@ async def _remove_import_leftovers() -> None:
         logger.info("removed %d leftover(s) of interrupted catalog imports", len(removed))
 
 
+async def _remove_unheld_imported_items(store: Store) -> None:
+    """Remove the format-2 store's items nobody holds.
+
+    An import records its holds before it keeps any item and lets go of them when
+    it is refused, so an item nobody holds is what a process stopped in between
+    left. Never raises, so a store it cannot sweep does not keep the server from
+    starting.
+    """
+    from cadless.catalog.importer import remove_unheld_items
+
+    try:
+        removed = await asyncio.to_thread(remove_unheld_items, await store.imported_keys())
+    except Exception:  # a sweep that fails must never block startup
+        logger.exception("could not remove the imported items nobody holds")
+        return
+    if removed:
+        logger.info("removed %d imported item(s) nobody holds", len(removed))
+
+
 async def _sweep_solid_store() -> None:
     """Remove what a put or a retirement of the solid store left when it was cut short.
 
@@ -389,6 +408,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         await _settle_scales(store)
         await _report_orphans(store)
         await _remove_import_leftovers()
+        await _remove_unheld_imported_items(store)
         await _sweep_solid_store()
         app.state.solid_tasks.collect_every(
             settings.solid_store_grace_secs, settings.solid_store_unheld_max_bytes
