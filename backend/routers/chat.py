@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
-from backend import artifact_io
+from backend import artifact_io, node_edits
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import (
     authoring_units,
@@ -51,6 +51,7 @@ from backend.catalog_state import (
     reject_if_catalog,
 )
 from backend.deps import get_store
+from backend.node_edits import BuildFailed
 from backend.routers.versions import ScaleUnmeasured, scale_to_build
 from backend.run_dir import HeldRun, hand_over
 from backend.solid_tasks import SolidTasks
@@ -68,6 +69,7 @@ from cadless.agent import (
     heard_lengths,
 )
 from cadless.catalog.thumbnail import DRAWN_MOST_SECONDS, DRAWN_MOST_TRIANGLES, render_views
+from cadless.closure import ClosureRefused
 from cadless.compaction import compact_history
 from cadless.config import settings
 from cadless.distill import auto_distill
@@ -76,6 +78,7 @@ from cadless.guide_writer import GuideWriter
 from cadless.held_files import is_named
 from cadless.llm.registry import build_provider  # monkeypatched in tests
 from cadless.llm.types import ContentBlock
+from cadless.node_tree import NodeConflict, NodeNotFound, NodeRefused
 from cadless.params import extract_params
 from cadless.pipeline import MESHES_MOST_BYTES, Pipeline, is_candidate_dir
 from cadless.rag import retrieve_grounding
@@ -547,6 +550,81 @@ def _built_in(staging: Path, thumbnail: object) -> Path | None:
     return found
 
 
+class _TurnNodes:
+    """The node tools' way to a chat turn's project: its current tree, and a finished tree written.
+
+    Each call runs on the turn's loop through its ``bridge``, as a persisted
+    version does, and a written tree is recorded as the turn's latest version.
+    """
+
+    def __init__(
+        self, bridge, store: ScopedStore, project_id: int, prompt: str, *, built_as_assembly: bool
+    ) -> None:
+        self._bridge = bridge
+        self._store = store
+        self._project_id = project_id
+        self._prompt = prompt
+        self._assembly = built_as_assembly
+
+    def read(self):
+        return self._bridge(self._current_tree())
+
+    async def _current_tree(self):
+        """The current version's tree, where it records one built in mm; else ``None``.
+
+        A tree built at another scale holds solids in its script's unit, and the
+        node tools build in millimetres, so such a project is outlined afresh.
+        """
+        project = await self._store.get_project(self._project_id)
+        if project is None or project.current_version_id is None:
+            return None
+        try:
+            _version, tree = await node_edits.read_tree(self._store, project.current_version_id)
+        except (NodeNotFound, NodeConflict):
+            return None
+        version = await self._store.get_version(project.current_version_id)
+        if version is None or await built_scale(self._store, project, version) != 1.0:
+            return None
+        return tree
+
+    def write(self, tree):
+        held: dict = {}
+        try:
+            version_id = self._bridge(self._written(tree, held), keeps_version=True)
+        except (NodeNotFound, NodeRefused, NodeConflict, ClosureRefused, BuildFailed) as refused:
+            return {"ok": False, "error": str(refused)}, None
+        changed = held.get("changed")
+        if version_id is None or changed is None:
+            return {"ok": False, "error": "the turn ended before the tree was written"}, None
+        return (
+            {
+                "ok": True,
+                "version_id": version_id,
+                "root_key": changed.version.root_key,
+                "assembly_findings": changed.assembly_findings,
+            },
+            changed.tree,
+        )
+
+    async def _written(self, tree, held: dict) -> int:
+        project = await self._store.get_project(self._project_id)
+        parent = (
+            None
+            if project is None or project.current_version_id is None
+            else await self._store.get_version(project.current_version_id)
+        )
+        changed = await node_edits.write_tree(
+            self._store,
+            self._project_id,
+            tree,
+            parent=parent,
+            prompt=self._prompt,
+            built_as_assembly=self._assembly,
+        )
+        held["changed"] = changed
+        return changed.version.id
+
+
 async def _persist_tool_version(
     store: ScopedStore,
     project_id: int,
@@ -830,6 +908,17 @@ async def chat(
             inherited_assembly=inherited_spec,
             on_codegen=lambda text: emit({"event": "codegen_delta", "text": text}),
             on_critique=_relay_critique,
+            nodes=(
+                _TurnNodes(
+                    bridge,
+                    store,
+                    project_id,
+                    body.message,
+                    built_as_assembly=bool(asked_spec is not None or current_is_assembly),
+                )
+                if settings.agent_node_tools
+                else None
+            ),
         )
         agent = Agent(provider=provider)
     except BaseException as exc:
@@ -910,32 +999,38 @@ async def chat(
                         if plan_total:
                             plan_cursor = min(plan_cursor + 1, plan_total)
                             plan_step = plan_cursor
-                        version_id = bridge(
-                            _persist_tool_version(
-                                store,
-                                project_id,
-                                body.message,
-                                ev.data,
-                                plan_step,
-                                parent_version_id=chain_parent,
-                                staging=staging,
-                                solid_tasks=solid_tasks,
-                                # An assembly when this turn built it as one --
-                                # asked for, with the switch on to give it the
-                                # spec -- or when it derives from a current model
-                                # that is one. A fresh generation starts a new
-                                # model and derives from nothing, unless it
-                                # regenerates the model the turn was editing. The
-                                # inherited half reads the current version's record
-                                # rather than the spec, because the kill-switch being
-                                # off must leave that memory alone rather than erase it.
-                                built_as_assembly=asked_spec is not None
-                                or (
-                                    (ev.data.get("tool") != GENERATE_MODEL or regenerates)
-                                    and inherits_assembly
+                        # A node tool wrote the tree it finished itself, as
+                        # this version, and an unfinished tree writes nothing.
+                        version_id = (
+                            ev.data.get("written_version_id")
+                            if ev.data.get("node_tool")
+                            else bridge(
+                                _persist_tool_version(
+                                    store,
+                                    project_id,
+                                    body.message,
+                                    ev.data,
+                                    plan_step,
+                                    parent_version_id=chain_parent,
+                                    staging=staging,
+                                    solid_tasks=solid_tasks,
+                                    # An assembly when this turn built it as one --
+                                    # asked for, with the switch on to give it the
+                                    # spec -- or when it derives from a current model
+                                    # that is one. A fresh generation starts a new
+                                    # model and derives from nothing, unless it
+                                    # regenerates the model the turn was editing. The
+                                    # inherited half reads the current version's record
+                                    # rather than the spec, because the kill-switch being
+                                    # off must leave that memory alone rather than erase it.
+                                    built_as_assembly=asked_spec is not None
+                                    or (
+                                        (ev.data.get("tool") != GENERATE_MODEL or regenerates)
+                                        and inherits_assembly
+                                    ),
                                 ),
-                            ),
-                            keeps_version=True,
+                                keeps_version=True,
+                            )
                         )
                         if version_id is not None:
                             chain_parent = version_id  # next tool chains onto this one

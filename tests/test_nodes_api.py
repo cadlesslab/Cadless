@@ -1,6 +1,7 @@
 """The nodes router: a version's tree read and changed by route, against the worker service."""
 
 import asyncio
+import json
 import sqlite3
 from dataclasses import replace
 
@@ -1042,3 +1043,191 @@ def test_a_leaf_that_names_a_font_not_shipped_is_refused_naming_it(hosted):
     assert added.status_code in (400, 422), added.text
     assert "'Arial'" in added.json()["detail"]
     assert _rows(store, "script_versions") == before
+
+
+# ---- the node tools in chat ---------------------------------------------------
+
+#: fixture-plate's three recipes: a plate, and a clamp of a jaw and a screw.
+_PLATE = "from build123d import *\n\nparams = {'w': 30.0}\n\nresult = Box(params['w'], 20, 4)\n"
+_JAW = (
+    "from build123d import Box, Pos\n\nparams = {'w': 4.0}\n\n"
+    "result = Pos(params['w'], 0, 0) * Box(params['w'], 2, 6)\n"
+)
+_WIDE_JAW = _JAW.replace("'w': 4.0", "'w': 40.0")
+_SCREW = (
+    "from build123d import Cylinder\n\nparams = {'r': 1.0}\n\nresult = Cylinder(params['r'], 8)\n"
+)
+
+_FIXTURE_PLATE = {
+    "members": [
+        {"name": "plate", "envelope": [30, 20, 4]},
+        {
+            "name": "clamp",
+            "at": [5, 2, 4],
+            "members": [
+                {"name": "jaw", "envelope": [4, 2, 6]},
+                {"name": "screw", "at": [3, 0, 0], "envelope": [2, 2, 8]},
+            ],
+        },
+    ]
+}
+
+
+class _LeafPipeline:
+    """Stands in for code generation: each brief's leaf gets its recipe and the sides it builds.
+
+    The recipes themselves are built for real when the tree is written.
+    """
+
+    def __init__(self, jaw: str = _JAW) -> None:
+        self.config = settings
+        self.asked: list[tuple[str, str | None]] = []
+        self._by_member = {
+            "the member plate": (_PLATE, {"w": 30.0}, (30.0, 20.0, 4.0)),
+            "the member clamp/jaw": (jaw, extract_params(jaw), (4.0, 2.0, 6.0)),
+            "the member clamp/screw": (_SCREW, {"r": 1.0}, (2.0, 2.0, 8.0)),
+        }
+        if jaw != _JAW:
+            self._by_member["the member clamp/jaw"] = (jaw, extract_params(jaw), (40.0, 2.0, 6.0))
+
+    def run(self, intent, export_dir=None, prior_code=None, **_kwargs):
+        from cadless.pipeline import GenerationResult
+
+        self.asked.append((intent, prior_code))
+        if prior_code is not None:
+            # An edit of one leaf: the jaw brought back within its envelope.
+            return GenerationResult(
+                ok=True, intent=intent, code=_JAW, parameters={"w": 4.0}, bbox=(4.0, 2.0, 6.0)
+            )
+        [(code, params, sides)] = [v for k, v in self._by_member.items() if k in intent]
+        return GenerationResult(ok=True, intent=intent, code=code, parameters=params, bbox=sides)
+
+
+def _node_turn(monkeypatch, pipeline, *turns):
+    from tests.chat_api_helpers import ScriptedProvider, _install, _text_turn, _tool_turn
+
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    scripted = [
+        _tool_turn(tool_use_id=f"tu-{i}", name=name, tool_input=tool_input)
+        for i, (name, tool_input) in enumerate(turns)
+    ]
+    provider = ScriptedProvider([*scripted, _text_turn("Done.")])
+    _install(monkeypatch, provider, pipeline)
+    return provider
+
+
+def _chat(client, pid, text):
+    from tests.chat_api_helpers import _events
+
+    with client.stream(
+        "POST", f"/projects/{pid}/chat", json={"message": text}, headers=A
+    ) as streamed:
+        assert streamed.status_code == 200
+        return _events("".join(streamed.iter_text()))
+
+
+_WRITE_ALL = {
+    "leaves": [
+        {"path": "plate", "brief": "a plate"},
+        {"path": "clamp/jaw", "brief": "a jaw"},
+        {"path": "clamp/screw", "brief": "a screw"},
+    ]
+}
+
+
+@measures
+def test_with_the_node_tools_a_turn_builds_fixture_plate_from_an_outline_and_three_leaves(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline()
+    _node_turn(
+        monkeypatch, pipeline, ("outline", {"tree": _FIXTURE_PLATE}), ("write_leaf", _WRITE_ALL)
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results] == [("outline", True), ("write_leaf", True)]
+    written = results[1]["version_id"]
+    assert written is not None and results[0]["version_id"] is None
+    # One generation per leaf, each its own reply, under the cap any generation has.
+    assert sorted(intent.split("the member ")[1].split(":")[0] for intent, _ in pipeline.asked) == [
+        "clamp/jaw",
+        "clamp/screw",
+        "plate",
+    ]
+    tree = client.get(f"/versions/{written}/nodes", headers=A).json()
+    assert client.get(f"/projects/{pid}", headers=A).json()["current_version_id"] == written
+    assert [m["name"] for m in tree["tree"]["members"]] == ["plate", "clamp"]
+    assert [m["name"] for m in tree["tree"]["members"][1]["members"]] == ["jaw", "screw"]
+    assert tree["root_key"] and all(_leaf_keys(tree["tree"]).values())
+
+
+@measures
+def test_a_leaf_that_misses_its_interface_is_reported_at_that_leaf_and_repaired_alone(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline(jaw=_WIDE_JAW)
+    provider = _node_turn(
+        monkeypatch,
+        pipeline,
+        ("outline", {"tree": _FIXTURE_PLATE}),
+        ("write_leaf", _WRITE_ALL),
+        ("edit_leaf", {"path": "clamp/jaw", "change": "keep it within its envelope"}),
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results] == [
+        ("outline", True),
+        ("write_leaf", False),
+        ("edit_leaf", True),
+    ]
+    assert results[1]["error"].startswith("clamp/jaw: misses its interface")
+    assert results[1]["version_id"] is None
+    # The model was told which leaf, and the repair rewrote that leaf alone.
+    told = json.loads(provider.calls[2]["messages"][-1].content[0].content)
+    assert told["leaves"]["plate"] == "written"
+    assert told["leaves"]["clamp/jaw"].startswith(
+        "misses its interface: built past its envelope: X 40"
+    )
+    assert pipeline.asked[-1][1] == _WIDE_JAW
+    assert results[2]["version_id"] is not None
+
+
+def test_a_tree_is_built_for_a_new_version_only_of_a_project_its_asker_may_write(
+    tmp_path, monkeypatch
+):
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        return (await plain.create_project("cart", owner="user-a")).id
+
+    pid = asyncio.run(seed())
+    built = []
+
+    async def recorded(*args, **kwargs):
+        built.append(args)
+        return "built"
+
+    monkeypatch.setattr(closure, "build_closure", recorded)
+
+    with pytest.raises(LookupError):
+        asyncio.run(
+            plain.build_project_tree(
+                pid, {}, "root", solids=None, export_dir=str(tmp_path), owner="user-b"
+            )
+        )
+    assert built == []
+    assert (
+        asyncio.run(
+            plain.build_project_tree(
+                pid, {}, "root", solids=None, export_dir=str(tmp_path), owner="user-a"
+            )
+        )
+        == "built"
+    )

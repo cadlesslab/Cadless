@@ -198,7 +198,7 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    A client that goes away stops reading, and the turn still settles. Stop
    (`POST /projects/{id}/chat/stop`) ends it at its next boundary as `stopped`.
    A turn the server's going away ends is settled `interrupted`, by the
-   shutdown drain or by the next start (see `docs/pipeline.md`).
+   shutdown drain or by the next start (see `docs/pipeline.md`). With `CADLESS_AGENT_NODE_TOOLS` on, a turn writes a nested project one leaf or placement at a time (`cadless/node_turn.py`: an outline checked on envelopes, one generation per leaf), written as a version through `node_edits.write_tree`.
 2. The engine assembles the prompt and asks the selected provider for build123d
    source through the provider-neutral interface. An attached image travels with
    that prompt to every code-generating call of the turn: the fresh run, a

@@ -141,20 +141,71 @@ async def change(
     made = edit(tree)
     if not unchanged and same_tree(made, tree):
         raise NodeRefused("the change leaves the tree as it is, so nothing was written")
+    return await write_tree(
+        store,
+        version.project_id,
+        made,
+        parent=version,
+        was=tree,
+        prompt=version.prompt,
+        built_as_assembly=version.built_as_assembly,
+        unchanged=unchanged,
+    )
+
+
+async def write_tree(
+    store: ScopedStore,
+    project_id: int,
+    made: Node,
+    *,
+    parent: ScriptVersion | None,
+    prompt: str,
+    built_as_assembly: bool,
+    was: Node | None = None,
+    unchanged: bool = False,
+) -> Changed:
+    """Build ``made`` as a closure in mm and write it as a new version of ``project_id``.
+
+    ``parent`` is the version it changes, ``was`` that version's tree, or both
+    ``None`` for a tree written afresh, as a chat turn's node tools write one.
+    Each leaf the store holds is read, not built; the build is held to the
+    assembly check where ``built_as_assembly`` asks for it; the tree is re-keyed
+    above its leaves and recorded with the version. A tree left as ``was`` keeps
+    the parent's script, params and mark; any other's script is the parent's
+    (marked, or a lone leaf's with its params written in) or, with no parent,
+    none, marked so it is changed only by node edits. Made current, except
+    where ``unchanged`` and the parent was not current.
+
+    Raises :class:`NodeNotFound` where this owner may not write the parent or
+    the project, :class:`ClosureRefused` where the tree cannot be built as it
+    stands, :class:`BuildFailed` where it was built and failed, the assembly
+    check refused it, or no worker could build it, and :class:`NodeConflict`
+    where the version could not be written; each before anything is written.
+    """
+    project = await store.get_project(project_id)
     sent = to_closure(made)
-    spec = await assembly_spec_for(version.built_as_assembly)
+    spec = await assembly_spec_for(built_as_assembly)
     with made_run(store.artifacts_dir) as staging:
         try:
-            res = await store.build_version_tree(
-                version_id,
-                sent.items,
-                sent.root,
-                solids=SolidStore.for_settings(),
-                export_dir=str(staging),
-            )
+            if parent is not None:
+                res = await store.build_version_tree(
+                    parent.id,
+                    sent.items,
+                    sent.root,
+                    solids=SolidStore.for_settings(),
+                    export_dir=str(staging),
+                )
+            else:
+                res = await store.build_project_tree(
+                    project_id,
+                    sent.items,
+                    sent.root,
+                    solids=SolidStore.for_settings(),
+                    export_dir=str(staging),
+                )
         except LookupError:
             # Readable but not writable: nothing was keyed or built for it.
-            raise NodeNotFound("version not found") from None
+            raise NodeNotFound("version not found" if parent else "project not found") from None
         except ClosureRefused as refused:
             raise ClosureRefused(sent.told(str(refused))) from None
         if not res.ok:
@@ -176,22 +227,24 @@ async def change(
         keyed = rekeyed(
             made, {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
         )
-        if same_tree(made, tree):
-            code, parameters, from_tree = version.code, version.parameters, version.from_tree
+        if parent is None:
+            code, parameters, from_tree = None, {}, True
+        elif was is not None and same_tree(made, was):
+            code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
-            code, parameters, from_tree = _script_of(version, made)
+            code, parameters, from_tree = _script_of(parent, made)
         try:
             written = await store.add_version(
-                version.project_id,
-                version.prompt,
+                project_id,
+                prompt,
                 code,
                 True,
                 None,
                 res.volume,
                 res.bbox,
                 parameters=parameters,
-                parent_version_id=version.id,
-                built_as_assembly=version.built_as_assembly,
+                parent_version_id=None if parent is None else parent.id,
+                built_as_assembly=built_as_assembly,
                 parts=_listed(res.parts, made),
                 # A closure builds in millimetres, as every leaf is keyed in them.
                 export_scale=1.0,
@@ -201,8 +254,12 @@ async def change(
         except LookupError as gone:
             raise NodeConflict(f"nothing was written: {gone}") from None
         await artifact_io.copy_and_register(store, written.id, staging)
-    if not unchanged or (project is not None and project.current_version_id == version.id):
-        await store.set_current_version(version.project_id, written.id)
+    if (
+        not unchanged
+        or parent is None
+        or (project is not None and project.current_version_id == parent.id)
+    ):
+        await store.set_current_version(project_id, written.id)
     await store.merge_version_meshes(written.id, SolidStore.for_settings())
     return Changed(
         await store.get_version(written.id) or written,

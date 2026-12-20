@@ -443,6 +443,11 @@ class Settings(BaseSettings):
 
     # Conversational agent loop — hard caps that bound one user turn so
     # a misbehaving model can never run the tool loop unboundedly.
+    # The node tools: the model writes a nested project one leaf or placement at a
+    # time (outline, write_leaf, edit_leaf, place, ...), so no single reply carries
+    # the whole assembly. Off until they have been tried on real turns; off, chat
+    # offers exactly the tools, prompt and context it does without them.
+    agent_node_tools: bool = False
     agent_max_tool_iters: int = 6  # max tool round-trips per user turn
     agent_token_budget: int = 200_000  # cumulative tokens/turn before forced stop
     agent_time_budget_secs: float = 120.0  # wall-clock/turn before forced stop

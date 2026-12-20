@@ -287,6 +287,18 @@ def reparametrized(root: Node, path: str, params: Mapping[str, object]) -> Node:
     return _changed(root, at, lambda node: replace(node, params={**leaf.params, **params}))
 
 
+def rewritten(root: Node, path: str, recipe: str, params: Mapping[str, object]) -> Node:
+    """``root`` with the leaf ``path`` names built from ``recipe`` with ``params``.
+
+    Its types are read from the recipe's literal, as a new leaf's are. Raises
+    :class:`NodeConflict` where the node is made of members.
+    """
+    at = locate(root, path)
+    if not isinstance(node_at(root, at), LeafNode):
+        raise NodeConflict("only a leaf has a recipe: this node is made of members")
+    return _changed(root, at, lambda node: LeafNode(None, recipe, dict(params)))
+
+
 #: The members a seam makes of a leaf, in the order ``split_and_join`` returns its halves.
 HALVES = ("behind", "ahead")
 

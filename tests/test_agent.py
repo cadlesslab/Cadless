@@ -2454,3 +2454,60 @@ def test_the_stored_motion_is_read_at_the_first_parameter_edit_and_only_then(mon
         user_text="make it 20", context=ctx
     )
     assert (reads, handed) == ([1], [b'{"order": [1, 0]}'])
+
+
+# --- the node tools, behind their flag ---------------------------------------
+
+_NODE_TOOL_NAMES = {
+    "outline",
+    "write_leaf",
+    "edit_leaf",
+    "place",
+    "add_member",
+    "remove_member",
+    "set_step",
+    "split_member",
+}
+
+
+def _offered(monkeypatch, on: bool):
+    monkeypatch.setattr(settings, "agent_node_tools", on)
+    provider = ScriptedProvider(
+        [
+            _tool_turn(tool_use_id="tu-1", name="outline", tool_input={"tree": {"members": []}}),
+            _text_turn("Done."),
+        ]
+    )
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="make a fixture plate", context=_context()
+    )
+    return provider.calls[0], result
+
+
+def test_with_the_node_tools_off_a_turn_is_offered_and_told_what_it_always_was(monkeypatch):
+    off, result = _offered(monkeypatch, False)
+    on, _ = _offered(monkeypatch, True)
+
+    assert {t.name for t in off["tools"]} == {t.name for t in build_tools()}
+    assert not _NODE_TOOL_NAMES & {t.name for t in off["tools"]}
+    assert (
+        "path"
+        not in next(t for t in off["tools"] if t.name == "set_parameters").input_schema[
+            "properties"
+        ]
+    )
+    assert on["system"].startswith(off["system"]) and len(on["system"]) > len(off["system"])
+    # Called anyway, a node tool is a tool the turn does not have.
+    [refused] = [b for b in result.blocks if b.kind == "tool_result"]
+    assert refused.is_error and "Unknown tool" in refused.content
+
+
+def test_with_the_node_tools_on_they_are_offered_beside_today_s(monkeypatch):
+    on, _ = _offered(monkeypatch, True)
+
+    names = {t.name for t in on["tools"]}
+    assert names == {t.name for t in build_tools()} | _NODE_TOOL_NAMES
+    assert (
+        "path"
+        in next(t for t in on["tools"] if t.name == "set_parameters").input_schema["properties"]
+    )
