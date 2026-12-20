@@ -1180,14 +1180,15 @@ if __name__ == "__main__":
     _result_stream = _keep_stdout_for_the_result()
     if not _hold_apart():
         sys.exit(1)
-    if started_otherwise():
-        _emit({"ok": False, "error": "the build was started otherwise than its launch starts it"})
-        sys.exit(1)
     unsettled = interpreter_unsettled()
     if unsettled:
         # Before anything is read or run: under these, the same script under the
         # same key could build another solid.
         _emit({"ok": False, "error": f"the build was started with {', '.join(unsettled)}"})
+        sys.exit(1)
+    if started_otherwise():
+        # After the settings, whose refusal says more where an option was added.
+        _emit({"ok": False, "error": "the build was started otherwise than its launch starts it"})
         sys.exit(1)
     if os.environ.get(RUNTIME) is None:
         # Started otherwise than the launch starts a child: nothing says which
