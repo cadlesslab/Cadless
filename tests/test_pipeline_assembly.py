@@ -1283,20 +1283,28 @@ def test_a_part_too_big_for_the_bed_passes_when_the_turn_did_not_ask():
 
 
 class _RecordingCritic:
-    """Agrees with everything, and keeps whatever it was asked to look at."""
+    """Agrees with everything, and keeps what each mesh it was shown held, read
+    while it looks: a subject derived for the review is gone once it is over."""
 
     def __init__(self):
         self.subjects: list = []
 
     def critique(self, intent, mesh_path):
-        self.subjects.append(mesh_path)
+        paths = [mesh_path] if isinstance(mesh_path, str) else list(mesh_path)
+        self.subjects.append([_mesh(path) for path in paths])
         return Critique(True, "")
 
 
-def _names_shown(subject) -> list[str]:
-    """The filenames one critique was given, however many it was handed."""
-    paths = [subject] if isinstance(subject, str) else list(subject)
-    return sorted(Path(p).name for p in paths)
+def _mesh(path) -> list:
+    """A mesh file's corners, rounded and in a stable order, to compare two by."""
+    from cadless.catalog.thumbnail import load_mesh
+
+    return sorted(map(tuple, load_mesh(Path(path)).reshape(-1, 3).round(3).tolist()))
+
+
+def _part_meshes(directory) -> list:
+    """The build's own part files, in part order, as :func:`_mesh` reads them."""
+    return [_mesh(path) for path in sorted(Path(directory).glob("model_p*.stl"))]
 
 
 @pytest.mark.build123d
@@ -1315,11 +1323,11 @@ def test_the_reviewer_is_shown_the_whole_assembly_rather_than_one_part(tmp_path)
     ).run("a two-part bracket", export_dir=str(tmp_path), assembly=SPEC)
 
     assert result.ok, result.error
-    written = sorted(p.name for p in tmp_path.glob("model_p*.stl"))
-    assert written == ["model_p0.stl", "model_p1.stl"], written
+    written = _part_meshes(tmp_path)
+    assert len(written) == 2
     assert critic.subjects, "the reviewer never ran"
-    assert _names_shown(critic.subjects[0]) == written, (
-        f"shown {_names_shown(critic.subjects[0])} of a {len(written)}-part build"
+    assert critic.subjects[0] == written, (
+        f"shown {len(critic.subjects[0])} meshes of a {len(written)}-part build"
     )
 
 
@@ -1340,7 +1348,7 @@ def test_a_multi_solid_build_is_reviewed_whole_with_the_option_off_too(tmp_path)
 
     assert result.ok, result.error
     assert critic.subjects, "the reviewer never ran"
-    assert _names_shown(critic.subjects[0]) == ["model_p0.stl", "model_p1.stl"]
+    assert len(critic.subjects[0]) == 2 and critic.subjects[0] == _part_meshes(tmp_path)
 
 
 def test_a_build_with_nothing_to_widen_to_hands_back_the_one_file(tmp_path):
@@ -1352,12 +1360,14 @@ def test_a_build_with_nothing_to_widen_to_hands_back_the_one_file(tmp_path):
     """
     single = tmp_path / "model.stl"
     single.write_bytes(b"x")
-    assert critique_subject(str(single)) == str(single)
+    with critique_subject(str(single)) as shown:
+        assert shown == str(single)
 
     bare = tmp_path / "nowhere"
     bare.mkdir()
     missing = bare / "model_p0.stl"
-    assert critique_subject(str(missing)) == str(missing)
+    with critique_subject(str(missing)) as shown:
+        assert shown == str(missing)
 
 
 # --- the parts by the names their build gave them ---------------------------

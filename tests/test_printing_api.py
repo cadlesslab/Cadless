@@ -21,6 +21,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -2080,3 +2081,244 @@ def test_a_slice_behind_an_ordinary_one_after_a_print_of_plates_is_not_turned_aw
         await held
 
     asyncio.run(asyncio.wait_for(scenario(), 5.0))
+
+
+# --------------------------------------------------------------------------- #
+# A version kept in solids prints from the meshes it keeps
+# --------------------------------------------------------------------------- #
+
+_PEGGED = (
+    "from build123d import *\n"
+    "peg = Box(6, 4, 10)\n"
+    "peg.label = 'peg'\n"
+    "base = Box(30, 20, 4)\n"
+    "base.label = 'base'\n"
+    "result = Compound(children=[base, Pos(8, 0, 7) * Rot(0, 0, 90) * peg,"
+    " Pos(-8, 0, 7) * Rot(0, 0, 30) * peg])\n"
+)
+
+
+def _built(store, tmp_path, code: str, *, kept: bool) -> int:
+    """A version of ``code`` as a build files it. Kept in solids, its part files are
+    taken off the disk, so what prints can only be its solids; otherwise its parts
+    say nothing of solids, as a version built before they were kept."""
+    from backend.artifact_io import copy_and_register
+    from cadless.worker import run_code
+
+    staging = tmp_path / ("kept" if kept else "world")
+    res = run_code(code, export_dir=str(staging))
+    assert res.ok, res.error
+    parts = [
+        p if kept else {k: p[k] for k in ("index", "name", "path", "color")} for p in res.parts
+    ]
+
+    async def go():
+        project = await store.create_project("P")
+        version = await store.add_version(
+            project.id, "x", code, ok=True, bbox=res.bbox, parts=parts
+        )
+        await copy_and_register(store, version.id, staging)
+        if kept:
+            for artifact in await store.list_artifacts(version.id):
+                if artifact.kind == "stl":
+                    os.remove(artifact.path)
+        return version.id
+
+    return asyncio.run(go())
+
+
+def _plate_meshes(plate: str) -> list[list[tuple]]:
+    """Each object's corners as the plate holds them, in a stable order."""
+    with zipfile.ZipFile(plate) as archive:
+        root = ElementTree.fromstring(archive.read("3D/3dmodel.model"))
+    objects = [o for o in root.iter() if o.tag.endswith("}object")]
+    return [
+        sorted(
+            tuple(round(float(v.get(axis)), 3) for axis in "xyz")
+            for v in o.iter()
+            if v.tag.endswith("}vertex")
+        )
+        for o in objects
+    ]
+
+
+def _sliced(client, version_id: int, monkeypatch, read) -> list:
+    seen = []
+
+    def run(mesh_path, out_path, **kwargs):
+        seen.append(read(mesh_path))
+        Path(out_path).write_bytes(b"; job\nG28\n")
+        return slicing.SliceOutcome(True, "", gcode_path=out_path)
+
+    monkeypatch.setattr(slicing, "slice_mesh", run)
+    response = client.post(f"/printing/versions/{version_id}/slice")
+    assert response.status_code == 200 and response.json()["ok"] is True, response.json()
+    return seen
+
+
+def _corners(mesh_path: str) -> np.ndarray:
+    from cadless.catalog.thumbnail import load_mesh
+
+    corners = np.round(load_mesh(Path(mesh_path)).reshape(-1, 3), 3)
+    return corners[np.lexsort(corners.T[::-1])]
+
+
+@pytest.mark.build123d
+def test_a_model_in_parts_kept_in_solids_prints_the_plate_its_part_files_did(
+    client, store, tmp_path, monkeypatch
+):
+    world = _built(store, tmp_path, _PEGGED, kept=False)
+    kept = _built(store, tmp_path, _PEGGED, kept=True)
+
+    [before] = _sliced(client, world, monkeypatch, _plate_meshes)
+    [after] = _sliced(client, kept, monkeypatch, _plate_meshes)
+
+    assert len(after) == 3
+    assert after == before
+
+
+def _one_part_kept(store, tmp_path) -> tuple[int, Path]:
+    """A version of one part kept in solids: the second part of a build of several,
+    placing its own solid, and the part file it would have been printed from."""
+    from cadless.worker import run_code
+
+    staging = tmp_path / "one"
+    res = run_code(_PEGGED, export_dir=str(staging))
+    assert res.ok, res.error
+    part = dict(res.parts[1], index=0, solid=0)
+
+    async def go():
+        project = await store.create_project("P")
+        version = await store.add_version(
+            project.id, "x", _PEGGED, ok=True, bbox=res.bbox, parts=[part]
+        )
+        await store.add_artifact(version.id, "solid_glb", str(staging / "solid_1.glb"))
+        return version.id
+
+    return asyncio.run(go()), staging / "model_p1.stl"
+
+
+@pytest.mark.build123d
+def test_a_model_in_one_part_kept_in_solids_prints_the_mesh_its_part_file_held(
+    client, store, tmp_path, monkeypatch
+):
+    kept, part_file = _one_part_kept(store, tmp_path)
+
+    [after] = _sliced(client, kept, monkeypatch, _corners)
+
+    np.testing.assert_allclose(after, _corners(str(part_file)), atol=1e-3)
+
+
+@pytest.mark.build123d
+def test_a_model_in_one_part_kept_in_solids_is_held_to_the_triangles_a_plate_takes(
+    client, store, tmp_path, monkeypatch
+):
+    from cadless import print_plate
+
+    kept, _ = _one_part_kept(store, tmp_path)
+    # One short of the peg box's twelve.
+    monkeypatch.setattr(print_plate, "MOST_TRIANGLES", 11)
+    monkeypatch.setattr(slicing, "slice_mesh", lambda *a, **k: pytest.fail("sliced"))
+
+    response = client.post(f"/printing/versions/{kept}/slice")
+
+    assert response.json()["ok"] is False
+    assert "12 triangles together; one plate takes at most 11" in response.json()["detail"]
+
+
+def _kept_with_part_files(store, tmp_path) -> int:
+    """A version of ``_PEGGED`` kept in solids that still keeps every part file."""
+    from backend.artifact_io import copy_and_register
+    from cadless.worker import run_code
+
+    staging = tmp_path / "both"
+    res = run_code(_PEGGED, export_dir=str(staging))
+    assert res.ok, res.error
+
+    async def go():
+        project = await store.create_project("P")
+        version = await store.add_version(
+            project.id, "x", _PEGGED, ok=True, bbox=res.bbox, parts=res.parts
+        )
+        await copy_and_register(store, version.id, staging)
+        return version.id
+
+    return asyncio.run(go())
+
+
+@pytest.mark.build123d
+def test_solids_that_cannot_be_derived_print_from_the_part_files_still_kept(
+    client, store, tmp_path, monkeypatch
+):
+    from cadless import exporters
+
+    world = _built(store, tmp_path, _PEGGED, kept=False)
+    kept = _kept_with_part_files(store, tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise ValueError("not derived")
+
+    monkeypatch.setattr(exporters, "derive_each", refuse)
+
+    assert _sliced(client, kept, monkeypatch, _plate_meshes) == _sliced(
+        client, world, monkeypatch, _plate_meshes
+    )
+
+
+@pytest.mark.build123d
+def test_solids_that_cannot_be_derived_with_no_part_files_say_so(
+    client, store, tmp_path, monkeypatch
+):
+    kept = _built(store, tmp_path, _PEGGED, kept=True)
+    solid = next(a.path for a in asyncio.run(store.list_artifacts(kept)) if a.kind == "solid_glb")
+    Path(solid).write_bytes(b"glTF but no mesh at all")
+    monkeypatch.setattr(slicing, "slice_mesh", lambda *a, **k: pytest.fail("sliced"))
+
+    response = client.post(f"/printing/versions/{kept}/slice")
+
+    assert response.json()["ok"] is False
+    assert "could not be derived from the solids" in response.json()["detail"]
+
+
+@pytest.mark.build123d
+def test_a_model_kept_in_solids_with_a_solid_gone_prints_from_its_part_files(
+    client, store, tmp_path, monkeypatch
+):
+    from backend.artifact_io import copy_and_register
+    from cadless.worker import run_code
+
+    staging = tmp_path / "gone"
+    res = run_code(_PEGGED, export_dir=str(staging))
+    world = _built(store, tmp_path, _PEGGED, kept=False)
+
+    async def go():
+        project = await store.create_project("P")
+        version = await store.add_version(
+            project.id, "x", _PEGGED, ok=True, bbox=res.bbox, parts=res.parts
+        )
+        await copy_and_register(store, version.id, staging)
+        solids = [a for a in await store.list_artifacts(version.id) if a.kind == "solid_glb"]
+        os.remove(solids[1].path)
+        return version.id
+
+    kept = asyncio.run(go())
+
+    assert _sliced(client, kept, monkeypatch, _plate_meshes) == _sliced(
+        client, world, monkeypatch, _plate_meshes
+    )
+
+
+@pytest.mark.build123d
+def test_a_job_sliced_from_kept_solids_is_dated_against_them_and_sent_from_beside_them(
+    client, store, tmp_path, monkeypatch
+):
+    kept = _built(store, tmp_path, _PEGGED, kept=True)
+    _sliced(client, kept, monkeypatch, _plate_meshes)
+
+    assert client.get(f"/printing/versions/{kept}/gcode").status_code == 200
+    solid = next(a.path for a in asyncio.run(store.list_artifacts(kept)) if a.kind == "solid_glb")
+    later = os.path.getmtime(Path(solid).parent / printing_routes.GCODE_NAME) + 10
+    os.utime(solid, (later, later))
+
+    stale = client.get(f"/printing/versions/{kept}/gcode")
+    assert stale.status_code == 409 and "changed since it was sliced" in stale.json()["detail"]

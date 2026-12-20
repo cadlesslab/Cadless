@@ -767,6 +767,10 @@ def export_obj(
     part ``prepare`` meshed is written from the mesh it carries, unless a
     tolerance is asked, which is cut on a copy (``_to_cut_anew``).
     """
+    import numpy as np
+
+    from cadless.mesh_files import write_obj
+
     if tolerance is None and _carries_its_mesh(result):
         points, triangles = _mesh_of(result)
     else:
@@ -776,14 +780,172 @@ def export_obj(
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{name}.obj")
-    with open(path, "w") as fh:
-        fh.write(f"# Cadless export: {name}\n")
-        for x, y, z in points:
-            fh.write(f"v {x:.6g} {y:.6g} {z:.6g}\n")
-        for tri in triangles:
-            a, b, c = tri  # 0-based -> OBJ is 1-based
-            fh.write(f"f {a + 1} {b + 1} {c + 1}\n")
+    write_obj(
+        path,
+        np.asarray(points, dtype=np.float64).reshape(-1, 3),
+        np.asarray(triangles, dtype=np.int64).reshape(-1, 3),
+        name,
+    )
     return path
+
+
+#: The kinds written on request from the meshes a build kept of its solids, by
+#: :func:`derive`. Not kept with a version: each is written when it is asked for.
+DERIVED_KINDS = ("stl", "obj", "3mf")
+
+
+def _placed_meshes(
+    keys: Sequence[int],
+    solids: Sequence[str | os.PathLike],
+    parts: Sequence[dict],
+    most_triangles: int,
+) -> list[tuple[str, Any, Any]]:
+    """``(name, points, triangles)`` of each part ``keys`` names, placed as the build
+    placed it.
+
+    Each solid's GLB is read once however many parts place it, no larger than
+    a build's file may be. Every part's triangles are counted from the files'
+    JSON first, each use of a solid again, and past ``most_triangles`` nothing
+    of any binary is decoded.
+    """
+    from cadless import mesh_files
+    from cadless.artifact_kinds import placements
+
+    placed = placements(list(parts))
+    if placed is None:
+        raise ValueError("the parts say nothing of the solids they place")
+    for key in keys:
+        if not 0 <= key < len(placed):
+            raise ValueError(f"part {key} is not one of the {len(placed)} parts")
+        solid = placed[key][0]
+        if not 0 <= solid < len(solids):
+            raise ValueError(f"part {key} places solid {solid}, which is not kept")
+    used = sorted({placed[key][0] for key in keys})
+    files = {
+        solid: mesh_files.glb_bytes(solids[solid], settings.worker_file_max_bytes) for solid in used
+    }
+    counted = {
+        solid: mesh_files.drawn_counts(data, most_triangles=most_triangles)
+        for solid, data in files.items()
+    }
+    held = sum(counted[placed[key][0]][0] for key in keys)
+    if held > most_triangles:
+        raise mesh_files.MeshTooLarge(held, most_triangles)
+    # Every placement is a copy of its solid's points: counted over all of them,
+    # as they will be built, before any file's binary is decoded.
+    most_points = mesh_files.POINTS_A_TRIANGLE * most_triangles
+    points_held = sum(counted[placed[key][0]][1] for key in keys)
+    if points_held > most_points:
+        raise mesh_files.MeshTooLarge(points_held, most_points, "points")
+    read = {
+        solid: _corners_alone(*mesh_files.glb_mesh(data, most_triangles=most_triangles))
+        for solid, data in files.items()
+    }
+    meshes: list[tuple[str, Any, Any]] = []
+    for key in keys:
+        solid, location = placed[key]
+        points, triangles = read[solid]
+        name = parts[key].get("name")
+        meshes.append(
+            (
+                name if isinstance(name, str) else f"part{key}",
+                mesh_files.placed(points, location),
+                triangles,
+            )
+        )
+    return meshes
+
+
+def _corners_alone(points: Any, triangles: Any) -> tuple[Any, Any]:
+    """``points`` cut to those ``triangles`` name, and ``triangles`` renumbered to them,
+    so a placement copies no point a triangle does not use."""
+    import numpy as np
+
+    used, renumbered = np.unique(triangles, return_inverse=True)
+    return points[used], renumbered.reshape(-1, 3)
+
+
+def _write_derived(kind: str, path: str, meshes: list[tuple[str, Any, Any]], name: str) -> str:
+    import numpy as np
+
+    from cadless import mesh_files
+
+    if kind == "3mf":
+        mesh_files.write_3mf(path, meshes)
+        return path
+    offsets = np.cumsum([0, *(len(points) for _, points, _ in meshes[:-1])])
+    points = np.concatenate([points for _, points, _ in meshes])
+    triangles = np.concatenate([t + at for (_, _, t), at in zip(meshes, offsets, strict=True)])
+    if kind == "stl":
+        mesh_files.write_stl(path, points, triangles)
+    else:
+        mesh_files.write_obj(path, points, triangles, name)
+    return path
+
+
+def _derivable(kind: str) -> None:
+    if kind not in DERIVED_KINDS:
+        raise ValueError(f"{_echo(kind)} is not written on request ({', '.join(DERIVED_KINDS)})")
+
+
+def derive(
+    kind: str,
+    key: int | None,
+    solids: Sequence[str | os.PathLike],
+    parts: Sequence[dict],
+    out_dir: str,
+    name: str = "model",
+    *,
+    most_triangles: int,
+) -> str:
+    """Write part ``key`` of a build kept in solids, or the whole of it where ``key``
+    is ``None``, as ``<out_dir>/<name>.<kind>``; return its path.
+
+    ``kind`` is one of :data:`DERIVED_KINDS`; ``solids`` the build's kept GLBs in
+    the solids' order, as :func:`solid_files` lists them; ``parts`` its part
+    list, each part placing one of them where its ``location`` says. A part is
+    written where the build placed it, in millimetres, as its own part file was:
+    from the very mesh its solid's GLB keeps, read back once however many parts
+    place it, and moved. Nothing is meshed and no STEP is read, so the file
+    costs no kernel. A whole STL or OBJ holds every part in one mesh; a 3MF
+    holds each part as an object of its own, under the part's name.
+
+    Raises ``ValueError`` where ``kind`` is not derived, the parts carry no
+    placements, ``key`` names no part, or a part places a solid ``solids`` does
+    not hold; :class:`~cadless.mesh_files.MeshTooLarge` where the parts asked
+    for hold more than ``most_triangles``, or would copy more than three times
+    as many points, counted before any mesh is decoded or any file written; and :class:`~cadless.mesh_files.MeshUnread`
+    for a GLB it does not read. The bound has no default: every caller says how
+    much it will build, since a stored file's claims are a stranger's.
+    """
+    _derivable(kind)
+    keys = range(len(parts)) if key is None else [key]
+    meshes = _placed_meshes(keys, solids, parts, most_triangles)
+    os.makedirs(out_dir, exist_ok=True)
+    return _write_derived(kind, os.path.join(out_dir, f"{name}.{kind}"), meshes, name)
+
+
+def derive_each(
+    kind: str,
+    solids: Sequence[str | os.PathLike],
+    parts: Sequence[dict],
+    out_dir: str,
+    *,
+    most_triangles: int,
+) -> list[str]:
+    """Write every part as :func:`derive` writes one, a file apiece in part order,
+    ``part<n>.<kind>``; return their paths.
+
+    Every solid's GLB is read once for all of them, and ``most_triangles`` holds
+    across them all, checked before any file is written.
+    """
+    _derivable(kind)
+    meshes = _placed_meshes(range(len(parts)), solids, parts, most_triangles)
+    os.makedirs(out_dir, exist_ok=True)
+    return [
+        _write_derived(kind, os.path.join(out_dir, f"part{n}.{kind}"), [mesh], f"part{n}")
+        for n, mesh in enumerate(meshes)
+    ]
 
 
 # Registry of all artifact exporters, keyed by artifact ``kind``. The worker

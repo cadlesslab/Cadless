@@ -99,6 +99,29 @@ def earlier_solid_file(name: str) -> bool:
     )
 
 
+def placements(parts: list | None) -> list[tuple[int, list[float]]] | None:
+    """Which solid each of ``parts`` places and where, or ``None`` where they do not say.
+
+    The mark of a version kept in solids: every part carries the ``solid`` it
+    places, by the number its files are kept under, and the ``location`` it
+    places it at, twelve numbers in millimetres in the build's frame. A version
+    built before solids were kept carries neither, and its readers keep to its
+    world-frame part files; so does one whose list is missing or empty, or
+    where any part lacks either, since a part with no placement could only be
+    drawn at a guess.
+    """
+    if not parts:
+        return None
+    found: list[tuple[int, list[float]]] = []
+    for part in parts:
+        solid = part.get("solid") if isinstance(part, dict) else None
+        location = part.get("location") if isinstance(part, dict) else None
+        if type(solid) is not int or not isinstance(location, list) or len(location) != 12:
+            return None
+        found.append((solid, [float(value) for value in location]))
+    return found
+
+
 def _number(name: str, prefix: str, suffix: str = _LEAF_SUFFIX) -> int | None:
     # ``n`` of ``<prefix><n><suffix>``, spelled as the writer spells it: plain
     # ASCII digits with no leading zero, since another spelling of the same

@@ -44,6 +44,11 @@ export interface PartRef {
   name: string;
   path: string[];
   color: [number, number, number, number] | null;
+  /** Of a version kept in solids: the number of the `solid_glb` file this part
+   * places, and where, as twelve numbers — three rows of a turn and a move, in
+   * millimetres with Z up. Absent on a version built before solids were kept. */
+  solid?: number;
+  location?: number[];
 }
 
 export interface Version {
@@ -1167,7 +1172,7 @@ export const guideFrameUrl = (versionId: number, frame: number) =>
   `${BASE}/versions/${versionId}/artifacts/guide/${frame}`;
 
 /** What the viewport draws a version from. */
-export type DrawnKind = "glb" | "assembly_glb" | "assembly";
+export type DrawnKind = "glb" | "assembly_glb" | "assembly" | "solid_glb";
 
 const drawnPath = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind, part?: number) =>
   `/versions/${version.id}/${version.unverified ? "preview" : "artifacts"}/${kind}` +

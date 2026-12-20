@@ -12,6 +12,7 @@
  * a Canvas. */
 import { drawnUrl, hasWholeAssembly, type Version } from "../api";
 import { partsOf } from "../panels/exportFormats";
+import { keptInSolids, placementInGltf } from "./placement";
 import type { Preview } from "./viewportStore";
 
 const NOTHING_OPEN = "Generate a part to see it here.";
@@ -48,6 +49,11 @@ export interface ViewerSubject {
    * it gives no name — what a whole-assembly file's parts are checked against,
    * because a file whose parts are in another order is not this model. */
   names: (string | null)[];
+  /** Where each of `urls` is drawn, as a column-major 4x4 matrix in glTF's
+   * frame, or null for one drawn where its file puts it. Set for a version kept
+   * in solids drawn part by part: each url is then the solid a part places, at
+   * the solid's own origin, and the same url can appear for several parts. */
+  placements: (number[] | null)[];
 }
 
 /** What to draw, whether to keep a picture of it, and what to say instead.
@@ -78,6 +84,7 @@ export function viewerSubject(
         emptyReason: preview.note ?? PREVIEW_HAS_NO_MESH,
         parts: [],
         names: [],
+        placements: [],
       };
     }
     if (failed) {
@@ -89,6 +96,7 @@ export function viewerSubject(
         emptyReason: PREVIEW_UNREADABLE,
         parts: [],
         names: [],
+        placements: [],
       };
     }
     return {
@@ -99,10 +107,13 @@ export function viewerSubject(
       emptyReason: null,
       parts: [],
       names: [],
+      placements: [],
     };
   }
 
-  const hasModel = version?.ok === true && version.artifacts.some((a) => a.kind === "glb");
+  const hasModel =
+    version?.ok === true &&
+    (version.artifacts.some((a) => a.kind === "glb") || keptInSolids(version) !== null);
   if (hasModel && !failed) {
     return {
       ...modelUrls(version, wholeRefused),
@@ -126,6 +137,7 @@ export function viewerSubject(
     emptyReason,
     parts: [],
     names: [],
+    placements: [],
   };
 }
 
@@ -137,18 +149,35 @@ export function viewerSubject(
  * build gave the parts, which the part files do not. A version written before
  * there was such a file, or one whose file would not do, is asked for part by
  * part, so each piece is still drawn as itself rather than one of them standing
- * in for the rest. The ordinals travel with the addresses because whoever moves
- * a part by its ordinal needs to know which part that is, not where it fell in
- * a list. */
+ * in for the rest: from the solid each part places, put where the part is,
+ * where the version is kept in solids, and otherwise from each part's own
+ * file. The ordinals travel with the addresses because whoever moves a part by
+ * its ordinal needs to know which part that is, not where it fell in a list. */
 function modelUrls(
   version: Version,
   wholeRefused: boolean,
-): { urls: string[]; parts: number[]; names: (string | null)[]; fromAssemblyFile: boolean } {
-  const parts = partsOf(version, "glb");
-  if (parts.length < MIN_DRAWN_PARTS) {
-    return { urls: [drawnUrl(version, "glb")], parts: [], names: [], fromAssemblyFile: false };
+): Pick<ViewerSubject, "urls" | "parts" | "names" | "fromAssemblyFile" | "placements"> {
+  const kept = keptInSolids(version);
+  const files = partsOf(version, "glb");
+  const ordinals = kept ? kept.map((p) => p.index) : files.map((a) => a.part);
+  if (ordinals.length < MIN_DRAWN_PARTS) {
+    if (files.length === 0 && kept) {
+      return {
+        urls: kept.map((p) => drawnUrl(version, "solid_glb", p.solid)),
+        parts: [],
+        names: [],
+        fromAssemblyFile: false,
+        placements: kept.map((p) => placementInGltf(p.location)),
+      };
+    }
+    return {
+      urls: [drawnUrl(version, "glb")],
+      parts: [],
+      names: [],
+      fromAssemblyFile: false,
+      placements: [],
+    };
   }
-  const ordinals = parts.map((a) => a.part);
   const names = ordinals.map(
     (part) => version.parts?.find((p) => p.index === part)?.name ?? null,
   );
@@ -158,13 +187,24 @@ function modelUrls(
       parts: ordinals,
       names,
       fromAssemblyFile: true,
+      placements: [],
+    };
+  }
+  if (kept) {
+    return {
+      urls: kept.map((p) => drawnUrl(version, "solid_glb", p.solid)),
+      parts: ordinals,
+      names,
+      fromAssemblyFile: false,
+      placements: kept.map((p) => placementInGltf(p.location)),
     };
   }
   return {
-    urls: parts.map((a) => drawnUrl(version, "glb", a.part)),
+    urls: files.map((a) => drawnUrl(version, "glb", a.part)),
     parts: ordinals,
     names,
     fromAssemblyFile: false,
+    placements: [],
   };
 }
 

@@ -83,6 +83,30 @@ class MergeTooLarge(ValueError):
     """A merge would be past what it may be: refused before any of it was put together."""
 
 
+class UsesPast(ValueError):
+    """A file draws more primitives over its uses of its meshes than its walk takes.
+
+    ``most`` is the bound it passed: it draws at least one more, and how many
+    more is not counted, since counting them is the walk refused.
+    """
+
+    def __init__(self, most: int) -> None:
+        super().__init__(f"a glTF draws more than {most} primitives")
+        self.most = most
+
+
+class DrawnTooLarge(ValueError):
+    """A mesh would build more points than asked: refused before any was decoded.
+
+    ``held`` is how many it would build and ``most`` the bound it passed.
+    """
+
+    def __init__(self, held: int, most: int) -> None:
+        super().__init__(f"{held:,} points to build, past the {most:,} allowed")
+        self.held = held
+        self.most = most
+
+
 @dataclass(frozen=True)
 class _Triangles:
     """One primitive's triangles in its file's scene frame: positions, normals, indices."""
@@ -248,6 +272,52 @@ def merge(
     )
 
 
+def drawn_counts(data: bytes, *, most_uses: int) -> tuple[int, int]:
+    """``(triangles, points)`` the binary glTF ``data`` draws over every use of its
+    meshes, counted from its JSON alone: nothing of its binary is decoded.
+
+    A point is counted once a use of its primitive, as :func:`drawn_mesh` builds
+    them. The walk is held to ``most_uses`` primitive uses in place of
+    :data:`MOST_PRIMITIVE_USES`, so a caller whose bound is on triangles can
+    take a solid of as many faces as that bound, each face at least a
+    triangle. Raises ``ValueError`` where it is no binary glTF of triangles
+    this reads.
+    """
+    counted = _counted(data, most_uses=most_uses)
+    return counted.indices // 3, counted.vertices
+
+
+def drawn_mesh(data: bytes, *, most_uses: int, most_points: int) -> tuple[np.ndarray, np.ndarray]:
+    """Every triangle ``data`` draws, once per use of its meshes, as one mesh in the build's frame.
+
+    ``(points, triangles)``: an ``(n, 3)`` array of the build's units, Z up,
+    and an ``(m, 3)`` array of indices into it, each draw's indices offset by
+    the points before it. Read as :func:`merge` reads a mesh, so a file is held
+    to the same walk and the same checks, its primitive uses to ``most_uses``.
+    Raises :class:`DrawnTooLarge` where it would build more than
+    ``most_points`` points, counted before any of its binary is decoded: a
+    file's points need not be the corners of its triangles, so bounding its
+    triangles alone does not bound them. ``ValueError`` where it is no binary
+    glTF of triangles this reads, or a point placed by its nodes is not a
+    finite number.
+    """
+    counted = _counted(data, most_uses=most_uses)
+    if counted.vertices > most_points:
+        raise DrawnTooLarge(counted.vertices, most_points)
+    points, faces, base = [], [], 0
+    for drawn in _triangles(data, most_uses=most_uses):
+        points.append(drawn.positions)
+        faces.append(drawn.indices.reshape(-1, 3) + base)
+        base += len(drawn.positions)
+    if not points:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+    with np.errstate(over="ignore", invalid="ignore"):  # refused below, not warned of
+        built = np.vstack(points) @ _FROM_GLTF[:3, :3].T
+    if not np.isfinite(built).all():
+        raise ValueError("a placed position is not a finite number")
+    return built, np.vstack(faces)
+
+
 def _unit(vectors: np.ndarray) -> np.ndarray:
     lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
     lengths[lengths == 0] = 1.0
@@ -345,7 +415,7 @@ def _chunks(data: bytes, *, need_binary: bool = True) -> tuple[dict, bytes]:
     return document, binary
 
 
-def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
+def _drawn(document: dict, most_uses: int = MOST_PRIMITIVE_USES) -> list[tuple[np.ndarray, dict]]:
     """Each use of a mesh the default scene draws, with the matrix placing it in the scene's frame.
 
     A node met twice -- a cycle, or a node shared, which glTF forbids -- is
@@ -353,7 +423,8 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
     a file of more than :data:`MOST_NODES` nodes; as each list is met, lists
     naming more than that many altogether; and as it is walked, a file drawing
     more than :data:`MOST_PRIMITIVE_USES` primitives over all its uses of its
-    meshes, since each use of a mesh is each of its primitives again.
+    meshes, since each use of a mesh is each of its primitives again; or than
+    ``most_uses``, where a caller names its own.
     """
     nodes, meshes, scenes = (_list(document, name) for name in ("nodes", "meshes", "scenes"))
     if len(nodes) > MOST_NODES:
@@ -374,8 +445,8 @@ def _drawn(document: dict) -> list[tuple[np.ndarray, dict]]:
         if "mesh" in node:
             mesh = _item(meshes, node["mesh"], "mesh")
             uses += len(_list(mesh, "primitives"))
-            if uses > MOST_PRIMITIVE_USES:
-                raise ValueError(f"a glTF draws more than {MOST_PRIMITIVE_USES} primitives")
+            if uses > most_uses:
+                raise UsesPast(most_uses)
             drawn.append((world, mesh))
         ahead.extend((child, world) for child in reversed(listed(node, "children")))
     return drawn
@@ -424,10 +495,12 @@ def _moved(t: Sequence[float]) -> np.ndarray:
     return matrix
 
 
-def _primitives(document: dict) -> list[tuple[np.ndarray, dict]]:
+def _primitives(
+    document: dict, most_uses: int = MOST_PRIMITIVE_USES
+) -> list[tuple[np.ndarray, dict]]:
     """Each triangle primitive the default scene draws, once per use, with its placing matrix."""
     out = []
-    for world, mesh in _drawn(document):
+    for world, mesh in _drawn(document, most_uses):
         for primitive in _list(mesh, "primitives"):
             if not isinstance(primitive, dict):
                 raise ValueError("a primitive is not an object")
@@ -437,13 +510,13 @@ def _primitives(document: dict) -> list[tuple[np.ndarray, dict]]:
     return out
 
 
-def _counted(data: bytes) -> _Counted:
+def _counted(data: bytes, most_uses: int = MOST_PRIMITIVE_USES) -> _Counted:
     """What ``data`` draws, counted from its JSON alone: nothing of its binary is decoded."""
     document, _binary = _chunks(data)
     accessors = _list(document, "accessors")
     vertices = indices = 0
     normals = True
-    for _world, primitive in _primitives(document):
+    for _world, primitive in _primitives(document, most_uses):
         count = _count(_item(accessors, _position_of(primitive), "accessor"))
         vertices += count
         if "indices" in primitive:
@@ -454,12 +527,12 @@ def _counted(data: bytes) -> _Counted:
     return _Counted(vertices, indices, normals)
 
 
-def _triangles(data: bytes) -> list[_Triangles]:
+def _triangles(data: bytes, most_uses: int = MOST_PRIMITIVE_USES) -> list[_Triangles]:
     """Every triangle primitive ``data`` draws, once per use, carried into its scene's frame."""
     document, binary = _chunks(data)
     accessors, views = _list(document, "accessors"), _list(document, "bufferViews")
     out = []
-    for world, primitive in _primitives(document):
+    for world, primitive in _primitives(document, most_uses):
         positions = _read(accessors, views, binary, _position_of(primitive), "VEC3")
         attributes = primitive["attributes"]
         normals = (

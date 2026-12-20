@@ -4,7 +4,7 @@
  * one. */
 import { useGLTF } from "@react-three/drei";
 import { type ReactNode, useCallback, useEffect, useMemo } from "react";
-import type * as THREE from "three";
+import * as THREE from "three";
 
 import { partTree } from "./partTree";
 import { viewportStore } from "./viewportStore";
@@ -17,6 +17,27 @@ function Model({ url }: { url: string }) {
   // as dark cracks while orbiting. weldModel is idempotent on the cache.
   weldModel(gltf.scene);
   return <primitive object={gltf.scene} />;
+}
+
+/** A solid's GLB drawn where a part places it.
+ *
+ * The scene the loader hands back is cached by address, and several parts can
+ * place one solid, so each draws a copy of its own; the copy shares the
+ * meshes' data, so a solid placed many times is fetched and held once. */
+function PlacedModel({ url, placement }: { url: string; placement: readonly number[] }) {
+  const gltf = useGLTF(url);
+  weldModel(gltf.scene);
+  const copy = useMemo(() => gltf.scene.clone(true), [gltf.scene]);
+  const at = placement.join(",");
+  const matrix = useMemo(
+    () => new THREE.Matrix4().fromArray(at.split(",").map(Number)),
+    [at],
+  );
+  return (
+    <group matrix={matrix} matrixAutoUpdate={false}>
+      <primitive object={copy} />
+    </group>
+  );
 }
 
 type OnPartGroup = (part: number, group: THREE.Group | null) => void;
@@ -104,12 +125,14 @@ function WholeAssembly({
  * assembly stays a piece. `parts[i]` is the ordinal of `urls[i]`; a url with
  * none — a model printed whole — is drawn the same, and handed up to nobody.
  * With `fromAssemblyFile`, `urls[0]` is one whole-assembly file whose parts are
- * `parts`, called `names` where the version names them. */
+ * `parts`, called `names` where the version names them. `placements[i]`, where
+ * given, puts the solid `urls[i]` draws where its part is. */
 export function ModelParts({
   urls,
   parts = [],
   fromAssemblyFile = false,
   names = [],
+  placements = [],
   onPartGroup,
   onUnusable,
 }: {
@@ -117,6 +140,7 @@ export function ModelParts({
   parts?: number[];
   fromAssemblyFile?: boolean;
   names?: readonly (string | null)[];
+  placements?: readonly (readonly number[] | null)[];
   onPartGroup?: OnPartGroup;
   onUnusable?: () => void;
 }) {
@@ -133,11 +157,15 @@ export function ModelParts({
   }
   return (
     <>
-      {urls.map((url, i) => (
-        <PartGroup key={url} part={parts[i]} onPartGroup={onPartGroup}>
-          <Model url={url} />
-        </PartGroup>
-      ))}
+      {urls.map((url, i) => {
+        const placement = placements[i];
+        // Keyed by part as well: a solid placed twice is one address twice.
+        return (
+          <PartGroup key={`${parts[i] ?? i}:${url}`} part={parts[i]} onPartGroup={onPartGroup}>
+            {placement ? <PlacedModel url={url} placement={placement} /> : <Model url={url} />}
+          </PartGroup>
+        );
+      })}
     </>
   );
 }

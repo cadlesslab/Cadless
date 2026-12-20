@@ -198,6 +198,7 @@ export function Viewport() {
                     parts={subject.parts}
                     fromAssemblyFile={subject.fromAssemblyFile}
                     names={subject.names}
+                    placements={subject.placements}
                     onPartGroup={onPartGroup}
                     onUnusable={onFailed}
                   />

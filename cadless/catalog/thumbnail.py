@@ -106,7 +106,7 @@ DEFAULT_VIEWS: tuple[str, ...] = VIEW_ORDER[:4]
 
 # Mesh artifact kinds the renderer can read, in preference order, and where an
 # item's thumbnail lands relative to its own directory.
-_THUMBNAIL_SOURCES = ("stl", "obj")
+_THUMBNAIL_SOURCES = ("stl", "obj", "glb")
 _THUMBNAIL_REL = "artifacts/thumbnail.png"
 _SUPERSAMPLE = 2  # draw at 2x then downscale for cheap antialiasing
 _MARGIN = 0.08  # bbox-fit margin as a fraction of the canvas
@@ -168,7 +168,7 @@ def load_meshes(
 def load_mesh(
     path: Path, *, most_bytes: int | None = None, most_drawn: int | None = None
 ) -> np.ndarray:
-    """Triangles of an STL or OBJ file as an ``(n, 3, 3)`` float array.
+    """Triangles of an STL, OBJ or GLB file as an ``(n, 3, 3)`` float array.
 
     Raises ``ValueError`` for a file past ``most_bytes``, having read at most a
     byte past it: the bound is held on what is read rather than on the size
@@ -186,6 +186,8 @@ def load_mesh(
         parse = _load_stl
     elif suffix == ".obj":
         parse = _load_obj
+    elif suffix == ".glb":
+        parse = _load_glb
     else:
         raise ValueError(f"unsupported mesh format for thumbnails: {path.name}")
     data = _read(path, most_bytes)
@@ -244,6 +246,19 @@ def _load_stl(data: bytes, most_drawn: int | None) -> np.ndarray:
     hold_drawn(count, most_drawn)
     facets = np.frombuffer(data, dtype=FACET, count=count, offset=FACETS_AT)
     return facets["corners"].astype(np.float64)
+
+
+def _load_glb(data: bytes, most_drawn: int | None) -> np.ndarray:
+    # A stored mesh, read back into the build's frame as the other formats are in.
+    from cadless.mesh_files import MeshTooLarge, glb_mesh  # noqa: PLC0415
+
+    # Bounded whatever the caller asked: a stored file's claims are a stranger's.
+    most = DRAWN_MOST_TRIANGLES if most_drawn is None else most_drawn
+    try:
+        points, triangles = glb_mesh(data, most_triangles=most)
+    except MeshTooLarge:
+        raise _past(most) from None
+    return points[triangles]
 
 
 def _load_obj(data: bytes, most_drawn: int | None) -> np.ndarray:
@@ -656,7 +671,7 @@ def render_item_thumbnail(
 
     The renderer chain is headless-safe (software rasterizer primary), so this
     works in containers with no GL context. Returns the manifest-relative PNG
-    path, or ``None`` when neither an stl nor an obj of the final step has its
+    path, or ``None`` when no stl, obj or glb of the final step has its
     first part's file present. Raises ``ValueError`` before reading anything
     when the mesh path the manifest names does not stay inside the item, and
     whatever :func:`render_thumbnail` raises when a file that is present cannot

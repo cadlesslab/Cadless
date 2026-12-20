@@ -1016,6 +1016,7 @@ _NOT_HASHED = {
     "_held": "holds a build's processes and ends with its child's code; it shapes nothing",
     "reaper": "stops the processes a build leaves; it shapes nothing",
     "server_paths": "cuts where the server keeps a file out of what a failure says",
+    "mesh_files": "writes a mesh already cut, or reads one back; a key names the solid",
 }
 
 

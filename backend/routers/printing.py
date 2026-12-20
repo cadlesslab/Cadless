@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import logging
 import os
 import re
 import shutil
@@ -42,8 +43,17 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.catalog_state import is_catalog_project, preview_refusal
 from backend.deps import get_store
-from cadless import print_fit, print_plate, printer_profile, printing, slicing, user_settings
-from cadless.artifact_kinds import parts_held
+from cadless import (
+    exporters,
+    mesh_files,
+    print_fit,
+    print_plate,
+    printer_profile,
+    printing,
+    slicing,
+    user_settings,
+)
+from cadless.artifact_kinds import parts_held, placements
 from cadless.assembly_check import part_labels
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -184,9 +194,111 @@ def _saved_address() -> str:
     return str(user_settings.load().get("printer_address") or "")
 
 
-async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
-    """The version's STL paths in part order, or a 404, or a 409 when they are not
-    one per part. Also the ownership gate.
+logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Pieces:
+    """What a version is printed from: the files it keeps, and the parts placing them.
+
+    ``files`` are what the job is dated against and filed beside. A version
+    built before solids were kept is printed from its STL files, one per part
+    in part order, and ``parts`` is ``None``. One kept in solids keeps a GLB of
+    each distinct solid, ``files`` in the solids' order, and ``parts`` places
+    them: each part's STL is derived from them for the slicer, and kept for
+    that call alone. ``world`` is its STL files, one per part in part order,
+    where it still keeps every one: what it is printed from where its solids
+    cannot be derived.
+    """
+
+    files: list[str]
+    parts: list[dict] | None = None
+    world: list[str] | None = None
+
+    @property
+    def count(self) -> int:
+        """How many parts are printed."""
+        return len(self.files) if self.parts is None else len(self.parts)
+
+
+class _MeshesUnread(Exception):
+    """The parts' meshes could not be derived from the solids the version keeps,
+    said as the sentence the person slicing reads."""
+
+
+def _on_meshes[T](pieces: _Pieces, slice_them: Callable[[list[str]], T]) -> T:
+    """``slice_them`` handed an STL per part, in part order: the version's own, or ones
+    derived from its solids into a directory that lives for this call alone.
+
+    A version kept in solids is printed from the meshes it keeps, each part
+    where the build placed it, so a plate of them is laid out from what the
+    part files would have held. Past the most triangles one plate takes, or
+    three times as many points, counted from the files before any mesh is
+    decoded, nothing is derived, held to that bound in one piece as in several:
+    a stored file's claims are a stranger's. Where they cannot be derived, the
+    version is printed from its STL files while it keeps every one, as it was
+    before solids were kept; otherwise :class:`_MeshesUnread` says why.
+    """
+    if pieces.parts is None:
+        return slice_them(pieces.files)
+    most = print_plate.MOST_TRIANGLES
+    with tempfile.TemporaryDirectory(prefix="cadless-derived-") as scratch:
+        try:
+            meshes = exporters.derive_each(
+                "stl", pieces.files, pieces.parts, scratch, most_triangles=most
+            )
+        except (OSError, ValueError) as refused:
+            why = _underived(refused, pieces.count, most)
+        else:
+            return slice_them(meshes)
+    logger.warning("a print could not derive its parts' meshes from its solids: %s", why)
+    if pieces.world is not None:
+        return slice_them(pieces.world)
+    raise _MeshesUnread(why)
+
+
+def _underived(refused: Exception, count: int, most: int) -> str:
+    """Why a version's meshes were not derived from its solids, as the person slicing reads it."""
+    if isinstance(refused, mesh_files.MeshTooLarge) and refused.what == "triangles":
+        held = "The parts' meshes hold" if count > 1 else "The model's mesh holds"
+        total = f"more than {most:,}" if refused.at_least else f"{refused.held:,}"
+        return f"{held} {total} triangles together; one plate takes at most {most:,}."
+    if isinstance(refused, mesh_files.MeshTooLarge):
+        return (
+            f"The parts' meshes would be built of {refused.held:,} points, past the "
+            f"{refused.most:,} a plate of {most:,} triangles takes, so nothing was sliced."
+        )
+    return (
+        "A part's mesh could not be derived from the solids this version keeps, "
+        "so nothing was sliced."
+    )
+
+
+def _kept_in_solids(version: ScriptVersion | None, artifacts: list) -> _Pieces | None:
+    """The version as its kept solids print it, or ``None`` where it is not kept in
+    solids or a solid a part places has no mesh on disk: it is then printed from
+    its part files, as a version built before solids were kept is."""
+    placed = placements(version.parts if version is not None else None)
+    if placed is None:
+        return None
+    meshes = {a.part: a.path for a in artifacts if a.kind == "solid_glb"}
+    wanted = sorted({solid for solid, _ in placed})
+    if wanted != list(range(len(wanted))) or any(
+        solid not in meshes or not os.path.exists(meshes[solid]) for solid in wanted
+    ):
+        return None
+    world = sorted((a for a in artifacts if a.kind == "stl"), key=lambda a: a.part)
+    kept_whole = len(world) == len(version.parts) and all(os.path.exists(a.path) for a in world)
+    return _Pieces(
+        [meshes[solid] for solid in wanted],
+        list(version.parts),
+        [a.path for a in world] if kept_whole else None,
+    )
+
+
+async def _print_pieces(store: ScopedStore, version_id: int) -> _Pieces:
+    """What the version is printed from, or a 404, or a 409 when its STL files are
+    not one per part. Also the ownership gate.
 
     Every part or none. A model held in several parts prints as plates of
     them, and a print missing one would be a fragment of something somebody
@@ -201,6 +313,9 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
         raise HTTPException(status_code=409, detail=refused)
     artifacts = await store.list_artifacts(version_id)
     version = await store.get_version(version_id)
+    kept = _kept_in_solids(version, artifacts)
+    if kept is not None:
+        return kept
     names = version.parts if version is not None else None
     in_parts = parts_held(names, [a.kind for a in artifacts]) > 1
     pieces = sorted((a for a in artifacts if a.kind == "stl"), key=lambda a: a.part)
@@ -226,7 +341,7 @@ async def _print_pieces(store: ScopedStore, version_id: int) -> list[str]:
         raise HTTPException(
             status_code=404, detail=f"{detail} {await _way_forward(store, version, in_parts)}"
         )
-    return [a.path for a in pieces]
+    return _Pieces([a.path for a in pieces])
 
 
 async def _way_forward(store: ScopedStore, version: ScriptVersion | None, in_parts: bool) -> str:
@@ -538,9 +653,9 @@ async def slice_version(
 
     volume = printer_profile.build_volume(saved)
     version = await store.get_version(version_id)
-    out_path = os.path.join(os.path.dirname(pieces[0]), GCODE_NAME)
+    out_path = os.path.join(os.path.dirname(pieces.files[0]), GCODE_NAME)
     profile = printer_profile.profile_from_settings(saved)
-    if len(pieces) > 1:
+    if pieces.count > 1:
         return await _slice_plate(request, pieces, version, volume, profile, scale_to_fit, plates)
 
     fit_to = None
@@ -602,16 +717,21 @@ async def slice_version(
         elif print_fit.needs_quarter_turn(version.bbox, volume):
             rotate = print_fit.QUARTER_TURN
 
-    async with _slice_gate(request):
-        outcome = await asyncio.to_thread(
-            slicing.slice_mesh,
-            pieces[0],
+    def slice_one(meshes: list[str]) -> slicing.SliceOutcome:
+        return slicing.slice_mesh(
+            meshes[0],
             out_path,
             profile=profile,
             fit_to=fit_to,
             rotate_degrees=rotate,
             center=(volume.width / 2, volume.depth / 2),
         )
+
+    try:
+        async with _slice_gate(request):
+            outcome = await asyncio.to_thread(_on_meshes, pieces, slice_one)
+    except _MeshesUnread as unread:
+        return {"ok": False, "detail": str(unread), "slicer_missing": False, "stats": {}}
     return {
         "ok": outcome.ok,
         "detail": outcome.detail,
@@ -744,6 +864,7 @@ Sliced = tuple[int, list[tuple[list[int], slicing.SliceOutcome]]]
 
 def _plate_then_slice(
     pieces: list[str],
+    directory: str,
     names: list[str],
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
@@ -753,7 +874,9 @@ def _plate_then_slice(
     """Lay the parts out, slice each plate, and put the jobs in place; or return
     why the parts cannot be printed.
 
-    Returns how many plates the parts take and, for each plate sliced, its
+    ``pieces`` are the parts' meshes, wherever they are, and ``directory`` is
+    the version's, where the jobs go. Returns how many plates the parts take
+    and, for each plate sliced, its
     parts and what the slicer made of it. Slicing stops at the first plate the
     slicer refuses. ``most`` is the most plates the caller can take, and
     ``on_plates`` is called once the parts are known to take several.
@@ -771,7 +894,6 @@ def _plate_then_slice(
     and to the one byte cap a single job has: each run is given what is left of
     both, so a kit of many plates costs no more time or disk than that.
     """
-    directory = os.path.dirname(pieces[0])
     with tempfile.TemporaryDirectory(prefix=PLATE_SCRATCH_PREFIX, dir=directory) as scratch:
 
         def plate_path(number: int) -> str:
@@ -863,7 +985,7 @@ def _plate_then_slice(
 
 async def _slice_plate(
     request: Request,
-    pieces: list[str],
+    pieces: _Pieces,
     version: ScriptVersion | None,
     volume: printer_profile.BuildVolume,
     profile: dict[str, str],
@@ -889,18 +1011,28 @@ async def _slice_plate(
             status_code=409,
             detail="A model in parts prints at its real size, so it is never scaled to fit.",
         )
-    names = _part_names(version, len(pieces))
+    names = _part_names(version, pieces.count)
     most = print_plate.MOST_PLATES if plates else 1
+    directory = os.path.dirname(pieces.files[0])
 
     def mark() -> None:
         # Read by the requests waiting for the gate, which bound their wait
         # behind a print of plates; cleared when the gate is let go.
         request.app.state.slicing_plates = True
 
+    def plate_then_slice() -> str | Sliced:
+        try:
+            return _on_meshes(
+                pieces,
+                lambda meshes: _plate_then_slice(
+                    meshes, directory, names, volume, profile, most, mark
+                ),
+            )
+        except _MeshesUnread as unread:
+            return str(unread)
+
     async with _slice_gate(request):
-        result = await asyncio.to_thread(
-            _plate_then_slice, pieces, names, volume, profile, most, mark
-        )
+        result = await asyncio.to_thread(plate_then_slice)
     if isinstance(result, str):
         return {
             "ok": False,
@@ -982,7 +1114,7 @@ async def send_version(
 
     pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
-    gcode_path, named = await asyncio.to_thread(_gcode_for, pieces, saved, plate)
+    gcode_path, named = await asyncio.to_thread(_gcode_for, pieces.files, saved, plate)
 
     name = f"cadless-{version_id}" + (f"-plate-{plate}" if named else "")
     outcome = await asyncio.to_thread(printing.send_gcode, address, gcode_path, name=name)
@@ -1017,7 +1149,7 @@ async def download_gcode(
     """
     pieces = await _print_pieces(store, version_id)
     saved = await asyncio.to_thread(user_settings.load)
-    path, named = await asyncio.to_thread(_gcode_for, pieces, saved, plate)
+    path, named = await asyncio.to_thread(_gcode_for, pieces.files, saved, plate)
     which = f"_{named.replace(' ', '_')}" if named else ""
     return FileResponse(
         path, media_type="text/x.gcode", filename=f"model_{version_id}{which}.gcode"

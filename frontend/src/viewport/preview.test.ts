@@ -64,6 +64,68 @@ describe("viewerSubject", () => {
     expect(s.parts).toEqual([0, 1, 2]);
   });
 
+  describe("a version kept in solids", () => {
+    const at = (x: number) => [1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0];
+    const parts = [0, 1, 2].map((index) => ({
+      index,
+      name: index === 0 ? "body" : "wheel",
+      path: [],
+      color: null,
+      solid: index === 0 ? 0 : 1,
+      location: at(10 * index),
+    }));
+    const solids = [0, 1].map((part) => ({ kind: "solid_glb", bytes: 1, part }));
+    const files = [0, 1, 2].map((part) => ({ kind: "glb", bytes: 1, part }));
+    const rows = (...more: object[]) => [...files, ...solids, ...more] as Version["artifacts"];
+
+    it("draws each part from the solid it places, put where the part is", () => {
+      const s = viewerSubject(version({ artifacts: rows(), parts }), null, false);
+      expect(s.urls).toEqual([0, 1, 1].map((n) => drawnUrl({ id: 7 }, "solid_glb", n)));
+      expect(s.parts).toEqual([0, 1, 2]);
+      expect(s.placements.map((m) => m?.[12])).toEqual([0, 0.01, 0.02]);
+      expect(s.fromAssemblyFile).toBe(false);
+    });
+
+    it("still draws its whole-assembly file first, for the colours it carries", () => {
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const s = viewerSubject(version({ artifacts: rows(whole), parts }), null, false);
+      expect(s.urls).toEqual([drawnUrl({ id: 7 }, "assembly_glb")]);
+      expect(s.placements).toEqual([]);
+    });
+
+    it("is drawn from its part files where a solid it places is not served", () => {
+      const s = viewerSubject(
+        version({ artifacts: [...files, solids[0]] as Version["artifacts"], parts }),
+        null,
+        false,
+      );
+      expect(s.urls).toEqual([0, 1, 2].map((p) => artifactUrl(7, "glb", p)));
+      expect(s.placements).toEqual([]);
+    });
+
+    it("is never drawn from kept solids where it is an unverified preview", () => {
+      const s = viewerSubject(
+        version({ artifacts: rows(), parts, unverified: true }),
+        null,
+        false,
+      );
+      expect(s.urls.some((u) => u.includes("solid_glb"))).toBe(false);
+      expect(s.placements).toEqual([]);
+    });
+
+    it("draws a model in one part from its solid once no part file is kept", () => {
+      const one = [{ ...parts[1], index: 0, solid: 0 }];
+      const s = viewerSubject(
+        version({ artifacts: [solids[0]] as Version["artifacts"], parts: one }),
+        null,
+        false,
+      );
+      expect(s.urls).toEqual([drawnUrl({ id: 7 }, "solid_glb", 0)]);
+      expect(s.placements).toHaveLength(1);
+      expect(s.emptyReason).toBeNull();
+    });
+  });
+
   describe("a version with a whole-assembly file", () => {
     const rows = [
       ...[0, 1, 2].map((part) => ({ kind: "glb" as const, bytes: 1, part })),
