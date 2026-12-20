@@ -20,7 +20,7 @@ import pytest
 from cadless import _worker_child, child_launch, worker
 from cadless._worker_child import RUN_BYTES, SENTINEL, PastTheCap, _Budget
 from cadless.config import Settings
-from cadless.item_key import HELPER_SOURCES, RUN_AND_BAKE_FILES, runtime_digest
+from cadless.item_key import HELPER_SOURCES, RUN_AND_BAKE_FILES, SHIPPED_FONTS, runtime_digest
 from cadless.staging import StagingRefused, take_run
 from cadless.worker import run_code
 from tests.busy_child import busy_on_every_processor
@@ -2046,13 +2046,54 @@ def test_the_child_refuses_to_build_from_other_engine_files_than_the_parent_keys
 
 
 def test_the_child_checks_every_file_a_key_can_hold():
-    # The run-and-bake files and every helper's sources: a copy differing in a
-    # helper alone builds a different solid under a key that calls it.
+    # The run-and-bake files, every helper's sources and the shipped fonts: a
+    # copy differing in a helper alone builds a different solid under a key that
+    # calls it, and one differing in a font draws other text.
     package = Path(worker.__file__).parent
-    keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
+    keyed = {
+        *RUN_AND_BAKE_FILES,
+        *(name for files in HELPER_SOURCES.values() for name in files),
+        *(f"fonts/{file}" for file in SHIPPED_FONTS.values()),
+    }
     digests = {name: hashlib.sha256((package / name).read_bytes()).hexdigest() for name in keyed}
 
     assert child_launch.child_environment()[_worker_child.RUNTIME] == runtime_digest(digests)
+
+
+def _runtime_of_copy(root: Path) -> str:
+    # What a child importing the engine copy under ``root`` holds its parent's word to.
+    told = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from cadless._worker_child import runtime_here; print(runtime_here())",
+            str(root),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    return told.stdout.strip()
+
+
+def test_a_child_importing_an_engine_copy_with_other_font_bytes_is_refused(tmp_path):
+    # A text leaf draws in the shipped fonts, so a copy differing in a font
+    # alone draws another solid under the parent's key.
+    package = Path(worker.__file__).parent
+    same, other = tmp_path / "same", tmp_path / "other"
+    for root in (same, other):
+        shutil.copytree(package, root / "cadless", ignore=shutil.ignore_patterns("__pycache__"))
+    font = other / "cadless" / "fonts" / "DejaVuSans.ttf"
+    data = bytearray(font.read_bytes())
+    data[-1] ^= 1
+    font.write_bytes(bytes(data))
+    parent = child_launch.child_environment()[_worker_child.RUNTIME]
+
+    assert _runtime_of_copy(same) == parent
+    assert _runtime_of_copy(other) != parent
 
 
 def test_a_child_started_without_naming_its_engine_files_says_so(tmp_path):

@@ -1115,20 +1115,26 @@ def main(argv: list[str]) -> int:
 
 def runtime_here() -> str:
     """The digest, as the runtime part of a toolchain is taken, of every engine file a
-    leaf key can hold -- the run-and-bake files and every helper's sources -- as
-    they sit beside this file as it was imported: the engine this process runs,
-    whichever copy of it that is."""
+    leaf key can hold -- the run-and-bake files, every helper's sources and the
+    shipped fonts -- as they sit beside this file as it was imported: the engine
+    this process runs, whichever copy of it that is."""
     import hashlib  # noqa: PLC0415 - only the entry point and the parent need it
     from pathlib import Path  # noqa: PLC0415 - as above
 
     from cadless.item_key import (  # noqa: PLC0415
+        FONTS_DIR,
         HELPER_SOURCES,
         RUN_AND_BAKE_FILES,
+        SHIPPED_FONTS,
         runtime_digest,
     )
 
     here = Path(__file__).absolute().parent
-    keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
+    keyed = {
+        *RUN_AND_BAKE_FILES,
+        *(name for files in HELPER_SOURCES.values() for name in files),
+        *(f"{FONTS_DIR}/{file}" for file in SHIPPED_FONTS.values()),
+    }
     return runtime_digest(
         {name: hashlib.sha256((here / name).read_bytes()).hexdigest() for name in sorted(keyed)}
     )
