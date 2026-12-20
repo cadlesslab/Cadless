@@ -55,11 +55,16 @@ def _files_a_version_keeps_without_a_row() -> tuple[str, ...]:
     this.
     """
     try:
-        from backend.routers.printing import GCODE_NAME
-        from cadless.slicing import PART_SUFFIX
+        from backend.routers.printing import GCODE_NAME, job_names
+        from cadless.slicing import PART_SUFFIX, PROFILE_SUFFIX
     except ImportError:
         return ()
-    return (GCODE_NAME, GCODE_NAME + PART_SUFFIX)
+    # Each job with the fingerprint written beside it; only the one-plate job is
+    # sliced in place, so only it can leave a part-file there.
+    return (
+        GCODE_NAME + PART_SUFFIX,
+        *(name + suffix for name in job_names() for suffix in ("", PROFILE_SUFFIX)),
+    )
 
 
 async def _settle_interrupted(store: Store, *, before: str) -> None:
@@ -220,6 +225,30 @@ async def _remove_unheld_imported_items(store: Store) -> None:
         return
     if removed:
         logger.info("removed %d imported item(s) nobody holds", len(removed))
+
+
+async def _remove_plate_leftovers(store: Store) -> None:
+    """Delete the scratch directories slices of plates cut short by an earlier
+    process left in version directories.
+
+    Each is the plates' 3MF files and jobs never put in place: nothing reads
+    them, and only a slice running now could, which is why only those older
+    than a slice of plates can take are removed. Never raises, so a data
+    directory it cannot sweep does not keep the server from starting.
+    """
+    try:
+        from backend.routers.printing import PLATES_DEADLINE_SECS, remove_plate_leftovers
+    except ImportError:
+        return
+    try:
+        removed = await asyncio.to_thread(
+            remove_plate_leftovers, str(store.artifacts_dir), 2 * PLATES_DEADLINE_SECS
+        )
+    except Exception:  # a sweep that fails must never block startup
+        logger.exception("could not remove what interrupted slices of plates left")
+        return
+    if removed:
+        logger.info("removed %d leftover(s) of interrupted slices of plates", len(removed))
 
 
 async def _sweep_solid_store() -> None:
@@ -409,6 +438,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         await _report_orphans(store)
         await _remove_import_leftovers()
         await _remove_unheld_imported_items(store)
+        await _remove_plate_leftovers(store)
         await _sweep_solid_store()
         app.state.solid_tasks.collect_every(
             settings.solid_store_grace_secs, settings.solid_store_unheld_max_bytes
@@ -451,6 +481,9 @@ def create_app(store: Store | None = None) -> FastAPI:
     # it runs in this container rather than behind the execution sandbox. A
     # per-process CPU rlimit does not stop N of them arriving at once.
     app.state.slice_gate = asyncio.Lock()
+    # Set while a print of several plates holds the gate, so a slice waiting
+    # behind one is told to come back rather than left waiting for every plate.
+    app.state.slicing_plates = False
     # The chat turns running in this process. Held by the app rather than by the
     # response that started each one, so a client that goes away cannot end a turn;
     # per app for the same reason as the gates above, since a task belongs to a loop.

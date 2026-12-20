@@ -378,7 +378,7 @@ describe("ExportShare printing", () => {
     );
     print();
     await waitFor(() => expect(screen.getByText(/3h 12m/)).toBeInTheDocument());
-    expect(api.sliceVersion).toHaveBeenCalledWith(5);
+    expect(api.sliceVersion).toHaveBeenCalledWith(5, { plates: true });
 
     rerender(
       <ToastProvider>
@@ -433,7 +433,7 @@ describe("ExportShare printing", () => {
       vi.mocked(api.sliceVersion).mockResolvedValue(sliced({ estimated_time: "45m" }));
       renderShare(version(["stl"]));
       print();
-      await waitFor(() => expect(api.sliceVersion).toHaveBeenCalledWith(5));
+      await waitFor(() => expect(api.sliceVersion).toHaveBeenCalledWith(5, { plates: true }));
       expect(screen.getByText(/45m/)).toBeInTheDocument();
     });
 
@@ -563,7 +563,7 @@ describe("ExportShare printing", () => {
 
       // One call: the one that produced the refusal. Declining asks for nothing.
       expect(vi.mocked(api.sliceVersion).mock.calls).toHaveLength(1);
-      expect(vi.mocked(api.sliceVersion).mock.calls[0][1]).toBeUndefined();
+      expect(vi.mocked(api.sliceVersion).mock.calls[0][1]).toEqual({ plates: true });
     });
 
     it("asks for a scaled job only once the answer is yes", async () => {
@@ -583,7 +583,10 @@ describe("ExportShare printing", () => {
       expect(vi.mocked(api.sliceVersion).mock.calls[1][0]).toBe(
         vi.mocked(api.sliceVersion).mock.calls[0][0],
       );
-      expect(vi.mocked(api.sliceVersion).mock.calls[1][1]).toEqual({ scaleToFit: true });
+      expect(vi.mocked(api.sliceVersion).mock.calls[1][1]).toEqual({
+        scaleToFit: true,
+        plates: true,
+      });
       // And the numbers shown are the slicer's own, for the print that will run.
       await waitFor(() => expect(screen.getByText(/10h 51m/)).toBeInTheDocument());
     });
@@ -973,5 +976,129 @@ describe("printing over USB", () => {
 
     await waitFor(() => expect(screen.getByText("The print stopped")).toBeInTheDocument());
     expect(screen.getByText("The printer stopped answering.")).toBeInTheDocument();
+  });
+});
+
+describe("a print on several plates", () => {
+  afterEach(() => vi.clearAllMocks());
+
+  const plates = {
+    ok: true,
+    detail: "The parts are laid out on 2 plates, each a print of its own.",
+    slicer_missing: false,
+    stats: {},
+    scaled: false,
+    plates: [
+      { plate: 1, parts: ["base"], ok: true, detail: "", stats: { estimated_time: "1h" } },
+      { plate: 2, parts: ["lid"], ok: true, detail: "", stats: { estimated_time: "20m" } },
+    ],
+  };
+
+  async function openPlates(cap: PrintCapability) {
+    vi.mocked(api.fetchPrintCapability).mockResolvedValue(cap);
+    vi.mocked(api.sliceVersion).mockResolvedValue(plates);
+    renderShare(versionInPieces(2));
+    fireEvent.click(screen.getByRole("button", { name: "⎙ Print" }));
+    await waitFor(() => expect(screen.getByTestId("print-plates")).toBeInTheDocument());
+  }
+
+  it("asks for plates, and shows each plate with its parts", async () => {
+    await openPlates(LOCAL);
+    expect(api.sliceVersion).toHaveBeenCalledWith(5, { plates: true });
+    expect(screen.getByText("Ready to print 2 plates")).toBeInTheDocument();
+    expect(screen.getByText(/Plate 1: base\. This print takes about 1h/)).toBeInTheDocument();
+    expect(screen.getByText(/Plate 2: lid\. This print takes about 20m/)).toBeInTheDocument();
+    // No one-job action, which the server would refuse for a print of plates.
+    expect(screen.queryByRole("button", { name: "Send to printer" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download G-code" })).not.toBeInTheDocument();
+  });
+
+  it("sends the plate pressed and keeps the others on offer", async () => {
+    vi.mocked(api.sendVersionToPrinter).mockResolvedValue({
+      ok: true, detail: "sent", reason: "", bytes_sent: 10,
+    });
+    await openPlates(LOCAL);
+    fireEvent.click(screen.getByRole("button", { name: "Send plate 2" }));
+    await waitFor(() => expect(api.sendVersionToPrinter).toHaveBeenCalledWith(5, 2));
+    expect(screen.getByRole("button", { name: "Send plate 1" })).toBeInTheDocument();
+  });
+
+  it("sends a plate once however fast it is pressed, and marks it sent", async () => {
+    let answer: (value: api.PrintResult) => void = () => undefined;
+    vi.mocked(api.sendVersionToPrinter).mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    await openPlates(LOCAL);
+    const send = screen.getByRole("button", { name: "Send plate 1" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await waitFor(() => expect(send).toBeDisabled());
+    answer({ ok: true, detail: "sent", reason: "", bytes_sent: 10 });
+    await waitFor(() => expect(screen.getByText(/Sent\./)).toBeInTheDocument());
+    expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(1);
+    expect(send).not.toBeDisabled();
+  });
+
+  it("keeps a plate's send held while another plate's answers", async () => {
+    const answers: Array<(value: api.PrintResult) => void> = [];
+    vi.mocked(api.sendVersionToPrinter).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push(resolve);
+        }),
+    );
+    await openPlates(LOCAL);
+    const first = screen.getByRole("button", { name: "Send plate 1" });
+    const second = screen.getByRole("button", { name: "Send plate 2" });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    await waitFor(() => expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(2));
+    answers[0]({ ok: true, detail: "sent", reason: "", bytes_sent: 10 });
+    await waitFor(() => expect(first).not.toBeDisabled());
+    expect(second).toBeDisabled();
+    fireEvent.click(second);
+    expect(api.sendVersionToPrinter).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets which plates were sent once the model is sliced again", async () => {
+    vi.mocked(api.sendVersionToPrinter).mockResolvedValue({
+      ok: true, detail: "sent", reason: "", bytes_sent: 10,
+    });
+    await openPlates(LOCAL);
+    fireEvent.click(screen.getByRole("button", { name: "Send plate 1" }));
+    await waitFor(() => expect(screen.getByText(/Sent\./)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    fireEvent.click(await screen.findByRole("button", { name: "⎙ Print" }));
+    await waitFor(() => expect(api.sliceVersion).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(/Sent\./)).not.toBeInTheDocument());
+  });
+
+  it("says to clear the bed before the next plate", async () => {
+    await openPlates(LOCAL);
+    expect(screen.getByText(/Send the next plate once the bed is clear\./)).toBeInTheDocument();
+  });
+
+  it("downloads the plate pressed", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["G28"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    await openPlates(HOSTED);
+    fireEvent.click(screen.getByRole("button", { name: "Download plate 1" }));
+    await waitFor(() => expect(fetchFn).toHaveBeenCalled());
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/printing/versions/5/gcode?plate=1");
+  });
+
+  it("prints the plate pressed over USB", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, text: async () => "G28\n" });
+    vi.stubGlobal("fetch", fetchFn);
+    vi.mocked(usb.isUsbPrintingSupported).mockReturnValue(true);
+    vi.mocked(usb.requestPrinterPort).mockResolvedValue({} as usb.PrinterPort);
+    vi.mocked(usb.handshake).mockResolvedValue({ ok: true, baudRate: 115200, firmware: "Marlin" });
+    vi.mocked(usb.streamJob).mockResolvedValue({ ok: true, detail: "Sent 1 line." });
+    await openPlates(HOSTED);
+    fireEvent.click(screen.getByRole("button", { name: "Print plate 2 over USB" }));
+    await waitFor(() => expect(usb.streamJob).toHaveBeenCalled());
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/printing/versions/5/gcode?plate=2");
   });
 });
