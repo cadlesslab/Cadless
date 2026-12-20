@@ -913,10 +913,11 @@ class TestWhatTheSlicerWritesBack:
         assert outcome.missing, outcome.detail
         assert "could not be started" in outcome.detail
 
-    def test_a_running_slicer_is_ended_when_the_server_shuts_down(self, tmp_path):
+    def test_a_running_slicer_is_ended_when_the_server_shuts_down(self, tmp_path, monkeypatch):
         # It runs in a worker thread and a session of its own, so neither an
         # interrupt nor the terminal's SIGINT reaches it.
         slicer = _script_slicer(tmp_path, "import time\ntime.sleep(60)\n")
+        started_as = _kept_started(monkeypatch)
         done: list = []
         reading = threading.Thread(
             target=lambda: done.append(
@@ -925,7 +926,8 @@ class TestWhatTheSlicerWritesBack:
         )
         reading.start()
         until = time.monotonic() + 5
-        while not slicing._running and time.monotonic() < until:
+        while not (started_as and started_as[0] in slicing._running):
+            assert time.monotonic() < until, "the slicer was never registered"
             time.sleep(0.01)
 
         slicing.end_running()
@@ -933,6 +935,73 @@ class TestWhatTheSlicerWritesBack:
 
         assert not reading.is_alive()
         assert done[0].returncode == -signal.SIGKILL
+
+    @pytest.mark.parametrize(
+        ("body", "timeout", "fault"),
+        [
+            ("open(out, 'w').write('G28\\n')\n", 10, False),
+            ("err.write(b'Object too tall\\n')\nsys.exit(1)\n", 10, False),
+            ("import time\ntime.sleep(60)\n", 1, False),
+            ("import time\ntime.sleep(60)\n", 10, True),
+        ],
+        ids=["sliced", "refused", "timed-out", "failed"],
+    )
+    def test_no_slicer_is_left_registered_however_its_run_ends(
+        self, monkeypatch, mesh, out, tmp_path, body, timeout, fault
+    ):
+        # One left behind is one end_running would signal once its group's ID
+        # could be another's.
+        monkeypatch.setattr(slicing, "_running", set())
+        monkeypatch.setattr(slicing, "find_slicer", lambda: _script_slicer(tmp_path, body))
+        started_as = _kept_started(monkeypatch)
+        if fault:
+
+            def no_descriptors():
+                raise OSError(24, "Too many open files")
+
+            monkeypatch.setattr(slicing.selectors, "DefaultSelector", no_descriptors)
+
+        slicing.slice_mesh(mesh, out, timeout=timeout)
+
+        assert started_as[0].returncode is not None
+        assert slicing._running == set()
+
+    def test_a_slicer_is_no_longer_registered_when_it_is_reaped(
+        self, monkeypatch, mesh, out, tmp_path
+    ):
+        slicer = _script_slicer(tmp_path, "open(out, 'w').write('G28\\n')\n")
+        monkeypatch.setattr(slicing, "find_slicer", lambda: slicer)
+        registered_when_reaped: list[bool] = []
+        popen = subprocess.Popen
+
+        def started(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            wait = proc.wait
+
+            def reaped(*a, **k):
+                registered_when_reaped.append(proc in slicing._running)
+                return wait(*a, **k)
+
+            proc.wait = reaped
+            return proc
+
+        monkeypatch.setattr(slicing.subprocess, "Popen", started)
+
+        outcome = slicing.slice_mesh(mesh, out, timeout=10)
+
+        assert outcome.ok, outcome.detail
+        assert registered_when_reaped and not any(registered_when_reaped)
+
+    def test_a_reaped_slicer_s_group_is_not_signalled_at_shutdown(self, monkeypatch):
+        reaped = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+        reaped.wait()
+        monkeypatch.setattr(slicing, "_running", {reaped})
+        signalled: list = []
+        monkeypatch.setattr(slicing.os, "killpg", lambda *a: signalled.append(a))
+
+        slicing.end_running()
+
+        assert signalled == []
 
     def test_a_slice_of_absolute_paths_runs_where_the_working_directory_was_removed(
         self, monkeypatch, mesh, out, tmp_path
@@ -1002,8 +1071,16 @@ class TestWhatIsKeptOfAStream:
 
     def test_c1_controls_and_characters_that_reorder_text_are_dropped(self):
         # A right-to-left override shows a sentence other than the one written.
-        written = "a\u009bb\u202ec\u2066d\u2069e\n"
+        written = "a\u0080b\u202ec\u2066d\u2069e\n"
         assert self._kept(written.encode()) == "abcde\n"
+
+    @pytest.mark.parametrize(
+        "written",
+        ["a\x1b]0;title\x07b\n", "a\x1b]0;title\x1b\\b\n", "a\u009b31mb\n", "a\u009d0;t\u009cb\n"],
+        ids=["osc-bel", "osc-st", "c1-csi", "c1-osc"],
+    )
+    def test_a_title_or_a_one_character_escape_leaves_no_text_behind(self, written):
+        assert self._kept(written.encode()) == "ab\n"
 
     def test_characters_that_break_a_line_are_read_as_line_ends(self):
         # Where they were dropped, the two lines they part read as one.
@@ -1015,6 +1092,22 @@ class TestWhatIsKeptOfAStream:
         # warning block would read on as advice.
         data = b"head\n" + b"x" * (3 * self.K) + b"print warning fragment\nlast\n"
         assert self._kept(data) == "head\n" + "x" * (self.K - 5) + "\nlast\n"
+
+    @pytest.mark.parametrize(
+        "end",
+        [b"\n ", b"\r\n\r\n", b"\n\x1b[0m"],
+        ids=["a-space", "crlf", "an-escape"],
+    )
+    def test_the_end_of_one_long_line_is_kept_whatever_blank_follows_it(self, end):
+        data = b"x" * (3 * self.K) + b" Object too tall" + end
+        assert "Object too tall" in self._kept(data)
+
+    def test_a_tail_that_starts_where_a_line_does_keeps_that_line(self):
+        # The middle dropped ends on a line end, so the tail's first line is whole.
+        first = b"Error: Object too tall\n"
+        tail = first + b"q" * (self.K - len(first) - 1) + b"\n"
+        data = b"x" * (2 * self.K - 1) + b"\n" + tail
+        assert "\nError: Object too tall\n" in self._kept(data)
 
 
 class TestReadingStats:
@@ -1166,15 +1259,26 @@ class TestNoServerPathInWhatTheReaderIsTold:
         assert outcome.warning.startswith("Detected print stability issues")
         assert len(outcome.warning) <= TOLD_MOST
 
-    def test_a_slicer_that_could_not_be_started_names_no_server_path(
-        self, installed, monkeypatch, mesh, out
+    @pytest.mark.parametrize(
+        ("raised", "missing", "said"),
+        [
+            (slicing._NotStarted, True, "could not be started"),
+            (lambda text: OSError(5, text), False, "could not be run"),
+        ],
+        ids=["not-started", "not-run"],
+    )
+    def test_a_slicer_that_could_not_be_started_or_run_names_no_server_path(
+        self, installed, monkeypatch, mesh, out, raised, missing, said
     ):
-        def gone(argv, **_kwargs):
-            raise FileNotFoundError(2, "No such file or directory", "/opt/slicer/bin/prusa-slicer")
+        gone = FileNotFoundError(2, "No such file or directory", "/opt/slicer/bin/prusa-slicer")
 
-        monkeypatch.setattr(slicing, "_run_bounded", gone)
+        def fails(argv, **_kwargs):
+            raise raised(str(gone))
+
+        monkeypatch.setattr(slicing, "_run_bounded", fails)
         outcome = slicing.slice_mesh(mesh, out)
         assert not outcome.ok
+        assert (outcome.missing, said in outcome.detail) == (missing, True), outcome.detail
         assert "/opt" not in outcome.detail
         assert "prusa-slicer" in outcome.detail
 

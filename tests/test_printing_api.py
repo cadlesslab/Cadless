@@ -1531,3 +1531,93 @@ def test_a_model_in_one_piece_still_slices(client, version_with_stl, monkeypatch
     )
     response = client.post(f"/printing/versions/{version_with_stl}/slice")
     assert response.status_code == 200 and response.json()["ok"] is True
+
+
+def test_a_stopping_server_ends_a_slice_in_flight_within_its_graceful_timeout(
+    client, store, version_with_stl, monkeypatch, tmp_path
+):
+    # Served as the entry point and the image serve it. A slice runs in a thread
+    # no request can cut short, and uvicorn runs the lifespan's shutdown, which
+    # ends it, only once the requests in flight are done or cancelled.
+    import http.client
+    import sys
+    import threading
+    import time
+
+    from backend.app import GRACEFUL_SHUTDOWN_SECS
+    from tests.live_server import LiveServer
+
+    slicer = tmp_path / "sleeping-slicer"
+    slicer.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    slicer.chmod(0o755)
+
+    def slow(_mesh, out_path, **_kwargs):
+        done = slicing._run_bounded([str(slicer)], timeout=60, preexec_fn=None)
+        return slicing.SliceOutcome(False, f"ended with {done.returncode}")
+
+    monkeypatch.setattr(slicing, "slice_mesh", slow)
+    live = LiveServer(create_app(store=store), graceful_shutdown_s=GRACEFUL_SHUTDOWN_SECS)
+    try:
+        live.start()
+
+        def post():
+            connection = http.client.HTTPConnection("127.0.0.1", live.port, timeout=30)
+            try:
+                connection.request(
+                    "POST", f"/printing/versions/{version_with_stl}/slice", headers=ACT
+                )
+                connection.getresponse().read()
+            except OSError:
+                pass
+            finally:
+                connection.close()
+
+        threading.Thread(target=post, daemon=True).start()
+        until = time.monotonic() + 30
+        while not slicing._running:
+            assert time.monotonic() < until, "the slice never started"
+            time.sleep(0.01)
+
+        began = time.monotonic()
+        live.stop()
+        took = time.monotonic() - began
+
+        assert live.stopped and took < GRACEFUL_SHUTDOWN_SECS + 5, f"stopped in {took:.1f}s"
+    finally:
+        slicing.end_running()
+        if not live.stopped:
+            live.stop()
+
+
+def test_the_entry_point_and_the_image_serve_with_the_graceful_timeout(tmp_path):
+    import subprocess
+    import sys
+
+    from backend.app import GRACEFUL_SHUTDOWN_SECS
+
+    root = Path(__file__).resolve().parents[1]
+    probe = (
+        "import uvicorn\n"
+        "uvicorn.run = lambda app, **kw: print(kw['timeout_graceful_shutdown'])\n"
+        "import backend.main\nbackend.main.main()\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(root),
+        "CADLESS_DATA_DIR": str(tmp_path / "data"),
+        "CADLESS_CATALOG_ROOT": str(tmp_path / "no-catalog"),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == str(GRACEFUL_SHUTDOWN_SECS)
+
+    command = (root / "backend" / "Dockerfile").read_text().split("\nCMD ")[-1]
+    argv = json.loads(command.replace("\\\n", " "))
+    assert argv[argv.index("--timeout-graceful-shutdown") + 1] == str(GRACEFUL_SHUTDOWN_SECS)
