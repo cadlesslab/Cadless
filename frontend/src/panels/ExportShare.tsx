@@ -10,12 +10,15 @@ import {
   fetchPrintCapability,
   gcodeUrl,
   type PrintCapability,
+  type PartFileKind,
   printHeaders,
   sendVersionToPrinter,
+  solidFileUrl,
   type SliceResult,
   type SlicedPlate,
   sliceVersion,
   type Version,
+  wholeFileUrl,
 } from "../api";
 import { Button, Modal, Tooltip, useToast } from "../components";
 import { errMessage } from "../errors";
@@ -25,8 +28,12 @@ import { givenName, partLabels } from "./partRows";
 import {
   availableFormats,
   chipLabel,
+  type DistinctPart,
+  distinctParts,
   downloadFilename,
   FORMAT_META,
+  PART_FILE_KINDS,
+  partFilename,
   partsOf,
   partsHeldIfShort,
   shareUrl,
@@ -99,7 +106,9 @@ export function closingFor(can: PrintCapability): string {
 
 export function ExportShare({ version }: { version: Version }) {
   const toast = useToast();
-  const [busy, setBusy] = useState<ArtifactKind | null>(null);
+  /** The save in flight: a format of the version's own files, or a distinct
+   * part's or the whole's file, keyed by what it saves. */
+  const [busy, setBusy] = useState<string | null>(null);
   const [printStep, setPrintStep] = useState<"" | "slicing" | "sending" | "saving">("");
   const [sliced, setSliced] = useState<Sliced>(null);
   /** What `sliced` is *now*, readable from inside a handler that has awaited.
@@ -143,8 +152,11 @@ export function ExportShare({ version }: { version: Version }) {
     );
   }
   const formats = availableFormats(version);
-  if (formats.length === 0) return null;
-  const printable = formats.includes("stl");
+  // A version kept in solids keeps no file of any part: it is offered as its
+  // distinct parts, each with its count, and as its whole.
+  const distinct = distinctParts(version);
+  if (formats.length === 0 && distinct === null) return null;
+  const printable = formats.includes("stl") || distinct !== null;
 
   // Whether this browser can talk to a USB device at all. A browser fact rather
   // than a server one, so it is read here and never asked of `PrintCapability`
@@ -215,6 +227,37 @@ export function ExportShare({ version }: { version: Version }) {
     } finally {
       setBusy(null);
     }
+  }
+
+  /** Save one file of a version kept in solids: a distinct part's, or the whole's. */
+  async function savePiece(key: string, url: string, filename: string, what: string) {
+    setBusy(key);
+    try {
+      await fetchAndSave(url, filename);
+      toast.success(`${what} downloaded`);
+    } catch (error) {
+      toast.error(`Couldn't download ${what}`, errMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function savePart(part: DistinctPart, kind: PartFileKind, label: string) {
+    return savePiece(
+      `${part.solid}:${kind}`,
+      solidFileUrl(version.id, part.solid, kind),
+      partFilename(version.id, part, kind),
+      `${part.name} ${label}`,
+    );
+  }
+
+  function saveWhole(kind: PartFileKind, label: string) {
+    return savePiece(
+      `whole:${kind}`,
+      wholeFileUrl(version.id, kind),
+      `model_${version.id}.${kind}`,
+      `Whole model ${label}`,
+    );
   }
 
   /** Slice, then ask. Nothing reaches the printer from this half.
@@ -439,8 +482,49 @@ export function ExportShare({ version }: { version: Version }) {
 
   return (
     <div className="export">
+      {distinct && (
+        <ul className="export-parts" aria-label="Parts">
+          {distinct.map((part) => (
+            <li key={part.solid} className="export-part">
+              <span className="export-part-name">
+                {part.name}
+                {part.count > 1 && <span className="export-part-count"> × {part.count}</span>}
+              </span>
+              {PART_FILE_KINDS.map(({ kind, label, desc }) => (
+                <Tooltip key={kind} label={desc}>
+                  <button
+                    className="export-chip"
+                    aria-label={`${part.name} ${label}`}
+                    disabled={busy != null}
+                    onClick={() => savePart(part, kind, label)}
+                  >
+                    {busy === `${part.solid}:${kind}` ? "…" : label}
+                  </button>
+                </Tooltip>
+              ))}
+            </li>
+          ))}
+          <li className="export-part">
+            <span className="export-part-name">Whole model</span>
+            {PART_FILE_KINDS.map(({ kind, label, desc }) => (
+              <Tooltip key={kind} label={desc}>
+                <button
+                  className="export-chip"
+                  aria-label={`Whole model ${label}`}
+                  disabled={busy != null}
+                  onClick={() => saveWhole(kind, label)}
+                >
+                  {busy === `whole:${kind}` ? "…" : label}
+                </button>
+              </Tooltip>
+            ))}
+          </li>
+        </ul>
+      )}
       <div className="export-formats">
-        {formats.map((kind) => (
+        {/* Kept in solids, its distinct parts above are its files: a part
+            file of its own, where one was also kept, is one of them placed. */}
+        {(distinct ? [] : formats).map((kind) => (
           <Tooltip key={kind} label={FORMAT_META[kind].desc}>
             <button
               className="export-chip"

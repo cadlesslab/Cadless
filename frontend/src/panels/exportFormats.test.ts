@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Version } from "../api";
-import { availableFormats, downloadFilename, partsOf, shareUrl } from "./exportFormats";
+import { availableFormats, distinctParts, downloadFilename, partsOf, shareUrl } from "./exportFormats";
 
 type Ref = Version["artifacts"][number];
 
@@ -77,5 +77,27 @@ describe("export formats", () => {
   it("builds a share URL with the project id in the path and the version in ?v", () => {
     const url = shareUrl("https://app.example", "/apps/cadless/", 2, 5);
     expect(url).toBe("https://app.example/apps/cadless/2?v=5");
+  });
+});
+
+describe("distinctParts", () => {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const part = (index: number, name: string, solid?: number) => ({
+    index, name, path: [], color: null,
+    ...(solid === undefined ? {} : { solid, location: at }),
+  });
+
+  it("counts each solid once, named by the first part placing it", () => {
+    const parts = [part(0, "wheel", 0), part(1, "body", 1), part(2, "spare", 0)];
+    expect(distinctParts({ parts })).toEqual([
+      { solid: 0, name: "wheel", count: 2 },
+      { solid: 1, name: "body", count: 1 },
+    ]);
+  });
+
+  it("is none where any part does not say which solid it places", () => {
+    expect(distinctParts({ parts: [part(0, "a", 0), part(1, "b")] })).toBeNull();
+    expect(distinctParts({ parts: [] })).toBeNull();
+    expect(distinctParts({ parts: undefined })).toBeNull();
   });
 });

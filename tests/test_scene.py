@@ -965,3 +965,73 @@ def test_once_a_tree_s_merged_meshes_are_at_their_bound_no_leaf_is_read_for_more
     for node in built.nodes:
         assert [b.lod for b in asyncio.run(store.get_node(node.key)).blobs] == [MERGED_REFUSED_LOD]
     assert read == []
+
+
+# --- a distinct part's file by its key ---------------------------------------------
+
+
+def _stl_corners(data: bytes) -> list[tuple[float, ...]]:
+    (count,) = struct.unpack_from("<I", data, 80)
+    return [
+        tuple(round(v, 4) for v in struct.unpack_from("<9f", data, 84 + 50 * n + 12))
+        for n in range(count)
+    ]
+
+
+def test_an_item_s_stl_by_key_is_the_same_bytes_from_every_version_holding_it(
+    store, solids, tmp_path
+):
+    _kept(store, solids, tmp_path, A, name="mine")
+    _kept(store, solids, tmp_path, B, name="theirs")
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        fetched = [client.get(f"/items/{wheel}/file/stl", headers={"x-who": who}) for who in (A, B)]
+
+    assert [r.status_code for r in fetched] == [200, 200]
+    assert fetched[0].headers["content-type"] == "model/stl"
+    assert fetched[0].content == fetched[1].content
+    # The wheel's own triangle, at its own origin, wherever the car places it.
+    size = _SIZES[b"wheel"] + _FINER[0]
+    assert len(_stl_corners(fetched[0].content)) == 1
+    assert max(abs(v) for v in _stl_corners(fetched[0].content)[0]) == pytest.approx(size, abs=1e-3)
+
+
+def test_an_item_s_3mf_by_key_holds_its_one_solid(store, solids, tmp_path):
+    import io
+    import zipfile
+
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        got = client.get(f"/items/{body}/file/3mf")
+
+    assert got.status_code == 200 and got.headers["content-type"] == "model/3mf"
+    model = zipfile.ZipFile(io.BytesIO(got.content)).read("3D/3dmodel.model").decode()
+    assert model.count("<object ") == 1
+
+
+def test_an_item_file_key_the_reader_cannot_see_is_not_served(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        theirs = client.get(f"/items/{body}/file/stl", headers={"x-who": B})
+        unknown = client.get(f"/items/{'0' * 64}/file/stl", headers={"x-who": B})
+        mine = client.get(f"/items/{body}/file/stl", headers={"x-who": A})
+
+    assert (theirs.status_code, unknown.status_code, mine.status_code) == (404, 404, 200)
+    assert theirs.json() == unknown.json()
+
+
+@pytest.mark.parametrize("path", ["file/obj", "file/glb", "file/step"])
+def test_an_item_file_of_a_kind_its_entry_does_not_serve_is_not_found(
+    store, solids, tmp_path, path
+):
+    # An entry holds its meshes: no STEP is kept with a measured solid.
+    _kept(store, solids, tmp_path, A)
+    (body, _wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        assert client.get(f"/items/{body}/{path}").status_code == 404

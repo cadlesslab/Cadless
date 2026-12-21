@@ -286,6 +286,59 @@ describe("ExportShare", () => {
   });
 });
 
+/** A kit kept in solids: a body and four wheels placing one solid, and no part file. */
+function kitInSolids(): Version {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const names = ["body", "wheel", "wheel", "wheel", "wheel"];
+  return {
+    ...version(["solid_glb", "solid_step", "assembly_glb", "assembly_step"]),
+    parts: names.map((name, index) => ({
+      index, name, path: [], color: null, solid: index === 0 ? 0 : 1, location: at,
+    })),
+  };
+}
+
+describe("ExportShare kept in solids", () => {
+  it("offers each distinct part once, with how many the kit places", () => {
+    renderShare(kitInSolids());
+
+    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows[0]).toMatch(/^body(?!.*×)/);
+    expect(rows[1]).toMatch(/^wheel × 4/);
+    expect(rows[2]).toMatch(/^Whole model/);
+    expect(screen.getAllByRole("button", { name: /^wheel / })).toHaveLength(3);
+  });
+
+  it("saves a distinct part's file from its solid, whatever placed it", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare(kitInSolids());
+
+    fireEvent.click(screen.getByRole("button", { name: "wheel STL" }));
+
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/solids/1/file/stl");
+    await waitFor(() => expect(screen.getByText("wheel STL downloaded")).toBeInTheDocument());
+  });
+
+  it("saves the whole as a file of its own", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare(kitInSolids());
+
+    fireEvent.click(screen.getByRole("button", { name: "Whole model 3MF" }));
+
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/artifacts/3mf");
+  });
+
+  it("offers printing for a kit with no part file of its own", () => {
+    renderShare(kitInSolids());
+
+    expect(screen.getByRole("button", { name: /Print/ })).toBeInTheDocument();
+  });
+});
+
 describe("ExportShare printing", () => {
   afterEach(() => vi.clearAllMocks());
 

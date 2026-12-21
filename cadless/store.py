@@ -3162,6 +3162,25 @@ class Store:
             ).fetchone()
         return None if row is None else Blob(*row)
 
+    async def readable_blob(self, key: str, file: str, *, owner: Owner = UNSCOPED) -> Blob | None:
+        """The blob row of the file ``file`` of the node ``key``, where ``owner`` may read it.
+
+        Read as :meth:`readable_mesh` reads a mesh's, for any file an entry
+        holds -- its STEP among them: ``None`` alike where there is no such node,
+        no such file or no such version.
+        """
+        readable, params = _readable_through(owner, "o")
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT b.kind, b.path, b.bytes, b.sha256, b.lod FROM blobs b"
+                    " WHERE b.key = ? AND b.path = ?"
+                    f" AND EXISTS (SELECT 1 FROM node_owners o{readable} WHERE o.key = b.key)",
+                    (key, f"{key[:2]}/{key}/{file}", *params),
+                )
+            ).fetchone()
+        return None if row is None else Blob(*row)
+
     async def record_node_interface(self, key: str, interface: Mapping[str, Any]) -> None:
         """Record what the node ``key`` shows a parent: its envelope and its features.
 

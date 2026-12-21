@@ -1,5 +1,5 @@
 /** Export format metadata + helpers. Pure / unit-tested. */
-import type { ArtifactKind, Version } from "../api";
+import type { ArtifactKind, PartFileKind, Version } from "../api";
 
 export const FORMAT_META: Record<ArtifactKind, { label: string; desc: string }> = {
   step: { label: "STEP", desc: "B-Rep — engineering / CAD interchange" },
@@ -92,4 +92,47 @@ export function shareUrl(origin: string, base: string, projectId: number, versio
   const url = new URL(path, origin);
   url.searchParams.set("v", String(versionId));
   return url.toString();
+}
+
+/** One distinct solid of a version kept in solids, and how many of its parts place it. */
+export interface DistinctPart {
+  solid: number;
+  /** What the first part placing it is called. */
+  name: string;
+  count: number;
+}
+
+/** What each distinct part is offered as, in display order. */
+export const PART_FILE_KINDS: { kind: PartFileKind; label: string; desc: string }[] = [
+  { kind: "step", label: "STEP", desc: "B-Rep — engineering / CAD interchange" },
+  { kind: "stl", label: "STL", desc: "Mesh — 3D printing" },
+  { kind: "3mf", label: "3MF", desc: "Mesh with each part named — 3D printing" },
+];
+
+/** The version's distinct parts, each once with its count, in the order the
+ * parts first place them; null where its parts do not all say which solid they
+ * place, and it is offered as its own part files as it always was.
+ *
+ * A kit placing one wheel four times then offers one wheel, "× 4", rather than
+ * four saves of the same file: a solid's file is at its own origin, so the
+ * four would be the same bytes. */
+export function distinctParts(version: Pick<Version, "parts">): DistinctPart[] | null {
+  const parts = version.parts ?? [];
+  if (parts.length === 0) return null;
+  const found = new Map<number, DistinctPart>();
+  for (const part of parts) {
+    if (typeof part.solid !== "number" || !Array.isArray(part.location)) return null;
+    const seen = found.get(part.solid);
+    if (seen) seen.count += 1;
+    else found.set(part.solid, { solid: part.solid, name: part.name, count: 1 });
+  }
+  return [...found.values()];
+}
+
+/** What to save a distinct part's file as: its number and name, as a piece's. */
+export function partFilename(versionId: number, part: DistinctPart, kind: PartFileKind): string {
+  return downloadFilename(versionId, kind as ArtifactKind, part.solid, part.name).replace(
+    `model_${versionId}_p`,
+    `model_${versionId}_solid`,
+  );
 }

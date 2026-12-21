@@ -659,3 +659,36 @@ def test_a_version_of_part_files_keeps_no_3mf_and_writes_none(client, store):
 
     assert client.get(f"/versions/{vid}/artifacts/3mf").status_code == 404
 
+
+# --- a distinct part's file by its number in a version ----------------------------
+
+
+def test_a_kept_solid_s_stl_is_at_its_own_origin_wherever_its_parts_place_it(client, store):
+    import struct
+
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/solids/0/file/stl")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/stl"
+    assert f"model_{vid}_solid0.stl" in r.headers["content-disposition"]
+    (count,) = struct.unpack_from("<I", r.content, 80)
+    corner = struct.unpack_from("<9f", r.content, 84 + 12)
+    assert count == 1 and round(corner[3], 3) == 1.0  # not moved by four
+
+
+def test_a_kept_solid_s_step_and_3mf_are_offered_by_its_number(client, store):
+    vid = _seed_kept_only(store)
+
+    step = client.get(f"/versions/{vid}/solids/0/file/step")
+    three = client.get(f"/versions/{vid}/solids/0/file/3mf")
+
+    assert step.status_code == 200 and step.content == b"ISO-10303-21; solid"
+    assert three.status_code == 200 and three.headers["content-type"] == "model/3mf"
+
+
+@pytest.mark.parametrize("path", ["1/file/stl", "0/file/obj", "0/file/glb"])
+def test_a_solid_or_kind_a_version_does_not_keep_is_not_found(client, store, path):
+    vid = _seed_kept_only(store)
+
+    assert client.get(f"/versions/{vid}/solids/{path}").status_code == 404
