@@ -18,7 +18,7 @@ from worker import service
 
 #: A toolchain in the form one is written in, that this process does not build on.
 _ELSEWHERE = "build123d=build123d==0.0.1;ocp=cadquery-ocp==0.0.1;python=3.0;" + (
-    f"platform=elsewhere-none;runtime={'0' * 64};helpers=-;fonts=-"
+    f"platform=elsewhere-none;runtime={'0' * 64};helpers=-;fonts=" + "ef" * 32
 )
 _KEY = "a" * 64
 

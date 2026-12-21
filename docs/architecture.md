@@ -17,7 +17,7 @@ React client -> FastAPI API -> provider-neutral AI engine
 | --- | --- |
 | `frontend/` | Vite/React UI, REST and SSE client, three.js GLB viewport that also plays a checked assembly apart and back together |
 | `backend/` | HTTP, persistence coordination, generation streaming, settings, and the jobs a route answers at once and finishes later (`jobs`: a package import) |
-| `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`; nothing records an interface yet, so it answers only once something does; `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
+| `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it, and the fonts a recipe's `Text` may draw in under `fonts/`, keyed by the toolchain); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`; nothing records an interface yet, so it answers only once something does; `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
 | `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked, stored under `imported-items/` and held per importer, its root opened as a format-1 item of one flattened step. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
@@ -195,11 +195,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    SSE. A chat turn may carry reference images alongside its text, or instead of
    it; they are gated at the request boundary — format, size, count, and whether
    the configured models can read one — and refused there when they cannot work.
-   The turn belongs to the app rather than to its response (`backend/turns.py`).
-   A client that goes away stops reading, and the turn still settles. Stop
-   (`POST /projects/{id}/chat/stop`) ends it at its next boundary as `stopped`.
-   A turn the server's going away ends is settled `interrupted`, by the
-   shutdown drain or by the next start (see `docs/pipeline.md`).
+   The turn belongs to the app (`backend/turns.py`): a client that goes away
+   stops reading and the turn still settles; Stop (`POST /projects/{id}/chat/stop`)
+   ends it at its next boundary as `stopped`; one the server's going away ends is
+   settled `interrupted`, by the shutdown drain or the next start (`docs/pipeline.md`).
 2. The engine assembles the prompt and asks the selected provider for build123d
    source through the provider-neutral interface. An attached image travels with
    that prompt to every code-generating call of the turn: the fresh run, a
@@ -352,9 +351,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    verdict on it — and its findings go back to where the edit was made.
    The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
    a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
-   stored leaves are read, only a touched leaf is built. A lone leaf's script takes
-   its new params; a members tree's keeps its parent's, marked `from_tree` against
-   whole-script edits. One built at another scale is not node-edited yet.
+   stored leaves are read, only a touched leaf is built; `split` cuts a leaf into two
+   members, each its recipe keeping one half (`keep=`). A lone leaf is its version's
+   script; a members tree keeps its parent's, marked `from_tree`; none at another
+   scale yet. Chat's node tools (`CADLESS_AGENT_NODE_TOOLS`, `node_turn.py`) write here.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

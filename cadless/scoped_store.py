@@ -308,6 +308,19 @@ class ScopedStore:
             version_id, items, root, solids=solids, export_dir=export_dir, owner=self._owner
         )
 
+    async def build_project_tree(
+        self,
+        project_id: int,
+        items: Mapping[str, Any],
+        root: str,
+        *,
+        solids: SolidStore,
+        export_dir: str,
+    ) -> ExecResult:
+        return await self._store.build_project_tree(
+            project_id, items, root, solids=solids, export_dir=export_dir, owner=self._owner
+        )
+
     # ---- artifacts ------------------------------------------------------
     async def add_artifact(self, version_id: int, kind: str, path: str) -> Artifact:
         return await self._store.add_artifact(version_id, kind, path, owner=self._owner)

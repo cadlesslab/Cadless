@@ -5,6 +5,7 @@ gate in front of it, so that each pins what the namespace alone hands out.
 Marked build123d: the build123d view is built from the real package.
 """
 
+import logging
 import math
 
 import pytest
@@ -240,3 +241,48 @@ def test_run_script_refuses_what_the_gate_refuses():
         run_script("g = (x for x in [1])\nresult = g.gi_frame\n", "<generated>")
 
     assert any(r.startswith("interpreter-internals") for r in refused.value.reasons)
+
+
+# --- text, drawn only in the fonts the engine ships ---------------------------
+
+_TEXT = "from build123d import *\nresult = extrude(Text({text!r}, 8, font={font!r}), 2)\n"
+
+
+def test_text_is_drawn_from_the_shipped_file_whatever_the_machine_has_installed(caplog):
+    from pathlib import Path
+
+    import cadless.item_key as item_key
+
+    shipped = Path(item_key.__file__).parent / "fonts" / "DejaVuSans.ttf"
+    caplog.set_level(logging.INFO, logger="build123d")
+
+    made = run_script(_TEXT.format(text="A1", font="DejaVu Sans"), "<text>")["result"]
+
+    assert made.volume > 0
+    drawn = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Creating text")]
+    assert drawn and all(message.endswith(f"located at {shipped}") for message in drawn)
+
+
+def test_text_in_a_font_not_shipped_is_refused_naming_it():
+    with pytest.raises(ValueError, match="'Arial'.*'DejaVu Sans'"):
+        run_script(_TEXT.format(text="A1", font="Arial"), "<text>")
+
+
+def test_text_without_a_font_is_refused_rather_than_drawn_in_build123d_s_default():
+    with pytest.raises(ValueError, match="name its font"):
+        run_script("from build123d import *\nresult = extrude(Text('A1', 8), 2)\n", "<text>")
+
+
+def test_a_character_the_shipped_font_lacks_is_refused_rather_than_drawn_from_another():
+    # No shipped font draws Han characters, which a machine may fill in from any font.
+    with pytest.raises(ValueError, match="does not draw"):
+        run_script(_TEXT.format(text="A中", font="DejaVu Sans"), "<text>")
+
+
+# A font_path written as a keyword is refused by the script gate before this;
+# unpacked, only the Text a script is handed sees it.
+@pytest.mark.parametrize("given", ["**{'font_path': 'x.ttf'}", "font_style=FontStyle.BOLD"])
+def test_text_from_elsewhere_than_the_shipped_face_is_refused(given):
+    code = f"from build123d import *\nresult = extrude(Text('A1', 8, font='DejaVu Sans', {given}), 2)\n"
+    with pytest.raises(ValueError, match="shipped"):
+        run_script(code, "<text>")

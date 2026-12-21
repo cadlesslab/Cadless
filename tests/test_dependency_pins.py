@@ -104,3 +104,14 @@ def test_the_build_backend_is_bounded_too():
         if not any(s.operator in ("<", "<=", "==", "~=") for s in Requirement(line).specifier)
     ]
     assert not unbounded, f"build-system requirement has no upper bound: {unbounded}"
+
+
+def test_a_distribution_the_engine_imports_itself_is_declared():
+    """Policy lock: fontTools, which ``script_runtime`` imports, is declared.
+
+    Decision held: a distribution the engine imports itself is declared, not
+    left to arrive through build123d. Cost of losing it: fontTools vanishes,
+    and text recipes fail, once build123d stops pulling in ezdxf.
+    """
+    runtime = tomllib.loads(_PYPROJECT.read_text())["project"]["dependencies"]
+    assert "fonttools" in {canonicalize_name(Requirement(line).name) for line in runtime}

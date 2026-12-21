@@ -180,6 +180,7 @@ Every variable is optional. See `.env.example` for the full list.
 | `CADLESS_SOLID_STORE_GRACE_SECS` | `3600` | The least time a stored solid no one holds is kept after it was last stored, found or read, and how old what a cut-short put left must be before it is removed, at startup's sweep too; at least 60. The API collects at startup and this often after |
 | `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES` | `1073741824` | The most bytes the stored solids no one holds may take, those within the grace period included, before the least recently used past it go; they are kept for a later build that makes one again. Held solids count for nothing here. `0` keeps none past the grace period |
 | `CADLESS_ASSEMBLY_ENABLED` | `false` | Lets a turn ask for a part split into interlocking pieces that fit the printer's bed (the chat's **Assembly** toggle) |
+| `CADLESS_AGENT_NODE_TOOLS` | `false` | Lets a chat turn write a model of several parts as a tree, one leaf or placement at a time (outline, write_leaf, edit_leaf, ...), rather than as one script |
 | `CADLESS_PROXY_PORT` | `8800` | Published port |
 
 ---

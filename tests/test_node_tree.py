@@ -7,8 +7,10 @@ import pytest
 from cadless import closure
 from cadless.closure import ClosureRefused, Leaf, Members, Stored, build_closure, resolve
 from cadless.config import Settings
+from cadless.item_key import helpers_called
 from cadless.members import build_nodes
 from cadless.node_tree import (
+    HERE,
     LeafNode,
     Member,
     MembersNode,
@@ -25,6 +27,7 @@ from cadless.node_tree import (
     rekeyed,
     reparametrized,
     same_tree,
+    split,
     to_closure,
     with_member,
     without_member,
@@ -418,3 +421,78 @@ def test_a_refusal_quotes_an_unknown_param_s_name_cut_short():
 
     assert "x" * 40 + "..." in str(refused.value)
     assert "x" * 41 not in str(refused.value)
+
+
+# ---- seams -------------------------------------------------------------------
+
+PLATE = "from build123d import Box\nparams = {'w': 300.0}\nresult = Box(params['w'], 100, 10)\n"
+SEAM = {"origin": (0.0, 0.0, 0.0), "normal": (1.0, 0.0, 0.0), "insert_along": (0, 0, 1)}
+
+
+def test_a_seam_makes_the_leaf_two_members_each_a_recipe_of_its_own():
+    tree = _tree()
+
+    made = split(tree, "body", clearance=0.2, **SEAM)
+
+    body = made.members[0]
+    assert (body.name, body.pose, body.node.key, made.key) == ("body", HERE, None, None)
+    assert [m.name for m in body.node.members] == ["behind", "ahead"]
+    assert all(m.pose == HERE and m.color is None for m in body.node.members)
+    behind, ahead = (m.node for m in body.node.members)
+    assert (behind.key, behind.params, behind.types) == (None, {"w": 3.0}, {"w": "float"})
+    assert behind.recipe.startswith(BOX) and ahead.recipe.startswith(BOX)
+    assert "keep='behind'" in behind.recipe and "keep='ahead'" in ahead.recipe
+    assert helpers_called(behind.recipe) == frozenset({"split_and_join"})
+    # The axle was not touched, so it keeps its key.
+    assert made.members[1] == tree.members[1]
+
+
+def test_a_root_leaf_split_becomes_a_members_root():
+    made = split(LeafNode(K[0], PLATE, {"w": 300.0}), "", clearance=0.2, **SEAM)
+
+    assert isinstance(made, MembersNode)
+    assert [m.name for m in made.members] == ["behind", "ahead"]
+
+
+@pytest.mark.build123d
+def test_each_half_s_recipe_builds_the_half_split_and_join_gives():
+    from build123d import Axis, Plane
+
+    from cadless.joinery import split_and_join
+    from cadless.script_runtime import run_script
+
+    made = split(LeafNode(None, PLATE, {"w": 300.0}), "", clearance=0.2, **SEAM)
+    whole = run_script(PLATE, "<plate>")["result"]
+    pair = split_and_join(whole, Plane(origin=(0, 0, 0), z_dir=(1, 0, 0)), Axis.Z, 0.2)
+
+    for member, expected in zip(made.members, pair, strict=True):
+        built = run_script(member.node.recipe, "<half>")["result"]
+        assert built.volume == pytest.approx(expected.volume, rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"insert_along": (1, 1, 0)}, "one of the six axis directions"),
+        ({"insert_along": "Z"}, "one of the six axis directions"),
+        ({"normal": (0.0, 0.0, 0.0)}, "the seam's normal"),
+        ({"origin": (0.0, float("nan"), 0.0)}, "three finite numbers"),
+        ({"clearance": float("inf")}, "clearance"),
+        ({"origin": (10**400, 0.0, 0.0)}, "three finite numbers"),
+        ({"clearance": 10**400}, "clearance"),
+    ],
+)
+def test_a_seam_that_cannot_be_written_is_refused(change, said):
+    given = {**SEAM, "clearance": 0.2, **change}
+
+    with pytest.raises(NodeRefused, match=said):
+        split(_tree(), "body", **given)
+
+
+def test_only_a_leaf_with_a_recipe_of_its_own_is_split():
+    part = MembersNode(None, (Member("one", LeafNode(K[0], None, part=0)),))
+
+    with pytest.raises(NodeConflict, match="made of members"):
+        split(_tree(), "axle", clearance=0.2, **SEAM)
+    with pytest.raises(NodeConflict, match="one part of a script"):
+        split(part, "one", clearance=0.2, **SEAM)

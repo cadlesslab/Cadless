@@ -54,6 +54,15 @@ tie commercial-use rights to account type or subscription tier.
 The full resolved dependency tree is in `pyproject.toml` and
 `frontend/package.json`.
 
+## Fonts shipped for recipes
+
+| Font | Files | License |
+|------|-------|---------|
+| [DejaVu](https://dejavu-fonts.github.io/) Sans and Sans Mono 2.37, regular, unmodified | `cadless/fonts/DejaVuSans.ttf`, `cadless/fonts/DejaVuSansMono.ttf` | Bitstream Vera Fonts licence; DejaVu changes public domain (`cadless/fonts/LICENSE`) |
+
+A recipe that draws text draws it in one of these, so a leaf that draws text has a
+key: the toolchain names them by digest. They ship inside the Python package.
+
 ## Bundled in the API container image
 
 | Project | Role | License |

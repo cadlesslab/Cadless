@@ -2810,6 +2810,28 @@ class Store:
         await self._writable_version(version_id, owner)
         return await build_closure(items, root, store=self, solids=solids, export_dir=export_dir)
 
+    async def build_project_tree(
+        self,
+        project_id: int,
+        items: Mapping[str, Any],
+        root: str,
+        *,
+        solids: SolidStore,
+        export_dir: str,
+        owner: Owner = UNSCOPED,
+    ) -> ExecResult:
+        """Build the closure ``root`` heads in ``items`` into ``export_dir``, for a new
+        version of ``project_id`` that changes none before it.
+
+        As :meth:`build_version_tree`, scoped as a write to the project: raises
+        :class:`LookupError` when this owner may not write it, before anything is
+        keyed, read or built.
+        """
+        from cadless.closure import build_closure  # noqa: PLC0415
+
+        await self._writable_project(project_id, owner)
+        return await build_closure(items, root, store=self, solids=solids, export_dir=export_dir)
+
     async def parents_first(self, keys: Sequence[str]) -> list[str]:
         """``keys`` once each, every node after each of them it is a member of."""
         wanted = list(dict.fromkeys(keys))
@@ -2842,6 +2864,15 @@ class Store:
         # None holds itself through others -- a node's key is made of its
         # members' -- but none is dropped if one did.
         return ordered + [key for key in wanted if waiting[key]]
+
+    async def _writable_project(self, project_id: int, owner: Owner) -> None:
+        """Raise :class:`LookupError` unless ``owner`` may write the project ``project_id``."""
+        pred, owner_params = _owner_sql(owner, write=True)
+        mine = f"SELECT 1 FROM projects WHERE projects.id = ? AND {pred}"
+        async with self._connect() as db:
+            found = await (await db.execute(mine, (project_id, *owner_params))).fetchone()
+        if found is None:
+            raise LookupError(f"no project {project_id} for this owner")
 
     async def _writable_version(self, version_id: int, owner: Owner) -> None:
         """Raise :class:`LookupError` unless ``owner`` may write the version ``version_id``."""

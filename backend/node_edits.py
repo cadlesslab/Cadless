@@ -16,6 +16,7 @@ millimetres, writable before anything is keyed or built -- are made once, here.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -43,14 +44,16 @@ from cadless.node_tree import (
     rekeyed,
     reparametrized,
     same_tree,
+    split,
     to_closure,
     with_member,
     without_member,
 )
+from cadless.node_turn import misses, path_at
 from cadless.params import apply_param_overrides
 from cadless.pipeline import judge_rebuilt
 from cadless.scoped_store import ScopedStore
-from cadless.solid_store import SolidStore
+from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import ScriptVersion
 from cadless.validation import validate_code
 
@@ -140,20 +143,71 @@ async def change(
     made = edit(tree)
     if not unchanged and same_tree(made, tree):
         raise NodeRefused("the change leaves the tree as it is, so nothing was written")
+    return await write_tree(
+        store,
+        version.project_id,
+        made,
+        parent=version,
+        was=tree,
+        prompt=version.prompt,
+        built_as_assembly=version.built_as_assembly,
+        unchanged=unchanged,
+    )
+
+
+async def write_tree(
+    store: ScopedStore,
+    project_id: int,
+    made: Node,
+    *,
+    parent: ScriptVersion | None,
+    prompt: str,
+    built_as_assembly: bool,
+    was: Node | None = None,
+    unchanged: bool = False,
+    envelopes: Mapping[tuple[int, ...], tuple[float, float, float]] | None = None,
+) -> Changed:
+    """Build ``made`` as a closure in mm and write it as a new version of ``project_id``.
+
+    ``parent`` is the version it changes (``None`` for a project with none yet)
+    and ``was`` that version's tree, where it records one. Each leaf the store
+    holds is read, not built; the build is held to the assembly check where
+    ``built_as_assembly`` asks for it, and to ``envelopes`` (each leaf's, by its
+    place); the tree is re-keyed above its leaves and recorded with the version.
+    A tree left as ``was`` keeps the parent's script, params and mark; any
+    other's script is as :func:`_script_of` writes it. Made current, except
+    where ``unchanged`` and the parent was not current.
+
+    Raises :class:`NodeNotFound` where this owner may not write the parent or
+    the project, :class:`ClosureRefused` where the tree cannot be built as it
+    stands, :class:`BuildFailed` where it was built and failed, the assembly
+    check refused it, or no worker could build it, and :class:`NodeConflict`
+    where the version could not be written; each before anything is written.
+    """
+    project = await store.get_project(project_id)
     sent = to_closure(made)
-    spec = await assembly_spec_for(version.built_as_assembly)
+    spec = await assembly_spec_for(built_as_assembly)
     with made_run(store.artifacts_dir) as staging:
         try:
-            res = await store.build_version_tree(
-                version_id,
-                sent.items,
-                sent.root,
-                solids=SolidStore.for_settings(),
-                export_dir=str(staging),
-            )
+            if parent is not None:
+                res = await store.build_version_tree(
+                    parent.id,
+                    sent.items,
+                    sent.root,
+                    solids=SolidStore.for_settings(),
+                    export_dir=str(staging),
+                )
+            else:
+                res = await store.build_project_tree(
+                    project_id,
+                    sent.items,
+                    sent.root,
+                    solids=SolidStore.for_settings(),
+                    export_dir=str(staging),
+                )
         except LookupError:
             # Readable but not writable: nothing was keyed or built for it.
-            raise NodeNotFound("version not found") from None
+            raise NodeNotFound("version not found" if parent else "project not found") from None
         except ClosureRefused as refused:
             raise ClosureRefused(sent.told(str(refused))) from None
         if not res.ok:
@@ -172,25 +226,27 @@ async def change(
             raise BuildFailed(
                 "a leaf was built but not kept, so the tree has no key: " + _keys(unstored)
             )
-        keyed = rekeyed(
-            made, {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
-        )
-        if same_tree(made, tree):
-            code, parameters, from_tree = version.code, version.parameters, version.from_tree
+        built = {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
+        missed = await _past_envelopes(made, built, envelopes or {})
+        if missed:
+            raise BuildFailed("; ".join(missed))
+        keyed = rekeyed(made, built)
+        if parent is not None and was is not None and same_tree(made, was):
+            code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
-            code, parameters, from_tree = _script_of(version, made)
+            code, parameters, from_tree = _script_of(parent, made, was)
         try:
             written = await store.add_version(
-                version.project_id,
-                version.prompt,
+                project_id,
+                prompt,
                 code,
                 True,
                 None,
                 res.volume,
                 res.bbox,
                 parameters=parameters,
-                parent_version_id=version.id,
-                built_as_assembly=version.built_as_assembly,
+                parent_version_id=None if parent is None else parent.id,
+                built_as_assembly=built_as_assembly,
                 parts=_listed(res.parts, made),
                 # A closure builds in millimetres, as every leaf is keyed in them.
                 export_scale=1.0,
@@ -200,8 +256,12 @@ async def change(
         except LookupError as gone:
             raise NodeConflict(f"nothing was written: {gone}") from None
         await artifact_io.copy_and_register(store, written.id, staging)
-    if not unchanged or (project is not None and project.current_version_id == version.id):
-        await store.set_current_version(version.project_id, written.id)
+    if (
+        not unchanged
+        or parent is None
+        or (project is not None and project.current_version_id == parent.id)
+    ):
+        await store.set_current_version(project_id, written.id)
     await store.merge_version_meshes(written.id, SolidStore.for_settings())
     return Changed(
         await store.get_version(written.id) or written,
@@ -209,6 +269,41 @@ async def change(
         list(res.solids or []),
         assembly_findings(verdict),
     )
+
+
+async def _past_envelopes(
+    made: Node,
+    built: Mapping[tuple[int, ...], str],
+    envelopes: Mapping[tuple[int, ...], tuple[float, float, float]],
+) -> list[str]:
+    """Each leaf whose stored solid is past the envelope given for its place, as a sentence.
+
+    Read from what the store measured of each built solid, so no tree is written
+    with a leaf that misses its interface, whatever was said of it before. A
+    solid whose measurement cannot be read is a miss: it cannot be shown to fit.
+    Read off the loop, as the store reads from disk. Raises :class:`BuildFailed`
+    where the store refuses a measurement.
+    """
+    solids = SolidStore.for_settings()
+    found = []
+    for at, sides in envelopes.items():
+        key = built.get(at)
+        try:
+            measured = None if key is None else await asyncio.to_thread(solids.measured, key)
+        except SolidRefused as refused:
+            raise BuildFailed(f"{_place_name(made, at)}: {refused}") from refused
+        missed = (
+            "its size cannot be read"
+            if measured is None
+            else misses(tuple(measured.bbox), tuple(sides))  # type: ignore[arg-type]
+        )
+        if missed is not None:
+            found.append(f"{_place_name(made, at)}: misses its interface: {missed}")
+    return found
+
+
+def _place_name(root: Node, at: tuple[int, ...]) -> str:
+    return path_at(root, at) or "the root"
 
 
 def _keys(entries: list[dict]) -> str:
@@ -232,24 +327,38 @@ def _failed(res) -> BuildFailed:
     return BuildFailed("the build failed" + (" at the leaves " + _keys(failed) if failed else ""))
 
 
-def _script_of(version: ScriptVersion, made: Node) -> tuple[str | None, dict, bool]:
-    """The script, parameters and mark of the version a change of ``version``'s tree to ``made`` writes.
+def _script_of(
+    version: ScriptVersion | None, made: Node, was: Node | None
+) -> tuple[str | None, dict, bool]:
+    """The script, parameters and mark of the version that writes ``made`` over ``version``.
 
     A tree that is one leaf with a recipe of its own is that recipe with its
-    params, so its script is the version's with those params written over its
-    own, and it is not marked. Any other keeps the version's script, which then
-    does not hold the change, and is marked so it is changed only by node
-    edits.
+    params, so its script holds it unmarked: the version's script with those
+    params written over its own where the recipe is the one ``was`` held, and
+    otherwise the leaf's own recipe, rewritten since, with its params. Any other
+    tree keeps the version's script (none, without a version), which then does
+    not hold the change, and is marked so it is changed only by node edits.
     """
-    if isinstance(made, LeafNode) and made.part is None and version.code and not version.from_tree:
+    if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
+        kept = (
+            version is not None
+            and version.code
+            and not version.from_tree
+            and isinstance(was, LeafNode)
+            and was.recipe == made.recipe
+        )
+        base = version.code if kept else made.recipe
         try:
-            code = apply_param_overrides(version.code, dict(made.params))
+            code = apply_param_overrides(base, dict(made.params))
         except ValueError:
             # A literal that cannot take these params as written: the script is
             # kept as it is, and marked, as any other tree's is.
             code = None
         if code is not None:
-            return code, {**version.parameters, **made.params}, False
+            held = {**version.parameters} if kept and version is not None else {}
+            return code, {**held, **made.params}, False
+    if version is None:
+        return None, {}, True
     # TECH-DEBT: the script is the parent's until the tree is flattened back
     # into one / writing a version's script from its tree resolves it.
     return version.code, version.parameters, True
@@ -348,6 +457,36 @@ async def add_member(
         return with_member(tree, path, Member(name, node, at, color))  # type: ignore[arg-type]
 
     return await change(store, version_id, edit, action="add a member")
+
+
+async def split_leaf(
+    store: ScopedStore,
+    version_id: int,
+    path: str,
+    *,
+    origin: object,
+    normal: object,
+    insert_along: object,
+    clearance: object,
+) -> Changed:
+    """Cut the leaf ``path`` names at a seam into two members, each built as a leaf of its own.
+
+    As :func:`cadless.node_tree.split` makes the change; the halves are then
+    built and checked as any other change's members are.
+    """
+    return await change(
+        store,
+        version_id,
+        lambda tree: split(
+            tree,
+            path,
+            origin=origin,
+            normal=normal,
+            insert_along=insert_along,
+            clearance=clearance,
+        ),
+        action="cut it at a seam",
+    )
 
 
 async def remove_member(store: ScopedStore, version_id: int, path: str) -> Changed:

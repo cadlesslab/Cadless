@@ -89,6 +89,10 @@ _VOLUME_SHARE = 1e-6
 _EPS = 1e-6
 
 
+#: The halves ``keep`` may name, in the order the pair returns them.
+_KEPT = ("behind", "ahead")
+
+
 class JoineryError(ValueError):
     """A part could not be split and joined as asked; the message says what to change."""
 
@@ -109,7 +113,8 @@ def split_and_join(
     clearance: float | None = None,
     *,
     names: tuple[str, str] | None = None,
-) -> tuple[Solid, Solid]:
+    keep: str | None = None,
+) -> tuple[Solid, Solid] | Solid:
     """Cut ``part`` at ``plane`` into two solids joined by construction.
 
     ``insert_along`` is the axis the second half is put on along -- one of the six
@@ -124,6 +129,9 @@ def split_and_join(
     Returns ``(behind, ahead)``: the half behind the plane's normal, which carries
     the tabs or pegs, and the half the normal points into, which carries the
     sockets. They are labelled from ``names``, or from the part's own label.
+    ``keep`` set to ``"behind"`` or ``"ahead"`` returns that half alone, as it
+    stands in the pair: how a seam is made as two members of a tree, each a
+    recipe that cuts the same part and keeps its own half.
 
     ``plane``, ``insert_along`` and ``clearance`` are all required. They default
     to ``None`` only so that a call leaving one out is refused like any other
@@ -136,6 +144,7 @@ def split_and_join(
     - ``part`` is not one solid, or ``plane`` is missing, is not a Plane or
       misses the part;
     - ``clearance`` is missing or outside what a printer holds;
+    - ``keep`` is given and names neither half;
     - ``insert_along`` is missing, is not one of the six axis directions, or
       neither lies in the plane nor runs along its normal;
     - a side of the cut comes out in several pieces;
@@ -147,6 +156,8 @@ def split_and_join(
     the kernel raised it.
     """
     _check_clearance(clearance)
+    if keep is not None and keep not in _KEPT:
+        raise JoineryError(f"keep must be 'behind' or 'ahead', or left out for both: got {keep!r}")
     if not isinstance(plane, Plane):
         raise JoineryError(
             "plane must be a Plane, such as Plane(origin=(x, 0, 0), z_dir=(1, 0, 0)) for a "
@@ -188,6 +199,8 @@ def split_and_join(
         ahead = _single(ahead.cut(socket), where)
     first, second = names or (f"{part.label or 'part'} 1", f"{part.label or 'part'} 2")
     behind.label, ahead.label = first, second
+    if keep is not None:
+        return behind if keep == "behind" else ahead
     return behind, ahead
 
 

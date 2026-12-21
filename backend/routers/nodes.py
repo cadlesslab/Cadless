@@ -87,6 +87,16 @@ class MemberRequest(BaseModel):
     params: Params | None = None
 
 
+class SplitRequest(BaseModel):
+    """A seam: the plane through ``origin`` facing ``normal``, the halves going together
+    along ``insert_along`` (one of the six axis directions) with ``clearance`` mm."""
+
+    origin: list[float] = Field(min_length=3, max_length=3)
+    normal: list[float] = Field(min_length=3, max_length=3)
+    insert_along: list[int] = Field(min_length=3, max_length=3)
+    clearance: float
+
+
 class AssemblyFindingsOut(BaseModel):
     failures: list[str]
     unchecked: list[str]
@@ -163,6 +173,28 @@ async def add_member(
             copy_of=body.copy_of,
             recipe=body.recipe,
             params=body.params,
+        )
+    return await _answer(store, changed)
+
+
+@router.post("/versions/{version_id}/nodes/split", response_model=ChangeResponse)
+@router.post("/versions/{version_id}/nodes/{path:path}/split", response_model=ChangeResponse)
+async def split_node(
+    version_id: int,
+    body: SplitRequest,
+    path: str = "",
+    store: ScopedStore = Depends(get_store),
+):
+    """Cut the leaf ``path`` names at a seam into two members: only the halves are built."""
+    with node_edits.answered():
+        changed = await node_edits.split_leaf(
+            store,
+            version_id,
+            path,
+            origin=body.origin,
+            normal=body.normal,
+            insert_along=body.insert_along,
+            clearance=body.clearance,
         )
     return await _answer(store, changed)
 

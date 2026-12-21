@@ -45,6 +45,10 @@ dependencies = [
     # unit is the major; the floor is the major the lock was first taken on, and
     # the bound admits the next one, which the signing tests also passed on.
     "cryptography>=50,<52",
+    # Reads which characters a shipped font draws. It already arrives through
+    # build123d (via ezdxf); declared because the engine imports it itself. The
+    # floor is the version the lock holds.
+    "fonttools>=4.65,<5",
 ]
 
 [project.optional-dependencies]

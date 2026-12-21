@@ -12,11 +12,13 @@ and re-keyed, while every node a change did not touch keeps the key it had.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 
+from cadless.api_subset import RESULT_VARIABLE
 from cadless.closure import HERE, ClosureRefused, Leaf, Members, Placement, Stored, check_name
 from cadless.item_key import ItemKeyError, canonical_pose
 from cadless.members import members_document
@@ -283,6 +285,143 @@ def reparametrized(root: Node, path: str, params: Mapping[str, object]) -> Node:
     if unknown:
         raise NodeRefused(f"the leaf has no parameter named {_shown(unknown[0])}")
     return _changed(root, at, lambda node: replace(node, params={**leaf.params, **params}))
+
+
+def rewritten(root: Node, path: str, recipe: str, params: Mapping[str, object]) -> Node:
+    """``root`` with the leaf ``path`` names built from ``recipe`` with ``params``.
+
+    Its types are read from the recipe's literal, as a new leaf's are. Raises
+    :class:`NodeConflict` where the node is made of members.
+    """
+    at = locate(root, path)
+    if not isinstance(node_at(root, at), LeafNode):
+        raise NodeConflict("only a leaf has a recipe: this node is made of members")
+    return _changed(root, at, lambda node: LeafNode(None, recipe, dict(params)))
+
+
+#: The members a seam makes of a leaf, in the order ``split_and_join`` returns its halves.
+HALVES = ("behind", "ahead")
+
+#: The six directions a part may go in along, as ``split_and_join`` reads them.
+_AXES = frozenset(
+    tuple(sign if i == axis else 0 for i in range(3)) for axis in range(3) for sign in (1, -1)
+)
+
+
+def _finite(number: float) -> bool:
+    # An int past what a float holds is no more a length than infinity is.
+    try:
+        return math.isfinite(number)
+    except OverflowError:
+        return False
+
+
+def _three(value: object, what: str) -> tuple[float, float, float]:
+    try:
+        numbers = tuple(float(v) for v in value)  # type: ignore[union-attr]
+    except (TypeError, ValueError, OverflowError):
+        numbers = ()
+    if len(numbers) != 3 or not all(math.isfinite(n) for n in numbers):
+        raise NodeRefused(f"{what} is three finite numbers, in millimetres along X, Y and Z")
+    return numbers  # type: ignore[return-value]
+
+
+def half_recipe(
+    recipe: str,
+    *,
+    origin: tuple[float, float, float],
+    normal: tuple[float, float, float],
+    insert_along: tuple[int, int, int],
+    clearance: float,
+    keep: str,
+) -> str:
+    """``recipe`` with a closing line that cuts its result at the seam and keeps one half.
+
+    The cut is :func:`~cadless.joinery.split_and_join`'s, so the two halves'
+    recipes, built apart, give the pair one call gives; each calls the helper,
+    so each is keyed on its source.
+    """
+    plane = f"Plane(origin={tuple(origin)!r}, z_dir={tuple(normal)!r})"
+    return (
+        recipe.rstrip("\n")
+        + "\nfrom build123d import Plane\n"
+        + f"{RESULT_VARIABLE} = split_and_join({RESULT_VARIABLE}, {plane}, "
+        + f"{tuple(insert_along)!r}, {clearance!r}, keep={keep!r})\n"
+    )
+
+
+def split(
+    root: Node,
+    path: str,
+    *,
+    origin: object,
+    normal: object,
+    insert_along: object,
+    clearance: object,
+) -> Node:
+    """``root`` with the leaf ``path`` names cut at a seam into two members.
+
+    The seam is the plane through ``origin`` facing ``normal``, joined as
+    :func:`~cadless.joinery.split_and_join` joins it, the halves going together
+    along ``insert_along``, one of the six axis directions, with ``clearance``.
+    The leaf becomes a members node where it stood, holding :data:`HALVES`, each
+    at the identity pose and each a leaf of its own built from
+    :func:`half_recipe`, with the leaf's params: so a half is rebuilt alone, and
+    the pair is checked as any two members are. Whether the part can be cut
+    there is the helper's to say, when the halves are built.
+
+    Raises :class:`NodeRefused` for a seam that cannot be written as given, and
+    :class:`NodeConflict` where the node is not a leaf with a recipe of its own.
+    """
+    at_origin = _three(origin, "the seam's origin")
+    facing = _three(normal, "the seam's normal")
+    if math.hypot(*facing) == 0:
+        raise NodeRefused("the seam's normal is three finite numbers, not all nought")
+    axis = tuple(insert_along) if isinstance(insert_along, (list, tuple)) else None
+    if axis is None or not all(isinstance(v, int) and not isinstance(v, bool) for v in axis):
+        axis = None
+    if axis not in _AXES:
+        raise NodeRefused(
+            "insert_along is one of the six axis directions, such as [0, 0, 1] for +Z: "
+            f"got {_shown(repr(insert_along))}"
+        )
+    if (
+        isinstance(clearance, bool)
+        or not isinstance(clearance, (int, float))
+        or not _finite(clearance)
+    ):
+        raise NodeRefused("the clearance is a finite number of millimetres")
+    at = locate(root, path)
+    leaf = node_at(root, at)
+    if not isinstance(leaf, LeafNode):
+        raise NodeConflict("only a leaf is cut at a seam: this node is made of members")
+    if leaf.part is not None:
+        raise NodeConflict(
+            "this leaf is one part of a script that builds several, so it has no recipe of "
+            "its own to cut: cut the script it is part of"
+        )
+    if leaf.recipe is None:
+        raise NodeConflict("this leaf has no recipe to be cut")
+    halves = tuple(
+        Member(
+            name,
+            LeafNode(
+                None,
+                half_recipe(
+                    leaf.recipe,
+                    origin=at_origin,
+                    normal=facing,
+                    insert_along=axis,  # type: ignore[arg-type]
+                    clearance=float(clearance),
+                    keep=name,
+                ),
+                dict(leaf.params),
+                leaf.types,
+            ),
+        )
+        for name in HALVES
+    )
+    return _changed(root, at, lambda node: MembersNode(None, halves))
 
 
 def _shown(name: str) -> str:

@@ -104,6 +104,9 @@ services:
       # Bed-split kill-switch, default OFF like forge's above: while it is off,
       # no turn can ask for a part split to fit the printer's bed.
       CADLESS_ASSEMBLY_ENABLED: ${CADLESS_ASSEMBLY_ENABLED:-false}
+      # The node tools, default OFF: a turn writes a nested project one leaf or
+      # placement at a time rather than as one script.
+      CADLESS_AGENT_NODE_TOOLS: ${CADLESS_AGENT_NODE_TOOLS:-false}
       # A default rather than a pass-through: an empty value would fail the
       # api's number parsing and stop it starting.
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}

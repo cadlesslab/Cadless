@@ -1,6 +1,7 @@
 """The nodes router: a version's tree read and changed by route, against the worker service."""
 
 import asyncio
+import json
 import sqlite3
 from dataclasses import replace
 
@@ -17,6 +18,7 @@ from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.node_tree import LeafNode, Member, MembersNode, leaf_places, rekeyed, to_closure
 from cadless.params import extract_params
+from cadless.scoped_store import ScopedStore
 from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import Store
 from tests.glb_bounds import glb_parts
@@ -941,3 +943,449 @@ def test_a_tree_whose_node_is_gone_is_not_read(hosted):
 
     assert answered.status_code == 404
     assert "is gone" in answered.json()["detail"]
+
+
+def _plate(width: float) -> str:
+    return f"from build123d import Box\nparams = {{'w': {width!r}}}\nresult = Box(params['w'], 100, 10)\n"
+
+
+_SEAM = {"origin": [0, 0, 0], "normal": [1, 0, 0], "insert_along": [0, 0, 1], "clearance": 0.2}
+
+
+@measures
+def test_a_seam_cut_by_route_is_two_members_built_apart_and_checked_as_a_pair(
+    store, client, monkeypatch
+):
+    monkeypatch.setattr(settings, "assembly_enabled", True)
+    plate = MembersNode(None, (Member("plate", LeafNode(None, _plate(300.0), {"w": 300.0})),))
+    _pid, vid = asyncio.run(_planted(store, plate, assembly=True))
+    built = _counting_builds(monkeypatch)
+
+    cut = client.post(f"/versions/{vid}/nodes/plate/split", json=_SEAM, headers=A)
+
+    assert cut.status_code == 200, cut.text
+    out = cut.json()
+    halves = out["tree"]["members"][0]["members"]
+    assert [h["name"] for h in halves] == ["behind", "ahead"]
+    assert len({h["key"] for h in halves}) == 2
+    assert len(built) == 2
+    assert out["assembly_findings"] is None
+    # Each half is a leaf of its own: reparametrizing one builds it alone.
+    built.clear()
+    again = client.post(
+        f"/versions/{out['version']['id']}/nodes/plate/behind/reparametrize",
+        json={"params": {"w": 280.0}},
+        headers=A,
+    )
+    assert again.status_code == 200, again.text
+    assert len(built) == 1
+
+
+@measures
+def test_a_seam_whose_halves_the_assembly_check_refuses_writes_no_version(
+    store, client, monkeypatch
+):
+    monkeypatch.setattr(settings, "assembly_enabled", True)
+    plate = MembersNode(None, (Member("plate", LeafNode(None, _plate(900.0), {"w": 900.0})),))
+    _pid, vid = asyncio.run(_planted(store, plate, assembly=True))
+    before = _rows(store, "script_versions")
+
+    # Cut in two, each half is still past any printer's bed.
+    cut = client.post(f"/versions/{vid}/nodes/plate/split", json=_SEAM, headers=A)
+
+    assert cut.status_code == 422, cut.text
+    assert cut.json()["detail"].startswith("assembly:")
+    assert _rows(store, "script_versions") == before
+
+
+_LABEL = (
+    "from build123d import *\nparams = {'h': 8.0}\n"
+    "result = Box(30, 14, 2) + Pos(0, 0, 1) * extrude(Text('A1', params['h'], font=FONT), 1)\n"
+)
+
+
+@measures
+def test_a_leaf_that_draws_text_in_a_shipped_font_is_built_and_stored_under_its_key(hosted):
+    from cadless.item_key import leaf_key, toolchain_identity
+
+    client, _store, (_pid, vid) = hosted
+    recipe = _LABEL.replace("FONT", repr("DejaVu Sans"))
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={"name": "label", "recipe": recipe, "params": {"h": 8.0}},
+        headers=A,
+    )
+
+    assert added.status_code == 200, added.text
+    key = _leaf_keys(added.json()["tree"])["label"]
+    # The key any host of this toolchain computes for the leaf.
+    assert key == leaf_key(recipe, {"h": 8.0}, {"h": "float"}, toolchain_identity())
+    [stored] = [s for s in added.json()["solids"] if s["key"] == key]
+    assert not stored.get("error")
+    assert SolidStore.for_settings().entry(key) is not None
+
+
+@measures
+def test_a_leaf_that_names_a_font_not_shipped_is_refused_naming_it(hosted):
+    client, store, (_pid, vid) = hosted
+    before = _rows(store, "script_versions")
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members",
+        json={
+            "name": "label",
+            "recipe": _LABEL.replace("FONT", repr("Arial")),
+            "params": {"h": 8.0},
+        },
+        headers=A,
+    )
+
+    assert added.status_code in (400, 422), added.text
+    assert "'Arial'" in added.json()["detail"]
+    assert _rows(store, "script_versions") == before
+
+
+# ---- the node tools in chat ---------------------------------------------------
+
+#: fixture-plate's three recipes: a plate, and a clamp of a jaw and a screw.
+_PLATE = "from build123d import *\n\nparams = {'w': 30.0}\n\nresult = Box(params['w'], 20, 4)\n"
+_JAW = (
+    "from build123d import Box, Pos\n\nparams = {'w': 4.0}\n\n"
+    "result = Pos(params['w'], 0, 0) * Box(params['w'], 2, 6)\n"
+)
+_WIDE_JAW = _JAW.replace("'w': 4.0", "'w': 40.0")
+_SCREW = (
+    "from build123d import Cylinder\n\nparams = {'r': 1.0}\n\nresult = Cylinder(params['r'], 8)\n"
+)
+
+_FIXTURE_PLATE = {
+    "members": [
+        {"name": "plate", "envelope": [30, 20, 4]},
+        {
+            "name": "clamp",
+            "at": [5, 2, 4],
+            "members": [
+                {"name": "jaw", "envelope": [4, 2, 6]},
+                {"name": "screw", "at": [3, 0, 0], "envelope": [2, 2, 8]},
+            ],
+        },
+    ]
+}
+
+
+class _LeafPipeline:
+    """Stands in for code generation: each brief's leaf gets its recipe and the sides it builds.
+
+    The recipes themselves are built for real when the tree is written.
+    """
+
+    def __init__(self, jaw: str = _JAW) -> None:
+        self.config = settings
+        self.asked: list[tuple[str, str | None]] = []
+        self._by_member = {
+            "the member plate": (_PLATE, {"w": 30.0}, (30.0, 20.0, 4.0)),
+            "the member clamp/jaw": (jaw, extract_params(jaw), (4.0, 2.0, 6.0)),
+            "the member clamp/screw": (_SCREW, {"r": 1.0}, (2.0, 2.0, 8.0)),
+        }
+        if jaw != _JAW:
+            self._by_member["the member clamp/jaw"] = (jaw, extract_params(jaw), (40.0, 2.0, 6.0))
+
+    def run(self, intent, export_dir=None, prior_code=None, **_kwargs):
+        from cadless.pipeline import GenerationResult
+
+        self.asked.append((intent, prior_code))
+        if prior_code is not None:
+            # An edit of one leaf: the jaw brought back within its envelope.
+            return GenerationResult(
+                ok=True, intent=intent, code=_JAW, parameters={"w": 4.0}, bbox=(4.0, 2.0, 6.0)
+            )
+        [(code, params, sides)] = [v for k, v in self._by_member.items() if k in intent]
+        return GenerationResult(ok=True, intent=intent, code=code, parameters=params, bbox=sides)
+
+
+def _node_turn(monkeypatch, pipeline, *turns):
+    from tests.chat_api_helpers import ScriptedProvider, _install, _text_turn, _tool_turn
+
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    scripted = [
+        _tool_turn(tool_use_id=f"tu-{i}", name=name, tool_input=tool_input)
+        for i, (name, tool_input) in enumerate(turns)
+    ]
+    provider = ScriptedProvider([*scripted, _text_turn("Done.")])
+    _install(monkeypatch, provider, pipeline)
+    return provider
+
+
+def _chat(client, pid, text):
+    from tests.chat_api_helpers import _events
+
+    with client.stream(
+        "POST", f"/projects/{pid}/chat", json={"message": text}, headers=A
+    ) as streamed:
+        assert streamed.status_code == 200
+        return _events("".join(streamed.iter_text()))
+
+
+_WRITE_ALL = {
+    "leaves": [
+        {"path": "plate", "brief": "a plate"},
+        {"path": "clamp/jaw", "brief": "a jaw"},
+        {"path": "clamp/screw", "brief": "a screw"},
+    ]
+}
+
+
+@measures
+def test_with_the_node_tools_a_turn_builds_fixture_plate_from_an_outline_and_three_leaves(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline()
+    _node_turn(
+        monkeypatch, pipeline, ("outline", {"tree": _FIXTURE_PLATE}), ("write_leaf", _WRITE_ALL)
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results] == [("outline", True), ("write_leaf", True)]
+    written = results[1]["version_id"]
+    assert written is not None and results[0]["version_id"] is None
+    # One generation per leaf, each its own reply, under the cap any generation has.
+    assert sorted(intent.split("the member ")[1].split(":")[0] for intent, _ in pipeline.asked) == [
+        "clamp/jaw",
+        "clamp/screw",
+        "plate",
+    ]
+    tree = client.get(f"/versions/{written}/nodes", headers=A).json()
+    assert client.get(f"/projects/{pid}", headers=A).json()["current_version_id"] == written
+    assert [m["name"] for m in tree["tree"]["members"]] == ["plate", "clamp"]
+    assert [m["name"] for m in tree["tree"]["members"][1]["members"]] == ["jaw", "screw"]
+    assert tree["root_key"] and all(_leaf_keys(tree["tree"]).values())
+
+
+@measures
+def test_a_leaf_that_misses_its_interface_is_reported_at_that_leaf_and_repaired_alone(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline(jaw=_WIDE_JAW)
+    provider = _node_turn(
+        monkeypatch,
+        pipeline,
+        ("outline", {"tree": _FIXTURE_PLATE}),
+        ("write_leaf", _WRITE_ALL),
+        ("edit_leaf", {"path": "clamp/jaw", "change": "keep it within its envelope"}),
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results] == [
+        ("outline", True),
+        ("write_leaf", False),
+        ("edit_leaf", True),
+    ]
+    assert results[1]["error"].startswith("clamp/jaw: misses its interface")
+    assert results[1]["version_id"] is None
+    # The model was told which leaf, and the repair rewrote that leaf alone.
+    told = json.loads(provider.calls[2]["messages"][-1].content[0].content)
+    assert told["leaves"]["plate"] == "written"
+    assert told["leaves"]["clamp/jaw"].startswith(
+        "misses its interface: built past its envelope: X 40"
+    )
+    assert pipeline.asked[-1][1] == _WIDE_JAW
+    assert results[2]["version_id"] is not None
+
+
+def test_a_tree_is_built_for_a_new_version_only_of_a_project_its_asker_may_write(
+    tmp_path, monkeypatch
+):
+    plain = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def seed():
+        await plain.init()
+        return (await plain.create_project("cart", owner="user-a")).id
+
+    pid = asyncio.run(seed())
+    built = []
+
+    async def recorded(*args, **kwargs):
+        built.append(args)
+        return "built"
+
+    monkeypatch.setattr(closure, "build_closure", recorded)
+
+    with pytest.raises(LookupError):
+        asyncio.run(
+            plain.build_project_tree(
+                pid, {}, "root", solids=None, export_dir=str(tmp_path), owner="user-b"
+            )
+        )
+    assert built == []
+    assert (
+        asyncio.run(
+            plain.build_project_tree(
+                pid, {}, "root", solids=None, export_dir=str(tmp_path), owner="user-a"
+            )
+        )
+        == "built"
+    )
+
+
+@measures
+def test_a_tree_with_a_leaf_built_past_its_envelope_is_never_written(store, client):
+
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    scoped = ScopedStore(store, Principal("user-a"))
+    tree = MembersNode(None, (Member("jaw", LeafNode(None, _WIDE_JAW, {"w": 40.0})),))
+    before = _rows(store, "script_versions")
+
+    with pytest.raises(node_edits.BuildFailed, match="jaw: misses its interface"):
+        asyncio.run(
+            node_edits.write_tree(
+                scoped,
+                pid,
+                tree,
+                parent=None,
+                prompt="a jaw",
+                built_as_assembly=False,
+                envelopes={(0,): (4.0, 2.0, 6.0)},
+            )
+        )
+
+    assert _rows(store, "script_versions") == before
+
+
+@measures
+def test_a_miss_a_parameter_edit_leaves_too_large_writes_no_version(store, client, monkeypatch):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    pipeline = _LeafPipeline(jaw=_WIDE_JAW)
+    provider = _node_turn(
+        monkeypatch,
+        pipeline,
+        ("outline", {"tree": _FIXTURE_PLATE}),
+        ("write_leaf", _WRITE_ALL),
+        ("set_parameters", {"path": "clamp/jaw", "params": {"w": 30.0}}),
+    )
+
+    events = _chat(client, pid, "make a fixture plate with a clamp")
+
+    results = [e for e in events if e["event"] == "tool_result"]
+    assert [(r["tool"], r["ok"]) for r in results][-1] == ("set_parameters", False)
+    assert all(r["version_id"] is None for r in results)
+    told = json.loads(provider.calls[3]["messages"][-1].content[0].content)
+    assert told["leaves"]["clamp/jaw"].startswith(
+        "misses its interface: built past its envelope: X 30"
+    )
+    assert client.get(f"/projects/{pid}", headers=A).json()["current_version_id"] is None
+
+
+@measures
+def test_a_lone_leaf_rewritten_by_a_node_tool_is_the_version_s_script(store, client, monkeypatch):
+    pid, vid = asyncio.run(
+        _planted(store, LeafNode(None, _PLATE, {"w": 30.0}), code=_PLATE, parameters={"w": 30.0})
+    )
+    pipeline = _LeafPipeline()
+    _node_turn(monkeypatch, pipeline, ("edit_leaf", {"path": "", "change": "make it a jaw"}))
+
+    events = _chat(client, pid, "make it a jaw")
+
+    [result] = [e for e in events if e["event"] == "tool_result"]
+    assert result["ok"], result
+    written = client.get(f"/versions/{result['version_id']}", headers=A).json()
+    # A later edit of the script, or of its params, builds what the tree holds.
+    assert "Pos(params['w'], 0, 0)" in written["code"]
+    assert written["from_tree"] is False
+
+
+def test_a_tree_still_being_written_when_the_wait_ends_is_never_written_twice():
+    from backend.routers.chat import _TurnNodes
+
+    handed: list = []
+
+    def bridge(work, *, keeps_version=False, timeout=None):
+        handed.append((work, timeout))
+        work.close()
+        raise TimeoutError
+
+    nodes = _TurnNodes(bridge, None, 1, "a jaw", built_as_assembly=False)
+    tree = LeafNode(None, _PLATE, {"w": 30.0})
+
+    said, keyed = nodes.write(tree, {})
+    again, _ = nodes.write(tree, {})
+
+    assert keyed is None and said["pending"] and "if it succeeds" in said["error"]
+    assert again["pending"] and "still being written" in again["error"]
+    [(_work, waited)] = handed
+    assert waited is not None and waited > 120.0
+
+
+def _first_context(store, client, monkeypatch, on: bool) -> str:
+    from tests.chat_api_helpers import ScriptedProvider, _install, _text_turn
+
+    tree = MembersNode(
+        None,
+        (
+            Member("plate", LeafNode(None, _PLATE, {"w": 30.0})),
+            Member("jaw", LeafNode(None, _JAW, {"w": 4.0}), (0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)),
+        ),
+    )
+    pid, _vid = asyncio.run(_planted(store, tree, code="result = 1  # SCRIPT-MARK"))
+    monkeypatch.setattr(settings, "agent_node_tools", on)
+    provider = ScriptedProvider([_text_turn("Done.")])
+    _install(monkeypatch, provider, _LeafPipeline())
+
+    _chat(client, pid, "what is in it?")
+
+    return str(provider.calls[0]["messages"])
+
+
+@measures
+def test_with_the_node_tools_off_a_nested_project_is_shown_by_its_script(
+    store, client, monkeypatch
+):
+    shown = _first_context(store, client, monkeypatch, False)
+
+    assert "SCRIPT-MARK" in shown and "a tree of members" not in shown
+
+
+@measures
+def test_with_the_node_tools_on_a_nested_project_is_shown_by_its_outline(
+    store, client, monkeypatch
+):
+    shown = _first_context(store, client, monkeypatch, True)
+
+    assert "a tree of members" in shown and "SCRIPT-MARK" not in shown
+    assert "plate" in shown and "jaw" in shown
+
+
+@measures
+def test_a_measurement_the_store_refuses_is_a_failed_build_not_a_server_error(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    scoped = ScopedStore(store, Principal("user-a"))
+    tree = MembersNode(None, (Member("jaw", LeafNode(None, _JAW, {"w": 4.0})),))
+
+    def refused(self, key):
+        raise SolidRefused(f"the entry stored under {key} is damaged")
+
+    monkeypatch.setattr(SolidStore, "measured", refused)
+    before = _rows(store, "script_versions")
+
+    with pytest.raises(node_edits.BuildFailed, match="is damaged"):
+        asyncio.run(
+            node_edits.write_tree(
+                scoped,
+                pid,
+                tree,
+                parent=None,
+                prompt="a jaw",
+                built_as_assembly=False,
+                envelopes={(0,): (4.0, 2.0, 6.0)},
+            )
+        )
+
+    assert _rows(store, "script_versions") == before

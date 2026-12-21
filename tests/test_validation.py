@@ -252,8 +252,23 @@ def test_private_names_cannot_be_imported():
         ),
         ("import build123d\nresult = build123d.import_step\n", "withheld attribute: .import_step"),
         ("from build123d import *\nresult = FontManager()\n", "withheld name: FontManager"),
+        (
+            "from build123d import *\nresult = Compound.make_text('A', 8)\n",
+            "withheld attribute: .make_text",
+        ),
+        (
+            "from build123d import *\nresult = Text('A', 8, font='DejaVu Sans', font_path='/x')\n",
+            "withheld name: font_path",
+        ),
     ],
-    ids=["imported", "after a star import", "as an attribute", "the font manager"],
+    ids=[
+        "imported",
+        "after a star import",
+        "as an attribute",
+        "the font manager",
+        "text from any font file",
+        "a font file named",
+    ],
 )
 def test_file_network_and_font_functions_are_refused(code, reason):
     assert _refused_for(code, reason)

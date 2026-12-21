@@ -56,6 +56,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import PurePath
 from typing import Any
@@ -71,8 +72,26 @@ from cadless.llm.types import (
     ToolDef,
     TurnParams,
 )
+from cadless.node_tree import MembersNode, NodeRefused
+from cadless.node_turn import (
+    Draft,
+    Generated,
+    NodePort,
+    add_member,
+    outline,
+    outline_lines,
+    place,
+    recipe_of,
+    remove_member,
+    set_step,
+    split_member,
+    take,
+    write_leaves,
+)
+from cadless.node_turn import set_parameters as set_leaf_parameters
 from cadless.params import apply_param_overrides, extract_params
-from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline
+from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, Pipeline, candidate_dir
+from cadless.print_fit import room
 from cadless.printer_profile import AssemblySpec, fmt, requested_lengths
 from cadless.server_paths import told_logged
 from cadless.system_prompt import SYSTEM_PROMPT
@@ -86,6 +105,22 @@ EDIT_MODEL = "edit_model"
 SET_PARAMETERS = "set_parameters"
 ASK_CLARIFICATION = "ask_clarification"
 SUBMIT_PLAN = "submit_plan"
+
+# The node tools, offered only with ``settings.agent_node_tools`` on.
+OUTLINE = "outline"
+WRITE_LEAF = "write_leaf"
+EDIT_LEAF = "edit_leaf"
+PLACE = "place"
+ADD_MEMBER = "add_member"
+REMOVE_MEMBER = "remove_member"
+SET_STEP = "set_step"
+SPLIT_MEMBER = "split_member"
+NODE_TOOLS = frozenset(
+    {OUTLINE, WRITE_LEAF, EDIT_LEAF, PLACE, ADD_MEMBER, REMOVE_MEMBER, SET_STEP, SPLIT_MEMBER}
+)
+
+# How many leaves one write_leaf call generates at once.
+_LEAVES_AT_ONCE = 4
 
 # Hard cap: a single ``ask_clarification`` call may pose at most this many
 # questions. Anything beyond is truncated (the model is told to ask sparingly).
@@ -317,13 +352,192 @@ def _generation_spec(context: ToolContext) -> AssemblySpec | None:
     return context.inherited_assembly if context.edited_this_turn else None
 
 
-def build_tools() -> list[ToolDef]:
+def build_tools(*, node_tools: bool = False) -> list[ToolDef]:
     """The neutral tool definitions exposed to the model.
 
     Schemas are intentionally minimal — one high-signal field per tool, plus the
     optional overall size on the two that build — because the heavy lifting
-    happens in the wrapped pipeline.
+    happens in the wrapped pipeline. ``node_tools`` adds the tools that write a
+    nested project one leaf or placement at a time, and a ``path`` on
+    ``set_parameters`` naming the leaf; without it the list is as it always was.
     """
+    tools = _plain_tools()
+    if not node_tools:
+        return tools
+    for tool in tools:
+        if tool.name == SET_PARAMETERS:
+            tool.input_schema["properties"]["path"] = {
+                "type": "string",
+                "description": (
+                    "With the node tools: the path of the outline's leaf to re-run. "
+                    "Leave it out for the current single-script model."
+                ),
+            }
+    return tools + _node_tools()
+
+
+_PATH = {"type": "string", "description": "A member's path from the root, as 'clamp/jaw'."}
+_AT = {
+    "type": "array",
+    "items": {"type": "number"},
+    "description": (
+        "Where the member stands in its parent: [x, y, z] in mm, or a pose "
+        "[x, y, z, qx, qy, qz, qw]."
+    ),
+}
+_ENVELOPE = {
+    "type": "array",
+    "items": {"type": "number"},
+    "description": "The leaf's interface: the sides it is built within, [x, y, z] in mm.",
+}
+
+
+def _node_tools() -> list[ToolDef]:
+    """The tools that write a nested project one leaf or placement at a time."""
+    member = {
+        "type": "object",
+        "description": (
+            "A member: {name, at, envelope} for a leaf, or {name, at, members: [...]} "
+            "for a sub-assembly."
+        ),
+    }
+    return [
+        ToolDef(
+            name=OUTLINE,
+            description=(
+                "Write the project's tree with no geometry: each member's name, where it "
+                "stands, and for each leaf its envelope (the sides it is built within). "
+                "Checked on the envelopes. Replaces the tree, or with `under` the member "
+                "at that path, which is how a large tree is written one sub-assembly at "
+                "a time."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "tree": {
+                        "type": "object",
+                        "properties": {"members": {"type": "array", "items": member}},
+                        "required": ["members"],
+                    },
+                    "under": _PATH,
+                },
+                "required": ["tree"],
+            },
+        ),
+        ToolDef(
+            name=WRITE_LEAF,
+            description=(
+                "Write the recipes of one or more leaves of the outline, each from its "
+                "own brief, all at once. Each leaf is one solid at its own origin, built "
+                "within its envelope; one that misses it is reported at its path. When "
+                "every leaf is written and fits, the tree is built and saved."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "leaves": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": _PATH,
+                                "brief": {"type": "string", "description": "What to build."},
+                            },
+                            "required": ["path", "brief"],
+                        },
+                    }
+                },
+                "required": ["leaves"],
+            },
+        ),
+        ToolDef(
+            name=EDIT_LEAF,
+            description=(
+                "Edit one written leaf's recipe: a surgical change to that leaf alone, "
+                "which is how a leaf is repaired."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {"path": _PATH, "change": {"type": "string"}},
+                "required": ["path", "change"],
+            },
+        ),
+        ToolDef(
+            name=PLACE,
+            description="Move a member to where it stands in its parent. Builds nothing.",
+            input_schema={
+                "type": "object",
+                "properties": {"path": _PATH, "at": _AT},
+                "required": ["path", "at"],
+            },
+        ),
+        ToolDef(
+            name=ADD_MEMBER,
+            description=(
+                "Add a new leaf to an assembly of the outline: its name, where it stands "
+                "and its envelope. Write it with write_leaf."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": {**_PATH, "description": "The assembly to add to; '' is the root."},
+                    "name": {"type": "string"},
+                    "at": _AT,
+                    "envelope": _ENVELOPE,
+                },
+                "required": ["path", "name", "envelope"],
+            },
+        ),
+        ToolDef(
+            name=REMOVE_MEMBER,
+            description="Remove a member and everything under it.",
+            input_schema={
+                "type": "object",
+                "properties": {"path": _PATH},
+                "required": ["path"],
+            },
+        ),
+        ToolDef(
+            name=SET_STEP,
+            description=(
+                "Set an assembly step of an assembly of the outline: its number from 1 "
+                "(one past the last adds a step), what to do, and the members it fits."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": {**_PATH, "description": "The assembly; '' is the root."},
+                    "index": {"type": "integer"},
+                    "instruction": {"type": "string"},
+                    "members": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["path", "index", "instruction", "members"],
+            },
+        ),
+        ToolDef(
+            name=SPLIT_MEMBER,
+            description=(
+                "Cut a written leaf at a seam into two members, behind and ahead, joined "
+                "by split_and_join's dovetails or pegs: the plane through `origin` facing "
+                "`normal`, the halves going together along `insert_along`, one of the six "
+                "axis directions such as [0, 0, 1]."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": _PATH,
+                    "origin": {"type": "array", "items": {"type": "number"}},
+                    "normal": {"type": "array", "items": {"type": "number"}},
+                    "insert_along": {"type": "array", "items": {"type": "integer"}},
+                    "clearance": {"type": "number"},
+                },
+                "required": ["path", "origin", "normal", "insert_along"],
+            },
+        ),
+    ]
+
+
+def _plain_tools() -> list[ToolDef]:
     return [
         ToolDef(
             name=GENERATE_MODEL,
@@ -597,6 +811,11 @@ class ToolContext:
     # the chat layer can keep it beside the image and give it to later turns in
     # place of the pixels. ``None`` => nobody is collecting one.
     on_reading: Callable[[str], None] | None = None
+    # Where the node tools read the project's tree and write a finished one,
+    # supplied by the chat layer with the node tools on; ``None`` otherwise.
+    nodes: NodePort | None = None
+    # The tree the node tools are writing this turn.
+    draft: Draft = field(default_factory=Draft)
 
     def __post_init__(self) -> None:
         if self.pipeline is None:
@@ -645,6 +864,56 @@ def _known_scale(context: ToolContext) -> float:
             "new model"
         )
     return context.export_scale
+
+
+def _room_for(context: ToolContext) -> tuple[float, float, float] | None:
+    """The printer's room, width, depth and height, on an assembly turn; else ``None``."""
+    spec = context.assembly or context.inherited_assembly
+    if spec is None:
+        return None
+    space = room(spec.volume)
+    return (space.width, space.depth, space.height)
+
+
+def _generated(res: GenerationResult) -> Generated:
+    return Generated(
+        ok=res.ok,
+        code=res.code,
+        params=res.parameters,
+        sides=_three_lengths(res.bbox),
+        error=res.error,
+    )
+
+
+def _measured_leaf(recipe: str, params: dict, context: ToolContext) -> Generated:
+    """``recipe`` built with ``params``, as a parameter edit builds a script, for its sides."""
+    out = _default_reparametrize(recipe, params, export_dir=candidate_dir(context.export_dir, 0))
+    return Generated(
+        ok=bool(out.get("ok")),
+        code=recipe,
+        params=params,
+        sides=_three_lengths(out.get("bbox")),
+        error=out.get("error"),
+    )
+
+
+def _generate_leaves(asked: list[tuple[str, str]], context: ToolContext) -> list[Generated]:
+    """One generation for each leaf ``asked`` names, run at once as forge runs its candidates.
+
+    Each its own reply, under the cap any generation has, and each into a
+    directory of its own; one that raises is a failed leaf, not a failed call.
+    """
+
+    def one(index: int, brief: str) -> Generated:
+        try:
+            res = context.pipeline.run(brief, export_dir=candidate_dir(context.export_dir, index))
+        except Exception as exc:  # noqa: BLE001 - one leaf failing leaves the others standing
+            said = told_logged(f"{type(exc).__name__}: {exc}", logger, "a leaf failed")
+            return Generated(False, error=said)
+        return _generated(res)
+
+    with ThreadPoolExecutor(max_workers=min(len(asked), _LEAVES_AT_ONCE)) as pool:
+        return list(pool.map(one, range(len(asked)), [brief for _, brief in asked]))
 
 
 def _default_reparametrize(
@@ -900,6 +1169,14 @@ _TOOL_LABELS = {
     SET_PARAMETERS: "Updating parameters",
     ASK_CLARIFICATION: "Asking a question",
     SUBMIT_PLAN: "Planning",
+    OUTLINE: "Outlining the tree",
+    WRITE_LEAF: "Writing parts",
+    EDIT_LEAF: "Editing a part",
+    PLACE: "Placing a part",
+    ADD_MEMBER: "Adding a part",
+    REMOVE_MEMBER: "Removing a part",
+    SET_STEP: "Setting an assembly step",
+    SPLIT_MEMBER: "Cutting a seam",
 }
 
 
@@ -1052,9 +1329,25 @@ user a short final answer. Do not call a tool with identical arguments twice.
 """
 
 
-def build_agent_system_prompt() -> str:
-    """Extend (not replace) the static CAD system prompt with operating rules."""
-    return SYSTEM_PROMPT + _OPERATING_INSTRUCTIONS
+_NODE_INSTRUCTIONS = f"""
+For a model of several parts, write it as a tree with the node tools rather than
+as one script: `{OUTLINE}` first (each member's name, where it stands, and each
+leaf's envelope), then `{WRITE_LEAF}` for the leaves, several in one call, each
+from a brief of its own. Each leaf is one solid built at its own origin within
+its envelope. A leaf reported as missing its interface is repaired with
+`{EDIT_LEAF}`, that leaf alone. Change the tree with `{PLACE}`, `{ADD_MEMBER}`,
+`{REMOVE_MEMBER}`, `{SET_STEP}` and `{SET_PARAMETERS}` with a `path`. When every
+leaf is written and fits, the tree is built and saved as a new version. Write a
+large tree one sub-assembly at a time, outlining each under its member's path.
+On an assembly turn, make a seam with `{SPLIT_MEMBER}`, which cuts a leaf into
+two members joined as split_and_join joins them.
+"""
+
+
+def build_agent_system_prompt(*, node_tools: bool = False) -> str:
+    """Extend (not replace) the static CAD system prompt with operating rules,
+    and with how to use the node tools where they are offered."""
+    return SYSTEM_PROMPT + _OPERATING_INSTRUCTIONS + (_NODE_INSTRUCTIONS if node_tools else "")
 
 
 def _model_context_block(context: ToolContext) -> ContentBlock | None:
@@ -1067,6 +1360,17 @@ def _model_context_block(context: ToolContext) -> ContentBlock | None:
     positive lengths is left out rather than stated: it was filed from somewhere
     that could not be checked, and printing it would fail the turn or mislead it.
     """
+    if context.nodes is not None:
+        context.draft.start(context.nodes)
+        if isinstance(context.draft.root, MembersNode):
+            # A nested project is shown as its outline, one line per member, in
+            # place of the script: the whole script is what the node tools keep
+            # out of any one reply.
+            lines = "\n".join(outline_lines(context.draft))
+            return ContentBlock.of_text(
+                "Current model in this project, a tree of members (edit it with the node "
+                f"tools):\n\n{lines}"
+            )
     if not context.current_code:
         return None
     params = context.current_params or extract_params(context.current_code or "")
@@ -1143,6 +1447,30 @@ _UNAVAILABLE_NOTE = (
     "busy or out of reach. Stopping this turn. Send the request again later, and if "
     "this keeps happening the build service may be down."
 )
+
+
+# What set_step tells the model while a step lives in the turn's draft only.
+_STEPS_LAST_THE_TURN = (
+    "steps are kept in this turn's outline only, not with the version, and are lost when "
+    "this turn ends: say them in your reply too"
+)
+
+
+def _refuse_after_tree(context: ToolContext) -> None:
+    """Refuse to edit the script once the node tools wrote a tree it does not hold."""
+    if context.draft.written:
+        raise ValueError(
+            "this model was just changed part by part, which its script does not hold, so "
+            "its script is not edited: change it with the node tools, or generate a new model"
+        )
+
+
+def _over_budget(tu: ContentBlock, spent: str) -> tuple[ContentBlock, dict]:
+    """The result of a tool left unrun once the turn spent a budget, named by ``spent``."""
+    block = ContentBlock.of_tool_result(
+        tool_use_id=tu.id or "", content=f"Not run: the {spent} is spent.", is_error=True
+    )
+    return block, {"ok": False, "error": "not run"}
 
 
 def _not_run(tu: ContentBlock) -> tuple[ContentBlock, dict]:
@@ -1271,8 +1599,9 @@ class Agent:
         cfg = config or settings
         self._provider = provider
         self._model = model or cfg.orchestrator_model
-        self._tools = build_tools()
-        self._system = build_agent_system_prompt()
+        self._node_tools = cfg.agent_node_tools
+        self._tools = build_tools(node_tools=self._node_tools)
+        self._system = build_agent_system_prompt(node_tools=self._node_tools)
         self._max_tool_iters = (
             max_tool_iters if max_tool_iters is not None else cfg.agent_max_tool_iters
         )
@@ -1445,8 +1774,13 @@ class Agent:
 
             if action_uses:
                 result.tool_iters += 1
+            context.draft.new_reply()
             dispatched, guide_blocks = self._dispatch_tools(
-                action_uses, context, seen_calls, stage_failures
+                action_uses,
+                context,
+                seen_calls,
+                stage_failures,
+                spent=lambda: self._budget_reached(result, start, time_budget),
             )
             tool_results = plan_results + dispatched
             produced.extend(tool_results)
@@ -1648,9 +1982,10 @@ class Agent:
 
             if action_uses:
                 result.tool_iters += 1
+            context.draft.new_reply()
             guide_blocks: list[ContentBlock] = []
             stopped = False
-            for tu in action_uses:
+            for i, tu in enumerate(action_uses):
                 # Asked before each tool, the first included: the model call that
                 # just ended may have asked for a build the user no longer wants.
                 if asked_to_stop():
@@ -1660,9 +1995,13 @@ class Agent:
                     "tool_start", {"tool": tu.name, "label": tool_label(tu.name or "")}
                 )
                 events: list[dict] = []
-                block, payload = self._execute_streamed(
-                    tu, context, seen_calls, stage_failures, on_progress=events.append
-                )
+                over = self._budget_reached(result, start, time_budget) if i else None
+                if over is not None:
+                    block, payload = _over_budget(tu, over)
+                else:
+                    block, payload = self._execute_streamed(
+                        tu, context, seen_calls, stage_failures, on_progress=events.append
+                    )
                 for ev in events:
                     yield StreamEventOut("tool_progress", {"stage": ev})
                 tool_results.append(block)
@@ -1693,7 +2032,16 @@ class Agent:
                 # layer maps it to persistence rather than emitting it on the wire.
                 if payload.get("forge") is not None:
                     tool_result_data["forge"] = payload["forge"]
-                kept_a_build = kept_a_build or tool_result_data["ok"]
+                # A node tool's result is the chat's to show, not to persist: a
+                # tree it finished is already written, as this version.
+                if payload.get("node_tool"):
+                    tool_result_data["node_tool"] = True
+                    tool_result_data["written_version_id"] = payload.get("written_version_id")
+                # A node tool keeps a build only where it wrote the tree.
+                kept_a_build = kept_a_build or (
+                    tool_result_data["ok"]
+                    and (not payload.get("node_tool") or bool(payload.get("written_version_id")))
+                )
                 yield StreamEventOut("tool_result", tool_result_data)
                 guide_block = _guide_block(payload.get("guide"))
                 if guide_block is not None:
@@ -1768,10 +2116,14 @@ class Agent:
         context: ToolContext,
         seen_calls: set[str],
         stage_failures: dict[str, int],
+        *,
+        spent: Callable[[], str | None] = lambda: None,
     ) -> tuple[list[ContentBlock], list[ContentBlock]]:
         """Execute each requested tool, debouncing identical calls.
 
-        Returns the tool results and, separately, any assembly guides they
+        A tool after the first is left unrun once ``spent`` names a budget the
+        turn has spent. Returns the tool results and, separately, any assembly
+        guides they
         produced. Separately because the results go back to the provider as the
         turn's next message and a guide must not: like ``plan`` it is a terminal
         artifact for the reader, and replaying it would put the engine's own
@@ -1779,9 +2131,13 @@ class Agent:
         """
         results: list[ContentBlock] = []
         guides: list[ContentBlock] = []
-        for tu in tool_uses:
+        for i, tu in enumerate(tool_uses):
             if stage_failures.get(UNAVAILABLE_STAGE):
                 results.append(_not_run(tu)[0])
+                continue
+            over = spent() if i else None
+            if over is not None:
+                results.append(_over_budget(tu, over)[0])
                 continue
             signature = f"{tu.name}:{json.dumps(tu.input or {}, sort_keys=True)}"
             if signature in seen_calls:
@@ -1885,7 +2241,11 @@ class Agent:
                     context,
                     resizing=name == EDIT_MODEL or context.edited_this_turn,
                 )
-            if name == GENERATE_MODEL:
+            if self._node_tools and (
+                name in NODE_TOOLS or (name == SET_PARAMETERS and args.get("path") is not None)
+            ):
+                payload = self._node_tool(name, args, context)
+            elif name == GENERATE_MODEL:
                 regenerating = context.edited_this_turn
                 # fresh generation gets the turn's RAG grounding; the
                 # edit/refine path below deliberately does not (B4 scope).
@@ -1920,6 +2280,9 @@ class Agent:
                 payload["export_scale"] = 1.0
                 if payload.get("code"):
                     context.export_scale = 1.0
+                    # It replaces any tree the node tools drew, which no longer
+                    # describes the project; its script is the one to edit.
+                    context.draft.restart()
                 if payload.get("code") and not regenerating:
                     # A fresh model replaces the one the turn started on, so what
                     # that one was built as no longer describes the model a later
@@ -1933,6 +2296,7 @@ class Agent:
                     # what the next turn inherits; kept out of the model's view.
                     payload["regenerates"] = True
             elif name == EDIT_MODEL:
+                _refuse_after_tree(context)
                 context.edited_this_turn = True
                 res = context.pipeline.run(
                     args.get("change", ""),
@@ -1974,6 +2338,7 @@ class Agent:
                 payload["export_scale"] = context.export_scale
                 self._adopt(context, res.code, res.parameters, payload["metrics"]["bbox"])
             elif name == SET_PARAMETERS:
+                _refuse_after_tree(context)
                 if not context.current_code:
                     raise ValueError("no current model to re-parametrize")
                 context.edited_this_turn = True
@@ -2025,6 +2390,95 @@ class Agent:
             is_error=not payload.get("ok", True),
         )
         return block, payload
+
+    def _node_tool(self, name: str, args: dict, context: ToolContext) -> dict:
+        """Make one node tool's change to the turn's draft tree; what to tell the model.
+
+        Every leaf a call writes is reported at its path. Once a call has changed
+        the tree, every leaf is written and none misses its envelope, the tree
+        is written as a new version through the context's port, and the draft
+        takes the keys it was written under. Raises what the change refuses.
+        """
+        if context.nodes is None:
+            raise ValueError("the node tools need a project to write the tree to")
+        draft = context.draft
+        draft.count_call()
+        draft.start(context.nodes)
+        before = draft.root
+        path = str(args.get("path") or "")
+        payload: dict[str, Any] = {"ok": True, "node_tool": True}
+        leaves: dict[str, str] | None = None
+        if name == OUTLINE:
+            under = args.get("under")
+            notes = outline(
+                draft,
+                args.get("tree"),
+                under=None if under is None else str(under),
+                room=_room_for(context),
+            )
+            if notes:
+                payload["notes"] = notes
+        elif name == WRITE_LEAF:
+            leaves = write_leaves(
+                draft, args.get("leaves"), lambda asked: _generate_leaves(asked, context)
+            )
+        elif name == EDIT_LEAF:
+            res = context.pipeline.run(
+                str(args.get("change", "")),
+                export_dir=context.export_dir,
+                prior_code=recipe_of(draft, path),
+            )
+            leaves = {path: take(draft, path, _generated(res))}
+        elif name == PLACE:
+            place(draft, path, args.get("at"))
+        elif name == ADD_MEMBER:
+            add_member(draft, path, args.get("name"), args.get("at"), args.get("envelope"))
+        elif name == REMOVE_MEMBER:
+            remove_member(draft, path)
+        elif name == SET_STEP:
+            set_step(draft, path, args.get("index"), args.get("instruction"), args.get("members"))
+            payload["notes"] = [_STEPS_LAST_THE_TURN]
+        elif name == SPLIT_MEMBER:
+            spec = context.assembly or context.inherited_assembly
+            clearance = args.get("clearance", spec.clearance_mm if spec is not None else None)
+            split_member(draft, path, {**args, "clearance": clearance})
+        else:  # set_parameters with a path
+            leaves = {
+                path: set_leaf_parameters(
+                    draft,
+                    path,
+                    args.get("params"),
+                    lambda recipe, params: _measured_leaf(recipe, params, context),
+                )
+            }
+        if leaves is not None:
+            payload["leaves"] = leaves
+            failed = {p: said for p, said in leaves.items() if said != "written"}
+            if failed:
+                payload["ok"] = False
+                payload["error"] = "; ".join(f"{p}: {said}" for p, said in failed.items())
+        unwritten = draft.unwritten()
+        if unwritten:
+            payload["unwritten"] = unwritten
+        if draft.root is not before and draft.complete():
+            try:
+                draft.count_write()
+            except NodeRefused as refused:
+                said, keyed = {"ok": False, "error": str(refused)}, None
+            else:
+                said, keyed = context.nodes.write(draft.tree(), draft.envelopes_by_place())
+            payload["written"] = said
+            if keyed is None:
+                payload["ok"] = False
+                payload["error"] = said.get("error") or "the tree was not written"
+                # A tree still being written may yet be made current, which the
+                # turn's script would then not hold either.
+                draft.written = draft.written or bool(said.get("pending"))
+            else:
+                draft.root, draft.written = keyed, True
+                payload["written_version_id"] = said.get("version_id")
+        payload["outline"] = outline_lines(draft)
+        return payload
 
     def _forge_generate(self, spec: str, context: ToolContext) -> dict:
         """Best-of-N fresh generation (C4): fan out -> judge -> summarize.

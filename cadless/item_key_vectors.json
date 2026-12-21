@@ -1,6 +1,6 @@
 {
-  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version. From definitions 3, run_and_bake_files names the engine files a toolchain's runtime part covers, and each runtime case gives that part from each file's sha256 digest.",
-  "definitions": 3,
+  "about": "Test vectors for the item key definitions in cadless/item_key.py, described in docs/extending/item-keys.md. Each case gives its input and either its outcome or refused: true. Numbers given as bits are IEEE 754 doubles in hex. A leaf case that names a python applies on that Python version only. Part and location cases, added in definitions 2, apply on every Python version. From definitions 3, run_and_bake_files names the engine files a toolchain's runtime part covers, and each runtime case gives that part from each file's sha256 digest. From definitions 4, a seam split_and_join makes is two leaves, each its part's recipe closed by a call that keeps one half (split_and_join's keep). From definitions 4, a toolchain's fonts part is the digest of the fonts shipped for recipes, and a leaf that draws text with Text naming one of them as a literal is keyed.",
+  "definitions": 4,
   "run_and_bake_files": [
     "script_runtime.py",
     "api_subset.py",
@@ -827,8 +827,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "fcda0e1b83a033aeb2cbeb4fd3b3e80ccddb305efafa3eeb4440b983592e1583"
     },
     {
       "name": "plate-rewritten-same-key-py3.13",
@@ -844,8 +844,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "f20e14f314bfb0e5db7a5fff5bdf701a8d7df331d4dc419d0d5e26ecd3fb5459"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "fcda0e1b83a033aeb2cbeb4fd3b3e80ccddb305efafa3eeb4440b983592e1583"
     },
     {
       "name": "plate-other-width-py3.13",
@@ -861,8 +861,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "448e88fb107025981dc0ffe2f69bca69ca8a8ad411c44243af6c186b937bf6fc"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "e1d7a6d4377541aca1b70ed6eb81d1c36cf0da1a2f3c17ecf7254a58cc3ed2d6"
     },
     {
       "name": "plate-other-toolchain-py3.13",
@@ -878,8 +878,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "6b054457900b1e8cdf1b2f5bdf26584328f1a60ba070a3ed843690a92e20c7b4"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "a7972a8bdc979f3b30fc425595d8ee0b9d0bb832bf9d77dd4728d287730ec7c4"
     },
     {
       "name": "plate-negative-zero-same-key-as-zero-py3.13",
@@ -895,8 +895,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "42d0ba7f571d6a2fc25eaac659d5c5c64af4ffbde48f1bb0f78d072e908ac214"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "a745c58ca9c1025b4cd5a4c28a04ab1ee0fee63c136782ea2390ce3586d2e167"
     },
     {
       "name": "plate-zero-py3.13",
@@ -912,8 +912,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "42d0ba7f571d6a2fc25eaac659d5c5c64af4ffbde48f1bb0f78d072e908ac214"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "a745c58ca9c1025b4cd5a4c28a04ab1ee0fee63c136782ea2390ce3586d2e167"
     },
     {
       "name": "count-as-int-py3.13",
@@ -925,8 +925,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "645436eca650d3a64fb6aea910223090b9d71521e523080ae534a38eced91734"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "34ea630305f97f8fc5a9e1f9af251851d3ffc0e3c53de7bf7bd59fff22f45caa"
     },
     {
       "name": "count-as-integral-float-same-key-py3.13",
@@ -938,8 +938,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "645436eca650d3a64fb6aea910223090b9d71521e523080ae534a38eced91734"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "34ea630305f97f8fc5a9e1f9af251851d3ffc0e3c53de7bf7bd59fff22f45caa"
     },
     {
       "name": "calls-a-helper-py3.13",
@@ -953,8 +953,21 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
-      "key": "fafc87b936634c287201e7adfd9b67535e8f6c79d5721163934b7072786374de"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "be484862560ffb0203967e13fc2889fcac2994a601e667db5d9a2923e49ca232"
+    },
+    {
+      "name": "half-of-a-seam-py3.13",
+      "python": "3.13",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "00ddc97b67bdb4d3875454428b418fce3dda404af0cb6dc21ce022587580e2be"
     },
     {
       "name": "refused-helper-missing-from-toolchain-py3.13",
@@ -968,7 +981,7 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -985,7 +998,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1002,7 +1015,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef;zzz=1",
       "refused": true
     },
     {
@@ -1017,7 +1030,7 @@
         "width": "float",
         "height": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1036,7 +1049,7 @@
         "label": "str",
         "depth": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1053,7 +1066,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1070,11 +1083,11 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
-      "name": "refused-draws-text-py3.13",
+      "name": "refused-draws-text-without-naming-its-font-py3.13",
       "python": "3.13",
       "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w']), 2)\n",
       "params": {
@@ -1082,6 +1095,49 @@
       },
       "types": {
         "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "draws-text-in-a-shipped-font-py3.13",
+      "python": "3.13",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='DejaVu Sans'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "30e0d94a4af4a2a1a3980d7be77e16e9fc1082922b0729b67e7125358bbd7ce8"
+    },
+    {
+      "name": "refused-draws-text-in-a-font-not-shipped-py3.13",
+      "python": "3.13",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='Arial'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "refused-toolchain-fonts-not-a-digest-py3.13",
+      "python": "3.13",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
       },
       "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.13;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
       "refused": true
@@ -1100,8 +1156,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "333a590467a5876a4d4581c8f821043e0ee99bb385c77926af2c61bd812d1a63"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7f7a0184c25966cfbb558d50ebdec16c19bc468bea282d8a4749bd44ace6299e"
     },
     {
       "name": "plate-rewritten-same-key-py3.12",
@@ -1117,8 +1173,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "333a590467a5876a4d4581c8f821043e0ee99bb385c77926af2c61bd812d1a63"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7f7a0184c25966cfbb558d50ebdec16c19bc468bea282d8a4749bd44ace6299e"
     },
     {
       "name": "plate-other-width-py3.12",
@@ -1134,8 +1190,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "4407724ede2f69f4468328569f138e6f4610863d8d3f6771d0e24587c37bc2f8"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "4a11b05389c28867e9b72053ed5abc7720df1c0de325623bc26b9c8723cd697b"
     },
     {
       "name": "plate-other-toolchain-py3.12",
@@ -1151,8 +1207,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "18171dd50f349fc6eea8f24f358580b79174c52537d85bc4def40e0a3a237c3a"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "821c557b84f9a0809b10f009df8f67604bb611ffc064658d4464727b2676d970"
     },
     {
       "name": "plate-negative-zero-same-key-as-zero-py3.12",
@@ -1168,8 +1224,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "e1c7d34fb2436287f17ad187f2484334d0b65ea36f7977981be1d664159d98da"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7aedaace7349227c94ae7ef7accaba9150440ee3727f1d5920906c2494311990"
     },
     {
       "name": "plate-zero-py3.12",
@@ -1185,8 +1241,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "e1c7d34fb2436287f17ad187f2484334d0b65ea36f7977981be1d664159d98da"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7aedaace7349227c94ae7ef7accaba9150440ee3727f1d5920906c2494311990"
     },
     {
       "name": "count-as-int-py3.12",
@@ -1198,8 +1254,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "cae085f9a8080fabebd57c17d6886abd9c3ee90f74d0c023ed0bfafba81256be"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "11fe0913047b858ebf49474f985a7ebd17c006c33436a17dc89081f6e9c37d54"
     },
     {
       "name": "count-as-integral-float-same-key-py3.12",
@@ -1211,8 +1267,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "cae085f9a8080fabebd57c17d6886abd9c3ee90f74d0c023ed0bfafba81256be"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "11fe0913047b858ebf49474f985a7ebd17c006c33436a17dc89081f6e9c37d54"
     },
     {
       "name": "calls-a-helper-py3.12",
@@ -1226,8 +1282,21 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
-      "key": "f8824c59b12b80e664a580f7ad3197f649b2d4048e14b39e36fa44be47231027"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "fd44589b45e2e18a90d2f5dfa387643c657f9c93b0e34c7f60d83cdecb59c824"
+    },
+    {
+      "name": "half-of-a-seam-py3.12",
+      "python": "3.12",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "4f56fab01c212ed13b3cd56edfa19781b01debd8ee089d4c0fc7d76bdd37e445"
     },
     {
       "name": "refused-helper-missing-from-toolchain-py3.12",
@@ -1241,7 +1310,7 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1258,7 +1327,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1275,7 +1344,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef;zzz=1",
       "refused": true
     },
     {
@@ -1290,7 +1359,7 @@
         "width": "float",
         "height": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1309,7 +1378,7 @@
         "label": "str",
         "depth": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1326,7 +1395,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1343,11 +1412,11 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
-      "name": "refused-draws-text-py3.12",
+      "name": "refused-draws-text-without-naming-its-font-py3.12",
       "python": "3.12",
       "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w']), 2)\n",
       "params": {
@@ -1355,6 +1424,49 @@
       },
       "types": {
         "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "draws-text-in-a-shipped-font-py3.12",
+      "python": "3.12",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='DejaVu Sans'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "35f8d6399f62696eab88a747fde9d4839ce266269281c54617cf72f55919e96e"
+    },
+    {
+      "name": "refused-draws-text-in-a-font-not-shipped-py3.12",
+      "python": "3.12",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='Arial'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "refused-toolchain-fonts-not-a-digest-py3.12",
+      "python": "3.12",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
       },
       "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
       "refused": true
@@ -1373,8 +1485,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "8d15ce77612760d368de008d1453f556791346b8afda186cf16d093e22e525d6"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "502bb32ca06cdb7bf7d1e7d448f76fec5ef65829c77f466ff1b7c575aeb0e1a6"
     },
     {
       "name": "plate-rewritten-same-key-py3.14",
@@ -1390,8 +1502,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "8d15ce77612760d368de008d1453f556791346b8afda186cf16d093e22e525d6"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "502bb32ca06cdb7bf7d1e7d448f76fec5ef65829c77f466ff1b7c575aeb0e1a6"
     },
     {
       "name": "plate-other-width-py3.14",
@@ -1407,8 +1519,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "9605249785bcd5b84f30c63884ca213818321ddb78dc3e8ed3664e831b94b46c"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "9b2e30f54e8f40b3192563384e3a304ad30ce32cabb42966215981e18de477bb"
     },
     {
       "name": "plate-other-toolchain-py3.14",
@@ -1424,8 +1536,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "54fb748a4939ec3105c1cae8f437c344eddeb62b10a443c30b8df476c712ec2c"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-aarch64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "b3e063d3d33771700739e087d77d699a0175a72b1943f31bc6c27222894b3336"
     },
     {
       "name": "plate-negative-zero-same-key-as-zero-py3.14",
@@ -1441,8 +1553,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "a0f4c46ed9a13a6213447a7c601f4c001721718d55ac8748b1e44697f0b27936"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7544a01e7c60a44f900a8e692cfdb8276a31b2acbba8cdc97c553829652a33d6"
     },
     {
       "name": "plate-zero-py3.14",
@@ -1458,8 +1570,8 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "a0f4c46ed9a13a6213447a7c601f4c001721718d55ac8748b1e44697f0b27936"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "7544a01e7c60a44f900a8e692cfdb8276a31b2acbba8cdc97c553829652a33d6"
     },
     {
       "name": "count-as-int-py3.14",
@@ -1471,8 +1583,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "96dd14574e2555a853971f7fa9ae4050adf128c2fc542ab63774eb78a7ee2532"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "bf19b9835d5f568d56c9b0e9eb4607a5893b4414fccf2caa316056a11fd9a846"
     },
     {
       "name": "count-as-integral-float-same-key-py3.14",
@@ -1484,8 +1596,8 @@
       "types": {
         "n": "int"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
-      "key": "96dd14574e2555a853971f7fa9ae4050adf128c2fc542ab63774eb78a7ee2532"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "bf19b9835d5f568d56c9b0e9eb4607a5893b4414fccf2caa316056a11fd9a846"
     },
     {
       "name": "calls-a-helper-py3.14",
@@ -1499,8 +1611,21 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
-      "key": "25e20c433bf8135a8cb1cc5d2e372c3d72d0df183fc380d82e4d2a55fe634719"
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "332c9ea5b5a0347821e1255c0d4e1ec629e31b68f3897e6836151a330a0d68b1"
+    },
+    {
+      "name": "half-of-a-seam-py3.14",
+      "python": "3.14",
+      "source": "from build123d import *\nparams = {'length': 300.0}\nresult = Box(params['length'], 20, 10)\nfrom build123d import Plane\nresult = split_and_join(result, Plane(origin=(0.0, 0.0, 0.0), z_dir=(1.0, 0.0, 0.0)), (0, 0, 1), 0.2, keep='behind')\n",
+      "params": {
+        "length": 300
+      },
+      "types": {
+        "length": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "a62af53a33502b16b349bead71301ce85ac81df3ef353b5510d6019bc98f304b"
     },
     {
       "name": "refused-helper-missing-from-toolchain-py3.14",
@@ -1514,7 +1639,7 @@
         "length": "float",
         "clearance": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1531,7 +1656,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1548,7 +1673,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-;zzz=1",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef;zzz=1",
       "refused": true
     },
     {
@@ -1563,7 +1688,7 @@
         "width": "float",
         "height": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1582,7 +1707,7 @@
         "label": "str",
         "depth": "float"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1599,7 +1724,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
@@ -1616,11 +1741,11 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     },
     {
-      "name": "refused-draws-text-py3.14",
+      "name": "refused-draws-text-without-naming-its-font-py3.14",
       "python": "3.14",
       "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w']), 2)\n",
       "params": {
@@ -1628,6 +1753,49 @@
       },
       "types": {
         "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "draws-text-in-a-shipped-font-py3.14",
+      "python": "3.14",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='DejaVu Sans'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "key": "8daf780ccd3d9dc78e2bff70b1c8e5d433e4ffbd303dc8938c6276b347569858"
+    },
+    {
+      "name": "refused-draws-text-in-a-font-not-shipped-py3.14",
+      "python": "3.14",
+      "source": "from build123d import *\nparams = {'w': 5.0}\nresult = extrude(Text('Hi', params['w'], font='Arial'), 2)\n",
+      "params": {
+        "w": 5.0
+      },
+      "types": {
+        "w": "float"
+      },
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "refused": true
+    },
+    {
+      "name": "refused-toolchain-fonts-not-a-digest-py3.14",
+      "python": "3.14",
+      "source": "\"\"\"A plate with a hole.\"\"\"\nfrom build123d import *\n\nparams = {\"width\": 40, \"height\": 20.5, \"label\": \"A\"}  # mm\n\n\ndef hole(d):\n    \"\"\"One hole.\"\"\"\n    return Cylinder(d / 2, 3)\n\n\npart = Box(params[\"width\"], params[\"height\"], 3) - hole(6)\n",
+      "params": {
+        "width": 40,
+        "height": 20.5,
+        "label": "A"
+      },
+      "types": {
+        "width": "float",
+        "height": "float",
+        "label": "str"
       },
       "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.14;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
       "refused": true
@@ -1645,7 +1813,7 @@
         "height": "float",
         "label": "str"
       },
-      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=2.7;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=-",
+      "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=2.7;platform=linux-x86_64;runtime=abababababababababababababababababababababababababababababababab;helpers=-;fonts=efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "refused": true
     }
   ],
@@ -1917,6 +2085,42 @@
         ]
       },
       "key": "a6233286d633bf88661093b127152c9f9adf58c507078e3b362b7b7865779f63"
+    },
+    {
+      "name": "members-document-a-seam-definitions-4",
+      "document": {
+        "definitions": 4,
+        "kind": "members",
+        "members": [
+          {
+            "name": "behind",
+            "key": "4497026c45cb1abd4f38eda28c426ac7b20eab872668f8bd5341bb854ba256c4",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          {
+            "name": "ahead",
+            "key": "a7eb54ccf4151fc5df5c2499c28e084feff0a06d46b0378c8484fcb05e22ee37",
+            "pose": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          }
+        ]
+      },
+      "key": "cf4a6720ec9016b031b32c7ccdf8022600f39213571522adc97ad943d3840c7a"
     }
   ],
   "part": [
