@@ -481,6 +481,18 @@ class BuildStore(ScopedStore):
     ) -> None:
         return await self._store.set_catalog_geometry(project_id, geometry)
 
+    async def record_catalog_node(
+        self,
+        version_id: int,
+        key: str,
+        document: Mapping[str, Any],
+        interface: Mapping[str, Any],
+    ) -> None:
+        return await self._store.record_catalog_node(version_id, key, document, interface)
+
+    async def catalog_node_of(self, version_id: int) -> str | None:
+        return await self._store.catalog_node_of(version_id)
+
 
 def system_view(store: AnyStore) -> BuildStore:
     """The store as the build itself, for the rows that belong to nobody.

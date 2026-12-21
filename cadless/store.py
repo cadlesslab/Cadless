@@ -35,6 +35,7 @@ from pydantic import ValidationError
 
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, parts_record
 from cadless.catalog.item import Interface
+from cadless.catalog.pack import KEY_SHAPE
 from cadless.config import Settings, settings
 from cadless.find_item import (
     MOST_NODES_SCANNED,
@@ -3179,15 +3180,7 @@ class Store:
         :data:`MOST_INTERFACE_BYTES`; and ``LookupError`` where no node is
         recorded under ``key``.
         """
-        try:
-            checked = Interface.model_validate_json(json.dumps(interface))
-        except ValidationError as refused:
-            raise ValueError(f"not an item interface: {refused}") from refused
-        if checked.envelope is not None and min(checked.envelope) <= 0:
-            raise ValueError("an interface's envelope sizes are above zero")
-        written = checked.model_dump_json()
-        if len(written.encode()) > MOST_INTERFACE_BYTES:
-            raise ValueError(f"an interface is written in at most {MOST_INTERFACE_BYTES} bytes")
+        written = _written_interface(interface)
         async with self._connect() as db:
             cur = await db.execute(
                 "UPDATE nodes SET interface_json = ? WHERE key = ?", (written, key)
@@ -3195,6 +3188,72 @@ class Store:
             await db.commit()
         if cur.rowcount == 0:
             raise LookupError(f"no node is stored under {key}")
+
+    async def record_catalog_node(
+        self,
+        version_id: int,
+        key: str,
+        document: Mapping[str, Any],
+        interface: Mapping[str, Any],
+    ) -> None:
+        """Make the opaque node ``key`` the one the catalog version ``version_id`` holds.
+
+        The node is written unless it is there, its interface recorded as
+        :meth:`record_node_interface` records one, and it is held as
+        ``version:<id>``; any other opaque node the version held is let go of,
+        so a version holds one catalog node. The version's ``root_key`` is left
+        as it is: an opaque node has no solid to draw or build, which every
+        reader of a root expects. All in one transaction that finds the version
+        still there. As :meth:`record_node_interface`, the node and its interface
+        are to be derived by the engine (:mod:`cadless.catalog.catalog_node`),
+        never taken from a request.
+
+        Raises ``ValueError`` as :meth:`record_node_interface` does, and for a
+        key that is not 64 lowercase hex digits; ``LookupError`` where there is
+        no version ``version_id``; and ``ValueError`` where a node of another
+        kind is already stored under ``key``.
+        """
+        if not KEY_SHAPE.match(key):
+            raise ValueError(f"{key!r} is not a node key: 64 lowercase hex digits")
+        written = _written_interface(interface)
+        holder = f"{_VERSION_HOLDER}{version_id}"
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            if not await _version_and_nodes_there(db, version_id, []):
+                raise LookupError(f"no version {version_id}")
+            now = _now()
+            await db.execute(
+                "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at, used_at)"
+                " VALUES (?, 'opaque', ?, ?, ?)",
+                (key, json.dumps(document, sort_keys=True), now, now),
+            )
+            cur = await db.execute(
+                "UPDATE nodes SET interface_json = ? WHERE key = ? AND kind = 'opaque'",
+                (written, key),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"a node of another kind is stored under {key}")
+            await db.execute(
+                "DELETE FROM node_owners WHERE owner = ? AND key != ?"
+                " AND key IN (SELECT key FROM nodes WHERE kind = 'opaque')",
+                (holder, key),
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)", (key, holder)
+            )
+            await db.commit()
+
+    async def catalog_node_of(self, version_id: int) -> str | None:
+        """The key of the opaque node the version ``version_id`` holds, or ``None``."""
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT o.key FROM node_owners o JOIN nodes n ON n.key = o.key"
+                    " WHERE o.owner = ? AND n.kind = 'opaque' ORDER BY o.key LIMIT 1",
+                    (f"{_VERSION_HOLDER}{version_id}",),
+                )
+            ).fetchone()
+        return None if row is None else row["key"]
 
     async def find_items(
         self,
@@ -3464,6 +3523,21 @@ class _ConfiguredConnection:
 
     async def __aexit__(self, *exc):
         await self._db.close()
+
+
+def _written_interface(interface: Mapping[str, Any]) -> str:
+    """``interface`` as an interface is recorded: read as the schema-2 item's, envelope
+    sizes above zero, in at most :data:`MOST_INTERFACE_BYTES`; ``ValueError`` otherwise."""
+    try:
+        checked = Interface.model_validate_json(json.dumps(interface))
+    except ValidationError as refused:
+        raise ValueError(f"not an item interface: {refused}") from refused
+    if checked.envelope is not None and min(checked.envelope) <= 0:
+        raise ValueError("an interface's envelope sizes are above zero")
+    written = checked.model_dump_json()
+    if len(written.encode()) > MOST_INTERFACE_BYTES:
+        raise ValueError(f"an interface is written in at most {MOST_INTERFACE_BYTES} bytes")
+    return written
 
 
 async def _write_solid_rows(
