@@ -1359,3 +1359,33 @@ def test_with_the_node_tools_on_a_nested_project_is_shown_by_its_outline(
 
     assert "a tree of members" in shown and "SCRIPT-MARK" not in shown
     assert "plate" in shown and "jaw" in shown
+
+
+@measures
+def test_a_measurement_the_store_refuses_is_a_failed_build_not_a_server_error(
+    store, client, monkeypatch
+):
+    pid = client.post("/projects", json={"name": "fixture"}, headers=A).json()["id"]
+    scoped = ScopedStore(store, Principal("user-a"))
+    tree = MembersNode(None, (Member("jaw", LeafNode(None, _JAW, {"w": 4.0})),))
+
+    def refused(self, key):
+        raise SolidRefused(f"the entry stored under {key} is damaged")
+
+    monkeypatch.setattr(SolidStore, "measured", refused)
+    before = _rows(store, "script_versions")
+
+    with pytest.raises(node_edits.BuildFailed, match="is damaged"):
+        asyncio.run(
+            node_edits.write_tree(
+                scoped,
+                pid,
+                tree,
+                parent=None,
+                prompt="a jaw",
+                built_as_assembly=False,
+                envelopes={(0,): (4.0, 2.0, 6.0)},
+            )
+        )
+
+    assert _rows(store, "script_versions") == before

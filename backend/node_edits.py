@@ -16,6 +16,7 @@ millimetres, writable before anything is keyed or built -- are made once, here.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -52,7 +53,7 @@ from cadless.node_turn import misses, path_at
 from cadless.params import apply_param_overrides
 from cadless.pipeline import judge_rebuilt
 from cadless.scoped_store import ScopedStore
-from cadless.solid_store import SolidStore
+from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import ScriptVersion
 from cadless.validation import validate_code
 
@@ -226,7 +227,7 @@ async def write_tree(
                 "a leaf was built but not kept, so the tree has no key: " + _keys(unstored)
             )
         built = {at: placed_as["solid"] for at, placed_as in zip(places, instances, strict=True)}
-        missed = _past_envelopes(made, built, envelopes or {})
+        missed = await _past_envelopes(made, built, envelopes or {})
         if missed:
             raise BuildFailed("; ".join(missed))
         keyed = rekeyed(made, built)
@@ -270,7 +271,7 @@ async def write_tree(
     )
 
 
-def _past_envelopes(
+async def _past_envelopes(
     made: Node,
     built: Mapping[tuple[int, ...], str],
     envelopes: Mapping[tuple[int, ...], tuple[float, float, float]],
@@ -280,12 +281,17 @@ def _past_envelopes(
     Read from what the store measured of each built solid, so no tree is written
     with a leaf that misses its interface, whatever was said of it before. A
     solid whose measurement cannot be read is a miss: it cannot be shown to fit.
+    Read off the loop, as the store reads from disk. Raises :class:`BuildFailed`
+    where the store refuses a measurement.
     """
     solids = SolidStore.for_settings()
     found = []
     for at, sides in envelopes.items():
         key = built.get(at)
-        measured = None if key is None else solids.measured(key)
+        try:
+            measured = None if key is None else await asyncio.to_thread(solids.measured, key)
+        except SolidRefused as refused:
+            raise BuildFailed(f"{_place_name(made, at)}: {refused}") from refused
         missed = (
             "its size cannot be read"
             if measured is None
