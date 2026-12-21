@@ -954,3 +954,13 @@ def test_the_measuring_child_refuses_a_scale_past_the_largest_any_unit_has(tmp_p
 
     assert not result.ok
     assert "at most 1000" in result.error
+
+
+def test_the_childs_largest_scale_is_the_largest_unit_the_catalog_has():
+    # Policy lock: the child cannot import the units table (it imports only what
+    # its runtime key covers), so its bound is written out; a unit added past it
+    # would have its builds refused at measurement.
+    from cadless._worker_child import MOST_EXPORT_SCALE
+    from cadless.catalog.domains import MOST_MM_PER_UNIT
+
+    assert MOST_EXPORT_SCALE == MOST_MM_PER_UNIT
