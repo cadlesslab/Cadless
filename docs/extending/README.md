@@ -18,11 +18,12 @@ procedures for each.
 | Offer a way out of a chat turn your server refused | `registerChatRemedy` | [below](#offering-a-way-out-of-a-refused-chat-turn) |
 | Put a header on every API call the front end makes | `registerRequestHeaders` | [below](#adding-a-header-to-every-request) |
 | Say an item can arrive a new way | `register_origin` | [below](#recording-what-your-build-knows) |
+| Fetch the items a thin package names by key | `register_item_resolver` | [below](#recording-what-your-build-knows) |
 | Remember something about a project | `Store.record_plugin_data` | [below](#recording-what-your-build-knows) |
 | Host this for more than one person | `register_principal_resolver` | [below](#saying-who-is-asking) |
 | Name a part or an assembly by what it is, from code of your own | `cadless.item_key` (standard library only) and its shared test vectors | [item-keys.md](./item-keys.md) |
 
-Nine of these are registries you extend with a single entry, one is a protocol
+Ten of these are registries you extend with a single entry, one is a protocol
 you satisfy by writing a class, one is a place to keep your own record, one is a
 library you call rather than extend, one is the worker itself, and the rest are
 data or a directory on disk. None of them requires touching the pipeline.
@@ -307,6 +308,18 @@ Two things follow from this that are worth knowing before you rely on them:
   {kind}` answers which items are already held from one of them. The frontend
   reads both rather than keeping its own table, so a registered origin is
   spelled correctly wherever an item shows it, without this tree being edited.
+
+**Where a thin package's items come from.** A format-2 package may name items
+by key and carry none of their files. The importer fills each from the
+importer's own holds, and fetches the rest through
+`cadless.catalog.resolvers.register_item_resolver(resolver)`: given a key, your
+resolver answers the item's files by their names in the package layout
+(`item.json`, and a solid's `steps/recipe.py`), or `None` where your source has
+no such item. With none registered, such a package is refused, naming the keys.
+What you answer is read exactly as a carried item is: its key recomputed and
+held to the one asked for, the same caps, the same code gate, before anything
+is written. An `OSError` your fetch raises is answered as the source being out
+of reach.
 
 **What you remember about a project.** `Store.record_plugin_data(project_id,
 plugin, data)` and `Store.plugin_data(project_id, plugin)` are a slot per build

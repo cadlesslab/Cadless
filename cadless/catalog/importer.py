@@ -84,6 +84,7 @@ from cadless.catalog.rebuild import (
     refuse_past_step_cap,
     require_builder,
 )
+from cadless.catalog.resolvers import item_resolver
 from cadless.catalog.signing import SIGNATURE_NAME, Accepted, SignatureRefused, accepted
 from cadless.catalog.thumbnail import (
     DRAWN_MOST_SECONDS,
@@ -93,6 +94,7 @@ from cadless.catalog.thumbnail import (
 from cadless.config import Settings, settings
 from cadless.held_files import create, held_dir, write_new
 from cadless.item_key import ItemKeyError, typed_params
+from cadless.plain_file import open_plain
 from cadless.server_paths import told_logged
 from cadless.signer_keys import fingerprint
 
@@ -1996,6 +1998,106 @@ def _write_staged(staging: Path, files: Mapping[str, bytes]) -> None:
 def _flush_dir(directory: Path) -> None:
     with held_dir(directory) as held:
         os.fsync(held)
+
+
+#: The most items one thin package may name and not carry: each not held is a
+#: fetch, made before anything is checked.
+MOST_FETCHED_ITEMS = 256
+
+
+def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
+    """``package`` with every item it names and does not carry filled in, or refused.
+
+    A thin package lists items by key with none of their files. An item ``held``
+    names (the keys the importer holds) is filled from the store's own copy,
+    where it holds that item whole; each other is fetched through the resolver a
+    build registered (:mod:`cadless.catalog.resolvers`), and only the files of an
+    item's layout, its document and a solid's recipe, are taken. Whatever fills
+    an item is then read by every check an item a package carries is read by,
+    since the package answered is one that carries it: its key recomputed and
+    held to the one listed, the caps, the gate. Nothing is written. A package
+    carrying every item it lists is answered as it is.
+
+    Raises :class:`CatalogImportError` naming every item not held where no
+    resolver is registered, or naming the item a resolver has not or answered
+    files outside the layout for; :class:`CatalogImportTooLarge` past
+    :data:`MOST_FETCHED_ITEMS`; and :class:`CatalogImportUnavailable` where the
+    source could not be reached.
+    """
+    thin = package.thin()
+    if not thin:
+        return package
+    store = imported_item_store()
+    files: dict[str, dict[str, bytes]] = {}
+    wanted: list[ClosureItem] = []
+    for listed in thin:
+        own = _held_files(store / listed.key) if listed.key in held else None
+        if own is None:
+            wanted.append(listed)
+        else:
+            files[listed.key] = own
+    if wanted:
+        resolver = item_resolver()
+        if resolver is None:
+            raise CatalogImportError(
+                "this package names items it does not carry, and this machine neither holds "
+                "them nor has a source to fetch them from: "
+                + ", ".join(listed.key for listed in wanted)
+            )
+        if len(wanted) > MOST_FETCHED_ITEMS:
+            raise CatalogImportTooLarge(
+                f"this package names {len(wanted)} items it does not carry, and an import "
+                f"fetches at most {MOST_FETCHED_ITEMS}"
+            )
+        for listed in wanted:
+            files[listed.key] = _fetched(resolver, listed)
+    return package.filled(files)
+
+
+def _fetched(resolver: Callable[[str], Mapping[str, bytes] | None], listed: ClosureItem) -> dict:
+    """The files ``resolver`` answers for ``listed``, where they are an item's layout.
+
+    Only their names and types are held here: the filled package is read as one
+    carrying them, which recomputes the key, weighs the caps and gates the recipe.
+    """
+    try:
+        answered = resolver(listed.key)
+    except OSError as exc:
+        raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
+    if answered is None:
+        raise CatalogImportError(f"item {listed.key} is not carried, not held, and not found")
+    own = dict(answered)
+    if (
+        set(own) - {ITEM_DOCUMENT, ITEM_RECIPE}
+        or ITEM_DOCUMENT not in own
+        or not all(isinstance(blob, bytes) for blob in own.values())
+    ):
+        raise CatalogImportError(
+            f"item {listed.key} was fetched as something other than its {ITEM_DOCUMENT} and recipe"
+        )
+    return own
+
+
+def _held_files(target: Path) -> dict[str, bytes] | None:
+    """The files of the item the store holds whole at ``target``, or ``None``."""
+    if not _holds(target):
+        return None
+    try:
+        own = {ITEM_DOCUMENT: _read_plain(target / ITEM_DOCUMENT, MOST_ITEM_DOCUMENT_BYTES)}
+        if (target / ITEM_RECIPE).exists():
+            own[ITEM_RECIPE] = _read_plain(target / ITEM_RECIPE, _rebuild_caps.MOST_CODE_BYTES)
+    except (OSError, ValueError):
+        return None
+    return own
+
+
+def _read_plain(path: Path, most: int) -> bytes:
+    """``path``'s bytes, opened without following a link; ``ValueError`` past ``most``."""
+    with open_plain(path) as held:
+        data = held.read(most + 1)
+    if len(data) > most:
+        raise ValueError(f"{path.name} is past {most} bytes")
+    return data
 
 
 def _read_closure(package: ClsPackage) -> dict[str, _Checked]:

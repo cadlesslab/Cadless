@@ -47,6 +47,7 @@ from cadless.catalog.importer import (
     discard_item_dir,
     discard_set_aside,
     discard_staged,
+    fill_thin,
     import_closure,
     keep_unrestored,
     occupants_of,
@@ -225,6 +226,12 @@ async def import_catalog(
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
         if package.format_version == CLOSURE_FORMAT:
+            # A thin package's items filled in first, from the caller's own
+            # holds or a registered source, so every check after reads them as
+            # carried; nothing is fetched for an item the caller holds.
+            package = await to_completion(
+                _answered(fill_thin, package, set(await store.imported_held()))
+            )
             opening = await to_completion(_check_closure_now(app, store, package))
 
             async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
