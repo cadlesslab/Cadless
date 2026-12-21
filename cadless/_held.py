@@ -85,7 +85,10 @@ def apply_limits(cpu_secs: int, file_bytes: int | None = None) -> None:
     ends a process, and the two are then told apart. The child is given
     SIGXCPU's default action, unblocked, whatever it inherited from the process
     that started it. That default is to dump core, where SIGKILL's is not, and a
-    core holds the process's environment, so no core is written at all.
+    core holds the process's environment, so the core limit is nought: no core
+    file is written. A host whose ``core_pattern`` pipes cores to a program is
+    not held by that limit, which the kernel does not apply to a pipe; the
+    environment then reaches that program, so such a host must not pipe them.
 
     SIGXFSZ, which a write past ``file_bytes`` sends, is given the same. A
     native program such as the slicer then ends on it, which is how a caller tells its
