@@ -318,8 +318,20 @@ resolver answers the item's files by their names in the package layout
 no such item. With none registered, such a package is refused, naming the keys.
 What you answer is read exactly as a carried item is: its key recomputed and
 held to the one asked for, the same caps, the same code gate, before anything
-is written. An `OSError` your fetch raises is answered as the source being out
-of reach.
+is written. Three things are yours to keep:
+
+- **Answer only from a source every caller may read.** The importer asks your
+  resolver for whoever is importing, and it does not say who: a resolver that
+  reads the installation's shared item store, or another principal's imports,
+  hands one person's items to anyone who names their keys. Answer from a public
+  catalog, or from nowhere.
+- **Enforce your own network timeout.** Your resolver runs in a worker thread,
+  which nothing can stop once it is waiting. The importer gives all of one
+  package's fetches a shared deadline, checked between calls, and weighs each
+  answer as it arrives, but a call that never returns holds its thread.
+- **Failure is a refusal.** An `OSError` (a timeout among them) is answered as
+  the source being out of reach; any other exception refuses the item, and its
+  text reaches the log, not the caller.
 
 **What you remember about a project.** `Store.record_plugin_data(project_id,
 plugin, data)` and `Store.plugin_data(project_id, plugin)` are a slot per build

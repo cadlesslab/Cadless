@@ -977,7 +977,9 @@ def _check_closure_layout(entries: Mapping[str, bytes], document: Mapping[str, A
     document, its recipe, or a file under its `artifacts/`. Every listed item that
     carries any entry has a document, and its stated bytes are what its own
     entries hold; one that carries none is named by its key alone (a thin
-    package's), its stated bytes what its files hold where they are fetched.
+    package's), and its stated bytes are not checked: the files that fill it
+    are weighed as they arrive, each to its cap
+    (:func:`cadless.catalog.importer.fill_thin`).
     Every key an item places is listed, no item places itself however far down,
     and every item is reached from the root.
     """

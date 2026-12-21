@@ -62,6 +62,7 @@ from cadless.catalog.pack import (
     KEY_SHAPE,
     MANIFEST_KEY,
     MAX_CLOSURE_ITEMS,
+    MAX_UNCOMPRESSED_BYTES,
     META_NAME,
     ClosureItem,
     ClsError,
@@ -2016,6 +2017,13 @@ def _flush_dir(directory: Path) -> None:
 #: The most items one thin package may name and not carry: each not held is a
 #: fetch, made before anything is checked.
 MOST_FETCHED_ITEMS = 256
+#: The most seconds one package's fetching takes, all of its items together. A
+#: resolver enforces its own timeout on each call (it is asked in a worker
+#: thread, which nothing here can stop); this is the deadline across calls.
+MOST_FETCH_SECONDS = 120.0
+#: The most bytes the items fetched for one package hold together: what a
+#: package carrying them could have held itself.
+MOST_FETCHED_BYTES = MAX_UNCOMPRESSED_BYTES
 
 
 def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
@@ -2025,17 +2033,22 @@ def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
     names (the keys the importer holds) is filled from the store's own copy,
     where it holds that item whole; each other is fetched through the resolver a
     build registered (:mod:`cadless.catalog.resolvers`), and only the files of an
-    item's layout, its document and a solid's recipe, are taken. Whatever fills
-    an item is then read by every check an item a package carries is read by,
-    since the package answered is one that carries it: its key recomputed and
-    held to the one listed, the caps, the gate. Nothing is written. A package
-    carrying every item it lists is answered as it is.
+    item's layout, its document and a solid's recipe, are taken. The package
+    answered carries what filled it, so every check after reads those files as
+    it reads any carried item's: the key recomputed and held to the one listed,
+    the caps, the gate. Nothing is written. A package carrying every item it
+    lists is answered as it is.
+
+    Each answer is weighed as it arrives, before the next is asked for: a file
+    past its cap, or answers past :data:`MOST_FETCHED_BYTES` together, stop the
+    fill there; and every fetch shares one deadline, :data:`MOST_FETCH_SECONDS`.
 
     Raises :class:`CatalogImportError` naming every item not held where no
-    resolver is registered, or naming the item a resolver has not or answered
-    files outside the layout for; :class:`CatalogImportTooLarge` past
-    :data:`MOST_FETCHED_ITEMS`; and :class:`CatalogImportUnavailable` where the
-    source could not be reached.
+    resolver is registered, or naming an item the resolver does not have,
+    answers with files outside an item's layout, or fails on;
+    :class:`CatalogImportTooLarge` past :data:`MOST_FETCHED_ITEMS`, a file's cap or :data:`MOST_FETCHED_BYTES`;
+    and :class:`CatalogImportUnavailable` where the source could not be reached
+    or the deadline passed.
     """
     thin = package.thin()
     if not thin:
@@ -2062,21 +2075,48 @@ def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
                 f"this package names {len(wanted)} items it does not carry, and an import "
                 f"fetches at most {MOST_FETCHED_ITEMS}"
             )
+        deadline = time.monotonic() + MOST_FETCH_SECONDS
+        weighed = 0
         for listed in wanted:
-            files[listed.key] = _fetched(resolver, listed)
+            own = _fetched(resolver, listed)
+            # Checked once an answer is in, so no item is asked for past it.
+            if time.monotonic() > deadline:
+                raise CatalogImportUnavailable(_past_deadline(listed))
+            weighed += sum(map(len, own.values()))
+            if weighed > MOST_FETCHED_BYTES:
+                raise CatalogImportTooLarge(
+                    f"the items this package names and does not carry hold more than "
+                    f"{MOST_FETCHED_BYTES} bytes together"
+                )
+            files[listed.key] = own
     return package.filled(files)
+
+
+def _past_deadline(listed: ClosureItem) -> str:
+    return (
+        f"fetching the items this package does not carry took longer than "
+        f"{MOST_FETCH_SECONDS:g} seconds (at item {listed.key})"
+    )
 
 
 def _fetched(resolver: Callable[[str], Mapping[str, bytes] | None], listed: ClosureItem) -> dict:
     """The files ``resolver`` answers for ``listed``, where they are an item's layout.
 
-    Only their names and types are held here: the filled package is read as one
-    carrying them, which recomputes the key, weighs the caps and gates the recipe.
+    Their names, types and sizes are held here, each file to its cap; the filled
+    package is then read as one carrying them, which recomputes the key and
+    gates the recipe. A source that cannot be reached, a timeout among them, is
+    unavailable; any other failure of the resolver is this item refused, never
+    a failure of the import.
     """
     try:
         answered = resolver(listed.key)
-    except OSError as exc:
+    except OSError as exc:  # TimeoutError and ConnectionError among them
         raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
+    except Exception as exc:
+        logger.warning("the item resolver failed on %s", listed.key, exc_info=True)
+        raise CatalogImportError(
+            f"item {listed.key} could not be fetched: the source failed"
+        ) from exc
     if answered is None:
         raise CatalogImportError(f"item {listed.key} is not carried, not held, and not found")
     own = dict(answered)
@@ -2088,6 +2128,13 @@ def _fetched(resolver: Callable[[str], Mapping[str, bytes] | None], listed: Clos
         raise CatalogImportError(
             f"item {listed.key} was fetched as something other than its {ITEM_DOCUMENT} and recipe"
         )
+    caps = {ITEM_DOCUMENT: MOST_ITEM_DOCUMENT_BYTES, ITEM_RECIPE: _rebuild_caps.MOST_CODE_BYTES}
+    for name, blob in own.items():
+        if len(blob) > caps[name]:
+            raise CatalogImportTooLarge(
+                f"item {listed.key} was fetched with a {name} of {len(blob)} bytes, past "
+                f"the {caps[name]} one may hold"
+            )
     return own
 
 

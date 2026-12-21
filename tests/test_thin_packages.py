@@ -11,10 +11,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from cadless.catalog import importer
 from cadless.catalog.cli import main
 from cadless.catalog.importer import (
+    MOST_ITEM_DOCUMENT_BYTES,
     CatalogImportError,
+    CatalogImportTooLarge,
+    CatalogImportUnavailable,
     closure_as_item,
+    fill_thin,
     imported_catalog_root,
     imported_item_store,
 )
@@ -183,3 +188,82 @@ def test_an_unfilled_thin_package_is_refused_as_not_carried_not_failed():
 
     with pytest.raises(CatalogImportError, match="does not carry it"):
         closure_as_item(read_cls(payload))
+
+
+# ---- what a source answers, and how long it takes -----------------------------
+
+
+def _filled_by(fetch, plates=1):
+    """``fill_thin`` of a package naming ``plates`` plates by key, each fetched by ``fetch``."""
+    found = [_plate(30.0 + n) for n in range(plates)]
+    root = assembly("vise", [member(f"plate{n}", p) for n, p in enumerate(found)])
+    payload = pack_closure([root, *found], root["key"], meta=META, thin={p["key"] for p in found})
+    by_key = {p["key"]: p for p in found}
+    register_item_resolver(lambda key: fetch(key, by_key[key]))
+    return fill_thin(read_cls(payload), set())
+
+
+def test_a_fetched_document_past_its_cap_is_refused_as_it_arrives():
+    def padded(key, plate):
+        return {**_files(plate), ITEM_DOCUMENT: b" " * (MOST_ITEM_DOCUMENT_BYTES + 1)}
+
+    with pytest.raises(CatalogImportTooLarge, match=ITEM_DOCUMENT):
+        _filled_by(padded)
+
+
+def test_fetching_stops_once_the_answers_together_are_past_the_cap(monkeypatch):
+    asked = []
+
+    def fetch(key, plate):
+        asked.append(key)
+        return _files(plate)
+
+    one = sum(map(len, _files(_plate(30.0)).values()))
+    monkeypatch.setattr(importer, "MOST_FETCHED_BYTES", one + one // 2)
+
+    with pytest.raises(CatalogImportTooLarge, match="together"):
+        _filled_by(fetch, plates=3)
+    assert len(asked) == 2
+
+
+def test_fetching_past_the_deadline_is_unavailable_and_asks_no_further(monkeypatch):
+    asked = []
+    clock = iter([0.0, 200.0, 300.0, 400.0])
+    monkeypatch.setattr(importer.time, "monotonic", lambda: next(clock))
+
+    def fetch(key, plate):
+        asked.append(key)
+        return _files(plate)
+
+    with pytest.raises(CatalogImportUnavailable, match="seconds"):
+        _filled_by(fetch, plates=3)
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "refusal"),
+    [(TimeoutError, CatalogImportUnavailable), (RuntimeError, CatalogImportError)],
+    ids=["timed-out", "failed"],
+)
+def test_a_resolver_that_raises_is_refused_not_failed(failure, refusal):
+    def broken(key, plate):
+        raise failure("no answer")
+
+    with pytest.raises(refusal, match="could not be fetched"):
+        _filled_by(broken)
+
+
+def test_a_resolver_that_fails_is_answered_as_a_refusal_by_the_route(client):
+    plate = _plate()
+
+    def broken(key):
+        raise RuntimeError("the source broke")
+
+    register_item_resolver(broken)
+    payload, _root = _thin_vise(plate)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 400, answer.text
+    assert "could not be fetched" in answer.text
+    assert _stored() == set()
