@@ -36,7 +36,7 @@ from pathlib import Path
 import cadless
 from cadless import _held, reaper
 from cadless._worker_child import LEAF_SOLID, MEASURE, SEALED, SENTINEL, _processors
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, leaf_file
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, SOLID_KINDS, leaf_file
 from cadless.assembly_check import (
     _ORDER_UNCHECKED_PREFIX,
     AssemblyMeasurements,
@@ -2209,8 +2209,9 @@ def _exchanged(
 _FILE_FIELDS = tuple(field.name for field in fields(ExecResult) if field.name.endswith("_path"))
 
 #: The most files one build's run is taken with: every kind of every part the
-#: engine keeps, and the whole-assembly files.
-_MOST_FILES = MAX_PARTS * len(PART_KINDS) + len(ASSEMBLY_FILES)
+#: engine keeps, the whole-assembly files, and every kind kept of each distinct
+#: solid, of which there are no more than there are parts.
+_MOST_FILES = MAX_PARTS * (len(PART_KINDS) + len(SOLID_KINDS)) + len(ASSEMBLY_FILES)
 
 
 def _run_caps(cfg: Settings) -> dict[str, int]:

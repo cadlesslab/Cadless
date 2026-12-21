@@ -1554,6 +1554,170 @@ def test_a_build_of_several_parts_says_where_each_part_places_its_solid(tmp_path
     assert [part["location"][7] for part in kit[1:]] == pytest.approx([5, -5])
 
 
+def _placed_centre(out, part: dict) -> list[float]:
+    """Where the centre of the solid ``part`` places lands, its kept STEP read back
+    and moved by the part's location."""
+    from build123d import import_step
+
+    centre = import_step(out / f"solid_{part['solid']}.step").bounding_box().center()
+    rows = [part["location"][at : at + 4] for at in (0, 4, 8)]
+    return [row[0] * centre.X + row[1] * centre.Y + row[2] * centre.Z + row[3] for row in rows]
+
+
+_RACK = (
+    "from build123d import *\n"
+    "bolt = Cylinder(1, 6)\n"
+    "bolt.label = 'bolt'\n"
+    "result = Compound(children=[Pos(4 * i, 0, 0) * Rot(0, 0, 30 * i) * bolt"
+    " for i in range(12)], label='rack')\n"
+)
+
+
+def test_a_solid_placed_twelve_times_is_kept_once_with_twelve_placements(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+
+    payload = _child(tmp_path, capsys, _RACK, str(out))
+
+    assert payload["ok"] is True
+    assert sorted(p.name for p in out.glob("solid_*.*") if p.suffix != ".brep") == [
+        "solid_0.glb",
+        "solid_0.step",
+    ]
+    assert [part["solid"] for part in payload["parts"]] == [0] * 12
+    for i, part in enumerate(payload["parts"]):
+        assert _placed_centre(out, part) == pytest.approx([4 * i, 0, 0], abs=1e-6)
+
+
+def test_a_kept_solid_is_at_its_own_origin_and_not_where_a_part_places_it(tmp_path, capsys):
+    from build123d import import_step
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    _child(tmp_path, capsys, _RACK, str(out))
+
+    kept = import_step(out / "solid_0.step").bounding_box()
+    assert kept.size.X == pytest.approx(2) and kept.size.Z == pytest.approx(6)
+    assert max(abs(kept.center().X), abs(kept.center().Y)) < 1
+
+
+def test_a_build_of_one_part_keeps_no_solid_of_its_own_and_places_none(tmp_path, capsys):
+    # Its model files are already its one solid: keeping it again would mesh it
+    # a second time on every such build.
+    out = tmp_path / "out"
+    out.mkdir()
+    code = "from build123d import *\nresult = Pos(5, 0, 0) * Box(10, 20, 30)\n"
+
+    payload = _child(tmp_path, capsys, code, str(out), "2.0")
+
+    assert payload["ok"] is True
+    assert [p.name for p in out.glob("solid_*") if p.suffix in (".glb", ".step")] == []
+    assert not any("solid" in part or "location" in part for part in payload["parts"])
+
+
+def test_a_build_of_several_parts_places_its_kept_solids_in_millimetres(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+
+    payload = _child(tmp_path, capsys, _AXLED, str(out), "2.0")
+
+    # As the part files are: the build's scale is in the placement.
+    assert [_placed_centre(out, part)[1] for part in payload["parts"][1:]] == pytest.approx(
+        [10, -10], abs=1e-6
+    )
+
+
+def test_solids_beside_other_geometry_are_not_kept_and_no_part_says_it_is_placed(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    code = (
+        "from build123d import *\n"
+        "result = Compound([Box(1, 1, 1), Pos(3, 0, 0) * Box(1, 1, 1), Pos(0, 0, 5) * Rectangle(4, 4)])\n"
+    )
+
+    payload = _child(tmp_path, capsys, code, str(out))
+
+    assert payload["ok"] is True and len(payload["parts"]) == 2
+    assert [p.name for p in out.glob("solid_*") if p.suffix in (".glb", ".step")] == []
+    assert not any("solid" in part or "location" in part for part in payload["parts"])
+
+
+def test_a_build_clears_an_earlier_build_s_kept_solids(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("solid_0.glb", "solid_3.step", "solid_07.glb"):
+        (out / name).write_bytes(b"an earlier build's")
+
+    assert _child(tmp_path, capsys, _AXLED, str(out))["ok"] is True
+
+    kept = sorted(p.name for p in out.glob("solid_*") if p.suffix in (".glb", ".step"))
+    assert kept == ["solid_0.glb", "solid_0.step", "solid_1.glb", "solid_1.step"]
+    assert (out / "solid_0.glb").read_bytes() != b"an earlier build's"
+
+
+def test_a_build_asked_for_no_glb_or_step_keeps_no_solid_and_places_none(tmp_path):
+    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["stl"])
+
+    assert res.ok
+    assert [p for p in tmp_path.glob("solid_*") if p.suffix in (".glb", ".step")] == []
+    assert not any("solid" in part for part in res.parts)
+
+
+def test_kept_solids_past_what_the_run_s_cap_leaves_are_none_kept_and_the_build_stands(
+    tmp_path,
+):
+    whole = tmp_path / "whole"
+    assert run_code(_AXLED, export_dir=str(whole), kinds=["step"]).ok
+    kept = sum(p.stat().st_size for p in whole.glob("solid_*.step"))
+    store = sum(p.stat().st_size for p in [*whole.glob("solid_*.brep"), whole / "kit.json"])
+    files = sum(p.stat().st_size for p in whole.iterdir()) - kept - store
+    cut = tmp_path / "cut"
+    cfg = Settings(worker_url="", worker_run_max_bytes=files + kept - 1)
+
+    res = run_code(_AXLED, export_dir=str(cut), config=cfg, kinds=["step"])
+
+    assert res.ok and (cut / "assembly.step").exists()
+    assert list(cut.glob("solid_*.step")) == []
+    assert [part["name"] for part in res.parts] == ["body", "wheel", "wheel"]
+    assert not any("solid" in part for part in res.parts)
+
+
+def test_near_the_run_s_cap_the_store_s_solids_are_kept_before_the_solids_kept_to_draw(
+    tmp_path,
+):
+    whole = tmp_path / "whole"
+    assert run_code(_AXLED, export_dir=str(whole), kinds=["step"]).ok
+    kept = sum(p.stat().st_size for p in whole.glob("solid_*.step"))
+    cut = tmp_path / "cut"
+    everything = sum(p.stat().st_size for p in whole.iterdir())
+    cfg = Settings(worker_url="", worker_run_max_bytes=everything - 1)
+
+    res = run_code(_AXLED, export_dir=str(cut), config=cfg, kinds=["step"])
+
+    assert res.ok and kept > 0
+    assert sorted(p.name for p in cut.glob("solid_*.brep")) == ["solid_0.brep", "solid_1.brep"]
+    assert (cut / "kit.json").exists()
+    assert list(cut.glob("solid_*.step")) == []
+    assert not any("solid" in part for part in res.parts)
+
+
+def test_files_kept_if_they_fit_give_back_what_they_took_where_they_do_not(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setenv(RUN_BYTES, "100")
+    budget = _Budget()
+    small, large = tmp_path / "solid_0.glb", tmp_path / "solid_1.glb"
+
+    def write():
+        small.write_bytes(b"x" * 30)
+        large.write_bytes(b"x" * 90)
+
+    assert not budget.kept_if_it_fits([small, large], write)
+
+    assert budget.left == 100
+    assert not small.exists() and not large.exists()
+
+
 def test_a_build_of_several_parts_leaves_its_solids_and_their_places_unscaled(tmp_path, capsys):
     from cadless.solid_bytes import decode
 
@@ -1602,7 +1766,9 @@ def test_part_solids_past_what_the_run_s_cap_leaves_are_none_written_and_the_bui
     whole = tmp_path / "whole"
     assert run_code(_AXLED, export_dir=str(whole), kinds=["step"]).ok
     solids = sum(p.stat().st_size for p in [*whole.glob("solid_*.brep"), whole / "kit.json"])
-    files = sum(p.stat().st_size for p in whole.iterdir()) - solids
+    # The solids kept to draw come after the store's: left out of what fits.
+    kept = sum(p.stat().st_size for p in whole.glob("solid_*.step"))
+    files = sum(p.stat().st_size for p in whole.iterdir()) - solids - kept
     cut = tmp_path / "cut"
     cfg = Settings(worker_url="", worker_run_max_bytes=files + solids - 1)
 
@@ -2605,6 +2771,7 @@ def test_a_build_of_several_parts_writes_the_kinds_asked_and_their_whole_files(t
     assert payload["ok"] is True
     assert files == sorted(
         [f"model_p{part}.{kind}" for part in range(4) for kind in ("glb", "step")]
+        + [f"solid_{n}.{kind}" for n in range(4) for kind in ("glb", "step")]
         + ["assembly.glb", "assembly.step", *_CAR_KEPT]
     )
     assert payload["glb_path"].endswith("model_p0.glb")
@@ -2628,7 +2795,9 @@ def test_a_kind_not_asked_for_leaves_nothing_of_an_earlier_build_behind(tmp_path
     payload, files = _written(tmp_path, capsys, _CAR, '["glb"]')
 
     assert files == sorted(
-        [f"model_p{part}.glb" for part in range(4)] + ["assembly.glb", "assembly.json", *_CAR_KEPT]
+        [f"model_p{part}.glb" for part in range(4)]
+        + [f"solid_{n}.glb" for n in range(4)]
+        + ["assembly.glb", "assembly.json", *_CAR_KEPT]
     )
     assert payload["assembly_glb_path"].endswith("assembly.glb")
     assert "assembly_step_path" not in payload
@@ -2768,7 +2937,9 @@ def test_run_code_writes_the_kind_asked_for_a_build_whose_order_it_confirms(tmp_
         "model_p0.glb",
         "model_p1.glb",
         "solid_0.brep",
+        "solid_0.glb",
         "solid_1.brep",
+        "solid_1.glb",
     ]
     assert res.glb_path == str(tmp_path / "model_p0.glb")
     assert res.assembly_glb_path == str(tmp_path / "assembly.glb")

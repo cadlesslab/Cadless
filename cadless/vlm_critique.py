@@ -245,6 +245,19 @@ class VlmCritic:
         count = int(self._cfg.vlm_critique_view_count)
         return VIEW_ORDER[: max(1, min(count, len(VIEW_ORDER)))]
 
+    def confirm_images(self) -> None:
+        """Raise ``ImagesUnsupported`` unless the configured model takes images.
+
+        Checked before rendering, and before anything is derived to be rendered:
+        a blind model makes the pictures wasted work, and refusing in the seam's
+        own vocabulary says which layer said no. Named off the provider in hand
+        rather than the configured one, which may not be what this critic was
+        given.
+        """
+        provider = self.provider
+        if not provider.capabilities(self._cfg.vlm_model_slug).supports_images:
+            raise ImagesUnsupported(getattr(provider, "PROVIDER_NAME", type(provider).__name__))
+
     def critique(self, intent: str, mesh_path: str | list[str]) -> Critique:
         provider = self.provider
         # The slug, not a resolved vendor id: every adapter resolves the slug
@@ -252,12 +265,7 @@ class VlmCritic:
         # pipeline reads a critique failure as a repair signal, so that mistake
         # would take the rung out quietly instead of loudly.
         model = self._cfg.vlm_model_slug
-        if not provider.capabilities(model).supports_images:
-            # Checked before rendering: a blind model makes the pictures wasted
-            # work, and refusing in the seam's own vocabulary says which layer
-            # said no. Named off the provider in hand rather than the configured
-            # one, which may not be what this critic was given.
-            raise ImagesUnsupported(getattr(provider, "PROVIDER_NAME", type(provider).__name__))
+        self.confirm_images()
 
         shots = self._render(mesh_path, self.views)
         content = [

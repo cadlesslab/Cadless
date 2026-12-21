@@ -47,7 +47,12 @@ from cadless.assertions import (
     evaluate_assertions,
 )
 from cadless.config import Settings, settings
-from cadless.pipeline import UNAVAILABLE_STAGE, GenerationResult, critique_subject
+from cadless.pipeline import (
+    UNAVAILABLE_STAGE,
+    GenerationResult,
+    confirm_sighted,
+    critique_subject,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +114,9 @@ def _shown_to_match(critic, intent: str, candidate: GenerationResult) -> bool:
     that disagreed.
     """
     try:
-        return critic.critique(intent, critique_subject(candidate.stl_path)).matches
+        confirm_sighted(critic)
+        with critique_subject(candidate.stl_path, candidate.parts) as subject:
+            return critic.critique(intent, subject).matches
     except ValueError as untaken:
         logger.warning("forge critique: a candidate's critique could not be taken: %s", untaken)
         return False

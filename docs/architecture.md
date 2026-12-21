@@ -86,8 +86,9 @@ API's own `data` volume.
    reads and lays out, its triangles capped from file sizes before any read; a turned model is first
    copied centred in its file by `cadless/slicing.py`, a block at a time, so what it holds
    does not grow with the mesh. Each lives in a temporary directory, under the same gate.
-   A scene's box reads a stored mesh's JSON alone, within a bound; a merge (`cadless/scene_mesh.py`)
-   sizes itself from accessor counts, within `MERGED_MOST_BYTES`, before decoding.
+   A version kept in solids reaches the slicer (gated) and the critique (not) as part STLs
+   derived from its kept GLBs within triangle and point bounds counted first (`exporters.derive`).
+   A scene's box reads a stored mesh's JSON alone; a merge (`cadless/scene_mesh.py`) sizes itself first.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
    turns on the request the model is least reliable at, is settable only when the
@@ -290,26 +291,25 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    solid — and each distinct solid is meshed once, as a copy in the units the
    files are written in: a part's GLB, STL and OBJ are all written from that
    mesh, and its STEP from the part as the tree baked it. Each part's GLB draws
-   the part where it sits in the assembled model: the glTF writer applies its
-   Z-up-to-Y-up turn inside a shape's own placement rather than around it, so
-   the placement is written unturned; a one-part build, exported as the shape
-   the code made, keeps any placement of its own and is handed over inside a
-   holder that has none, which takes the turn and leaves the placement beneath
-   it. A build of several parts also gets the whole of itself as one GLB and one
-   STEP, each where its kind is written, from the same parts and naming each
-   part and labelled group. A solid several parts place is in each of them once:
-   those parts' nodes in the GLB read one mesh's data, each under its own
-   placement, name and colour, and the STEP places one product once per part.
-   The API persists metadata — the part
+   the part where it sits: the glTF writer turns Z up to Y up inside a shape's
+   own placement, so a one-part build's placement goes under a holder that takes
+   the turn. A build of several parts also gets its whole as one GLB and one
+   STEP, from the same parts, naming each part and labelled group. A solid
+   several parts place is in each of them once: those parts' nodes in the GLB
+   read one mesh's data, each under its own placement, name and colour, and the
+   STEP places one product once per part. A build of several parts, its solids alone, also
+   keeps each distinct solid once at its own origin (`solid_<n>.glb`, `.step`); each part names
+   it in `solid` and `location` (a mirrored or unplaced part's is its world shape, at identity);
+   a version without them reads its world-frame part files. The API persists metadata — the part
    names with the version, checked and bounded where they are stored, and
    returned only where they number the files the version holds — and serves the
    artifacts, copying a build's files only from the route's own staging
    directory, never from a directory a worker's report names. The viewport draws
    a version in parts from its one GLB where the version has it, finding each
-   part by its place among the file's mesh-carrying nodes, depth first, and from
-   the part files where it has none, or the file will not load, does not hold
-   the parts the version numbers, or names them otherwise than the version
-   does. A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
+   part by its place among the file's mesh-carrying nodes, depth first; where it has none,
+   or the file will not load, does not hold the parts the version numbers, or names them
+   otherwise, from each part's kept solid placed by its location, else from the part files.
+   A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
    a node relative to its parent; meshes by key, served only where a readable version holds
    the key, and a members node's merged coarse mesh (an entry holding no files). A version
    with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).

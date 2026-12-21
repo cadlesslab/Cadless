@@ -426,6 +426,47 @@ def test_a_version_returns_the_names_its_build_gave_its_parts(client, store):
     assert client.get(f"/versions/{vid}").json()["parts"] == parts
 
 
+_MOVED = [1.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _seed_kept_in_solids(store):
+    """Two parts placing one solid, its glb and STEP kept once beside their files."""
+    parts = [
+        {"index": n, "name": "wheel", "path": [], "color": None, "solid": 0, "location": _MOVED}
+        for n in range(2)
+    ]
+    vid = _seed_with_whole_assembly(store, parts=parts)
+
+    async def go():
+        d = Path(store.version_artifact_dir(vid))
+        (d / "solid_0.glb").write_bytes(b"glTF-solid")
+        (d / "solid_0.step").write_text("ISO-10303-21; solid")
+        await store.add_artifact(vid, "solid_glb", str(d / "solid_0.glb"))
+        await store.add_artifact(vid, "solid_step", str(d / "solid_0.step"))
+
+    asyncio.run(go())
+    return vid, parts
+
+
+def test_a_version_kept_in_solids_says_which_solid_each_part_places_and_where(client, store):
+    vid, parts = _seed_kept_in_solids(store)
+
+    assert client.get(f"/versions/{vid}").json()["parts"] == parts
+
+
+def test_a_kept_solid_s_files_are_served_by_its_number_in_their_own_format(client, store):
+    vid, _ = _seed_kept_in_solids(store)
+
+    mesh = client.get(f"/versions/{vid}/artifacts/solid_glb/0")
+    step = client.get(f"/versions/{vid}/artifacts/solid_step/0")
+
+    assert (mesh.status_code, mesh.headers["content-type"]) == (200, "model/gltf-binary")
+    assert "attachment" not in mesh.headers.get("content-disposition", "")
+    assert mesh.content == b"glTF-solid"
+    assert step.status_code == 200
+    assert f"model_{vid}_solid0.step" in step.headers["content-disposition"]
+
+
 def test_a_version_stored_before_parts_had_names_names_them_by_number(client, store):
     vid = _seed_with_stl_parts(store, 3)
 

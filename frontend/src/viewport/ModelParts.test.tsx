@@ -34,6 +34,28 @@ describe("ModelParts", () => {
   });
 });
 
+describe("ModelParts drawing parts placed from their solids", () => {
+  it("draws each part apart though several place one solid", () => {
+    const warned = vi.spyOn(console, "error").mockImplementation(() => {});
+    const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    try {
+      render(
+        <Suspense fallback={null}>
+          <ModelParts
+            urls={["/versions/7/artifacts/solid_glb/0", "/versions/7/artifacts/solid_glb/0"]}
+            parts={[0, 1]}
+            placements={[at, at]}
+          />
+        </Suspense>,
+      );
+      const keys = warned.mock.calls.filter((call) => String(call[0]).includes("same key"));
+      expect(keys).toEqual([]);
+    } finally {
+      warned.mockRestore();
+    }
+  });
+});
+
 describe("ModelParts drawing a whole-assembly file", () => {
   // jsdom draws three's elements as unknown tags and says so; what is read here
   // is what is handed up and let go of, not what is drawn.

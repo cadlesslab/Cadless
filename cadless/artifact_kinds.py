@@ -25,6 +25,12 @@ LEVEL_FILES = ("lod1.glb", "lod2.glb")
 #: for the store, as a kit's parts say it. Not an artifact kind either.
 KIT_FILE = "kit.json"
 
+#: The files a build keeps of each distinct solid it places, at the solid's own
+#: origin, keyed by artifact kind to the format each is written in. Not part
+#: kinds: one file per solid rather than per part, numbered as the solids are,
+#: and a part says which it places and where in its ``solid`` and ``location``.
+SOLID_KINDS = {"solid_glb": "glb", "solid_step": "step"}
+
 _LEAF_PREFIX, _LEAF_SUFFIX = "leaf_", ".brep"
 _PART_SOLID_PREFIX = "solid_"
 
@@ -69,12 +75,59 @@ def earlier_part_solid(name: str) -> bool:
     return name.startswith(_PART_SOLID_PREFIX) and name.endswith(_LEAF_SUFFIX)
 
 
-def _number(name: str, prefix: str) -> int | None:
-    # ``n`` of ``<prefix><n>.brep``, spelled as the writer spells it: plain ASCII
-    # digits with no leading zero, since another spelling of the same number
-    # would name one solid twice.
-    number = name.removeprefix(prefix).removesuffix(_LEAF_SUFFIX)
-    if len(number) + len(prefix) + len(_LEAF_SUFFIX) != len(name):
+def solid_file(kind: str, n: int) -> str:
+    """The name a build keeps its ``n``-th distinct solid under as a file of ``kind``,
+    one of :data:`SOLID_KINDS`: ``solid_<n>.glb`` or ``solid_<n>.step``.
+
+    Beside the solid it leaves for the store, ``solid_<n>.brep``, and numbered
+    as it is, so the three files of one solid share their stem.
+    """
+    return f"{_PART_SOLID_PREFIX}{n}.{SOLID_KINDS[kind]}"
+
+
+def solid_file_number(kind: str, name: str) -> int | None:
+    """The ``n`` of a name :func:`solid_file` writes for ``kind``, or ``None``, as
+    :func:`leaf_number` reads."""
+    return _number(name, _PART_SOLID_PREFIX, "." + SOLID_KINDS[kind])
+
+
+def earlier_solid_file(name: str) -> bool:
+    """Whether ``name`` is a solid's file of a kind of :data:`SOLID_KINDS` however its
+    number is spelled, as :func:`earlier_leaf` reads."""
+    return name.startswith(_PART_SOLID_PREFIX) and any(
+        name.endswith("." + suffix) for suffix in SOLID_KINDS.values()
+    )
+
+
+def placements(parts: list | None) -> list[tuple[int, list[float]]] | None:
+    """Which solid each of ``parts`` places and where, or ``None`` where they do not say.
+
+    The mark of a version kept in solids: every part carries the ``solid`` it
+    places, by the number its files are kept under, and the ``location`` it
+    places it at, twelve numbers in millimetres in the build's frame. A version
+    built before solids were kept carries neither, and its readers keep to its
+    world-frame part files; so does one whose list is missing or empty, or
+    where any part lacks either, since a part with no placement could only be
+    drawn at a guess.
+    """
+    if not parts:
+        return None
+    found: list[tuple[int, list[float]]] = []
+    for part in parts:
+        solid = part.get("solid") if isinstance(part, dict) else None
+        location = part.get("location") if isinstance(part, dict) else None
+        if type(solid) is not int or not isinstance(location, list) or len(location) != 12:
+            return None
+        found.append((solid, [float(value) for value in location]))
+    return found
+
+
+def _number(name: str, prefix: str, suffix: str = _LEAF_SUFFIX) -> int | None:
+    # ``n`` of ``<prefix><n><suffix>``, spelled as the writer spells it: plain
+    # ASCII digits with no leading zero, since another spelling of the same
+    # number would name one solid twice.
+    number = name.removeprefix(prefix).removesuffix(suffix)
+    if len(number) + len(prefix) + len(suffix) != len(name):
         return None
     if not (number.isascii() and number.isdigit()) or number != str(int(number)):
         return None

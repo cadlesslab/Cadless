@@ -26,15 +26,12 @@ from __future__ import annotations
 
 import logging
 import os
-import re
-import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import IO
-from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
+from cadless import mesh_files
 from cadless.binary_stl import FACET, FACETS_AT, facet_count, length_of
 from cadless.plain_file import open_plain
 from cadless.print_fit import (
@@ -70,31 +67,6 @@ MOST_TRIANGLES = 500_000
 #: is refused in a sentence rather than holding the slicer for hours.
 MOST_PLATES = 16
 
-
-#: Rows formatted at a time on their way into the archive.
-_ROWS = 20_000
-
-#: Characters XML 1.0 cannot carry. A name holding one would leave the plate
-#: unreadable, so that part goes by its number instead.
-_NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
-
-_MODEL_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
-_CONTENT_TYPES = (
-    '<?xml version="1.0" encoding="UTF-8"?>'
-    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-    '<Default Extension="rels" '
-    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-    '<Default Extension="model" '
-    'ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
-    "</Types>"
-)
-_RELS = (
-    '<?xml version="1.0" encoding="UTF-8"?>'
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-    '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
-    'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
-    "</Relationships>"
-)
 
 Size = tuple[float, float, float]
 
@@ -403,42 +375,19 @@ def _placed(part: PartMesh, slot: Slot) -> np.ndarray:
     return local + (slot.x, slot.y, 0.0)
 
 
-def _write_rows(stream: IO[bytes], row: str, values: np.ndarray) -> None:
-    for start in range(0, len(values), _ROWS):
-        block = values[start : start + _ROWS]
-        stream.write((row * len(block) % tuple(block.ravel().tolist())).encode())
-
-
 def write_3mf(parts: Sequence[PartMesh], slots: Sequence[Slot], path: str) -> None:
     """Write the parts, each in its slot, as one 3MF with one named object apiece.
 
     The placement is baked into the vertices and every build item is left
     untransformed, so the file says where each part is in one place only.
     """
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", _CONTENT_TYPES)
-        archive.writestr("_rels/.rels", _RELS)
-        with archive.open("3D/3dmodel.model", "w") as stream:
-            stream.write(
-                (
-                    '<?xml version="1.0" encoding="UTF-8"?>'
-                    f'<model unit="millimeter" xml:lang="en-US" xmlns="{_MODEL_NS}"><resources>'
-                ).encode()
-            )
-            for number, (part, slot) in enumerate(zip(parts, slots, strict=True), start=1):
-                stream.write(
-                    f'<object id="{number}" name={quoteattr(part.name)} type="model">'
-                    "<mesh><vertices>".encode()
-                )
-                _write_rows(stream, '<vertex x="%.6f" y="%.6f" z="%.6f"/>', _placed(part, slot))
-                stream.write(b"</vertices><triangles>")
-                _write_rows(stream, '<triangle v1="%d" v2="%d" v3="%d"/>', part.triangles)
-                stream.write(b"</triangles></mesh></object>")
-            stream.write(b"</resources><build>")
-            stream.write(
-                "".join(f'<item objectid="{n}"/>' for n in range(1, len(parts) + 1)).encode()
-            )
-            stream.write(b"</build></model>")
+    mesh_files.write_3mf(
+        path,
+        [
+            (part.name, _placed(part, slot), part.triangles)
+            for part, slot in zip(parts, slots, strict=True)
+        ],
+    )
 
 
 def make_plates(
@@ -460,10 +409,7 @@ def make_plates(
     ``most`` is one for a caller that has not said it can take several plates:
     for it a kit that overflows one plate is refused, as it always was.
     """
-    names = [
-        f"part {number}" if _NOT_XML.search(name) else name
-        for number, name in enumerate(names, start=1)
-    ]
+    names = [mesh_files.xml_name(name, number) for number, name in enumerate(names, start=1)]
     try:
         total = sum(_listed_triangles(path) for path in paths)
         if total > MOST_TRIANGLES:

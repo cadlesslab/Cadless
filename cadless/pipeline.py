@@ -31,16 +31,19 @@ Consumers must ignore unknown event types and fields for forward compatibility.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fnmatch
 import json
 import logging
 import os
-from collections.abc import Callable, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cadless import binary_stl
+from cadless.artifact_kinds import placements
 from cadless.assembly_check import (
     ASSEMBLY_CHECKS,
     PARTS_CHECKS,
@@ -60,7 +63,7 @@ from cadless.assertions import (
     evaluate_assertions,
 )
 from cadless.config import Settings, settings
-from cadless.exporters import exported_parts
+from cadless.exporters import derive_each, exported_parts, solid_files
 from cadless.llm.types import ContentBlock
 from cadless.params import extract_params, unrecordable
 from cadless.printer_profile import AssemblySpec, assembly_spec
@@ -934,7 +937,9 @@ class Pipeline:
             from cadless.catalog.thumbnail import DrawingTooLarge, MeshesTooLarge  # noqa: PLC0415
 
             held = (DrawingTooLarge, MeshesTooLarge)
-            crit = self._critic.critique(intent, critique_subject(res.stl_path))
+            confirm_sighted(self._critic)
+            with critique_subject(res.stl_path, res.parts) as subject:
+                crit = self._critic.critique(intent, subject)
             # Publishing sits inside the guard as well. It reads the verdict's
             # captures, so a critic composed outside this tree that returns
             # something shaped differently would otherwise raise here — past the
@@ -1118,8 +1123,32 @@ class Pipeline:
         return repaired
 
 
-def critique_subject(stl_path: str) -> str | list[str]:
-    """What the reviewer is shown for a build: the whole of it.
+def confirm_sighted(critic) -> None:
+    """Raise where ``critic`` says the model it asks cannot see, before anything is
+    drawn or derived for it to look at.
+
+    Asked of a critic that can say (``confirm_images``); one that cannot is taken
+    at its word when it is shown the subject, as before: what it is shown is
+    made for it alone, and a blind model makes it wasted work.
+    """
+    confirm = getattr(critic, "confirm_images", None)
+    if confirm is not None:
+        confirm()
+
+
+@contextlib.contextmanager
+def critique_subject(stl_path: str, parts: list[dict] | None = None) -> Iterator[str | list[str]]:
+    """What the reviewer is shown for a build, the whole of it, for as long as the block runs.
+
+    A build kept in solids -- its ``parts`` say which solid each places and
+    where, and its solids' GLBs are beside ``stl_path`` -- is shown each part
+    derived from those meshes, placed as the build placed it, into a directory
+    that lives for the block alone: the meshes the build keeps, rather than the
+    part files it may stop writing. Where they cannot be derived it raises, as
+    a part the renderer cannot read does: a review that did not happen, never
+    one shown less than the build. Past the triangles a drawing takes, counted
+    before any mesh is decoded, it raises ``MeshesTooLarge``, a bound held. Any
+    other build is shown its part files.
 
     Public because the forge judge reviews candidates through the same rung and
     must resolve them the same way. One definition rather than the same rule
@@ -1143,10 +1172,26 @@ def critique_subject(stl_path: str) -> str | list[str]:
     fragment rather than an error. Whoever changes that clearing owes this a
     look.
     """
-    found = exported_parts(Path(stl_path).parent, "stl")
-    if len(found) < 2:
-        return stl_path
-    return [str(part) for part in found]
+    from cadless.catalog.thumbnail import (  # noqa: PLC0415 - as the critique reads them
+        DRAWN_MOST_TRIANGLES,
+        MeshesTooLarge,
+    )
+    from cadless.mesh_files import MeshTooLarge  # noqa: PLC0415 - as above
+
+    directory = Path(stl_path).parent
+    solids = solid_files(directory, "solid_glb") if placements(parts) is not None else []
+    if solids:
+        with tempfile.TemporaryDirectory(prefix="cadless-critique-") as scratch:
+            try:
+                shown = derive_each(
+                    "stl", solids, parts, scratch, most_triangles=DRAWN_MOST_TRIANGLES
+                )
+            except MeshTooLarge as past:
+                raise MeshesTooLarge(f"{past.held} {past.what} to draw, past {past.most}") from None
+            yield shown[0] if len(shown) < 2 else shown
+        return
+    found = exported_parts(directory, "stl")
+    yield stl_path if len(found) < 2 else [str(part) for part in found]
 
 
 #: What a candidate's export directory is named before its number.

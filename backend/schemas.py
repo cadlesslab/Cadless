@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import PurePath
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 from cadless.artifact_kinds import parts_held
 from cadless.assembly_tree import unnamed
@@ -199,6 +199,20 @@ class PartOut(BaseModel):
     name: str
     path: list[str] = []
     color: list[float] | None = None
+    # Of a build that kept its solids: the number of the solid's files the part
+    # places, and where, as twelve numbers in millimetres in the build's frame.
+    # Left out for a version built before solids were kept, whose parts are then
+    # sent as they always were.
+    solid: int | None = None
+    location: list[float] | None = None
+
+    @model_serializer(mode="wrap")
+    def _placed_only_where_kept(self, handler):
+        sent = handler(self)
+        if self.solid is None or self.location is None:
+            sent.pop("solid", None)
+            sent.pop("location", None)
+        return sent
 
 
 def _parts_of(v: ScriptVersion, artifacts: list[Artifact]) -> list[PartOut]:

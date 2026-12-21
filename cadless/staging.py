@@ -28,10 +28,13 @@ from cadless.artifact_kinds import (
     LEVEL_FILES,
     PART_KINDS,
     SOLID_FILE,
+    SOLID_KINDS,
     earlier_leaf,
     earlier_part_solid,
+    earlier_solid_file,
     leaf_number,
     part_solid_number,
+    solid_file_number,
 )
 from cadless.assembly_tree import MAX_LAYOUT_BYTES, MAX_PARTS
 from cadless.held_files import create, hold_dir, is_named, write_new
@@ -56,12 +59,15 @@ def build_file(name: str) -> bool:
     the filing mistake the names exist to prevent, so such a name is not taken.
     The whole-assembly files, the solid a build leaves for the solid store and
     the coarser meshes a measurement writes of a stored one are taken by their
-    exact names, and a closure's leaves by the writer's own spelling of their
-    number, as part files are.
+    exact names, and a closure's leaves and the files a build keeps of each
+    distinct solid by the writer's own spelling of their number, as part files
+    are.
     """
     if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, KIT_FILE, *LEVEL_FILES):
         return True
     if leaf_number(name) is not None or part_solid_number(name) is not None:
+        return True
+    if any(solid_file_number(kind, name) is not None for kind in SOLID_KINDS):
         return True
     stem, dot, kind = name.rpartition(".")
     if not dot or kind not in PART_KINDS:
@@ -88,7 +94,7 @@ def _earlier_build_file(name: str) -> bool:
         return _earlier_build_file(name.removesuffix(_GLTF_DATA) + ".glb")
     if name in ASSEMBLY_FILES.values() or name in (SOLID_FILE, KIT_FILE, *LEVEL_FILES):
         return True
-    if earlier_leaf(name) or earlier_part_solid(name):
+    if earlier_leaf(name) or earlier_part_solid(name) or earlier_solid_file(name):
         return True
     stem, dot, kind = name.rpartition(".")
     return bool(dot) and kind in PART_KINDS and (stem == "model" or stem.startswith("model_p"))
