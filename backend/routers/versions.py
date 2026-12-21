@@ -260,8 +260,6 @@ def _obj_box(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
     return lows, highs
 
 
-#: The meshes a rerun measures, in the order it trusts them: both are written from
-#: the same scaled result, in the same frame.
 #: The most a solid's GLB may spend on its JSON chunk for its box to be read: as
 #: much as a scene reads of a leaf's.
 _MOST_GLB_HEAD = 8 * 1024 * 1024

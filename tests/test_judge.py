@@ -243,8 +243,9 @@ def test_a_critic_whose_provider_fails_on_one_candidate_still_judges_the_rest(ca
 
 
 def test_a_critic_that_cannot_see_still_stops_the_race():
-    """Policy lock: a blind critic's refusal is never read as one candidate unjudged
-    (losing it would judge a race on pictures no model saw)."""
+    """A blind critic's refusal stops the race rather than reading as one
+    candidate unjudged, which would judge it on pictures no model saw: caught
+    and logged as another failure is, it goes red."""
     from cadless.llm.provider import ImagesUnsupported
 
     class _Blind(_SpyCritic):

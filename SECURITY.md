@@ -121,7 +121,12 @@ builds in process, with `CADLESS_WORKER_URL` empty, does not confine a build to
 any directory: its child runs beside the database and the saved keys, which is for
 local development only. On Linux it still stops what a build starts, unless the
 build ends or lowers the limits of the process holding it, has a service manager
-start one for it, or starts them faster, or more of them, than it can stop. The compose worker is also on no network at all: the API
+start one for it, or starts them faster, or more of them, than it can stop. A
+build's child is held to a core limit of nought, so the core a signal would dump,
+holding the process's environment and so any key set in it, is not written; a
+host whose `core_pattern` pipes cores to a program is not held by that limit,
+and hands that program the environment, so do not run builds in process on
+one. The compose worker is also on no network at all: the API
 reaches it through a socket on a volume only the two mount, so a build reaches
 neither the API's port, whose routes take no credentials, nor anything outside.
 A build still runs as the worker's own user, so it can make the worker

@@ -39,8 +39,8 @@ from cadless.llm.types import ContentBlock, Message, StreamEvent, TurnParams
 logger = logging.getLogger(__name__)
 
 #: What a reply naming the parts may spend: room for its frame, and for each name
-#: asked for, up to a cap no guide's names come near. Fixed at 512 it held some
-#: thirty names, so a kit of more was always cut short and fell back to labels.
+#: asked for, up to a cap no guide's names come near. A cap that did not grow
+#: with the names cut a large kit's reply short, so it fell back to labels.
 _MAX_TOKENS = 512
 _TOKENS_PER_NAME = 16
 _MOST_TOKENS = 8192

@@ -268,9 +268,9 @@ def test_a_key_named_whole_is_not_told():
 
 
 #: What cutting one of the texts below may cost in this thread's processor time.
-#: Each is some 4,000 to 12,000 characters, cut in about 0.03 s on an idle machine
-#: and up to five times that on a busy one; a cut that went back over the text for
-#: each character it reads takes seconds. The cost is the least of three cuts, so
+#: Each is some thousands of characters: a cut that reads it once stays far under
+#: this on a busy machine, and one that went back over the text for each
+#: character it reads takes seconds. The cost is the least of three cuts, so
 #: a moment the machine spends elsewhere is not counted against it.
 _MOST_CUT_SECS = 0.5
 

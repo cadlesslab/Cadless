@@ -11,7 +11,9 @@ several modules import directly for the values they assert against.
 
 Every test also gets a data directory of its own, so nothing a test starts
 works on a directory a local run of the API uses; and a test serving the app on
-a live server can start it with no catalog to load.
+a live server can start it with no catalog to load. A test that builds, and
+does not time the build itself, can give it a clock a busy machine cannot run
+out.
 
 And a guard for a test of something that must not wait: a pipe with no writer
 is waited on for ever where it is opened to read it, so a reader that waits on
@@ -57,9 +59,9 @@ def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
 def no_bundled_catalog(monkeypatch, tmp_path_factory):
     """Start an app with no catalog to load, for a test of something else that serves it.
 
-    An app loads the bundled catalog into a fresh database at start, row by row:
-    about 20 s on an idle machine and three times that on a busy one, which a
-    test waiting for its server to start would read as a hang.
+    An app loads the bundled catalog into a fresh database at start, row by row,
+    which takes long enough on a busy machine that a test waiting for its server
+    to start would read it as a hang.
     """
     monkeypatch.setattr(settings, "catalog_root", tmp_path_factory.mktemp("no-catalog"))
 
@@ -69,10 +71,9 @@ def a_generous_build_clock(monkeypatch):
     """Give every build the test does not time itself ten minutes rather than the
     production clock.
 
-    An ordinary build of a test's model takes a few seconds alone and up to the
-    whole 30 s clock under the suite's four shards on a busy machine, where it
-    was refused for time ("execution exceeded 30s wall-clock limit") though
-    nothing about it was slow. A test of the clock sets its own, which this
+    An ordinary build of a test's model takes a few seconds alone, but can take
+    the whole production clock under the suite's parallel shards on a busy
+    machine, where it was refused for time though nothing about it was slow. A test of the clock sets its own, which this
     leaves as it is: set here on the settings and in the environment a fresh
     ``Settings()`` reads, never over a value a test passes.
     """

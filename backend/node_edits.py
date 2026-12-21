@@ -364,10 +364,10 @@ def _script_of(
     A solid of a recipe that builds several is written as the whole recipe,
     the solid taken out of it at the place its build first put it, where the
     store recorded that place. A tree no one script can hold -- one placing
-    such a solid whose place was never recorded, or one built at another scale
-    than 1 (``scale``: the stored part is in millimetres, its recipe in its
-    own units), or one whose script would be past its cap or refused by the
-    gate -- keeps the version's script (none, without a version), which then
+    such a solid whose place was never recorded, or one of such solids built at
+    another ``scale`` than 1, which this writer leaves to the tree rather than
+    write a script for at a scale, or one whose script would be past its cap or
+    refused by the gate -- keeps the version's script (none, without a version), which then
     does not hold the change, and is marked so it is changed only by node edits.
     """
     if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
@@ -392,8 +392,11 @@ def _script_of(
         sent = to_closure(made)
         try:
             if sent.parts and scale != 1.0:
+                # Not written at a scale yet: a scope this writer keeps, not
+                # something a script could not hold.
                 raise FlattenRefused(
-                    "a member is one solid of a recipe built at another scale than its parts"
+                    "a member is one solid of a recipe built at another scale than 1, "
+                    "which is kept as a tree rather than written as a script"
                 )
             flat = flatten_closure(sent.items, sent.root, sent.parts)
         except FlattenRefused as refused:
