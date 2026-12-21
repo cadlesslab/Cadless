@@ -1236,31 +1236,25 @@ def location_numbers(prepared: Prepared, place: int) -> list[float]:
     return [at.Value(row, column) for row in (1, 2, 3) for column in (1, 2, 3, 4)]
 
 
-def export_solids(prepared: Prepared, out_dir: str, kinds: Sequence[str]) -> dict[str, list[str]]:
-    """Write each distinct solid of ``prepared`` once, at its own origin, as a file of
-    each of ``kinds``, kinds of ``SOLID_KINDS``; return each kind's paths in the
-    solids' order.
+def export_solid(prepared: Prepared, number: int, kind: str, out_dir: str) -> str:
+    """Write the distinct solid ``number`` of ``prepared`` at its own origin as a file of
+    ``kind``, a kind of ``SOLID_KINDS``; return its path.
 
-    Every part placing a solid is then that file placed at the part's
+    Every part placing the solid is then that file placed at the part's
     :func:`location_numbers`. A solid ``prepare`` meshed is written to GLB from
     that one mesh, the one its parts' mesh files were cut from, so the stored
     mesh and the files written of a part agree; one it did not mesh is meshed
-    here as any shape is. The STEP is written from the solid itself.
+    here as any shape is. The STEP is written from the solid itself. One file a
+    call, so a caller holding each file to a cap can stop at the first past it.
     """
     from build123d import Solid
 
-    written: dict[str, list[str]] = {kind: [] for kind in kinds}
-    meshed = prepared.meshed is not None
-    for number, definition in enumerate(prepared.definitions):
-        for kind in kinds:
-            stem = Path(solid_file(kind, number)).stem
-            solid = Solid(definition)
-            if SOLID_KINDS[kind] == "glb":
-                solid.mesh_is_prepared = meshed
-                written[kind].append(export_glb(solid, out_dir, stem))
-            else:
-                written[kind].append(export_step(solid, out_dir, stem))
-    return written
+    stem = Path(solid_file(kind, number)).stem
+    solid = Solid(prepared.definitions[number])
+    if SOLID_KINDS[kind] == "glb":
+        solid.mesh_is_prepared = prepared.meshed is not None
+        return export_glb(solid, out_dir, stem)
+    return export_step(solid, out_dir, stem)
 
 
 def assembly_compound(tree, prepared: Prepared | None = None, *, meshed: bool = False):

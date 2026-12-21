@@ -1658,6 +1658,46 @@ def test_kept_solids_past_the_run_s_cap_fail_a_build_kept_in_them(tmp_path):
     assert "cap" in (res.error or "")
 
 
+def test_the_child_stops_writing_kept_solids_at_the_first_past_the_run_s_cap(
+    tmp_path, capsys, monkeypatch
+):
+    # Held by the child itself, a solid at a time: no file is written once the
+    # run's cap is passed, so it is passed by one file at most, not by every
+    # file a block of them writes.
+    monkeypatch.setitem(sys.modules, "resource", None)
+    whole = tmp_path / "whole"
+    whole.mkdir()
+    monkeypatch.delenv(RUN_BYTES, raising=False)
+    assert _child(tmp_path, capsys, _AXLED, str(whole))["ok"] is True
+    before = sum(p.stat().st_size for p in whole.glob("assembly.*"))
+    kept = sorted(p.name for p in whole.glob("solid_*") if p.suffix in (".glb", ".step"))
+    assert len(kept) == 4
+    cut = tmp_path / "cut"
+    cut.mkdir()
+    monkeypatch.setenv(RUN_BYTES, str(before + 1))
+
+    payload = _child(tmp_path, capsys, _AXLED, str(cut))
+
+    assert payload["ok"] is False and "cap" in payload["error"]
+    assert [p.name for p in cut.glob("solid_*") if p.suffix in (".glb", ".step")] == [kept[0]]
+
+
+def test_files_kept_if_they_fit_stop_at_the_first_past_the_cap(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setenv(RUN_BYTES, "100")
+    budget = _Budget()
+    paths = [tmp_path / f"solid_{n}.step" for n in range(3)]
+    written = []
+
+    def each(path):
+        return lambda: written.append(path) or path.write_bytes(b"x" * 60)
+
+    assert not budget.kept_if_it_fits([(path, each(path)) for path in paths])
+
+    assert written == paths[:2] and budget.left == 100
+    assert not any(path.exists() for path in paths)
+
+
 def test_a_kept_solid_is_at_its_own_origin_and_not_where_a_part_places_it(tmp_path, capsys):
     from build123d import import_step
 
@@ -1777,11 +1817,12 @@ def test_files_kept_if_they_fit_give_back_what_they_took_where_they_do_not(monke
     budget = _Budget()
     small, large = tmp_path / "solid_0.glb", tmp_path / "solid_1.glb"
 
-    def write():
-        small.write_bytes(b"x" * 30)
-        large.write_bytes(b"x" * 90)
-
-    assert not budget.kept_if_it_fits([small, large], write)
+    assert not budget.kept_if_it_fits(
+        [
+            (small, lambda: small.write_bytes(b"x" * 30)),
+            (large, lambda: large.write_bytes(b"x" * 90)),
+        ]
+    )
 
     assert budget.left == 100
     assert not small.exists() and not large.exists()

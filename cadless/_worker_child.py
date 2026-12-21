@@ -32,6 +32,7 @@ Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import math
 import os
@@ -493,19 +494,21 @@ class _Budget:
                 if self.left < 0:
                     raise PastTheCap(f"the build's files passed the run's cap of {self.run} bytes")
 
-    def kept_if_it_fits(self, paths, write) -> bool:
-        """Run ``write``, which writes the files ``paths`` names, held to the caps; whether
-        they were kept.
+    def kept_if_it_fits(self, writes) -> bool:
+        """Run each ``(path, write)`` of ``writes`` in turn, ``write`` writing the file
+        ``path`` names, each held to the caps; whether they were all kept.
 
-        Where one of them reached a limit, every one of them is removed again and
-        what they took of the run's cap is given back, so the run stands as if they
-        had never been asked for. For files a build may do without, which must never
-        fail it.
+        Where one of them reached a limit, none after it is written, every one is
+        removed again and what they took of the run's cap is given back, so the run
+        stands as if they had never been asked for. For files a build may do
+        without, which must never fail it.
         """
+        paths = [path for path, _ in writes]
         left = self.left
         try:
-            with self.writing(*paths):
-                write()
+            for path, write in writes:
+                with self.writing(path):
+                    write()
         except PastTheCap:
             for path in paths:
                 for written in (path, os.path.splitext(os.fspath(path))[0] + ".bin.tmp"):
@@ -523,6 +526,11 @@ class _Budget:
         """Whether files of ``sizes`` bytes, each within the cap on one file, fit the run's in all."""
         within_file = self.file is None or all(size <= self.file for size in sizes)
         return within_file and (self.left is None or sum(sizes) <= self.left)
+
+
+def _solid_files(prepared, kinds) -> list[tuple[int, str]]:
+    """Each kept file of ``prepared``'s solids, as ``(number, kind)``, in the order written."""
+    return [(number, kind) for number in range(len(prepared.definitions)) for kind in kinds]
 
 
 def _is_sound(result) -> bool | None:
@@ -775,16 +783,13 @@ def _finish(
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
             # The kept solids of a build kept in them are its part files now: held
-            # to the caps as those were, so one past them fails the build, and
-            # written before the store's files, which no build is failed for.
+            # to the caps as those were, a file at a time, so the first past them
+            # fails the build before another is written; and written before the
+            # store's files, which no build is failed for.
             if in_solids:
-                files = [
-                    Path(export_dir) / solid_file(kind, number)
-                    for kind in kept
-                    for number in range(len(prepared.definitions))
-                ]
-                with budget.writing(*files):
-                    exporters.export_solids(prepared, export_dir, kept)
+                for number, kind in _solid_files(prepared, kept):
+                    with budget.writing(Path(export_dir) / solid_file(kind, number)):
+                        exporters.export_solid(prepared, number, kind, export_dir)
                 _place_parts(summary, prepared)
             # From the very part just measured and written as the glb, so the
             # meshes stored with a solid are of the solid its verdict is of.
@@ -821,17 +826,16 @@ def _finish(
                 and 1 < len(tree.parts) <= MAX_PARTS
                 and _solids_alone(result, len(tree.parts))
             ):
-                solids = prepared
-                if solids is None or (solids.meshed is None and "solid_glb" in kept):
-                    solids = exporters.prepare(tree, mesh="solid_glb" in kept)
-                files = [
-                    Path(export_dir) / solid_file(kind, number)
-                    for kind in kept
-                    for number in range(len(solids.definitions))
+                # No GLB among them: one asked for keeps the build in its solids.
+                solids = prepared or exporters.prepare(tree, mesh=False)
+                writes = [
+                    (
+                        Path(export_dir) / solid_file(kind, number),
+                        functools.partial(exporters.export_solid, solids, number, kind, export_dir),
+                    )
+                    for number, kind in _solid_files(solids, kept)
                 ]
-                if budget.kept_if_it_fits(
-                    files, lambda: exporters.export_solids(solids, export_dir, kept)
-                ):
+                if budget.kept_if_it_fits(writes):
                     _place_parts(summary, solids)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
