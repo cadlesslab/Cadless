@@ -560,6 +560,7 @@ describe("parseChapters", () => {
     expect(chapters![0].parts).toEqual([3, 5]);
     expect(chapters![0].motion.order).toEqual([3, 5]);
     expect(chapters![0].motion.joints.flat().map((m) => m.part)).toEqual([5]);
+    expect(chapters![0].motion.shown).toEqual([3, 5]);
   });
 
   it.each([

@@ -478,8 +478,9 @@ export function apartBox(
   shown?: readonly number[],
 ): THREE.Box3 {
   const box = new THREE.Box3();
+  const drawn = shown && new Set(shown);
   groups.forEach((group, part) => {
-    if (shown && !shown.includes(part)) return;
+    if (drawn && !drawn.has(part)) return;
     const at = drawnBox(group);
     const offset = offsets[part];
     if (offset) at.translate(new THREE.Vector3(...offset));
@@ -497,9 +498,10 @@ export function shownBox(
   shown?: readonly number[],
 ): THREE.Box3 {
   if (!shown) return drawnBox(model);
+  const drawn = new Set(shown);
   const box = new THREE.Box3();
   groups.forEach((group, part) => {
-    if (shown.includes(part)) box.union(drawnBox(group));
+    if (drawn.has(part)) box.union(drawnBox(group));
   });
   return box;
 }
