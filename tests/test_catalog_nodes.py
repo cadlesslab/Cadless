@@ -10,6 +10,7 @@ is found by its declared features and by those it offers from its members.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -157,3 +158,64 @@ def test_a_feature_a_root_offers_from_a_member_is_found_as_its_own(imported):
     (grip,) = [f for f in item["interface"]["features"] if f["name"] == "grip"]
     # Placed through the clamp (5, 2, 4) and the jaw (1, 0, 0) into the root's frame.
     assert grip["frame"][:3] == [6.0, 2.0, 4.0]
+
+
+def _restarted(tmp_path, monkeypatch, change=None):
+    """Import the gripped plate, forget every node, change what ``change`` does, and
+    start again: what a load that stopped before the root's node was held finds."""
+    rebuild_without_a_worker(monkeypatch)
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    payload, root = gripped_plate()
+    with TestClient(create_app(store=store)) as client:
+        assert send(client, payload).status_code == 200
+        if change is not None:
+            change(client)
+
+    async def forget_every_node():
+        async with store._connect() as db:
+            await db.execute("DELETE FROM node_owners")
+            await db.execute("DELETE FROM nodes")
+            await db.commit()
+
+    asyncio.run(forget_every_node())
+    with TestClient(create_app(store=store)) as client:
+        found = client.get("/catalog/items", params={"feature": "bore:diameter=6.5"})
+    assert found.status_code == 200, found.text
+    return root, found
+
+
+def test_a_format_2_root_whose_node_was_not_held_is_given_its_declared_one_at_start(
+    tmp_path, monkeypatch
+):
+    root, found = _restarted(tmp_path, monkeypatch)
+
+    assert [item["key"] for item in found.json()["items"]] == [root["key"]]
+
+
+def test_a_closure_an_item_names_and_is_not_the_opening_of_gives_it_no_root_node(
+    tmp_path, monkeypatch
+):
+    other = leaf("other", recipe=PLATE, params=_float_params(w=12.0))
+    other_root = assembly("other-plate", [member("other", other)])
+    # Declaring the bore too: were the claim taken, the gripped plate would be
+    # found as a source of this root's node.
+    bore = {"name": "mount", "kind": "bore", "frame": list(IDENTITY), "sizes": {"diameter": 6.5}}
+    other_root["interface"]["features"] = [bore]
+    other_root = keyed(other_root)
+
+    def name_another_closure(client):
+        meta = {**META, "title": "Other plate"}
+        payload = pack_closure([other_root, other], other_root["key"], meta=meta)
+        assert send(client, payload).status_code == 200
+        (source,) = (settings.data_dir / "imported-catalog").glob("*/gripped-plate/source.json")
+        record = json.loads(source.read_text())
+        record["closure"]["root"] = other_root["key"]
+        source.write_text(json.dumps(record))
+
+    _root, found = _restarted(tmp_path, monkeypatch, name_another_closure)
+
+    assert [item["key"] for item in found.json()["items"]] == [other_root["key"]]
+    assert _catalog_ids(found) == {"other-plate"}

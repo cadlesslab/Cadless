@@ -60,7 +60,7 @@ from cadless.catalog.importer import (
     stage_package,
 )
 from cadless.catalog.ledger import Ledger
-from cadless.catalog.loader import clear_house, hold_item_node, load_house
+from cadless.catalog.loader import clear_house, load_house
 from cadless.catalog.pack import (
     CLOSURE_FORMAT,
     MAX_UNCOMPRESSED_BYTES,
@@ -480,15 +480,13 @@ async def _place_closure(
             totals = await app.state.store.imported_totals()
             added = await store.hold_imported(opening.sizes)
             try:
-                kept = await _answered(import_closure, package, stored=totals)
+                await _answered(import_closure, package, stored=totals)
                 placed = await _write_in(
                     store, ledger, opening.package, origin, None, False, expected_digest
                 )
             except BaseException:
                 await _let_go(store, added)
                 raise
-            if placed["project_id"] is not None:
-                await hold_item_node(store, placed["project_id"], kept.items[kept.root], kept.items)
             return {
                 **placed,
                 "digest": package.canonical_digest,

@@ -13,15 +13,14 @@ import asyncio
 import hashlib
 import logging
 import os
-from collections.abc import Mapping
 from pathlib import Path
 
 from cadless import exporters
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
-from cadless.catalog.catalog_node import item_node, ladder_node
+from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.domains import get_domain
-from cadless.catalog.importer import discard_item_dir, imported_item_dir
-from cadless.catalog.item import ItemV2
+from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.importer import discard_item_dir, imported_item_dir, stored_closure
 from cadless.catalog.ledger import Ledger, LedgerBusy, LedgerUnreadable
 from cadless.catalog.manifest import (
     PART_KEY_SEPARATOR as PART_KEY_SEPARATOR,  # what a reader of baked items asks this loader
@@ -428,16 +427,47 @@ async def load_house(
     return project.id
 
 
+def _node_of(
+    house_dir: Path, manifest: CatalogManifest, code: str, size: tuple | None
+) -> CatalogNode:
+    """The node of the catalog item in ``house_dir``, whose last script is ``code``.
+
+    The schema-2 root it opens, where its ``source.json`` names the closure of a
+    format-2 import and the store holds that closure whole and it flattens to
+    exactly ``code``: then the item is that root, and its node carries the
+    root's declared interface and offers
+    (:func:`~cadless.catalog.catalog_node.item_node`). The check is what makes
+    the claim safe to take: any package may name a closure, but only the
+    opening of one is its flattened script. Otherwise its ladder's node.
+    """
+    source = read_source_json(house_dir) or {}
+    opened = source.get("closure")
+    root = opened.get("root") if isinstance(opened, dict) else None
+    if isinstance(root, str):
+        items = stored_closure(root)
+        if items is None:
+            logger.info("%s names a closure the store does not hold whole", manifest.id)
+        else:
+            try:
+                if flatten(items, root).code == code:
+                    return item_node(items[root], items, size)
+                logger.warning("%s names a closure it is not the opening of", manifest.id)
+            except (FlattenRefused, ValueError):
+                logger.warning(
+                    "%s's closure cannot be read as its root", manifest.id, exc_info=True
+                )
+    return ladder_node(house_dir, manifest, code, size)
+
+
 async def _hold_catalog_node(
     store: BuildStore, project_id: int, house_dir: Path, manifest: CatalogManifest
 ) -> None:
     """Have the catalog item's current version hold its node, unless it holds one.
 
     Asked on every load, a skipped one included, so an item loaded before
-    catalog versions held nodes is given its own at the next start; and only
-    where it holds none, so a node recorded from more than this directory says
-    -- the declared interface of a format-2 import's root -- is not replaced by
-    the one read from its ladder. Best effort, as the ledger's details are: the
+    catalog versions held nodes, or whose load stopped before its node was
+    recorded, is given its own at the next start; and only where it holds none,
+    so the node of a version is written once (:func:`_node_of`). Best effort, as the ledger's details are: the
     item is loaded and read-only either way, and what a node that is not
     recorded costs is that a search does not find it, which is logged.
     """
@@ -450,42 +480,11 @@ async def _hold_catalog_node(
     if await store.catalog_node_of(version.id) is not None:
         return
     try:
-        node = await asyncio.to_thread(ladder_node, house_dir, manifest, version.code, version.bbox)
+        node = await asyncio.to_thread(_node_of, house_dir, manifest, version.code, version.bbox)
         await store.record_catalog_node(version.id, node.key, node.document, node.interface)
     except (ValueError, LookupError):
         logger.warning(
             "%s's version %d holds no node a search finds", manifest.id, version.id, exc_info=True
-        )
-
-
-async def hold_item_node(
-    store: AnyStore, project_id: int, item: ItemV2, items: Mapping[str, ItemV2]
-) -> None:
-    """Have the catalog item ``project_id``'s current version hold the schema-2 ``item``'s node.
-
-    For the root of a format-2 import, opened as a catalog item from its
-    flattened script: the node its load read from that script is replaced by
-    the root's own, under its item key with its declared interface and the
-    features it offers (:func:`~cadless.catalog.catalog_node.item_node`), which
-    the script cannot say. ``items`` is the root's closure by key. Best effort as
-    :func:`_hold_catalog_node` is, and logged where it is not recorded.
-    """
-    store = system_view(store)
-    project = await store.get_project(project_id)
-    if project is None or project.current_version_id is None:
-        return
-    version = await store.get_version(project.current_version_id)
-    if version is None:
-        return
-    try:
-        node = item_node(item, items, version.bbox)
-        await store.record_catalog_node(version.id, node.key, node.document, node.interface)
-    except (ValueError, LookupError):
-        logger.warning(
-            "%s's version %d holds no node of its declared interface",
-            item.id,
-            version.id,
-            exc_info=True,
         )
 
 

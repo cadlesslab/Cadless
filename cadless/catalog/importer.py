@@ -61,6 +61,7 @@ from cadless.catalog.pack import (
     ITEM_RECIPE,
     KEY_SHAPE,
     MANIFEST_KEY,
+    MAX_CLOSURE_ITEMS,
     META_NAME,
     ClosureItem,
     ClsError,
@@ -1373,6 +1374,18 @@ def _provenance(
     carried = _carried_derivation(package.meta.get("derived_from"))
     if carried is not None:
         record["derived_from"] = carried
+    opened = package.meta.get("closure")
+    if (
+        isinstance(opened, Mapping)
+        and isinstance(opened.get("root"), str)
+        and KEY_SHAPE.match(opened["root"])
+        and isinstance(opened.get("digest"), str)
+    ):
+        # The closure this item opens, as the package that opens it says. A
+        # claim, which nothing trusts as said: a load takes the root's
+        # interface from the store only where the closure stored under that
+        # root flattens to this item's script (:func:`cadless.catalog.loader`).
+        record["closure"] = {"root": opened["root"], "digest": opened["digest"]}
     return record
 
 
@@ -2076,6 +2089,31 @@ def _fetched(resolver: Callable[[str], Mapping[str, bytes] | None], listed: Clos
             f"item {listed.key} was fetched as something other than its {ITEM_DOCUMENT} and recipe"
         )
     return own
+
+
+def stored_closure(root: str) -> dict[str, ItemV2] | None:
+    """The closure the store holds under ``root``, by key, or ``None`` where it does
+    not hold every item of it whole. At most as many items as a package lists."""
+    store = imported_item_store()
+    found: dict[str, ItemV2] = {}
+    ahead = [root]
+    while ahead:
+        key = ahead.pop()
+        if key in found:
+            continue
+        if not KEY_SHAPE.match(key) or len(found) >= MAX_CLOSURE_ITEMS:
+            return None
+        if not _holds(store / key):
+            return None
+        try:
+            item = load_manifest(store / key)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(item, ItemV2):
+            return None
+        found[key] = item
+        ahead.extend(item.member_keys())
+    return found
 
 
 def _held_files(target: Path) -> dict[str, bytes] | None:
