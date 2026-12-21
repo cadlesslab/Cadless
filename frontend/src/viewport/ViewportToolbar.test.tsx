@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { ViewportToolbar } from "./ViewportToolbar";
+import { chapterLabel, ViewportToolbar } from "./ViewportToolbar";
 import { viewportStore } from "./viewportStore";
 
 beforeEach(() => {
@@ -144,5 +144,13 @@ describe("ViewportToolbar chapters", () => {
 
     expect(viewportStore.get().assemblyChapter).toBe(0);
     act(() => viewportStore.setAssemblyChapters([]));
+  });
+});
+
+describe("chapterLabel", () => {
+  it("cuts a long chapter name to fit the toolbar", () => {
+    const label = chapterLabel({ name: "n".repeat(80), count: 2 }, false);
+    expect(label.length).toBeLessThan(40);
+    expect(label).toMatch(/… × 2$/);
   });
 });

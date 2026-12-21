@@ -52,6 +52,9 @@ export interface Motion {
    * the parts that move at once. A part moved by more than one joint ends up
    * where their movements add up to. */
   joints: Movement[][];
+  /** The parts a chapter shows, the only ones it moves and is measured by;
+   * absent for a motion played flat, which shows every part. */
+  shown?: readonly number[];
 }
 
 /** Below this a heading is not a direction: a zero-length vector is never
@@ -185,14 +188,6 @@ export function parseMotion(raw: unknown, parts: readonly number[]): Motion | nu
   };
 }
 
-/** The runs `steps` cuts the order into, or null when it does not.
- *
- * Absent, every part is a run of its own. Present, the runs have to be the
- * order itself in pieces: the same parts, each once, in the same sequence, so
- * a part is placed in its run exactly where the order places it. Compared part
- * by part against the order, which holds only whole numbers, so anything that
- * is not one of them — a fraction, a string, `true` — matches nothing, and the
- * walk stops at the first part that does not match. */
 /** One chapter of a version-2 motion: a distinct sub-assembly built once, or the
  * whole, shown alone and played over the parts it shows. */
 export interface Chapter {
@@ -246,12 +241,21 @@ export function parseChapters(raw: unknown, parts: readonly number[]): Chapter[]
         order: local.order.map((n) => placed[n]),
         travel,
         joints: local.joints.map((joint) => joint.map((m) => ({ ...m, part: placed[m.part] }))),
+        shown: placed,
       },
     });
   }
   return chapters;
 }
 
+/** The runs `steps` cuts the order into, or null when it does not.
+ *
+ * Absent, every part is a run of its own. Present, the runs have to be the
+ * order itself in pieces: the same parts, each once, in the same sequence, so
+ * a part is placed in its run exactly where the order places it. Compared part
+ * by part against the order, which holds only whole numbers, so anything that
+ * is not one of them — a fraction, a string, `true` — matches nothing, and the
+ * walk stops at the first part that does not match. */
 function readRuns(steps: unknown, order: readonly number[]): number[][] | null {
   if (steps === undefined) return order.map((part) => [part]);
   if (!Array.isArray(steps)) return null;
@@ -471,13 +475,31 @@ export function advancePlay(
 export function apartBox(
   groups: ReadonlyMap<number, THREE.Object3D>,
   offsets: readonly Vec3[],
+  shown?: readonly number[],
 ): THREE.Box3 {
   const box = new THREE.Box3();
   groups.forEach((group, part) => {
+    if (shown && !shown.includes(part)) return;
     const at = drawnBox(group);
     const offset = offsets[part];
     if (offset) at.translate(new THREE.Vector3(...offset));
     box.union(at);
+  });
+  return box;
+}
+
+/** The box of the parts `shown` as they stand, from their own groups; of the
+ * whole `model` where every part is shown. A chapter is measured by the parts
+ * it draws: one hidden part would spread its travel and its framing. */
+export function shownBox(
+  model: THREE.Object3D,
+  groups: ReadonlyMap<number, THREE.Object3D>,
+  shown?: readonly number[],
+): THREE.Box3 {
+  if (!shown) return drawnBox(model);
+  const box = new THREE.Box3();
+  groups.forEach((group, part) => {
+    if (shown.includes(part)) box.union(drawnBox(group));
   });
   return box;
 }

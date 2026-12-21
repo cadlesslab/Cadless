@@ -14,11 +14,11 @@ import * as THREE from "three";
 import {
   advancePlay,
   apartBox,
+  shownBox,
   largestDimension,
   partOffsets,
   type Motion,
 } from "./assemblyMotion";
-import { drawnBox } from "./drawnBox";
 import { viewportStore } from "./viewportStore";
 
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
@@ -93,7 +93,7 @@ export function AssemblyPlayer({
     // Everything is measured assembled, so every part goes home first.
     rest(groups);
     if (!model) return;
-    const assembled = drawnBox(model);
+    const assembled = shownBox(model, groups, motion.shown);
     if (assembled.isEmpty()) return;
 
     // Where nothing can say, motion is not reduced: the player still runs.
@@ -101,7 +101,7 @@ export function AssemblyPlayer({
     size.current = largestDimension(assembled);
     home.current = assembled;
     const steps = motion.joints.length;
-    apart.current = apartBox(groups, partOffsets(motion, steps, size.current));
+    apart.current = apartBox(groups, partOffsets(motion, steps, size.current), motion.shown);
     out.current = false;
     framed.current = false;
     onApartBox(apart.current);

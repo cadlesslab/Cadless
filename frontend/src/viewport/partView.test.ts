@@ -105,6 +105,23 @@ describe("followPartView", () => {
     expect(b.group.visible).toBe(false);
   });
 
+  it("draws only a chapter's parts as soon as the chapter is chosen, and all once it ends", () => {
+    const a = part();
+    const b = part();
+    const groups = new Map<number, THREE.Object3D>([
+      [0, a.group],
+      [1, b.group],
+    ]);
+    const stop = followPartView(groups, () => BLUE);
+
+    viewportStore.setChapterParts([1]);
+    expect([a.group.visible, b.group.visible]).toEqual([false, true]);
+    viewportStore.setChapterParts(null);
+    expect([a.group.visible, b.group.visible]).toEqual([true, true]);
+
+    stop();
+  });
+
   it("lights a part as soon as it is selected", () => {
     const a = part();
     const stop = followPartView(new Map([[0, a.group]]), () => BLUE);

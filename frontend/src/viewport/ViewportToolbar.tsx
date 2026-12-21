@@ -83,6 +83,20 @@ export function ViewportToolbar() {
   );
 }
 
+/** The longest chapter name shown whole; a longer one is cut with an ellipsis. */
+const CHAPTER_NAME_SHOWN = 24;
+
+/** What a chapter's button says: "wheel × 4" for a sub-assembly placed four
+ * times, "Whole car" for the last, its name cut to fit the toolbar. */
+export function chapterLabel(chapter: { name: string; count: number }, whole: boolean): string {
+  const name =
+    chapter.name.length > CHAPTER_NAME_SHOWN
+      ? `${chapter.name.slice(0, CHAPTER_NAME_SHOWN - 1)}…`
+      : chapter.name;
+  if (whole) return `Whole ${name}`;
+  return chapter.count > 1 ? `${name} × ${chapter.count}` : name;
+}
+
 /** The chapters of a motion that has them: each distinct sub-assembly, built once
  * ("Wheel × 4"), then the whole. Choosing one plays it alone, its parts the
  * only ones drawn: how deep the model is taken apart. */
@@ -100,11 +114,7 @@ function AssemblyChapters() {
           aria-pressed={n === chosen}
           onClick={() => viewportStore.chooseAssemblyChapter(n)}
         >
-          {n === chapters.length - 1
-            ? `Whole ${chapter.name}`
-            : chapter.count > 1
-              ? `${chapter.name} × ${chapter.count}`
-              : chapter.name}
+          {chapterLabel(chapter, n === chapters.length - 1)}
         </Button>
       ))}
     </div>
