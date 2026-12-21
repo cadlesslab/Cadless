@@ -1449,7 +1449,7 @@ _UNAVAILABLE_NOTE = (
 )
 
 
-# What set_step tells the model while steps live in the draft only (node_turn.Draft.steps).
+# What set_step tells the model while a step lives in the turn's draft only.
 _STEPS_LAST_THE_TURN = (
     "steps are kept in this turn's outline only, not with the version, and are lost when "
     "this turn ends: say them in your reply too"
