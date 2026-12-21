@@ -147,8 +147,19 @@ BINARY_SUFFIXES = frozenset(
 
 
 def iter_text_files(root: Path):
-    """Yield (path, text) for every scannable text file under root."""
-    for dirpath, dirnames, filenames in os.walk(root):
+    """Yield (path, text) for every scannable text file under root.
+
+    A root that is not a directory, or a directory the walk cannot read,
+    raises: a tree not scanned is not a clean tree, where ``os.walk`` alone
+    would yield nothing for either and let it pass.
+    """
+    if not root.is_dir():
+        raise NotADirectoryError(f"{root} is not a directory to scan")
+
+    def unread(error: OSError) -> None:
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unread):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for name in filenames:
             if name in SKIP_FILE_NAMES:

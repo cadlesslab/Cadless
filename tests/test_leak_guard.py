@@ -285,3 +285,18 @@ class TestTheTextACommitIsPublishedWith:
 
 def test_repository_tree_is_clean():
     assert leak_guard.run(_ROOT) is True
+
+
+def test_a_root_that_does_not_exist_is_a_failure_not_a_clean_tree(tmp_path):
+    assert leak_guard.run(tmp_path / "nowhere") is False
+
+
+def test_a_directory_the_walk_cannot_read_is_a_failure_not_skipped(tmp_path, monkeypatch):
+    def unreadable(root, onerror=None, **_):
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(root)))
+        return iter(())
+
+    monkeypatch.setattr(leak_guard.os, "walk", unreadable)
+
+    assert leak_guard.run(tmp_path) is False
