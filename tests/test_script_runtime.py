@@ -279,7 +279,9 @@ def test_a_character_the_shipped_font_lacks_is_refused_rather_than_drawn_from_an
         run_script(_TEXT.format(text="A中", font="DejaVu Sans"), "<text>")
 
 
-@pytest.mark.parametrize("given", ["font_path='x.ttf'", "font_style=FontStyle.BOLD"])
+# A font_path written as a keyword is refused by the script gate before this;
+# unpacked, only the Text a script is handed sees it.
+@pytest.mark.parametrize("given", ["**{'font_path': 'x.ttf'}", "font_style=FontStyle.BOLD"])
 def test_text_from_elsewhere_than_the_shipped_face_is_refused(given):
     code = f"from build123d import *\nresult = extrude(Text('A1', 8, font='DejaVu Sans', {given}), 2)\n"
     with pytest.raises(ValueError, match="shipped"):
