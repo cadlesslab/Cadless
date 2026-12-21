@@ -2699,7 +2699,7 @@ class Store:
         changed as a whole.
         """
         # Imported here: the tree's module reaches this one through the closure.
-        from cadless.node_tree import LeafNode, Member, MembersNode  # noqa: PLC0415
+        from cadless.node_tree import LeafNode, Member, MembersNode, Step  # noqa: PLC0415
 
         version = await self.get_version(version_id, owner=owner)
         if version is None:
@@ -2735,7 +2735,11 @@ class Store:
                                 None if color is None else tuple(color),
                             )
                         )
-                    made: Node = MembersNode(key, tuple(members))
+                    steps = tuple(
+                        Step(step["instruction"], tuple(step["members"]))
+                        for step in doc.get("steps", ())
+                    )
+                    made: Node = MembersNode(key, tuple(members), steps)
                 else:
                     params = json.loads(row["params_json"]) if row["params_json"] else {}
                     made = LeafNode(

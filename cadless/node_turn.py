@@ -29,6 +29,7 @@ from cadless.node_tree import (
     Node,
     NodeConflict,
     NodeRefused,
+    Step,
     find,
     leaf_places,
     locate,
@@ -41,6 +42,7 @@ from cadless.node_tree import (
     sent_names,
     split,
     with_member,
+    with_steps,
     without_member,
 )
 
@@ -105,17 +107,14 @@ class Draft:
     """The tree a turn is writing, and what is known of each node by its path.
 
     ``envelopes`` holds each leaf's interface, ``misses`` each leaf built past
-    it, ``steps`` each members node's assembly steps. ``loaded`` is whether the
-    tree was read from the current version yet.
+    it. ``loaded`` is whether the tree was read from the current version yet.
+    Each members node's assembly steps are the tree's own, so they are written
+    and read with it.
     """
 
     root: Node | None = None
     envelopes: dict[str, Sides] = field(default_factory=dict)
     misses: dict[str, str] = field(default_factory=dict)
-    # TECH-DEBT: a node tree records no assembly steps yet, so steps live in the
-    # draft only and are lost when the turn ends / recording steps with a
-    # version's tree resolves it.
-    steps: dict[str, list[dict]] = field(default_factory=dict)
     loaded: bool = False
     # What the turn has spent: node tools run, in all and in the reply now
     # running, and trees written. ``written`` is whether a tree was.
@@ -163,7 +162,7 @@ class Draft:
     def restart(self) -> None:
         """Forget the tree, as a fresh model replaces it, keeping what the turn spent."""
         self.root, self.loaded, self.written = None, True, False
-        for known in (self.envelopes, self.misses, self.steps):
+        for known in (self.envelopes, self.misses):
             known.clear()
 
     def start(self, port: NodePort | None) -> None:
@@ -181,7 +180,7 @@ class Draft:
 
     def forget_under(self, path: str) -> None:
         """Drop what is known of ``path`` and every node under it."""
-        for known in (self.envelopes, self.misses, self.steps):
+        for known in (self.envelopes, self.misses):
             for held in [p for p in known if p == path or p.startswith(f"{path}/") or not path]:
                 del known[held]
 
@@ -390,10 +389,10 @@ def outline_lines(draft: Draft) -> list[str]:
         if isinstance(node, MembersNode):
             if path:
                 lines.append(f"{path}: {len(node.members)} members{where}")
-            for index, step in enumerate(draft.steps.get(path, ())):
+            for index, step in enumerate(node.steps):
                 lines.append(
-                    f"{path or 'root'} step {index + 1}: {step['instruction']} "
-                    f"({', '.join(step['members'])})"
+                    f"{path or 'root'} step {index + 1}: {step.instruction} "
+                    f"({', '.join(step.members)})"
                 )
             for member, name in zip(node.members, sent_names(node), strict=True):
                 walk(member.node, f"{path}/{name}" if path else name, member.pose)
@@ -524,7 +523,10 @@ def remove_member(draft: Draft, path: str) -> None:
 
 
 def set_step(draft: Draft, path: str, index: object, instruction: object, members: object) -> None:
-    """Set the assembly step at ``index`` (from 1; one past the last adds one) of the node ``path`` names."""
+    """Set the assembly step at ``index`` (from 1; one past the last adds one) of the node ``path`` names.
+
+    The step is the tree's, kept with the version the tree is written as.
+    """
     path = canonical(draft.tree(), path)
     node = find(draft.tree(), path)
     if not isinstance(node, MembersNode):
@@ -539,14 +541,15 @@ def set_step(draft: Draft, path: str, index: object, instruction: object, member
         or not all(isinstance(m, str) and m in names for m in members)
     ):
         raise NodeRefused(f"a step's members are names of {path or 'the root'}'s members")
-    steps = draft.steps.setdefault(path, [])
+    steps = list(node.steps)
     if not isinstance(index, int) or isinstance(index, bool) or not 1 <= index <= len(steps) + 1:
         raise NodeRefused(f"a step's index is from 1 to {len(steps) + 1}")
-    step = {"instruction": instruction.strip(), "members": list(members)}
+    step = Step(instruction.strip(), tuple(members))
     if index == len(steps) + 1:
         steps.append(step)
     else:
         steps[index - 1] = step
+    draft.root = with_steps(draft.tree(), path, tuple(steps))
 
 
 def set_parameters(

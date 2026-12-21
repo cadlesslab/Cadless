@@ -28,6 +28,12 @@ __all__ = ["HERE"]
 #: The label the root is sent under: a root leaf is a part read back under it.
 ROOT = "root"
 
+#: The most steps one members node records, and the most characters of one's
+#: instruction: far past any assembly a person follows, a bound on what a tree
+#: document may be made to hold.
+STEPS_MOST = 256
+STEP_TEXT_MOST = 500
+
 #: The n-th member of one name, as the item format names a pattern's copies.
 _NTH = re.compile(r"(?P<name>.+)\[(?P<n>0|[1-9][0-9]{0,8})\]")
 
@@ -78,11 +84,20 @@ class Member:
 
 
 @dataclass(frozen=True)
+class Step:
+    """One assembly step of a members node: what to do, and the members it puts on, by name."""
+
+    instruction: str
+    members: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class MembersNode:
-    """An item made of others, each where its member places it."""
+    """An item made of others, each where its member places it, put on in ``steps``' order."""
 
     key: str | None
     members: tuple[Member, ...]
+    steps: tuple[Step, ...] = ()
 
 
 Node = LeafNode | MembersNode
@@ -199,7 +214,7 @@ def _changed(node: Node, at: tuple[int, ...], change: Callable[[Node], Node]) ->
     members = list(node.members)
     member = members[at[0]]
     members[at[0]] = replace(member, node=_changed(member.node, at[1:], change))
-    return MembersNode(None, tuple(members))
+    return replace(node, key=None, members=tuple(members))
 
 
 def _member_changed(root: Node, path: str, change: Callable[[Member], Member | None]) -> Node:
@@ -219,7 +234,8 @@ def _member_changed(root: Node, path: str, change: Callable[[Member], Member | N
             members[at[-1]] = made
         if not members:
             raise NodeRefused("removing the last member would leave its parent placing nothing")
-        return MembersNode(None, tuple(members))
+        made = replace(parent, key=None, members=tuple(members))
+        return replace(made, steps=standing_steps(made, parent.steps))
 
     return _changed(root, at[:-1], in_parent)
 
@@ -452,13 +468,64 @@ def without_member(root: Node, path: str) -> Node:
     return _member_changed(root, path, lambda member: None)
 
 
+def with_steps(root: Node, path: str, steps: tuple[Step, ...]) -> Node:
+    """``root`` with the members node ``path`` names put on in ``steps``.
+
+    Raises :class:`NodeConflict` where that node is a leaf, and
+    :class:`NodeRefused` for steps :func:`checked_steps` refuses.
+    """
+    at = locate(root, path)
+    holder = node_at(root, at)
+    if not isinstance(holder, MembersNode):
+        raise NodeConflict(f"{path or 'the root'} is a leaf: a step belongs to an assembly")
+    checked = checked_steps(holder, steps)
+    if checked == holder.steps:
+        return root
+    return _changed(root, at, lambda node: replace(node, steps=checked))
+
+
+def checked_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...]:
+    """``steps`` once each is one a members node records: an instruction of at
+    most :data:`STEP_TEXT_MOST` characters and at least one of ``node``'s members
+    by the name it is sent under, at most :data:`STEPS_MOST` of them.
+    Raises :class:`NodeRefused` otherwise."""
+    if len(steps) > STEPS_MOST:
+        raise NodeRefused(f"an assembly records at most {STEPS_MOST} steps")
+    names = set(sent_names(node))
+    for step in steps:
+        if not step.instruction.strip() or len(step.instruction) > STEP_TEXT_MOST:
+            raise NodeRefused(
+                f"a step's instruction is a sentence of at most {STEP_TEXT_MOST} characters"
+            )
+        if not step.members or not set(step.members) <= names:
+            raise NodeRefused("a step's members are names of the assembly's members")
+    return tuple(steps)
+
+
+def standing_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...]:
+    """``steps`` with each name no member of ``node`` is sent under any longer left
+    out, and a step left naming none dropped: a member removed takes its place in
+    the steps with it, and the steps of the others stand."""
+    names = set(sent_names(node))
+    kept = []
+    for step in steps:
+        members = tuple(name for name in step.members if name in names)
+        if members:
+            kept.append(Step(step.instruction, members))
+    return tuple(kept)
+
+
 def same_tree(one: Node, other: Node) -> bool:
     """Whether ``one`` and ``other`` are the same tree, whatever keys they carry."""
     if isinstance(one, LeafNode) or isinstance(other, LeafNode):
         return replace(one, key=None) == replace(other, key=None)
-    return len(one.members) == len(other.members) and all(
-        (a.name, a.pose, a.color) == (b.name, b.pose, b.color) and same_tree(a.node, b.node)
-        for a, b in zip(one.members, other.members, strict=True)
+    return (
+        one.steps == other.steps
+        and len(one.members) == len(other.members)
+        and all(
+            (a.name, a.pose, a.color) == (b.name, b.pose, b.color) and same_tree(a.node, b.node)
+            for a, b in zip(one.members, other.members, strict=True)
+        )
     )
 
 
@@ -631,7 +698,7 @@ def rekeyed(root: Node, leaf_keys: Mapping[tuple[int, ...], str]) -> Rekeyed:
             key == was.node.key for (key, _), was in zip(made, node.members, strict=True)
         ):
             kept[node.key] = None
-            return node.key, MembersNode(node.key, members)
+            return node.key, replace(node, members=members)
         listed = []
         for member, (child, _) in zip(members, made, strict=True):
             entry: dict[str, object] = {
@@ -642,12 +709,15 @@ def rekeyed(root: Node, leaf_keys: Mapping[tuple[int, ...], str]) -> Rekeyed:
             if member.color is not None:
                 entry["color"] = list(member.color)
             listed.append(entry)
-        key, document = members_document(listed)
+        steps = standing_steps(node, node.steps)
+        key, document = members_document(
+            listed, [{"instruction": s.instruction, "members": list(s.members)} for s in steps]
+        )
         if key not in documents:
             documents[key] = document
             for index, (member, (child, _)) in enumerate(zip(members, made, strict=True)):
                 rows[(key, str(index))] = (key, str(index), child, member.pose)
-        return key, MembersNode(key, members)
+        return key, MembersNode(key, members, steps)
 
     key, made = keyed(root, ())
     return Rekeyed(
@@ -668,4 +738,8 @@ def described(node: Node, *, name: str | None = None, member: Member | None = No
     else:
         out["kind"] = "members"
         out["members"] = [described(m.node, name=m.name, member=m) for m in node.members]
+        if node.steps:
+            out["steps"] = [
+                {"instruction": s.instruction, "members": list(s.members)} for s in node.steps
+            ]
     return out
