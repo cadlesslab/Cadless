@@ -842,3 +842,59 @@ def test_a_whole_file_is_served_though_a_solid_s_mesh_is_gone(client, store, kin
     r = client.get(f"/versions/{vid}/artifacts/{kind}")
 
     assert r.status_code == 200 and r.content == body
+
+
+def test_a_derived_file_is_streamed_from_a_handle_once_its_directory_is_gone(
+    store, derived_dirs, monkeypatch
+):
+    from starlette.responses import StreamingResponse
+
+    from backend.routers import artifacts
+
+    body = b"x" * (3 * artifacts.STREAM_CHUNK + 5)
+
+    def write(scratch):
+        Path(scratch, "m.stl").write_bytes(body)
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        response = await artifacts.derived_response(write, "stl", "m.stl")
+        assert isinstance(response, StreamingResponse)
+        assert response.headers["content-length"] == str(len(body))
+        # Nothing left on disk before a byte is sent, and held a chunk at a time.
+        assert derived_dirs() == []
+        chunks = [chunk async for chunk in response.body_iterator]
+        return chunks
+
+    chunks = asyncio.run(go())
+
+    assert b"".join(chunks) == body
+    assert max(len(chunk) for chunk in chunks) <= artifacts.STREAM_CHUNK
+
+
+def test_a_derived_file_waiting_past_its_turn_is_refused_busy(store, monkeypatch):
+    from fastapi import HTTPException
+
+    from backend.routers import artifacts
+
+    monkeypatch.setattr(artifacts, "DERIVE_WAIT_SECS", 0.1)
+
+    def write(scratch):
+        Path(scratch, "m.stl").write_bytes(b"x")
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        places = artifacts._places()
+        for _ in range(artifacts.MOST_DERIVING):
+            await places.acquire()
+        try:
+            with pytest.raises(HTTPException) as busy:
+                await artifacts.derived_response(write, "stl", "m.stl")
+        finally:
+            for _ in range(artifacts.MOST_DERIVING):
+                places.release()
+        return busy.value
+
+    busy = asyncio.run(go())
+
+    assert busy.status_code == 503 and busy.headers["Retry-After"]

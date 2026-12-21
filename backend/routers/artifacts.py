@@ -13,12 +13,12 @@ import os
 import shutil
 import tempfile
 import weakref
-from collections.abc import Callable
-from typing import Annotated
+from collections.abc import AsyncIterator, Callable
+from typing import Annotated, BinaryIO
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from backend.catalog_state import preview_refusal
 from backend.deps import get_store
@@ -127,6 +127,11 @@ def kept_meshes(
 #: How many files are written on request at once, across every route that writes
 #: one: each holds up to a plate's meshes in memory and a thread while it runs.
 MOST_DERIVING = 2
+#: How long a request waits for a place to write before it is told to ask again.
+DERIVE_WAIT_SECS = 30.0
+_RETRY_AFTER_SECS = 10
+#: How much of a file written on request one read sends.
+STREAM_CHUNK = 1024 * 1024
 #: The places to write, one set per event loop: an asyncio semaphore belongs to
 #: the loop it first waits on, and the app's loop is not the only one that runs
 #: these routes.
@@ -139,20 +144,19 @@ def _places() -> asyncio.BoundedSemaphore:
     return _DERIVING.setdefault(asyncio.get_running_loop(), asyncio.BoundedSemaphore(MOST_DERIVING))
 
 
-def _written(write: Callable[[str], str]) -> bytes:
-    """What ``write`` writes into a directory made for it, read whole; the directory
-    is gone once this returns, however it returns.
+def _written(write: Callable[[str], str]) -> BinaryIO:
+    """What ``write`` writes into a directory made for it, open at its start; the
+    directory is gone once this returns, however it returns.
 
-    Made, written, read and removed in one thread, so nothing outlives the call:
-    not a request cancelled while it runs, which leaves this to finish on its
-    own, nor a response that is never sent. Read whole rather than streamed from
-    the directory, which would have to outlive the call: what is read is bounded
-    by the triangles a plate takes.
+    Made, written, opened and removed in one thread, so nothing outlives the
+    call on disk: not a request cancelled while it runs, which leaves this to
+    finish on its own, nor a response that is never sent. The file is read
+    through the handle after its name is gone, a chunk at a time, so an open
+    connection holds a chunk of it rather than the whole.
     """
     scratch = tempfile.mkdtemp(prefix="cadless-derived-")
     try:
-        with open(write(scratch), "rb") as written:
-            return written.read()
+        return open(write(scratch), "rb")  # noqa: SIM115 - closed by the response
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -164,16 +168,43 @@ def _settled(places: asyncio.BoundedSemaphore, task: asyncio.Future) -> None:
         task.exception()
 
 
-async def derived_response(write: Callable[[str], str], kind: str, filename: str) -> Response:
+def _closed_unsent(task: asyncio.Future) -> None:
+    """Close the file a write opened for a request gone before it was handed back."""
+    if not task.cancelled() and task.exception() is None:
+        task.result().close()
+
+
+async def _chunks(handle: BinaryIO) -> AsyncIterator[bytes]:
+    """``handle`` a chunk at a time, read off the event loop, closed however the
+    sending ends; a response never sent leaves it to be closed as it is collected."""
+    try:
+        while chunk := await asyncio.to_thread(handle.read, STREAM_CHUNK):
+            yield chunk
+    finally:
+        handle.close()
+
+
+async def derived_response(
+    write: Callable[[str], str], kind: str, filename: str
+) -> StreamingResponse:
     """Serve what ``write(scratch)`` writes of ``kind``, never kept.
 
     A 409 where the meshes hold more than a plate takes, or would copy more
-    points than that allows, counted before any is decoded, or cannot be read.
-    A write holds one of :data:`MOST_DERIVING` places until its thread ends, even
-    once the request that asked for it is gone.
+    points than that allows, or more bytes than a derive reads, counted before
+    any is decoded, or cannot be read. A write holds one of
+    :data:`MOST_DERIVING` places until its thread ends, even once the request
+    that asked for it is gone; one that waits past :data:`DERIVE_WAIT_SECS` for
+    a place is a 503, to be asked again.
     """
     places = _places()
-    await places.acquire()
+    try:
+        await asyncio.wait_for(places.acquire(), DERIVE_WAIT_SECS)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Every place to write a {kind.upper()} on request is taken; ask again.",
+            headers={"Retry-After": str(_RETRY_AFTER_SECS)},
+        ) from None
     try:
         task = asyncio.ensure_future(asyncio.to_thread(_written, write))
     except BaseException:
@@ -181,24 +212,27 @@ async def derived_response(write: Callable[[str], str], kind: str, filename: str
         raise
     task.add_done_callback(functools.partial(_settled, places))
     try:
-        data = await asyncio.shield(task)
+        handle = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.add_done_callback(_closed_unsent)
+        raise
     except mesh_files.MeshTooLarge as past:
         raise HTTPException(
             status_code=409,
-            detail=(
-                f"This model's meshes hold more than the {print_plate.MOST_TRIANGLES:,} "
-                f"triangles a {kind.upper()} is written from on request ({past.what})."
-            ),
+            detail=f"This model's meshes are past what a {kind.upper()} is written from on request: {past}.",
         ) from None
     except (OSError, ValueError):
         raise HTTPException(
             status_code=409,
             detail=f"A {kind.upper()} could not be written from the meshes this model keeps.",
         ) from None
-    return Response(
-        data,
+    return StreamingResponse(
+        _chunks(handle),
         media_type=_MEDIA[kind],
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(os.fstat(handle.fileno()).st_size),
+        },
     )
 
 
