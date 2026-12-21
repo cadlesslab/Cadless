@@ -196,7 +196,7 @@ def _sides(
     space = room(volume)
     width, depth, height = space.width, space.depth, volume.height
     bed = f"{printer_size(volume.width, volume.depth)} mm bed"
-    skirt = f"the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round the parts"
+    skirt = f"the skirt the slicer draws up to {mm(SKIRT_REACH_MM)} mm round the parts"
     sides: list[tuple[float, float]] = []
     for (w, d, h), name in zip(sizes, names, strict=True):
         if h > height + SLACK_MM:
@@ -282,7 +282,7 @@ def lay_out(sizes: Sequence[Size], names: Sequence[str], volume: BuildVolume) ->
     space = room(volume)
     width, depth = space.width, space.depth
     bed = f"{printer_size(volume.width, volume.depth)} mm bed"
-    skirt = f"the skirt the slicer draws {mm(SKIRT_REACH_MM)} mm round the parts"
+    skirt = f"the skirt the slicer draws up to {mm(SKIRT_REACH_MM)} mm round the parts"
     tried = [_rows(footprints, width)[1:] for footprints in layouts]
     # The room's depth as finely as the nearest overrun needs it.
     nearest = min(block_depth for _, block_depth in tried)

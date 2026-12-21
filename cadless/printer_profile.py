@@ -217,6 +217,14 @@ class BuildVolume:
     first_layer: float = FIRST_LAYER_HEIGHT
     layer: float = LAYER_HEIGHT
 
+    def __post_init__(self) -> None:
+        # Counted against the height layer by layer: a layer of nought divides
+        # by zero, and a negative one never reaches the top.
+        for name in ("first_layer", "layer"):
+            value = getattr(self, name)
+            if not (isinstance(value, (int, float)) and math.isfinite(value) and value > 0):
+                raise ValueError(f"a print's {name.replace('_', ' ')} is a finite height above 0")
+
 
 def _number(
     saved: Mapping[str, Any] | None, field_name: str, most: float | None = None
