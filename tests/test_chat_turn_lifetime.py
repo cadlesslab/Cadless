@@ -48,7 +48,7 @@ SETTLE_S = 10.0
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path, no_bundled_catalog):
     return Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
 
 

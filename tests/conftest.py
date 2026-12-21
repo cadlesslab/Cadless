@@ -10,7 +10,8 @@ The origin's constants and its reader stay in `tests/depot_origin.py`, which
 several modules import directly for the values they assert against.
 
 Every test also gets a data directory of its own, so nothing a test starts
-works on a directory a local run of the API uses.
+works on a directory a local run of the API uses; and a test serving the app on
+a live server can start it with no catalog to load.
 
 And a guard for a test of something that must not wait: a pipe with no writer
 is waited on for ever where it is opened to read it, so a reader that waits on
@@ -50,6 +51,17 @@ def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
     uses too, a test would remove that run's solids.
     """
     monkeypatch.setattr(settings, "data_dir", tmp_path_factory.mktemp("data"))
+
+
+@pytest.fixture
+def no_bundled_catalog(monkeypatch, tmp_path_factory):
+    """Start an app with no catalog to load, for a test of something else that serves it.
+
+    An app loads the bundled catalog into a fresh database at start, row by row:
+    about 20 s on an idle machine and three times that on a busy one, which a
+    test waiting for its server to start would read as a hang.
+    """
+    monkeypatch.setattr(settings, "catalog_root", tmp_path_factory.mktemp("no-catalog"))
 
 
 @pytest.fixture
