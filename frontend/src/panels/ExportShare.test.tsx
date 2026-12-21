@@ -287,11 +287,16 @@ describe("ExportShare", () => {
 });
 
 /** A kit kept in solids: a body and four wheels placing one solid, and no part file. */
-function kitInSolids(): Version {
+function kitInSolids(kinds = ["solid_step", "assembly_glb", "assembly_step"]): Version {
   const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
   const names = ["body", "wheel", "wheel", "wheel", "wheel"];
+  // Each solid's own files, one per solid; anything else once.
+  const own = ["solid_glb", ...kinds.filter((kind) => kind === "solid_step")];
+  const base = version(kinds.filter((kind) => !own.includes(kind)));
+  const solids = own.flatMap((kind) => [0, 1].map((part) => ({ kind, bytes: 1, part })));
   return {
-    ...version(["solid_glb", "solid_step", "assembly_glb", "assembly_step"]),
+    ...base,
+    artifacts: [...base.artifacts, ...solids] as Version["artifacts"],
     parts: names.map((name, index) => ({
       index, name, path: [], color: null, solid: index === 0 ? 0 : 1, location: at,
     })),
@@ -330,6 +335,21 @@ describe("ExportShare kept in solids", () => {
 
     await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
     expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/artifacts/3mf");
+  });
+
+  it("offers no STEP of the whole where none is kept", () => {
+    renderShare(kitInSolids(["assembly_glb"]));
+
+    expect(screen.queryByRole("button", { name: "Whole model STEP" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Whole model STL" })).toBeInTheDocument();
+  });
+
+  it("offers its distinct parts in place of part files it also keeps", () => {
+    renderShare(kitInSolids(["solid_step", "assembly_glb", "assembly_step", "stl", "step"]));
+
+    const outside = screen.getAllByRole("button").filter((b) => !b.closest(".export-parts"));
+    expect(outside.map((b) => b.textContent)).not.toContain("STL");
+    expect(outside.map((b) => b.textContent)).not.toContain("STEP");
   });
 
   it("offers printing for a kit with no part file of its own", () => {

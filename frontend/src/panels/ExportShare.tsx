@@ -37,6 +37,7 @@ import {
   partsOf,
   partsHeldIfShort,
   shareUrl,
+  wholeKinds,
 } from "./exportFormats";
 import {
   DEFAULT_CLOSING,
@@ -102,6 +103,11 @@ export function closingFor(can: PrintCapability): string {
     return "Add your printer's address below to send jobs straight to it.";
   }
   return "This installation cannot reach a printer, so take the file to yours.";
+}
+
+/** The part file kinds of `kinds`, as the panel shows them, in display order. */
+function offered(kinds: PartFileKind[]) {
+  return PART_FILE_KINDS.filter(({ kind }) => kinds.includes(kind));
 }
 
 export function ExportShare({ version }: { version: Version }) {
@@ -490,7 +496,7 @@ export function ExportShare({ version }: { version: Version }) {
                 {part.name}
                 {part.count > 1 && <span className="export-part-count"> × {part.count}</span>}
               </span>
-              {PART_FILE_KINDS.map(({ kind, label, desc }) => (
+              {offered(part.kinds).map(({ kind, label, desc }) => (
                 <Tooltip key={kind} label={desc}>
                   <button
                     className="export-chip"
@@ -506,7 +512,7 @@ export function ExportShare({ version }: { version: Version }) {
           ))}
           <li className="export-part">
             <span className="export-part-name">Whole model</span>
-            {PART_FILE_KINDS.map(({ kind, label, desc }) => (
+            {offered(wholeKinds(version)).map(({ kind, label, desc }) => (
               <Tooltip key={kind} label={desc}>
                 <button
                   className="export-chip"

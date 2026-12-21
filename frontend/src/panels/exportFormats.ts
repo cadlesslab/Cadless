@@ -1,5 +1,6 @@
 /** Export format metadata + helpers. Pure / unit-tested. */
 import type { ArtifactKind, PartFileKind, Version } from "../api";
+import { keptInSolids } from "../viewport/placement";
 
 export const FORMAT_META: Record<ArtifactKind, { label: string; desc: string }> = {
   step: { label: "STEP", desc: "B-Rep — engineering / CAD interchange" },
@@ -100,6 +101,8 @@ export interface DistinctPart {
   /** What the first part placing it is called. */
   name: string;
   count: number;
+  /** What it is offered as: STEP only where its STEP is kept. */
+  kinds: PartFileKind[];
 }
 
 /** What each distinct part is offered as, in display order. */
@@ -110,23 +113,44 @@ export const PART_FILE_KINDS: { kind: PartFileKind; label: string; desc: string 
 ];
 
 /** The version's distinct parts, each once with its count, in the order the
- * parts first place them; null where its parts do not all say which solid they
- * place, and it is offered as its own part files as it always was.
+ * parts first place them; null where it is not read as kept in solids -- a part
+ * that says no solid, or places one whose mesh is not kept -- and it is offered
+ * as its own part files as it always was.
  *
  * A kit placing one wheel four times then offers one wheel, "× 4", rather than
  * four saves of the same file: a solid's file is at its own origin, so the
  * four would be the same bytes. */
-export function distinctParts(version: Pick<Version, "parts">): DistinctPart[] | null {
-  const parts = version.parts ?? [];
-  if (parts.length === 0) return null;
+export function distinctParts(
+  version: Pick<Version, "parts" | "artifacts" | "unverified">,
+): DistinctPart[] | null {
+  const placed = keptInSolids(version);
+  if (placed === null) return null;
+  const steps = new Set(
+    version.artifacts.filter((a) => (a.kind as string) === "solid_step").map((a) => a.part),
+  );
   const found = new Map<number, DistinctPart>();
-  for (const part of parts) {
-    if (typeof part.solid !== "number" || !Array.isArray(part.location)) return null;
+  for (const part of placed) {
     const seen = found.get(part.solid);
     if (seen) seen.count += 1;
-    else found.set(part.solid, { solid: part.solid, name: part.name, count: 1 });
+    else
+      found.set(part.solid, {
+        solid: part.solid,
+        name: part.name,
+        count: 1,
+        kinds: partKinds(steps.has(part.solid)),
+      });
   }
   return [...found.values()];
+}
+
+/** What the whole of a version kept in solids is offered as: STEP only where its
+ * whole STEP is kept, the meshes always, written from its solids. */
+export function wholeKinds(version: Pick<Version, "artifacts">): PartFileKind[] {
+  return partKinds(version.artifacts.some((a) => (a.kind as string) === "assembly_step"));
+}
+
+function partKinds(step: boolean): PartFileKind[] {
+  return PART_FILE_KINDS.map((k) => k.kind).filter((kind) => kind !== "step" || step);
 }
 
 /** What to save a distinct part's file as: its number and name, as a piece's. */

@@ -97,21 +97,29 @@ async def _resolve(store: ScopedStore, version_id: int, kind: str) -> str:
 _WHOLE_OF = {"step": "assembly_step", "glb": "assembly_glb"}
 
 
-def kept_meshes(parts: list | None, artifacts: list[Artifact]) -> list[str] | None:
+def kept_meshes(
+    parts: list | None, artifacts: list[Artifact], done: str = "served"
+) -> list[str] | None:
     """The kept GLB of each solid ``parts`` place, in the solids' order, or ``None``
-    where the parts say nothing of solids. A 404 where one is not on disk: a version
-    kept in solids has no other mesh of the part placing it."""
+    where the parts say nothing of solids. A 404 where one is not on disk, saying
+    the model is not ``done``: a version kept in solids has no other mesh of the
+    part placing it."""
     placed = placements(parts)
     if placed is None:
         return None
     meshes = {a.part: a.path for a in artifacts if a.kind == "solid_glb"}
     wanted = sorted({solid for solid, _ in placed})
-    if wanted != list(range(len(wanted))) or any(
-        solid not in meshes or not os.path.exists(meshes[solid]) for solid in wanted
-    ):
+    missing = [
+        solid for solid in wanted if solid not in meshes or not os.path.exists(meshes[solid])
+    ]
+    if wanted != list(range(len(wanted))) or missing:
         raise HTTPException(
             status_code=404,
-            detail="This model is kept as the solids its parts place, and one of them is missing.",
+            detail=(
+                "This model is kept as the solids its parts place, and the mesh of "
+                f"{'a solid' if len(missing) <= 1 else 'some solids'} it places is missing, "
+                f"so it is not {done}."
+            ),
         )
     return [meshes[solid] for solid in wanted]
 
@@ -198,11 +206,14 @@ async def _kept_whole(
     version_id: int, kind: str, parts: list | None, artifacts: list[Artifact]
 ) -> Response | None:
     """The whole of a version kept in solids as a file of ``kind``, or ``None`` where it
-    is not kept in solids or keeps a file of ``kind`` of its own."""
-    if any(a.kind == kind for a in artifacts):
-        return None
-    solids = kept_meshes(parts, artifacts)
-    if solids is None:
+    is not kept in solids.
+
+    Whatever part files it also keeps, as a build that wrote both did: each is
+    one part, and the whole is its whole-assembly file of ``kind``, or a file
+    written from its solids. Only the files ``kind`` is served from are looked
+    for, so a whole file is served with a solid's mesh gone.
+    """
+    if placements(parts) is None:
         return None
     filename = f"model_{version_id}.{kind}"
     whole = _WHOLE_OF.get(kind)
@@ -213,6 +224,7 @@ async def _kept_whole(
         return _serve(found.path, kind, filename)
     if kind not in DERIVED_KINDS:
         return None
+    solids = kept_meshes(parts, artifacts)
     return await derived_response(
         lambda scratch: exporters.derive(
             kind,

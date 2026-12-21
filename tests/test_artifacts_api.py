@@ -798,3 +798,47 @@ def test_no_more_than_two_derived_files_are_written_at_once(store):
 def test_a_version_id_out_of_range_is_refused_not_failed(client, vid):
     assert client.get(f"/versions/{vid}/artifacts/stl").status_code == 422
     assert client.get(f"/versions/{vid}/solids/0/file/stl").status_code == 422
+
+
+# --- a version keeping both its solids and part files, as builds once did -----------
+
+
+def _seed_kept_and_part_files(store):
+    """``_seed_kept_only``'s two parts, with an STL and a STEP of each part as well."""
+    vid = _seed_kept_only(store)
+
+    async def go():
+        d = Path(store.version_artifact_dir(vid))
+        for n in range(2):
+            for kind in ("stl", "step"):
+                (d / f"model_p{n}.{kind}").write_bytes(b"part file")
+                await store.add_artifact(vid, kind, str(d / f"model_p{n}.{kind}"))
+
+    asyncio.run(go())
+    return vid
+
+
+@pytest.mark.parametrize(("kind", "whole"), [("stl", None), ("step", b"ISO-10303-21; whole")])
+def test_the_whole_of_a_version_keeping_part_files_beside_its_solids_is_served(
+    client, store, kind, whole
+):
+    vid = _seed_kept_and_part_files(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200
+    if whole is not None:
+        assert r.content == whole
+    else:
+        assert len(r.content) == 84 + 50 * 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"), [("step", b"ISO-10303-21; whole"), ("glb", b"glTF-whole")]
+)
+def test_a_whole_file_is_served_though_a_solid_s_mesh_is_gone(client, store, kind, body):
+    vid = _seed_kept_only(store, mesh=False)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200 and r.content == body

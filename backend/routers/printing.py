@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.catalog_state import is_catalog_project, preview_refusal
 from backend.deps import get_store
+from backend.routers.artifacts import kept_meshes
 from cadless import (
     exporters,
     mesh_files,
@@ -53,7 +54,7 @@ from cadless import (
     slicing,
     user_settings,
 )
-from cadless.artifact_kinds import parts_held, placements
+from cadless.artifact_kinds import parts_held
 from cadless.assembly_check import part_labels
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -271,26 +272,10 @@ def _underived(refused: Exception, count: int, most: int) -> str:
 def _kept_in_solids(version: ScriptVersion | None, artifacts: list) -> _Pieces | None:
     """The version as its kept solids print it, or ``None`` where it is not kept in
     solids: it is then printed from its part files, as a version built before
-    solids were kept is. A 404 where a solid a part places has no mesh on disk:
-    a version kept in solids has no other mesh of that part to print."""
-    placed = placements(version.parts if version is not None else None)
-    if placed is None:
-        return None
-    meshes = {a.part: a.path for a in artifacts if a.kind == "solid_glb"}
-    wanted = sorted({solid for solid, _ in placed})
-    missing = [
-        solid for solid in wanted if solid not in meshes or not os.path.exists(meshes[solid])
-    ]
-    if wanted != list(range(len(wanted))) or missing:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                "This model is kept as the solids its parts place, and the mesh of "
-                f"{'a solid' if len(missing) == 1 else 'some solids'} it places is missing, "
-                "so it is not printed."
-            ),
-        )
-    return _Pieces([meshes[solid] for solid in wanted], list(version.parts))
+    solids were kept is. A 404 where a solid a part places has no mesh on disk."""
+    parts = version.parts if version is not None else None
+    meshes = kept_meshes(parts, artifacts, "printed")
+    return None if meshes is None else _Pieces(meshes, list(parts))
 
 
 async def _print_pieces(store: ScopedStore, version_id: int) -> _Pieces:
