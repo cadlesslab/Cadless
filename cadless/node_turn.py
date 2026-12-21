@@ -83,7 +83,9 @@ class NodePort(Protocol):
 
         Returns what to tell the model -- ``ok``, and ``version_id``,
         ``root_key`` and ``assembly_findings``, or ``error`` -- and the tree
-        with every key filled in, or ``None`` where nothing was written.
+        with every key filled in, or ``None`` where nothing was written yet --
+        with ``pending`` true where the write is still running and may yet be
+        made current.
         """
 
 

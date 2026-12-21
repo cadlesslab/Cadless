@@ -551,8 +551,8 @@ def _built_in(staging: Path, thumbnail: object) -> Path | None:
 
 
 _STILL_WRITING = (
-    "the tree is still being written, and becomes the current version once it is: write "
-    "no other tree this turn, and tell the user to look again in a moment"
+    "the tree is still being written, and becomes the current version if it succeeds: "
+    "write no other tree this turn, and tell the user to look again in a moment"
 )
 
 
@@ -567,7 +567,8 @@ class _TurnNodes:
     Each call runs on the turn's loop through its ``bridge``, as a persisted
     version does, and a written tree is recorded as the turn's latest version.
     A write waits as long as its builds may take; one still running when the
-    wait ends goes on and is made current, so no other is written this turn.
+    wait ends goes on and is made current if it succeeds, so it is said as
+    ``pending`` and no other is written this turn.
     """
 
     def __init__(
@@ -603,7 +604,7 @@ class _TurnNodes:
 
     def write(self, tree, envelopes):
         if self._unsettled:
-            return {"ok": False, "error": _STILL_WRITING}, None
+            return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
         held: dict = {}
         try:
             version_id = self._bridge(
@@ -613,7 +614,7 @@ class _TurnNodes:
             )
         except TimeoutError:
             self._unsettled = True
-            return {"ok": False, "error": _STILL_WRITING}, None
+            return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
         except (NodeNotFound, NodeRefused, NodeConflict, ClosureRefused, BuildFailed) as refused:
             return {"ok": False, "error": str(refused)}, None
         changed = held.get("changed")

@@ -2471,6 +2471,9 @@ class Agent:
             if keyed is None:
                 payload["ok"] = False
                 payload["error"] = said.get("error") or "the tree was not written"
+                # A tree still being written may yet be made current, which the
+                # turn's script would then not hold either.
+                draft.written = draft.written or bool(said.get("pending"))
             else:
                 draft.root, draft.written = keyed, True
                 payload["written_version_id"] = said.get("version_id")

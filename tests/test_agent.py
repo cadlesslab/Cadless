@@ -2723,3 +2723,34 @@ def test_a_step_set_says_it_lasts_only_the_turn(monkeypatch):
 
     [said] = _results(result)
     assert not said.is_error and "lost when this turn ends" in said.content
+
+
+class _UnsettledPort(_Port):
+    """A port whose write is still running when the wait for it ends."""
+
+    def write(self, tree, envelopes):
+        self.written.append(tree)
+        return {"ok": False, "error": "still being written", "pending": True}, None
+
+
+def test_a_tree_still_being_written_keeps_the_script_out_as_a_written_one_does(monkeypatch):
+    monkeypatch.setattr(settings, "agent_node_tools", True)
+    pipeline = SpyPipeline()
+    context = _node_context(pipeline)
+    context.nodes = _UnsettledPort()
+    provider = ScriptedProvider(
+        [
+            _calls_turn(("place", {"path": "b", "at": [10, 0, 0]})),
+            _calls_turn(("edit_model", {"change": "make it taller"})),
+            _text_turn("Done."),
+        ]
+    )
+
+    result = Agent(provider=provider, model="fake-model").run_turn(
+        user_text="move b", context=context
+    )
+
+    placed, edited = _results(result)
+    assert placed.is_error and "still being written" in placed.content
+    assert edited.is_error and "changed part by part" in edited.content
+    assert pipeline.calls == []

@@ -1316,8 +1316,8 @@ def test_a_tree_still_being_written_when_the_wait_ends_is_never_written_twice():
     said, keyed = nodes.write(tree, {})
     again, _ = nodes.write(tree, {})
 
-    assert keyed is None and "still being written" in said["error"]
-    assert "still being written" in again["error"]
+    assert keyed is None and said["pending"] and "if it succeeds" in said["error"]
+    assert again["pending"] and "still being written" in again["error"]
     [(_work, waited)] = handed
     assert waited is not None and waited > 120.0
 
