@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -85,15 +86,25 @@ class Member:
 
 @dataclass(frozen=True)
 class Step:
-    """One assembly step of a members node: what to do, and the members it puts on, by name."""
+    """One assembly step of a members node: what to do, and the members it puts on.
+
+    Members by their place among the node's members, not by name: a name is the
+    one a build sends a member under, ``p[1]`` among several of one name, and it
+    moves when a member before it is removed, where a place is moved with it.
+    """
 
     instruction: str
-    members: tuple[str, ...]
+    members: tuple[int, ...]
 
 
 @dataclass(frozen=True)
 class MembersNode:
-    """An item made of others, each where its member places it, put on in ``steps``' order."""
+    """An item made of others, each where its member places it, put on in ``steps``' order.
+
+    The steps are not part of the node's document, so not of its key: they say
+    how a person puts the item together, not what it is, and are recorded with
+    the version whose tree this is (:func:`tree_steps`).
+    """
 
     key: str | None
     members: tuple[Member, ...]
@@ -228,14 +239,15 @@ def _member_changed(root: Node, path: str, change: Callable[[Member], Member | N
             raise NodeNotFound("the place goes on past a leaf")
         members = list(parent.members)
         made = change(members[at[-1]])
+        steps = parent.steps
         if made is None:
             del members[at[-1]]
+            steps = _steps_without(steps, at[-1])
         else:
             members[at[-1]] = made
         if not members:
             raise NodeRefused("removing the last member would leave its parent placing nothing")
-        made = replace(parent, key=None, members=tuple(members))
-        return replace(made, steps=standing_steps(made, parent.steps))
+        return replace(parent, key=None, members=tuple(members), steps=steps)
 
     return _changed(root, at[:-1], in_parent)
 
@@ -485,45 +497,116 @@ def with_steps(root: Node, path: str, steps: tuple[Step, ...]) -> Node:
 
 
 def checked_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...]:
-    """``steps`` once each is one a members node records: an instruction of at
-    most :data:`STEP_TEXT_MOST` characters and at least one of ``node``'s members
-    by the name it is sent under, at most :data:`STEPS_MOST` of them.
-    Raises :class:`NodeRefused` otherwise."""
+    """``steps`` once each is one a members node records; :class:`NodeRefused` otherwise.
+
+    At most :data:`STEPS_MOST` steps; each an instruction of one line, at most
+    :data:`STEP_TEXT_MOST` characters with no control character (a line break in
+    one would read as a line of its own wherever steps are listed), and at least
+    one of ``node``'s members, by place, each once. So a step lists at most every
+    member, and what a tree's steps can weigh is bounded by its members.
+    """
     if len(steps) > STEPS_MOST:
         raise NodeRefused(f"an assembly records at most {STEPS_MOST} steps")
-    names = set(sent_names(node))
     for step in steps:
-        if not step.instruction.strip() or len(step.instruction) > STEP_TEXT_MOST:
+        text = step.instruction
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text) > STEP_TEXT_MOST
+            or any(unicodedata.category(ch).startswith("C") for ch in text)
+        ):
             raise NodeRefused(
-                f"a step's instruction is a sentence of at most {STEP_TEXT_MOST} characters"
+                f"a step's instruction is one line of at most {STEP_TEXT_MOST} characters"
             )
-        if not step.members or not set(step.members) <= names:
-            raise NodeRefused("a step's members are names of the assembly's members")
+        places = step.members
+        if (
+            not places
+            or len(set(places)) != len(places)
+            or not all(type(p) is int and 0 <= p < len(node.members) for p in places)
+        ):
+            raise NodeRefused("a step's members are members of the assembly, each named once")
     return tuple(steps)
 
 
-def standing_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...]:
-    """``steps`` with each name no member of ``node`` is sent under any longer left
-    out, and a step left naming none dropped: a member removed takes its place in
-    the steps with it, and the steps of the others stand."""
-    names = set(sent_names(node))
+def _steps_without(steps: tuple[Step, ...], removed: int) -> tuple[Step, ...]:
+    """``steps`` once the member at ``removed`` is gone: it leaves every step, a step
+    left with none is dropped, and each member after it moves one place down."""
     kept = []
     for step in steps:
-        members = tuple(name for name in step.members if name in names)
-        if members:
-            kept.append(Step(step.instruction, members))
+        places = tuple(p - (p > removed) for p in step.members if p != removed)
+        if places:
+            kept.append(Step(step.instruction, places))
     return tuple(kept)
 
 
-def same_tree(one: Node, other: Node) -> bool:
-    """Whether ``one`` and ``other`` are the same tree, whatever keys they carry."""
+def tree_steps(root: Node) -> list[dict]:
+    """Each members node's steps by its place, as a version records them: JSON."""
+    found: list[dict] = []
+
+    def walk(node: Node, at: tuple[int, ...]) -> None:
+        if isinstance(node, LeafNode):
+            return
+        if node.steps:
+            found.append(
+                {
+                    "at": list(at),
+                    "steps": [
+                        {"instruction": s.instruction, "members": list(s.members)}
+                        for s in node.steps
+                    ],
+                }
+            )
+        for index, member in enumerate(node.members):
+            walk(member.node, (*at, index))
+
+    walk(root, ())
+    return found
+
+
+def with_tree_steps(root: Node, recorded: object) -> Node:
+    """``root`` with the steps a version recorded (:func:`tree_steps`) put back by place.
+
+    Keys are kept: steps are no part of them. A record that does not read as
+    steps of this tree -- a place that is no members node, a step this node
+    would refuse -- is passed over rather than failing the read, since a tree
+    reads whole without its steps.
+    """
+    if not isinstance(recorded, list):
+        return root
+    for entry in recorded:
+        try:
+            at = tuple(entry["at"])
+            steps = tuple(Step(s["instruction"], tuple(s["members"])) for s in entry["steps"])
+            holder = node_at(root, at)
+            if not isinstance(holder, MembersNode):
+                continue
+            checked = checked_steps(holder, steps)
+        except (KeyError, TypeError, ValueError, IndexError, NodeNotFound):
+            continue
+        root = _put(root, at, lambda node, checked=checked: replace(node, steps=checked))
+    return root
+
+
+def _put(node: Node, at: tuple[int, ...], change: Callable[[Node], Node]) -> Node:
+    """``node`` with ``change`` made at ``at``, every key kept."""
+    if not at:
+        return change(node)
+    members = list(node.members)  # type: ignore[union-attr]
+    members[at[0]] = replace(members[at[0]], node=_put(members[at[0]].node, at[1:], change))
+    return replace(node, members=tuple(members))
+
+
+def same_tree(one: Node, other: Node, *, steps: bool = True) -> bool:
+    """Whether ``one`` and ``other`` are the same tree, whatever keys they carry;
+    with ``steps`` false, whatever steps they carry too."""
     if isinstance(one, LeafNode) or isinstance(other, LeafNode):
         return replace(one, key=None) == replace(other, key=None)
     return (
-        one.steps == other.steps
+        (not steps or one.steps == other.steps)
         and len(one.members) == len(other.members)
         and all(
-            (a.name, a.pose, a.color) == (b.name, b.pose, b.color) and same_tree(a.node, b.node)
+            (a.name, a.pose, a.color) == (b.name, b.pose, b.color)
+            and same_tree(a.node, b.node, steps=steps)
             for a, b in zip(one.members, other.members, strict=True)
         )
     )
@@ -709,15 +792,12 @@ def rekeyed(root: Node, leaf_keys: Mapping[tuple[int, ...], str]) -> Rekeyed:
             if member.color is not None:
                 entry["color"] = list(member.color)
             listed.append(entry)
-        steps = standing_steps(node, node.steps)
-        key, document = members_document(
-            listed, [{"instruction": s.instruction, "members": list(s.members)} for s in steps]
-        )
+        key, document = members_document(listed)
         if key not in documents:
             documents[key] = document
             for index, (member, (child, _)) in enumerate(zip(members, made, strict=True)):
                 rows[(key, str(index))] = (key, str(index), child, member.pose)
-        return key, MembersNode(key, members, steps)
+        return key, MembersNode(key, members, node.steps)
 
     key, made = keyed(root, ())
     return Rekeyed(
@@ -739,7 +819,9 @@ def described(node: Node, *, name: str | None = None, member: Member | None = No
         out["kind"] = "members"
         out["members"] = [described(m.node, name=m.name, member=m) for m in node.members]
         if node.steps:
+            names = sent_names(node)
             out["steps"] = [
-                {"instruction": s.instruction, "members": list(s.members)} for s in node.steps
+                {"instruction": s.instruction, "members": [names[p] for p in s.members]}
+                for s in node.steps
             ]
     return out

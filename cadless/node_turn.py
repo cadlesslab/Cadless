@@ -389,10 +389,11 @@ def outline_lines(draft: Draft) -> list[str]:
         if isinstance(node, MembersNode):
             if path:
                 lines.append(f"{path}: {len(node.members)} members{where}")
+            names = sent_names(node)
             for index, step in enumerate(node.steps):
                 lines.append(
                     f"{path or 'root'} step {index + 1}: {step.instruction} "
-                    f"({', '.join(step.members)})"
+                    f"({', '.join(names[p] for p in step.members)})"
                 )
             for member, name in zip(node.members, sent_names(node), strict=True):
                 walk(member.node, f"{path}/{name}" if path else name, member.pose)
@@ -533,18 +534,20 @@ def set_step(draft: Draft, path: str, index: object, instruction: object, member
         raise NodeConflict(f"{path or 'the root'} is a leaf: a step belongs to an assembly")
     if not isinstance(instruction, str) or not instruction.strip():
         raise NodeRefused("a step's instruction is a sentence")
-    names = set(sent_names(node))
+    names = sent_names(node)
     if (
         not isinstance(members, Sequence)
         or isinstance(members, str)
         or not members
+        or len(members) > len(names)
         or not all(isinstance(m, str) and m in names for m in members)
     ):
         raise NodeRefused(f"a step's members are names of {path or 'the root'}'s members")
+    places = tuple(names.index(m) for m in members)
     steps = list(node.steps)
     if not isinstance(index, int) or isinstance(index, bool) or not 1 <= index <= len(steps) + 1:
         raise NodeRefused(f"a step's index is from 1 to {len(steps) + 1}")
-    step = Step(instruction.strip(), tuple(members))
+    step = Step(instruction.strip(), places)
     if index == len(steps) + 1:
         steps.append(step)
     else:

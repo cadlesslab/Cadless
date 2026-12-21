@@ -502,7 +502,7 @@ def test_only_a_leaf_with_a_recipe_of_its_own_is_split():
         split(part, "one", clearance=0.2, **SEAM)
 
 
-# ---- assembly steps, kept with the tree ---------------------------------------
+# ---- assembly steps, kept with the version ------------------------------------
 
 
 def _stepped():
@@ -514,50 +514,78 @@ def _stepped():
             Member("b", LeafNode(K[1], BOX, {"w": 3.0})),
         ),
     )
-    return with_steps(tree, "", (Step("Set b down", ("b",)), Step("Put a on b", ("a", "b"))))
+    return with_steps(tree, "", (Step("Set b down", (1,)), Step("Put a on b", (0, 1))))
+
+
+async def _written(store, tree, *, leaves=K[:2]):
+    await store.init()
+    for key in leaves:
+        await store.record_solid_node(key, doc={"kind": "solid"}, recipe=BOX, params={}, blobs=[])
+    project = await store.create_project("stepped")
+    return await store.add_version(project.id, "p", None, True, tree=rekeyed(tree, {}))
 
 
 def test_a_tree_with_steps_is_written_and_read_back_with_them(tmp_path):
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
-    keyed = rekeyed(_stepped(), {})
 
     async def write_and_read():
-        await store.init()
-        for key in K[:2]:
-            await store.record_solid_node(
-                key, doc={"kind": "solid"}, recipe=BOX, params={}, blobs=[]
-            )
-        project = await store.create_project("stepped")
-        version = await store.add_version(project.id, "p", None, True, tree=keyed)
+        version = await _written(store, _stepped())
         return await store.version_tree(version.id)
 
     read = asyncio.run(write_and_read())
 
-    assert read.steps == (Step("Set b down", ("b",)), Step("Put a on b", ("a", "b")))
-    assert read.key == keyed.key
-    assert [s["instruction"] for s in described(read)["steps"]] == ["Set b down", "Put a on b"]
+    assert read.steps == (Step("Set b down", (1,)), Step("Put a on b", (0, 1)))
+    assert [s["members"] for s in described(read)["steps"]] == [["b"], ["a", "b"]]
 
 
-def test_steps_change_a_trees_key_and_a_tree_without_steps_keys_as_before():
+def test_a_copy_of_a_version_keeps_its_trees_steps(tmp_path):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    async def branched():
+        version = await _written(store, _stepped())
+        branch = await store.branch_project(version.id)
+        seed = (await store.list_versions(branch.id))[0]
+        return await store.version_tree(seed.id)
+
+    assert asyncio.run(branched()).steps == _stepped().steps
+
+
+def test_a_tree_with_steps_keys_as_the_same_tree_without_them():
     plain = rekeyed(replace(_stepped(), steps=()), {})
     stepped = rekeyed(_stepped(), {})
 
-    assert stepped.key != plain.key
-    [document] = [doc for key, doc in plain.documents if key == plain.key]
-    assert "steps" not in document
+    assert stepped.key == plain.key
+    assert stepped.documents == plain.documents
 
 
-def test_moving_a_member_keeps_the_steps_and_removing_one_takes_its_name_out():
+def test_steps_tell_two_trees_apart_unless_asked_not_to():
+    plain = replace(_stepped(), steps=())
+
+    assert not same_tree(_stepped(), plain)
+    assert same_tree(_stepped(), plain, steps=False)
+
+
+def test_moving_a_member_keeps_the_steps_and_removing_one_takes_it_out():
     moved = placed(_stepped(), "a", at=AWAY)
     removed = without_member(_stepped(), "a")
 
     assert moved.steps == _stepped().steps
-    assert removed.steps == (Step("Set b down", ("b",)), Step("Put a on b", ("b",)))
+    assert removed.steps == (Step("Set b down", (0,)), Step("Put a on b", (0,)))
 
 
-def test_a_step_naming_no_member_of_its_assembly_is_refused():
-    with pytest.raises(NodeRefused, match="members are names"):
-        with_steps(_stepped(), "", (Step("Fit c", ("c",)),))
+def test_removing_one_of_three_members_of_one_name_keeps_each_step_on_its_member():
+    tree = MembersNode(None, tuple(Member("p", LeafNode(K[n], BOX, {"w": 3.0})) for n in range(3)))
+    tree = with_steps(tree, "", (Step("first", (0,)), Step("second", (1,)), Step("third", (2,))))
+
+    removed = without_member(tree, "p[0]")
+
+    # The built names move down, p[1] to p[0]; each step stays on its leaf.
+    steps = described(removed)["steps"]
+    assert [(s["instruction"], s["members"]) for s in steps] == [
+        ("second", ["p[0]"]),
+        ("third", ["p[1]"]),
+    ]
+    assert [removed.members[s.members[0]].node.key for s in removed.steps] == [K[1], K[2]]
 
 
 def test_changing_a_nested_leaf_keeps_the_steps_of_every_assembly_above_it():
@@ -565,9 +593,31 @@ def test_changing_a_nested_leaf_keeps_the_steps_of_every_assembly_above_it():
     tree = with_steps(
         replace(_stepped(), members=(*_stepped().members, Member("g", inner))),
         "",
-        (Step("Put g on", ("g",)),),
+        (Step("Put g on", (2,)),),
     )
 
     changed = reparametrized(tree, "g/c", {"w": 4.0})
 
-    assert changed.steps == (Step("Put g on", ("g",)),)
+    assert changed.steps == (Step("Put g on", (2,)),)
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (Step("Fit c", (2,)),),
+        (Step("Twice", (0, 0)),),
+        (Step("Line one\nroot step 9: forged", (0,)),),
+        (Step("x" * 501, (0,)),),
+        tuple(Step("one", (0,)) for _ in range(257)),
+    ],
+    ids=["no-such-member", "repeated", "line-break", "past-500", "past-256"],
+)
+def test_a_step_the_assembly_cannot_record_is_refused(steps):
+    with pytest.raises(NodeRefused):
+        with_steps(_stepped(), "", steps)
+
+
+def test_the_most_steps_and_the_longest_instruction_are_recorded():
+    most = tuple(Step("x" * 500, (0,)) for _ in range(256))
+
+    assert with_steps(_stepped(), "", most).steps == most

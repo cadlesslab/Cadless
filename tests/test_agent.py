@@ -2727,7 +2727,7 @@ def test_a_step_set_is_written_with_the_tree_and_shown_in_the_outline(monkeypatc
     [said] = _results(result)
     assert not said.is_error, said.content
     [written] = context.nodes.written
-    assert written.steps == (Step("Put b on a.", ("a", "b")),)
+    assert written.steps == (Step("Put b on a.", (0, 1)),)
     assert "root step 1: Put b on a. (a, b)" in said.content
 
 

@@ -62,18 +62,14 @@ class BuildNodes:
 MAX_NODES = 2 * MAX_PARTS
 
 
-def members_document(members: Sequence[dict], steps: Sequence[dict] = ()) -> tuple[str, dict]:
-    """The key and document of a members node placing ``members``, put on in ``steps``.
+def members_document(members: Sequence[dict]) -> tuple[str, dict]:
+    """The key and document of a members node placing ``members``.
 
     Each member is ``{"name", "key", "pose"}``, with ``"color"`` where it has
-    one, in the node's order; each step ``{"instruction", "members"}``, its
-    members by name. One form for every writer of a members node, so the same
-    members key alike however they were reached. A node with no steps writes
-    none, so it keys as a node did before steps were recorded.
+    one, in the node's order. One form for every writer of a members node, so
+    the same members key alike however they were reached.
     """
     document = {"definitions": DEFINITIONS_VERSION, "kind": "members", "members": list(members)}
-    if steps:
-        document["steps"] = [dict(step) for step in steps]
     return item_key(document), document
 
 

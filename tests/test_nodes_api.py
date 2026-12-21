@@ -17,7 +17,16 @@ from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.config import settings
 from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
 from cadless.identity import unregister_principal_resolver as _unregister
-from cadless.node_tree import LeafNode, Member, MembersNode, leaf_places, rekeyed, to_closure
+from cadless.node_tree import (
+    LeafNode,
+    Member,
+    MembersNode,
+    Step,
+    leaf_places,
+    rekeyed,
+    to_closure,
+    with_steps,
+)
 from cadless.params import extract_params
 from cadless.scoped_store import ScopedStore
 from cadless.script_runtime import run_script
@@ -1416,3 +1425,30 @@ def test_a_measurement_the_store_refuses_is_a_failed_build_not_a_server_error(
         )
 
     assert _rows(store, "script_versions") == before
+
+
+@measures
+def test_a_tree_changed_in_its_steps_alone_keeps_its_parents_script(store, client):
+    _pid, vid = asyncio.run(_planted(store, _tree(), code=BOX, parameters={"w": 3.0}))
+    scoped = ScopedStore(store, Principal("user-a"))
+
+    async def write_steps():
+        parent, was = await node_edits.read_tree(scoped, vid)
+        made = with_steps(was, "", (Step("Put the axle on the body", (1, 0)),))
+        return await node_edits.write_tree(
+            scoped,
+            parent.project_id,
+            made,
+            parent=parent,
+            was=was,
+            prompt=parent.prompt,
+            built_as_assembly=False,
+        )
+
+    changed = asyncio.run(write_steps())
+
+    written = changed.version
+    assert (written.code, written.parameters, written.from_tree) == (BOX, {"w": 3.0}, False)
+    assert asyncio.run(store.version_tree(written.id)).steps == (
+        Step("Put the axle on the body", (1, 0)),
+    )

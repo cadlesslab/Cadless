@@ -184,8 +184,8 @@ async def write_tree(
     holds is read, not built; the build is held to the assembly check where
     ``built_as_assembly`` asks for it, and to ``envelopes`` (each leaf's, by its
     place); the tree is re-keyed above its leaves and recorded with the version.
-    A tree left as ``was`` keeps the parent's script, params and mark; any
-    other's script is as :func:`_script_of` writes it. Made current, except
+    A tree left as ``was``, its steps aside, keeps the parent's script, params
+    and mark; any other's script is as :func:`_script_of` writes it. Made current, except
     where ``unchanged`` and the parent was not current.
 
     Raises :class:`NodeNotFound` where this owner may not write the parent or
@@ -242,7 +242,9 @@ async def write_tree(
         if missed:
             raise BuildFailed("; ".join(missed))
         keyed = rekeyed(made, built)
-        if parent is not None and was is not None and same_tree(made, was):
+        # A tree that differs from the one it changes in its steps alone builds
+        # what that one did: its script, params and mark hold it as they did.
+        if parent is not None and was is not None and same_tree(made, was, steps=False):
             code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
             code, parameters, from_tree = _script_of(parent, made, was)

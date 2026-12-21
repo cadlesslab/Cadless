@@ -134,7 +134,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     root_key TEXT,
     unverified_copy INTEGER,
     export_scale REAL,
-    from_tree INTEGER
+    from_tree INTEGER,
+    steps_json TEXT
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -823,6 +824,11 @@ class Store:
             # NULL, read as not, on every earlier row: no release before this one
             # wrote a version from a change to its tree.
             await db.execute("ALTER TABLE script_versions ADD COLUMN from_tree INTEGER")
+        if "steps_json" not in cols:
+            # NULL, read as none, on every earlier row: the assembly steps of a
+            # version's tree, kept beside it rather than in its nodes, so they
+            # key nothing.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN steps_json TEXT")
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -1534,8 +1540,12 @@ class Store:
             ).fetchone()
             if row is None:
                 return
+            # The steps with it: they are the tree's, kept beside it.
             cur = await db.execute(
-                "UPDATE script_versions SET root_key = ? WHERE id = ?", (row[0], version_id)
+                "UPDATE script_versions SET root_key = ?,"
+                " steps_json = (SELECT steps_json FROM script_versions WHERE id = ?)"
+                " WHERE id = ?",
+                (row[0], source_id, version_id),
             )
             if cur.rowcount == 0:
                 return
@@ -2699,7 +2709,12 @@ class Store:
         changed as a whole.
         """
         # Imported here: the tree's module reaches this one through the closure.
-        from cadless.node_tree import LeafNode, Member, MembersNode, Step  # noqa: PLC0415
+        from cadless.node_tree import (  # noqa: PLC0415
+            LeafNode,
+            Member,
+            MembersNode,
+            with_tree_steps,
+        )
 
         version = await self.get_version(version_id, owner=owner)
         if version is None:
@@ -2735,11 +2750,7 @@ class Store:
                                 None if color is None else tuple(color),
                             )
                         )
-                    steps = tuple(
-                        Step(step["instruction"], tuple(step["members"]))
-                        for step in doc.get("steps", ())
-                    )
-                    made: Node = MembersNode(key, tuple(members), steps)
+                    made: Node = MembersNode(key, tuple(members))
                 else:
                     params = json.loads(row["params_json"]) if row["params_json"] else {}
                     made = LeafNode(
@@ -2752,7 +2763,14 @@ class Store:
                 read[key] = made
                 return made
 
-            return await node(version.root_key, 0)
+            tree = await node(version.root_key, 0)
+            row = await (
+                await db.execute(
+                    "SELECT steps_json FROM script_versions WHERE id = ?", (version_id,)
+                )
+            ).fetchone()
+        recorded = json.loads(row["steps_json"]) if row and row["steps_json"] else None
+        return with_tree_steps(tree, recorded)
 
     async def merge_version_meshes(
         self, version_id: int, solids: SolidStore, *, owner: Owner = UNSCOPED
@@ -3596,7 +3614,14 @@ async def _record_tree(db: aiosqlite.Connection, version_id: int, tree: Rekeyed)
         "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
         [(key, holder) for key in (*tree.leaves, *tree.kept, *(key for key, _ in tree.documents))],
     )
-    await db.execute("UPDATE script_versions SET root_key = ? WHERE id = ?", (tree.key, version_id))
+    # Imported here: the tree's module reaches this one through the closure.
+    from cadless.node_tree import tree_steps  # noqa: PLC0415
+
+    steps = tree_steps(tree.root)
+    await db.execute(
+        "UPDATE script_versions SET root_key = ?, steps_json = ? WHERE id = ?",
+        (tree.key, json.dumps(steps) if steps else None, version_id),
+    )
 
 
 async def _version_and_nodes_there(
