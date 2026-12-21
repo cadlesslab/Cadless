@@ -17,10 +17,10 @@ React client -> FastAPI API -> provider-neutral AI engine
 | --- | --- |
 | `frontend/` | Vite/React UI, REST and SSE client, three.js GLB viewport that also plays a checked assembly apart and back together |
 | `backend/` | HTTP, persistence coordination, generation streaming, settings, and the jobs a route answers at once and finishes later (`jobs`: a package import) |
-| `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it, and the fonts a recipe's `Text` may draw in under `fonts/`, keyed by the toolchain); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`; nothing records an interface yet, so it answers only once something does; `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
+| `cadless/` | Framework-independent generation, validation, execution, export, provider, and catalog logic; `item_key.py`, the item key definitions (standard library only, with shared test vectors beside it, and the fonts a recipe's `Text` may draw in under `fonts/`, keyed by the toolchain); `find_item.py`, finding a stored node by its recorded interface (envelope, features) among those the caller can read, behind `GET /catalog/items`, reaching the catalog through the opaque node each catalog version holds (`catalog/catalog_node.py`: a format-2 root's declared interface with its offers resolved, else the box); `level_check.py`, a tree of items checked one members node at a time, each meeting of two keys measured once and kept by `pair_facts.py` under `{data_dir}/facts/` (only the engine's own measurements, filed under the solids' digests and the measuring code's; a supplied certificate can only make a check stricter), with the kernel's side in `level_measure.py`; not yet reached from a route |
 | `worker/` | Thin service boundary around resource-limited generated-code execution |
 | `catalog/` | Versioned executable catalog content and baked artifacts |
-| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked, stored under `imported-items/` and held per importer, its root opened as a format-1 item of one flattened step. This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
+| `cadless/catalog/` | Catalog loading, the schema-1 manifest and the schema-2 item (`item`, read and stored, not yet opened), a schema-1 item read as a schema-2 solid item to be placed in one (`opaque`), a tree of them turned into the closure's items (`tree`) and written as one gated script with its motion (`flatten`); reading a `.cls` package (`pack`) and importing it: format 1 with every step rebuilt on the build worker (`rebuild`) unless a signer the operator trusts signed it (`signing`), format 2 (a closure by key) checked, stored under `imported-items/` and held per importer, its root opened as a format-1 item of one flattened step; a thin one's items not carried are filled from the importer's holds or a registered resolver (`resolvers`). This build writes format 2 only; a build that publishes format 1 takes its definitions from `pack` |
 
 `docker-compose.yml` connects the browser-facing proxy and frontend to the API,
 and puts the worker on no network: the API reaches it through a Unix socket on
@@ -341,20 +341,20 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    or refuse; a re-run too, but a marked version of item code at its item's. A
    version in several pieces, or one that rebuilds into them (shown only after a
    rebuild, which runs into staging), is not re-run from its code: no one file
-   matches its pieces. One built in mm that records its tree (a root key), or any
-   `from_tree` one, is rebuilt from that tree into a new version. A parameter
+   matches its pieces. One at a known scale that records its tree (a root key),
+   or any `from_tree` one, is rebuilt from it into a new version. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —
    held to every check when the turn asked for an assembly or the model was
    built as one, and to an overall size pinned earlier in the same turn, and
    refused when its parts fail or cannot be checked; any other is kept with the
    verdict on it — and its findings go back to where the edit was made.
-   The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
-   a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
-   stored leaves are read, only a touched leaf is built; `split` cuts a leaf into two
-   members, each its recipe keeping one half (`keep=`). A lone leaf is its version's
-   script; a members tree keeps its parent's, marked `from_tree`; none at another
-   scale yet. Chat's node tools (`CADLESS_AGENT_NODE_TOOLS`, `node_turn.py`) write here.
+   The nodes router (`routers/nodes.py`, via `node_edits.py`) reads a version's
+   tree by path (`nacelle[2]/fan`) and changes it as a closure at its scale:
+   stored leaves read, a touched leaf built; `split` halves a leaf (`keep=`). A
+   lone leaf is its version's script, a members tree its flattened one (bar a
+   multi-solid recipe's part: the parent's, `from_tree`); steps are the
+   version's, keying nothing. Chat: `CADLESS_AGENT_NODE_TOOLS`.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

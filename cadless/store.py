@@ -35,6 +35,7 @@ from pydantic import ValidationError
 
 from cadless.assembly_tree import MAX_DEPTH, MAX_PARTS, parts_record
 from cadless.catalog.item import Interface
+from cadless.catalog.pack import KEY_SHAPE
 from cadless.config import Settings, settings
 from cadless.find_item import (
     MOST_NODES_SCANNED,
@@ -133,7 +134,8 @@ CREATE TABLE IF NOT EXISTS script_versions (
     root_key TEXT,
     unverified_copy INTEGER,
     export_scale REAL,
-    from_tree INTEGER
+    from_tree INTEGER,
+    steps_json TEXT
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -822,6 +824,11 @@ class Store:
             # NULL, read as not, on every earlier row: no release before this one
             # wrote a version from a change to its tree.
             await db.execute("ALTER TABLE script_versions ADD COLUMN from_tree INTEGER")
+        if "steps_json" not in cols:
+            # NULL, read as none, on every earlier row: the assembly steps of a
+            # version's tree, kept beside it rather than in its nodes, so they
+            # key nothing.
+            await db.execute("ALTER TABLE script_versions ADD COLUMN steps_json TEXT")
         node_rows = await (await db.execute("PRAGMA table_info(nodes)")).fetchall()
         if node_rows and "used_at" not in {r["name"] for r in node_rows}:
             # When a node was last stored, found or read, which the collection
@@ -1533,8 +1540,12 @@ class Store:
             ).fetchone()
             if row is None:
                 return
+            # The steps with it: they are the tree's, kept beside it.
             cur = await db.execute(
-                "UPDATE script_versions SET root_key = ? WHERE id = ?", (row[0], version_id)
+                "UPDATE script_versions SET root_key = ?,"
+                " steps_json = (SELECT steps_json FROM script_versions WHERE id = ?)"
+                " WHERE id = ?",
+                (row[0], source_id, version_id),
             )
             if cur.rowcount == 0:
                 return
@@ -2698,7 +2709,12 @@ class Store:
         changed as a whole.
         """
         # Imported here: the tree's module reaches this one through the closure.
-        from cadless.node_tree import LeafNode, Member, MembersNode  # noqa: PLC0415
+        from cadless.node_tree import (  # noqa: PLC0415
+            LeafNode,
+            Member,
+            MembersNode,
+            with_tree_steps,
+        )
 
         version = await self.get_version(version_id, owner=owner)
         if version is None:
@@ -2747,7 +2763,14 @@ class Store:
                 read[key] = made
                 return made
 
-            return await node(version.root_key, 0)
+            tree = await node(version.root_key, 0)
+            row = await (
+                await db.execute(
+                    "SELECT steps_json FROM script_versions WHERE id = ?", (version_id,)
+                )
+            ).fetchone()
+        recorded = json.loads(row["steps_json"]) if row and row["steps_json"] else None
+        return with_tree_steps(tree, recorded)
 
     async def merge_version_meshes(
         self, version_id: int, solids: SolidStore, *, owner: Owner = UNSCOPED
@@ -2791,12 +2814,14 @@ class Store:
         *,
         solids: SolidStore,
         export_dir: str,
+        scale: float = 1.0,
         owner: Owner = UNSCOPED,
     ) -> ExecResult:
         """Build the closure ``root`` heads in ``items`` into ``export_dir``, as a change to ``version_id``.
 
         As :func:`cadless.closure.build_closure` builds it, each leaf the store
-        holds read rather than built, and each it builds stored. Scoped as a
+        holds read rather than built, and each it builds stored; its files
+        exported at ``scale``, the version's build scale. Scoped as a
         write: a request may build only as a change to a version its owner may
         write, which is asked before anything is keyed, read or built.
 
@@ -2808,7 +2833,9 @@ class Store:
         from cadless.closure import build_closure  # noqa: PLC0415
 
         await self._writable_version(version_id, owner)
-        return await build_closure(items, root, store=self, solids=solids, export_dir=export_dir)
+        return await build_closure(
+            items, root, store=self, solids=solids, export_dir=export_dir, scale=scale
+        )
 
     async def build_project_tree(
         self,
@@ -3179,15 +3206,7 @@ class Store:
         :data:`MOST_INTERFACE_BYTES`; and ``LookupError`` where no node is
         recorded under ``key``.
         """
-        try:
-            checked = Interface.model_validate_json(json.dumps(interface))
-        except ValidationError as refused:
-            raise ValueError(f"not an item interface: {refused}") from refused
-        if checked.envelope is not None and min(checked.envelope) <= 0:
-            raise ValueError("an interface's envelope sizes are above zero")
-        written = checked.model_dump_json()
-        if len(written.encode()) > MOST_INTERFACE_BYTES:
-            raise ValueError(f"an interface is written in at most {MOST_INTERFACE_BYTES} bytes")
+        written = _written_interface(interface)
         async with self._connect() as db:
             cur = await db.execute(
                 "UPDATE nodes SET interface_json = ? WHERE key = ?", (written, key)
@@ -3195,6 +3214,77 @@ class Store:
             await db.commit()
         if cur.rowcount == 0:
             raise LookupError(f"no node is stored under {key}")
+
+    async def record_catalog_node(
+        self,
+        version_id: int,
+        key: str,
+        document: Mapping[str, Any],
+        interface: Mapping[str, Any],
+    ) -> None:
+        """Make the opaque node ``key`` the one the catalog version ``version_id`` holds.
+
+        The node is written unless it is there, its interface recorded as
+        :meth:`record_node_interface` records one unless it has one, and it is held as
+        ``version:<id>``; any other opaque node the version held is let go of,
+        so a version holds one catalog node. The version's ``root_key`` is left
+        as it is: an opaque node has no solid to draw or build, which every
+        reader of a root expects. All in one transaction that finds the version
+        still there. As :meth:`record_node_interface`, the node and its interface
+        are to be derived by the engine (:mod:`cadless.catalog.catalog_node`),
+        never taken from a request.
+
+        Raises ``ValueError`` as :meth:`record_node_interface` does, and for a
+        key that is not 64 lowercase hex digits; ``LookupError`` where there is
+        no version ``version_id``; and ``ValueError`` where a node of another
+        kind is already stored under ``key``.
+        """
+        if not KEY_SHAPE.match(key):
+            raise ValueError(f"{key!r} is not a node key: 64 lowercase hex digits")
+        written = _written_interface(interface)
+        holder = f"{_VERSION_HOLDER}{version_id}"
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            if not await _version_and_nodes_there(db, version_id, []):
+                raise LookupError(f"no version {version_id}")
+            now = _now()
+            await db.execute(
+                "INSERT OR IGNORE INTO nodes (key, kind, doc_json, created_at, used_at)"
+                " VALUES (?, 'opaque', ?, ?, ?)",
+                (key, json.dumps(document, sort_keys=True), now, now),
+            )
+            kind = await (
+                await db.execute("SELECT kind FROM nodes WHERE key = ?", (key,))
+            ).fetchone()
+            if kind is None or kind[0] != "opaque":
+                raise ValueError(f"a node of another kind is stored under {key}")
+            # Written once: a node is the same wherever it is held, so a second
+            # version holding it neither replaces nor races the first's record.
+            await db.execute(
+                "UPDATE nodes SET interface_json = ? WHERE key = ? AND interface_json IS NULL",
+                (written, key),
+            )
+            await db.execute(
+                "DELETE FROM node_owners WHERE owner = ? AND key != ?"
+                " AND key IN (SELECT key FROM nodes WHERE kind = 'opaque')",
+                (holder, key),
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)", (key, holder)
+            )
+            await db.commit()
+
+    async def catalog_node_of(self, version_id: int) -> str | None:
+        """The key of the opaque node the version ``version_id`` holds, or ``None``."""
+        async with self._connect() as db:
+            row = await (
+                await db.execute(
+                    "SELECT o.key FROM node_owners o JOIN nodes n ON n.key = o.key"
+                    " WHERE o.owner = ? AND n.kind = 'opaque' ORDER BY o.key LIMIT 1",
+                    (f"{_VERSION_HOLDER}{version_id}",),
+                )
+            ).fetchone()
+        return None if row is None else row["key"]
 
     async def find_items(
         self,
@@ -3466,6 +3556,21 @@ class _ConfiguredConnection:
         await self._db.close()
 
 
+def _written_interface(interface: Mapping[str, Any]) -> str:
+    """``interface`` as an interface is recorded: read as the schema-2 item's, envelope
+    sizes above zero, in at most :data:`MOST_INTERFACE_BYTES`; ``ValueError`` otherwise."""
+    try:
+        checked = Interface.model_validate_json(json.dumps(interface))
+    except ValidationError as refused:
+        raise ValueError(f"not an item interface: {refused}") from refused
+    if checked.envelope is not None and min(checked.envelope) <= 0:
+        raise ValueError("an interface's envelope sizes are above zero")
+    written = checked.model_dump_json()
+    if len(written.encode()) > MOST_INTERFACE_BYTES:
+        raise ValueError(f"an interface is written in at most {MOST_INTERFACE_BYTES} bytes")
+    return written
+
+
 async def _write_solid_rows(
     db: aiosqlite.Connection,
     key: str,
@@ -3514,7 +3619,14 @@ async def _record_tree(db: aiosqlite.Connection, version_id: int, tree: Rekeyed)
         "INSERT OR IGNORE INTO node_owners (key, owner) VALUES (?, ?)",
         [(key, holder) for key in (*tree.leaves, *tree.kept, *(key for key, _ in tree.documents))],
     )
-    await db.execute("UPDATE script_versions SET root_key = ? WHERE id = ?", (tree.key, version_id))
+    # Imported here: the tree's module reaches this one through the closure.
+    from cadless.node_tree import tree_steps  # noqa: PLC0415
+
+    steps = tree_steps(tree.root)
+    await db.execute(
+        "UPDATE script_versions SET root_key = ?, steps_json = ? WHERE id = ?",
+        (tree.key, json.dumps(steps) if steps else None, version_id),
+    )
 
 
 async def _version_and_nodes_there(

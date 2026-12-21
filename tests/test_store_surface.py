@@ -50,6 +50,12 @@ UNSCOPED_BY_DESIGN = {
     # rows are the build's, so a route able to call it could change the sizes
     # every principal reads.
     "set_catalog_geometry",
+    # Records the opaque node a catalogue version holds, and reads which it
+    # holds, for the loader and the import. The node and its interface are what
+    # every principal's search is offered, so a route able to call it could
+    # change what everyone finds.
+    "record_catalog_node",
+    "catalog_node_of",
     # Settles every owner's replies an earlier process left pending, at startup,
     # before any request exists. Scoped, it would leave every other owner's
     # replies pending for good; reachable from a route, it could settle a turn

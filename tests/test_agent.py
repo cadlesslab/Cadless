@@ -2712,17 +2712,23 @@ def test_a_stopped_turn_that_only_outlined_says_nothing_was_built(monkeypatch):
     assert "Stopped before anything was built." in said
 
 
-def test_a_step_set_says_it_lasts_only_the_turn(monkeypatch):
+def test_a_step_set_is_written_with_the_tree_and_shown_in_the_outline(monkeypatch):
+    from cadless.node_tree import Step
+
     monkeypatch.setattr(settings, "agent_node_tools", True)
     step = {"path": "", "index": 1, "instruction": "Put b on a.", "members": ["a", "b"]}
     provider = ScriptedProvider([_calls_turn(("set_step", step)), _text_turn("Done.")])
+    context = _node_context()
 
     result = Agent(provider=provider, model="fake-model").run_turn(
-        user_text="say how it goes together", context=_node_context()
+        user_text="say how it goes together", context=context
     )
 
     [said] = _results(result)
-    assert not said.is_error and "lost when this turn ends" in said.content
+    assert not said.is_error, said.content
+    [written] = context.nodes.written
+    assert written.steps == (Step("Put b on a.", (0, 1)),)
+    assert "root step 1: Put b on a. (a, b)" in said.content
 
 
 class _UnsettledPort(_Port):

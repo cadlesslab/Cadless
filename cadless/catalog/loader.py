@@ -17,8 +17,16 @@ from pathlib import Path
 
 from cadless import exporters
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
+from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.domains import get_domain
-from cadless.catalog.importer import discard_item_dir, imported_item_dir
+from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.importer import (
+    discard_item_dir,
+    imported_catalog_root,
+    imported_item_dir,
+    stored_closure,
+    stored_roots_named,
+)
 from cadless.catalog.ledger import Ledger, LedgerBusy, LedgerUnreadable
 from cadless.catalog.manifest import (
     PART_KEY_SEPARATOR as PART_KEY_SEPARATOR,  # what a reader of baked items asks this loader
@@ -274,9 +282,11 @@ async def load_house(
             # Either a legacy entry (pre-#23) or a ledger we cannot read: both
             # mean "no hash to compare", and skipping is what a legacy entry has
             # always done. Re-importing on a bad ledger would be the worse guess.
+            await _hold_catalog_node(store, loaded_as, house_dir, manifest)
             return None
         content_hash = await asyncio.to_thread(item_content_hash, house_dir, manifest)
         if stored == content_hash:
+            await _hold_catalog_node(store, loaded_as, house_dir, manifest)
             return None
         if stored == await asyncio.to_thread(_hash_before_conversion, house_dir, manifest):
             # The sizes are set before the hash is recorded, so a load stopped
@@ -291,6 +301,7 @@ async def load_house(
                     "converted %s's sizes but could not record it; the next load does it again",
                     manifest.id,
                 )
+            await _hold_catalog_node(store, loaded_as, house_dir, manifest)
             return None
         reload = True  # content changed on disk: refresh the loaded copy
     # Every step is read, and its params held to what a version records, before
@@ -359,6 +370,7 @@ async def load_house(
 
         if last_vid is not None:
             await store.set_current_version(project.id, last_vid)
+            await _hold_catalog_node(store, project.id, house_dir, manifest)
         # The baked item thumbnail (#21) rides on the final version so the API can
         # serve it through the ordinary per-version artifact route.
         has_thumbnail = False
@@ -419,6 +431,84 @@ async def load_house(
             logger.exception("could not take back the part-loaded row of %r", manifest.id)
         raise
     return project.id
+
+
+def _node_of(
+    house_dir: Path, manifest: CatalogManifest, code: str, size: tuple | None
+) -> CatalogNode:
+    """The node of the catalog item in ``house_dir``, whose last script is ``code``.
+
+    The schema-2 root it opens, where its ``source.json`` names the closure of a
+    format-2 import and the store holds that closure whole and it flattens to
+    exactly ``code`` -- or, for an item imported before provenance named one,
+    where a stored root of the item's id does -- then the item is that root,
+    and its node carries the
+    root's declared interface and offers
+    (:func:`~cadless.catalog.catalog_node.item_node`). The check is what makes
+    the claim safe to take: any package may name a closure, but only the
+    opening of one is its flattened script. Otherwise its ladder's node.
+    """
+    source = read_source_json(house_dir) or {}
+    opened = source.get("closure")
+    root = opened.get("root") if isinstance(opened, dict) else None
+    if isinstance(root, str):
+        roots = [root]
+    elif _received(house_dir):
+        # Imported before provenance named the closure: a stored root of the
+        # item's id is tried, and taken by the same check.
+        roots = stored_roots_named(manifest.id)
+    else:
+        roots = []
+    for key in roots:
+        items = stored_closure(key)
+        if items is None:
+            logger.info("%s's closure %s is not held whole", manifest.id, key)
+            continue
+        try:
+            if flatten(items, key).code == code:
+                return item_node(items[key], items, size)
+        except (FlattenRefused, ValueError):
+            logger.warning("%s's closure %s cannot be read", manifest.id, key, exc_info=True)
+            continue
+        logger.info("%s is not the opening of the closure %s", manifest.id, key)
+    return ladder_node(house_dir, manifest, code, size)
+
+
+def _received(house_dir: Path) -> bool:
+    """Whether ``house_dir`` is an item imported to this machine, not one bundled."""
+    try:
+        return Path(house_dir).resolve().is_relative_to(imported_catalog_root().resolve())
+    except OSError:
+        return False
+
+
+async def _hold_catalog_node(
+    store: BuildStore, project_id: int, house_dir: Path, manifest: CatalogManifest
+) -> None:
+    """Have the catalog item's current version hold its node, unless it holds one.
+
+    Asked on every load, a skipped one included, so an item loaded before
+    catalog versions held nodes, or whose load stopped before its node was
+    recorded, is given its own at the next start; and only where it holds none,
+    so the node of a version is written once (:func:`_node_of`). Best effort, as the ledger's details are: the
+    item is loaded and read-only either way, and what a node that is not
+    recorded costs is that a search does not find it, which is logged.
+    """
+    project = await store.get_project(project_id)
+    if project is None or project.current_version_id is None:
+        return
+    version = await store.get_version(project.current_version_id)
+    if version is None or not version.code:
+        return
+    if await store.catalog_node_of(version.id) is not None:
+        return
+    try:
+        node = await asyncio.to_thread(_node_of, house_dir, manifest, version.code, version.bbox)
+        await store.record_catalog_node(version.id, node.key, node.document, node.interface)
+    except (ValueError, LookupError):
+        logger.warning(
+            "%s's version %d holds no node a search finds", manifest.id, version.id, exc_info=True
+        )
 
 
 def _stored_content_hash(ledger: Ledger, house_id: str) -> str | None:

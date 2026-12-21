@@ -408,6 +408,8 @@ The engine stores a build of several parts as one item with members, written as 
 - `color` is the part's colour, as red, green, blue and alpha, where it has one.
 - `definitions` is the version the document was written under, so the same build
   keyed under another version has another key.
+- A members node's assembly steps are not in it: they say how the item is put
+  together, not what it is, and are recorded with the version, so they key nothing.
 
 ## Closed recipes
 

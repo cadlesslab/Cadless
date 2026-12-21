@@ -185,8 +185,9 @@ def meets(interface: Interface, query: InterfaceQuery) -> bool:
     interface with no envelope meets no ``fits``.
 
     Each feature asked for is met by a feature of the item's own, a different one
-    for each: two bores asked for are not met by one. Features an item offers from
-    its members are not read here; only its own are.
+    for each: two bores asked for are not met by one. A feature an item offers
+    from a member counts as its own: the interface a catalog node records lists
+    each offer resolved among its features, so it is read here as one of them.
     """
     if query.fits is not None:
         if interface.envelope is None:

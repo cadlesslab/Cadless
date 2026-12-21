@@ -28,11 +28,14 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
+from cadless.catalog.flatten import FlattenRefused, flatten_closure
+from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
 from cadless.node_tree import (
     LeafNode,
     Member,
+    MembersNode,
     Node,
     NodeConflict,
     NodeNotFound,
@@ -119,10 +122,14 @@ async def change(
     Each members node of the version written is then given its merged coarse
     mesh, as a kept build's are, where it has none yet.
 
+    The tree is built at the version's build scale, as its script is: its
+    stored solids are in its script's units, and its files are written in
+    millimetres, so a version written in inches or metres is changed and stays
+    at its scale.
+
     Raises :class:`NodeNotFound`, :class:`NodeRefused` or :class:`NodeConflict`
     as reading the tree and making the edit do, and :class:`NodeConflict` where
-    the version's script is built at another scale than millimetres -- its
-    stored solids are its script's units, and a closure builds in millimetres;
+    the scale the version's script is built at cannot be told;
     :class:`ClosureRefused` where the changed tree cannot be built as it stands;
     :class:`BuildFailed` where it was built and failed, or the assembly check
     refused it, or no worker could build it; and the catalog's 403. Each of
@@ -132,13 +139,10 @@ async def change(
     await reject_if_catalog(store, version.project_id, action)
     project = await store.get_project(version.project_id)
     scale = await built_scale(store, project, version) if project is not None else None
-    if scale != 1.0:
-        # TECH-DEBT: a closure builds stored solids at 1.0 / carrying the
-        # version's scale into the closure resolves it.
+    if scale is None:
         raise NodeConflict(
-            "this model's script is not built in millimetres, or the scale it is built at "
-            "cannot be told, and a node edit builds in millimetres: it is not changed by node "
-            "edits yet"
+            "the scale this model's script is built at cannot be told, and a node edit "
+            "writes its files at that scale: it is not changed by node edits"
         )
     made = edit(tree)
     if not unchanged and same_tree(made, tree):
@@ -152,6 +156,7 @@ async def change(
         prompt=version.prompt,
         built_as_assembly=version.built_as_assembly,
         unchanged=unchanged,
+        scale=scale,
     )
 
 
@@ -166,16 +171,22 @@ async def write_tree(
     was: Node | None = None,
     unchanged: bool = False,
     envelopes: Mapping[tuple[int, ...], tuple[float, float, float]] | None = None,
+    scale: float = 1.0,
 ) -> Changed:
-    """Build ``made`` as a closure in mm and write it as a new version of ``project_id``.
+    """Build ``made`` as a closure and write it as a new version of ``project_id``.
+
+    ``scale`` takes the units its leaves are built in to millimetres: the files
+    are written at it, and the version records it as its build scale, so its
+    leaves, stored at 1, keep their units. A version with no parent is built
+    at 1, as the node tools write recipes in millimetres.
 
     ``parent`` is the version it changes (``None`` for a project with none yet)
     and ``was`` that version's tree, where it records one. Each leaf the store
     holds is read, not built; the build is held to the assembly check where
     ``built_as_assembly`` asks for it, and to ``envelopes`` (each leaf's, by its
     place); the tree is re-keyed above its leaves and recorded with the version.
-    A tree left as ``was`` keeps the parent's script, params and mark; any
-    other's script is as :func:`_script_of` writes it. Made current, except
+    A tree left as ``was``, its steps aside, keeps the parent's script, params
+    and mark; any other's script is as :func:`_script_of` writes it. Made current, except
     where ``unchanged`` and the parent was not current.
 
     Raises :class:`NodeNotFound` where this owner may not write the parent or
@@ -196,6 +207,7 @@ async def write_tree(
                     sent.root,
                     solids=SolidStore.for_settings(),
                     export_dir=str(staging),
+                    scale=scale,
                 )
             else:
                 res = await store.build_project_tree(
@@ -231,10 +243,18 @@ async def write_tree(
         if missed:
             raise BuildFailed("; ".join(missed))
         keyed = rekeyed(made, built)
-        if parent is not None and was is not None and same_tree(made, was):
+        # A tree that differs from the one it changes in its steps alone builds
+        # what that one did: its script, params and mark hold it as they did.
+        if parent is not None and was is not None and same_tree(made, was, steps=False):
             code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
-            code, parameters, from_tree = _script_of(parent, made, was)
+            # Off the loop: the script is gated leaf by leaf and whole, which a
+            # tree of many leaves takes seconds over.
+            code, parameters, from_tree = await asyncio.to_thread(_script_of, parent, made, was)
+        # Filed in millimetres, as every other writer of a version files its size:
+        # a build measures in the script's units.
+        filed_scale = scale if parent is not None else 1.0
+        measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(filed_scale)
         try:
             written = await store.add_version(
                 project_id,
@@ -242,14 +262,13 @@ async def write_tree(
                 code,
                 True,
                 None,
-                res.volume,
-                res.bbox,
+                measured.volume,
+                measured.bbox,
                 parameters=parameters,
                 parent_version_id=None if parent is None else parent.id,
                 built_as_assembly=built_as_assembly,
                 parts=_listed(res.parts, made),
-                # A closure builds in millimetres, as every leaf is keyed in them.
-                export_scale=1.0,
+                export_scale=filed_scale,
                 from_tree=from_tree,
                 tree=keyed,
             )
@@ -335,9 +354,16 @@ def _script_of(
     A tree that is one leaf with a recipe of its own is that recipe with its
     params, so its script holds it unmarked: the version's script with those
     params written over its own where the recipe is the one ``was`` held, and
-    otherwise the leaf's own recipe, rewritten since, with its params. Any other
-    tree keeps the version's script (none, without a version), which then does
-    not hold the change, and is marked so it is changed only by node edits.
+    otherwise the leaf's own recipe, rewritten since, with its params. A tree of
+    members is its flattened script (:func:`~cadless.catalog.flatten.flatten_closure`),
+    unmarked, its params that script's literal: so a version written by a node
+    edit is read, re-run and edited as a script, as any other is.
+
+    A tree no one script can hold -- one placing a solid of a recipe that builds
+    several, which builds only with the rest, or one whose script would be past
+    its cap or refused by the gate -- keeps the version's script (none, without
+    a version), which then does not hold the change, and is marked so it is
+    changed only by node edits.
     """
     if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
         kept = (
@@ -357,10 +383,18 @@ def _script_of(
         if code is not None:
             held = {**version.parameters} if kept and version is not None else {}
             return code, {**held, **made.params}, False
+    if isinstance(made, MembersNode):
+        sent = to_closure(made)
+        try:
+            flat = flatten_closure(sent.items, sent.root)
+        except FlattenRefused as refused:
+            logger.info(
+                "a node edit's tree is not written as one script: %s", sent.told(str(refused))
+            )
+        else:
+            return flat.code, dict(flat.params), False
     if version is None:
         return None, {}, True
-    # TECH-DEBT: the script is the parent's until the tree is flattened back
-    # into one / writing a version's script from its tree resolves it.
     return version.code, version.parameters, True
 
 

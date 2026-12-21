@@ -398,8 +398,15 @@ async def build_closure(
     check=None,
     timeout: float | None = None,
     config: Settings | None = None,
+    scale: float = 1.0,
 ) -> ExecResult:
     """Build the closure ``root`` heads in ``items``, reading each leaf the store holds.
+
+    ``scale`` takes the units the leaves are built in to millimetres, and is
+    applied where the parts are put together: their files are written, and the
+    assembly checked, in millimetres, while what is measured of the whole reads
+    in the leaves' units, as a build's does. Each leaf is built and stored at 1,
+    as its key says nothing of a scale, so one stored leaf serves every scale.
 
     The result is the worker's for the whole, its files in ``export_dir``, with
     :attr:`~cadless.worker.ExecResult.solids` naming each distinct leaf by key
@@ -487,6 +494,7 @@ async def build_closure(
             for n, leaf in enumerate(resolved.leaves)
         ],
         "parts": list(resolved.parts),
+        "export_scale": scale,
     }
     left = deadline - time.monotonic()
     if left <= 0:

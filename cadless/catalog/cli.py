@@ -24,6 +24,7 @@ from cadless.catalog.importer import (
     CatalogImportError,
     closure_as_item,
     discard_item_dir,
+    fill_thin,
     import_closure,
     import_package,
     refuse_past_source_quota,
@@ -162,6 +163,7 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
         with path.open("rb") as fp:
             package = read_cls(fp, expected_digest=args.digest or None)
         if package.format_version == CLOSURE_FORMAT:
+            package = fill_thin(package, set(await store.imported_held(owner=LOCAL.key)))
             opening = closure_as_item(package)
             refuse_past_source_quota(await store.imported_held(owner=LOCAL.key), opening.sizes)
             totals = await store.imported_totals()
