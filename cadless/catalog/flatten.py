@@ -427,8 +427,22 @@ class _Script:
             f"({p}given({_text(leaf.name)}, {p}names_{self.number[leaf.recipe]}))),"
             for leaf in self.leaves
         ]
+        # A part's colour, where its member gives one, as a node edit can: written
+        # only then, so a script of parts with none reads as it always has.
+        painted = any(part.get("color") is not None for part in parts)
+        paint = [
+            f"from build123d import Color as {p}Color",
+        ]
+        painter = [
+            f"def {p}painted(part, rgba):",
+            f"    part.color = {p}Color(*rgba)",
+            "    return part",
+            "",
+            "",
+        ]
         text = "\n".join(
             [
+                *(paint if painted else []),
                 f"from build123d import Compound as {p}Compound",
                 f"from build123d import Location as {p}Location",
                 f"from build123d import Plane as {p}Plane",
@@ -457,6 +471,7 @@ class _Script:
                 "    return part",
                 "",
                 "",
+                *(painter if painted else []),
                 f"{p}solids = [",
                 *calls,
                 "]",
@@ -480,10 +495,14 @@ class _Script:
                 part = parts[node[1]]
                 r = part["location"]
                 origin, x_dir, z_dir = (r[3], r[7], r[11]), (r[0], r[4], r[8]), (r[2], r[6], r[10])
-                lines.append(
-                    f"{pad}{p}part({p}solids[{part['solid']}], "
-                    f"{_text(origin)}, {_text(x_dir)}, {_text(z_dir)}, {_text(part['name'])}),"
+                call = (
+                    f"{p}part({p}solids[{part['solid']}], "
+                    f"{_text(origin)}, {_text(x_dir)}, {_text(z_dir)}, {_text(part['name'])})"
                 )
+                if part.get("color") is not None:
+                    rgba = tuple(float(c) for c in part["color"])
+                    call = f"{p}painted({call}, {_text(rgba)})"
+                lines.append(f"{pad}{call},")
                 continue
             _, label, inner = node
             lines += [
