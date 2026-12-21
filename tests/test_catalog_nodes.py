@@ -203,6 +203,20 @@ def test_a_format_2_root_whose_node_was_not_held_is_given_its_declared_one_at_st
     assert [item["key"] for item in found.json()["items"]] == [root["key"]]
 
 
+def test_a_root_imported_before_provenance_named_its_closure_is_given_its_node(
+    tmp_path, monkeypatch
+):
+    def as_an_earlier_release_left_it(client):
+        (source,) = (settings.data_dir / "imported-catalog").glob("*/gripped-plate/source.json")
+        record = json.loads(source.read_text())
+        del record["closure"]
+        source.write_text(json.dumps(record))
+
+    root, found = _restarted(tmp_path, monkeypatch, as_an_earlier_release_left_it)
+
+    assert [item["key"] for item in found.json()["items"]] == [root["key"]]
+
+
 def test_a_closure_an_item_names_and_is_not_the_opening_of_gives_it_no_root_node(
     tmp_path, monkeypatch
 ):

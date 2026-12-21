@@ -20,7 +20,13 @@ from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import FlattenRefused, flatten
-from cadless.catalog.importer import discard_item_dir, imported_item_dir, stored_closure
+from cadless.catalog.importer import (
+    discard_item_dir,
+    imported_catalog_root,
+    imported_item_dir,
+    stored_closure,
+    stored_roots_named,
+)
 from cadless.catalog.ledger import Ledger, LedgerBusy, LedgerUnreadable
 from cadless.catalog.manifest import (
     PART_KEY_SEPARATOR as PART_KEY_SEPARATOR,  # what a reader of baked items asks this loader
@@ -434,7 +440,9 @@ def _node_of(
 
     The schema-2 root it opens, where its ``source.json`` names the closure of a
     format-2 import and the store holds that closure whole and it flattens to
-    exactly ``code``: then the item is that root, and its node carries the
+    exactly ``code`` -- or, for an item imported before provenance named one,
+    where a stored root of the item's id does -- then the item is that root,
+    and its node carries the
     root's declared interface and offers
     (:func:`~cadless.catalog.catalog_node.item_node`). The check is what makes
     the claim safe to take: any package may name a closure, but only the
@@ -444,19 +452,34 @@ def _node_of(
     opened = source.get("closure")
     root = opened.get("root") if isinstance(opened, dict) else None
     if isinstance(root, str):
-        items = stored_closure(root)
+        roots = [root]
+    elif _received(house_dir):
+        # Imported before provenance named the closure: a stored root of the
+        # item's id is tried, and taken by the same check.
+        roots = stored_roots_named(manifest.id)
+    else:
+        roots = []
+    for key in roots:
+        items = stored_closure(key)
         if items is None:
-            logger.info("%s names a closure the store does not hold whole", manifest.id)
-        else:
-            try:
-                if flatten(items, root).code == code:
-                    return item_node(items[root], items, size)
-                logger.warning("%s names a closure it is not the opening of", manifest.id)
-            except (FlattenRefused, ValueError):
-                logger.warning(
-                    "%s's closure cannot be read as its root", manifest.id, exc_info=True
-                )
+            logger.info("%s's closure %s is not held whole", manifest.id, key)
+            continue
+        try:
+            if flatten(items, key).code == code:
+                return item_node(items[key], items, size)
+        except (FlattenRefused, ValueError):
+            logger.warning("%s's closure %s cannot be read", manifest.id, key, exc_info=True)
+            continue
+        logger.info("%s is not the opening of the closure %s", manifest.id, key)
     return ladder_node(house_dir, manifest, code, size)
+
+
+def _received(house_dir: Path) -> bool:
+    """Whether ``house_dir`` is an item imported to this machine, not one bundled."""
+    try:
+        return Path(house_dir).resolve().is_relative_to(imported_catalog_root().resolve())
+    except OSError:
+        return False
 
 
 async def _hold_catalog_node(

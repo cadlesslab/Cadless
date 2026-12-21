@@ -2182,6 +2182,39 @@ def _fetched(
     return own
 
 
+#: The most stored roots of one id a load tries as the item it opens.
+MOST_ROOTS_TRIED = 8
+
+
+def stored_roots_named(item_id: str) -> list[str]:
+    """The keys of the items the store holds whose id is ``item_id``, at most
+    :data:`MOST_ROOTS_TRIED` of them in key order: where an item imported before
+    its provenance named the closure it opens may find that closure's root.
+
+    Reads each stored item's document, so it is asked once per catalog version,
+    where the version holds no node.
+    """
+    store = imported_item_store()
+    found: list[str] = []
+    try:
+        names = sorted(os.listdir(store))
+    except OSError:
+        return []
+    for key in names:
+        if not KEY_SHAPE.match(key):
+            continue
+        try:
+            raw = _read_plain(store / key / ITEM_DOCUMENT, MOST_ITEM_DOCUMENT_BYTES)
+            document = json.loads(raw)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(document, dict) and document.get("id") == item_id:
+            found.append(key)
+            if len(found) >= MOST_ROOTS_TRIED:
+                break
+    return found
+
+
 def stored_closure(root: str) -> dict[str, ItemV2] | None:
     """The closure the store holds under ``root``, by key, or ``None`` where it does
     not hold every item of it whole. At most as many items as a package lists."""
