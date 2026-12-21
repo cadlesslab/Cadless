@@ -219,3 +219,29 @@ def test_a_closure_an_item_names_and_is_not_the_opening_of_gives_it_no_root_node
 
     assert [item["key"] for item in found.json()["items"]] == [other_root["key"]]
     assert _catalog_ids(found) == {"other-plate"}
+
+
+def test_a_catalog_node_a_second_version_holds_keeps_the_interface_first_recorded(tmp_path):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    key = "a" * 64
+    first = {"envelope": [1.0, 1.0, 1.0]}
+    second = {"envelope": [9.0, 9.0, 9.0]}
+
+    async def held_twice():
+        await store.init()
+        versions = []
+        for name in ("one", "two"):
+            project = await store.create_project(name)
+            versions.append(await store.add_version(project.id, "p", "result = 1", True))
+        await store.record_catalog_node(versions[0].id, key, {"node": "x"}, first)
+        await store.record_catalog_node(versions[1].id, key, {"node": "x"}, second)
+        async with store._connect() as db:
+            row = await (
+                await db.execute("SELECT interface_json FROM nodes WHERE key = ?", (key,))
+            ).fetchone()
+        return json.loads(row[0]), [await store.catalog_node_of(v.id) for v in versions]
+
+    interface, holders = asyncio.run(held_twice())
+
+    assert interface["envelope"] == [1.0, 1.0, 1.0]
+    assert holders == [key, key]

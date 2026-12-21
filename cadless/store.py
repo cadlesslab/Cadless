@@ -3225,7 +3225,7 @@ class Store:
         """Make the opaque node ``key`` the one the catalog version ``version_id`` holds.
 
         The node is written unless it is there, its interface recorded as
-        :meth:`record_node_interface` records one, and it is held as
+        :meth:`record_node_interface` records one unless it has one, and it is held as
         ``version:<id>``; any other opaque node the version held is let go of,
         so a version holds one catalog node. The version's ``root_key`` is left
         as it is: an opaque node has no solid to draw or build, which every
@@ -3253,12 +3253,17 @@ class Store:
                 " VALUES (?, 'opaque', ?, ?, ?)",
                 (key, json.dumps(document, sort_keys=True), now, now),
             )
-            cur = await db.execute(
-                "UPDATE nodes SET interface_json = ? WHERE key = ? AND kind = 'opaque'",
+            kind = await (
+                await db.execute("SELECT kind FROM nodes WHERE key = ?", (key,))
+            ).fetchone()
+            if kind is None or kind[0] != "opaque":
+                raise ValueError(f"a node of another kind is stored under {key}")
+            # Written once: a node is the same wherever it is held, so a second
+            # version holding it neither replaces nor races the first's record.
+            await db.execute(
+                "UPDATE nodes SET interface_json = ? WHERE key = ? AND interface_json IS NULL",
                 (written, key),
             )
-            if cur.rowcount == 0:
-                raise ValueError(f"a node of another kind is stored under {key}")
             await db.execute(
                 "DELETE FROM node_owners WHERE owner = ? AND key != ?"
                 " AND key IN (SELECT key FROM nodes WHERE kind = 'opaque')",
