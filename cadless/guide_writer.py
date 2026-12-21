@@ -38,7 +38,17 @@ from cadless.llm.types import ContentBlock, Message, StreamEvent, TurnParams
 
 logger = logging.getLogger(__name__)
 
+#: What a reply naming the parts may spend: room for its frame, and for each name
+#: asked for, up to a cap no guide's names come near. Fixed at 512 it held some
+#: thirty names, so a kit of more was always cut short and fell back to labels.
 _MAX_TOKENS = 512
+_TOKENS_PER_NAME = 16
+_MOST_TOKENS = 8192
+
+
+def _reply_cap(names: int) -> int:
+    return min(_MOST_TOKENS, _MAX_TOKENS + _TOKENS_PER_NAME * names)
+
 
 _SYSTEM = (
     "You name the parts of a 3D-printed assembly. "
@@ -154,7 +164,7 @@ class GuideWriter:
         self, intent: str, code: str, count: int, missing: Sequence[int]
     ) -> list[str] | None:
         try:
-            reply = self._ask(intent, code, count, missing)
+            reply, stopped = self._ask(intent, code, count, missing)
         except Exception:  # noqa: BLE001 - a guide is worth less than the build it describes
             # Logged rather than passed over. Everything a model call can raise
             # is caught here, which during this module's own development quietly
@@ -163,11 +173,22 @@ class GuideWriter:
             # reason is indistinguishable from one that is never reached.
             logger.warning("assembly guide: naming the parts failed", exc_info=True)
             return None
+        if stopped == "max_tokens":
+            # Said, rather than read as a model that declined to name them.
+            logger.warning(
+                "assembly guide: the reply naming %d parts was cut at its cap of %d tokens",
+                len(missing),
+                _reply_cap(len(missing)),
+            )
         return _read_names(reply, len(missing))
 
-    def _ask(self, intent: str, code: str, count: int, missing: Sequence[int]) -> str:
+    def _ask(
+        self, intent: str, code: str, count: int, missing: Sequence[int]
+    ) -> tuple[str, str | None]:
+        """The reply's text, and why the turn stopped where the provider says."""
         provider = self.provider
         chunks: list[str] = []
+        stopped = None
         for chunk in provider.stream_turn(
             # The fast model: naming a handful of parts from a script in front of
             # it is a short, cheap task, and a guide is not worth the primary
@@ -181,11 +202,13 @@ class GuideWriter:
                 )
             ],
             tools=[],
-            params=TurnParams(max_tokens=_MAX_TOKENS, temperature=0.0),
+            params=TurnParams(max_tokens=_reply_cap(len(missing)), temperature=0.0),
         ):
             if chunk.event == StreamEvent.TEXT_DELTA:
                 chunks.append(chunk.payload.get("text", ""))
-        return "".join(chunks)
+            elif chunk.event == StreamEvent.TURN_DELTA:
+                stopped = chunk.payload.get("stop_reason", stopped)
+        return "".join(chunks), stopped
 
 
 def _question(intent: str, code: str, count: int, missing: Sequence[int]) -> str:
