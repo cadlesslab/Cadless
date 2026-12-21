@@ -86,8 +86,9 @@ API's own `data` volume.
    reads and lays out, its triangles capped from file sizes before any read; a turned model is first
    copied centred in its file by `cadless/slicing.py`, a block at a time, so what it holds
    does not grow with the mesh. Each lives in a temporary directory, under the same gate.
-   A version kept in solids reaches the slicer (gated) and the critique (not) as part STLs
-   derived from its kept GLBs within triangle and point bounds counted first (`exporters.derive`).
+   A version kept in solids reaches the slicer (gated) and the critique (not) as part STLs derived
+   from its kept GLBs within triangle and point bounds counted first (`exporters.derive`); its guide,
+   motion travel and a catalog step's thumbnail read those GLBs placed (`load_placed_meshes`).
    A scene's box reads a stored mesh's JSON alone; a merge (`cadless/scene_mesh.py`) sizes itself first.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
@@ -380,23 +381,21 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    The guide's drawings move the parts by the same travels, so the two agree on
    what "apart" is and the viewport never decides on its own how far is clear. The
    usual spacing, with a count per part for pieces leaving the same way, is still
-   written beside it for a viewer that predates the measure, and alone, cut to
-   the same spread, when the meshes could not be measured. It is written
-   before the description and stands without it, because it is a measurement
-   rather than anything said about one; a version without
-   it — one never checked as an assembly, or rebuilt without the check — is
-   drawn with no player rather than one that guesses. A catalog version takes
-   its motion from its item instead: whoever baked the item wrote the same file,
-   optionally grouped into runs whose parts move at once and sub-assemblies that
-   come off whole and then apart, and an import (before writing anything) and
-   `load_manifest` refuse one the viewport could not play, by the one Python
-   statement of what it plays (`cadless/assembly_motion.py`, held to the
-   viewport's parser by a shared case file). The geometry behind such a motion
-   is the author's word: the engine checks the file's shape, never re-measures
-   the parts. Written by `motion_payload`, a sub-assembly's members are spaced
-   against its own size, and the viewport takes it off whole, as far as its
-   furthest member goes, before taking it apart, so a grouped motion can spread
-   past the bound by up to a sub-assembly's own spread as it comes apart.
+   written beside it for a viewer that predates the measure, and alone, cut to the same spread,
+   when the meshes could not be measured. It is written before the description and stands without
+   it, because it is a measurement rather than anything said about one; a version without it — one
+   never checked as an assembly, or rebuilt without the check — is drawn with no player rather
+   than one that guesses. A catalog version takes its motion from its item instead: whoever baked
+   the item wrote the same file, optionally grouped into runs whose parts move at once and
+   sub-assemblies that come off whole and then apart, and an import (before writing anything) and
+   `load_manifest` refuse one the viewport could not play, by the one Python statement of what it
+   plays (`cadless/assembly_motion.py`, held to the viewport's parser by a shared case file). The
+   geometry behind such a motion is the author's word: the engine checks the file's shape over the
+   step's parts (one a `placements` entry where the step keeps solids), never re-measures them.
+   Written by `motion_payload`, a sub-assembly's members are spaced against its own size, and the
+   viewport takes it off whole, as far as its furthest member goes, before taking it apart, so a
+   grouped motion can spread past the bound by up to a sub-assembly's own spread as it comes
+   apart.
 
 Catalog rebuilds enter at the validation/execution boundary without an LLM. The
 catalog authoring runs in a private pipeline; runtime containers mount

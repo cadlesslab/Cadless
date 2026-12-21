@@ -127,8 +127,9 @@ class FakeRebuild:
     Writes one file of each part kind, as a one-solid build names them, holding
     a digest of the code it was handed, so a test can tell the rebuild's files
     from the package's, or, given ``files``, exactly those. ``parts`` are the
-    names the build gives its parts. ``codes`` records every step it was asked
-    to build.
+    names the build gives its parts, and ``placed``, given, where each places
+    which solid, one ``{solid, location}`` a part. ``codes`` records every step
+    it was asked to build.
     """
 
     def __init__(
@@ -138,8 +139,10 @@ class FakeRebuild:
         bbox=(10.0, 10.0, 10.0),
         files: Mapping[str, bytes] | None = None,
         parts: list[str] | None = None,
+        placed: list[dict] | None = None,
     ) -> None:
         self.codes: list[str] = []
+        self.placed = placed
         self.volume = volume
         self.bbox = bbox
         self.files = files
@@ -156,6 +159,8 @@ class FakeRebuild:
         for name, blob in files.items():
             (Path(export_dir) / name).write_bytes(blob)
         parts = [{"index": i, "name": name} for i, name in enumerate(self.parts or ())]
+        for part, placing in zip(parts, self.placed or (), strict=False):
+            part.update(placing)
         res = ExecResult(
             ok=True,
             volume=self.volume,

@@ -157,6 +157,24 @@ def test_a_rebuild_that_left_no_mesh_to_draw_imports_without_a_thumbnail(tmp_pat
     assert not list(result.item_dir.rglob("*.png"))
 
 
+def test_a_step_the_rebuild_kept_in_solids_is_imported_with_its_placements(tmp_path):
+    at = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    moved = [*at[:3], 20.0, *at[4:]]
+    rebuild = FakeRebuild(
+        files={"solid_0.glb": b"g", "solid_0.step": b"s", "assembly.glb": b"a"},
+        parts=["left", "right"],
+        placed=[{"solid": 0, "location": at}, {"solid": 0, "location": moved}],
+    )
+
+    result = import_package(read_cls(carried()), origin="a file", rebuild=rebuild)
+
+    (step,) = load_manifest(result.item_dir).steps
+    assert sorted(step.artifacts) == ["assembly_glb", "solid_glb", "solid_step"]
+    assert [(p.solid, p.location[3]) for p in step.placements] == [(0, 0.0), (0, 20.0)]
+    assert step.parts == ["left", "right"]
+    assert step.drawn_parts() == range(2)
+
+
 def test_a_package_naming_a_file_where_a_rebuild_writes_still_imports(tmp_path):
     """The rebuild writes each step under ``artifacts/step-<n>/``, and a package
     names its files anything it likes under ``artifacts/``."""

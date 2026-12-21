@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 
 from cadless import exporters
+from cadless.artifact_kinds import SOLID_KINDS, solid_file
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.domains import get_domain
 from cadless.catalog.importer import discard_item_dir, imported_item_dir
@@ -118,11 +119,23 @@ def _copy_artifact(store: AnyStore, version_id: int, src: Path, filename: str) -
     return str(Path(directory) / filename)
 
 
-def _part_record(names: list[str] | None) -> list[dict] | None:
-    """A step's part names as the store keeps a build's parts, or ``None``."""
+def _part_record(step: CatalogStep) -> list[dict] | None:
+    """A step's parts as the store keeps a build's, or ``None`` where it names none.
+
+    A step kept in solids keeps where each part places which solid too, as a
+    build's parts do, which is what its kept solids are drawn and printed by;
+    one that names no parts is called ``part<i>`` as a build calls a part its
+    code left unnamed, since the placements cannot be kept without the parts.
+    """
+    names = step.parts
+    if names is None and step.placements is not None:
+        names = [f"part{i}" for i in range(len(step.placements))]
     if names is None:
         return None
-    return [{"index": i, "name": name, "path": [], "color": None} for i, name in enumerate(names)]
+    parts = [{"index": i, "name": name, "path": [], "color": None} for i, name in enumerate(names)]
+    for part, placing in zip(parts, step.placements or (), strict=False):
+        part.update(solid=placing.solid, location=list(placing.location))
+    return parts
 
 
 def _read_step_code(item: Path, step: CatalogStep) -> str:
@@ -142,11 +155,14 @@ def _copy_step_kind(
     filed one lower than they are. Each path is checked as its own file is
     opened, not all of them before the first copy. A file of which a build has
     one -- the whole assembly, or its motion -- takes the name the build gives
-    it, as a part file does.
+    it, as a part file does, and so does a kept solid's.
     """
     copied: list[str] = []
     for i, key in enumerate(keys):
-        name = _WHOLE_BUILD_NAMES.get(kind) or f"{exporters.part_name(i, len(keys))}.{kind}"
+        if kind in SOLID_KINDS:
+            name = solid_file(kind, i)
+        else:
+            name = _WHOLE_BUILD_NAMES.get(kind) or f"{exporters.part_name(i, len(keys))}.{kind}"
         dst = _copy_artifact(store, version_id, step_artifact_path(item, step, key), name)
         if dst is None:
             if copied:
@@ -335,7 +351,7 @@ async def load_house(
                 bbox=bbox,
                 parameters=extract_params(code),
                 parent_version_id=parent,
-                parts=_part_record(step.parts),
+                parts=_part_record(step),
                 # Its files were made at its domain's scale, which an edit of a
                 # copy of it is built at again.
                 export_scale=_mm_per_unit(manifest),

@@ -337,6 +337,62 @@ def test_only_files_under_a_manifest_s_names_are_kept_each_under_its_key(tmp_pat
     assert not (tmp_path / "step-1" / "guide_0.png").exists()
 
 
+_AT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+_KEPT = ("solid_0.glb", "solid_1.glb", "solid_0.step", "solid_1.step", "assembly.glb")
+
+
+def _placed_parts(*solids: int) -> list[dict]:
+    return [
+        {"index": n, "name": f"p{n}", "solid": solid, "location": [*_AT[:3], 5.0 * n, *_AT[4:]]}
+        for n, solid in enumerate(solids)
+    ]
+
+
+def test_a_step_kept_in_solids_keeps_each_solid_s_files_and_where_its_parts_place_them(
+    tmp_path,
+):
+    measured = ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0), parts=_placed_parts(0, 1, 1))
+
+    (step,) = rebuild_steps(
+        [BOX],
+        tmp_path,
+        scale=1.0,
+        settings=_settings(),
+        rebuild=_Builder(writes=_KEPT, results=[measured]),
+    )
+
+    assert {key: path.name for key, path in step.files.items()} == {
+        "solid_glb": "solid_0.glb",
+        "solid_glb:1": "solid_1.glb",
+        "solid_step": "solid_0.step",
+        "solid_step:1": "solid_1.step",
+        "assembly_glb": "assembly.glb",
+    }
+    assert [placing["solid"] for placing in step.placements] == [0, 1, 1]
+    assert step.placements[2]["location"][3] == 10.0
+
+
+def test_a_step_that_keeps_no_solids_says_nothing_of_placements(tmp_path):
+    (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
+
+    assert step.placements is None
+
+
+def test_a_step_that_kept_solids_and_did_not_place_them_is_refused(tmp_path):
+    measured = ExecResult(
+        ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0), parts=[{"index": 0, "name": "a"}]
+    )
+
+    with pytest.raises(RebuildRefused, match="did not say where"):
+        rebuild_steps(
+            [BOX],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=_Builder(writes=_KEPT, results=[measured]),
+        )
+
+
 def test_volume_box_and_part_names_are_the_rebuild_s(tmp_path):
     measured = ExecResult(
         ok=True,

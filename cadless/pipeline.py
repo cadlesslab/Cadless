@@ -732,6 +732,7 @@ class Pipeline:
                         if res.assembly is not None
                         else None
                     ),
+                    parts=res.parts,
                 )
                 self._record(attempts, on_progress, Attempt(n, code, "execute", None))
                 return GenerationResult(
@@ -968,6 +969,7 @@ class Pipeline:
         *,
         asked=True,
         names=None,
+        parts=None,
     ):
         """How the accepted parts go together, or ``None`` where there is no assembly.
 
@@ -985,10 +987,11 @@ class Pipeline:
             n,
             writer=self._guide_writer if asked else None,
             names=names,
+            parts=parts,
         )
 
     @staticmethod
-    def _write_motion(export_dir, order, releases) -> None:
+    def _write_motion(export_dir, order, releases, parts=None) -> None:
         """Write the order and headings the viewport plays beside the exports.
 
         Nowhere to write to is an ordinary answer, as it is for the frames. A
@@ -1022,7 +1025,7 @@ class Pipeline:
         try:
             from cadless.assembly_guide import MOTION_FILE, motion_payload  # noqa: PLC0415
 
-            meshes = _exported_meshes(Path(export_dir))
+            meshes = _exported_meshes(Path(export_dir), parts)
             text = json.dumps(motion_payload(order, releases, meshes), allow_nan=False)
             _write_beside_the_exports(export_dir, {MOTION_FILE: text.encode("utf-8")})
         except Exception as exc:  # noqa: BLE001 — the motion, never the build
@@ -1030,7 +1033,7 @@ class Pipeline:
             _clear_assembly_motion(export_dir)
 
     @staticmethod
-    def _draw_guide(export_dir, order, releases) -> int:
+    def _draw_guide(export_dir, order, releases, parts=None) -> int:
         """Write the guide's frames beside the exports; how many were drawn.
 
         Zero is an ordinary answer, and never an error: a turn with no export
@@ -1052,7 +1055,7 @@ class Pipeline:
             # A count that disagrees with the order draws nothing, which
             # ``guide_frames`` already treats as an ordinary answer, and parts
             # past the bound the reader holds draw nothing either.
-            meshes = _read_meshes(directory, "assembly guide: drawing none")
+            meshes = _read_meshes(directory, "assembly guide: drawing none", parts)
             if meshes is None:
                 _clear_guide_frames(export_dir)
                 return 0
@@ -1228,9 +1231,12 @@ def _write_guide(
     writer=None,
     names=None,
     describe: bool = True,
+    parts=None,
 ):
     """How the accepted parts go together, or ``None`` where there is no assembly.
 
+    ``parts`` is the build's part list, which says, for a build kept in solids,
+    where each part places which solid: its meshes are then read from those.
     The parts are called what their build named them. ``writer`` names the parts
     its build left unnamed with a model; without one they are numbered, and the
     sentences are the engine's either way. ``describe=False`` stops after the
@@ -1262,7 +1268,7 @@ def _write_guide(
     if len(order) < 2:
         return None
 
-    Pipeline._write_motion(export_dir, order, verdict.get("releases") or [])
+    Pipeline._write_motion(export_dir, order, verdict.get("releases") or [], parts)
     if not describe:
         return None
     try:
@@ -1275,7 +1281,7 @@ def _write_guide(
             if writer
             else plain_guide(order, joints, names=names)
         )
-        frames = Pipeline._draw_guide(export_dir, order, verdict.get("releases") or [])
+        frames = Pipeline._draw_guide(export_dir, order, verdict.get("releases") or [], parts)
         _emit_stage(on_progress, "guide", "ok", n)
         return {**written.as_payload(), "frames": frames}
     except Exception as exc:  # noqa: BLE001 — a description, never the build
@@ -1391,6 +1397,7 @@ def rebuild(
         1,
         names=names,
         describe=describe,
+        parts=res.parts,
     )
     return Rebuild(res, True, None, verdict, guide)
 
@@ -1523,29 +1530,58 @@ MESHES_MOST_BYTES = binary_stl.length_of(200_000)
 MOTION_MOST_PARTS = MEASURED_PARTS_MOST
 
 
-def _read_meshes(directory: Path, past: str) -> list | None:
-    """The exported parts as triangle arrays, held to the bound above.
+#: The most triangles a build kept in solids is read to, over every placement:
+#: as many as :data:`MESHES_MOST_BYTES` holds of part files, so a build kept in
+#: solids is held to what the same build's part files were.
+MESHES_MOST_TRIANGLES = 200_000
 
-    ``None`` past it, before any part is read: more part files than
-    :data:`MESHES_MOST_PARTS`, or more bytes between them than
+
+def _read_meshes(directory: Path, past: str, parts: list[dict] | None = None) -> list | None:
+    """The exported parts as triangle arrays, in part order, held to the bounds above.
+
+    A build kept in solids -- ``parts`` say which solid each places and where,
+    and its kept meshes are in ``directory`` -- is read from those meshes, each
+    once, every part placed where the build placed it: the meshes it keeps,
+    rather than part files it no longer writes. Any other build is read from its
+    part files.
+
+    ``None`` past a bound, before any part is read: more parts than
+    :data:`MESHES_MOST_PARTS`, more bytes between the files than
     :data:`MESHES_MOST_BYTES`, read as
-    :func:`~cadless.catalog.thumbnail.load_meshes` holds them. That is logged
-    on one line, opening with ``past``: a bound held is an expected answer, not
-    a failure. A part that cannot be read raises.
+    :func:`~cadless.catalog.thumbnail.load_meshes` holds them, or, kept in
+    solids, more than :data:`MESHES_MOST_TRIANGLES` over every placement. That
+    is logged on one line, opening with ``past``: a bound held is an expected
+    answer, not a failure. A part that cannot be read raises.
     """
-    from cadless.catalog.thumbnail import MeshesTooLarge, load_meshes  # noqa: PLC0415
+    from cadless.catalog.thumbnail import (  # noqa: PLC0415
+        DrawingTooLarge,
+        MeshesTooLarge,
+        load_meshes,
+        load_placed_meshes,
+    )
 
-    parts = exported_parts(directory, "stl")
+    placed = placements(parts)
+    solids = solid_files(directory, "solid_glb") if placed is not None else []
     try:
-        if len(parts) > MESHES_MOST_PARTS:
-            raise MeshesTooLarge(f"{len(parts)} part files, past {MESHES_MOST_PARTS}")
-        return load_meshes(parts, most_bytes=MESHES_MOST_BYTES)
-    except MeshesTooLarge as exc:
+        if solids:
+            if len(placed) > MESHES_MOST_PARTS:
+                raise MeshesTooLarge(f"{len(placed)} parts, past {MESHES_MOST_PARTS}")
+            return load_placed_meshes(
+                solids,
+                placed,
+                most_bytes=MESHES_MOST_BYTES,
+                most_drawn=MESHES_MOST_TRIANGLES,
+            )
+        files = exported_parts(directory, "stl")
+        if len(files) > MESHES_MOST_PARTS:
+            raise MeshesTooLarge(f"{len(files)} part files, past {MESHES_MOST_PARTS}")
+        return load_meshes(files, most_bytes=MESHES_MOST_BYTES)
+    except (MeshesTooLarge, DrawingTooLarge) as exc:
         logger.warning("%s: %s", past, exc)
         return None
 
 
-def _exported_meshes(directory: Path) -> list | None:
+def _exported_meshes(directory: Path, parts: list[dict] | None = None) -> list | None:
     """The exported parts as triangle arrays, or ``None`` where one cannot be read.
 
     Through the shared reader, for the reason the guide's drawing gives: a
@@ -1555,7 +1591,7 @@ def _exported_meshes(directory: Path) -> list | None:
     would clear everything but that part.
     """
     try:
-        return _read_meshes(directory, "assembly motion: writing no travel")
+        return _read_meshes(directory, "assembly motion: writing no travel", parts)
     except Exception as exc:  # noqa: BLE001 — the travel, never the motion
         logger.warning("assembly motion: parts not read, writing no travel: %s", exc)
         return None

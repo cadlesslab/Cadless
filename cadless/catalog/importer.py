@@ -39,6 +39,7 @@ from cadless.catalog.manifest import (
     CatalogManifest,
     CatalogStep,
     StepGeometry,
+    StepPlacement,
     check_motions,
     discover_houses,
     load_manifest,
@@ -1227,10 +1228,12 @@ def _rebuild(
 def _as_rebuilt(
     manifest: CatalogManifest, rebuilt: list[RebuiltStep], staging: Path
 ) -> CatalogManifest:
-    """The manifest with each step's files, size and part names the rebuild's.
+    """The manifest with each step's files, size, part names and placements the rebuild's.
 
     The part names too: the package's are its author's labels, and the rebuild
-    reads the names the code gives its parts, which are what the files are.
+    reads the names the code gives its parts, which are what the files are. So
+    the placements: a step the rebuild kept in solids says where its parts place
+    them as the rebuild placed them, and one it did not says nothing of solids.
     """
     steps = [
         step.model_copy(
@@ -1240,6 +1243,11 @@ def _as_rebuilt(
                 },
                 "geometry": StepGeometry(volume=built.volume, bbox=built.bbox),
                 "parts": built.parts,
+                "placements": (
+                    None
+                    if built.placements is None
+                    else [StepPlacement(**placing) for placing in built.placements]
+                ),
             }
         )
         for step, built in zip(manifest.steps, rebuilt, strict=True)

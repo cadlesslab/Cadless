@@ -15,9 +15,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_KINDS
 from cadless.assembly_motion import MAX_MOTION_BYTES, MOTION_KIND, read_motion
-from cadless.assembly_tree import MAX_PARTS, NAME_MAX, readable
+from cadless.assembly_tree import MAX_PARTS, NAME_MAX, placed_at, readable
 from cadless.catalog.domains import find_domain
 from cadless.catalog.item import SCHEMA_VERSION, ItemV2, SolidBody, item_from_document
 from cadless.catalog.pack import (
@@ -87,6 +87,25 @@ class StepGeometry(BaseModel):
         )
 
 
+class StepPlacement(BaseModel):
+    """Where one part of a step kept in solids places which of its solids.
+
+    ``solid`` numbers the step's kept solids as its parts first place them;
+    ``location`` is twelve numbers, the three rows of a turn and a move, in
+    millimetres in the build's frame, as a build reports a part's.
+    """
+
+    solid: int = Field(ge=0)
+    location: list[float]
+
+    @field_validator("location")
+    @classmethod
+    def _a_place_a_build_puts_a_part(cls, location: list[float]) -> list[float]:
+        if not placed_at(location):
+            raise ValueError("a location is twelve finite numbers, a turn and a move within reach")
+        return location
+
+
 class StepTranscript(BaseModel):
     """A realistic chat turn for one step (re-authoring).
 
@@ -123,6 +142,11 @@ class CatalogStep(BaseModel):
     # ``None`` on a step baked before parts had names, which loads as it always
     # did.
     parts: list[str] | None = None
+    # A step kept in solids: one entry per part, in part order, saying which of
+    # the step's kept solids (``solid_glb``, ``solid_step``) the part places and
+    # where. ``None`` on a step whose parts are files of their own, each in the
+    # world frame.
+    placements: list[StepPlacement] | None = None
 
     @field_validator("artifacts")
     @classmethod
@@ -170,6 +194,57 @@ class CatalogStep(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _places_the_solids_it_keeps(self) -> CatalogStep:
+        """Refuse kept solids nothing places, or placements of solids not kept.
+
+        A step kept in solids keeps one file of each kind it keeps per distinct
+        solid, so its kinds hold equal counts; its parts are its placements, each
+        naming a solid by the number the parts first place it under, so the
+        numbers rise one at a time and never past what is kept. Kept solids with
+        no placements could only be drawn at a guess, and placements with no
+        solids draw nothing, so either alone is refused. Part files beside them
+        are held to one per placement, as each part format is to one per part.
+        """
+        kept = {
+            kind: len(keys) for kind, keys in self.artifact_parts().items() if kind in SOLID_KINDS
+        }
+        if len(set(kept.values())) > 1:
+            held = ", ".join(f"{kind} {count}" for kind, count in sorted(kept.items()))
+            raise ValueError(
+                f"the step's kept solids are held in unequal numbers ({held}): "
+                "each kind holds one file per solid"
+            )
+        if not kept and self.placements is None:
+            return self
+        if not kept or self.placements is None:
+            raise ValueError(
+                "a step keeps solids and says where its parts place them, or does neither"
+            )
+        solids = max(kept.values())
+        if not self.placements or len(self.placements) > MAX_PARTS:
+            raise ValueError(
+                f"a step kept in solids places from 1 to {MAX_PARTS} parts, "
+                f"not {len(self.placements)}"
+            )
+        placed = 0
+        for part, placement in enumerate(self.placements):
+            if placement.solid > placed or placement.solid >= solids:
+                raise ValueError(
+                    f"part {part} places solid {placement.solid}: solids are numbered as the "
+                    f"parts first place them, and the step keeps {solids}"
+                )
+            placed += placement.solid == placed
+        if placed != solids:
+            raise ValueError(f"the step keeps {solids} solids, and its parts place {placed}")
+        files = self._part_files()
+        if files and max(files.values()) != len(self.placements):
+            raise ValueError(
+                f"the step places {len(self.placements)} parts, but its part files hold "
+                f"{max(files.values())}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _names_its_parts(self) -> CatalogStep:
         """Refuse names that are not one per part, each a name a reader can read.
 
@@ -188,8 +263,9 @@ class CatalogStep(BaseModel):
                     "or holds a control, line separator, bidi embedding, override or isolate, "
                     "tag or lone surrogate"
                 )
-        # Every part format holds the same count, refused above otherwise.
-        held = max(self._part_files().values(), default=0)
+        # Every part format holds the same count, refused above otherwise, and
+        # a step kept in solids holds one part a placement.
+        held = self.part_count()
         if held > MAX_PARTS:
             raise ValueError(
                 f"the step's files hold {held} parts, more than the {MAX_PARTS} "
@@ -200,6 +276,13 @@ class CatalogStep(BaseModel):
                 f"`parts` gives {len(self.parts)} names, but the step's files hold {held} parts"
             )
         return self
+
+    def part_count(self) -> int:
+        """How many parts the step holds: one a placement where it is kept in solids,
+        else one a file of each part format."""
+        if self.placements is not None:
+            return len(self.placements)
+        return max(self._part_files().values(), default=0)
 
     def _part_files(self) -> dict[str, int]:
         """How many files each part format holds."""
@@ -216,13 +299,17 @@ class CatalogStep(BaseModel):
         return {kind: [key for _, key in sorted(numbered)] for kind, numbered in parts.items()}
 
     def drawn_parts(self) -> range:
-        """The ordinals the viewport draws this step's parts under: one per glb
-        file, where there are two or more, and none for a step of one, which is
-        drawn whole with nothing to move.
+        """The ordinals the viewport draws this step's parts under: one per part,
+        where there are two or more, and none for a step of one, which is drawn
+        whole with nothing to move. A step kept in solids is drawn a part per
+        placement, each its solid's mesh placed; any other a part per glb file.
 
         What the step's motion names its parts by, and so what it is read against.
         """
-        count = len(self.artifact_parts().get(_DRAWN_KIND, []))
+        if self.placements is not None:
+            count = len(self.placements)
+        else:
+            count = len(self.artifact_parts().get(_DRAWN_KIND, []))
         return range(count if count >= MIN_DRAWN_PARTS else 0)
 
 

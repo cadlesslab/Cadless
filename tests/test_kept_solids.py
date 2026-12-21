@@ -565,3 +565,109 @@ def test_a_thumbnail_of_a_glb_past_its_triangles_is_refused_as_too_large_to_draw
     with pytest.raises(thumbnail.DrawingTooLarge):
         thumbnail.load_mesh(tmp_path / "one.glb", most_drawn=0)
     assert thumbnail.load_mesh(tmp_path / "one.glb", most_drawn=1).shape == (1, 3, 3)
+
+
+# --- (c) the readers that draw or measure a build kept in solids ------------------
+
+
+def _kept_alone(out: Path, into: Path) -> Path:
+    """The build's kept solids, copied to ``into`` with none of its part files."""
+    into.mkdir(parents=True, exist_ok=True)
+    for path in exporters.solid_files(out, "solid_glb"):
+        (into / path.name).write_bytes(path.read_bytes())
+    return into
+
+
+def test_each_part_placed_from_the_kept_solids_is_its_part_file(pegged):
+    out, parts = pegged
+    placed = [(part["solid"], part["location"]) for part in parts]
+
+    meshes = thumbnail.load_placed_meshes(exporters.solid_files(out, "solid_glb"), placed)
+
+    assert len(meshes) == 3
+    for part, mesh in enumerate(meshes):
+        np.testing.assert_allclose(_sorted(mesh), _stl(out / f"model_p{part}.stl"), atol=2e-3)
+
+
+def test_placements_past_the_triangles_drawn_are_refused_before_any_is_copied(pegged):
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    placed = [(part["solid"], part["location"]) for part in parts]
+    # The peg's triangles fit once; placed twice with the base they do not.
+    one_each = sum(len(thumbnail.load_mesh(path)) for path in solids)
+
+    with pytest.raises(thumbnail.DrawingTooLarge):
+        thumbnail.load_placed_meshes(solids, placed, most_drawn=one_each)
+    with pytest.raises(thumbnail.DrawingTooLarge):
+        thumbnail.load_placed_meshes(solids, placed * 22)
+
+
+def test_the_guide_and_the_motion_read_a_build_kept_in_solids_with_no_part_files(pegged, tmp_path):
+    from cadless.pipeline import _read_meshes
+
+    out, parts = pegged
+    alone = _kept_alone(out, tmp_path / "alone")
+
+    meshes = _read_meshes(alone, "unused", parts)
+
+    assert meshes is not None and len(meshes) == 3
+    for part, mesh in enumerate(meshes):
+        np.testing.assert_allclose(_sorted(mesh), _stl(out / f"model_p{part}.stl"), atol=2e-3)
+
+
+def test_the_motion_of_a_build_kept_in_solids_carries_its_travel(pegged, tmp_path):
+    from cadless.assembly_guide import MOTION_FILE
+    from cadless.pipeline import Pipeline
+
+    out, parts = pegged
+    alone = _kept_alone(out, tmp_path / "alone")
+
+    Pipeline._write_motion(alone, [0, 1, 2], [[], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], parts)
+
+    motion = json.loads((alone / MOTION_FILE).read_text())
+    assert motion["travel"][0] == 0.0 and min(motion["travel"][1:]) > 0.0
+
+
+def test_an_item_whose_final_step_is_kept_in_solids_is_drawn_whole(pegged, tmp_path):
+    from cadless.catalog.manifest import CatalogManifest
+
+    out, parts = pegged
+    item = tmp_path / "item"
+    _kept_alone(out, item / "artifacts")
+    step = {
+        "index": 1,
+        "instruction": "s",
+        "code": "steps/01.py",
+        "artifacts": {"solid_glb": "artifacts/solid_0.glb", "solid_glb:1": "artifacts/solid_1.glb"},
+        "placements": [{"solid": p["solid"], "location": p["location"]} for p in parts],
+    }
+    manifest = CatalogManifest.model_validate({"id": "h", "name": "H", "steps": [step]})
+    drawn: list[np.ndarray] = []
+    original = thumbnail.RENDERERS[:]
+    thumbnail.RENDERERS[:] = [lambda tris, path, size, **_: drawn.append(tris)] + original
+    try:
+        assert thumbnail.render_item_thumbnail(item, manifest) == "artifacts/thumbnail.png"
+    finally:
+        thumbnail.RENDERERS[:] = original
+
+    whole = np.concatenate([thumbnail.load_mesh(out / f"model_p{n}.stl") for n in range(3)])
+    np.testing.assert_allclose(_sorted(drawn[0]), _sorted(whole), atol=2e-3)
+
+
+def test_an_item_kept_in_solids_with_a_solid_missing_has_no_picture(pegged, tmp_path):
+    from cadless.catalog.manifest import CatalogManifest
+
+    out, parts = pegged
+    item = tmp_path / "item"
+    _kept_alone(out, item / "artifacts")
+    (item / "artifacts" / "solid_1.glb").unlink()
+    step = {
+        "index": 1,
+        "instruction": "s",
+        "code": "steps/01.py",
+        "artifacts": {"solid_glb": "artifacts/solid_0.glb", "solid_glb:1": "artifacts/solid_1.glb"},
+        "placements": [{"solid": p["solid"], "location": p["location"]} for p in parts],
+    }
+    manifest = CatalogManifest.model_validate({"id": "h", "name": "H", "steps": [step]})
+
+    assert thumbnail.render_item_thumbnail(item, manifest) is None

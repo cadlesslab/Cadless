@@ -1070,6 +1070,65 @@ def test_a_new_item_keeps_its_part_names_on_the_version(tmp_path):
     assert [p["name"] for p in version.parts] == ["base", "lid"]
 
 
+_AT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _write_kept_item(catalog_dir: Path, house_id: str, *, named: bool = True) -> Path:
+    """One step kept in solids: a body and two wheels placing one solid."""
+    house = catalog_dir / house_id
+    (house / "steps").mkdir(parents=True, exist_ok=True)
+    (house / "steps" / "01.py").write_text("result = 1\n")
+    art = house / "artifacts" / "01"
+    art.mkdir(parents=True, exist_ok=True)
+    artifacts = {}
+    for n in range(2):
+        (art / f"kept{n}.glb").write_bytes(b"glTF" + bytes([n]))
+        (art / f"kept{n}.step").write_text(f"ISO-10303-21; {n}")
+        artifacts["solid_glb" if n == 0 else f"solid_glb:{n}"] = f"artifacts/01/kept{n}.glb"
+        artifacts["solid_step" if n == 0 else f"solid_step:{n}"] = f"artifacts/01/kept{n}.step"
+    placements = [
+        {"solid": 0, "location": _AT},
+        {"solid": 1, "location": [*_AT[:3], -5.0, *_AT[4:]]},
+        {"solid": 1, "location": [*_AT[:3], 5.0, *_AT[4:]]},
+    ]
+    step = {
+        "index": 1,
+        "instruction": "build it",
+        "code": "steps/01.py",
+        "artifacts": artifacts,
+        "placements": placements,
+    }
+    if named:
+        step["parts"] = ["body", "left", "right"]
+    (house / "manifest.json").write_text(
+        json.dumps({"id": house_id, "name": house_id, "steps": [step]})
+    )
+    return house
+
+
+def test_an_item_kept_in_solids_files_each_solid_under_the_name_a_build_gives_it(tmp_path):
+    _, rows = _loaded(tmp_path, _write_kept_item(tmp_path / "cat", "kept"))
+    kept = sorted((a.kind, a.part, Path(a.path).name) for a in rows)
+    assert kept == [
+        ("solid_glb", 0, "solid_0.glb"),
+        ("solid_glb", 1, "solid_1.glb"),
+        ("solid_step", 0, "solid_0.step"),
+        ("solid_step", 1, "solid_1.step"),
+    ]
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
+def test_an_item_kept_in_solids_keeps_where_each_part_places_which_solid(tmp_path, named):
+    version, _ = _loaded(tmp_path, _write_kept_item(tmp_path / "cat", "kept", named=named))
+    assert [(p["solid"], p["location"][3]) for p in version.parts] == [
+        (0, 0.0),
+        (1, -5.0),
+        (1, 5.0),
+    ]
+    names = ["body", "left", "right"] if named else ["part0", "part1", "part2"]
+    assert [p["name"] for p in version.parts] == names
+
+
 def test_a_legacy_item_records_no_part_names(tmp_path):
     version, _ = _loaded(tmp_path, _write_assembly_item(tmp_path / "cat", "old", new=False))
     assert version.parts is None
