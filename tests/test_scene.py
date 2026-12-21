@@ -151,7 +151,7 @@ def solids(tmp_path, monkeypatch):
     return made
 
 
-def _kept(store, solids, tmp_path, owner, name="car", export_scale=None):
+def _kept(store, solids, tmp_path, owner, name="car", export_scale=None, unverified_copy=False):
     """A version of ``owner``'s built as the car, its tree kept; the version."""
 
     async def go():
@@ -164,6 +164,7 @@ def _kept(store, solids, tmp_path, owner, name="car", export_scale=None):
             parts=_CAR_PARTS,
             owner=owner,
             export_scale=export_scale,
+            unverified_copy=unverified_copy,
         )
         sources = []
         for n, data in enumerate(_SOLIDS):
@@ -1029,9 +1030,50 @@ def test_an_item_file_key_the_reader_cannot_see_is_not_served(store, solids, tmp
 def test_an_item_file_of_a_kind_its_entry_does_not_serve_is_not_found(
     store, solids, tmp_path, path
 ):
-    # An entry holds its meshes: no STEP is kept with a measured solid.
+    # By key, a part is offered as the meshes its entry holds: its STEP is the
+    # version's, offered by its number there.
     _kept(store, solids, tmp_path, A)
     (body, _wheel), _built = _keys(solids)
 
     with TestClient(create_app(store=store)) as client:
         assert client.get(f"/items/{body}/{path}").status_code == 404
+
+
+def test_an_item_file_held_only_by_an_unverified_copy_is_not_served_by_key(store, solids, tmp_path):
+    _kept(store, solids, tmp_path, A, unverified_copy=True)
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        copied = client.get(f"/items/{wheel}/file/stl", headers={"x-who": A})
+        unknown = client.get(f"/items/{'0' * 64}/file/stl", headers={"x-who": A})
+
+    assert copied.status_code == 404 and copied.json() == unknown.json()
+
+
+def test_an_item_file_held_by_a_version_of_its_own_beside_a_copy_is_served_by_key(
+    store, solids, tmp_path
+):
+    _kept(store, solids, tmp_path / "copy", A, name="copied", unverified_copy=True)
+    _kept(store, solids, tmp_path, A, name="mine")
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        assert client.get(f"/items/{wheel}/file/stl", headers={"x-who": A}).status_code == 200
+
+
+async def _mark_catalog(store, version, item_id: str) -> None:
+    await store.set_catalog_item_id(version.project_id, item_id)
+
+
+def test_an_item_file_held_only_by_a_catalog_preview_is_not_served_by_key(
+    store, solids, tmp_path, monkeypatch
+):
+    from backend import catalog_state
+
+    version = _kept(store, solids, tmp_path, A)
+    asyncio.run(_mark_catalog(store, version, "old-kit"))
+    monkeypatch.setattr(catalog_state, "preview_items", lambda ids: set(ids))
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        assert client.get(f"/items/{wheel}/file/stl", headers={"x-who": A}).status_code == 404

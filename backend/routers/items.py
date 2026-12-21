@@ -1,25 +1,29 @@
 """A distinct part's files, by the key of its stored solid or by its number in a version.
 
 A kit placing one wheel four times is four parts and one solid. Each solid is
-offered once: as its STEP, or as a mesh written on request from its kept GLB,
-at the solid's own origin -- the same bytes wherever and however often the
-part is placed. Z stays up as the solid was modelled, the way a plate lays a
-part out, turned about Z alone.
+offered once, at its own origin -- the same bytes wherever and however often
+the part is placed. Z stays up as the solid was modelled, the way a plate lays
+a part out, turned about Z alone.
 
-By key, a solid is served only where a version the caller can read holds its
-node, and otherwise answered exactly as a key nothing is stored under, as a
-mesh by key is (``backend/routers/scene.py``). By number, it is a file the
-version itself keeps, behind the version's own gate.
+By key, a solid is offered as the meshes a slicer takes, written on request
+from the GLB its stored entry holds: an entry keeps no STEP. It is served only
+where a version the caller can read holds its node, and that version is
+neither an unverified copy nor an item shown only as a preview, whose own
+downloads are refused; otherwise it is answered exactly as a key nothing is
+stored under. By number, it is a file the version itself keeps, its STEP
+among them, behind the version's own gate.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, Response
 
+from backend import catalog_state
 from backend.catalog_state import preview_refusal
 from backend.deps import get_store
 from backend.routers.artifacts import SQLITE_MAX_INT, VersionId, derived_response
@@ -34,6 +38,10 @@ router = APIRouter(tags=["items"])
 #: The kinds a distinct part is offered in: its exact solid, and the meshes a
 #: slicer takes.
 PART_FILE_KINDS = ("step", "stl", "3mf")
+#: The kinds a part is offered in by key: the meshes its entry's GLB writes.
+KEY_FILE_KINDS = ("stl", "3mf")
+#: The mesh of an entry a part's files are written from by key.
+_KEY_MESH = "model.glb"
 _MEDIA = {"step": "application/step", "stl": "model/stl", "3mf": "model/3mf"}
 #: Where a solid's own file places it: no turn and no move.
 _OWN_ORIGIN = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -63,13 +71,17 @@ async def _derived(kind: str, mesh: str, name: str) -> Response:
 
 @router.get("/items/{key}/file/{kind}")
 async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_store)):
-    """The stored solid of ``key`` as a file of ``kind``: its STEP, or an STL or 3MF
-    written from its mesh. 404 alike for a key unknown and one not the caller's."""
-    if not KEY_SHAPE.match(key) or kind not in PART_FILE_KINDS:
+    """The stored solid of ``key`` as an STL or 3MF written from its mesh. 404 alike
+    for a key unknown and one the caller may not download."""
+    if not KEY_SHAPE.match(key) or kind not in KEY_FILE_KINDS:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    file = "model.step" if kind == "step" else "model.glb"
-    blob = await store.readable_blob(key, file)
-    if blob is None:
+    found = await store.downloadable_mesh(key, _KEY_MESH)
+    if found is None:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    blob, items = found
+    if None not in items and not set(items) - await asyncio.to_thread(
+        catalog_state.preview_items, items
+    ):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     # Refused by its row before a byte is read: a file past what a derive reads is
     # one no file is written from.
@@ -82,13 +94,13 @@ async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_st
     name = f"item_{key[:12]}"
 
     def write(scratch: str) -> str:
-        data = solids.read_file(key, file, blob.sha256, most)
+        data = solids.read_mesh(key, _KEY_MESH, blob.sha256, most)
         if data is None:
-            raise FileNotFoundError(f"the {file} stored under the key cannot be read")
-        path = os.path.join(scratch, os.path.basename(file))
+            raise FileNotFoundError("the mesh stored under the key cannot be read")
+        path = os.path.join(scratch, _KEY_MESH)
         with open(path, "xb") as out:
             out.write(data)
-        return path if kind == "step" else _derive(kind, path, scratch, name)
+        return _derive(kind, path, scratch, name)
 
     return await derived_response(write, kind, f"{name}.{kind}")
 

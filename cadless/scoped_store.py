@@ -214,8 +214,8 @@ class ScopedStore:
     async def readable_mesh(self, key: str, file: str) -> Blob | None:
         return await self._store.readable_mesh(key, file, owner=self._owner)
 
-    async def readable_blob(self, key: str, file: str) -> Blob | None:
-        return await self._store.readable_blob(key, file, owner=self._owner)
+    async def downloadable_mesh(self, key: str, file: str) -> tuple[Blob, list[str | None]] | None:
+        return await self._store.downloadable_mesh(key, file, owner=self._owner)
 
     async def list_candidate_versions(self, winner_version_id: int) -> list[ScriptVersion]:
         return await self._store.list_candidate_versions(winner_version_id, owner=self._owner)

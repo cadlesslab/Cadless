@@ -218,8 +218,6 @@ MERGED_BUILD_MOST_BYTES = 16 * MERGED_MOST_BYTES
 _MERGE_READ_MOST = 4 * MERGED_MOST_BYTES
 _READ_CHUNK = 1024 * 1024
 _MESH_FILES = frozenset(LEVELS)
-#: The files of an entry a reader may be handed: its meshes, and its STEP.
-_SERVED_FILES = _MESH_FILES | {"model.step"}
 
 
 @dataclass(frozen=True)
@@ -678,18 +676,6 @@ class SolidStore:
         with reader:
             return reader.read()
 
-    def read_file(self, key: str, file: str, sha256: str, cap: int | None = None) -> bytes | None:
-        """The file ``file`` of the entry under ``key`` -- a mesh or its STEP -- as
-        :meth:`read_mesh` reads a mesh: ``None`` where there is none to read, and
-        never bytes other than the ones ``sha256`` names."""
-        if file not in _SERVED_FILES:
-            raise SolidRefused(f"{file!r} is no file an entry serves")
-        reader = self._open_checked(key, file, sha256, cap)
-        if reader is None:
-            return None
-        with reader:
-            return reader.read()
-
     def open_mesh(
         self, key: str, file: str, sha256: str, cap: int | None = None
     ) -> BinaryIO | None:
@@ -701,9 +687,6 @@ class SolidStore:
         """
         if file not in _MESH_FILES:
             raise SolidRefused(f"{file!r} is no mesh of an entry")
-        return self._open_checked(key, file, sha256, cap)
-
-    def _open_checked(self, key: str, file: str, sha256: str, cap: int | None) -> BinaryIO | None:
         found = self.entry(key)
         if found is None:
             logger.warning("there is no entry under %s to read the mesh %s of", key, file)
