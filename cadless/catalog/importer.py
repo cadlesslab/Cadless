@@ -2103,9 +2103,10 @@ def _read_plain(path: Path, most: int) -> bytes:
 def _read_closure(package: ClsPackage) -> dict[str, _Checked]:
     """Every item of a format-2 package read and checked, with its document, by key.
 
-    The reader has already held the listing to the entries: each item has a
-    document, each dep is listed, there is no cycle and the root reaches every
-    item. Here each document is read as an item (:func:`item_from_document`: its
+    The reader has already held the listing to the entries: each item carrying
+    any has a document, each dep is listed, there is no cycle and the root
+    reaches every item; an item carrying none is refused here unless
+    :func:`fill_thin` filled it in. Here each document is read as an item (:func:`item_from_document`: its
     key recomputed, its units, names, params and offers checked) and then against
     the closure: filed under its own key, listed under its own id, its listed deps
     exactly the items it places, a solid's recipe file exactly its recipe and a
@@ -2139,8 +2140,17 @@ def _read_closure(package: ClsPackage) -> dict[str, _Checked]:
 
 
 def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
-    """The item filed under ``listed``, read strictly and held to the listing."""
-    raw = package.entries[listed.entry(ITEM_DOCUMENT)]
+    """The item filed under ``listed``, read strictly and held to the listing.
+
+    Refused where the package carries no document for it: a thin package's item
+    is read only once :func:`fill_thin` has filled it in.
+    """
+    raw = package.entries.get(listed.entry(ITEM_DOCUMENT))
+    if raw is None:
+        raise CatalogImportError(
+            f"this package names item {listed.key} and does not carry it, and it was not "
+            "filled in from what this machine holds or can fetch"
+        )
     if len(raw) > MOST_ITEM_DOCUMENT_BYTES:
         raise CatalogImportTooLarge(
             f"item {listed.key}'s document is {len(raw)} bytes, and an import reads at most "

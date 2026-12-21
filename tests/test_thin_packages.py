@@ -11,8 +11,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from cadless.catalog.importer import imported_catalog_root, imported_item_store
-from cadless.catalog.pack import ITEM_DOCUMENT, ITEM_RECIPE, document_bytes, pack_closure
+from cadless.catalog.cli import main
+from cadless.catalog.importer import (
+    CatalogImportError,
+    closure_as_item,
+    imported_catalog_root,
+    imported_item_store,
+)
+from cadless.catalog.ledger import Ledger
+from cadless.catalog.pack import (
+    ITEM_DOCUMENT,
+    ITEM_RECIPE,
+    document_bytes,
+    pack_closure,
+    read_cls,
+)
 from cadless.catalog.resolvers import register_item_resolver, unregister_item_resolver
 from cadless.config import settings
 from cadless.store import Store
@@ -128,3 +141,45 @@ def test_with_no_resolver_a_thin_package_is_refused_naming_the_missing_keys(clie
     detail = answer.json()["detail"]
     assert "does not carry" in detail and plate["key"] in detail
     assert _stored() == set()
+
+
+# ---- the command line ---------------------------------------------------------
+
+
+def _cli_import(tmp_path, payload: bytes, name: str) -> int:
+    path = tmp_path / f"{name}.cls"
+    path.write_bytes(payload)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    return main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+
+def test_the_cli_refuses_a_thin_package_it_cannot_fill_naming_the_key(tmp_path, capsys):
+    plate = _plate()
+    payload, _root = _thin_vise(plate)
+
+    code = _cli_import(tmp_path, payload, "vise")
+
+    out = capsys.readouterr().out
+    assert code == 1, out
+    assert "refused" in out and plate["key"] in out
+    assert _stored() == set()
+
+
+def test_the_cli_fills_a_thin_package_from_what_this_machine_holds(tmp_path, capsys):
+    plate = _plate()
+    full = _vise(plate, "first-vise")
+    assert _cli_import(tmp_path, pack_closure([full, plate], full["key"], meta=META), "a") == 0
+    register_item_resolver(_never_fetched)
+    payload, root = _thin_vise(plate)
+
+    code = _cli_import(tmp_path, payload, "vise")
+
+    assert code == 0, capsys.readouterr().out
+    assert root["key"] in _stored()
+
+
+def test_an_unfilled_thin_package_is_refused_as_not_carried_not_failed():
+    payload, _root = _thin_vise(_plate())
+
+    with pytest.raises(CatalogImportError, match="does not carry it"):
+        closure_as_item(read_cls(payload))
