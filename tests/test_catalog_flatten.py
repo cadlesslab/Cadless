@@ -1406,3 +1406,12 @@ def test_many_parts_of_one_build_count_its_params_once_towards_the_cap():
     flat = flatten_closure(sent.items, sent.root, sent.parts)
 
     assert len(flat.code.encode()) < flatten_module.MOST_CODE_BYTES
+
+
+def test_a_part_placed_by_a_number_past_a_float_is_refused_not_raised():
+    at = (0, (10**400, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0))
+    node = LeafNode(f"{1:064x}", KIT, {"w": 6.0}, None, part=0, part_at=at)
+    sent = to_closure(MembersNode(None, (Member("p0", node, (0, 0, 0, 0, 0, 0, 1)),)))
+
+    with pytest.raises(FlattenRefused, match="cannot be read"):
+        flatten_closure(sent.items, sent.root, sent.parts)

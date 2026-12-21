@@ -2051,3 +2051,11 @@ def test_a_recalled_root_is_no_longer_its_versions_root(store, solids, tmp_path)
     assert asyncio.run(solid_store.retire_solid(store, made, root))
 
     assert _read(store, version.id).root_key is None
+
+
+def test_a_part_document_placed_by_a_number_past_a_float_records_no_place():
+    from cadless.store import _part_at
+
+    doc = {"part": 1, "place": 0, "location": [10**400] + [0.0] * 11}
+
+    assert _part_at(doc) is None

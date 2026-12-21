@@ -271,16 +271,25 @@ def _parts_of(
             params = typed_params({**literal, **part.params}, types)
         except (ValueError, TypeError) as refused:
             raise ClosureRefused(f"the part {leaf.label!r} cannot be built: {refused}") from None
-        if (
-            not isinstance(part.place, int)
-            or isinstance(part.place, bool)
-            or part.place < 0
-            or len(part.location) != 12
-            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in part.location)
-        ):
+        if not _readable_place(part):
             raise ClosureRefused(f"where the part {leaf.label!r} is built cannot be read")
         found.append((ResolvedLeaf(leaf.key, leaf.label, part.recipe, params, types), part))
     return found
+
+
+def _readable_place(part: PartOf) -> bool:
+    """Whether ``part`` is placed at a place and by twelve finite numbers, an
+    integer too large for a float among them not."""
+    try:
+        return (
+            isinstance(part.place, int)
+            and not isinstance(part.place, bool)
+            and part.place >= 0
+            and len(part.location) == 12
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in part.location)
+        )
+    except OverflowError:
+        return False
 
 
 def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
