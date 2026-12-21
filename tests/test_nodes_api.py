@@ -1452,3 +1452,27 @@ def test_a_tree_changed_in_its_steps_alone_keeps_its_parents_script(store, clien
     assert asyncio.run(store.version_tree(written.id)).steps == (
         Step("Put the axle on the body", (1, 0)),
     )
+
+
+@measures
+def test_a_node_edits_script_is_written_off_the_event_loop(hosted, monkeypatch):
+    client, _store, (_pid, vid) = hosted
+    on_loop = []
+    real = node_edits.flatten_closure
+
+    def watched(items, root):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return real(items, root)
+
+    monkeypatch.setattr(node_edits, "flatten_closure", watched)
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 200, moved.text
+    assert on_loop == [False]

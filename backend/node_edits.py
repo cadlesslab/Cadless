@@ -247,7 +247,9 @@ async def write_tree(
         if parent is not None and was is not None and same_tree(made, was, steps=False):
             code, parameters, from_tree = parent.code, parent.parameters, parent.from_tree
         else:
-            code, parameters, from_tree = _script_of(parent, made, was)
+            # Off the loop: the script is gated leaf by leaf and whole, which a
+            # tree of many leaves takes seconds over.
+            code, parameters, from_tree = await asyncio.to_thread(_script_of, parent, made, was)
         try:
             written = await store.add_version(
                 project_id,
