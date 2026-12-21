@@ -47,6 +47,7 @@ from cadless.assertions import (
     evaluate_assertions,
 )
 from cadless.config import Settings, settings
+from cadless.llm.provider import ImagesUnsupported
 from cadless.pipeline import (
     UNAVAILABLE_STAGE,
     GenerationResult,
@@ -112,14 +113,20 @@ def _shown_to_match(critic, intent: str, candidate: GenerationResult) -> bool:
     draw, or a verdict that cannot be read -- is one candidate unjudged, not a
     race that failed: it is not taken for a match, the others are still judged,
     and the reason is logged so a critic that saw nothing does not read as one
-    that disagreed.
+    that disagreed. So is one whose provider fails, as the cheap judge's does;
+    but a critic that cannot see stops the race, since it would see none of them.
     """
     try:
         confirm_sighted(critic)
         with critique_subject(critique_path(candidate), candidate.parts) as subject:
             return critic.critique(intent, subject).matches
+    except ImagesUnsupported:
+        raise
     except ValueError as untaken:
         logger.warning("forge critique: a candidate's critique could not be taken: %s", untaken)
+        return False
+    except Exception:
+        logger.warning("forge critique: a candidate's critique failed", exc_info=True)
         return False
 
 
