@@ -1030,9 +1030,14 @@ def measure(argv: list[str]) -> int:
             kit = json.load(fh)
         # The scale a closure's parts are put together at, their solids being in
         # the build's units; none for solids that arrive in millimetres.
+        from cadless.catalog.domains import MOST_MM_PER_UNIT  # noqa: PLC0415 - as below
+
         export_scale = float(kit.pop("export_scale", 1.0))
-        if not math.isfinite(export_scale) or export_scale <= 0:
-            raise ValueError(f"the scale {export_scale!r} is not a finite number above zero")
+        if not math.isfinite(export_scale) or not 0 < export_scale <= MOST_MM_PER_UNIT:
+            raise ValueError(
+                f"the scale {export_scale!r} is not a number above zero and at most "
+                f"{MOST_MM_PER_UNIT:g}"
+            )
         # A stored solid is one part's: the levels describe one solid, not a build.
         if levels and len(kit["parts"]) != 1:
             _emit({"ok": False, "error": "levels are made of one part's solid, not of a build"})

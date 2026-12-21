@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 # model units are mm (glTF's mm->m divide, STL/STEP conventions), so baked
 # artifacts of non-mm domains are scaled by this factor at export time.
 MM_PER_UNIT = {"mm": 1.0, "m": 1000.0}
+#: The largest of them: no build is exported at a scale past it.
+MOST_MM_PER_UNIT = max(MM_PER_UNIT.values())
 
 # Metric sets the eval runner understands. BASE applies everywhere; MESH
 # metrics compare the generated mesh against the step's baked golden STL
