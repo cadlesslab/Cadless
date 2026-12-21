@@ -809,6 +809,11 @@ class Store:
             # stored solids. NULL on every earlier row: those versions are their
             # code and their files, and nothing of them was stored by key.
             await db.execute("ALTER TABLE script_versions ADD COLUMN root_key TEXT")
+        # Forgetting a node clears the root of any version it was: found by index,
+        # since a collection forgets many nodes in turn.
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_script_versions_root_key ON script_versions(root_key)"
+        )
         if "unverified_copy" not in cols:
             # Whether a version holds files copied from an item no rebuild
             # vouches for. NULL on every earlier row: no release before this one
@@ -3428,7 +3433,8 @@ class Store:
         unless_held: bool = False,
         unused_since: str | None = None,
     ) -> bool:
-        """Remove the rows of ``key``: the node, its files, its holders and its members.
+        """Remove the rows of ``key``: the node, its files, its holders and its members,
+        and the root ``key`` was of any version.
 
         ``then`` is awaited once the rows are removed and before that is
         committed, in the one write transaction, so where it raises nothing is
@@ -3471,6 +3477,11 @@ class Store:
                     return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
+            # A version whose root this was has no tree to read any more: it is
+            # read, re-run and edited as one that never recorded one.
+            await db.execute(
+                "UPDATE script_versions SET root_key = NULL WHERE root_key = ?", (key,)
+            )
             if then is not None:
                 await then()
             await db.commit()

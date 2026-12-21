@@ -2039,3 +2039,15 @@ def test_a_clone_of_a_version_whose_root_was_retired_has_no_root(store, solids, 
     (copied,) = asyncio.run(store.list_versions(clone.id))
     assert copied.root_key is None
     assert asyncio.run(store.node_holders(key)) == []
+
+
+def test_a_recalled_root_is_no_longer_its_versions_root(store, solids, tmp_path):
+    """A version naming a node that is gone has a tree no read can follow."""
+    made, _ = solids
+    version = _version(store, A)
+    root = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    assert root is not None
+
+    assert asyncio.run(solid_store.retire_solid(store, made, root))
+
+    assert _read(store, version.id).root_key is None
