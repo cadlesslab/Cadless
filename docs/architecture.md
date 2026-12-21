@@ -353,8 +353,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    a version's tree by path (`nacelle[2]/fan`) and changes it as a closure at its
    scale: stored leaves are read, only a touched leaf built; `split` cuts a leaf in
    two, each half its recipe with `keep=`. A lone leaf is its version's script, a
-   members tree its flattened one (bar a part of a multi-solid recipe: the parent's,
-   marked `from_tree`); chat's `CADLESS_AGENT_NODE_TOOLS` (`node_turn.py`) too.
+   members tree its flattened one (bar a multi-solid recipe's part: the parent's,
+   `from_tree`); steps are the version's, keying nothing; chat's `CADLESS_AGENT_NODE_TOOLS` too.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than
