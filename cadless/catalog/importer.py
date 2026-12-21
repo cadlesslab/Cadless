@@ -21,8 +21,11 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2017,10 +2020,21 @@ def _flush_dir(directory: Path) -> None:
 #: The most items one thin package may name and not carry: each not held is a
 #: fetch, made before anything is checked.
 MOST_FETCHED_ITEMS = 256
-#: The most seconds one package's fetching takes, all of its items together. A
-#: resolver enforces its own timeout on each call (it is asked in a worker
-#: thread, which nothing here can stop); this is the deadline across calls.
+#: The most seconds one package's fetching takes, all of its items together: a
+#: call still unanswered then is abandoned and the import refused, so it gives
+#: back its place. The call itself runs on until it returns (no thread can be
+#: stopped), which is why a resolver enforces its own network timeout.
 MOST_FETCH_SECONDS = 120.0
+#: The most resolver calls left running past a deadline before fills are
+#: refused outright: each holds a thread of :data:`_FETCHERS` until it returns.
+MOST_ABANDONED_FETCHES = 4
+#: Where resolver calls run, apart from the import's own thread so it can stop
+#: waiting: one more thread than may be abandoned, so a fill always has one.
+_FETCHERS = ThreadPoolExecutor(
+    max_workers=MOST_ABANDONED_FETCHES + 1, thread_name_prefix="item-resolver"
+)
+_abandoned = 0
+_abandoned_lock = threading.Lock()
 #: The most bytes the items fetched for one package hold together: what a
 #: package carrying them could have held itself.
 MOST_FETCHED_BYTES = MAX_UNCOMPRESSED_BYTES
@@ -2078,10 +2092,7 @@ def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
         deadline = time.monotonic() + MOST_FETCH_SECONDS
         weighed = 0
         for listed in wanted:
-            own = _fetched(resolver, listed)
-            # Checked once an answer is in, so no item is asked for past it.
-            if time.monotonic() > deadline:
-                raise CatalogImportUnavailable(_past_deadline(listed))
+            own = _fetched(resolver, listed, deadline)
             weighed += sum(map(len, own.values()))
             if weighed > MOST_FETCHED_BYTES:
                 raise CatalogImportTooLarge(
@@ -2092,6 +2103,13 @@ def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
     return package.filled(files)
 
 
+def _given_back(_done: Future) -> None:
+    """An abandoned resolver call has returned: its thread is free again."""
+    global _abandoned
+    with _abandoned_lock:
+        _abandoned -= 1
+
+
 def _past_deadline(listed: ClosureItem) -> str:
     return (
         f"fetching the items this package does not carry took longer than "
@@ -2099,21 +2117,47 @@ def _past_deadline(listed: ClosureItem) -> str:
     )
 
 
-def _fetched(resolver: Callable[[str], Mapping[str, bytes] | None], listed: ClosureItem) -> dict:
-    """The files ``resolver`` answers for ``listed``, where they are an item's layout.
+def _fetched(
+    resolver: Callable[[str], Mapping[str, bytes] | None], listed: ClosureItem, deadline: float
+) -> dict:
+    """The files ``resolver`` answers for ``listed`` by ``deadline``, where they are an
+    item's layout.
 
-    Their names, types and sizes are held here, each file to its cap; the filled
-    package is then read as one carrying them, which recomputes the key and
-    gates the recipe. A source that cannot be reached, a timeout among them, is
-    unavailable; any other failure of the resolver is this item refused, never
-    a failure of the import.
+    Asked on :data:`_FETCHERS` and waited for until ``deadline`` at most: a call
+    unanswered then is abandoned, and the fill is unavailable, so the import
+    gives back its place; while :data:`MOST_ABANDONED_FETCHES` calls are still
+    running so, nothing more is asked. Their names, types and sizes are held
+    here, each file to its cap; the filled package is then read as one carrying
+    them, which recomputes the key and gates the recipe. A source that cannot be
+    reached, a timeout among them, is unavailable; any other failure of the
+    resolver is this item refused, never a failure of the import.
     """
+    global _abandoned
+    with _abandoned_lock:
+        if _abandoned >= MOST_ABANDONED_FETCHES:
+            raise CatalogImportUnavailable(
+                "items cannot be fetched now: the source has left earlier requests unanswered"
+            )
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise CatalogImportUnavailable(_past_deadline(listed))
+    asked = _FETCHERS.submit(resolver, listed.key)
     try:
-        answered = resolver(listed.key)
+        answered = asked.result(timeout=left)
+    except FuturesTimeout as exc:
+        # One class for both: the wait running out, and the resolver's own
+        # timeout, which has returned where the wait has not.
+        if not asked.done():
+            with _abandoned_lock:
+                _abandoned += 1
+            asked.add_done_callback(_given_back)
+            raise CatalogImportUnavailable(_past_deadline(listed)) from None
+        raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
     except OSError as exc:  # TimeoutError and ConnectionError among them
         raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
     except Exception as exc:
-        logger.warning("the item resolver failed on %s", listed.key, exc_info=True)
+        # Its kind alone: what a resolver says may carry what its source holds.
+        logger.warning("the item resolver failed on %s: %s", listed.key, type(exc).__name__)
         raise CatalogImportError(
             f"item {listed.key} could not be fetched: the source failed"
         ) from exc

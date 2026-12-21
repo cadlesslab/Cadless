@@ -325,13 +325,15 @@ is written. Three things are yours to keep:
   reads the installation's shared item store, or another principal's imports,
   hands one person's items to anyone who names their keys. Answer from a public
   catalog, or from nowhere.
-- **Enforce your own network timeout.** Your resolver runs in a worker thread,
-  which nothing can stop once it is waiting. The importer gives all of one
-  package's fetches a shared deadline, checked between calls, and weighs each
-  answer as it arrives, but a call that never returns holds its thread.
+- **Enforce your own network timeout.** Your resolver runs on a small pool of
+  its own. All of one package's fetches share a deadline: a call still waiting
+  then is abandoned and the import refused, so it gives back its admission
+  place, but the call runs on, holding a thread, until it returns. While a few
+  such calls are still running, every import naming an item to fetch is
+  refused as unavailable, so a source that hangs stops thin imports for all.
 - **Failure is a refusal.** An `OSError` (a timeout among them) is answered as
-  the source being out of reach; any other exception refuses the item, and its
-  text reaches the log, not the caller.
+  the source being out of reach; any other exception refuses the item, and
+  only its kind reaches the log.
 
 **What you remember about a project.** `Store.record_plugin_data(project_id,
 plugin, data)` and `Store.plugin_data(project_id, plugin)` are a slot per build
