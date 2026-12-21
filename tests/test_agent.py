@@ -2754,3 +2754,15 @@ def test_a_tree_still_being_written_keeps_the_script_out_as_a_written_one_does(m
     assert placed.is_error and "still being written" in placed.content
     assert edited.is_error and "changed part by part" in edited.content
     assert pipeline.calls == []
+
+
+def test_a_build_kept_in_its_solids_is_pictured_from_its_whole_assembly_file():
+    from cadless.agent import _reparam_summary, _result_summary
+    from cadless.pipeline import GenerationResult
+
+    kept = GenerationResult(ok=True, intent="a kit", code="c", assembly_glb_path="/w/assembly.glb")
+
+    assert _result_summary(kept)["thumbnail"] == "/w/assembly.glb"
+    assert _reparam_summary({"ok": True, "assembly_glb_path": "/w/assembly.glb"})["thumbnail"] == (
+        "/w/assembly.glb"
+    )
