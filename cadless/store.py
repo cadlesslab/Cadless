@@ -3811,7 +3811,8 @@ def _lineage_root(
     copies is walked once rather than again from each of them.
     """
     known = {} if known is None else known
-    seen: list[int] = []
+    # In the order passed, to fill ``known``, and asked of at every step: a dict.
+    seen: dict[int, None] = {}
     current: int | None = project_id
     while True:
         if current in known:
@@ -3820,7 +3821,7 @@ def _lineage_root(
         if current is None or current in seen or current not in projects:
             found = _BROKEN
             break
-        seen.append(current)
+        seen[current] = None
         project = projects[current]
         if project["catalog_item_id"] is not None:
             found = project["catalog_item_id"]
