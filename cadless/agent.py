@@ -957,6 +957,7 @@ def _default_reparametrize(
         "step_path": res.step_path,
         "stl_path": res.stl_path,
         "obj_path": res.obj_path,
+        "assembly_glb_path": res.assembly_glb_path,
         "parts": res.parts,
         "toolchain": res.toolchain,
         "assembly": rb.assembly,
@@ -1040,7 +1041,9 @@ def _result_summary(result: GenerationResult) -> dict:
             "bbox": list(result.bbox) if result.bbox else None,
             "parameters": result.parameters,
         },
-        "thumbnail": result.glb_path,  # GLB render is the thumbnail artifact
+        # GLB render is the thumbnail artifact: a build kept in solids writes no
+        # part GLB, and its whole-assembly GLB is its picture.
+        "thumbnail": result.glb_path or result.assembly_glb_path,
         # For the chat layer to store with the version; kept out of the tool
         # result the model reads, as ``forge`` is.
         "parts": result.parts,
@@ -1090,7 +1093,7 @@ def _reparam_summary(out: dict) -> dict:
             "bbox": list(bbox) if bbox else None,
             "parameters": out.get("parameters"),
         },
-        "thumbnail": out.get("glb_path"),
+        "thumbnail": out.get("glb_path") or out.get("assembly_glb_path"),
         "parts": out.get("parts"),
         "toolchain": out.get("toolchain"),
         "last_stage": out.get("last_stage"),

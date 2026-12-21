@@ -142,7 +142,7 @@ def test_frames_that_cannot_be_written_cost_the_pictures_and_not_the_steps(tmp_p
 
     monkeypatch.setattr(pipeline, "write_file", flaky)
 
-    assert Pipeline._draw_guide(str(tmp_path), order, releases) == 0
+    assert Pipeline._draw_guide(str(tmp_path), order, releases, first.parts) == 0
     assert calls["n"] == 2  # one written, the next refused
     monkeypatch.undo()
     assert list(tmp_path.glob("guide_f*.png")) == []
@@ -159,7 +159,7 @@ def test_frames_are_not_written_through_a_link_left_in_their_place(tmp_path):
         frame.unlink()
     (export / "guide_f0.png").symlink_to(target)
 
-    Pipeline._draw_guide(str(export), order, releases)
+    Pipeline._draw_guide(str(export), order, releases, first.parts)
 
     assert target.read_bytes() == b"untouched"
 

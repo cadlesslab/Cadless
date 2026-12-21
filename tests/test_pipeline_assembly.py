@@ -1302,9 +1302,20 @@ def _mesh(path) -> list:
     return sorted(map(tuple, load_mesh(Path(path)).reshape(-1, 3).round(3).tolist()))
 
 
-def _part_meshes(directory) -> list:
-    """The build's own part files, in part order, as :func:`_mesh` reads them."""
-    return [_mesh(path) for path in sorted(Path(directory).glob("model_p*.stl"))]
+def _part_meshes(directory, parts) -> list:
+    """Each part of a build kept in its solids, in part order: its solid's kept mesh
+    placed where the part says, as an STL holds it and :func:`_mesh` reads one."""
+    from cadless import exporters
+
+    assert list(Path(directory).glob("model_p*")) == [], "a part file in the world frame"
+    derived = exporters.derive_each(
+        "stl",
+        exporters.solid_files(Path(directory), "solid_glb"),
+        parts,
+        str(Path(directory) / "derived"),
+        most_triangles=1_000_000,
+    )
+    return [_mesh(path) for path in derived]
 
 
 @pytest.mark.build123d
@@ -1323,7 +1334,7 @@ def test_the_reviewer_is_shown_the_whole_assembly_rather_than_one_part(tmp_path)
     ).run("a two-part bracket", export_dir=str(tmp_path), assembly=SPEC)
 
     assert result.ok, result.error
-    written = _part_meshes(tmp_path)
+    written = _part_meshes(tmp_path, result.parts)
     assert len(written) == 2
     assert critic.subjects, "the reviewer never ran"
     assert critic.subjects[0] == written, (
@@ -1348,7 +1359,8 @@ def test_a_multi_solid_build_is_reviewed_whole_with_the_option_off_too(tmp_path)
 
     assert result.ok, result.error
     assert critic.subjects, "the reviewer never ran"
-    assert len(critic.subjects[0]) == 2 and critic.subjects[0] == _part_meshes(tmp_path)
+    assert len(critic.subjects[0]) == 2
+    assert critic.subjects[0] == _part_meshes(tmp_path, result.parts)
 
 
 def test_a_build_with_nothing_to_widen_to_hands_back_the_one_file(tmp_path):

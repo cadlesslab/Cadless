@@ -51,5 +51,6 @@ def test_an_edit_exports_its_files_where_the_turn_collects_them(tmp_path):
     out = _default_reparametrize(TWO_BOXES, {"gap": 10}, export_dir=str(tmp_path))
 
     assert out["ok"] is True, out["error"]
-    assert out["glb_path"] is not None
-    assert str(tmp_path) in out["glb_path"]
+    # Two parts, kept in their solids: drawn from the whole assembly file, with no part GLB.
+    assert out["glb_path"] is None
+    assert str(tmp_path) in out["assembly_glb_path"]

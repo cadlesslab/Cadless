@@ -542,3 +542,120 @@ def test_a_row_another_build_wrote_is_read_as_numbered_parts(client, store, tmp_
 
     assert r.status_code == 200
     assert r.json()[0]["parts"] == [{"index": 0, "name": "part0", "path": [], "color": None}]
+
+
+# --- a version kept in solids keeps no part file: its whole is written on request ---
+
+
+def _triangle_glb() -> bytes:
+    """A GLB of one triangle, one by two millimetres, at its own origin."""
+    import json
+    import struct
+
+    binary = struct.pack("<9f", 0, 0, 0, 0.001, 0, 0, 0, 0.002, 0)
+    document = {
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 4}]}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(binary)}],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    text = json.dumps(document).encode()
+    text += b" " * (-len(text) % 4)
+    body = (
+        struct.pack("<I4s", len(text), b"JSON") + text + struct.pack("<I4s", 36, b"BIN\0") + binary
+    )
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body
+
+
+def _seed_kept_only(store, *, mesh: bool = True):
+    """Two parts placing one solid four millimetres apart, and nothing of either part's own."""
+    at = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    parts = [
+        {"index": 0, "name": "a", "path": [], "color": None, "solid": 0, "location": at},
+        {"index": 1, "name": "b", "path": [], "color": None, "solid": 0, "location": _MOVED},
+    ]
+
+    async def go():
+        p = await store.create_project("P")
+        v = await store.add_version(p.id, "x", "result=1", ok=True, parts=parts)
+        d = Path(store.version_artifact_dir(v.id))
+        (d / "solid_0.glb").write_bytes(_triangle_glb())
+        (d / "solid_0.step").write_text("ISO-10303-21; solid")
+        (d / "assembly.glb").write_bytes(b"glTF-whole")
+        (d / "assembly.step").write_text("ISO-10303-21; whole")
+        for kind, name in (
+            ("solid_glb", "solid_0.glb"),
+            ("solid_step", "solid_0.step"),
+            ("assembly_glb", "assembly.glb"),
+            ("assembly_step", "assembly.step"),
+        ):
+            await store.add_artifact(v.id, kind, str(d / name))
+        if not mesh:
+            (d / "solid_0.glb").unlink()
+        return v.id
+
+    return asyncio.run(go())
+
+
+def test_the_whole_of_a_version_kept_in_solids_is_written_as_an_stl_on_request(
+    client, store, monkeypatch
+):
+    import struct
+    import tempfile
+
+    made: list[str] = []
+    real = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: made.append(real(**kw)) or made[-1])
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/stl"
+    assert f"model_{vid}.stl" in r.headers["content-disposition"]
+    (count,) = struct.unpack_from("<I", r.content, 80)
+    assert count == 2
+    corners = [struct.unpack_from("<9f", r.content, 84 + 50 * n + 12) for n in range(2)]
+    assert sorted(round(c[3], 3) for c in corners) == [1.0, 5.0]
+    assert made and not any(Path(d).exists() for d in made)
+
+
+def test_the_whole_of_a_version_kept_in_solids_is_a_3mf_of_each_part(client, store):
+    import io
+    import zipfile
+
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/3mf")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/3mf"
+    model = zipfile.ZipFile(io.BytesIO(r.content)).read("3D/3dmodel.model").decode()
+    assert model.count("<object ") == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"), [("step", b"ISO-10303-21; whole"), ("glb", b"glTF-whole")]
+)
+def test_a_version_kept_in_solids_serves_its_whole_assembly_file_for_a_kind_it_has(
+    client, store, kind, body
+):
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200 and r.content == body
+
+
+def test_a_version_kept_in_solids_with_its_mesh_gone_writes_nothing(client, store):
+    vid = _seed_kept_only(store, mesh=False)
+
+    assert client.get(f"/versions/{vid}/artifacts/stl").status_code == 404
+
+
+def test_a_version_of_part_files_keeps_no_3mf_and_writes_none(client, store):
+    vid = _seed_with_whole_assembly(store)
+
+    assert client.get(f"/versions/{vid}/artifacts/3mf").status_code == 404
+

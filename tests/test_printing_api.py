@@ -2098,15 +2098,25 @@ _PEGGED = (
 )
 
 
+def _world_build(code: str, staging: Path):
+    """A build of ``code`` that writes its parts' files in the world frame: asked
+    for no glb, it cannot be kept in its solids."""
+    from cadless.worker import run_code
+
+    res = run_code(code, export_dir=str(staging), kinds=["step", "stl", "obj"])
+    assert res.ok, res.error
+    return res
+
+
 def _built(store, tmp_path, code: str, *, kept: bool) -> int:
-    """A version of ``code`` as a build files it. Kept in solids, its part files are
-    taken off the disk, so what prints can only be its solids; otherwise its parts
-    say nothing of solids, as a version built before they were kept."""
+    """A version of ``code`` as a build files it. Kept in solids, it has no part
+    file, so what prints can only be its solids; otherwise its parts say nothing
+    of solids and it keeps their files, as a version built before they were kept."""
     from backend.artifact_io import copy_and_register
     from cadless.worker import run_code
 
     staging = tmp_path / ("kept" if kept else "world")
-    res = run_code(code, export_dir=str(staging))
+    res = run_code(code, export_dir=str(staging)) if kept else _world_build(code, staging)
     assert res.ok, res.error
     parts = [
         p if kept else {k: p[k] for k in ("index", "name", "path", "color")} for p in res.parts
@@ -2118,10 +2128,6 @@ def _built(store, tmp_path, code: str, *, kept: bool) -> int:
             project.id, "x", code, ok=True, bbox=res.bbox, parts=parts
         )
         await copy_and_register(store, version.id, staging)
-        if kept:
-            for artifact in await store.list_artifacts(version.id):
-                if artifact.kind == "stl":
-                    os.remove(artifact.path)
         return version.id
 
     return asyncio.run(go())
@@ -2186,6 +2192,7 @@ def _one_part_kept(store, tmp_path) -> tuple[int, Path]:
     res = run_code(_PEGGED, export_dir=str(staging))
     assert res.ok, res.error
     part = dict(res.parts[1], index=0, solid=0)
+    _world_build(_PEGGED, tmp_path / "one-world")
 
     async def go():
         project = await store.create_project("P")
@@ -2195,7 +2202,7 @@ def _one_part_kept(store, tmp_path) -> tuple[int, Path]:
         await store.add_artifact(version.id, "solid_glb", str(staging / "solid_1.glb"))
         return version.id
 
-    return asyncio.run(go()), staging / "model_p1.stl"
+    return asyncio.run(go()), tmp_path / "one-world" / "model_p1.stl"
 
 
 @pytest.mark.build123d
@@ -2227,13 +2234,15 @@ def test_a_model_in_one_part_kept_in_solids_is_held_to_the_triangles_a_plate_tak
 
 
 def _kept_with_part_files(store, tmp_path) -> int:
-    """A version of ``_PEGGED`` kept in solids that still keeps every part file."""
+    """A version of ``_PEGGED`` kept in solids that also keeps every part file in the
+    world frame, as one built while builds wrote both did."""
     from backend.artifact_io import copy_and_register
     from cadless.worker import run_code
 
     staging = tmp_path / "both"
     res = run_code(_PEGGED, export_dir=str(staging))
     assert res.ok, res.error
+    _world_build(_PEGGED, tmp_path / "both-world")
 
     async def go():
         project = await store.create_project("P")
@@ -2241,28 +2250,34 @@ def _kept_with_part_files(store, tmp_path) -> int:
             project.id, "x", _PEGGED, ok=True, bbox=res.bbox, parts=res.parts
         )
         await copy_and_register(store, version.id, staging)
+        # Only where the build kept in solids did not write them itself.
+        if not any(a.kind == "stl" for a in await store.list_artifacts(version.id)):
+            for n in range(3):
+                path = tmp_path / "both-world" / f"model_p{n}.stl"
+                await store.add_artifact(version.id, "stl", str(path))
         return version.id
 
     return asyncio.run(go())
 
 
 @pytest.mark.build123d
-def test_solids_that_cannot_be_derived_print_from_the_part_files_still_kept(
+def test_solids_that_cannot_be_derived_are_not_printed_from_part_files_beside_them(
     client, store, tmp_path, monkeypatch
 ):
     from cadless import exporters
 
-    world = _built(store, tmp_path, _PEGGED, kept=False)
     kept = _kept_with_part_files(store, tmp_path)
 
     def refuse(*args, **kwargs):
         raise ValueError("not derived")
 
     monkeypatch.setattr(exporters, "derive_each", refuse)
+    monkeypatch.setattr(slicing, "slice_mesh", lambda *a, **k: pytest.fail("sliced"))
 
-    assert _sliced(client, kept, monkeypatch, _plate_meshes) == _sliced(
-        client, world, monkeypatch, _plate_meshes
-    )
+    response = client.post(f"/printing/versions/{kept}/slice")
+
+    assert response.json()["ok"] is False
+    assert "could not be derived from the solids" in response.json()["detail"]
 
 
 @pytest.mark.build123d
@@ -2281,31 +2296,18 @@ def test_solids_that_cannot_be_derived_with_no_part_files_say_so(
 
 
 @pytest.mark.build123d
-def test_a_model_kept_in_solids_with_a_solid_gone_prints_from_its_part_files(
+def test_a_model_kept_in_solids_with_a_solid_gone_is_not_printed_from_its_part_files(
     client, store, tmp_path, monkeypatch
 ):
-    from backend.artifact_io import copy_and_register
-    from cadless.worker import run_code
+    kept = _kept_with_part_files(store, tmp_path)
+    solids = [a for a in asyncio.run(store.list_artifacts(kept)) if a.kind == "solid_glb"]
+    os.remove(solids[1].path)
+    monkeypatch.setattr(slicing, "slice_mesh", lambda *a, **k: pytest.fail("sliced"))
 
-    staging = tmp_path / "gone"
-    res = run_code(_PEGGED, export_dir=str(staging))
-    world = _built(store, tmp_path, _PEGGED, kept=False)
+    response = client.post(f"/printing/versions/{kept}/slice")
 
-    async def go():
-        project = await store.create_project("P")
-        version = await store.add_version(
-            project.id, "x", _PEGGED, ok=True, bbox=res.bbox, parts=res.parts
-        )
-        await copy_and_register(store, version.id, staging)
-        solids = [a for a in await store.list_artifacts(version.id) if a.kind == "solid_glb"]
-        os.remove(solids[1].path)
-        return version.id
-
-    kept = asyncio.run(go())
-
-    assert _sliced(client, kept, monkeypatch, _plate_meshes) == _sliced(
-        client, world, monkeypatch, _plate_meshes
-    )
+    assert response.status_code == 404
+    assert "mesh of a solid it places is missing" in response.json()["detail"]
 
 
 @pytest.mark.build123d

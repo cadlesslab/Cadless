@@ -906,10 +906,11 @@ class Pipeline:
         )
 
     def _should_critique(self, res) -> bool:
-        # ``stl_path`` rather than ``glb_path``: it is the artifact the critic's
-        # renderer can load, so gating on any other one lets a call through to a
-        # file it cannot read.
-        return bool(self._critic and self._cfg.vlm_critique_enabled and res.stl_path)
+        # Gated on what the critic's renderer is shown, resolved as the critique
+        # resolves it: gating on any other file lets a call through to one it
+        # cannot read, or stops this rung for a build kept in solids, which
+        # writes no STL of its own.
+        return bool(self._critic and self._cfg.vlm_critique_enabled and critique_path(res))
 
     def _try_critique(self, on_progress, intent: str, res, n: int):
         """The reviewer's verdict, or ``None`` where it could not be taken.
@@ -939,7 +940,7 @@ class Pipeline:
 
             held = (DrawingTooLarge, MeshesTooLarge)
             confirm_sighted(self._critic)
-            with critique_subject(res.stl_path, res.parts) as subject:
+            with critique_subject(critique_path(res), res.parts) as subject:
                 crit = self._critic.critique(intent, subject)
             # Publishing sits inside the guard as well. It reads the verdict's
             # captures, so a critic composed outside this tree that returns
@@ -1139,6 +1140,21 @@ def confirm_sighted(critic) -> None:
         confirm()
 
 
+def critique_path(result) -> str | None:
+    """The file a build's critique is resolved from, or ``None`` where it has none to show.
+
+    A build's STL where it wrote one; for a build kept in solids, which writes
+    no file of any part, its whole-assembly GLB, beside which its kept solids
+    are, and from which :func:`critique_subject` finds them. Public because the
+    forge judge gates its critique on the same file.
+    """
+    if result.stl_path:
+        return result.stl_path
+    if placements(result.parts) is not None:
+        return result.assembly_glb_path
+    return None
+
+
 @contextlib.contextmanager
 def critique_subject(stl_path: str, parts: list[dict] | None = None) -> Iterator[str | list[str]]:
     """What the reviewer is shown for a build, the whole of it, for as long as the block runs.
@@ -1151,7 +1167,10 @@ def critique_subject(stl_path: str, parts: list[dict] | None = None) -> Iterator
     a part the renderer cannot read does: a review that did not happen, never
     one shown less than the build. Past the triangles a drawing takes, counted
     before any mesh is decoded, it raises ``MeshesTooLarge``, a bound held. Any
-    other build is shown its part files.
+    other build is shown its part files. ``stl_path`` is what
+    :func:`critique_path` resolves: for a build kept in solids, a file beside
+    its kept solids; one whose parts say where they place solids none of which
+    is beside it raises rather than being shown that file.
 
     Public because the forge judge reviews candidates through the same rung and
     must resolve them the same way. One definition rather than the same rule
@@ -1183,6 +1202,8 @@ def critique_subject(stl_path: str, parts: list[dict] | None = None) -> Iterator
 
     directory = Path(stl_path).parent
     solids = solid_files(directory, "solid_glb") if placements(parts) is not None else []
+    if not solids and not exported_parts(directory, "stl") and not stl_path.endswith(".stl"):
+        raise ValueError("the build's meshes are not beside the file it is shown from")
     if solids:
         with tempfile.TemporaryDirectory(prefix="cadless-critique-") as scratch:
             try:

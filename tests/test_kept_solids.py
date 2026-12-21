@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import zipfile
 from pathlib import Path
@@ -39,11 +40,30 @@ _PEGGED = (
 
 @pytest.fixture(scope="module")
 def pegged(tmp_path_factory):
-    """A build of three parts, two placing one solid, as its run leaves it."""
+    """A build of three parts, two placing one solid, as its run leaves it -- with, to
+    hold what is derived against, the part files in the world frame that the same
+    build writes where no kind it is asked for is kept in solids."""
     out = tmp_path_factory.mktemp("pegged")
     res = run_code(_PEGGED, export_dir=str(out))
     assert res.ok, res.error
+    assert not list(out.glob("model_p*")), "a build kept in solids writes no part file"
+    world = tmp_path_factory.mktemp("pegged-world")
+    alone = run_code(_PEGGED, export_dir=str(world), kinds=["step", "stl", "obj"])
+    assert alone.ok, alone.error
+    for written in world.glob("model_p*.stl"):
+        shutil.copyfile(written, out / written.name)
     return out, res.parts
+
+
+@pytest.fixture(scope="module")
+def one_part(tmp_path_factory):
+    """A build of one part, which keeps its files as it always has."""
+    out = tmp_path_factory.mktemp("one-part")
+    res = run_code(
+        "from build123d import *\nresult = Rot(10, 0, 30) * Box(6, 4, 10)\n", export_dir=str(out)
+    )
+    assert res.ok, res.error
+    return out
 
 
 def _sorted(corners: np.ndarray) -> np.ndarray:
@@ -533,20 +553,20 @@ def test_a_critic_whose_model_cannot_see_is_asked_before_anything_is_derived(peg
     assert derived == []
 
 
-def test_a_thumbnail_reads_a_stored_glb_as_the_stl_written_beside_it(pegged):
-    out, _ = pegged
+def test_a_thumbnail_reads_a_stored_glb_as_the_stl_written_beside_it(one_part):
+    out = one_part
 
     np.testing.assert_allclose(
-        _sorted(thumbnail.load_mesh(out / "model_p2.glb")), _stl(out / "model_p2.stl"), atol=2e-3
+        _sorted(thumbnail.load_mesh(out / "model.glb")), _stl(out / "model.stl"), atol=2e-3
     )
 
 
-def test_an_item_whose_final_step_keeps_only_glb_still_gets_a_picture(pegged, tmp_path):
+def test_an_item_whose_final_step_keeps_only_glb_still_gets_a_picture(one_part, tmp_path):
     from cadless.catalog.manifest import CatalogManifest
 
-    out, _ = pegged
+    out = one_part
     (tmp_path / "artifacts").mkdir()
-    (tmp_path / "artifacts" / "model.glb").write_bytes((out / "model_p0.glb").read_bytes())
+    (tmp_path / "artifacts" / "model.glb").write_bytes((out / "model.glb").read_bytes())
     step = {
         "index": 1,
         "instruction": "s",
@@ -671,3 +691,31 @@ def test_an_item_kept_in_solids_with_a_solid_missing_has_no_picture(pegged, tmp_
     manifest = CatalogManifest.model_validate({"id": "h", "name": "H", "steps": [step]})
 
     assert thumbnail.render_item_thumbnail(item, manifest) is None
+
+
+# --- (d) a build kept in its solids is critiqued from them -------------------------
+
+
+def test_a_build_kept_in_its_solids_is_critiqued_from_beside_its_whole_assembly():
+    from cadless.pipeline import critique_path
+    from cadless.worker import ExecResult
+
+    placed = [{"index": 0, "name": "a", "solid": 0, "location": _HOME}]
+    kept = ExecResult(ok=True, parts=placed, assembly_glb_path="/run/assembly.glb")
+    files = ExecResult(ok=True, parts=placed, stl_path="/run/model.stl")
+    neither = ExecResult(ok=True, parts=[{"index": 0, "name": "a"}], assembly_glb_path="/x.glb")
+
+    assert critique_path(kept) == "/run/assembly.glb"
+    assert critique_path(files) == "/run/model.stl"
+    assert critique_path(neither) is None
+
+
+def test_a_build_kept_in_its_solids_with_none_beside_it_is_not_critiqued_from_that_file(
+    pegged, tmp_path
+):
+    _, parts = pegged
+    (tmp_path / "assembly.glb").write_bytes(b"glTF")
+
+    with pytest.raises(ValueError, match="not beside"):
+        with critique_subject(str(tmp_path / "assembly.glb"), parts):
+            pass

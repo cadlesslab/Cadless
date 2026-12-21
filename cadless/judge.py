@@ -51,6 +51,7 @@ from cadless.pipeline import (
     UNAVAILABLE_STAGE,
     GenerationResult,
     confirm_sighted,
+    critique_path,
     critique_subject,
 )
 
@@ -115,7 +116,7 @@ def _shown_to_match(critic, intent: str, candidate: GenerationResult) -> bool:
     """
     try:
         confirm_sighted(critic)
-        with critique_subject(candidate.stl_path, candidate.parts) as subject:
+        with critique_subject(critique_path(candidate), candidate.parts) as subject:
             return critic.critique(intent, subject).matches
     except ValueError as untaken:
         logger.warning("forge critique: a candidate's critique could not be taken: %s", untaken)
@@ -181,7 +182,7 @@ def select_winner(
         # models. Resolved by the pipeline's own rule rather than a second copy
         # of it, and it hands back the scalar unchanged for a candidate whose
         # parts are not on disk.
-        matched = [c for c in contenders if c.stl_path and _shown_to_match(critic, intent, c)]
+        matched = [c for c in contenders if critique_path(c) and _shown_to_match(critic, intent, c)]
         if len(matched) == 1:
             return JudgeResult(winner=matched[0], rung=Rung.VLM, ranking=contenders)
         if matched:  # narrow to the matching subset; a tie still falls through

@@ -281,26 +281,22 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    (STEP, GLB, STL, and OBJ, all four unless the caller named fewer) into a
    staging directory the API made for that build, which the API copies out once
    into its own run directory, held open by descriptor (`backend/run_dir.py`),
-   before anything reads them — one file per kind, or one per solid where the
-   build produced several. It reads the result as build123d's tree
-   (`cadless/assembly_tree.py`): parts are its solids in `solids()` order, which
-   numbers the part files, each named from its leaf's label or `part<i>`.
-   A build of several parts writes each part with its placement baked into its
-   geometry. Its parts are grouped by the solid each places — one shape placed
-   again, the same way round, by a location that only moves and turns it is one
-   solid — and each distinct solid is meshed once, as a copy in the units the
-   files are written in: a part's GLB, STL and OBJ are all written from that
-   mesh, and its STEP from the part as the tree baked it. Each part's GLB draws
-   the part where it sits: the glTF writer turns Z up to Y up inside a shape's
-   own placement, so a one-part build's placement goes under a holder that takes
-   the turn. A build of several parts also gets its whole as one GLB and one
-   STEP, from the same parts, naming each part and labelled group. A solid
-   several parts place is in each of them once: those parts' nodes in the GLB
-   read one mesh's data, each under its own placement, name and colour, and the
-   STEP places one product once per part. A build of several parts, its solids alone, also
-   keeps each distinct solid once at its own origin (`solid_<n>.glb`, `.step`); each part names
-   it in `solid` and `location` (a mirrored or unplaced part's is its world shape, at identity);
-   a version without them reads its world-frame part files. The API persists metadata — the part
+   before anything reads them. It reads the result as build123d's tree
+   (`cadless/assembly_tree.py`): parts are its solids in `solids()` order, each named from its
+   leaf's label or `part<i>`. A build of one part writes one file per kind, its placement baked
+   in: the glTF writer turns Z up to Y up inside a shape's own placement, so its placement goes
+   under a holder that takes the turn. A build of several parts groups its parts by the solid each
+   places — one shape placed again, the same way round, by a location that only moves and turns it
+   is one solid — and meshes each distinct solid once, in the units the files are written in. It
+   gets its whole as one GLB and one STEP, naming each part and labelled group, in which a solid
+   several parts place is one mesh's data (one product in the STEP) under each part's placement,
+   name and colour. Where it is its solids alone and a GLB was asked, it is kept in its solids:
+   each distinct solid once at its own origin (`solid_<n>.glb`, `.step`), held to the run's caps
+   as any file, each part naming it in `solid` and `location` (a mirrored or unplaced part's is
+   its world shape, at identity), and no file of any part in the world frame; stl, obj and 3mf of
+   it are derived on request (`exporters.derive`). Any other build of several parts writes a file
+   per part per kind, its placement baked in, numbered by part. A version without placements reads
+   its world-frame part files. The API persists metadata
    names with the version, checked and bounded where they are stored, and
    returned only where they number the files the version holds — and serves the
    artifacts, copying a build's files only from the route's own staging
@@ -309,16 +305,15 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    part by its place among the file's mesh-carrying nodes, depth first; where it has none,
    or the file will not load, does not hold the parts the version numbers, or names them
    otherwise, from each part's kept solid placed by its location, else from the part files.
-   A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
-   a node relative to its parent; meshes by key, served only where a readable version holds
-   the key, and a members node's merged coarse mesh (an entry holding no files). A version
-   with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
-   A thumbnail, a guide's drawings and the motion an assembly is played from are
-   made *about* a build, and the whole-assembly files are one per build: all are
-   served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST
-   stay out of the exporter registry (`EXPORTERS`, `cadless/exporters.py`), whose
-   per-part naming they do not meet — a kind added there is written and never
-   found. A mirror test holds those declarations against each other.
+   A stored tree is also a scene (`cadless/scene.py`): each item once, each placement a node
+   relative to its parent; meshes by key, served only where a readable version holds the key, and
+   a members node's merged coarse mesh (an entry holding no files). A version with no motion whose
+   scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
+   A thumbnail, a guide's drawings and the motion an assembly is played from are made *about* a
+   build, and the whole-assembly files are one per build: all are served by media type alone
+   (`_MEDIA`, `backend/routers/artifacts.py`) and MUST stay out of the exporter registry
+   (`EXPORTERS`, `cadless/exporters.py`), whose per-part naming they do not meet — a kind added
+   there is written and never found. A mirror test holds those declarations against each other.
 6. An execution failure can return to the provider as a repair prompt, and so
    can a post-build check that ran on a program which executed perfectly well:
    the render critique, the geometry assertions, and — on any build of several
