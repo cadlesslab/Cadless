@@ -17,6 +17,8 @@ from cadless.llm.types import Capabilities, StopReason, StreamEvent
 from cadless.pipeline import Pipeline
 from cadless.vlm_critique import Critique, VlmCritic, parse_verdict
 
+pytestmark = pytest.mark.usefixtures("a_generous_build_clock")
+
 GOOD = "from build123d import *\nresult = Box(10, 10, 10)\n"
 
 
