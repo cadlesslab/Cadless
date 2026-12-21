@@ -431,7 +431,8 @@ catalog content read-only.
   cm, m, in, ft) or as bare figures, read as millimetres; a size written in
   another language's unit words backs no side, which holds the build to less
   and never refuses it.
-- The API and the worker share only the staging volume
+- The API and the worker share only the staging volume, and in the compose
+  stack the socket volume the API reaches the worker through
   ([ADR-0011](./adr/0011-item-store-trust.md) rule 1). `run_code` gives each
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build

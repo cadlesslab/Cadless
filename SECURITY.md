@@ -117,8 +117,8 @@ everything a build starts before the worker answers (ADR-0011 rule 1). That need
 unset, staging sits under the data directory, and a worker that still mounts the
 data directory keeps reaching all of it. The API warns at startup when a worker
 is configured and the staging directory is not. Running
-builds in process, with `CADLESS_WORKER_URL` empty, keeps a build to no
-directory: its child runs beside the database and the saved keys, which is for
+builds in process, with `CADLESS_WORKER_URL` empty, does not confine a build to
+any directory: its child runs beside the database and the saved keys, which is for
 local development only. On Linux it still stops what a build starts, unless the
 build ends or lowers the limits of the process holding it, has a service manager
 start one for it, or starts them faster, or more of them, than it can stop. The compose worker is also on no network at all: the API
