@@ -12,6 +12,7 @@ from backend import artifact_io, node_edits
 from backend.app import create_app
 from backend.run_dir import made_run
 from cadless import closure, reaper, worker
+from cadless.catalog.flatten import FlattenRefused
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.config import settings
 from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
@@ -19,6 +20,7 @@ from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.node_tree import LeafNode, Member, MembersNode, leaf_places, rekeyed, to_closure
 from cadless.params import extract_params
 from cadless.scoped_store import ScopedStore
+from cadless.script_runtime import run_script
 from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import Store
 from tests.glb_bounds import glb_parts
@@ -425,49 +427,62 @@ def test_a_lone_leaf_reparametrized_writes_its_script_so_a_re_run_keeps_the_chan
     assert rerun.json()["version"]["bbox"][0] == pytest.approx(9.0)
 
 
+def _glb_extent_x(store, version_id) -> float:
+    """How far the version's GLB pieces reach along X, in the millimetres their files are in."""
+    pieces = [a for a in asyncio.run(store.list_artifacts(version_id)) if a.kind == "glb"]
+    xs = [point[0] for glb in pieces for part in glb_parts(glb.path) for point in part["points"]]
+    return max(xs) - min(xs)
+
+
 @measures
-def test_a_version_built_at_another_scale_is_not_changed_by_node_edits_nor_rerun_from_its_tree(
-    store, client
+@pytest.mark.parametrize("scale", [1000.0])
+def test_a_version_built_at_another_scale_is_node_edited_and_stays_at_its_scale(
+    store, client, scale
 ):
-    _pid, vid = asyncio.run(_planted(store, _tree(), export_scale=25.4))
-    counts = _counts(store)
+    _pid, vid = asyncio.run(_planted(store, _tree(), export_scale=scale))
 
     moved = client.patch(
-        f"/versions/{vid}/nodes/axle", json={"at": [1, 0, 0, 0, 0, 0, 1]}, headers=A
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
     )
-    rerun = client.post(f"/versions/{vid}/rerun", headers=A)
 
-    assert (moved.status_code, rerun.status_code) == (409, 409)
-    assert "not built in millimetres" in moved.json()["detail"]
-    assert "several pieces" in rerun.json()["detail"]
-    assert _counts(store) == counts
+    assert moved.status_code == 200, moved.text
+    written = asyncio.run(store.get_version(moved.json()["version"]["id"]))
+    assert written.export_scale == scale
+    # The body (x from -1 to 1) and the axle moved to x = 20 (its hub, x from
+    # 19.5 to 20.5): 21.5 of the script's units, written in millimetres.
+    assert _glb_extent_x(store, written.id) == pytest.approx(21.5 * scale, rel=1e-3)
+    # Measured in the script's units, as a build is.
+    assert written.bbox[0] == pytest.approx(21.5, rel=1e-3)
 
 
 # ---- a version a node edit wrote ----------------------------------------------
 
 
 @measures
-def test_a_version_a_node_edit_wrote_is_changed_only_through_its_tree(hosted, monkeypatch):
+def test_a_node_edit_of_a_members_tree_writes_a_script_that_builds_the_edited_tree(
+    hosted, monkeypatch
+):
     client, store, (_pid, vid) = hosted
     moved = client.patch(
-        f"/versions/{vid}/nodes/axle", json={"at": [3, 0, 0, 0, 0, 0, 1]}, headers=A
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
     )
     assert moved.status_code == 200, moved.text
-    written = moved.json()["version"]
-    assert written["from_tree"] is True
-    built = _counting_builds(monkeypatch)
+    written = asyncio.run(store.get_version(moved.json()["version"]["id"]))
 
+    assert written.from_tree is False
+    assert written.parameters == extract_params(written.code)
+    built = run_script(written.code, "<flattened>")["result"]
+    box = built.bounding_box()
+    # The body (x from -1 to 1) and the axle moved to x = 20: its hub reaches 20.5.
+    assert (box.min.X, box.max.X) == (pytest.approx(-1.0), pytest.approx(20.5))
+    assert len(built.solids()) == 3
+    # So a whole-script edit is no longer refused on it.
     panel = client.post(
-        f"/versions/{written['id']}/reparametrize", json={"params": {"w": 1.0}}, headers=A
+        f"/versions/{written.id}/reparametrize",
+        json={"params": {next(iter(written.parameters)): 2.5}},
+        headers=A,
     )
-    rerun = client.post(f"/versions/{written['id']}/rerun", headers=A)
-
-    assert panel.status_code == 409 and "part by part" in panel.json()["detail"]
-    assert rerun.status_code == 200, rerun.text
-    again = rerun.json()["version"]["id"]
-    assert again != written["id"] and built == []
-    root = client.get(f"/versions/{again}/nodes", headers=A).json()["root_key"]
-    assert root == moved.json()["root_key"]
+    assert panel.status_code != 409, panel.text
 
 
 def test_a_chat_edit_of_a_version_a_node_edit_wrote_builds_nothing(tmp_path, monkeypatch):
@@ -647,9 +662,21 @@ def _one_member():
     return MembersNode(None, (Member("body", LeafNode(None, BOX, {"w": 2.0})),))
 
 
+@pytest.fixture
+def unflattened(monkeypatch):
+    """Every tree a node edit writes is one no one script holds, as a tree placing one
+    solid of a recipe that builds several is: its version keeps its parent's script,
+    marked ``from_tree``."""
+
+    def refused(items, root):
+        raise FlattenRefused("a member is one solid of a recipe that builds several")
+
+    monkeypatch.setattr(node_edits, "flatten_closure", refused)
+
+
 @measures
 def test_a_version_a_node_edit_wrote_in_one_piece_is_rerun_from_its_tree_not_its_script(
-    store, client
+    store, client, unflattened
 ):
     _pid, vid = asyncio.run(_planted(store, _one_member(), code=BOX))
     moved = client.patch(
@@ -692,7 +719,7 @@ def test_a_version_a_node_edit_wrote_that_keeps_no_tree_is_not_rerun_from_its_sc
 
 @measures
 def test_a_branch_of_a_version_a_node_edit_wrote_is_changed_and_rerun_through_its_tree(
-    store, client
+    store, client, unflattened
 ):
     _pid, vid = asyncio.run(_planted(store, _one_member(), code=BOX))
     moved = client.patch(

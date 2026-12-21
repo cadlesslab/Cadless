@@ -341,8 +341,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    or refuse; a re-run too, but a marked version of item code at its item's. A
    version in several pieces, or one that rebuilds into them (shown only after a
    rebuild, which runs into staging), is not re-run from its code: no one file
-   matches its pieces. One built in mm that records its tree (a root key), or any
-   `from_tree` one, is rebuilt from that tree into a new version. A parameter
+   matches its pieces. One at a known scale that records its tree (a root key),
+   or any `from_tree` one, is rebuilt from it into a new version. A parameter
    change, from the chat or the parameter panel, is a new version rather than a
    re-run: rebuilt once with no model and judged as a build's last attempt is —
    held to every check when the turn asked for an assembly or the model was
@@ -350,11 +350,11 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    refused when its parts fail or cannot be checked; any other is kept with the
    verdict on it — and its findings go back to where the edit was made.
    The nodes router (`backend/routers/nodes.py`, via `backend/node_edits.py`) reads
-   a version's tree by path (`nacelle[2]/fan`) and changes it as a closure in mm:
-   stored leaves are read, only a touched leaf is built; `split` cuts a leaf into two
-   members, each its recipe keeping one half (`keep=`). A lone leaf is its version's
-   script; a members tree keeps its parent's, marked `from_tree`; none at another
-   scale yet. Chat's node tools (`CADLESS_AGENT_NODE_TOOLS`, `node_turn.py`) write here.
+   a version's tree by path (`nacelle[2]/fan`) and changes it as a closure at its
+   scale: stored leaves are read, only a touched leaf built; `split` cuts a leaf in
+   two, each half its recipe with `keep=`. A lone leaf is its version's script, a
+   members tree its flattened one (bar a part of a multi-solid recipe: the parent's,
+   marked `from_tree`); chat's `CADLESS_AGENT_NODE_TOOLS` (`node_turn.py`) too.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

@@ -2792,12 +2792,14 @@ class Store:
         *,
         solids: SolidStore,
         export_dir: str,
+        scale: float = 1.0,
         owner: Owner = UNSCOPED,
     ) -> ExecResult:
         """Build the closure ``root`` heads in ``items`` into ``export_dir``, as a change to ``version_id``.
 
         As :func:`cadless.closure.build_closure` builds it, each leaf the store
-        holds read rather than built, and each it builds stored. Scoped as a
+        holds read rather than built, and each it builds stored; its files
+        exported at ``scale``, the version's build scale. Scoped as a
         write: a request may build only as a change to a version its owner may
         write, which is asked before anything is keyed, read or built.
 
@@ -2809,7 +2811,9 @@ class Store:
         from cadless.closure import build_closure  # noqa: PLC0415
 
         await self._writable_version(version_id, owner)
-        return await build_closure(items, root, store=self, solids=solids, export_dir=export_dir)
+        return await build_closure(
+            items, root, store=self, solids=solids, export_dir=export_dir, scale=scale
+        )
 
     async def build_project_tree(
         self,

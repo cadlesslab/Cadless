@@ -490,11 +490,11 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         # pieces read rather than run, into a new version: its pieces' files
         # come from the tree, so none is matched against what is recorded. One
         # a node edit wrote is rebuilt from it always, as its script does not
-        # hold the edit; any other only where it is built in millimetres, as its
-        # stored solids are, which the rebuild refuses otherwise.
+        # hold the edit; any other only where the scale it is built at can be
+        # told, which the rebuild writes its files at and refuses otherwise.
         project = await store.get_project(version.project_id)
         if version.from_tree or (
-            project is not None and await built_scale(store, project, version) == 1.0
+            project is not None and await built_scale(store, project, version) is not None
         ):
             with node_edits.answered():
                 changed = await node_edits.rerun(store, version_id)

@@ -85,6 +85,7 @@ from cadless.closure import (
     Leaf,
     Members,
     ResolvedLeaf,
+    Stored,
     composed,
     resolve,
     turn_rows,
@@ -185,6 +186,37 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
         leaves=tuple(leaves),
         parts=ordinals,
         motion=_motion(items, root, resolved.parts),
+    )
+
+
+def flatten_closure(items: Mapping[str, Leaf | Members | Stored], root: str) -> Flattened:
+    """The closure ``root`` heads in ``items``, a tree of members already resolved
+    to leaves and placements, as one script, with no motion.
+
+    For a version's tree of nodes, whose closure is built from the tree rather
+    than from items, so there is no item to read a release or a step from.
+    Refused as :func:`flatten` refuses, and for a leaf held by its key alone (a
+    :class:`~cadless.closure.Stored` leaf, one solid of a recipe that builds
+    several): no recipe builds it alone, so no script can hold it.
+    """
+    if any(isinstance(item, Stored) for item in items.values()):
+        raise FlattenRefused(
+            "a member is one solid of a recipe that builds several, which no script builds alone"
+        )
+    if isinstance(items.get(root), Leaf):
+        raise FlattenRefused("a tree that is one leaf is its own recipe, not a flattened script")
+    try:
+        _bounded(_least_size(items.values()))  # type: ignore[arg-type]
+        resolved = resolve(items, root, _identity())
+    except ClosureRefused as refused:
+        raise FlattenRefused(str(refused)) from None
+    leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
+    prefix = _prefix({leaf.recipe for leaf in leaves})
+    _bounded(_written_size(leaves, resolved.parts, prefix))
+    code = _Script(leaves, prefix).write(resolved.parts)
+    _gated(code, "the script written")
+    return Flattened(
+        code=code, params=_literal(leaves), leaves=tuple(leaves), parts=ordinals, motion=None
     )
 
 

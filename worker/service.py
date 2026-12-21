@@ -488,6 +488,8 @@ class ItemsRequest(BaseModel):
     name: Annotated[str, Field(max_length=NAME_MAX)] = ""
     solids: Annotated[list[ItemSolid], Field(min_length=1, max_length=MAX_PARTS)]
     parts: Annotated[list[MeasuredPart], Field(min_length=1, max_length=MAX_PARTS)]
+    # Authoring units -> mm, applied where the parts are put together.
+    export_scale: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
     export_dir: str | None = None
     timeout: float | None = None
     check: Any = None
@@ -539,6 +541,7 @@ def items(req: ItemsRequest, request: Request) -> dict:
                 "name": req.name,
                 "solids": [solid.model_dump() for solid in req.solids],
                 "parts": [part.model_dump() for part in req.parts],
+                "export_scale": req.export_scale,
             },
             export_dir=export_dir,
             check=req.check,

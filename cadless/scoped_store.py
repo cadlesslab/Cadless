@@ -303,9 +303,16 @@ class ScopedStore:
         *,
         solids: SolidStore,
         export_dir: str,
+        scale: float = 1.0,
     ) -> ExecResult:
         return await self._store.build_version_tree(
-            version_id, items, root, solids=solids, export_dir=export_dir, owner=self._owner
+            version_id,
+            items,
+            root,
+            solids=solids,
+            export_dir=export_dir,
+            scale=scale,
+            owner=self._owner,
         )
 
     async def build_project_tree(

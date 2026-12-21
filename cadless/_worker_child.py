@@ -1028,6 +1028,11 @@ def measure(argv: list[str]) -> int:
     try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
             kit = json.load(fh)
+        # The scale a closure's parts are put together at, their solids being in
+        # the build's units; none for solids that arrive in millimetres.
+        export_scale = float(kit.pop("export_scale", 1.0))
+        if not math.isfinite(export_scale) or export_scale <= 0:
+            raise ValueError(f"the scale {export_scale!r} is not a finite number above zero")
         # A stored solid is one part's: the levels describe one solid, not a build.
         if levels and len(kit["parts"]) != 1:
             _emit({"ok": False, "error": "levels are made of one part's solid, not of a build"})
@@ -1050,7 +1055,7 @@ def measure(argv: list[str]) -> int:
         result,
         code="",
         export_dir=export_dir,
-        export_scale=1.0,
+        export_scale=export_scale,
         measure_scale=scale,
         check_assembly=True,
         request=request,
