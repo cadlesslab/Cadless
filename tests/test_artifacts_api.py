@@ -692,3 +692,109 @@ def test_a_solid_or_kind_a_version_does_not_keep_is_not_found(client, store, pat
     vid = _seed_kept_only(store)
 
     assert client.get(f"/versions/{vid}/solids/{path}").status_code == 404
+
+
+# --- a derived file leaves nothing behind, however its request ends -----------------
+
+
+@pytest.fixture
+def derived_dirs(tmp_path, monkeypatch):
+    """Where a derived file is written: a directory of this test's own, read after."""
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return lambda: sorted(p.name for p in scratch.iterdir())
+
+
+@pytest.mark.parametrize("ranged", ["bytes=999999999-", "bytes=x-y", "bytes=0-9"])
+def test_a_derived_file_asked_for_by_range_is_served_whole_and_leaves_nothing(
+    client, store, derived_dirs, ranged
+):
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/stl", headers={"Range": ranged})
+
+    assert r.status_code == 200 and len(r.content) == 84 + 50 * 2
+    assert derived_dirs() == []
+
+
+def test_a_derived_file_whose_writing_fails_unforeseen_leaves_nothing(
+    store, derived_dirs, monkeypatch
+):
+    from cadless import exporters
+
+    def broken(*args, **kwargs):
+        scratch = args[4]
+        Path(scratch, "partial.stl").write_bytes(b"x" * 1000)
+        raise RuntimeError("unforeseen")
+
+    monkeypatch.setattr(exporters, "derive", broken)
+
+    with TestClient(create_app(store=store), raise_server_exceptions=False) as c:
+        vid = _seed_kept_only(store)
+        assert c.get(f"/versions/{vid}/artifacts/stl").status_code == 500
+    assert derived_dirs() == []
+
+
+def test_a_derived_file_whose_request_is_cancelled_leaves_nothing(store, derived_dirs):
+    import threading
+
+    from backend.routers import artifacts
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow(scratch):
+        started.set()
+        release.wait(10)
+        Path(scratch, "late.stl").write_bytes(b"x")
+        return str(Path(scratch, "late.stl"))
+
+    async def go():
+        task = asyncio.ensure_future(artifacts.derived_response(slow, "stl", "m.stl"))
+        await asyncio.to_thread(started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        # The thread still writing finishes, then clears what it wrote.
+        for _ in range(200):
+            if not derived_dirs():
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(go())
+    assert derived_dirs() == []
+
+
+def test_no_more_than_two_derived_files_are_written_at_once(store):
+    import threading
+
+    from backend.routers import artifacts
+
+    lock, running, most = threading.Lock(), [0], [0]
+
+    def counted(scratch):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        threading.Event().wait(0.2)
+        with lock:
+            running[0] -= 1
+        Path(scratch, "m.stl").write_bytes(b"x")
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        await asyncio.gather(
+            *(artifacts.derived_response(counted, "stl", "m.stl") for _ in range(6))
+        )
+
+    asyncio.run(go())
+    assert most[0] == 2
+
+
+@pytest.mark.parametrize("vid", ["0", str(2**63), "99999999999999999999999"])
+def test_a_version_id_out_of_range_is_refused_not_failed(client, vid):
+    assert client.get(f"/versions/{vid}/artifacts/stl").status_code == 422
+    assert client.get(f"/versions/{vid}/solids/0/file/stl").status_code == 422

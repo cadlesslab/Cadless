@@ -14,21 +14,18 @@ version itself keeps, behind the version's own gate.
 
 from __future__ import annotations
 
-import asyncio
 import os
-import shutil
-import tempfile
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import FileResponse, Response
 
 from backend.catalog_state import preview_refusal
 from backend.deps import get_store
-from backend.routers.artifacts import SQLITE_MAX_INT, derived_response
+from backend.routers.artifacts import SQLITE_MAX_INT, VersionId, derived_response
 from cadless import exporters, print_plate
 from cadless.catalog.pack import KEY_SHAPE
+from cadless.config import settings
 from cadless.scoped_store import ScopedStore
 from cadless.solid_store import SolidStore
 
@@ -43,20 +40,24 @@ _OWN_ORIGIN = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 _NOT_FOUND = "item file not found"
 
 
-def _derived(kind: str, mesh: str, name: str) -> FileResponse:
-    """``kind`` written from the one solid's GLB at ``mesh``, at its own origin."""
-    return derived_response(
-        lambda scratch: exporters.derive(
-            kind,
-            None,
-            [mesh],
-            [{"name": name, "solid": 0, "location": _OWN_ORIGIN}],
-            scratch,
-            name,
-            most_triangles=print_plate.MOST_TRIANGLES,
-        ),
+def _derive(kind: str, mesh: str, scratch: str, name: str) -> str:
+    """``kind`` written into ``scratch`` from the one solid's GLB at ``mesh``, at its
+    own origin; the path written."""
+    return exporters.derive(
         kind,
-        f"{name}.{kind}",
+        None,
+        [mesh],
+        [{"name": name, "solid": 0, "location": _OWN_ORIGIN}],
+        scratch,
+        name,
+        most_triangles=print_plate.MOST_TRIANGLES,
+    )
+
+
+async def _derived(kind: str, mesh: str, name: str) -> Response:
+    """``kind`` written on request from the one solid's GLB at ``mesh``."""
+    return await derived_response(
+        lambda scratch: _derive(kind, mesh, scratch, name), kind, f"{name}.{kind}"
     )
 
 
@@ -70,34 +71,31 @@ async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_st
     blob = await store.readable_blob(key, file)
     if blob is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    # Refused by its row before a byte is read: a file past what a derive reads is
+    # one no file is written from.
+    most = settings.worker_file_max_bytes
+    if blob.bytes > most:
+        raise HTTPException(
+            status_code=409, detail=f"This part's file is past the {most} bytes one is served from."
+        )
     solids = SolidStore.for_settings()
-    data = await asyncio.to_thread(solids.read_file, key, file, blob.sha256)
-    if data is None:
-        raise HTTPException(status_code=404, detail=_NOT_FOUND)
     name = f"item_{key[:12]}"
-    scratch = tempfile.mkdtemp(prefix="cadless-item-")
-    path = os.path.join(scratch, os.path.basename(file))
-    try:
+
+    def write(scratch: str) -> str:
+        data = solids.read_file(key, file, blob.sha256, most)
+        if data is None:
+            raise FileNotFoundError(f"the {file} stored under the key cannot be read")
+        path = os.path.join(scratch, os.path.basename(file))
         with open(path, "xb") as out:
             out.write(data)
-        if kind == "step":
-            return FileResponse(
-                path,
-                media_type=_MEDIA[kind],
-                filename=f"{name}.step",
-                background=BackgroundTask(shutil.rmtree, scratch, ignore_errors=True),
-            )
-        response = await asyncio.to_thread(_derived, kind, path, name)
-    except BaseException:
-        shutil.rmtree(scratch, ignore_errors=True)
-        raise
-    shutil.rmtree(scratch, ignore_errors=True)
-    return response
+        return path if kind == "step" else _derive(kind, path, scratch, name)
+
+    return await derived_response(write, kind, f"{name}.{kind}")
 
 
 @router.get("/versions/{version_id}/solids/{solid}/file/{kind}")
 async def get_solid_file(
-    version_id: int,
+    version_id: VersionId,
     kind: str,
     solid: int = PathParam(ge=0, lt=SQLITE_MAX_INT),
     store: ScopedStore = Depends(get_store),
@@ -117,4 +115,4 @@ async def get_solid_file(
     name = f"model_{version_id}_solid{solid}"
     if kind == "step":
         return FileResponse(held.path, media_type=_MEDIA[kind], filename=f"{name}.step")
-    return await asyncio.to_thread(_derived, kind, held.path, name)
+    return await _derived(kind, held.path, name)

@@ -8,14 +8,17 @@ asked, and otherwise written on request from its kept meshes, never kept.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import shutil
 import tempfile
+import weakref
+from collections.abc import Callable
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import FileResponse, Response
 
 from backend.catalog_state import preview_refusal
 from backend.deps import get_store
@@ -61,6 +64,9 @@ _INLINE = {"glb", "thumbnail", "guide", "assembly", "assembly_glb", "solid_glb"}
 #: The largest value SQLite stores as an integer. Anything above it raises out of
 #: the driver at bind time rather than answering, so it is refused at the edge.
 SQLITE_MAX_INT = 2**63
+#: A version's id as a path names it: an id SQLite can hold, so one past it is a
+#: 422 rather than an overflow inside a query.
+VersionId = Annotated[int, PathParam(ge=1, lt=SQLITE_MAX_INT)]
 
 
 def _serve(path: str, kind: str, filename: str) -> FileResponse:
@@ -110,18 +116,65 @@ def kept_meshes(parts: list | None, artifacts: list[Artifact]) -> list[str] | No
     return [meshes[solid] for solid in wanted]
 
 
-def derived_response(write, kind: str, filename: str) -> FileResponse:
-    """Serve what ``write(scratch)`` writes of ``kind`` into a directory made for it,
-    removed once the response is sent: a derived file is never kept.
+#: How many files are written on request at once, across every route that writes
+#: one: each holds up to a plate's meshes in memory and a thread while it runs.
+MOST_DERIVING = 2
+#: The places to write, one set per event loop: an asyncio semaphore belongs to
+#: the loop it first waits on, and the app's loop is not the only one that runs
+#: these routes.
+_DERIVING: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.BoundedSemaphore] = (
+    weakref.WeakKeyDictionary()
+)
 
-    A 409 where the meshes hold more than a plate takes, or would copy more
-    points than that allows, counted before any is decoded, or cannot be read.
+
+def _places() -> asyncio.BoundedSemaphore:
+    return _DERIVING.setdefault(asyncio.get_running_loop(), asyncio.BoundedSemaphore(MOST_DERIVING))
+
+
+def _written(write: Callable[[str], str]) -> bytes:
+    """What ``write`` writes into a directory made for it, read whole; the directory
+    is gone once this returns, however it returns.
+
+    Made, written, read and removed in one thread, so nothing outlives the call:
+    not a request cancelled while it runs, which leaves this to finish on its
+    own, nor a response that is never sent. Read whole rather than streamed from
+    the directory, which would have to outlive the call: what is read is bounded
+    by the triangles a plate takes.
     """
     scratch = tempfile.mkdtemp(prefix="cadless-derived-")
     try:
-        path = write(scratch)
-    except mesh_files.MeshTooLarge as past:
+        with open(write(scratch), "rb") as written:
+            return written.read()
+    finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _settled(places: asyncio.BoundedSemaphore, task: asyncio.Future) -> None:
+    """Free a place to write, and read out any failure, once a write has ended."""
+    places.release()
+    if not task.cancelled():
+        task.exception()
+
+
+async def derived_response(write: Callable[[str], str], kind: str, filename: str) -> Response:
+    """Serve what ``write(scratch)`` writes of ``kind``, never kept.
+
+    A 409 where the meshes hold more than a plate takes, or would copy more
+    points than that allows, counted before any is decoded, or cannot be read.
+    A write holds one of :data:`MOST_DERIVING` places until its thread ends, even
+    once the request that asked for it is gone.
+    """
+    places = _places()
+    await places.acquire()
+    try:
+        task = asyncio.ensure_future(asyncio.to_thread(_written, write))
+    except BaseException:
+        places.release()
+        raise
+    task.add_done_callback(functools.partial(_settled, places))
+    try:
+        data = await asyncio.shield(task)
+    except mesh_files.MeshTooLarge as past:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -130,22 +183,20 @@ def derived_response(write, kind: str, filename: str) -> FileResponse:
             ),
         ) from None
     except (OSError, ValueError):
-        shutil.rmtree(scratch, ignore_errors=True)
         raise HTTPException(
             status_code=409,
             detail=f"A {kind.upper()} could not be written from the meshes this model keeps.",
         ) from None
-    return FileResponse(
-        path,
+    return Response(
+        data,
         media_type=_MEDIA[kind],
-        filename=filename,
-        background=BackgroundTask(shutil.rmtree, scratch, ignore_errors=True),
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 async def _kept_whole(
     version_id: int, kind: str, parts: list | None, artifacts: list[Artifact]
-) -> FileResponse | None:
+) -> Response | None:
     """The whole of a version kept in solids as a file of ``kind``, or ``None`` where it
     is not kept in solids or keeps a file of ``kind`` of its own."""
     if any(a.kind == kind for a in artifacts):
@@ -162,8 +213,7 @@ async def _kept_whole(
         return _serve(found.path, kind, filename)
     if kind not in DERIVED_KINDS:
         return None
-    return await asyncio.to_thread(
-        derived_response,
+    return await derived_response(
         lambda scratch: exporters.derive(
             kind,
             None,
@@ -178,7 +228,7 @@ async def _kept_whole(
     )
 
 
-async def _download(version_id: int, kind: str, store: ScopedStore) -> FileResponse:
+async def _download(version_id: int, kind: str, store: ScopedStore) -> Response:
     """The version's one file of ``kind``.
 
     A part kind held in several pieces, one per part, is refused rather than
@@ -223,40 +273,40 @@ async def _download(version_id: int, kind: str, store: ScopedStore) -> FileRespo
 
 
 @router.get("/step")
-async def get_step(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_step(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     return await _download(version_id, "step", store)
 
 
 @router.get("/stl")
-async def get_stl(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_stl(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     return await _download(version_id, "stl", store)
 
 
 @router.get("/obj")
-async def get_obj(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_obj(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     return await _download(version_id, "obj", store)
 
 
 @router.get("/glb")
-async def get_glb(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_glb(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     return await _download(version_id, "glb", store)
 
 
 @router.get("/3mf")
-async def get_3mf(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_3mf(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     """The whole of a version kept in solids as a 3MF, each part an object of its
     own, written on request; 404 for any other version, which keeps none."""
     return await _download(version_id, "3mf", store)
 
 
 @router.get("/thumbnail")
-async def get_thumbnail(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_thumbnail(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     """The baked catalog thumbnail PNG (#21)."""
     return await _download(version_id, "thumbnail", store)
 
 
 @router.get("/assembly")
-async def get_assembly(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_assembly(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     """How a checked assembly's parts go together, as the viewport plays them.
 
     A fixed address rather than a part of ``/{kind}/{part}``: a version has one
@@ -272,20 +322,20 @@ async def _whole(version_id: int, kind: str, suffix: str, store: ScopedStore) ->
 
 
 @router.get("/assembly_glb")
-async def get_assembly_glb(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_assembly_glb(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     """The whole build as one GLB."""
     return await _whole(version_id, "assembly_glb", "glb", store)
 
 
 @router.get("/assembly_step")
-async def get_assembly_step(version_id: int, store: ScopedStore = Depends(get_store)):
+async def get_assembly_step(version_id: VersionId, store: ScopedStore = Depends(get_store)):
     """The whole build as one STEP."""
     return await _whole(version_id, "assembly_step", "step", store)
 
 
 @router.get("/{kind}/{part}")
 async def get_part(
-    version_id: int,
+    version_id: VersionId,
     kind: str,
     # The floor is the ordinal's own: parts are counted from 0, so a negative
     # one is a malformed address rather than a miss.
