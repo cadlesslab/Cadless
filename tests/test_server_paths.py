@@ -32,6 +32,10 @@ from cadless.server_paths import TOLD_MOST, no_paths, told, told_logged
         ("denied: /srv/My Data/x.stl", "denied: x.stl"),
         ("bad /srv/data/a,b/c.step", "bad c.step"),
         ("(/srv/data/x (copy)/f.step)", "(f.step)"),
+        (
+            "could not read /srv/data/x.stl (Input/output error)",
+            "could not read x.stl (Input/output error)",
+        ),
         ("[/srv/data/x]y/f.step]", "[f.step]"),
         (r"denied: '/srv/it\'s/x.step'", "denied: 'x.step'"),
         (r'denied: "/srv/say \"hi\"/x.step"', 'denied: "x.step"'),
@@ -84,6 +88,7 @@ from cadless.server_paths import TOLD_MOST, no_paths, told, told_logged
         "a space in a directory, unquoted",
         "a comma in a directory",
         "brackets in a directory",
+        "an error in brackets after a path",
         "a square bracket in a directory",
         "an escaped quote in a quoted path",
         "an escaped double quote in a double-quoted path",
@@ -258,6 +263,23 @@ def test_a_key_named_whole_is_not_told():
     )
 
 
+#: What cutting one of the texts below may cost in this thread's processor time.
+#: Each is some 4,000 to 12,000 characters, cut in about 0.03 s on an idle machine
+#: and up to five times that on a busy one; a cut that went back over the text for
+#: each character it reads takes seconds. The cost is the least of three cuts, so
+#: a moment the machine spends elsewhere is not counted against it.
+_MOST_CUT_SECS = 0.5
+
+
+def _cut_cost(said: str) -> float:
+    costs = []
+    for _ in range(3):
+        spent = time.thread_time()
+        told(said)
+        costs.append(time.thread_time() - spent)
+    return min(costs)
+
+
 @pytest.mark.parametrize(
     "said",
     [
@@ -285,10 +307,7 @@ def test_a_key_named_whole_is_not_told():
 )
 def test_a_text_built_to_be_slow_to_cut_costs_what_any_does(said):
     """A failure's words are as the build that raised it chose them."""
-    spent = time.thread_time()
-    told(said)
-
-    assert time.thread_time() - spent < 0.1
+    assert _cut_cost(said) < _MOST_CUT_SECS
 
 
 @pytest.mark.parametrize(
@@ -541,10 +560,7 @@ def test_a_path_written_percent_encoded_is_cut(said, told_as):
     ],
 )
 def test_a_text_built_to_be_slow_to_cut_by_the_further_shapes_costs_what_any_does(said):
-    spent = time.thread_time()
-    told(said)
-
-    assert time.thread_time() - spent < 0.1
+    assert _cut_cost(said) < _MOST_CUT_SECS
 
 
 def test_the_longest_key_held_is_named_whole_where_another_is_part_of_it(monkeypatch):
