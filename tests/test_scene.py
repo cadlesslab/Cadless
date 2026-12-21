@@ -1077,3 +1077,19 @@ def test_an_item_file_held_only_by_a_catalog_preview_is_not_served_by_key(
 
     with TestClient(create_app(store=store)) as client:
         assert client.get(f"/items/{wheel}/file/stl", headers={"x-who": A}).status_code == 404
+
+
+def test_an_item_file_past_the_bytes_one_is_written_from_is_refused_unread(
+    store, solids, tmp_path, monkeypatch
+):
+    from cadless.config import settings
+
+    _kept(store, solids, tmp_path, A)
+    (_body, wheel), _built = _keys(solids)
+    monkeypatch.setattr(settings, "worker_file_max_bytes", 1)
+    monkeypatch.setattr(solids, "read_mesh", lambda *a: pytest.fail("read"))
+
+    with TestClient(create_app(store=store)) as client:
+        refused = client.get(f"/items/{wheel}/file/stl", headers={"x-who": A})
+
+    assert refused.status_code == 409 and "past" in refused.json()["detail"]
