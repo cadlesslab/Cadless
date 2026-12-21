@@ -1232,3 +1232,10 @@ def test_a_lone_leaf_under_a_cap_charged_with_reclaimable_cache_keeps_all_it_had
     result = _build(tmp_path, [_to_build(recipe=held)], exec_timeout_secs=120)
 
     assert result.solids[0]["error"] is None
+
+
+@pytest.mark.parametrize("scale", [1000.5, 1e9])
+def test_a_scale_past_the_largest_any_unit_has_is_refused_before_anything_is_built(staging, scale):
+    reply, _run_dir = _run(staging, [_stored()], export_scale=scale)
+
+    assert reply.status_code == 422, reply.text

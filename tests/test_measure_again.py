@@ -936,3 +936,31 @@ def test_levels_are_made_only_of_one_solid_written_as_a_glb(staging, asked, refu
 
     assert (result["ok"], result["error"]) == (False, refused)
     assert list(run.iterdir()) == []
+
+
+@measures
+def test_the_measuring_child_refuses_a_scale_past_the_largest_any_unit_has(tmp_path):
+    from cadless.worker import measure_locally
+
+    result = measure_locally(
+        _one_curved(),
+        export_dir=str(tmp_path),
+        scale=1.0,
+        check=None,
+        kinds=["glb"],
+        config=Settings(worker_url="", exec_timeout_secs=120),
+        export_scale=1000.5,
+    )
+
+    assert not result.ok
+    assert "at most 1000" in result.error
+
+
+def test_the_childs_largest_scale_is_the_largest_unit_the_catalog_has():
+    # Policy lock: the child cannot import the units table (it imports only what
+    # its runtime key covers), so its bound is written out; a unit added past it
+    # would have its builds refused at measurement.
+    from cadless._worker_child import MOST_EXPORT_SCALE
+    from cadless.catalog.domains import MOST_MM_PER_UNIT
+
+    assert MOST_EXPORT_SCALE == MOST_MM_PER_UNIT

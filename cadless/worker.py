@@ -857,8 +857,13 @@ def measure_locally(
     kinds,
     config: Settings,
     levels: bool = False,
+    export_scale: float = 1.0,
 ) -> ExecResult:
     """Measure the kit a measurement request sent, in a child of this process.
+
+    ``export_scale`` scales the parts as they are put together, for a kit whose
+    solids are in a build's own units rather than millimetres: a closure's
+    leaves. Sent inside the kit, so the child's arguments read as they did.
 
     ``kit`` as :func:`measure_solids` sends it, ``{"name", "solids", "parts"}``
     with each solid's bytes in base64, handed to the child unopened. The child
@@ -880,7 +885,7 @@ def measure_locally(
     with tempfile.TemporaryDirectory() as tmp:
         parts_file = os.path.join(tmp, "kit.json")
         with open(parts_file, "w", encoding="utf-8") as fh:
-            json.dump(kit, fh)
+            json.dump({**kit, "export_scale": export_scale} if export_scale != 1.0 else kit, fh)
         try:
             before = build_files_in(export_dir)
         except OSError as unread:
@@ -1042,10 +1047,12 @@ def build_items_locally(
             timed_out=True,
         )
     else:
+        export_scale = build.get("export_scale", 1.0)
         result = measure_locally(
             {"name": build["name"], "solids": sent, "parts": build["parts"]},
             export_dir=export_dir,
-            scale=1.0,
+            scale=export_scale,
+            export_scale=export_scale,
             check=check,
             kinds=kinds,
             config=config.model_copy(update={"exec_timeout_secs": left}),

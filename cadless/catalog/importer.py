@@ -21,8 +21,11 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,6 +65,8 @@ from cadless.catalog.pack import (
     ITEM_RECIPE,
     KEY_SHAPE,
     MANIFEST_KEY,
+    MAX_CLOSURE_ITEMS,
+    MAX_UNCOMPRESSED_BYTES,
     META_NAME,
     ClosureItem,
     ClsError,
@@ -85,6 +90,7 @@ from cadless.catalog.rebuild import (
     refuse_past_step_cap,
     require_builder,
 )
+from cadless.catalog.resolvers import item_resolver
 from cadless.catalog.signing import SIGNATURE_NAME, Accepted, SignatureRefused, accepted
 from cadless.catalog.thumbnail import (
     DRAWN_MOST_SECONDS,
@@ -94,6 +100,7 @@ from cadless.catalog.thumbnail import (
 from cadless.config import Settings, settings
 from cadless.held_files import create, held_dir, write_new
 from cadless.item_key import ItemKeyError, typed_params
+from cadless.plain_file import open_plain
 from cadless.server_paths import told_logged
 from cadless.signer_keys import fingerprint
 
@@ -1379,6 +1386,18 @@ def _provenance(
     carried = _carried_derivation(package.meta.get("derived_from"))
     if carried is not None:
         record["derived_from"] = carried
+    opened = package.meta.get("closure")
+    if (
+        isinstance(opened, Mapping)
+        and isinstance(opened.get("root"), str)
+        and KEY_SHAPE.match(opened["root"])
+        and isinstance(opened.get("digest"), str)
+    ):
+        # The closure this item opens, as the package that opens it says. A
+        # claim, which nothing trusts as said: a load takes the root's
+        # interface from the store only where the closure stored under that
+        # root flattens to this item's script (:func:`cadless.catalog.loader`).
+        record["closure"] = {"root": opened["root"], "digest": opened["digest"]}
     return record
 
 
@@ -2006,12 +2025,258 @@ def _flush_dir(directory: Path) -> None:
         os.fsync(held)
 
 
+#: The most items one thin package may name and not carry: each not held is a
+#: fetch, made before anything is checked.
+MOST_FETCHED_ITEMS = 256
+#: The most seconds one package's fetching takes, all of its items together: a
+#: call still unanswered then is abandoned and the import refused, so it gives
+#: back its place. The call itself runs on until it returns (no thread can be
+#: stopped), which is why a resolver enforces its own network timeout.
+MOST_FETCH_SECONDS = 120.0
+#: The most resolver calls left running past a deadline before fills are
+#: refused outright: each holds a thread of :data:`_FETCHERS` until it returns.
+MOST_ABANDONED_FETCHES = 4
+#: Where resolver calls run, apart from the import's own thread so it can stop
+#: waiting: one more thread than may be abandoned, so a fill always has one.
+_FETCHERS = ThreadPoolExecutor(
+    max_workers=MOST_ABANDONED_FETCHES + 1, thread_name_prefix="item-resolver"
+)
+_abandoned = 0
+_abandoned_lock = threading.Lock()
+#: The most bytes the items fetched for one package hold together: what a
+#: package carrying them could have held itself.
+MOST_FETCHED_BYTES = MAX_UNCOMPRESSED_BYTES
+
+
+def fill_thin(package: ClsPackage, held: Collection[str]) -> ClsPackage:
+    """``package`` with every item it names and does not carry filled in, or refused.
+
+    A thin package lists items by key with none of their files. An item ``held``
+    names (the keys the importer holds) is filled from the store's own copy,
+    where it holds that item whole; each other is fetched through the resolver a
+    build registered (:mod:`cadless.catalog.resolvers`), and only the files of an
+    item's layout, its document and a solid's recipe, are taken. The package
+    answered carries what filled it, so every check after reads those files as
+    it reads any carried item's: the key recomputed and held to the one listed,
+    the caps, the gate. Nothing is written. A package carrying every item it
+    lists is answered as it is.
+
+    Each answer is weighed as it arrives, before the next is asked for: a file
+    past its cap, or answers past :data:`MOST_FETCHED_BYTES` together, stop the
+    fill there; and every fetch shares one deadline, :data:`MOST_FETCH_SECONDS`.
+
+    Raises :class:`CatalogImportError` naming every item not held where no
+    resolver is registered, or naming an item the resolver does not have,
+    answers with files outside an item's layout, or fails on;
+    :class:`CatalogImportTooLarge` past :data:`MOST_FETCHED_ITEMS`, a file's cap or :data:`MOST_FETCHED_BYTES`;
+    and :class:`CatalogImportUnavailable` where the source could not be reached
+    or the deadline passed.
+    """
+    thin = package.thin()
+    if not thin:
+        return package
+    store = imported_item_store()
+    files: dict[str, dict[str, bytes]] = {}
+    wanted: list[ClosureItem] = []
+    for listed in thin:
+        own = _held_files(store / listed.key) if listed.key in held else None
+        if own is None:
+            wanted.append(listed)
+        else:
+            files[listed.key] = own
+    if wanted:
+        resolver = item_resolver()
+        if resolver is None:
+            raise CatalogImportError(
+                "this package names items it does not carry, and this machine neither holds "
+                "them nor has a source to fetch them from: "
+                + ", ".join(listed.key for listed in wanted)
+            )
+        if len(wanted) > MOST_FETCHED_ITEMS:
+            raise CatalogImportTooLarge(
+                f"this package names {len(wanted)} items it does not carry, and an import "
+                f"fetches at most {MOST_FETCHED_ITEMS}"
+            )
+        deadline = time.monotonic() + MOST_FETCH_SECONDS
+        weighed = 0
+        for listed in wanted:
+            own = _fetched(resolver, listed, deadline)
+            weighed += sum(map(len, own.values()))
+            if weighed > MOST_FETCHED_BYTES:
+                raise CatalogImportTooLarge(
+                    f"the items this package names and does not carry hold more than "
+                    f"{MOST_FETCHED_BYTES} bytes together"
+                )
+            files[listed.key] = own
+    return package.filled(files)
+
+
+def _given_back(_done: Future) -> None:
+    """An abandoned resolver call has returned: its thread is free again."""
+    global _abandoned
+    with _abandoned_lock:
+        _abandoned -= 1
+
+
+def _past_deadline(listed: ClosureItem) -> str:
+    return (
+        f"fetching the items this package does not carry took longer than "
+        f"{MOST_FETCH_SECONDS:g} seconds (at item {listed.key})"
+    )
+
+
+def _fetched(
+    resolver: Callable[[str], Mapping[str, bytes] | None], listed: ClosureItem, deadline: float
+) -> dict:
+    """The files ``resolver`` answers for ``listed`` by ``deadline``, where they are an
+    item's layout.
+
+    Asked on :data:`_FETCHERS` and waited for until ``deadline`` at most: a call
+    unanswered then is abandoned, and the fill is unavailable, so the import
+    gives back its place; while :data:`MOST_ABANDONED_FETCHES` calls are still
+    running so, nothing more is asked. Their names, types and sizes are held
+    here, each file to its cap; the filled package is then read as one carrying
+    them, which recomputes the key and gates the recipe. A source that cannot be
+    reached, a timeout among them, is unavailable; any other failure of the
+    resolver is this item refused, never a failure of the import.
+    """
+    global _abandoned
+    with _abandoned_lock:
+        if _abandoned >= MOST_ABANDONED_FETCHES:
+            raise CatalogImportUnavailable(
+                "items cannot be fetched now: the source has left earlier requests unanswered"
+            )
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise CatalogImportUnavailable(_past_deadline(listed))
+    asked = _FETCHERS.submit(resolver, listed.key)
+    try:
+        answered = asked.result(timeout=left)
+    except FuturesTimeout as exc:
+        # One class for both: the wait running out, and the resolver's own
+        # timeout, which has returned where the wait has not.
+        if not asked.done():
+            with _abandoned_lock:
+                _abandoned += 1
+            asked.add_done_callback(_given_back)
+            raise CatalogImportUnavailable(_past_deadline(listed)) from None
+        raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
+    except OSError as exc:  # TimeoutError and ConnectionError among them
+        raise CatalogImportUnavailable(f"item {listed.key} could not be fetched") from exc
+    except Exception as exc:
+        # Its kind alone: what a resolver says may carry what its source holds.
+        logger.warning("the item resolver failed on %s: %s", listed.key, type(exc).__name__)
+        raise CatalogImportError(
+            f"item {listed.key} could not be fetched: the source failed"
+        ) from exc
+    if answered is None:
+        raise CatalogImportError(f"item {listed.key} is not carried, not held, and not found")
+    own = dict(answered)
+    if (
+        set(own) - {ITEM_DOCUMENT, ITEM_RECIPE}
+        or ITEM_DOCUMENT not in own
+        or not all(isinstance(blob, bytes) for blob in own.values())
+    ):
+        raise CatalogImportError(
+            f"item {listed.key} was fetched as something other than its {ITEM_DOCUMENT} and recipe"
+        )
+    caps = {ITEM_DOCUMENT: MOST_ITEM_DOCUMENT_BYTES, ITEM_RECIPE: _rebuild_caps.MOST_CODE_BYTES}
+    for name, blob in own.items():
+        if len(blob) > caps[name]:
+            raise CatalogImportTooLarge(
+                f"item {listed.key} was fetched with a {name} of {len(blob)} bytes, past "
+                f"the {caps[name]} one may hold"
+            )
+    return own
+
+
+#: The most stored roots of one id a load tries as the item it opens.
+MOST_ROOTS_TRIED = 8
+
+
+def stored_roots_named(item_id: str) -> list[str]:
+    """The keys of the items the store holds whose id is ``item_id``, at most
+    :data:`MOST_ROOTS_TRIED` of them in key order: where an item imported before
+    its provenance named the closure it opens may find that closure's root.
+
+    Reads each stored item's document, so it is asked once per catalog version,
+    where the version holds no node.
+    """
+    store = imported_item_store()
+    found: list[str] = []
+    try:
+        names = sorted(os.listdir(store))
+    except OSError:
+        return []
+    for key in names:
+        if not KEY_SHAPE.match(key):
+            continue
+        try:
+            raw = _read_plain(store / key / ITEM_DOCUMENT, MOST_ITEM_DOCUMENT_BYTES)
+            document = json.loads(raw)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(document, dict) and document.get("id") == item_id:
+            found.append(key)
+            if len(found) >= MOST_ROOTS_TRIED:
+                break
+    return found
+
+
+def stored_closure(root: str) -> dict[str, ItemV2] | None:
+    """The closure the store holds under ``root``, by key, or ``None`` where it does
+    not hold every item of it whole. At most as many items as a package lists."""
+    store = imported_item_store()
+    found: dict[str, ItemV2] = {}
+    ahead = [root]
+    while ahead:
+        key = ahead.pop()
+        if key in found:
+            continue
+        if not KEY_SHAPE.match(key) or len(found) >= MAX_CLOSURE_ITEMS:
+            return None
+        if not _holds(store / key):
+            return None
+        try:
+            item = load_manifest(store / key)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(item, ItemV2):
+            return None
+        found[key] = item
+        ahead.extend(item.member_keys())
+    return found
+
+
+def _held_files(target: Path) -> dict[str, bytes] | None:
+    """The files of the item the store holds whole at ``target``, or ``None``."""
+    if not _holds(target):
+        return None
+    try:
+        own = {ITEM_DOCUMENT: _read_plain(target / ITEM_DOCUMENT, MOST_ITEM_DOCUMENT_BYTES)}
+        if (target / ITEM_RECIPE).exists():
+            own[ITEM_RECIPE] = _read_plain(target / ITEM_RECIPE, _rebuild_caps.MOST_CODE_BYTES)
+    except (OSError, ValueError):
+        return None
+    return own
+
+
+def _read_plain(path: Path, most: int) -> bytes:
+    """``path``'s bytes, opened without following a link; ``ValueError`` past ``most``."""
+    with open_plain(path) as held:
+        data = held.read(most + 1)
+    if len(data) > most:
+        raise ValueError(f"{path.name} is past {most} bytes")
+    return data
+
+
 def _read_closure(package: ClsPackage) -> dict[str, _Checked]:
     """Every item of a format-2 package read and checked, with its document, by key.
 
-    The reader has already held the listing to the entries: each item has a
-    document, each dep is listed, there is no cycle and the root reaches every
-    item. Here each document is read as an item (:func:`item_from_document`: its
+    The reader has already held the listing to the entries: each item carrying
+    any has a document, each dep is listed, there is no cycle and the root
+    reaches every item; an item carrying none is refused here unless
+    :func:`fill_thin` filled it in. Here each document is read as an item (:func:`item_from_document`: its
     key recomputed, its units, names, params and offers checked) and then against
     the closure: filed under its own key, listed under its own id, its listed deps
     exactly the items it places, a solid's recipe file exactly its recipe and a
@@ -2045,8 +2310,17 @@ def _read_closure(package: ClsPackage) -> dict[str, _Checked]:
 
 
 def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
-    """The item filed under ``listed``, read strictly and held to the listing."""
-    raw = package.entries[listed.entry(ITEM_DOCUMENT)]
+    """The item filed under ``listed``, read strictly and held to the listing.
+
+    Refused where the package carries no document for it: a thin package's item
+    is read only once :func:`fill_thin` has filled it in.
+    """
+    raw = package.entries.get(listed.entry(ITEM_DOCUMENT))
+    if raw is None:
+        raise CatalogImportError(
+            f"this package names item {listed.key} and does not carry it, and it was not "
+            "filled in from what this machine holds or can fetch"
+        )
     if len(raw) > MOST_ITEM_DOCUMENT_BYTES:
         raise CatalogImportTooLarge(
             f"item {listed.key}'s document is {len(raw)} bytes, and an import reads at most "

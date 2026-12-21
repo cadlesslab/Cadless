@@ -31,7 +31,7 @@ import stat
 import unicodedata
 import zipfile
 import zlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
@@ -253,6 +253,24 @@ class ClsPackage:
             return ()
         listed = {item.key: item for item in _listed(self.meta)}
         return tuple(listed[key] for key in closure_order(listed, self.meta["root"]))
+
+    def thin(self) -> tuple[ClosureItem, ...]:
+        """The items a closure lists and carries none of the files of, in closure order."""
+        return tuple(
+            listed for listed in self.closure() if listed.entry(ITEM_DOCUMENT) not in self.entries
+        )
+
+    def filled(self, files: Mapping[str, Mapping[str, bytes]]) -> ClsPackage:
+        """This package with each item ``files`` names by key carrying those files.
+
+        Its digest stays the one it was read under: what its publisher recorded
+        is the package as sent, and what fills it is checked as carried.
+        """
+        entries = dict(self.entries)
+        for key, own in files.items():
+            for name, blob in own.items():
+                entries[f"{ITEMS_PREFIX}{key}/{name}"] = blob
+        return ClsPackage(entries=entries, meta=self.meta, canonical_digest=self.canonical_digest)
 
     @property
     def manifest(self) -> Mapping[str, Any]:
@@ -956,13 +974,18 @@ def _check_closure_layout(entries: Mapping[str, bytes], document: Mapping[str, A
     """Refuse a format-2 package whose entries or listing do not describe one closure.
 
     Every entry is `cls.json`, `checksums`, or one of a listed item's own: its
-    document, its recipe, or a file under its `artifacts/`. Every listed item has a
-    document, its stated bytes are what its own entries hold, every key it places
-    is listed, no item places itself however far down, and every item is reached
-    from the root.
+    document, its recipe, or a file under its `artifacts/`. Every listed item that
+    carries any entry has a document, and its stated bytes are what its own
+    entries hold; one that carries none is named by its key alone (a thin
+    package's), and its stated bytes are not checked: the files that fill it
+    are weighed as they arrive, each to its cap
+    (:func:`cadless.catalog.importer.fill_thin`).
+    Every key an item places is listed, no item places itself however far down,
+    and every item is reached from the root.
     """
     listed = {item.key: item for item in _listed(document)}
     own: dict[str, int] = dict.fromkeys(listed, 0)
+    carried: set[str] = set()
     for name, blob in entries.items():
         if name in CLOSURE_TOP_LEVEL:
             continue
@@ -972,7 +995,10 @@ def _check_closure_layout(entries: Mapping[str, bytes], document: Mapping[str, A
                 f"{name!r} belongs to no item {META_NAME} lists, so this package was not opened"
             )
         own[key] += len(blob)
+        carried.add(key)
     for item in listed.values():
+        if item.key not in carried:
+            continue
         if item.entry(ITEM_DOCUMENT) not in entries:
             raise ClsError(f"item {item.key} is listed and carries no {ITEM_DOCUMENT}")
         if own[item.key] != item.bytes:
@@ -1083,12 +1109,14 @@ def pack_closure(
     *,
     meta: Mapping[str, Any],
     artifacts: Mapping[str, Mapping[str, bytes]] | None = None,
+    thin: Collection[str] = (),
 ) -> bytes:
     """A format-2 package of ``documents``, the closure of the item keyed ``root``.
 
     Each document is a schema-2 item carrying its own key; a solid's recipe is
     written beside it as `steps/recipe.py`. ``artifacts`` gives, by key, files to
-    carry under an item's `artifacts/`. ``meta`` is the rest of `cls.json`, with a
+    carry under an item's `artifacts/`. Each item keyed in ``thin`` is listed, with
+    the bytes its files hold, and carries none of them. ``meta`` is the rest of `cls.json`, with a
     `content_version` and a `license`; the format, the root and the listing are
     this writer's.
 
@@ -1124,7 +1152,8 @@ def pack_closure(
         listed[key] = ClosureItem(
             id=str(document.get("id")), key=key, deps=deps, bytes=sum(map(len, own.values()))
         )
-        entries.update(own)
+        if key not in thin:
+            entries.update(own)
     try:
         order = closure_order(listed, root)
     except ValueError as exc:

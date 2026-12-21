@@ -87,6 +87,11 @@ LEAF_START = (
     + f"import runpy\nrunpy.run_module({CHILD_MODULE!r}, run_name='__main__', alter_sys=True)\n"
 )
 
+#: The largest scale parts are put together at: the most millimetres any
+#: authoring unit is (``cadless.catalog.domains.MOST_MM_PER_UNIT``), written out
+#: here since this child imports only what the runtime it is keyed by covers.
+MOST_EXPORT_SCALE = 1000.0
+
 
 #: Where the parent names the engine files a key can hold, as :func:`runtime_here`
 #: works them out.
@@ -1067,6 +1072,14 @@ def measure(argv: list[str]) -> int:
     try:
         with open(parts_file, encoding="utf-8") as fh:  # trusted path from parent
             kit = json.load(fh)
+        # The scale a closure's parts are put together at, their solids being in
+        # the build's units; none for solids that arrive in millimetres.
+        export_scale = float(kit.pop("export_scale", 1.0))
+        if not math.isfinite(export_scale) or not 0 < export_scale <= MOST_EXPORT_SCALE:
+            raise ValueError(
+                f"the scale {export_scale!r} is not a number above zero and at most "
+                f"{MOST_EXPORT_SCALE:g}"
+            )
         # A stored solid is one part's: the levels describe one solid, not a build.
         if levels and len(kit["parts"]) != 1:
             _emit({"ok": False, "error": "levels are made of one part's solid, not of a build"})
@@ -1089,7 +1102,7 @@ def measure(argv: list[str]) -> int:
         result,
         code="",
         export_dir=export_dir,
-        export_scale=1.0,
+        export_scale=export_scale,
         measure_scale=scale,
         check_assembly=True,
         request=request,

@@ -10,11 +10,12 @@ import pytest
 from cadless.assembly_motion import motion_problems
 from cadless.assembly_tree import bake, build_tree
 from cadless.catalog import flatten as flatten_module
-from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.item import item_from_document
 from cadless.catalog.tree import closure_of
 from cadless.closure import resolve
 from cadless.item_key import canonical_pose, canonical_recipe
+from cadless.node_tree import LeafNode, Member, MembersNode, to_closure
 from cadless.params import apply_param_overrides, extract_params
 from cadless.script_runtime import run_script
 from cadless.validation import validate_code, validate_recipe
@@ -1093,6 +1094,40 @@ def test_each_recipe_is_gated_alone_and_not_only_with_the_others(first, second):
 
     with pytest.raises(FlattenRefused, match="'b' does not pass the recipe gate"):
         flatten(_items(a, b, root), root["key"])
+
+
+def test_a_member_colour_is_painted_on_its_part_and_a_tree_with_none_writes_no_paint():
+    red = (1.0, 0.0, 0.0, 1.0)
+
+    def tree(color):
+        return MembersNode(
+            None,
+            (
+                Member("plate", LeafNode(None, PLATE, {"w": 30.0}), color=color),
+                Member("jaw", LeafNode(None, JAW, {"w": 4.0})),
+            ),
+        )
+
+    painted, plain = to_closure(tree(red)), to_closure(tree(None))
+
+    built = _built(flatten_closure(painted.items, painted.root).code)
+
+    assert [(p.name, p.color) for p in built.parts] == [("plate", red), ("jaw", None)]
+    assert "Color" not in flatten_closure(plain.items, plain.root).code
+
+
+def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_is_refused_saying_why():
+    tree = MembersNode(
+        None,
+        (
+            Member("body", LeafNode(None, PLATE, {"w": 30.0})),
+            Member("half", LeafNode("b" * 64, PLATE, {"w": 30.0}, part=1)),
+        ),
+    )
+    sent = to_closure(tree)
+
+    with pytest.raises(FlattenRefused, match="one solid of a recipe that builds several"):
+        flatten_closure(sent.items, sent.root)
 
 
 # --- chapters: each distinct sub-assembly once, then its parent --------------------
