@@ -2110,7 +2110,7 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
     store, solids, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.2)
-    measuring = threading.Event()
+    measuring, release = threading.Event(), threading.Event()
     guard, at_once, seen = threading.Lock(), [0], []
 
     def slow(solid):
@@ -2118,7 +2118,12 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
             at_once[0] += 1
             seen.append(at_once[0])
         measuring.set()
-        time.sleep(0.6)
+        if not release.is_set():
+            # Held until the second put has given way, however long that takes.
+            release.wait()
+        else:
+            # Long enough for a put let past the gate beside it to be counted.
+            time.sleep(0.6)
         with guard:
             at_once[0] -= 1
         return _FACTS
@@ -2137,9 +2142,11 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
         await asyncio.to_thread(measuring.wait, 5)
         with pytest.raises(SolidRefused, match="busy"):
             await put(2)
+        release.set()
         await first
-        # Waiting no longer than the gate is held, so neither gives way.
-        monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 5.0)
+        # Waiting as long as the gate is held, however slow the machine, so
+        # neither gives way.
+        monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 3600.0)
         await asyncio.gather(put(3), put(4))
 
     asyncio.run(go())
