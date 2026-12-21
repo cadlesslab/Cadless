@@ -472,3 +472,28 @@ def test_a_build_whose_parts_were_found_wanting_ranks_below_one_whose_do_not():
 
     assert result.winner is sound
     assert result.rung is Rung.FILTER
+
+
+def test_a_candidate_kept_in_its_solids_is_shown_to_the_critic(monkeypatch):
+    import contextlib
+
+    from cadless import judge
+
+    at = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    parts = [
+        {"index": n, "name": f"p{n}", "path": [], "color": None, "solid": 0, "location": at}
+        for n in range(2)
+    ]
+    shown = []
+    monkeypatch.setattr(
+        judge, "critique_subject", lambda path, _parts: contextlib.nullcontext(path)
+    )
+    a = _ok(code="A", assembly_glb_path="/a/assembly.glb", parts=parts)
+    b = _ok(code="B", assembly_glb_path="/b/assembly.glb", parts=parts)
+    critic = _SpyCritic({"/a/assembly.glb": True, "/b/assembly.glb": False})
+    shown = critic.calls
+
+    result = select_winner([a, b], intent="a bracket", critic=critic, provider=_NeverProvider())
+
+    assert shown == ["/a/assembly.glb", "/b/assembly.glb"]
+    assert result.winner is a

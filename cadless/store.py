@@ -272,6 +272,12 @@ def _owner_sql(
     return f"{column} IN ({placeholders})", allowed
 
 
+#: The most catalog items a lookup by key reads of the projects holding a node.
+#: Bounded, and failing closed: a node held only by more previews than this is
+#: refused, though a holder past them might be no preview.
+_MOST_HOLDING_ITEMS = 64
+
+
 def _readable_through(owner: Owner, holder: str) -> tuple[str, tuple]:
     """The joins from the ``node_owners`` row aliased ``holder`` to a version ``v`` it
     holds the node through and that version's project ``p``, which ``owner`` may read;
@@ -3188,6 +3194,43 @@ class Store:
                 )
             ).fetchone()
         return None if row is None else Blob(*row)
+
+    async def downloadable_mesh(
+        self, key: str, file: str, *, owner: Owner = UNSCOPED
+    ) -> tuple[Blob, list[str | None]] | None:
+        """The blob row of the mesh ``file`` of the node ``key``, and the catalog items
+        of the projects holding it through a version ``owner`` may read and that is
+        not an unverified copy -- ``None`` for a project of the owner's own -- at
+        most :data:`_MOST_HOLDING_ITEMS` of them; ``None`` where no such version
+        holds it.
+
+        A file downloaded by key is the engine's own: a copy no rebuild vouches
+        for holds files nobody has checked, so it gives no reach to them, as its
+        own downloads are refused. Whether a catalog item is shown only as a
+        preview is not the store's to say, so the items are handed back for the
+        caller to judge. ``None`` alike where there is no such node or mesh.
+        """
+        readable, params = _readable_through(owner, "o")
+        async with self._connect() as db:
+            holders = await (
+                await db.execute(
+                    "SELECT DISTINCT p.catalog_item_id FROM node_owners o"
+                    f"{readable} WHERE o.key = ? AND v.unverified_copy = 0"
+                    # A project of the owner's own first: it settles the answer.
+                    " ORDER BY p.catalog_item_id IS NOT NULL LIMIT ?",
+                    (*params, key, _MOST_HOLDING_ITEMS),
+                )
+            ).fetchall()
+            if not holders:
+                return None
+            row = await (
+                await db.execute(
+                    "SELECT kind, path, bytes, sha256, lod FROM blobs"
+                    " WHERE key = ? AND kind = 'glb' AND path = ?",
+                    (key, f"{key[:2]}/{key}/{file}"),
+                )
+            ).fetchone()
+        return None if row is None else (Blob(*row), [holder[0] for holder in holders])
 
     async def record_node_interface(self, key: str, interface: Mapping[str, Any]) -> None:
         """Record what the node ``key`` shows a parent: its envelope and its features.

@@ -111,16 +111,19 @@ export function viewerSubject(
     };
   }
 
+  // A version kept in solids has no part GLB: it is drawn from its solids, or,
+  // where those are not served to it -- an unverified copy -- from its whole
+  // assembly file.
   const hasModel =
     version?.ok === true &&
-    (version.artifacts.some((a) => a.kind === "glb") || keptInSolids(version) !== null);
-  if (hasModel && !failed) {
-    return {
-      ...modelUrls(version, wholeRefused),
-      previewing: false,
-      captureVersionId: version.id,
-      emptyReason: null,
-    };
+    (version.artifacts.some((a) => a.kind === "glb") ||
+      keptInSolids(version) !== null ||
+      hasWholeAssembly(version, "assembly_glb"));
+  // Drawn from nothing where the one file it could be drawn from was refused: an
+  // unverified copy kept in solids whose whole assembly file would not load.
+  const drawn = hasModel && !failed ? modelUrls(version, wholeRefused) : null;
+  if (drawn && drawn.urls.length > 0) {
+    return { ...drawn, previewing: false, captureVersionId: version!.id, emptyReason: null };
   }
   // A model that was named and would not load is its own answer, and a
   // different one from never having generated anything.
@@ -159,8 +162,24 @@ function modelUrls(
 ): Pick<ViewerSubject, "urls" | "parts" | "names" | "fromAssemblyFile" | "placements"> {
   const kept = keptInSolids(version);
   const files = partsOf(version, "glb");
-  const ordinals = kept ? kept.map((p) => p.index) : files.map((a) => a.part);
+  // With no part file and no solids it may draw, a version is in the parts its
+  // whole assembly file holds, numbered as the version names them.
+  const wholeOnly = files.length === 0 && !kept && hasWholeAssembly(version, "assembly_glb");
+  const ordinals = kept
+    ? kept.map((p) => p.index)
+    : wholeOnly
+      ? (version.parts ?? []).map((p) => p.index)
+      : files.map((a) => a.part);
   if (ordinals.length < MIN_DRAWN_PARTS) {
+    if (wholeOnly) {
+      return {
+        urls: [drawnUrl(version, "assembly_glb")],
+        parts: [],
+        names: [],
+        fromAssemblyFile: false,
+        placements: [],
+      };
+    }
     if (files.length === 0 && kept) {
       return {
         urls: kept.map((p) => drawnUrl(version, "solid_glb", p.solid)),

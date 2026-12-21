@@ -32,6 +32,7 @@ Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import math
 import os
@@ -498,19 +499,21 @@ class _Budget:
                 if self.left < 0:
                     raise PastTheCap(f"the build's files passed the run's cap of {self.run} bytes")
 
-    def kept_if_it_fits(self, paths, write) -> bool:
-        """Run ``write``, which writes the files ``paths`` names, held to the caps; whether
-        they were kept.
+    def kept_if_it_fits(self, writes) -> bool:
+        """Run each ``(path, write)`` of ``writes`` in turn, ``write`` writing the file
+        ``path`` names, each held to the caps; whether they were all kept.
 
-        Where one of them reached a limit, every one of them is removed again and
-        what they took of the run's cap is given back, so the run stands as if they
-        had never been asked for. For files a build may do without, which must never
-        fail it.
+        Where one of them reached a limit, none after it is written, every one is
+        removed again and what they took of the run's cap is given back, so the run
+        stands as if they had never been asked for. For files a build may do
+        without, which must never fail it.
         """
+        paths = [path for path, _ in writes]
         left = self.left
         try:
-            with self.writing(*paths):
-                write()
+            for path, write in writes:
+                with self.writing(path):
+                    write()
         except PastTheCap:
             for path in paths:
                 for written in (path, os.path.splitext(os.fspath(path))[0] + ".bin.tmp"):
@@ -530,6 +533,11 @@ class _Budget:
         return within_file and (self.left is None or sum(sizes) <= self.left)
 
 
+def _solid_files(prepared, kinds) -> list[tuple[int, str]]:
+    """Each kept file of ``prepared``'s solids, as ``(number, kind)``, in the order written."""
+    return [(number, kind) for number in range(len(prepared.definitions)) for kind in kinds]
+
+
 def _is_sound(result) -> bool | None:
     """Whether every solid of the result would be read back to be measured again.
 
@@ -541,6 +549,15 @@ def _is_sound(result) -> bool | None:
 
     solids = result.solids()
     return all(sound(solid) for solid in solids) if solids else None
+
+
+def _place_parts(summary: dict, prepared) -> None:
+    """Say in each part of ``summary`` which of ``prepared``'s solids it places, and where."""
+    from cadless import exporters  # noqa: PLC0415 - lazy, as the exporters are
+
+    for place, part in enumerate(summary["parts"]):
+        part["solid"] = prepared.owner[place]
+        part["location"] = exporters.location_numbers(prepared, place)
 
 
 def _finish(
@@ -565,10 +582,13 @@ def _finish(
     every other file is written, and reports them as ``levels``. ``soundness``
     reports whether every solid would be read back to be measured again: a
     build's question, which a measurement, having read its solids back already,
-    does not pay the kernel's checker again to answer. ``solid_files`` keeps
-    each distinct solid of a build once as well, at its own origin, and says in
-    each part which it places and where: a build's question, which a stored
-    solid measured again, kept by the store as it is, does not ask.
+    does not pay the kernel's checker again to answer. ``solid_files`` keeps a
+    build of several parts that is its solids alone in its solids: each
+    distinct solid once, at its own origin, each part saying which it places
+    and where, and no file of any part in the world frame -- the whole build's
+    files and the kept solids are then every file of it. A build's question,
+    which a stored solid measured again, kept by the store as it is, does not
+    ask.
 
     One function for a build and for a measurement made again, so a verdict made
     again is made exactly as the build's was. ``export_scale`` scales the parts
@@ -712,12 +732,28 @@ def _finish(
             # no file of it written. The tree's own parts are left bare: they are
             # what was measured, and what every other kind is written from.
             several = len(tree.parts) > 1
+            # Kept in its solids: a build of several parts that is its solids and
+            # nothing else, asked for its meshes, keeps each distinct solid once
+            # at its own origin, and writes no file of any part in the world
+            # frame. Every reader of a part's file reads the solid it places
+            # instead, placed where the part says. A build asked for no glb, or
+            # holding a face or an edge beside its solids, writes its parts'
+            # files as it always did: neither can be drawn from its solids.
+            kept = [kind for kind, written in SOLID_KINDS.items() if written in writers]
+            in_solids = (
+                solid_files
+                and "solid_glb" in kept
+                and 1 < len(tree.parts) <= MAX_PARTS
+                and _solids_alone(result, len(tree.parts))
+            )
             prepared = None
             if several:
-                reads_a_mesh = any(kind in exporters.MESHED_KINDS for kind in writers)
+                reads_a_mesh = in_solids or any(kind in exporters.MESHED_KINDS for kind in writers)
                 prepared = exporters.prepare(tree, mesh=reads_a_mesh)
             for kind, export in writers.items():
                 _clear_previous(export_dir, kind)
+                if in_solids:
+                    continue
                 handed = parts
                 if prepared is not None and kind in exporters.MESHED_KINDS:
                     handed = prepared.meshed
@@ -751,6 +787,15 @@ def _finish(
                     whole = exporters.export_assembly(tree, export_dir, kinds, prepared=prepared)
                 for kind, path in whole.items():
                     summary[f"{kind}_path"] = path
+            # The kept solids of a build kept in them are its part files now: held
+            # to the caps as those were, a file at a time, so the first past them
+            # fails the build before another is written; and written before the
+            # store's files, which no build is failed for.
+            if in_solids:
+                for number, kind in _solid_files(prepared, kept):
+                    with budget.writing(Path(export_dir) / solid_file(kind, number)):
+                        exporters.export_solid(prepared, number, kind, export_dir)
+                _place_parts(summary, prepared)
             # From the very part just measured and written as the glb, so the
             # meshes stored with a solid are of the solid its verdict is of.
             if levels:
@@ -772,37 +817,31 @@ def _finish(
                     with budget.writing(*written, kit_file):
                         for path, data in zip([*written, kit_file], contents, strict=True):
                             path.write_bytes(data)
-            # Each distinct solid once, at its own origin, and each part's place
-            # in the summary: for a build of several parts that is its solids and
-            # nothing else, as its parts are then the whole of it. Kept only where
-            # they fit what the files above leave of the caps, and said in the
-            # parts only where kept: the part files above still hold every part,
-            # so a build is never failed for these. Written after the store's
-            # files, which no build is failed for either, so near the cap these
-            # are the ones left out rather than those. A build of one part keeps
-            # none yet: its model files are already its one solid, and meshing it
-            # a second time would cost every such build for nothing read.
-            kept = [kind for kind, written in SOLID_KINDS.items() if written in writers]
+            # A build of several parts that is its solids alone but was asked
+            # for no glb still keeps the STEP of each solid where it fits, beside
+            # its parts' files: those hold every part, so it is never failed for
+            # these, and they are written after the store's files, which are the
+            # ones kept near the cap. A build of one part keeps none: its model
+            # files are already its one solid, and meshing it a second time
+            # would cost every such build for nothing read.
             if (
-                solid_files
+                not in_solids
+                and solid_files
                 and kept
                 and 1 < len(tree.parts) <= MAX_PARTS
                 and _solids_alone(result, len(tree.parts))
             ):
-                solids = prepared
-                if solids is None or (solids.meshed is None and "solid_glb" in kept):
-                    solids = exporters.prepare(tree, mesh="solid_glb" in kept)
-                files = [
-                    Path(export_dir) / solid_file(kind, number)
-                    for kind in kept
-                    for number in range(len(solids.definitions))
+                # No GLB among them: one asked for keeps the build in its solids.
+                solids = prepared or exporters.prepare(tree, mesh=False)
+                writes = [
+                    (
+                        Path(export_dir) / solid_file(kind, number),
+                        functools.partial(exporters.export_solid, solids, number, kind, export_dir),
+                    )
+                    for number, kind in _solid_files(solids, kept)
                 ]
-                if budget.kept_if_it_fits(
-                    files, lambda: exporters.export_solids(solids, export_dir, kept)
-                ):
-                    for place, part in enumerate(summary["parts"]):
-                        part["solid"] = solids.owner[place]
-                        part["location"] = exporters.location_numbers(solids, place)
+                if budget.kept_if_it_fits(writes):
+                    _place_parts(summary, solids)
     except BaseException as exc:  # noqa: BLE001
         _emit(_error_payload(exc, code, prefix="post-process: "))
         return 1

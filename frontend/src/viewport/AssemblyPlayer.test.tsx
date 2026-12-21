@@ -37,7 +37,7 @@ vi.mock("@react-three/drei", () => ({
 }));
 
 import { AssemblyPlayer } from "./AssemblyPlayer";
-import { parseMotion } from "./assemblyMotion";
+import { parseChapters, parseMotion } from "./assemblyMotion";
 import { SectionPlane } from "./inspectionScene";
 import { viewportStore } from "./viewportStore";
 
@@ -141,5 +141,42 @@ describe("AssemblyPlayer", () => {
     });
     expect(p1.position.x).toBe(0);
     act(() => viewportStore.setAssemblySteps(0));
+  });
+});
+
+describe("AssemblyPlayer playing a chapter", () => {
+  it("measures and spreads a chapter by the parts it shows, not the whole model", () => {
+    // Three cubes, at x 0, 1 and 100; the chapter shows the first two alone.
+    const model = new THREE.Group();
+    const groups = [part(0), part(1), part(100)];
+    model.add(...groups);
+    const flat = { order: [0, 1], releases: [[], [1, 0, 0]], stretch: [1, 1], explode_fraction: 0.35 };
+    const chapter = parseChapters(
+      {
+        ...flat,
+        order: [0, 1, 2],
+        releases: [[], [1, 0, 0], []],
+        stretch: [1, 1, 1],
+        motion: 2,
+        chapters: [{ item: "k", name: "pair", count: 1, parts: [0, 1], motion: flat }],
+      },
+      [0, 1, 2],
+    )![0];
+    const boxes: (THREE.Box3 | null)[] = [];
+    render(
+      <AssemblyPlayer
+        motion={chapter.motion}
+        modelRef={{ current: model }}
+        partGroups={{ current: new Map(groups.map((g, n) => [n, g])) }}
+        onApartBox={(box) => boxes.push(box)}
+      />,
+    );
+
+    // Measured from the two shown cubes: 2 units long, so part 1 goes out 0.7.
+    act(() => viewportStore.setAssemblyPosition(1));
+    expect(groups[1].position.x).toBeCloseTo(TRAVEL, 9);
+    const apart = boxes.find((box) => box !== null)!;
+    expect(apart.max.x).toBeCloseTo(1.5 + TRAVEL, 6);
+    expect(apart.min.x).toBeCloseTo(-0.5, 6);
   });
 });

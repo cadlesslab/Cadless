@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.catalog_state import is_catalog_project, preview_refusal
 from backend.deps import get_store
+from backend.routers.artifacts import kept_meshes
 from cadless import (
     exporters,
     mesh_files,
@@ -53,7 +54,7 @@ from cadless import (
     slicing,
     user_settings,
 )
-from cadless.artifact_kinds import parts_held, placements
+from cadless.artifact_kinds import parts_held
 from cadless.assembly_check import part_labels
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -206,14 +207,11 @@ class _Pieces:
     in part order, and ``parts`` is ``None``. One kept in solids keeps a GLB of
     each distinct solid, ``files`` in the solids' order, and ``parts`` places
     them: each part's STL is derived from them for the slicer, and kept for
-    that call alone. ``world`` is its STL files, one per part in part order,
-    where it still keeps every one: what it is printed from where its solids
-    cannot be derived.
+    that call alone.
     """
 
     files: list[str]
     parts: list[dict] | None = None
-    world: list[str] | None = None
 
     @property
     def count(self) -> int:
@@ -235,9 +233,8 @@ def _on_meshes[T](pieces: _Pieces, slice_them: Callable[[list[str]], T]) -> T:
     part files would have held. Past the most triangles one plate takes, or
     three times as many points, counted from the files before any mesh is
     decoded, nothing is derived, held to that bound in one piece as in several:
-    a stored file's claims are a stranger's. Where they cannot be derived, the
-    version is printed from its STL files while it keeps every one, as it was
-    before solids were kept; otherwise :class:`_MeshesUnread` says why.
+    a stored file's claims are a stranger's. Where they cannot be derived,
+    :class:`_MeshesUnread` says why: its solids are the version's only meshes.
     """
     if pieces.parts is None:
         return slice_them(pieces.files)
@@ -252,8 +249,6 @@ def _on_meshes[T](pieces: _Pieces, slice_them: Callable[[list[str]], T]) -> T:
         else:
             return slice_them(meshes)
     logger.warning("a print could not derive its parts' meshes from its solids: %s", why)
-    if pieces.world is not None:
-        return slice_them(pieces.world)
     raise _MeshesUnread(why)
 
 
@@ -276,24 +271,11 @@ def _underived(refused: Exception, count: int, most: int) -> str:
 
 def _kept_in_solids(version: ScriptVersion | None, artifacts: list) -> _Pieces | None:
     """The version as its kept solids print it, or ``None`` where it is not kept in
-    solids or a solid a part places has no mesh on disk: it is then printed from
-    its part files, as a version built before solids were kept is."""
-    placed = placements(version.parts if version is not None else None)
-    if placed is None:
-        return None
-    meshes = {a.part: a.path for a in artifacts if a.kind == "solid_glb"}
-    wanted = sorted({solid for solid, _ in placed})
-    if wanted != list(range(len(wanted))) or any(
-        solid not in meshes or not os.path.exists(meshes[solid]) for solid in wanted
-    ):
-        return None
-    world = sorted((a for a in artifacts if a.kind == "stl"), key=lambda a: a.part)
-    kept_whole = len(world) == len(version.parts) and all(os.path.exists(a.path) for a in world)
-    return _Pieces(
-        [meshes[solid] for solid in wanted],
-        list(version.parts),
-        [a.path for a in world] if kept_whole else None,
-    )
+    solids: it is then printed from its part files, as a version built before
+    solids were kept is. A 404 where a solid a part places has no mesh on disk."""
+    parts = version.parts if version is not None else None
+    meshes = kept_meshes(parts, artifacts, "printed")
+    return None if meshes is None else _Pieces(meshes, list(parts))
 
 
 async def _print_pieces(store: ScopedStore, version_id: int) -> _Pieces:

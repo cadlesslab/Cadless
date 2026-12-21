@@ -45,11 +45,14 @@ export interface PartViewState {
   hiddenParts: readonly number[];
   highlightedParts: readonly number[];
   selectedPart: number | null;
+  /** The parts a chapter being played shows, every other one hidden; absent or null for all. */
+  chapterParts?: readonly number[] | null;
 }
 
 /** Show or hide part `part`, and light it while it is picked out or selected. */
 export function showPart(group: THREE.Object3D, part: number, view: PartViewState, color: THREE.Color): void {
-  group.visible = !view.hiddenParts.includes(part);
+  group.visible =
+    !view.hiddenParts.includes(part) && (view.chapterParts == null || view.chapterParts.includes(part));
   const lit = view.selectedPart === part || view.highlightedParts.includes(part);
   light(group, lit ? color : null);
 }
@@ -77,11 +80,17 @@ export function followPartView(
       shown &&
       state.hiddenParts === shown.hiddenParts &&
       state.highlightedParts === shown.highlightedParts &&
-      state.selectedPart === shown.selectedPart
+      state.selectedPart === shown.selectedPart &&
+      state.chapterParts === shown.chapterParts
     ) {
       return;
     }
-    shown = { hiddenParts: state.hiddenParts, highlightedParts: state.highlightedParts, selectedPart: state.selectedPart };
+    shown = {
+      hiddenParts: state.hiddenParts,
+      highlightedParts: state.highlightedParts,
+      selectedPart: state.selectedPart,
+      chapterParts: state.chapterParts,
+    };
     groups.forEach((group, part) => showPart(group, part, state, color()));
   };
   apply();

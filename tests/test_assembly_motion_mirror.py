@@ -38,7 +38,13 @@ def _ts_number(name: str) -> float:
 
 @pytest.mark.parametrize(
     "name",
-    ["HEADING_EPSILON", "MAX_EXPLODE_FRACTION", "MAX_TRAVEL_PER_PART", "SAME_HEADING_TOLERANCE"],
+    [
+        "HEADING_EPSILON",
+        "MAX_EXPLODE_FRACTION",
+        "MAX_TRAVEL_PER_PART",
+        "SAME_HEADING_TOLERANCE",
+        "MOST_CHAPTERS",
+    ],
 )
 def test_the_viewport_and_the_engine_hold_each_limit_at_one_value(name):
     assert _ts_number(name) == getattr(assembly_motion, name)

@@ -113,6 +113,42 @@ describe("viewerSubject", () => {
       expect(s.placements).toEqual([]);
     });
 
+    it("draws an unverified copy kept only in solids from its whole assembly file, as its parts", () => {
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const s = viewerSubject(
+        version({ artifacts: [...solids, whole] as Version["artifacts"], parts, unverified: true }),
+        null,
+        false,
+      );
+      expect(s.urls).toEqual([drawnUrl({ id: 7, unverified: true }, "assembly_glb")]);
+      expect(s.parts).toEqual([0, 1, 2]);
+      expect(s.emptyReason).toBeNull();
+    });
+
+    it("says the model would not load where an unverified copy's whole file was refused", () => {
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const s = viewerSubject(
+        version({ artifacts: [...solids, whole] as Version["artifacts"], parts, unverified: true }),
+        null,
+        false,
+        true,
+      );
+      expect(s.urls).toEqual([]);
+      expect(s.emptyReason).not.toBeNull();
+    });
+
+    it("draws a version holding only its whole assembly file in one part as one object", () => {
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const s = viewerSubject(
+        version({ artifacts: [whole] as Version["artifacts"], parts: [parts[0]], unverified: true }),
+        null,
+        false,
+      );
+      expect(s.urls).toEqual([drawnUrl({ id: 7, unverified: true }, "assembly_glb")]);
+      expect(s.parts).toEqual([]);
+      expect(s.emptyReason).toBeNull();
+    });
+
     it("draws a model in one part from its solid once no part file is kept", () => {
       const one = [{ ...parts[1], index: 0, solid: 0 }];
       const s = viewerSubject(

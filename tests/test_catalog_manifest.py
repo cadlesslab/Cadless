@@ -505,3 +505,119 @@ def test_a_version_s_metrics_written_back_into_an_item_are_what_the_item_recorde
     assert filed.bbox == pytest.approx((12400.0, 8400.0, 6900.0))
     assert written_back.volume == 158.058
     assert written_back.bbox == (12.4, 8.4, 6.9)  # the decimals it was authored with
+
+
+# --- a step kept in solids -------------------------------------------------------
+
+_AT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _moved(x: float) -> list[float]:
+    return [*_AT[:3], x, *_AT[4:]]
+
+
+def _kept(solids: int) -> dict[str, str]:
+    files = {}
+    for kind, suffix in (("solid_glb", "glb"), ("solid_step", "step")):
+        for n in range(solids):
+            files[kind if n == 0 else f"{kind}:{n}"] = f"artifacts/01/solid_{n}.{suffix}"
+    return files
+
+
+def _wheels(count: int) -> list[dict]:
+    """A body, solid 0, then ``count`` wheels, all solid 1."""
+    return [{"solid": 0, "location": _AT}] + [
+        {"solid": 1, "location": _moved(10.0 * n)} for n in range(count)
+    ]
+
+
+def test_a_step_kept_in_solids_loads_with_a_part_per_placement(tmp_path):
+    item = tmp_path / "item"
+    names = ["body", "w0", "w1", "w2", "w3"]
+    step = _step(artifacts=_kept(2), placements=_wheels(4), parts=names)
+    _write_item(item, {"id": "h", "name": "H", "steps": [step]})
+    loaded = load_manifest(item).steps[0]
+    assert loaded.part_count() == 5
+    assert [p.solid for p in loaded.placements] == [0, 1, 1, 1, 1]
+    assert loaded.parts == names
+
+
+def test_a_step_kept_in_solids_is_drawn_a_part_per_placement_not_per_glb(tmp_path):
+    """Its motion names five parts though it keeps two glb files."""
+    item = tmp_path / "item"
+    _write_item(
+        item, {"id": "h", "name": "H", "steps": [_step(artifacts=_kept(2), placements=_wheels(4))]}
+    )
+    assert load_manifest(item).steps[0].drawn_parts() == range(5)
+
+
+def test_a_motion_over_a_step_s_placements_is_read_against_them(tmp_path):
+    """A motion naming five parts passes over five placements and is refused over
+    the two kept glbs those placements share."""
+    from cadless.assembly_guide import motion_payload
+
+    item = tmp_path / "item"
+    motion = motion_payload(list(range(5)), [[], [1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0]])
+    (item / "artifacts" / "01").mkdir(parents=True)
+    (item / "artifacts" / "01" / "assembly.json").write_text(json.dumps(motion))
+    step = _step(
+        artifacts={**_kept(2), "assembly": "artifacts/01/assembly.json"}, placements=_wheels(4)
+    )
+    _write_item(item, {"id": "h", "name": "H", "steps": [step]})
+    assert load_manifest(item).steps[0].drawn_parts() == range(5)
+
+    two = {**step, "placements": _wheels(1)}
+    _write_item(item, {"id": "h", "name": "H", "steps": [two]})
+    with pytest.raises(ValueError, match="not a motion the viewport can play"):
+        load_manifest(item)
+
+
+@pytest.mark.parametrize(
+    ("artifacts", "placements", "match"),
+    [
+        (_kept(2), None, "or does neither"),
+        ({}, _wheels(1), "or does neither"),
+        ({**_kept(2), "solid_step:2": "artifacts/01/solid_2.step"}, _wheels(1), "unequal"),
+        (_kept(2), [{"solid": 1, "location": _AT}, {"solid": 0, "location": _AT}], "first place"),
+        (_kept(2), [{"solid": 0, "location": _AT}, {"solid": 2, "location": _AT}], "first place"),
+        (_kept(2), [{"solid": 0, "location": _AT}], "keeps 2 solids, and its parts place 1"),
+        (_kept(1), [], "from 1 to"),
+        (_kept(1), [{"solid": 0, "location": _AT[:11]}], "twelve finite numbers"),
+        (_kept(1), [{"solid": 0, "location": [2.0, *_AT[1:]]}], "twelve finite numbers"),
+        (_kept(1), [{"solid": 0, "location": _moved(1e9)}], "twelve finite numbers"),
+        (
+            {**_kept(1), "stl": "artifacts/01/model_p0.stl"},
+            [{"solid": 0, "location": _AT}, {"solid": 0, "location": _moved(5.0)}],
+            "part files hold 1",
+        ),
+    ],
+    ids=[
+        "solids-unplaced",
+        "placements-without-solids",
+        "kinds-unequal",
+        "numbered-out-of-order",
+        "past-the-solids",
+        "a-solid-nothing-places",
+        "no-parts",
+        "location-short",
+        "location-not-a-turn",
+        "location-out-of-reach",
+        "part-files-of-another-count",
+    ],
+)
+def test_a_step_kept_in_solids_that_does_not_place_them_is_refused(
+    tmp_path, artifacts, placements, match
+):
+    item = tmp_path / "item"
+    step = _step(artifacts=artifacts, **({} if placements is None else {"placements": placements}))
+    _write_item(item, {"id": "h", "name": "H", "steps": [step]})
+    with pytest.raises(ValueError, match=match):
+        load_manifest(item)
+
+
+def test_names_for_a_step_kept_in_solids_are_one_a_placement(tmp_path):
+    item = tmp_path / "item"
+    step = _step(artifacts=_kept(2), placements=_wheels(4), parts=["body", "w0"])
+    _write_item(item, {"id": "h", "name": "H", "steps": [step]})
+    with pytest.raises(ValueError, match="gives 2 names, but the step's files hold 5"):
+        load_manifest(item)

@@ -286,6 +286,79 @@ describe("ExportShare", () => {
   });
 });
 
+/** A kit kept in solids: a body and four wheels placing one solid, and no part file. */
+function kitInSolids(kinds = ["solid_step", "assembly_glb", "assembly_step"]): Version {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const names = ["body", "wheel", "wheel", "wheel", "wheel"];
+  // Each solid's own files, one per solid; anything else once.
+  const own = ["solid_glb", ...kinds.filter((kind) => kind === "solid_step")];
+  const base = version(kinds.filter((kind) => !own.includes(kind)));
+  const solids = own.flatMap((kind) => [0, 1].map((part) => ({ kind, bytes: 1, part })));
+  return {
+    ...base,
+    artifacts: [...base.artifacts, ...solids] as Version["artifacts"],
+    parts: names.map((name, index) => ({
+      index, name, path: [], color: null, solid: index === 0 ? 0 : 1, location: at,
+    })),
+  };
+}
+
+describe("ExportShare kept in solids", () => {
+  it("offers each distinct part once, with how many the kit places", () => {
+    renderShare(kitInSolids());
+
+    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows[0]).toMatch(/^body(?!.*×)/);
+    expect(rows[1]).toMatch(/^wheel × 4/);
+    expect(rows[2]).toMatch(/^Whole model/);
+    expect(screen.getAllByRole("button", { name: /^wheel / })).toHaveLength(3);
+  });
+
+  it("saves a distinct part's file from its solid, whatever placed it", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare(kitInSolids());
+
+    fireEvent.click(screen.getByRole("button", { name: "wheel STL" }));
+
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/solids/1/file/stl");
+    await waitFor(() => expect(screen.getByText("wheel STL downloaded")).toBeInTheDocument());
+  });
+
+  it("saves the whole as a file of its own", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare(kitInSolids());
+
+    fireEvent.click(screen.getByRole("button", { name: "Whole model 3MF" }));
+
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/artifacts/3mf");
+  });
+
+  it("offers no STEP of the whole where none is kept", () => {
+    renderShare(kitInSolids(["assembly_glb"]));
+
+    expect(screen.queryByRole("button", { name: "Whole model STEP" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Whole model STL" })).toBeInTheDocument();
+  });
+
+  it("offers its distinct parts in place of part files it also keeps", () => {
+    renderShare(kitInSolids(["solid_step", "assembly_glb", "assembly_step", "stl", "step"]));
+
+    const outside = screen.getAllByRole("button").filter((b) => !b.closest(".export-parts"));
+    expect(outside.map((b) => b.textContent)).not.toContain("STL");
+    expect(outside.map((b) => b.textContent)).not.toContain("STEP");
+  });
+
+  it("offers printing for a kit with no part file of its own", () => {
+    renderShare(kitInSolids());
+
+    expect(screen.getByRole("button", { name: /Print/ })).toBeInTheDocument();
+  });
+});
+
 describe("ExportShare printing", () => {
   afterEach(() => vi.clearAllMocks());
 

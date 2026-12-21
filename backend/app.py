@@ -577,6 +577,7 @@ ROUTER_MODULES = (
     "packages",
     "printing",
     "scene",
+    "items",
 )
 
 # Where a distribution installed beside this one says it has a router to add.
