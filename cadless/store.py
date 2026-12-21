@@ -1730,8 +1730,9 @@ class Store:
             ).fetchall():
                 version_project[r["id"]] = r["project_id"]
                 seeds.setdefault(r["project_id"], r["id"])
+        known: dict[int, Any] = {}
         roots = {
-            project_id: _lineage_root(project_id, projects, version_project)
+            project_id: _lineage_root(project_id, projects, version_project, known)
             for project_id in {r["project_id"] for r in unsettled}
         }
         items = sorted({root for root in roots.values() if isinstance(root, str)})
@@ -3793,28 +3794,47 @@ async def _carry_publish_forward(db) -> None:
 _BROKEN = object()
 
 
-def _lineage_root(project_id: int, projects: Mapping[int, Any], version_project: Mapping[int, int]):
+def _lineage_root(
+    project_id: int,
+    projects: Mapping[int, Any],
+    version_project: Mapping[int, int],
+    known: dict[int, Any] | None = None,
+):
     """Where ``project_id``'s copies and branches lead: a catalog id, ``None`` or :data:`_BROKEN`.
 
     ``None`` is a person's own project at the end of the line, whose files are
     the engine's own builds. Walked to the end, so a copy of a copy answers for
     the item at the bottom of the line.
+
+    ``known`` holds what earlier walks found, by project, and is given every
+    project this walk passes: each leads where the walk does, so a line of
+    copies is walked once rather than again from each of them.
     """
-    seen: set[int] = set()
+    known = {} if known is None else known
+    seen: list[int] = []
     current: int | None = project_id
     while True:
+        if current in known:
+            found = known[current]
+            break
         if current is None or current in seen or current not in projects:
-            return _BROKEN
-        seen.add(current)
+            found = _BROKEN
+            break
+        seen.append(current)
         project = projects[current]
         if project["catalog_item_id"] is not None:
-            return project["catalog_item_id"]
+            found = project["catalog_item_id"]
+            break
         if project["derived_from_project_id"] is not None:
             current = project["derived_from_project_id"]
         elif project["branched_from_version_id"] is not None:
             current = version_project.get(project["branched_from_version_id"])
         else:
-            return None
+            found = None
+            break
+    for passed in seen:
+        known[passed] = found
+    return found
 
 
 def _made_by_copying(versions, projects: Mapping[int, Any], seeds: Mapping[int, int]) -> set[int]:

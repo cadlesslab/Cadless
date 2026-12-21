@@ -2502,3 +2502,36 @@ def test_a_version_serving_no_files_whose_rebuild_cannot_be_measured_is_refused_
 
     assert rerun.status_code == 409
     assert "cannot be built again" in rerun.json()["detail"]
+
+
+def test_settling_a_long_line_of_copies_walks_each_copy_once():
+    """A line of copies was walked again from each copy: quadratic in its length
+    (21.8 s for 20,000 copies at start). Each project's end is now found once."""
+    from collections import UserDict
+
+    from cadless import store as store_module
+
+    class Counted(UserDict):
+        reads = 0
+
+        def __getitem__(self, key):
+            Counted.reads += 1
+            return super().__getitem__(key)
+
+    length = 400
+    projects = Counted(
+        {
+            n: {
+                "catalog_item_id": "kit" if n == 0 else None,
+                "derived_from_project_id": n - 1 if n else None,
+                "branched_from_version_id": None,
+            }
+            for n in range(length)
+        }
+    )
+    known: dict = {}
+
+    roots = [store_module._lineage_root(n, projects, {}, known) for n in reversed(range(length))]
+
+    assert roots == ["kit"] * length
+    assert Counted.reads <= 2 * length
