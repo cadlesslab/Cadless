@@ -1130,6 +1130,112 @@ def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_is_refused_say
         flatten_closure(sent.items, sent.root)
 
 
+# --- a tree placing parts of a recipe that builds several ---------------------------
+
+#: A model build of three parts: one box placed twice, the second turned, and a
+#: cylinder; so two distinct solids, the box first placed at place 0.
+KIT = (
+    "from build123d import *\n\nparams = {'w': 6.0}\n\n"
+    "box = Box(params['w'], 2, 3)\n"
+    "result = Compound(children=[\n"
+    "    Location((10, 0, 0)) * box,\n"
+    "    Location((0, 20, 0), (0, 0, 90)) * box,\n"
+    "    Pos(0, 0, 5) * Cylinder(1, 2),\n"
+    "])\n"
+)
+
+
+def _kit_parts(params: dict | None = None):
+    """The kit built as the worker keeps it: each distinct solid at its own origin,
+    and the layout's solid and location of each part."""
+    from cadless import exporters
+
+    code = apply_param_overrides(KIT, params) if params else KIT
+    tree = build_tree(run_script(code, "<kit>")["result"])
+    prepared = exporters.prepare(tree, mesh=False)
+    layout = [
+        {"solid": prepared.owner[p], "location": exporters.location_numbers(prepared, p)}
+        for p in range(len(tree.parts))
+    ]
+    return prepared, layout
+
+
+def _kit_tree(layout: list[dict], *, with_place: bool = True, poses=None) -> MembersNode:
+    """The kit's tree as a kept build's: a member per part placing its distinct solid."""
+    from cadless.item_key import location_pose
+
+    first: dict[int, int] = {}
+    for place, part in enumerate(layout):
+        first.setdefault(part["solid"], place)
+    members = []
+    for place, part in enumerate(layout):
+        n = part["solid"]
+        at = (first[n], tuple(layout[first[n]]["location"])) if with_place else None
+        node = LeafNode(f"{n:064x}", KIT, {"w": 6.0}, None, part=n, part_at=at)
+        pose = poses[place] if poses else tuple(location_pose(part["location"]))
+        members.append(Member(f"p{place}", node, pose))
+    return MembersNode(None, tuple(members))
+
+
+def _placed(definition, pose):
+    """``definition``, a solid at its own origin, placed at ``pose`` as a member places it."""
+    from build123d import Location, Solid
+
+    x, y, z, qx, qy, qz, qw = pose
+    from OCP.gp import gp_Quaternion, gp_Trsf, gp_Vec
+    from OCP.TopLoc import TopLoc_Location
+
+    trsf = gp_Trsf()
+    trsf.SetRotation(gp_Quaternion(qx, qy, qz, qw))
+    trsf.SetTranslationPart(gp_Vec(x, y, z))
+    return Solid(definition).moved(Location(TopLoc_Location(trsf)))
+
+
+def test_a_tree_of_a_recipes_parts_flattens_to_a_script_building_each_part_where_it_is_placed():
+    from cadless.item_key import location_pose
+
+    prepared, layout = _kit_parts()
+    poses = [tuple(location_pose(part["location"])) for part in layout]
+    # A node edit: the first box moved, the cylinder raised.
+    poses[0] = (40.0, 5.0, 0.0, *poses[0][3:])
+    poses[2] = (poses[2][0], poses[2][1], 30.0, *poses[2][3:])
+    sent = to_closure(_kit_tree(layout, poses=poses))
+
+    built = _built(flatten_closure(sent.items, sent.root, sent.parts).code)
+
+    assert [p.name for p in built.parts] == ["p0", "p1", "p2"]
+    for place, part in enumerate(built.parts):
+        expected = _placed(prepared.definitions[prepared.owner[place]], poses[place])
+        assert _same_solid(part.solid, expected), place
+
+
+def test_an_unedited_tree_of_a_recipes_parts_builds_the_recipes_own_parts():
+    sent = to_closure(_kit_tree(_kit_parts()[1]))
+    original = _built(KIT)
+
+    built = _built(flatten_closure(sent.items, sent.root, sent.parts).code)
+
+    assert len(built.parts) == len(original.parts)
+    for part, own in zip(built.parts, original.parts, strict=True):
+        assert _same_solid(part.solid, own.solid)
+
+
+def test_parts_of_one_recipe_with_one_set_of_params_build_the_recipe_once():
+    sent = to_closure(_kit_tree(_kit_parts()[1]))
+
+    flat = flatten_closure(sent.items, sent.root, sent.parts)
+
+    assert flat.code.count("_flat_recipe_0(") == 2  # its def, and the one call
+    assert flat.params == {"p0:w": 6.0}
+
+
+def test_a_part_whose_place_the_store_never_recorded_is_still_refused():
+    sent = to_closure(_kit_tree(_kit_parts()[1], with_place=False))
+
+    with pytest.raises(FlattenRefused, match="one solid of a recipe that builds several"):
+        flatten_closure(sent.items, sent.root, sent.parts)
+
+
 # --- chapters: each distinct sub-assembly once, then its parent --------------------
 
 

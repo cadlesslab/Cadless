@@ -72,6 +72,25 @@ class Stored:
 
 
 @dataclass(frozen=True)
+class PartOf:
+    """What builds a :class:`Stored` part of a recipe that builds several: the recipe
+    with its params, and where the build of the whole first places the part.
+
+    ``place`` is the part's place among the solids the whole build makes, in the
+    order ``result.solids()`` gives them, and ``location`` that place's twelve
+    numbers (three rows of a turn and a move), as the build's layout records it.
+    The stored part is the solid at ``place`` moved back by ``location``: never
+    sent to a worker, only written out by a script that builds the whole.
+    """
+
+    recipe: str
+    params: Mapping[str, object]
+    types: Mapping[str, str] | None
+    place: int
+    location: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class Placement:
     """The item labelled ``ref``, named ``name`` where it is placed, at the pose ``at``.
 

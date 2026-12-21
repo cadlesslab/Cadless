@@ -250,7 +250,9 @@ async def write_tree(
         else:
             # Off the loop: the script is gated leaf by leaf and whole, which a
             # tree of many leaves takes seconds over.
-            code, parameters, from_tree = await asyncio.to_thread(_script_of, parent, made, was)
+            code, parameters, from_tree = await asyncio.to_thread(
+                _script_of, parent, made, was, scale=scale if parent is not None else 1.0
+            )
         # Filed in millimetres, as every other writer of a version files its size:
         # a build measures in the script's units.
         filed_scale = scale if parent is not None else 1.0
@@ -347,7 +349,7 @@ def _failed(res) -> BuildFailed:
 
 
 def _script_of(
-    version: ScriptVersion | None, made: Node, was: Node | None
+    version: ScriptVersion | None, made: Node, was: Node | None, *, scale: float = 1.0
 ) -> tuple[str | None, dict, bool]:
     """The script, parameters and mark of the version that writes ``made`` over ``version``.
 
@@ -359,11 +361,14 @@ def _script_of(
     unmarked, its params that script's literal: so a version written by a node
     edit is read, re-run and edited as a script, as any other is.
 
-    A tree no one script can hold -- one placing a solid of a recipe that builds
-    several, which builds only with the rest, or one whose script would be past
-    its cap or refused by the gate -- keeps the version's script (none, without
-    a version), which then does not hold the change, and is marked so it is
-    changed only by node edits.
+    A solid of a recipe that builds several is written as the whole recipe,
+    the solid taken out of it at the place its build first put it, where the
+    store recorded that place. A tree no one script can hold -- one placing
+    such a solid whose place was never recorded, or one built at another scale
+    than 1 (``scale``: the stored part is in millimetres, its recipe in its
+    own units), or one whose script would be past its cap or refused by the
+    gate -- keeps the version's script (none, without a version), which then
+    does not hold the change, and is marked so it is changed only by node edits.
     """
     if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
         kept = (
@@ -386,7 +391,11 @@ def _script_of(
     if isinstance(made, MembersNode):
         sent = to_closure(made)
         try:
-            flat = flatten_closure(sent.items, sent.root)
+            if sent.parts and scale != 1.0:
+                raise FlattenRefused(
+                    "a member is one solid of a recipe built at another scale than its parts"
+                )
+            flat = flatten_closure(sent.items, sent.root, sent.parts)
         except FlattenRefused as refused:
             logger.info(
                 "a node edit's tree is not written as one script: %s", sent.told(str(refused))

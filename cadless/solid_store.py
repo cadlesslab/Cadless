@@ -1590,6 +1590,7 @@ async def store_solid(
     part: int | None = None,
     patient: bool = False,
     toolchains: dict[frozenset[str], str] | None = None,
+    part_at: tuple[int, Sequence[float]] | None = None,
 ) -> Stored:
     """Store a solid's files and record them, as :meth:`SolidStore.put` takes them.
 
@@ -1633,7 +1634,10 @@ async def store_solid(
 
     ``part`` stores one solid of a recipe that builds several: the ``part``-th
     of its distinct solids, under :func:`~cadless.item_key.part_key` of the
-    recipe's leaf key, its node recording which it is.
+    recipe's leaf key, its node recording which it is; and, given ``part_at``,
+    where the build of the whole first places it -- its place among the build's
+    solids and that place's location -- so a script can take it from the whole
+    (:class:`~cadless.closure.PartOf`). Recorded only as the node is first written.
     """
     named = _named(built_on)
     leaf, toolchain = await asyncio.to_thread(
@@ -1654,7 +1658,18 @@ async def store_solid(
     try:
         return await _to_its_end(
             _stored_then(
-                store, solids, source, key, toolchain, recipe, params, types, then, leaf, part
+                store,
+                solids,
+                source,
+                key,
+                toolchain,
+                recipe,
+                params,
+                types,
+                then,
+                leaf,
+                part,
+                part_at,
             )
         )
     finally:
@@ -1671,8 +1686,13 @@ async def store_parts(
     types: Mapping[str, str],
     built_on: str | None,
     then: Callable[[Stored], Awaitable[object]],
+    layout: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Store each of ``sources`` as the part of ``recipe`` its place names, as :func:`store_solid` does.
+
+    ``layout`` is the build's, as :func:`cadless.members.kit_record` reads it:
+    each part's node records the first place laying it out and that place's
+    location, where it gives them.
 
     ``built_on`` is the toolchain the build names, checked for each part as
     :func:`store_solid` checks it.
@@ -1707,6 +1727,10 @@ async def store_parts(
     try:
         deadline = asyncio.timeout(_PARTS_SECS)
         toolchains: dict[frozenset[str], str] = {}
+        first: dict[int, tuple[int, Sequence[float]]] = {}
+        for place, laid in enumerate(layout or ()):
+            if "solid" in laid and "location" in laid:
+                first.setdefault(laid["solid"], (place, laid["location"]))
         async with deadline:
             for number, source in enumerate(sources):
                 await store_solid(
@@ -1721,6 +1745,7 @@ async def store_parts(
                     part=number,
                     patient=True,
                     toolchains=toolchains,
+                    part_at=first.get(number),
                 )
     except TimeoutError:
         if not deadline.expired():
@@ -1744,9 +1769,10 @@ async def _stored_then(
     then: Callable[[Stored], Awaitable[object]] | None,
     leaf: str,
     part: int | None,
+    part_at: tuple[int, Sequence[float]] | None = None,
 ) -> Stored:
     stored = await _files_and_rows(
-        store, solids, source, key, toolchain, recipe, params, types, leaf, part
+        store, solids, source, key, toolchain, recipe, params, types, leaf, part, part_at
     )
     if then is not None:
         await then(stored)
@@ -1764,6 +1790,7 @@ async def _files_and_rows(
     types: Mapping[str, str],
     leaf: str,
     part: int | None,
+    part_at: tuple[int, Sequence[float]] | None = None,
 ) -> Stored:
     recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, leaf)
     doc: dict[str, object] = {
@@ -1773,6 +1800,9 @@ async def _files_and_rows(
     }
     if part is not None:
         doc["part"] = part
+        if part_at is not None:
+            doc["place"] = part_at[0]
+            doc["location"] = [float(v) for v in part_at[1]]
     rows = {
         "doc": doc,
         "recipe": recorded,

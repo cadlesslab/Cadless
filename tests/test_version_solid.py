@@ -944,6 +944,21 @@ def _tree_kept(store, solids, version, sources, owner=A):
     )
 
 
+def test_each_part_of_a_kept_build_records_where_the_build_first_places_it(store, solids, tmp_path):
+    """So a node edit can write a script taking each part out of the whole build."""
+    version = _version(store, A, parts=_CAR_PARTS)
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    tree = asyncio.run(store.version_tree(version.id))
+
+    body, axle = tree.members
+    first_wheel, second_wheel = axle.node.members
+    assert body.node.part_at == (0, tuple(map(float, _CAR[0]["location"])))
+    # The wheel is laid out twice, first at place 1.
+    assert first_wheel.node.part_at == (1, tuple(map(float, _CAR[1]["location"])))
+    assert second_wheel.node.part_at == first_wheel.node.part_at
+
+
 def test_a_build_of_several_parts_asks_the_worker_its_toolchain_once(store, solids, tmp_path):
     made, _ = solids
     asked = []

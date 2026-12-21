@@ -688,13 +688,69 @@ def _one_member():
     return MembersNode(None, (Member("body", LeafNode(None, BOX, {"w": 2.0})),))
 
 
+#: A model build of two parts, a box and a cylinder, as a kept build's tree holds it:
+#: each part one solid of the whole, recorded with where the build first places it.
+_KIT = (
+    "from build123d import *\nparams = {'w': 3.0}\n"
+    "result = Compound(children=[Box(params['w'], 1, 1), Pos(0, 0, 4) * Cylinder(1, 2)])\n"
+)
+
+
+def _kit_tree(*, recorded: bool = True) -> MembersNode:
+    from cadless import exporters
+    from cadless.assembly_tree import build_tree
+    from cadless.item_key import location_pose
+
+    prepared = exporters.prepare(build_tree(run_script(_KIT, "<kit>")["result"]), mesh=False)
+    members = []
+    for place in range(2):
+        location = tuple(exporters.location_numbers(prepared, place))
+        node = LeafNode(
+            f"{place:064x}",
+            _KIT,
+            {"w": 3.0},
+            None,
+            part=place,
+            part_at=(place, location) if recorded else None,
+        )
+        members.append(Member(f"p{place}", node, tuple(location_pose(location))))
+    return MembersNode(None, tuple(members))
+
+
+def test_a_node_edit_of_a_model_build_writes_an_unmarked_script_building_the_edited_tree():
+    tree = _kit_tree()
+    moved = MembersNode(
+        None, (replace(tree.members[0], pose=(9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)), tree.members[1])
+    )
+
+    code, parameters, from_tree = node_edits._script_of(None, moved, tree)
+
+    assert from_tree is False
+    assert parameters == {"p0:w": 3.0}
+    box, _cylinder = run_script(code, "<flat>")["result"].solids()
+    assert box.bounding_box().center().X == pytest.approx(9.0 + 1.5)
+
+
+@pytest.mark.parametrize(
+    ("tree", "scale"),
+    [(_kit_tree(recorded=False), 1.0), (_kit_tree(), 1000.0)],
+    ids=["place-never-recorded", "another-scale"],
+)
+def test_a_node_edit_of_a_model_build_no_script_holds_keeps_the_script_marked(tree, scale):
+    version = SimpleNamespace(code=_KIT, parameters={"w": 3.0}, from_tree=False)
+
+    code, _parameters, from_tree = node_edits._script_of(version, tree, None, scale=scale)
+
+    assert (code, from_tree) == (_KIT, True)
+
+
 @pytest.fixture
 def unflattened(monkeypatch):
     """Every tree a node edit writes is one no one script holds, as a tree placing one
     solid of a recipe that builds several is: its version keeps its parent's script,
     marked ``from_tree``."""
 
-    def refused(items, root):
+    def refused(items, root, parts=None):
         raise FlattenRefused("a member is one solid of a recipe that builds several")
 
     monkeypatch.setattr(node_edits, "flatten_closure", refused)
@@ -1505,13 +1561,13 @@ def test_a_node_edits_script_is_written_off_the_event_loop(hosted, monkeypatch):
     on_loop = []
     real = node_edits.flatten_closure
 
-    def watched(items, root):
+    def watched(items, root, parts=None):
         try:
             asyncio.get_running_loop()
             on_loop.append(True)
         except RuntimeError:
             on_loop.append(False)
-        return real(items, root)
+        return real(items, root, parts)
 
     monkeypatch.setattr(node_edits, "flatten_closure", watched)
 

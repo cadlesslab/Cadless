@@ -2637,6 +2637,7 @@ class Store:
                 types=types,
                 built_on=built_on,
                 then=hold,
+                layout=parts,
             )
             # Off the event loop: a layout may hold thousands of groups.
             built = await asyncio.to_thread(build_nodes, parts, held)
@@ -2765,6 +2766,7 @@ class Store:
                         params.get("values", {}),
                         params.get("types"),
                         doc.get("part"),
+                        _part_at(doc),
                     )
                 read[key] = made
                 return made
@@ -3903,3 +3905,19 @@ def get_store() -> Store:
     if _default_store is None:
         _default_store = Store()
     return _default_store
+
+
+def _part_at(doc: Mapping[str, Any]) -> tuple[int, tuple[float, ...]] | None:
+    """Where a part node's whole build first places it, as its document records it,
+    or ``None`` where it records none or not as a place and twelve finite numbers."""
+    place, location = doc.get("place"), doc.get("location")
+    if (
+        doc.get("part") is None
+        or type(place) is not int
+        or place < 0
+        or not isinstance(location, list)
+        or len(location) != 12
+        or not all(type(v) in (int, float) and math.isfinite(v) for v in location)
+    ):
+        return None
+    return place, tuple(float(v) for v in location)

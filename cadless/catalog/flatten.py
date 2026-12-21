@@ -91,6 +91,7 @@ from cadless.closure import (
     ClosureRefused,
     Leaf,
     Members,
+    PartOf,
     ResolvedLeaf,
     Stored,
     composed,
@@ -98,6 +99,7 @@ from cadless.closure import (
     turn_rows,
 )
 from cadless.item_key import canonical_params, canonical_recipe, typed_params
+from cadless.param_types import literal_types
 from cadless.params import PARAMS_VARIABLE, apply_param_overrides, extract_params
 from cadless.validation import validate_recipe
 
@@ -137,6 +139,10 @@ class FlatLeaf:
     params: dict[str, object]
     types: dict[str, str]
     keys: dict[str, str]
+    #: For one solid of a recipe that builds several: the whole build it is taken
+    #: from, by its place in the script's builds, and where in that build it is
+    #: (:class:`~cadless.closure.PartOf`'s place and location).
+    part: tuple[int, int, tuple[float, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -196,28 +202,40 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     )
 
 
-def flatten_closure(items: Mapping[str, Leaf | Members | Stored], root: str) -> Flattened:
+def flatten_closure(
+    items: Mapping[str, Leaf | Members | Stored],
+    root: str,
+    parts: Mapping[str, PartOf] | None = None,
+) -> Flattened:
     """The closure ``root`` heads in ``items``, a tree of members already resolved
     to leaves and placements, as one script, with no motion.
 
     For a version's tree of nodes, whose closure is built from the tree rather
     than from items, so there is no item to read a release or a step from.
-    Refused as :func:`flatten` refuses, and for a leaf held by its key alone (a
-    :class:`~cadless.closure.Stored` leaf, one solid of a recipe that builds
-    several): no recipe builds it alone, so no script can hold it.
+
+    A leaf held by its key alone (a :class:`~cadless.closure.Stored` leaf, one
+    solid of a recipe that builds several) is written as ``parts`` says it is
+    built: the whole recipe run once for each set of params its parts share,
+    and the solid at the part's place taken from it, moved back by where that
+    build placed it, so it stands at its own origin as the store keeps it.
+    Refused as :func:`flatten` refuses, and for a stored leaf ``parts`` does not
+    name: no recipe builds it alone, so no script can hold it.
     """
-    if any(isinstance(item, Stored) for item in items.values()):
+    parts = parts or {}
+    if any(isinstance(item, Stored) and label not in parts for label, item in items.items()):
         raise FlattenRefused(
             "a member is one solid of a recipe that builds several, which no script builds alone"
         )
     if isinstance(items.get(root), Leaf):
         raise FlattenRefused("a tree that is one leaf is its own recipe, not a flattened script")
     try:
-        _bounded(_least_size(items.values()))  # type: ignore[arg-type]
+        recipes = [Leaf(part.recipe, part.params) for part in parts.values()]
+        _bounded(_least_size([*items.values(), *recipes]))  # type: ignore[list-item]
         resolved = resolve(items, root, _identity())
+        whole = _parts_of(resolved.leaves, parts)
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
-    leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
+    leaves, ordinals = _leaves(whole, resolved.parts)
     prefix = _prefix({leaf.recipe for leaf in leaves})
     _bounded(_written_size(leaves, resolved.parts, prefix))
     code = _Script(leaves, prefix).write(resolved.parts)
@@ -225,6 +243,35 @@ def flatten_closure(items: Mapping[str, Leaf | Members | Stored], root: str) -> 
     return Flattened(
         code=code, params=_literal(leaves), leaves=tuple(leaves), parts=ordinals, motion=None
     )
+
+
+def _parts_of(
+    resolved: Sequence[ResolvedLeaf], parts: Mapping[str, PartOf]
+) -> list[ResolvedLeaf | tuple[ResolvedLeaf, PartOf]]:
+    """``resolved``, each stored leaf beside what builds it, its params typed as a
+    leaf's are. Raises :class:`ClosureRefused` for params its recipe cannot take."""
+    found: list[ResolvedLeaf | tuple[ResolvedLeaf, PartOf]] = []
+    for leaf in resolved:
+        if not leaf.stored:
+            found.append(leaf)
+            continue
+        part = parts[leaf.label]
+        try:
+            literal = extract_params(part.recipe)
+            types = dict(part.types) if part.types is not None else literal_types(literal)
+            params = typed_params({**literal, **part.params}, types)
+        except (ValueError, TypeError) as refused:
+            raise ClosureRefused(f"the part {leaf.label!r} cannot be built: {refused}") from None
+        if (
+            not isinstance(part.place, int)
+            or isinstance(part.place, bool)
+            or part.place < 0
+            or len(part.location) != 12
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in part.location)
+        ):
+            raise ClosureRefused(f"where the part {leaf.label!r} is built cannot be read")
+        found.append((ResolvedLeaf(leaf.key, leaf.label, part.recipe, params, types), part))
+    return found
 
 
 def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
@@ -366,22 +413,36 @@ def _prefix(recipes: Iterable[str]) -> str:
 
 
 def _leaves(
-    resolved: Sequence[ResolvedLeaf], parts: Sequence[dict]
+    resolved: Sequence[ResolvedLeaf | tuple[ResolvedLeaf, PartOf]], parts: Sequence[dict]
 ) -> tuple[list[FlatLeaf], tuple[int, ...]]:
-    """Each distinct leaf, named by the first part it builds, and each part's leaf."""
+    """Each distinct leaf, named by the first part it builds, and each part's leaf.
+
+    A part of a recipe that builds several reads its params from the first part
+    of its build -- the recipe with the same params -- which alone holds entries
+    in the literal: the build runs once for all of them."""
     names: dict[int, str] = {}
     for part in parts:
         names.setdefault(part["solid"], PATH_SEPARATOR.join([*part["path"], part["name"]]))
     # Each recipe's literal read once, however many leaves it builds.
     orders: dict[str, list[str]] = {}
+    builds: dict[tuple[str, bytes], int] = {}
     leaves = []
-    for n, leaf in enumerate(resolved):
+    for n, entry in enumerate(resolved):
+        leaf, of = entry if isinstance(entry, tuple) else (entry, None)
         order = orders.get(leaf.recipe)
         if order is None:
             order = orders[leaf.recipe] = list(extract_params(leaf.recipe))
         keys = {name: f"{names[n]}{PARAM_SEPARATOR}{name}" for name in order}
         params = {name: leaf.params[name] for name in order}
-        leaves.append(FlatLeaf(names[n], leaf.recipe, params, dict(leaf.types), keys))
+        part = None
+        if of is not None:
+            build = (leaf.recipe, canonical_params(leaf.params, leaf.types))
+            if build in builds:
+                keys = {}
+            else:
+                builds[build] = len(builds)
+            part = (builds[build], of.place, tuple(float(v) for v in of.location))
+        leaves.append(FlatLeaf(names[n], leaf.recipe, params, dict(leaf.types), keys, part))
     # Leaf names are part paths, each a part's own, and hold no separator
     # unless a member name does; checked rather than taken on trust, since two
     # leaves reading one entry would build with one another's params. A
@@ -422,17 +483,49 @@ class _Script:
             _function(recipe, f"{prefix}recipe_{self.number[recipe]}", f"{prefix}params", name)
             for recipe, name in first.items()
         ]
-        orders = {leaf.recipe: tuple(leaf.keys) for leaf in leaves}
+        orders = {leaf.recipe: tuple(leaf.params) for leaf in leaves}
         self.names = [
             f"{prefix}names_{self.number[recipe]} = {_text(orders[recipe])}" for recipe in first
         ]
 
+    def _build(self, leaf: FlatLeaf) -> str:
+        """The call that runs ``leaf``'s recipe with the params it reads."""
+        p, n = self.prefix, self.number[leaf.recipe]
+        return f"{p}recipe_{n}({p}given({_text(leaf.name)}, {p}names_{n}))"
+
     def write(self, parts: Sequence[dict]) -> str:
         p = self.prefix
-        calls = [
-            f"    {p}one({p}recipe_{self.number[leaf.recipe]}"
-            f"({p}given({_text(leaf.name)}, {p}names_{self.number[leaf.recipe]}))),"
+        # Each whole build a part is taken from, once, by the leaf holding its params.
+        builds = [
+            f"    {self._build(leaf)},"
             for leaf in self.leaves
+            if leaf.part is not None and leaf.keys
+        ]
+        calls = []
+        for leaf in self.leaves:
+            if leaf.part is None:
+                calls.append(f"    {p}one({self._build(leaf)}),")
+                continue
+            build, place, r = leaf.part
+            origin, x_dir, z_dir = (r[3], r[7], r[11]), (r[0], r[4], r[8]), (r[2], r[6], r[10])
+            calls.append(
+                f"    {p}nth({p}builds[{build}], {place}, "
+                f"{_text(origin)}, {_text(x_dir)}, {_text(z_dir)}),"
+            )
+        # Taken out of a whole build: the solid at its place, moved back by where
+        # that build placed it, so it stands at its own origin as it was kept.
+        nth = [
+            f"def {p}nth(shape, place, origin, x_dir, z_dir):",
+            "    solids = shape.solids()",
+            "    if place >= len(solids):",
+            "        raise ValueError('a recipe builds fewer solids than a part is taken from')",
+            f"    at = {p}Location({p}Plane(origin=origin, x_dir=x_dir, z_dir=z_dir))",
+            "    return at.inverse() * solids[place]",
+            "",
+            "",
+            f"{p}builds = [",
+            *builds,
+            "]",
         ]
         # A part's colour, where its member gives one, as a node edit can: written
         # only then, so a script of parts with none reads as it always has.
@@ -479,6 +572,7 @@ class _Script:
                 "",
                 "",
                 *(painter if painted else []),
+                *(nth if builds else []),
                 f"{p}solids = [",
                 *calls,
                 "]",
