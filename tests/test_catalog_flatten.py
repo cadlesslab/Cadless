@@ -1114,3 +1114,17 @@ def test_a_member_colour_is_painted_on_its_part_and_a_tree_with_none_writes_no_p
 
     assert [(p.name, p.color) for p in built.parts] == [("plate", red), ("jaw", None)]
     assert "Color" not in flatten_closure(plain.items, plain.root).code
+
+
+def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_is_refused_saying_why():
+    tree = MembersNode(
+        None,
+        (
+            Member("body", LeafNode(None, PLATE, {"w": 30.0})),
+            Member("half", LeafNode("b" * 64, PLATE, {"w": 30.0}, part=1)),
+        ),
+    )
+    sent = to_closure(tree)
+
+    with pytest.raises(FlattenRefused, match="one solid of a recipe that builds several"):
+        flatten_closure(sent.items, sent.root)
