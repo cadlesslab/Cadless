@@ -224,4 +224,6 @@ def test_a_cpu_limit_past_the_hosts_hard_limit_is_held_to_it(monkeypatch):
 
     _held.apply_limits(30)
 
-    assert set_to[resource.RLIMIT_CPU] == (20, 20)
+    # A second under it, so running out of time still ends on SIGXCPU, not on
+    # the SIGKILL that would read as a memory kill.
+    assert set_to[resource.RLIMIT_CPU] == (19, 20)
