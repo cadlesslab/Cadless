@@ -794,6 +794,11 @@ def export_obj(
 DERIVED_KINDS = ("stl", "obj", "3mf")
 
 
+#: The most bytes of kept meshes one derive reads, all its solids' files together:
+#: more than a plate's triangles take, read whole before a triangle is counted.
+DERIVE_MOST_BYTES = 256 * 1024 * 1024
+
+
 def _placed_meshes(
     keys: Sequence[int],
     solids: Sequence[str | os.PathLike],
@@ -821,6 +826,10 @@ def _placed_meshes(
         if not 0 <= solid < len(solids):
             raise ValueError(f"part {key} places solid {solid}, which is not kept")
     used = sorted({placed[key][0] for key in keys})
+    # Weighed by what the files list before any is read, as their triangles are.
+    listed = sum(os.lstat(solids[solid]).st_size for solid in used)
+    if listed > DERIVE_MOST_BYTES:
+        raise mesh_files.MeshTooLarge(listed, DERIVE_MOST_BYTES, "bytes")
     files = {
         solid: mesh_files.glb_bytes(solids[solid], settings.worker_file_max_bytes) for solid in used
     }

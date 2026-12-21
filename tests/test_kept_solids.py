@@ -719,3 +719,22 @@ def test_a_build_kept_in_its_solids_with_none_beside_it_is_not_critiqued_from_th
     with pytest.raises(ValueError, match="not beside"):
         with critique_subject(str(tmp_path / "assembly.glb"), parts):
             pass
+
+
+def test_solids_whose_files_together_pass_the_bytes_a_derive_reads_are_refused_unread(
+    pegged, tmp_path, monkeypatch
+):
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    listed = sum(Path(path).stat().st_size for path in solids)
+    monkeypatch.setattr(exporters, "DERIVE_MOST_BYTES", listed - 1)
+    read = []
+    real = mesh_files.glb_bytes
+    monkeypatch.setattr(mesh_files, "glb_bytes", lambda *a: read.append(a) or real(*a))
+
+    with pytest.raises(mesh_files.MeshTooLarge, match="bytes"):
+        exporters.derive("stl", None, solids, parts, str(tmp_path), most_triangles=_MOST)
+
+    assert read == []
+    monkeypatch.setattr(exporters, "DERIVE_MOST_BYTES", listed)
+    assert exporters.derive("stl", None, solids, parts, str(tmp_path), most_triangles=_MOST)
