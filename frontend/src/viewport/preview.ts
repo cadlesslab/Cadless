@@ -119,13 +119,11 @@ export function viewerSubject(
     (version.artifacts.some((a) => a.kind === "glb") ||
       keptInSolids(version) !== null ||
       hasWholeAssembly(version, "assembly_glb"));
-  if (hasModel && !failed) {
-    return {
-      ...modelUrls(version, wholeRefused),
-      previewing: false,
-      captureVersionId: version.id,
-      emptyReason: null,
-    };
+  // Drawn from nothing where the one file it could be drawn from was refused: an
+  // unverified copy kept in solids whose whole assembly file would not load.
+  const drawn = hasModel && !failed ? modelUrls(version, wholeRefused) : null;
+  if (drawn && drawn.urls.length > 0) {
+    return { ...drawn, previewing: false, captureVersionId: version!.id, emptyReason: null };
   }
   // A model that was named and would not load is its own answer, and a
   // different one from never having generated anything.

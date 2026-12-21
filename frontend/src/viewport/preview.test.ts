@@ -125,6 +125,18 @@ describe("viewerSubject", () => {
       expect(s.emptyReason).toBeNull();
     });
 
+    it("says the model would not load where an unverified copy's whole file was refused", () => {
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const s = viewerSubject(
+        version({ artifacts: [...solids, whole] as Version["artifacts"], parts, unverified: true }),
+        null,
+        false,
+        true,
+      );
+      expect(s.urls).toEqual([]);
+      expect(s.emptyReason).not.toBeNull();
+    });
+
     it("draws a version holding only its whole assembly file in one part as one object", () => {
       const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
       const s = viewerSubject(
