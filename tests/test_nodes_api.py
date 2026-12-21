@@ -329,6 +329,7 @@ def test_a_version_in_pieces_at_another_scale_is_rerun_from_its_tree_at_that_sca
     assert rerun.status_code == 200, rerun.text
     again = asyncio.run(store.get_version(rerun.json()["version"]["id"]))
     assert again.export_scale == 1000.0
+    assert again.bbox[0] == pytest.approx(11.5 * 1000.0, rel=1e-3)
     # The body (x from -1 to 1) and the axle at x = 10 (its hub to 10.5): 11.5
     # of the script's units, written in millimetres.
     assert _glb_extent_x(store, again.id) == pytest.approx(11.5 * 1000.0, rel=1e-3)
@@ -476,8 +477,8 @@ def test_a_version_built_at_another_scale_is_node_edited_and_stays_at_its_scale(
     # The body (x from -1 to 1) and the axle moved to x = 20 (its hub, x from
     # 19.5 to 20.5): 21.5 of the script's units, written in millimetres.
     assert _glb_extent_x(store, written.id) == pytest.approx(21.5 * scale, rel=1e-3)
-    # Measured in the script's units, as a build is.
-    assert written.bbox[0] == pytest.approx(21.5, rel=1e-3)
+    # Filed in millimetres, as every other version's size is.
+    assert written.bbox[0] == pytest.approx(21.5 * scale, rel=1e-3)
 
 
 # ---- a version a node edit wrote ----------------------------------------------
@@ -734,6 +735,7 @@ def test_a_version_at_another_scale_a_node_edit_wrote_is_rerun_from_its_tree_at_
     assert rerun.status_code == 200, rerun.text
     again = asyncio.run(store.get_version(rerun.json()["version"]["id"]))
     assert again.export_scale == 1000.0
+    assert again.bbox == pytest.approx([2000.0, 1000.0, 1000.0], rel=1e-3)
     # The body, 2 wide about x = 7: from 6 to 8 in the script's units, in millimetres.
     (obj,) = [a for a in asyncio.run(store.list_artifacts(again.id)) if a.kind == "obj"]
     xs = [

@@ -29,6 +29,7 @@ from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
 from cadless.catalog.flatten import FlattenRefused, flatten_closure
+from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
 from cadless.node_tree import (
@@ -250,6 +251,10 @@ async def write_tree(
             # Off the loop: the script is gated leaf by leaf and whole, which a
             # tree of many leaves takes seconds over.
             code, parameters, from_tree = await asyncio.to_thread(_script_of, parent, made, was)
+        # Filed in millimetres, as every other writer of a version files its size:
+        # a build measures in the script's units.
+        filed_scale = scale if parent is not None else 1.0
+        measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(filed_scale)
         try:
             written = await store.add_version(
                 project_id,
@@ -257,13 +262,13 @@ async def write_tree(
                 code,
                 True,
                 None,
-                res.volume,
-                res.bbox,
+                measured.volume,
+                measured.bbox,
                 parameters=parameters,
                 parent_version_id=None if parent is None else parent.id,
                 built_as_assembly=built_as_assembly,
                 parts=_listed(res.parts, made),
-                export_scale=scale if parent is not None else 1.0,
+                export_scale=filed_scale,
                 from_tree=from_tree,
                 tree=keyed,
             )
