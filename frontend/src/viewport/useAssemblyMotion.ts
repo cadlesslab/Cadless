@@ -13,7 +13,8 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { getAssemblyMotion, hasAssemblyMotion, type Version } from "../api";
-import { parseMotion, type Motion } from "./assemblyMotion";
+import { parseChapters, parseMotion, type Motion } from "./assemblyMotion";
+import { useViewport, viewportStore } from "./viewportStore";
 
 export function useAssemblyMotion(
   version: Version | null,
@@ -46,9 +47,28 @@ export function useAssemblyMotion(
   // what they hold. Compared as a list, the motion would be rebuilt on every
   // render, and the player resets the play each time it is handed a new one.
   const drawn = JSON.stringify(parts);
-  return useMemo(
-    () =>
-      fetched && fetched.id === id ? parseMotion(fetched.raw, JSON.parse(drawn) as number[]) : null,
-    [fetched, id, drawn],
-  );
+  const read = useMemo(() => {
+    if (!fetched || fetched.id !== id) return null;
+    const ordinals = JSON.parse(drawn) as number[];
+    const flat = parseMotion(fetched.raw, ordinals);
+    return flat && { flat, chapters: parseChapters(fetched.raw, ordinals) };
+  }, [fetched, id, drawn]);
+
+  // A motion with chapters plays the one chosen, showing only its parts; the
+  // last is the whole. One without plays flat, every part shown.
+  const chapters = read?.chapters ?? null;
+  useEffect(() => {
+    viewportStore.setAssemblyChapters(
+      chapters ? chapters.map(({ name, count }) => ({ name, count })) : [],
+    );
+    return () => viewportStore.setAssemblyChapters([]);
+  }, [chapters]);
+  const chosen = useViewport((s) => s.assemblyChapter);
+  const chapter = chapters?.[Math.min(chosen, chapters.length - 1)] ?? null;
+  const shows = chapter && chapter !== chapters?.[chapters.length - 1] ? chapter.parts : null;
+  useEffect(() => {
+    viewportStore.setChapterParts(shows);
+    return () => viewportStore.setChapterParts(null);
+  }, [shows]);
+  return chapter ? chapter.motion : (read?.flat ?? null);
 }

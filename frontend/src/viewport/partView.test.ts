@@ -30,6 +30,15 @@ function view(hidden: number[], lit: number[] = [], selected: number | null = nu
 }
 
 describe("showPart", () => {
+  it("draws only the parts a chapter being played shows", () => {
+    const a = part();
+    const b = part();
+    showPart(a.group, 0, { ...view([]), chapterParts: [1] }, BLUE);
+    showPart(b.group, 1, { ...view([]), chapterParts: [1] }, BLUE);
+    expect(a.group.visible).toBe(false);
+    expect(b.group.visible).toBe(true);
+  });
+
   it("hides a part the list hid and shows the rest", () => {
     const a = part();
     const b = part();

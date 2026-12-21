@@ -36,6 +36,23 @@ indexed by part has one entry per drawn part:
 A key nothing here reads is ignored, at the top and in a sub-assembly alike, so
 a file can carry what a later viewer plays without an earlier one refusing it.
 
+**Version 2** keeps every key above, played flat by a viewer that reads no
+more, and adds, under ``"motion": 2``:
+
+- ``chapters``: what a viewer that reads them plays instead, in order. Each is
+  ``{"item", "name", "count", "parts", "motion"}``: the key of the item it
+  builds, what it is called, how many of it the whole places, the ordinals of
+  the parts it shows (one copy of the item), and a version-1 motion over those
+  parts numbered from 0 in that order. Each distinct sub-assembly placed whole
+  is a chapter of its own, played once, before the parent that places it.
+- ``items``: per distinct assembly item, by key, its own record in its own
+  frame, its members named by slot: ``{"motion": 2, "item", "order",
+  "releases", "steps", "use", "text"}``.
+
+A viewer that cannot play the chapters plays the flat keys, so they are
+checked where they are written (:func:`chapter_problems`) rather than where a
+file is taken in.
+
 The standard library only: what checks a received item has to stay cheap to
 import, and nothing here needs more than arithmetic.
 """
@@ -164,6 +181,100 @@ def motion_problems(payload: object, parts: Sequence[int]) -> list[str]:
     runs = _check_steps(payload, order, found)
     _check_subassemblies(payload, count, runs, headings, found)
     return list(found.values())
+
+
+#: The ``motion`` a file that carries chapters states.
+CHAPTERED = 2
+#: The most chapters one file plays, and the most item records it carries: one
+#: for each distinct sub-assembly of a tree, with room to spare.
+MOST_CHAPTERS = 256
+_USES = ("unit", "opened")
+
+
+def chapter_problems(payload: object, parts: Sequence[int]) -> list[str]:
+    """Every rule the chapters and item records of a version-2 ``payload`` break,
+    as a motion of ``parts``; none for a payload of version 1.
+
+    Each chapter shows parts that are drawn, each once and at least two, and
+    its motion is one :func:`motion_problems` passes over them numbered from 0;
+    each item record is keyed by the item it states, and its lists are one a
+    slot. Never raises, whatever ``payload`` is.
+    """
+    if not isinstance(payload, dict) or payload.get("motion") != CHAPTERED:
+        return []
+    found: list[str] = []
+    chapters = payload.get("chapters")
+    if not isinstance(chapters, _ARRAY) or not 0 < len(chapters) <= MOST_CHAPTERS:
+        return [f"chapters is not a list of 1 to {MOST_CHAPTERS} chapters"]
+    drawn = set(parts)
+    for number, chapter in enumerate(chapters):
+        found.extend(f"chapter {number}: {problem}" for problem in _chapter(chapter, drawn))
+    records = payload.get("items")
+    if not isinstance(records, dict) or len(records) > MOST_CHAPTERS:
+        return [*found, f"items is not an object of at most {MOST_CHAPTERS} records"]
+    for key, record in records.items():
+        found.extend(f"item {key}: {problem}" for problem in _item_record(key, record))
+    return found
+
+
+def require_chapters(payload: object, parts: Sequence[int]) -> object:
+    """``payload``, if :func:`chapter_problems` finds nothing; a ``ValueError`` otherwise."""
+    problems = chapter_problems(payload, parts)
+    if problems:
+        raise ValueError("the chapters would not play: " + "; ".join(problems))
+    return payload
+
+
+def _chapter(chapter: object, drawn: set) -> list[str]:
+    if not isinstance(chapter, dict):
+        return ["it is not an object"]
+    problems = []
+    if not isinstance(chapter.get("item"), str) or not isinstance(chapter.get("name"), str):
+        problems.append("item and name are not both text")
+    count = chapter.get("count")
+    if not _is_whole(count) or count < 1:
+        problems.append("count is not a whole number of at least 1")
+    shown = chapter.get("parts")
+    if (
+        not isinstance(shown, _ARRAY)
+        or len(shown) < 2
+        or not all(_is_whole(part) for part in shown)
+        or len(set(shown)) != len(shown)
+        or not set(shown) <= drawn
+    ):
+        return [*problems, "parts are not two or more drawn parts, each once"]
+    problems.extend(motion_problems(chapter.get("motion"), range(len(shown))))
+    return problems
+
+
+def _item_record(key: str, record: object) -> list[str]:
+    if not isinstance(record, dict) or record.get("motion") != CHAPTERED:
+        return ["it is not a version-2 record"]
+    if record.get("item") != key:
+        return ["it states another item than its key"]
+    use = record.get("use")
+    if not isinstance(use, _ARRAY) or not all(u in _USES for u in use):
+        return ["use is not a list of unit or opened"]
+    slots = len(use)
+    order = record.get("order")
+    if not isinstance(order, _ARRAY) or sorted(order) != list(range(slots)):
+        return ["order does not name each slot exactly once"]
+    releases = record.get("releases")
+    if not isinstance(releases, _ARRAY) or len(releases) != slots:
+        return ["releases is not one entry a slot"]
+    if not all(release == [] or _is_slot(release) for release in releases):
+        return ["a release is not [] or three finite numbers"]
+    steps = record.get("steps")
+    if (
+        not isinstance(steps, _ARRAY)
+        or not all(isinstance(run, _ARRAY) for run in steps)
+        or [slot for run in steps for slot in run] != list(order)
+    ):
+        return ["steps do not cut the order into runs"]
+    text = record.get("text")
+    if not isinstance(text, _ARRAY) or not all(isinstance(t, str) for t in text):
+        return ["text is not a list of text"]
+    return []
 
 
 def _check_order(payload: dict, drawn: list[int], found: dict[str, str]) -> list | None:

@@ -393,7 +393,10 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    Written by `motion_payload`, a sub-assembly's members are spaced against its own size, and the
    viewport takes it off whole, as far as its furthest member goes, before taking it apart, so a
    grouped motion can spread past the bound by up to a sub-assembly's own spread as it comes
-   apart.
+   apart. A flattened tree that places a sub-assembly whole writes motion version 2 beside the
+   flat keys (`chapter_problems`): each distinct sub-assembly a chapter over one copy's parts,
+   then the root, its units riding whole; the viewport plays the chosen chapter alone, an
+   older one the flat keys.
 
 Catalog rebuilds enter at the validation/execution boundary without an LLM. The
 catalog authoring runs in a private pipeline; runtime containers mount

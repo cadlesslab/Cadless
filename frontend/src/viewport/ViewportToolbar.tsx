@@ -75,9 +75,38 @@ export function ViewportToolbar() {
         </div>
       )}
 
+      {assemblySteps > 0 && <AssemblyChapters />}
       {assemblySteps > 0 && (
         <AssemblyControls steps={assemblySteps} position={assemblyPosition} />
       )}
+    </div>
+  );
+}
+
+/** The chapters of a motion that has them: each distinct sub-assembly, built once
+ * ("Wheel × 4"), then the whole. Choosing one plays it alone, its parts the
+ * only ones drawn: how deep the model is taken apart. */
+function AssemblyChapters() {
+  const chapters = useViewport((s) => s.assemblyChapters);
+  const chosen = useViewport((s) => s.assemblyChapter);
+  if (chapters.length === 0) return null;
+  return (
+    <div className="vp-group vp-chapters" role="group" aria-label="Chapters">
+      {chapters.map((chapter, n) => (
+        <Button
+          key={n}
+          size="sm"
+          variant={n === chosen ? "primary" : "ghost"}
+          aria-pressed={n === chosen}
+          onClick={() => viewportStore.chooseAssemblyChapter(n)}
+        >
+          {n === chapters.length - 1
+            ? `Whole ${chapter.name}`
+            : chapter.count > 1
+              ? `${chapter.name} × ${chapter.count}`
+              : chapter.name}
+        </Button>
+      ))}
     </div>
   );
 }

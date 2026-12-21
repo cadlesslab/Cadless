@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { expectDrawn, turnedPegs } from "../test/turnedPegs";
 
-import {
+import { parseChapters,
   advancePlay,
   apartBox,
   nextJoint,
@@ -545,5 +545,28 @@ describe("largestDimension", () => {
 
   it("is nothing for a model with no extent", () => {
     expect(largestDimension(new THREE.Box3())).toBe(0);
+  });
+});
+
+describe("parseChapters", () => {
+  const flat = { order: [0, 1], releases: [[], [0, 0, 1]], stretch: [1, 1], explode_fraction: 0.35 };
+  const chapter = (parts: number[]) => ({ item: "k", name: "n", count: 2, parts, motion: flat });
+
+  it("puts each chapter's motion on the drawn ordinals it lists", () => {
+    const chapters = parseChapters({ ...flat, motion: 2, chapters: [chapter([3, 5])] }, [0, 3, 5]);
+    expect(chapters).toHaveLength(1);
+    expect(chapters![0].parts).toEqual([3, 5]);
+    expect(chapters![0].motion.order).toEqual([3, 5]);
+    expect(chapters![0].motion.joints.flat().map((m) => m.part)).toEqual([5]);
+  });
+
+  it.each([
+    ["a version-1 file", { ...flat }],
+    ["parts not drawn", { ...flat, motion: 2, chapters: [chapter([0, 9])] }],
+    ["one part", { ...flat, motion: 2, chapters: [chapter([0])] }],
+    ["a motion that would not play", { ...flat, motion: 2, chapters: [{ ...chapter([0, 1]), motion: {} }] }],
+    ["no chapters", { ...flat, motion: 2, chapters: [] }],
+  ])("plays none and leaves the file flat for %s", (_why, raw) => {
+    expect(parseChapters(raw, [0, 1])).toBeNull();
   });
 });

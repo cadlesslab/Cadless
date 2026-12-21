@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BASE, type AssemblyMotion, type Version } from "../api";
 import { useAssemblyMotion } from "./useAssemblyMotion";
+import { viewportStore } from "./viewportStore";
 
 const PARTS = [0, 1];
 const PAYLOAD: AssemblyMotion = {
@@ -147,5 +148,79 @@ describe("useAssemblyMotion", () => {
     const first = result.current;
     rerender({ parts: [...PARTS] });
     expect(result.current).toBe(first);
+  });
+});
+
+/** A version of three parts, 0 the body and 1, 2 one wheel, its motion in two
+ * chapters: the wheel alone, its tyre (part 2) coming off along z; then the
+ * whole, the wheel going off along x. */
+const CHAPTERED = {
+  order: [1, 2, 0],
+  releases: [[], [1, 0, 0], [1, 0, 0]],
+  stretch: [1, 1, 1],
+  explode_fraction: 0.35,
+  motion: 2,
+  chapters: [
+    {
+      item: "w",
+      name: "wheel",
+      count: 4,
+      parts: [1, 2],
+      motion: { order: [1, 0], releases: [[], [0, 0, 1]], stretch: [1, 1], explode_fraction: 0.35 },
+    },
+    {
+      item: "c",
+      name: "car",
+      count: 1,
+      parts: [0, 1, 2],
+      motion: {
+        order: [1, 2, 0],
+        releases: [[], [1, 0, 0], [1, 0, 0]],
+        stretch: [1, 1, 1],
+        explode_fraction: 0.35,
+      },
+    },
+  ],
+};
+
+function threeParts(id: number): Version {
+  const rows = [0, 1, 2].map((part) => ({ kind: "glb", bytes: 1, part }));
+  rows.push({ kind: "assembly", bytes: 1, part: 0 });
+  return { id, ok: true, artifacts: rows } as unknown as Version;
+}
+
+describe("useAssemblyMotion with chapters", () => {
+  it("offers each chapter and plays the whole first, every part shown", async () => {
+    serve(200, CHAPTERED);
+    const { result } = renderHook(() => useAssemblyMotion(threeParts(8), false, [0, 1, 2]));
+    await waitFor(() => expect(viewportStore.get().assemblyChapters).toHaveLength(2));
+
+    expect(viewportStore.get().assemblyChapters).toEqual([
+      { name: "wheel", count: 4 },
+      { name: "car", count: 1 },
+    ]);
+    expect(result.current!.order).toEqual([1, 2, 0]);
+    expect(viewportStore.get().chapterParts).toBeNull();
+  });
+
+  it("plays a chosen sub-assembly alone, on the parts it shows", async () => {
+    serve(200, CHAPTERED);
+    const { result } = renderHook(() => useAssemblyMotion(threeParts(9), false, [0, 1, 2]));
+    await waitFor(() => expect(viewportStore.get().assemblyChapters).toHaveLength(2));
+
+    act(() => viewportStore.chooseAssemblyChapter(0));
+
+    await waitFor(() => expect(viewportStore.get().chapterParts).toEqual([1, 2]));
+    // The wheel's own motion, on the drawn ordinals: its tyre, part 2, goes first.
+    expect(result.current!.order).toEqual([2, 1]);
+    expect(result.current!.joints.flat().map((m) => m.part)).toEqual([2]);
+  });
+
+  it("plays a file with no chapters flat, offering none", async () => {
+    serve(200, PAYLOAD);
+    renderHook(() => useAssemblyMotion(version(10), false, PARTS));
+    await settle();
+    expect(viewportStore.get().assemblyChapters).toEqual([]);
+    expect(viewportStore.get().chapterParts).toBeNull();
   });
 });

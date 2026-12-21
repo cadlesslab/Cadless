@@ -193,6 +193,65 @@ export function parseMotion(raw: unknown, parts: readonly number[]): Motion | nu
  * by part against the order, which holds only whole numbers, so anything that
  * is not one of them — a fraction, a string, `true` — matches nothing, and the
  * walk stops at the first part that does not match. */
+/** One chapter of a version-2 motion: a distinct sub-assembly built once, or the
+ * whole, shown alone and played over the parts it shows. */
+export interface Chapter {
+  name: string;
+  /** How many of it the whole places. */
+  count: number;
+  /** The ordinals of the parts it shows, the only ones drawn while it plays. */
+  parts: number[];
+  /** Its motion, over those parts by their own ordinals. */
+  motion: Motion;
+}
+
+/** The most chapters one file plays. Held equal to the engine's by a mirror test. */
+const MOST_CHAPTERS = 256;
+
+/** The chapters of a version-2 motion over the parts drawn, in the order they
+ * play; null where it has none, or where any one would not play, so the file
+ * plays flat from its version-1 keys as an older viewer plays it.
+ *
+ * Each chapter's motion names its parts from 0, in the order the chapter lists
+ * them; it is read over those and then put on the drawn ordinals, so whatever
+ * moves a part by its ordinal moves the right one. */
+export function parseChapters(raw: unknown, parts: readonly number[]): Chapter[] | null {
+  if (!isRecord(raw) || raw.motion !== 2 || !Array.isArray(raw.chapters)) return null;
+  if (raw.chapters.length === 0 || raw.chapters.length > MOST_CHAPTERS) return null;
+  const drawn = new Set(parts);
+  const chapters: Chapter[] = [];
+  for (const entry of raw.chapters) {
+    if (!isRecord(entry) || typeof entry.name !== "string") return null;
+    const count = entry.count;
+    const shown = entry.parts;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1) return null;
+    if (
+      !Array.isArray(shown) ||
+      shown.length < 2 ||
+      !shown.every((p) => typeof p === "number" && drawn.has(p)) ||
+      new Set(shown).size !== shown.length
+    ) {
+      return null;
+    }
+    const local = parseMotion(entry.motion, shown.map((_, n) => n));
+    if (local === null) return null;
+    const placed = shown as number[];
+    const travel: number[] = [];
+    local.travel.forEach((t, n) => (travel[placed[n]] = t));
+    chapters.push({
+      name: entry.name,
+      count,
+      parts: placed,
+      motion: {
+        order: local.order.map((n) => placed[n]),
+        travel,
+        joints: local.joints.map((joint) => joint.map((m) => ({ ...m, part: placed[m.part] }))),
+      },
+    });
+  }
+  return chapters;
+}
+
 function readRuns(steps: unknown, order: readonly number[]): number[][] | null {
   if (steps === undefined) return order.map((part) => [part]);
   if (!Array.isArray(steps)) return null;

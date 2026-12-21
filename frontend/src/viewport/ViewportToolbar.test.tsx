@@ -124,3 +124,25 @@ describe("the assembly control", () => {
     expect(button("Put together")).toBeEnabled();
   });
 });
+
+describe("ViewportToolbar chapters", () => {
+  it("offers each chapter, a sub-assembly with its count and then the whole", () => {
+    act(() => {
+      viewportStore.setAssemblySteps(2);
+      viewportStore.setAssemblyChapters([
+        { name: "wheel", count: 4 },
+        { name: "car", count: 1 },
+      ]);
+    });
+    render(<ViewportToolbar />);
+
+    const group = screen.getByRole("group", { name: "Chapters" });
+    expect(within(group).getByRole("button", { name: "wheel × 4" })).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "Whole car" })).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(within(group).getByRole("button", { name: "wheel × 4" }));
+
+    expect(viewportStore.get().assemblyChapter).toBe(0);
+    act(() => viewportStore.setAssemblyChapters([]));
+  });
+});
