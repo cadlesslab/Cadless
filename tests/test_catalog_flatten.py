@@ -1383,3 +1383,26 @@ def test_a_chapter_is_named_by_its_member_where_its_item_s_name_shows_nothing():
 
     assert motion["chapters"][0]["name"] == "wheel"
     assert chapter_problems(motion, range(9)) == []
+
+
+def test_many_parts_of_one_build_count_its_params_once_towards_the_cap():
+    # The script writes a build's params once, however many of its parts are
+    # placed; counted for each part, 250 parts of a recipe with 50 params were
+    # refused as past the cap by a script a fifth of it.
+    names = [f"dimension_{n:02d}_of_the_kit" for n in range(50)]
+    recipe = (
+        "from build123d import *\n\n"
+        f"params = {{{', '.join(f'{name!r}: 1.0' for name in names)}}}\n\n"
+        "result = Box(params['dimension_00_of_the_kit'], 2, 3)\n"
+    )
+    params = dict.fromkeys(names, 1.0)
+    at = (0, (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0))
+    node = LeafNode(f"{1:064x}", recipe, params, None, part=0, part_at=at)
+    tree = MembersNode(
+        None, tuple(Member(f"p{n}", node, (n * 10.0, 0, 0, 0, 0, 0, 1)) for n in range(250))
+    )
+    sent = to_closure(tree)
+
+    flat = flatten_closure(sent.items, sent.root, sent.parts)
+
+    assert len(flat.code.encode()) < flatten_module.MOST_CODE_BYTES

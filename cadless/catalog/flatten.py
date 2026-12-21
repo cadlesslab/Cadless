@@ -229,7 +229,10 @@ def flatten_closure(
     if isinstance(items.get(root), Leaf):
         raise FlattenRefused("a tree that is one leaf is its own recipe, not a flattened script")
     try:
-        recipes = [Leaf(part.recipe, part.params) for part in parts.values()]
+        # Each build once, as the script writes it, not once for each part
+        # placed from it: a build's params are written once.
+        builds = {(part.recipe, _params_key(part.params)): part for part in parts.values()}
+        recipes = [Leaf(part.recipe, part.params) for part in builds.values()]
         _bounded(_least_size([*items.values(), *recipes]))  # type: ignore[list-item]
         resolved = resolve(items, root, _identity())
         whole = _parts_of(resolved.leaves, parts)
@@ -243,6 +246,12 @@ def flatten_closure(
     return Flattened(
         code=code, params=_literal(leaves), leaves=tuple(leaves), parts=ordinals, motion=None
     )
+
+
+def _params_key(params: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    """``params`` as one build's, before they are typed: what tells two builds
+    apart in a first count, where two that are one once typed count twice."""
+    return tuple(sorted((name, repr(value)) for name, value in params.items()))
 
 
 def _parts_of(
