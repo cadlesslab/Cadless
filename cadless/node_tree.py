@@ -34,6 +34,9 @@ ROOT = "root"
 #: document may be made to hold.
 STEPS_MOST = 256
 STEP_TEXT_MOST = 500
+#: The categories of the line and paragraph separators, which break a line as a
+#: control character does though they are none.
+_BREAKS = frozenset({"Zl", "Zp"})
 
 #: The n-th member of one name, as the item format names a pattern's copies.
 _NTH = re.compile(r"(?P<name>.+)\[(?P<n>0|[1-9][0-9]{0,8})\]")
@@ -500,7 +503,8 @@ def checked_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...
     """``steps`` once each is one a members node records; :class:`NodeRefused` otherwise.
 
     At most :data:`STEPS_MOST` steps; each an instruction of one line, at most
-    :data:`STEP_TEXT_MOST` characters with no control character (a line break in
+    :data:`STEP_TEXT_MOST` characters with no control character or line or
+    paragraph separator (a line break in
     one would read as a line of its own wherever steps are listed), and at least
     one of ``node``'s members, by place, each once. So a step lists at most every
     member, and what a tree's steps can weigh is bounded by its members.
@@ -513,7 +517,10 @@ def checked_steps(node: MembersNode, steps: tuple[Step, ...]) -> tuple[Step, ...
             not isinstance(text, str)
             or not text.strip()
             or len(text) > STEP_TEXT_MOST
-            or any(unicodedata.category(ch).startswith("C") for ch in text)
+            or any(
+                unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in _BREAKS
+                for ch in text
+            )
         ):
             raise NodeRefused(
                 f"a step's instruction is one line of at most {STEP_TEXT_MOST} characters"

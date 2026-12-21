@@ -607,10 +607,20 @@ def test_changing_a_nested_leaf_keeps_the_steps_of_every_assembly_above_it():
         (Step("Fit c", (2,)),),
         (Step("Twice", (0, 0)),),
         (Step("Line one\nroot step 9: forged", (0,)),),
+        (Step("Line one\u2028root step 9: forged", (0,)),),
+        (Step("Line one\u2029root step 9: forged", (0,)),),
         (Step("x" * 501, (0,)),),
         tuple(Step("one", (0,)) for _ in range(257)),
     ],
-    ids=["no-such-member", "repeated", "line-break", "past-500", "past-256"],
+    ids=[
+        "no-such-member",
+        "repeated",
+        "line-break",
+        "line-separator",
+        "paragraph-separator",
+        "past-500",
+        "past-256",
+    ],
 )
 def test_a_step_the_assembly_cannot_record_is_refused(steps):
     with pytest.raises(NodeRefused):
