@@ -557,7 +557,8 @@ def test_startup_with_nothing_loaded_before_loads_the_catalog_and_takes_nothing(
     _start_unreadable(store, tmp_path)
 
     assert list(asyncio.run(store.catalog_item_ids()).values()) == ["cat-1"]
-    assert "marked" not in caplog.text
+    # The warning itself, not the word: a log line quoting a path holding it is not one.
+    assert "as the projects an earlier release loaded them as" not in caplog.text
 
 
 def _reload(store: Store, tmp_path: Path) -> int:
