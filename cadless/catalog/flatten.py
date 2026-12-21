@@ -82,6 +82,7 @@ from dataclasses import dataclass
 
 from cadless.assembly_guide import motion_payload
 from cadless.assembly_motion import CHAPTERED, HEADING_EPSILON, require_chapters, require_motion
+from cadless.assembly_tree import NAME_MAX, readable
 from cadless.catalog.item import ItemV2, Placement, SolidBody
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.catalog.tree import closure_of
@@ -883,10 +884,11 @@ def _chapters(items: Mapping[str, ItemV2], root: str, chains: Sequence) -> list[
     """Each distinct sub-assembly placed whole, once, then the root; none where the
     tree places no sub-assembly whole, and is played flat alone.
 
-    A sub-assembly's chapter shows its first whole copy, in the order its copies
-    come, a deeper one before the one holding it. An opened member is restated
-    by its parent's steps, and has no chapter of its own; nor has one none of
-    whose members comes off along anything.
+    A sub-assembly's chapter shows its first whole copy, a deeper one before the
+    one holding it, siblings in the order they come. An opened member is
+    restated by its parent's steps, and has no chapter of its own; nor has one
+    of a single part, which has nothing to take apart, nor one none of whose
+    members comes off along anything.
     """
     copies: dict[tuple[str, ...], tuple[Placement, int, list[int]]] = {}
     for ordinal, chain in enumerate(chains):
@@ -896,22 +898,24 @@ def _chapters(items: Mapping[str, ItemV2], root: str, chains: Sequence) -> list[
     counts: dict[str, int] = {}
     for placed, _, _ in copies.values():
         counts[placed.ref.key] = counts.get(placed.ref.key, 0) + 1
-    first: dict[str, tuple[int, list[int]]] = {}
+    first: dict[str, tuple[Placement, int, list[int]]] = {}
     for placed, depth, leaves in copies.values():
-        if placed.use == "unit" and placed.ref.key not in first:
-            first[placed.ref.key] = (depth, leaves)
+        if placed.use == "unit" and len(leaves) > 1 and placed.ref.key not in first:
+            first[placed.ref.key] = (placed, depth, leaves)
     if not first:
         return []
     chapters = []
-    ahead = sorted(first.items(), key=lambda kept: (kept[1][1][0], -kept[1][0]))
-    for key, (depth, leaves) in ahead:
+    # A copy's leaves run unbroken, so the one ending first comes first, and of two
+    # ending on one leaf the deeper, which the other holds.
+    ahead = sorted(first.items(), key=lambda kept: (kept[1][2][-1], -kept[1][1]))
+    for key, (placed, depth, leaves) in ahead:
         below = [chains[ordinal][depth + 1 :] for ordinal in leaves]
         motion = _played(items[key], below)
         if motion is not None:
             chapters.append(
                 {
                     "item": key,
-                    "name": items[key].name,
+                    "name": _shown(items[key].name, placed.name),
                     "count": counts[key],
                     "parts": leaves,
                     "motion": motion,
@@ -923,8 +927,24 @@ def _chapters(items: Mapping[str, ItemV2], root: str, chains: Sequence) -> list[
     everything = list(range(len(chains)))
     return [
         *chapters,
-        {"item": root, "name": items[root].name, "count": 1, "parts": everything, "motion": whole},
+        {
+            "item": root,
+            "name": _shown(items[root].name, _WHOLE_NAME),
+            "count": 1,
+            "parts": everything,
+            "motion": whole,
+        },
     ]
+
+
+#: What the whole is called where its item's name shows nothing.
+_WHOLE_NAME = "assembly"
+
+
+def _shown(name: str, otherwise: str) -> str:
+    """``name``, where it is one a name may be; ``otherwise`` where it shows nothing or
+    runs past a name. An item's name is the author's, checked nowhere else."""
+    return name if len(name) <= NAME_MAX and readable(name) else otherwise
 
 
 def _played(item: ItemV2, chains: Sequence[Sequence]) -> dict | None:

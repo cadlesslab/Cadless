@@ -53,8 +53,9 @@ A viewer that cannot play the chapters plays the flat keys, so they are
 checked where they are written (:func:`chapter_problems`) rather than where a
 file is taken in.
 
-The standard library only: what checks a received item has to stay cheap to
-import, and nothing here needs more than arithmetic.
+The standard library only, and the rules a part's name follows, which import
+nothing more: what checks a received item has to stay cheap to import, and
+nothing here needs more than arithmetic.
 """
 
 from __future__ import annotations
@@ -62,6 +63,8 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Sequence
+
+from cadless.assembly_tree import NAME_MAX, readable
 
 #: The artifact kind a version's motion is filed under, and the key a catalog
 #: step lists its motion by.
@@ -229,8 +232,11 @@ def _chapter(chapter: object, drawn: set) -> list[str]:
     if not isinstance(chapter, dict):
         return ["it is not an object"]
     problems = []
-    if not isinstance(chapter.get("item"), str) or not isinstance(chapter.get("name"), str):
+    name = chapter.get("name")
+    if not isinstance(chapter.get("item"), str) or not isinstance(name, str):
         problems.append("item and name are not both text")
+    elif len(name) > NAME_MAX or not readable(name):
+        problems.append(f"its name shows nothing or runs past {NAME_MAX} characters")
     count = chapter.get("count")
     if not _is_whole(count) or count < 1:
         problems.append("count is not a whole number of at least 1")
@@ -257,7 +263,11 @@ def _item_record(key: str, record: object) -> list[str]:
         return ["use is not a list of unit or opened"]
     slots = len(use)
     order = record.get("order")
-    if not isinstance(order, _ARRAY) or sorted(order) != list(range(slots)):
+    if (
+        not isinstance(order, _ARRAY)
+        or not all(_is_whole(slot) for slot in order)
+        or sorted(order) != list(range(slots))
+    ):
         return ["order does not name each slot exactly once"]
     releases = record.get("releases")
     if not isinstance(releases, _ARRAY) or len(releases) != slots:

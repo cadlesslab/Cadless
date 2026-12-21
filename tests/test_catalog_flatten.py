@@ -1188,3 +1188,57 @@ def test_a_tree_placing_no_sub_assembly_whole_is_played_flat_alone():
     motion = flatten(items, root).motion
 
     assert "chapters" not in motion and "motion" not in motion
+
+
+def test_a_sub_assembly_of_one_part_placed_whole_has_no_chapter_and_still_flattens():
+    # A wheel that is one tyre, twice: nothing to take apart inside it.
+    body = leaf("body", recipe=PLATE, params=_float_params(w=30.0))
+    tyre = leaf("tyre", recipe=JAW, params=_float_params(w=4.0))
+    wheel = assembly("wheel", [member("tyre", tyre, release=[0.0, 0.0, 1.0])])
+    root = assembly(
+        "cart",
+        [
+            member("body", body),
+            member("wheel", wheel, pattern=[_pose(-10, 0, 0), _pose(10, 0, 0)], release=[1, 0, 0]),
+        ],
+    )
+
+    motion = flatten(_items(body, tyre, wheel, root), root["key"]).motion
+
+    assert motion_problems(motion, range(3)) == []
+    assert "chapters" not in motion
+
+
+def test_a_deeper_sub_assembly_plays_before_the_one_holding_it():
+    # rig > outer (plate, inner) > inner (x, y): inner, then outer, then the rig.
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    x = leaf("x", recipe=JAW, params=_float_params(w=4.0))
+    y = leaf("y", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    inner = assembly(
+        "inner", [member("x", x), member("y", y, at=_pose(0, 6, 0), release=[0.0, 1.0, 0.0])]
+    )
+    outer = assembly(
+        "outer",
+        [member("plate", plate), member("inner", inner, at=_pose(0, 0, 9), release=[0, 0, 1])],
+    )
+    root = assembly(
+        "rig",
+        [member("base", plate), member("outer", outer, at=_pose(50, 0, 0), release=[1, 0, 0])],
+    )
+
+    motion = flatten(_items(plate, x, y, inner, outer, root), root["key"]).motion
+
+    assert [chapter["name"] for chapter in motion["chapters"]] == ["inner", "outer", "rig"]
+
+
+def test_a_chapter_is_named_by_its_member_where_its_item_s_name_shows_nothing():
+    from cadless.assembly_motion import chapter_problems
+
+    items, root = _car()
+    wheel = next(key for key, item in items.items() if item.name == "wheel")
+    items[wheel] = items[wheel].model_copy(update={"name": "​" * 3})
+
+    motion = flatten(items, root).motion
+
+    assert motion["chapters"][0]["name"] == "wheel"
+    assert chapter_problems(motion, range(9)) == []
