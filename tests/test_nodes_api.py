@@ -978,7 +978,9 @@ def _chain(store, depth: int, first: int) -> int:
 
     async def seed():
         project = await store.create_project(f"chain {first}", owner="user-a")
-        tree = Rekeyed(keys[0], None, tuple(reversed(documents)), tuple(rows), (leaf,))
+        # Its root as a node carrying no steps: only the rows are recorded here.
+        root = MembersNode(keys[0], ())
+        tree = Rekeyed(keys[0], root, tuple(reversed(documents)), tuple(rows), (leaf,))
         made = await store.add_version(project.id, "chain", "result = 1", True, tree=tree)
         return made.id
 
