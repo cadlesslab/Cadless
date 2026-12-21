@@ -272,3 +272,29 @@ def test_a_number_too_large_for_a_float_is_refused_as_any_unreadable_one():
         add_member(draft, "clamp", "pin", None, [10**400, 1, 1])
     with pytest.raises(NodeRefused):
         place(draft, "plate", [10**400, 0, 0])
+
+
+def test_each_leaf_a_call_generates_is_charged_to_the_turn(monkeypatch):
+    from cadless import node_turn
+    from cadless.node_tree import NodeRefused
+
+    monkeypatch.setattr(node_turn, "NODE_CALLS_MOST", 3)
+    draft = _drafted()
+    draft.calls = 1
+    asked, generate = _writes(*[Generated(True, PLATE, {"w": 30.0}, (30.0, 20.0, 4.0))] * 3)
+
+    with pytest.raises(NodeRefused, match="at most 3 node tools in a turn"):
+        write_leaves(
+            draft,
+            [
+                {"path": "plate", "brief": "a plate"},
+                {"path": "clamp/jaw", "brief": "a jaw"},
+                {"path": "clamp/screw", "brief": "a screw"},
+            ],
+            generate,
+        )
+
+    assert asked == [] and draft.calls == 1
+    one = _writes(Generated(True, PLATE, {"w": 30.0}, (30.0, 20.0, 4.0)))[1]
+    write_leaves(draft, [{"path": "plate", "brief": "a plate"}], one)
+    assert draft.calls == 2

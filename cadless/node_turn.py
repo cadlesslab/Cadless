@@ -140,6 +140,15 @@ class Draft:
         self.reply_calls += 1
         self.calls += 1
 
+    def charge(self, generations: int) -> None:
+        """Charge the turn one node tool for each of ``generations``, refusing them all past its most."""
+        if self.calls + generations > NODE_CALLS_MOST:
+            raise NodeRefused(
+                f"at most {NODE_CALLS_MOST} node tools in a turn, each leaf written counting "
+                "as one: write fewer, or tell the user what is left to do"
+            )
+        self.calls += generations
+
     def count_write(self) -> None:
         """Count one tree written, refusing it past what a turn writes."""
         if self.writes >= TREE_WRITES_MOST:
@@ -461,8 +470,9 @@ def write_leaves(
     """Write each leaf ``leaves`` names (``[{"path", "brief"}]``), one generation each.
 
     ``generate`` takes each path with the brief it is asked, and returns one
-    :class:`Generated` for each, in order: the caller runs them at once. Each is
-    checked against its envelope and reported at its path.
+    :class:`Generated` for each, in order: the caller runs them at once. Each
+    leaf is charged to the turn as one node tool, before any is generated. Each
+    is checked against its envelope and reported at its path.
     """
     if not isinstance(leaves, Sequence) or isinstance(leaves, str) or not leaves:
         raise NodeRefused("leaves is a list of {path, brief}, at least one")
@@ -477,6 +487,7 @@ def write_leaves(
         asked.append((path, leaf_brief(path, leaf["brief"], draft.envelopes.get(path))))
     if len({path for path, _ in asked}) != len(asked):
         raise NodeRefused("each leaf is written once a call")
+    draft.charge(len(asked))
     made = generate(asked)
     return {path: take(draft, path, one) for (path, _), one in zip(asked, made, strict=True)}
 
