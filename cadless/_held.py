@@ -77,7 +77,8 @@ def apply_limits(cpu_secs: int, file_bytes: int | None = None) -> None:
     never raise it. Python ignores the signal a write past it sends, so the
     write fails instead, and the child with it.
 
-    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more.
+    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more,
+    each held to the hard limit this process already has.
     Past the soft limit the kernel sends SIGXCPU, which ends the child, so
     running out of CPU time ends it on a signal of its own rather than on the
     SIGKILL the hard limit sends: that is also how a container's memory limit
@@ -91,7 +92,12 @@ def apply_limits(cpu_secs: int, file_bytes: int | None = None) -> None:
     cap from a refusal; inheriting it blocked, the program would see the write
     fail and exit as if it had refused its input. Python still ignores it.
     """
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
+    # Never past the hard limit this process holds, which it cannot raise: asked
+    # for more, the kernel refuses the whole limit and nothing could be built.
+    # Held to it, the run has the time the host allows.
+    _soft, most = resource.getrlimit(resource.RLIMIT_CPU)
+    hard = cpu_secs + 1 if most == resource.RLIM_INFINITY else min(cpu_secs + 1, most)
+    resource.setrlimit(resource.RLIMIT_CPU, (min(cpu_secs, hard), hard))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGXCPU, signal.SIG_DFL)
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
