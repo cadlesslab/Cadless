@@ -33,6 +33,7 @@ from cadless.catalog.pack import (
 )
 from cadless.catalog.resolvers import register_item_resolver, unregister_item_resolver
 from cadless.config import settings
+from cadless.identity import Principal, register_principal_resolver, unregister_principal_resolver
 from cadless.store import Store
 from tests.cls_fixtures import rebuild_without_a_worker
 from tests.import_jobs import send
@@ -267,3 +268,67 @@ def test_a_resolver_that_fails_is_answered_as_a_refusal_by_the_route(client):
     assert answer.status_code == 400, answer.text
     assert "could not be fetched" in answer.text
     assert _stored() == set()
+
+
+# ---- whose holds fill an item --------------------------------------------------
+
+
+def _send_as(client, payload: bytes, user: str):
+    """``send`` as ``user``: the import and every read of its job."""
+    client.headers["x-test-user"] = user
+    try:
+        return send(client, payload)
+    finally:
+        del client.headers["x-test-user"]
+
+
+@pytest.fixture
+def two_callers():
+    register_principal_resolver(
+        lambda request: Principal(request.headers.get("x-test-user", "alice"), "Test user")
+    )
+    yield
+    unregister_principal_resolver()
+
+
+def test_an_item_another_caller_holds_is_fetched_not_read_from_the_store(client, two_callers):
+    plate = _plate()
+    full = _vise(plate, "first-vise")
+    assert (
+        _send_as(client, pack_closure([full, plate], full["key"], meta=META), "alice").status_code
+        == 200
+    )
+    asked = []
+
+    def fetch(key):
+        asked.append(key)
+        return _files(plate)
+
+    register_item_resolver(fetch)
+    payload, _root = _thin_vise(plate)
+
+    answer = _send_as(client, payload, "bob")
+
+    assert answer.status_code == 200, answer.text
+    assert asked == [plate["key"]]
+
+
+def test_an_answer_carrying_a_file_outside_an_items_layout_is_refused():
+    def extra(key, plate):
+        return {**_files(plate), "artifacts/thumbnail.png": b"\x89PNG"}
+
+    with pytest.raises(CatalogImportError, match="something other than"):
+        _filled_by(extra)
+
+
+def test_a_package_naming_more_items_than_an_import_fetches_is_refused_before_any(monkeypatch):
+    asked = []
+    monkeypatch.setattr(importer, "MOST_FETCHED_ITEMS", 2)
+
+    def fetch(key, plate):
+        asked.append(key)
+        return _files(plate)
+
+    with pytest.raises(CatalogImportTooLarge, match="at most 2"):
+        _filled_by(fetch, plates=3)
+    assert asked == []

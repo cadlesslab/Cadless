@@ -23,7 +23,7 @@ from cadless.store import Store
 from tests.cls_fixtures import rebuild_without_a_worker
 from tests.import_jobs import send
 from tests.item_fixtures import IDENTITY, assembly, keyed, leaf, member
-from tests.test_catalog_flatten import JAW, PLATE, SCREW, _float_params, _pose
+from tests.test_catalog_flatten import JAW, PLATE, QUARTER, SCREW, _float_params, _pose
 
 BUNDLED_CATALOG = Path(__file__).resolve().parents[1] / "catalog"
 META = {"content_version": "1.0.0", "license": "MIT", "title": "Gripped plate"}
@@ -79,9 +79,16 @@ def test_a_fresh_store_with_the_bundled_catalog_finds_catalog_items_by_size(bund
     assert all(item["kind"] == "opaque" for item in everything)
 
 
-def test_a_store_loaded_before_catalog_versions_held_nodes_is_given_them_at_start(bundled):
+@pytest.mark.parametrize("ledger", ["kept", "unreadable"])
+def test_a_store_loaded_before_catalog_versions_held_nodes_is_given_them_at_start(bundled, ledger):
     with TestClient(create_app(store=bundled)):
         pass
+    if ledger == "unreadable":
+        # So no content hash is read, as a ledger written before hashes were is
+        # read: each item is skipped as loaded, and still given its node.
+        written = Path(bundled.db_path).parent / "catalog-ledger.json"
+        assert written.is_file()
+        written.write_text("not json")
 
     async def forget_every_node():
         async with bundled._connect() as db:
@@ -114,8 +121,9 @@ def _grip() -> dict:
     return {"name": "grip", "kind": "slot", "frame": list(IDENTITY), "sizes": {"width": 4.0}}
 
 
-def gripped_plate() -> tuple[bytes, dict]:
-    """A root declaring a 6.5 mm bore of its own, and offering its clamp's jaw's slot."""
+def gripped_plate(turn: list[float] = IDENTITY) -> tuple[bytes, dict]:
+    """A root declaring a 6.5 mm bore of its own, and offering its clamp's jaw's slot:
+    the clamp placed at (5, 2, 4) turned by ``turn``."""
     plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
     jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0), features=[_grip()])
     screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
@@ -126,7 +134,7 @@ def gripped_plate() -> tuple[bytes, dict]:
     )
     root = assembly(
         "gripped-plate",
-        [member("plate", plate), member("clamp", clamp, at=_pose(5, 2, 4))],
+        [member("plate", plate), member("clamp", clamp, at=_pose(5, 2, 4, turn))],
         offers=[{"path": ["clamp", "jaw"], "feature": "grip"}],
     )
     bore = {"name": "mount", "kind": "bore", "frame": list(IDENTITY), "sizes": {"diameter": 6.5}}
@@ -245,3 +253,39 @@ def test_a_catalog_node_a_second_version_holds_keeps_the_interface_first_recorde
 
     assert interface["envelope"] == [1.0, 1.0, 1.0]
     assert holders == [key, key]
+
+
+def test_a_feature_offered_through_a_turned_member_is_placed_by_the_turn(imported):
+    payload, root = gripped_plate(QUARTER)
+    assert send(imported, payload).status_code == 200
+
+    found = imported.get("/catalog/items", params={"feature": "slot:width=4"})
+
+    (item,) = found.json()["items"]
+    (grip,) = [f for f in item["interface"]["features"] if f["name"] == "grip"]
+    # The jaw, 1 along the clamp's x, is 1 along the root's y once the clamp is
+    # turned a quarter about z.
+    assert grip["frame"][:3] == pytest.approx([5.0, 3.0, 4.0])
+
+
+def test_a_catalog_version_holds_one_catalog_node_the_last_recorded(tmp_path):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    first, second = "a" * 64, "b" * 64
+
+    async def recorded_twice():
+        await store.init()
+        project = await store.create_project("one")
+        version = await store.add_version(project.id, "p", "result = 1", True)
+        await store.record_catalog_node(version.id, first, {"node": "x"}, {})
+        await store.record_catalog_node(version.id, second, {"node": "y"}, {})
+        async with store._connect() as db:
+            rows = await (
+                await db.execute(
+                    "SELECT key FROM node_owners WHERE owner = ?", (f"version:{version.id}",)
+                )
+            ).fetchall()
+        return [row[0] for row in rows], await store.catalog_node_of(version.id)
+
+    held, node = asyncio.run(recorded_twice())
+
+    assert (held, node) == ([second], second)

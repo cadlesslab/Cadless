@@ -4,6 +4,8 @@ import asyncio
 import json
 import sqlite3
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -318,6 +320,20 @@ def test_a_version_in_several_pieces_with_a_root_key_is_rerun_from_its_tree(host
     assert new == old
 
 
+@measures
+def test_a_version_in_pieces_at_another_scale_is_rerun_from_its_tree_at_that_scale(store, client):
+    _pid, vid = asyncio.run(_planted(store, _tree(), export_scale=1000.0))
+
+    rerun = client.post(f"/versions/{vid}/rerun", headers=A)
+
+    assert rerun.status_code == 200, rerun.text
+    again = asyncio.run(store.get_version(rerun.json()["version"]["id"]))
+    assert again.export_scale == 1000.0
+    # The body (x from -1 to 1) and the axle at x = 10 (its hub to 10.5): 11.5
+    # of the script's units, written in millimetres.
+    assert _glb_extent_x(store, again.id) == pytest.approx(11.5 * 1000.0, rel=1e-3)
+
+
 def test_the_store_builds_and_records_a_tree_only_for_a_version_its_owner_may_write(
     tmp_path, monkeypatch
 ):
@@ -485,13 +501,13 @@ def test_a_node_edit_of_a_members_tree_writes_a_script_that_builds_the_edited_tr
     # The body (x from -1 to 1) and the axle moved to x = 20: its hub reaches 20.5.
     assert (box.min.X, box.max.X) == (pytest.approx(-1.0), pytest.approx(20.5))
     assert len(built.solids()) == 3
-    # So a whole-script edit is no longer refused on it.
+    # So the panel edits it as a script: the body widened to 6 reaches x = -3.
     panel = client.post(
-        f"/versions/{written.id}/reparametrize",
-        json={"params": {next(iter(written.parameters)): 2.5}},
-        headers=A,
+        f"/versions/{written.id}/reparametrize", json={"params": {"body:w": 6.0}}, headers=A
     )
-    assert panel.status_code != 409, panel.text
+    assert panel.status_code == 200, panel.text
+    assert panel.json()["ok"], panel.json()["error"]
+    assert panel.json()["version"]["bbox"][0] == pytest.approx(23.5, rel=1e-3)
 
 
 def test_a_chat_edit_of_a_version_a_node_edit_wrote_builds_nothing(tmp_path, monkeypatch):
@@ -701,6 +717,31 @@ def test_a_version_a_node_edit_wrote_in_one_piece_is_rerun_from_its_tree_not_its
     assert again != written
     tree = client.get(f"/versions/{again}/nodes", headers=A).json()["tree"]
     assert tree["members"][0]["pose"][0] == 7.0
+
+
+@measures
+def test_a_version_at_another_scale_a_node_edit_wrote_is_rerun_from_its_tree_at_that_scale(
+    store, client, unflattened
+):
+    _pid, vid = asyncio.run(_planted(store, _one_member(), code=BOX, export_scale=1000.0))
+    moved = client.patch(
+        f"/versions/{vid}/nodes/body", json={"at": [7, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    assert moved.status_code == 200, moved.text
+
+    rerun = client.post(f"/versions/{moved.json()['version']['id']}/rerun", headers=A)
+
+    assert rerun.status_code == 200, rerun.text
+    again = asyncio.run(store.get_version(rerun.json()["version"]["id"]))
+    assert again.export_scale == 1000.0
+    # The body, 2 wide about x = 7: from 6 to 8 in the script's units, in millimetres.
+    (obj,) = [a for a in asyncio.run(store.list_artifacts(again.id)) if a.kind == "obj"]
+    xs = [
+        float(line.split()[1])
+        for line in Path(obj.path).read_text().splitlines()
+        if line.startswith("v ")
+    ]
+    assert (min(xs), max(xs)) == (pytest.approx(6000.0), pytest.approx(8000.0))
 
 
 @measures
@@ -1476,3 +1517,18 @@ def test_a_node_edits_script_is_written_off_the_event_loop(hosted, monkeypatch):
 
     assert moved.status_code == 200, moved.text
     assert on_loop == [False]
+
+
+def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_keeps_its_parents_script():
+    # Not stubbed: such a solid builds only with the rest of its recipe, so no
+    # one script holds a tree placing it, and the flattener says so itself.
+    parent = SimpleNamespace(code=BOX, parameters={"w": 3.0}, from_tree=False)
+    made = MembersNode(
+        None,
+        (
+            Member("body", LeafNode(None, BOX, {"w": 2.0})),
+            Member("half", LeafNode("b" * 64, BOX, {"w": 2.0}, part=1), tuple(AWAY)),
+        ),
+    )
+
+    assert node_edits._script_of(parent, made, None) == (BOX, {"w": 3.0}, True)
