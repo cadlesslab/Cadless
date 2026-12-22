@@ -397,9 +397,8 @@ _FIRST_SCHEMA = 1
 
 #: Why a schema-2 item is refused wherever an item is opened as a project.
 NOT_OPENABLE = (
-    "a schema-2 item cannot be opened on its own: it opens only by importing the "
-    "format-2 package carrying its closure, whose root opens as a catalog item of "
-    "its flattened script"
+    "a schema-2 item cannot be opened on its own: it opens only as the root of its "
+    "closure, as a catalog item of the closure's flattened script"
 )
 
 

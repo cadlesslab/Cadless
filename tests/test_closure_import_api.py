@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import re
 import time
 from pathlib import Path
@@ -42,7 +43,7 @@ from cadless.identity import (
 from cadless.scoped_store import ScopedStore
 from cadless.script_runtime import run_script
 from cadless.store import Store
-from tests.cls_fixtures import FakeRebuild, rebuild_without_a_worker
+from tests.cls_fixtures import FakeRebuild, packed, rebuild_without_a_worker, write_item
 from tests.import_jobs import send
 from tests.item_fixtures import assembly, leaf, member
 from tests.test_catalog_flatten import JAW, PLATE, QUARTER, SCREW, _float_params, _pose
@@ -544,24 +545,14 @@ def test_place_package_opens_a_format_2_package_as_an_item_whose_version_builds_
     items = {doc["key"]: item_from_document(doc) for doc in docs.values()}
     flat = flatten(items, docs["root"]["key"])
     request, scoped = _placing(store, "alice")
-    digest = importer.read_cls(payload).canonical_digest
 
-    result = _place(
-        request,
-        scoped,
-        payload,
-        recorded={"depot": {"catalog_id": "listing-1"}},
-        expected_digest=digest,
-    )
+    result = _place(request, scoped, payload)
 
     assert result["id"] == "fixture-plate"
-    assert (result["root"], result["digest"]) == (docs["root"]["key"], digest)
-    assert result["digest_confirmed"] is True
+    assert result["root"] == docs["root"]["key"]
     keys = {doc["key"] for doc in docs.values()}
     assert set(result["keys"]) == keys
-    # The caller holds the closure's keys, and nobody else does.
     assert set(asyncio.run(scoped.imported_held())) == keys
-    assert asyncio.run(store.imported_held(owner="bob")) == {}
     # One version, the flattened script, rebuilt, at the domain's scale, holding
     # the root's node rather than a ladder's.
     (version,) = asyncio.run(store.list_versions(result["project_id"]))
@@ -571,10 +562,29 @@ def test_place_package_opens_a_format_2_package_as_an_item_whose_version_builds_
     assert asyncio.run(store.catalog_node_of(version.id)) == docs["root"]["key"]
     project = asyncio.run(store.get_project(result["project_id"]))
     assert project.current_version_id == version.id
-    # What the caller recorded travels with the closure it opened.
+
+
+def test_place_package_checks_a_format_2_digest_and_records_the_callers_provenance(store, rebuilt):
+    payload, docs = fixture_plate()
+    request, scoped = _placing(store, "alice")
+    digest = importer.read_cls(payload).canonical_digest
+
+    result = _place(
+        request,
+        scoped,
+        payload,
+        recorded={"depot": {"catalog_id": "listing-1"}},
+        expected_digest=digest,
+    )
+    with pytest.raises(HTTPException) as refused:
+        _place(request, scoped, payload, expected_digest="0" * 64, overwrite=True)
+
+    assert (result["digest"], result["digest_confirmed"]) == (digest, True)
+    assert refused.value.status_code == 400, refused.value.detail
     source = read_source_json(importer.imported_item_dir("fixture-plate"))
     assert source["depot"] == {"catalog_id": "listing-1"}
     assert source["closure"] == {"root": docs["root"]["key"], "digest": digest}
+    assert source["installed_by"] == "alice"
 
 
 def test_place_package_refuses_a_closure_past_the_callers_quota_and_holds_nothing(
@@ -634,3 +644,225 @@ def test_place_package_fills_a_thin_closure_from_the_registered_resolver_or_name
 
     assert result["root"] == root["key"]
     assert set(asyncio.run(scoped.imported_held())) == {plate["key"], root["key"]}
+
+
+def _same_id_other_closure() -> tuple[bytes, dict[str, dict]]:
+    """A root under the fixture plate's id whose closure keys apart from it."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=31.0))
+    root = assembly("fixture-plate", [member("plate", plate)])
+    return pack_closure([root, plate], root["key"], meta=META), {"plate": plate, "root": root}
+
+
+def _format_one(tmp_path: Path) -> bytes:
+    return packed(write_item(tmp_path / "authored"))
+
+
+def _counting_closure_writes(monkeypatch) -> list[int]:
+    """Count the closures written into the format-2 store."""
+    calls: list[int] = []
+    real = packages_router.import_closure
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(packages_router, "import_closure", counted)
+    return calls
+
+
+@pytest.mark.parametrize("fmt", [1, 2])
+def test_place_package_lets_only_the_caller_who_installed_an_item_replace_it(
+    store, rebuilt, tmp_path, monkeypatch, fmt
+):
+    if fmt == 1:
+        first, newer = _format_one(tmp_path / "a"), _format_one(tmp_path / "b")
+        item_id = "l-bracket"
+    else:
+        first, _ = fixture_plate()
+        newer, _ = _same_id_other_closure()
+        item_id = "fixture-plate"
+    request, alice = _placing(store, "alice")
+    bob = ScopedStore(store, Principal("bob", "Bob"))
+    placed = _place(request, alice, first)
+    writes = _counting_closure_writes(monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, bob, newer, overwrite=True)
+
+    assert refused.value.status_code == 403, refused.value.detail
+    assert "alice" not in refused.value.detail
+    assert "Nothing was removed" in refused.value.detail
+    assert writes == []
+    assert asyncio.run(bob.imported_held()) == {}
+    assert asyncio.run(store.catalog_item_ids()) == {placed["project_id"]: item_id}
+    again = _place(request, alice, newer, overwrite=True)
+    assert again["id"] == item_id
+    assert len(list(imported_catalog_root().glob(f"*/{item_id}"))) == 1
+
+
+def test_an_item_recording_no_installer_is_replaced_only_by_this_machines_own_user(
+    store, rebuilt, tmp_path
+):
+    payload = _format_one(tmp_path)
+    request, alice = _placing(store, "alice")
+    _place(request, alice, payload)
+    # As an item placed before installers were recorded has it.
+    source_path = importer.imported_item_dir("l-bracket") / "source.json"
+    source = json.loads(source_path.read_text())
+    del source["installed_by"]
+    source_path.write_text(json.dumps(source))
+    local = ScopedStore(store, LOCAL)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, alice, payload, overwrite=True)
+    replaced = _place(request, local, payload, overwrite=True)
+
+    assert refused.value.status_code == 403, refused.value.detail
+    assert replaced["id"] == "l-bracket"
+    assert read_source_json(importer.imported_item_dir("l-bracket"))["installed_by"] == LOCAL.key
+
+
+def test_place_package_refuses_a_taken_id_before_writing_any_of_the_closure(
+    store, rebuilt, monkeypatch
+):
+    first, _ = fixture_plate()
+    newer, newer_docs = _same_id_other_closure()
+    request, alice = _placing(store, "alice")
+    _place(request, alice, first)
+    held_before = asyncio.run(alice.imported_held())
+    writes = _counting_closure_writes(monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, alice, newer)
+
+    assert refused.value.status_code == 409, refused.value.detail
+    assert writes == []
+    assert asyncio.run(alice.imported_held()) == held_before
+    assert newer_docs["plate"]["key"] not in stored_keys()
+
+
+def test_the_route_refuses_a_taken_root_id_in_the_request(client):
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200
+
+    started = client.post(
+        "/packages/import", content=payload, headers={"Content-Type": "application/octet-stream"}
+    )
+
+    assert started.status_code == 409, started.text
+
+
+@pytest.mark.parametrize("fmt", [1, 2])
+def test_place_package_gives_up_its_wait_for_the_gate_at_its_deadline(
+    store, rebuilt, tmp_path, monkeypatch, fmt
+):
+    payload = _format_one(tmp_path) if fmt == 1 else fixture_plate()[0]
+    request, scoped = _placing(store)
+    monkeypatch.setattr(packages_router, "IMPORT_TURN_SECS", 0.2)
+
+    async def go():
+        await request.app.state.import_gate.acquire()
+        try:
+            return await asyncio.wait_for(
+                packages_router.place_package(
+                    request, scoped, payload, origin="o", expected_digest=None
+                ),
+                10,
+            )
+        finally:
+            request.app.state.import_gate.release()
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(go())
+
+    assert refused.value.status_code == 503, refused.value.detail
+    assert "Retry-After" in refused.value.headers
+    assert rebuilt.codes == []
+    assert asyncio.run(scoped.imported_held()) == {}
+
+
+def test_place_package_stops_waiting_for_the_gate_when_the_app_begins_closing(store, rebuilt):
+    payload, _ = fixture_plate()
+    request, scoped = _placing(store)
+
+    async def go():
+        await request.app.state.import_gate.acquire()
+        try:
+            placing = asyncio.ensure_future(
+                packages_router.place_package(
+                    request, scoped, payload, origin="o", expected_digest=None
+                )
+            )
+            await asyncio.sleep(0.5)
+            packages_router.import_jobs(request.app).begin_closing()
+            return await asyncio.wait_for(placing, 10)
+        finally:
+            request.app.state.import_gate.release()
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(go())
+
+    assert refused.value.status_code == 503, refused.value.detail
+    assert "shutting down" in refused.value.detail
+    assert rebuilt.codes == []
+
+
+def test_place_package_takes_a_place_among_the_packages_arriving(store, rebuilt, monkeypatch):
+    payload, _ = fixture_plate()
+    request, scoped = _placing(store)
+    monkeypatch.setattr(packages_router, "IMPORT_ADMISSION_TIMEOUT", 0.1)
+
+    async def go():
+        full = asyncio.BoundedSemaphore(packages_router.MAX_CONCURRENT_IMPORTS)
+        for _ in range(packages_router.MAX_CONCURRENT_IMPORTS):
+            await full.acquire()
+        request.app.state.import_admissions = full
+        try:
+            return await packages_router.place_package(
+                request, scoped, payload, origin="o", expected_digest=None
+            )
+        finally:
+            assert full.locked()
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(go())
+
+    assert refused.value.status_code == 503, refused.value.detail
+    assert "Retry-After" in refused.value.headers
+    assert rebuilt.codes == []
+
+
+def test_place_package_gives_its_place_back_when_it_is_done(store, rebuilt):
+    payload, _ = fixture_plate()
+    request, scoped = _placing(store)
+
+    _place(request, scoped, payload)
+    with pytest.raises(HTTPException):
+        _place(request, scoped, payload)
+
+    admissions = request.app.state.import_admissions
+    assert admissions._value == packages_router.MAX_CONCURRENT_IMPORTS
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        {"depot": {"catalog_id": "x" * 20_000}},
+        {"depot": {"catalog_id": float("nan")}},
+        {"depot": {"catalog_id": object()}},
+        {1: {"catalog_id": "listing-1"}},
+        ["depot"],
+        {"installed_by": "alice"},
+    ],
+    ids=["too-large", "nan", "not-json", "key-not-text", "not-a-mapping", "engine-key"],
+)
+def test_place_package_refuses_a_recorded_it_cannot_keep(store, rebuilt, tmp_path, recorded):
+    request, scoped = _placing(store)
+
+    with pytest.raises((ValueError, HTTPException)) as refused:
+        _place(request, scoped, _format_one(tmp_path), recorded=recorded)
+
+    if isinstance(refused.value, HTTPException):
+        assert refused.value.status_code == 400, refused.value.detail
+    assert rebuilt.codes == []
+    assert not list(imported_catalog_root().glob("*/l-bracket"))

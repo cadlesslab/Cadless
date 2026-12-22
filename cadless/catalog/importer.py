@@ -152,6 +152,21 @@ LEFTOVER_AGE_SECS = 4 * IMPORT_BUDGET_SECS
 _DIR_NAME_SHAPE = re.compile(r"[^a-z0-9]+")
 
 
+# The key of ``source.json`` naming the principal who placed a received item:
+# the one who may replace it. One of this engine's own keys, so an arrival can
+# never record it for them.
+INSTALLED_BY = "installed_by"
+
+
+def installer_of(item_dir: Path) -> str | None:
+    """The key of the principal who placed the received item in ``item_dir``, or
+    ``None`` where its ``source.json`` names nobody (an item placed before
+    installers were recorded) or cannot be read."""
+    source = read_source_json(item_dir)
+    installer = source.get(INSTALLED_BY) if source is not None else None
+    return installer if isinstance(installer, str) and installer else None
+
+
 def _dir_name(item_id: str) -> str:
     """The directory an import of ``item_id`` lands in, empty when the id has none."""
     return _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
@@ -626,6 +641,7 @@ def import_package(
     recorded: Mapping[str, Any] | None = None,
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
+    installed_by: str | None = None,
 ) -> ImportResult:
     """Write a package into the catalog, or refuse to: :func:`stage_package`,
     then :func:`place_staged`.
@@ -662,6 +678,10 @@ def import_package(
     takeover: a directory can be removed without the item being cleared, leaving
     a project that still answers to that id. A caller that can ask the store and
     does not pass the answer is offering to have somebody's project deleted.
+
+    ``installed_by`` is the key of the principal placing it, recorded in its
+    ``source.json`` so that only they may replace it later; left out, nobody is
+    recorded, and only this machine's own user may.
     """
     staged = stage_package(
         package,
@@ -670,6 +690,7 @@ def import_package(
         already_loaded=already_loaded,
         rebuild=rebuild,
         config=config,
+        installed_by=installed_by,
     )
     try:
         return place_staged(staged, already_loaded=already_loaded)
@@ -702,6 +723,7 @@ def stage_package(
     already_loaded: Collection[str] | None = None,
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
+    installed_by: str | None = None,
 ) -> StagedImport:
     """Check a package and rebuild it, or take it on a trusted signature, into a
     staging directory, or refuse it and leave nothing behind.
@@ -714,7 +736,9 @@ def stage_package(
     manifest, item_dir, signed = _checked(package, recorded, already_loaded, rebuild, config)
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
     try:
-        manifest = _staged(package, manifest, staging, origin, recorded, rebuild, config, signed)
+        manifest = _staged(
+            package, manifest, staging, origin, recorded, rebuild, config, signed, installed_by
+        )
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -836,6 +860,7 @@ def _staged(
     rebuild: Rebuilder | None,
     config: Settings | None,
     signed: Accepted | None = None,
+    installed_by: str | None = None,
 ) -> CatalogManifest:
     """Write the item into ``staging``: the steps' code, their rebuild or, where
     ``signed``, the part files the signature vouches for, its picture, the
@@ -854,6 +879,8 @@ def _staged(
         document = _serialised(manifest)
         provenance = _provenance(package, manifest.id, origin, recorded)
         provenance[vouched[0]] = vouched[1]
+        if installed_by is not None:
+            provenance[INSTALLED_BY] = installed_by
         # Both through staging held once, so a link put in its place between
         # them takes neither.
         with held_dir(staging) as held:

@@ -40,7 +40,9 @@ from cadless.catalog.manifest import load_manifest
 from cadless.catalog.pack import read_cls
 from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
 from cadless.config import settings
+from cadless.identity import LOCAL
 from cadless.pipeline import Rebuild
+from cadless.scoped_store import ScopedStore
 from cadless.store import Store
 from cadless.worker import ExecResult
 from tests.cls_fixtures import FakeRebuild, builder_stood_in, rebuild_without_a_worker
@@ -506,7 +508,7 @@ def test_replacing_an_imported_item_rebuilds_each_step_once(tmp_path, monkeypatc
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing = {"store": store, "expected_digest": None}
+        placing = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
         await packages_router.place_package(request, origin="first.cls", payload=payload, **placing)
         fake.codes.clear()
         await packages_router.place_package(
@@ -534,7 +536,7 @@ def _place(tmp_path, payload: bytes, *, overwrite: bool, store=None):
             request,
             origin="a file",
             payload=payload,
-            store=store,
+            store=ScopedStore(store, LOCAL),
             expected_digest=None,
             overwrite=overwrite,
         )
@@ -662,7 +664,7 @@ def _replaced(tmp_path, monkeypatch, second: bytes, rebuild, *, then=None) -> tu
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing = {"store": store, "expected_digest": None}
+        placing = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
         await packages_router.place_package(
             request, origin="first.cls", payload=carried(), **placing
         )
@@ -731,7 +733,7 @@ def _replacing(tmp_path, monkeypatch, swapped: dict, *, then=None) -> tuple[HTTP
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing_in = {"store": store, "expected_digest": None}
+        placing_in = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
         await packages_router.place_package(
             request, origin="first.cls", payload=carried(), **placing_in
         )

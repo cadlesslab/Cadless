@@ -16,6 +16,7 @@ would be the one nobody was reading.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import tempfile
@@ -49,6 +50,7 @@ from cadless.catalog.importer import (
     discard_staged,
     fill_thin,
     import_closure,
+    installer_of,
     keep_unrestored,
     occupants_of,
     place_staged,
@@ -69,7 +71,7 @@ from cadless.catalog.pack import (
     read_cls,
 )
 from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
-from cadless.identity import Principal
+from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
@@ -170,6 +172,10 @@ SPOOL_THRESHOLD_BYTES = 4 * 1024 * 1024
 # as anything at all here and in the document the item keeps.
 MAX_ORIGIN_LENGTH = 128
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f]")
+
+# How much a build may ask to have recorded beside an item it places, as JSON:
+# the ids its source answers for, never anything near the size of a package.
+MAX_RECORDED_BYTES = 16 * 1024
 
 # What a package may arrive as. None of these are a type a form can be submitted
 # as, which is the point: it is what makes a browser ask permission before
@@ -466,6 +472,10 @@ async def _place_closure(
     ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
     write of the root as they go to a format-1 package's.
 
+    First under the gate, the root's id: taken, it is refused (409), or where
+    ``overwrite`` is set, what is in the way must be the caller's to replace
+    (:func:`_replaceable`), before any hold is recorded or item kept.
+
     Under the gate, in order: the caller's quota and the store's caps, checked
     again, so nothing is written past either; the caller's holds, recorded before
     any file is written, so no item is kept that nobody holds; the items kept
@@ -482,6 +492,13 @@ async def _place_closure(
 
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
+            # What the root's write would refuse for its id, refused before any
+            # item is held or kept: a closure written only to be taken back
+            # costs the store a write and the caller a wait for nothing.
+            if overwrite:
+                await _replaceable(store, opening.package)
+            else:
+                await _check_now(store, opening.package)
             await _refuse_past_room(app, store, opening)
             totals = await app.state.store.imported_totals()
             added = await store.hold_imported(opening.sizes)
@@ -547,30 +564,84 @@ async def place_package(
     quota; and its root opened as a catalog item whose one version is the
     closure's flattened script. The answer adds ``root`` and ``keys`` to a
     format-1 answer, and ``digest`` is the format-2 package's. ``store`` must
-    be a view for a principal: the holds are that principal's.
+    be a view for a principal: the holds are that principal's, and so is the
+    item placed — only they may replace it later (:func:`_replaceable`).
+
+    Held to the route's bounds on what is in flight: a place among the
+    packages arriving (:func:`_admission`, a busy 503 past
+    :data:`IMPORT_ADMISSION_TIMEOUT`) for the whole of it, and a turn at the
+    import gate waited for no longer than :data:`IMPORT_TURN_SECS`, nor once
+    the app begins closing, each a busy 503 with nothing written. Run as a task
+    of its own, so a caller that goes away leaves the work to end, and its
+    place to be given back, where the work ends.
+
+    ``recorded`` must be a mapping keyed by text whose whole is plain JSON of at
+    most :data:`MAX_RECORDED_BYTES`; anything else is a build's bug, refused
+    with ``ValueError`` before the package is read.
     """
-    package = await _read(payload, expected_digest=expected_digest, closing=closing)
-    if package.format_version == CLOSURE_FORMAT:
-        package, opening = await to_completion(_opened(request.app, store, package))
-        return await _place_closure(
-            request.app,
-            store,
-            package,
-            opening,
-            origin=origin,
-            expected_digest=expected_digest,
-            recorded=recorded,
-            overwrite=overwrite,
-        )
-    return await _place_read(
-        request.app,
-        store,
-        package,
-        origin=origin,
-        recorded=recorded,
-        expected_digest=expected_digest,
-        overwrite=overwrite,
-    )
+    try:
+        _check_recorded(recorded)
+        admissions = await _admission(request)
+    except BaseException:
+        if closing:
+            payload.close()  # type: ignore[union-attr]
+        raise
+    app = request.app
+    turn_deadline = asyncio.get_running_loop().time() + IMPORT_TURN_SECS
+    stopping = import_jobs(app).closing
+
+    async def placing() -> dict[str, Any]:
+        try:
+            package = await _read(payload, expected_digest=expected_digest, closing=closing)
+            if package.format_version == CLOSURE_FORMAT:
+                package, opening = await _opened(app, store, package)
+                return await _place_closure(
+                    app,
+                    store,
+                    package,
+                    opening,
+                    origin=origin,
+                    expected_digest=expected_digest,
+                    recorded=recorded,
+                    overwrite=overwrite,
+                    turn_deadline=turn_deadline,
+                    closing=stopping,
+                )
+            return await _place_read(
+                app,
+                store,
+                package,
+                origin=origin,
+                recorded=recorded,
+                expected_digest=expected_digest,
+                overwrite=overwrite,
+                turn_deadline=turn_deadline,
+                closing=stopping,
+            )
+        finally:
+            admissions.release()
+
+    return await to_completion(placing())
+
+
+def _check_recorded(recorded: Mapping[str, Any] | None) -> None:
+    """Refuse a ``recorded`` that is not a mapping keyed by text whose whole is
+    plain JSON of at most :data:`MAX_RECORDED_BYTES`, with ``ValueError``.
+
+    It is written into the item's ``source.json`` and read back by whichever
+    origin reader recognises it, so it has to survive that round trip as what
+    it was, and it has no business being large.
+    """
+    if recorded is None:
+        return
+    if not isinstance(recorded, Mapping) or not all(isinstance(key, str) for key in recorded):
+        raise ValueError("recorded must be a mapping keyed by origin keys")
+    try:
+        written = json.dumps(dict(recorded), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"recorded must be plain JSON: {exc}") from None
+    if len(written.encode("utf-8")) > MAX_RECORDED_BYTES:
+        raise ValueError(f"recorded must be at most {MAX_RECORDED_BYTES} bytes as JSON")
 
 
 async def _read(
@@ -753,6 +824,7 @@ async def _write_in(
             origin=origin,
             recorded=recorded,
             already_loaded=None if overwrite else already_loaded,
+            installed_by=store.principal.key,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -896,7 +968,7 @@ async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 
 async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupation]:
     """Everything standing where the package would go, refused whole if any of
-    it is bundled.
+    it is bundled or was placed by another caller.
 
     Only items that arrived as packages. The bundled catalog ships with the
     image and the deployment mounts it read-only: it is a product asset, not
@@ -921,7 +993,40 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
                 "something a download may replace. Nothing was removed."
             ),
         )
+    # A received item is its installer's to replace, and nobody else's: the
+    # catalog is shared, so a replacement by anyone would let one caller put
+    # their code in place of what another installed. Who installed it is never
+    # said, so a refusal cannot be used to learn whose an item is.
+    caller = store.principal.key
+    received = [seen for seen in in_the_way if seen.where is not None]
+    installers = [await asyncio.to_thread(installer_of, seen.where) for seen in received]
+    others = [
+        seen
+        for seen, installer in zip(received, installers, strict=True)
+        if not _may_replace(caller, installer)
+    ]
+    if others:
+        named = ", ".join(repr(seen.occupant) for seen in others)
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{named} was not placed here by you, so it is not something your "
+                "download may replace. Nothing was removed."
+            ),
+        )
     return in_the_way
+
+
+def _may_replace(caller: str, installer: str | None) -> bool:
+    """Whether ``caller`` may replace a received item ``installer`` placed.
+
+    An item that names nobody was placed before installers were recorded, and
+    is replaced only by this machine's own user. A build's resolver can never
+    answer with that principal (:func:`cadless.identity.check_principal`), so
+    on a build serving several people nobody replaces such an item, while the
+    single user of an unhosted build, who placed it, still can.
+    """
+    return installer == caller if installer is not None else caller == LOCAL.key
 
 
 async def _set_aside(in_the_way: list[Occupation]) -> list[tuple[Path, Path]]:

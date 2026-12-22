@@ -39,6 +39,8 @@ from cadless.catalog import importer as catalog_importer
 from cadless.catalog.importer import imported_catalog_root
 from cadless.catalog.pack import MAX_UNCOMPRESSED_BYTES, digest_of
 from cadless.config import settings
+from cadless.identity import LOCAL
+from cadless.scoped_store import ScopedStore
 from cadless.store import Store
 from tests.cls_fixtures import STEP_SOURCE, packed, rebuild_without_a_worker, write_item
 from tests.import_jobs import send
@@ -201,7 +203,15 @@ def test_import_records_no_remote_reference_for_a_package_handed_over(client, tm
     # named absence only discriminates while something writes that name, and
     # nothing here does — this fails the moment any arrival key at all leaks
     # into the hand-over path, whatever it is spelled.
-    assert set(provenance()) <= {"dataset", "representation", "license", "id", "note", "rebuilt"}
+    assert set(provenance()) <= {
+        "dataset",
+        "representation",
+        "license",
+        "id",
+        "note",
+        "rebuilt",
+        "installed_by",
+    }
 
 
 def test_import_keeps_control_characters_out_of_what_it_records(client, tmp_path):
@@ -788,7 +798,7 @@ def test_a_cancelled_import_does_not_leave_the_next_one_to_collide(tmp_path, mon
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing = {"store": store, "expected_digest": None}
+        placing = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
 
         first = asyncio.create_task(
             packages_router.place_package(request, origin="first.cls", payload=payload, **placing)
@@ -843,7 +853,7 @@ def test_overwrite_makes_room_for_an_item_that_is_already_here(tmp_path):
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing = {"store": store, "expected_digest": None}
+        placing = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
 
         first = await packages_router.place_package(
             request, origin="from-a-colleague.cls", payload=payload, **placing
@@ -890,7 +900,7 @@ def _replacing_and_failing_loads(tmp_path, monkeypatch, failing: dict[int, Excep
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        placing = {"store": store, "expected_digest": None}
+        placing = {"store": ScopedStore(store, LOCAL), "expected_digest": None}
         first = await packages_router.place_package(
             request, origin="first.cls", payload=original, **placing
         )
@@ -959,7 +969,7 @@ def test_overwrite_does_not_reach_past_the_received_root(tmp_path):
             request,
             origin="again.cls",
             payload=payload,
-            store=store,
+            store=ScopedStore(store, LOCAL),
             expected_digest=None,
             overwrite=True,
         )

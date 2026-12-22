@@ -26,8 +26,9 @@ procedures for each.
 
 Ten of these are registries you extend with a single entry, one is a protocol
 you satisfy by writing a class, one is a place to keep your own record, two are
-a library and a function you call rather than extend, one is the worker itself, and the rest are
-data or a directory on disk. None of them requires touching the pipeline.
+a library and a function you call rather than extend, one is the worker itself,
+and the rest are data or a directory on disk. None of them requires touching
+the pipeline.
 
 ## Adding routes and panels from outside this tree
 
@@ -299,17 +300,30 @@ Pass what you want recorded through `place_package(..., recorded={"depot":
 rather than silently overwritten — a provenance record must stay what the import
 witnessed.
 
+Two things follow from this that are worth knowing before you rely on them:
+
+- **An item recorded by a build that is not installed reads as `unknown`, not
+  `file`.** Calling it `file` would claim it was handed over directly, on the
+  strength of not recognising it, and the same item would change its story
+  depending on which build opened it.
+- **`/catalog/origins` answers the keys and labels**, and `/catalog/origins/
+  {kind}` answers which items are already held from one of them. The frontend
+  reads both rather than keeping its own table, so a registered origin is
+  spelled correctly wherever an item shows it, without this tree being edited.
+
 **Placing what you fetched.** Hand the bytes to
 `backend.routers.packages.place_package(request, store, payload, origin=...,
 recorded=..., expected_digest=..., overwrite=...)` rather than checking them
 yourself: it is the import route's checks, one copy of them. `store` is the
 caller's view (`get_store`), `origin` a label for the provenance sentence
-(`label_for` trims your text to one), `expected_digest` what your source says
-the package hashes to, and `overwrite` the person's answer about replacing an
-item already here (never a default). It takes both package formats:
+(`label_for` trims your text to one), `recorded` plain JSON of at most 16 KiB
+(anything else is a `ValueError`), `expected_digest` what your source says the
+package hashes to, and `overwrite` the person's answer about replacing an item
+already here (never a default). It takes both package formats:
 
-- **Format 1** is checked, every step rebuilt on the build worker, and placed
-  and loaded as a catalog item.
+- **Format 1** is checked, every step rebuilt on the build worker unless a
+  signer the operator trusts signed it, and placed and loaded as a catalog
+  item.
 - **Format 2** (a closure by key) is taken as `POST /packages/import` takes it:
   a thin package's items filled from the caller's holds or your resolver, and
   refused naming the keys where there is neither; every item read strictly,
@@ -321,20 +335,25 @@ item already here (never a default). It takes both package formats:
   checked against.
 
 Either way the item is a shared, read-only catalog item, as every placed
-package is; a person edits a copy. A refusal is an `HTTPException` with the
-status the route would answer (400 refused, 409 an id already here, 413 past a
-size or the quota, 503 busy). Releases up to 3.1.0 refuse format 2 here.
+package is; a person edits a copy. Its `source.json` records who placed it
+(`installed_by`, a key of this engine's own), and only they may replace it: an
+`overwrite` of an item someone else placed is refused without saying whose it
+is, and an item placed before installers were recorded is replaced only by
+this machine's own user, which no resolver can answer as. A call holds a place
+among the packages arriving and waits for its turn at the import gate no
+longer than the route's jobs do, nor past the app's shutdown. A refusal is an
+`HTTPException` with the status the route would answer:
 
-Two things follow from this that are worth knowing before you rely on them:
+| Status | Meaning |
+| --- | --- |
+| 400 | the package refused for what it carries, or its digest not the one expected |
+| 403 | an `overwrite` of a bundled item or of one another caller placed; nothing removed |
+| 409 | an id already here, without `overwrite` |
+| 413 | past a size cap or the caller's quota |
+| 500 | this machine could not write its catalog or store; not the package's fault |
+| 503 | busy, nothing written: no place among the packages arriving, no turn at the gate in time, the build worker busy, or the app shutting down; send it again after `Retry-After` |
 
-- **An item recorded by a build that is not installed reads as `unknown`, not
-  `file`.** Calling it `file` would claim it was handed over directly, on the
-  strength of not recognising it, and the same item would change its story
-  depending on which build opened it.
-- **`/catalog/origins` answers the keys and labels**, and `/catalog/origins/
-  {kind}` answers which items are already held from one of them. The frontend
-  reads both rather than keeping its own table, so a registered origin is
-  spelled correctly wherever an item shows it, without this tree being edited.
+Releases up to 3.1.0 refuse format 2 here.
 
 **Where a thin package's items come from.** A format-2 package may name items
 by key and carry none of their files. The importer fills each from the

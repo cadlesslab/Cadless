@@ -163,6 +163,12 @@ class Jobs:
             view.update(job.refusal or {})
         return view
 
+    @property
+    def closing(self) -> asyncio.Event:
+        """The closing signal each job is handed, for work of the same kind run
+        outside a job to give up its waiting at the same moment."""
+        return self._closing
+
     def begin_closing(self) -> None:
         """Set the closing signal: work still waiting stops waiting, and nothing
         more starts. For a shutdown with other things to wait for first, so that
