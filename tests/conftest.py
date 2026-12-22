@@ -68,21 +68,23 @@ def no_bundled_catalog(monkeypatch, tmp_path_factory):
 
 @pytest.fixture
 def a_generous_build_clock(monkeypatch):
-    """Give every build the test does not time itself ten minutes rather than the
-    production clock.
+    """Give every build the test does not time itself two minutes rather than the
+    production clock: room for a slow machine, and a hung build still fails the
+    test within them.
 
     An ordinary build of a test's model takes a few seconds alone, but can take
     the whole production clock under the suite's parallel shards on a busy
-    machine, where it was refused for time though nothing about it was slow. A test of the clock sets its own, which this
-    leaves as it is: set here on the settings and in the environment a fresh
-    ``Settings()`` reads, never over a value a test passes.
+    machine, where it was refused for time though nothing about it was slow. A
+    test of the clock sets its own, which this leaves as it is: set here on the
+    settings and in the environment a fresh ``Settings()`` reads, never over a
+    value a test passes.
     """
     for name in ("exec_timeout_secs", "assembly_exec_timeout_secs"):
         monkeypatch.setattr(settings, name, _GENEROUS_CLOCK_SECS)
         monkeypatch.setenv(f"CADLESS_{name.upper()}", str(_GENEROUS_CLOCK_SECS))
 
 
-_GENEROUS_CLOCK_SECS = 600.0
+_GENEROUS_CLOCK_SECS = 120.0
 
 
 @pytest.fixture

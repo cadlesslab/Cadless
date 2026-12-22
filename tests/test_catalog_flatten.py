@@ -1145,12 +1145,12 @@ KIT = (
 )
 
 
-def _kit_parts(params: dict | None = None):
+def _kit_parts(params: dict | None = None, recipe: str = KIT):
     """The kit built as the worker keeps it: each distinct solid at its own origin,
     and the layout's solid and location of each part."""
     from cadless import exporters
 
-    code = apply_param_overrides(KIT, params) if params else KIT
+    code = apply_param_overrides(recipe, params) if params else recipe
     tree = build_tree(run_script(code, "<kit>")["result"])
     prepared = exporters.prepare(tree, mesh=False)
     layout = [
@@ -1160,7 +1160,9 @@ def _kit_parts(params: dict | None = None):
     return prepared, layout
 
 
-def _kit_tree(layout: list[dict], *, with_place: bool = True, poses=None) -> MembersNode:
+def _kit_tree(
+    layout: list[dict], *, with_place: bool = True, poses=None, recipe: str = KIT
+) -> MembersNode:
     """The kit's tree as a kept build's: a member per part placing its distinct solid."""
     from cadless.item_key import location_pose
 
@@ -1171,7 +1173,7 @@ def _kit_tree(layout: list[dict], *, with_place: bool = True, poses=None) -> Mem
     for place, part in enumerate(layout):
         n = part["solid"]
         at = (first[n], tuple(layout[first[n]]["location"])) if with_place else None
-        node = LeafNode(f"{n:064x}", KIT, {"w": 6.0}, None, part=n, part_at=at)
+        node = LeafNode(f"{n:064x}", recipe, {"w": 6.0}, None, part=n, part_at=at)
         pose = poses[place] if poses else tuple(location_pose(part["location"]))
         members.append(Member(f"p{place}", node, pose))
     return MembersNode(None, tuple(members))
@@ -1415,3 +1417,31 @@ def test_a_part_placed_by_a_number_past_a_float_is_refused_not_raised():
 
     with pytest.raises(FlattenRefused, match="cannot be read"):
         flatten_closure(sent.items, sent.root, sent.parts)
+
+
+#: The kit with its box first placed turned on two axes, so a script reading the
+#: turn of that first placement the wrong way round places every part off.
+TURNED_KIT = (
+    "from build123d import *\n\nparams = {'w': 6.0}\n\n"
+    "box = Box(params['w'], 2, 3)\n"
+    "result = Compound(children=[\n"
+    "    Pos(10, 0, 0) * Rot(0, 30, 90) * box,\n"
+    "    Pos(0, 20, 0) * Rot(0, 0, 45) * box,\n"
+    "    Pos(0, 0, 5) * Cylinder(1, 2),\n"
+    "])\n"
+)
+
+
+def test_a_part_first_placed_turned_is_placed_where_the_recipe_places_it():
+    from cadless import exporters
+
+    prepared, layout = _kit_parts(recipe=TURNED_KIT)
+    sent = to_closure(_kit_tree(layout, recipe=TURNED_KIT))
+
+    code = flatten_closure(sent.items, sent.root, sent.parts).code
+    flat = exporters.prepare(build_tree(run_script(code, "<flat>")["result"]), mesh=False)
+
+    for place in range(len(layout)):
+        assert exporters.location_numbers(flat, place) == pytest.approx(
+            exporters.location_numbers(prepared, place), abs=1e-6
+        ), place
