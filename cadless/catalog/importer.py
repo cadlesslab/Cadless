@@ -931,8 +931,8 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
     """
     if package.format_version == CLOSURE_FORMAT:
         raise CatalogImportError(
-            "this package is format 2, a closure of items by key; it is stored by key "
-            f"rather than placed as a catalog item, since {NOT_OPENABLE}"
+            "this package is format 2, a closure of items by key, which is opened "
+            "through its root (closure_as_item) rather than staged as one item"
         )
     if not package.manifest:
         raise CatalogImportError("this package carries no catalog item to import")
@@ -1629,7 +1629,7 @@ class ClosureImport:
     store already held, whose files it left as they were.
 
     ``openable`` is false, and ``reason`` says why: the items are checked and kept,
-    and nothing here opens one as a project yet. Which keys were held says what
+    and opening the root is :func:`closure_as_item`'s. Which keys were held says what
     the store had before, so a route serving more than one person scopes it.
     """
 

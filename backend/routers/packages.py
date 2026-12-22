@@ -226,13 +226,8 @@ async def import_catalog(
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
         if package.format_version == CLOSURE_FORMAT:
-            # A thin package's items filled in first, from the caller's own
-            # holds or a registered source, so every check after reads them as
-            # carried; nothing is fetched for an item the caller holds.
-            package = await to_completion(
-                _answered(fill_thin, package, set(await store.imported_held()))
-            )
-            opening = await to_completion(_check_closure_now(app, store, package))
+            package, opening = await to_completion(_opened(app, store, package))
+            await to_completion(_check_now(store, opening.package))
 
             async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
                 try:
@@ -410,20 +405,26 @@ async def _check_now(store: ScopedStore, package: ClsPackage) -> None:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-async def _check_closure_now(
+async def _opened(
     app: FastAPI, store: ScopedStore, package: ClsPackage
-) -> ClosureOpening:
-    """Every refusal of the format-2 ``package`` that does not need its rebuild, made
-    now: the closure read and gated, its root flattened, the caller's quota and
-    the store's caps, and the format-1 checks of the package that opens the root.
+) -> tuple[ClsPackage, ClosureOpening]:
+    """The format-2 ``package`` with its thin items filled, and the opening of its
+    root, or a refusal made before anything is written.
 
-    A pass claims nothing, as :func:`_check_now`'s does not: the job checks the
-    quota and the caps again inside the import gate.
+    A thin package's items are filled first, from the caller's own holds or a
+    registered source, so every check after reads them as carried; nothing is
+    fetched for an item the caller holds. Then the closure is read and gated, its
+    root flattened, and the caller's quota and the store's caps counted. Both
+    entrances take a closure through here, so what one has to satisfy is one
+    answer.
+
+    A pass claims nothing: :func:`_place_closure` checks the quota and the caps
+    again inside the import gate.
     """
+    package = await _answered(fill_thin, package, set(await store.imported_held()))
     opening = await _answered(closure_as_item, package)
     await _refuse_past_room(app, store, opening)
-    await _check_now(store, opening.package)
-    return opening
+    return package, opening
 
 
 async def _refuse_past_room(app: FastAPI, store: ScopedStore, opening: ClosureOpening) -> None:
@@ -454,11 +455,16 @@ async def _place_closure(
     *,
     origin: str,
     expected_digest: str | None,
+    recorded: Mapping[str, Any] | None = None,
+    overwrite: bool = False,
     turn_deadline: float | None = None,
     closing: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     """Keep a format-2 package's items under their keys for the caller, and open its
     root as a catalog item, one import at a time.
+
+    ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
+    write of the root as they go to a format-1 package's.
 
     Under the gate, in order: the caller's quota and the store's caps, checked
     again, so nothing is written past either; the caller's holds, recorded before
@@ -482,7 +488,7 @@ async def _place_closure(
             try:
                 await _answered(import_closure, package, stored=totals)
                 placed = await _write_in(
-                    store, ledger, opening.package, origin, None, False, expected_digest
+                    store, ledger, opening.package, origin, recorded, overwrite, expected_digest
                 )
             except BaseException:
                 await _let_go(store, added)
@@ -533,8 +539,29 @@ async def place_package(
     that is not the caller: the read runs in a worker thread, so a caller closing
     it on the way out closes a file still being read. The other entrance passes
     bytes that own nothing and leaves this false.
+
+    A format-2 package (a closure by key) is taken as the import route takes
+    one: its thin items filled from the caller's holds or the registered
+    resolver, refused naming them where there is neither; its items checked and
+    kept under their keys, held by the caller ``store`` speaks for, within its
+    quota; and its root opened as a catalog item whose one version is the
+    closure's flattened script. The answer adds ``root`` and ``keys`` to a
+    format-1 answer, and ``digest`` is the format-2 package's. ``store`` must
+    be a view for a principal: the holds are that principal's.
     """
     package = await _read(payload, expected_digest=expected_digest, closing=closing)
+    if package.format_version == CLOSURE_FORMAT:
+        package, opening = await to_completion(_opened(request.app, store, package))
+        return await _place_closure(
+            request.app,
+            store,
+            package,
+            opening,
+            origin=origin,
+            expected_digest=expected_digest,
+            recorded=recorded,
+            overwrite=overwrite,
+        )
     return await _place_read(
         request.app,
         store,

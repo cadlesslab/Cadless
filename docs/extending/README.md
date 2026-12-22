@@ -18,14 +18,15 @@ procedures for each.
 | Offer a way out of a chat turn your server refused | `registerChatRemedy` | [below](#offering-a-way-out-of-a-refused-chat-turn) |
 | Put a header on every API call the front end makes | `registerRequestHeaders` | [below](#adding-a-header-to-every-request) |
 | Say an item can arrive a new way | `register_origin` | [below](#recording-what-your-build-knows) |
+| Place a package your build fetched | `backend.routers.packages.place_package` | [below](#recording-what-your-build-knows) |
 | Fetch the items a thin package names by key | `register_item_resolver` | [below](#recording-what-your-build-knows) |
 | Remember something about a project | `Store.record_plugin_data` | [below](#recording-what-your-build-knows) |
 | Host this for more than one person | `register_principal_resolver` | [below](#saying-who-is-asking) |
 | Name a part or an assembly by what it is, from code of your own | `cadless.item_key` (standard library only) and its shared test vectors | [item-keys.md](./item-keys.md) |
 
 Ten of these are registries you extend with a single entry, one is a protocol
-you satisfy by writing a class, one is a place to keep your own record, one is a
-library you call rather than extend, one is the worker itself, and the rest are
+you satisfy by writing a class, one is a place to keep your own record, two are
+a library and a function you call rather than extend, one is the worker itself, and the rest are
 data or a directory on disk. None of them requires touching the pipeline.
 
 ## Adding routes and panels from outside this tree
@@ -293,10 +294,36 @@ whole point: an engine holding one of them would be holding a vocabulary for an
 arrival it does not implement, and moving one without the other makes every item
 received before the move stop being recognised.
 
-Pass what you want recorded through `import_package(..., recorded={"depot":
+Pass what you want recorded through `place_package(..., recorded={"depot":
 {...}})`, keyed by your origin. Keys this engine writes itself are refused
 rather than silently overwritten — a provenance record must stay what the import
 witnessed.
+
+**Placing what you fetched.** Hand the bytes to
+`backend.routers.packages.place_package(request, store, payload, origin=...,
+recorded=..., expected_digest=..., overwrite=...)` rather than checking them
+yourself: it is the import route's checks, one copy of them. `store` is the
+caller's view (`get_store`), `origin` a label for the provenance sentence
+(`label_for` trims your text to one), `expected_digest` what your source says
+the package hashes to, and `overwrite` the person's answer about replacing an
+item already here (never a default). It takes both package formats:
+
+- **Format 1** is checked, every step rebuilt on the build worker, and placed
+  and loaded as a catalog item.
+- **Format 2** (a closure by key) is taken as `POST /packages/import` takes it:
+  a thin package's items filled from the caller's holds or your resolver, and
+  refused naming the keys where there is neither; every item read strictly,
+  gated and kept under its key, held by the caller within their quota; and the
+  root opened as a catalog item whose one version is the closure's flattened
+  script, holding the root's node and its domain's scale. Your `recorded`
+  travels with it as with format 1. The answer adds `root` and `keys`, and its
+  `digest` is the format-2 package's, the one your `expected_digest` is
+  checked against.
+
+Either way the item is a shared, read-only catalog item, as every placed
+package is; a person edits a copy. A refusal is an `HTTPException` with the
+status the route would answer (400 refused, 409 an id already here, 413 past a
+size or the quota, 503 busy). Releases up to 3.1.0 refuse format 2 here.
 
 Two things follow from this that are worth knowing before you rely on them:
 

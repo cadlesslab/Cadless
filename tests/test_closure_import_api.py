@@ -13,9 +13,11 @@ import functools
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
@@ -27,7 +29,9 @@ from cadless.catalog.flatten import flatten
 from cadless.catalog.importer import imported_catalog_root, imported_item_store
 from cadless.catalog.item import item_from_document
 from cadless.catalog.ledger import Ledger
-from cadless.catalog.pack import pack_closure
+from cadless.catalog.manifest import read_source_json
+from cadless.catalog.pack import ITEM_DOCUMENT, ITEM_RECIPE, document_bytes, pack_closure
+from cadless.catalog.resolvers import register_item_resolver, unregister_item_resolver
 from cadless.config import settings
 from cadless.identity import (
     LOCAL,
@@ -35,6 +39,7 @@ from cadless.identity import (
     register_principal_resolver,
     unregister_principal_resolver,
 )
+from cadless.scoped_store import ScopedStore
 from cadless.script_runtime import run_script
 from cadless.store import Store
 from tests.cls_fixtures import FakeRebuild, rebuild_without_a_worker
@@ -513,3 +518,119 @@ def test_the_cli_takes_back_the_item_it_placed_when_loading_it_fails(store, tmp_
     assert not list(imported_catalog_root().glob("*/fixture-plate"))
     assert asyncio.run(store.imported_held(owner=LOCAL.key)) == {}
     assert stored_keys() == set()
+
+
+# --- The seam a build that fetches packages hands its bytes to ---------------
+
+
+def _placing(store: Store, user: str = LOCAL.key):
+    """What a build calling `place_package` passes: a request whose app holds the
+    store and the import gate, and the store as ``user`` sees it."""
+    asyncio.run(store.init())
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock(), store=store))
+    )
+    return request, ScopedStore(store, Principal(user, "Test user"))
+
+
+def _place(request, scoped, payload, **kwargs):
+    kwargs.setdefault("origin", "the marketplace package listing-1")
+    kwargs.setdefault("expected_digest", None)
+    return asyncio.run(packages_router.place_package(request, scoped, payload, **kwargs))
+
+
+def test_place_package_opens_a_format_2_package_as_an_item_whose_version_builds_it(store, rebuilt):
+    payload, docs = fixture_plate()
+    items = {doc["key"]: item_from_document(doc) for doc in docs.values()}
+    flat = flatten(items, docs["root"]["key"])
+    request, scoped = _placing(store, "alice")
+    digest = importer.read_cls(payload).canonical_digest
+
+    result = _place(
+        request,
+        scoped,
+        payload,
+        recorded={"depot": {"catalog_id": "listing-1"}},
+        expected_digest=digest,
+    )
+
+    assert result["id"] == "fixture-plate"
+    assert (result["root"], result["digest"]) == (docs["root"]["key"], digest)
+    assert result["digest_confirmed"] is True
+    keys = {doc["key"] for doc in docs.values()}
+    assert set(result["keys"]) == keys
+    # The caller holds the closure's keys, and nobody else does.
+    assert set(asyncio.run(scoped.imported_held())) == keys
+    assert asyncio.run(store.imported_held(owner="bob")) == {}
+    # One version, the flattened script, rebuilt, at the domain's scale, holding
+    # the root's node rather than a ladder's.
+    (version,) = asyncio.run(store.list_versions(result["project_id"]))
+    assert version.code == flat.code
+    assert rebuilt.codes == [flat.code]
+    assert version.export_scale == 1.0
+    assert asyncio.run(store.catalog_node_of(version.id)) == docs["root"]["key"]
+    project = asyncio.run(store.get_project(result["project_id"]))
+    assert project.current_version_id == version.id
+    # What the caller recorded travels with the closure it opened.
+    source = read_source_json(importer.imported_item_dir("fixture-plate"))
+    assert source["depot"] == {"catalog_id": "listing-1"}
+    assert source["closure"] == {"root": docs["root"]["key"], "digest": digest}
+
+
+def test_place_package_refuses_a_closure_past_the_callers_quota_and_holds_nothing(
+    store, monkeypatch, rebuilt
+):
+    payload, _ = fixture_plate()
+    monkeypatch.setattr(importer, "MOST_HELD_ITEMS_PER_SOURCE", 4)
+    request, scoped = _placing(store)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, scoped, payload)
+
+    assert refused.value.status_code == 413, refused.value.detail
+    assert asyncio.run(scoped.imported_held()) == {}
+    assert stored_keys() == set()
+    assert rebuilt.codes == []
+
+
+def test_place_package_replaces_an_opened_closure_only_when_asked(store, rebuilt):
+    payload, docs = fixture_plate()
+    request, scoped = _placing(store)
+    first = _place(request, scoped, payload)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, scoped, payload)
+    second = _place(request, scoped, payload, overwrite=True)
+
+    assert refused.value.status_code == 409, refused.value.detail
+    assert second["id"] == first["id"] == "fixture-plate"
+    assert len(list(imported_catalog_root().glob("*/fixture-plate"))) == 1
+    assert set(asyncio.run(scoped.imported_held())) == {doc["key"] for doc in docs.values()}
+
+
+def test_place_package_fills_a_thin_closure_from_the_registered_resolver_or_names_what_is_missing(
+    store, rebuilt
+):
+    _, docs = a_vise()
+    plate, root = docs["plate"], docs["root"]
+    payload = pack_closure([root, plate], root["key"], meta=META, thin={plate["key"]})
+    request, scoped = _placing(store)
+
+    with pytest.raises(HTTPException) as refused:
+        _place(request, scoped, payload)
+    assert refused.value.status_code == 400
+    assert plate["key"] in refused.value.detail
+    assert stored_keys() == set()
+
+    files = {
+        ITEM_DOCUMENT: document_bytes(plate),
+        ITEM_RECIPE: plate["body"]["recipe"].encode("utf-8"),
+    }
+    register_item_resolver(lambda key: files if key == plate["key"] else None)
+    try:
+        result = _place(request, scoped, payload)
+    finally:
+        unregister_item_resolver()
+
+    assert result["root"] == root["key"]
+    assert set(asyncio.run(scoped.imported_held())) == {plate["key"], root["key"]}
