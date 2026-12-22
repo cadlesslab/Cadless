@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.1.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.0.0...backend-v3.1.0) (2026-12-21)
+
+
+### Features
+
+* find catalog items by interface, node-edit at a build's scale, keep assembly steps, import thin packages ([#230](https://github.com/cadlesslab/Cadless/issues/230)) ([8bb9ba8](https://github.com/cadlesslab/Cadless/commit/8bb9ba895d3d71c299a88789ff3792fac4e98f3b))
+* keep each distinct solid once, and derive stl, obj and 3mf from the kept solids ([#226](https://github.com/cadlesslab/Cadless/issues/226)) ([acc68bd](https://github.com/cadlesslab/Cadless/commit/acc68bdd2cc021551f97794b4162b5069d8295c3))
+* nested node edits — split as a tree op, shipped fonts, chat node tools ([#227](https://github.com/cadlesslab/Cadless/issues/227)) ([d61d26d](https://github.com/cadlesslab/Cadless/commit/d61d26d3c811899ea43717b66d1f5eaf14e71bb9))
+
 ## [3.0.0](https://github.com/cadlesslab/Cadless/compare/backend-v2.3.0...backend-v3.0.0) (2026-12-20)
 
 

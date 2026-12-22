@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0](https://github.com/cadlesslab/Cadless/compare/frontend-v2.0.0...frontend-v2.1.0) (2026-12-21)
+
+
+### Features
+
+* keep each distinct solid once, and derive stl, obj and 3mf from the kept solids ([#226](https://github.com/cadlesslab/Cadless/issues/226)) ([acc68bd](https://github.com/cadlesslab/Cadless/commit/acc68bdd2cc021551f97794b4162b5069d8295c3))
+
 ## [2.0.0](https://github.com/cadlesslab/Cadless/compare/frontend-v1.8.0...frontend-v2.0.0) (2026-12-20)
 
 
