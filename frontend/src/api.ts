@@ -1163,6 +1163,21 @@ export const artifactUrl = (versionId: number, kind: ArtifactKind, part?: number
     : `${BASE}/versions/${versionId}/artifacts/${kind}/${part}`;
 export const stepUrl = (versionId: number) => artifactUrl(versionId, "step");
 
+/** The formats a distinct part of a version kept in solids is offered in, and
+ * the whole of one: its exact solid, and the meshes a slicer takes, written on
+ * request. */
+export type PartFileKind = "step" | "stl" | "3mf";
+
+/** Where a version kept in solids offers its kept solid `solid` as a file of
+ * `kind`, at the solid's own origin: the same bytes however often it is placed. */
+export const solidFileUrl = (versionId: number, solid: number, kind: PartFileKind) =>
+  `${BASE}/versions/${versionId}/solids/${solid}/file/${kind}`;
+
+/** Where the whole of a version is offered as a file of `kind`: its whole
+ * assembly STEP, or a mesh of every part written on request. */
+export const wholeFileUrl = (versionId: number, kind: PartFileKind) =>
+  `${BASE}/versions/${versionId}/artifacts/${kind}`;
+
 /** Where one drawing of a version's assembly guide lives.
  *
  * Its own helper rather than a wider `ArtifactKind`, because a guide is not a

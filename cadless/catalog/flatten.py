@@ -62,6 +62,12 @@ off along the release of the outermost placement on its path that puts what it
 places on whole (``use: "unit"``), or, where every placement on its path is
 opened, along the nearest release stated on it; each turned into the world, in
 the order the root's steps put its members on.
+
+Beside those keys it is version 2 where the tree places a sub-assembly whole:
+each distinct one is a chapter, played once over its first copy's parts, its
+own steps putting its members on, before the parent that places it; the root's
+chapter last, every part a sub-assembly holds riding with it. Each distinct
+assembly item also carries its own record over its members' slots.
 """
 
 from __future__ import annotations
@@ -75,7 +81,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from cadless.assembly_guide import motion_payload
-from cadless.assembly_motion import HEADING_EPSILON, require_motion
+from cadless.assembly_motion import CHAPTERED, HEADING_EPSILON, require_chapters, require_motion
+from cadless.assembly_tree import NAME_MAX, readable
 from cadless.catalog.item import ItemV2, Placement, SolidBody
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.catalog.tree import closure_of
@@ -905,11 +912,161 @@ def _motion(items: Mapping[str, ItemV2], root: str, parts: Sequence[dict]) -> di
     runs = _runs(items[root], [chain[0] for chain in chains])
     order = [ordinal for run in runs for ordinal in run] if runs else list(range(len(chains)))
     try:
-        return require_motion(
+        flat = require_motion(
             motion_payload(order, releases, steps=runs or None), range(len(chains))
+        )
+        chapters = _chapters(items, root, chains)
+        if not chapters:
+            return flat
+        return require_chapters(
+            {
+                **flat,
+                "motion": CHAPTERED,
+                "chapters": chapters,
+                "items": _records(items, root),
+            },
+            range(len(chains)),
         )
     except ValueError as refused:
         raise FlattenRefused(f"the item's motion would not play: {refused}") from None
+
+
+def _chapters(items: Mapping[str, ItemV2], root: str, chains: Sequence) -> list[dict]:
+    """Each distinct sub-assembly placed whole, once, then the root; none where the
+    tree places no sub-assembly whole, and is played flat alone.
+
+    A sub-assembly's chapter shows its first whole copy, a deeper one before the
+    one holding it, siblings in the order they come. An opened member is
+    restated by its parent's steps, and has no chapter of its own; nor has one
+    of a single part, which has nothing to take apart, nor one none of whose
+    members comes off along anything.
+    """
+    copies: dict[tuple[str, ...], tuple[Placement, int, list[int]]] = {}
+    for ordinal, chain in enumerate(chains):
+        for depth, (_, placed, _) in enumerate(chain[:-1]):
+            path = tuple(link[0] for link in chain[: depth + 1])
+            copies.setdefault(path, (placed, depth, []))[2].append(ordinal)
+    counts: dict[str, int] = {}
+    for placed, _, _ in copies.values():
+        counts[placed.ref.key] = counts.get(placed.ref.key, 0) + 1
+    first: dict[str, tuple[Placement, int, list[int]]] = {}
+    for placed, depth, leaves in copies.values():
+        if placed.use == "unit" and len(leaves) > 1 and placed.ref.key not in first:
+            first[placed.ref.key] = (placed, depth, leaves)
+    if not first:
+        return []
+    chapters = []
+    # A copy's leaves run unbroken, so the one ending first comes first, and of two
+    # ending on one leaf the deeper, which the other holds.
+    ahead = sorted(first.items(), key=lambda kept: (kept[1][2][-1], -kept[1][1]))
+    for key, (placed, depth, leaves) in ahead:
+        below = [chains[ordinal][depth + 1 :] for ordinal in leaves]
+        motion = _played(items[key], below)
+        if motion is not None:
+            chapters.append(
+                {
+                    "item": key,
+                    "name": _shown(items[key].name, placed.name),
+                    "count": counts[key],
+                    "parts": leaves,
+                    "motion": motion,
+                }
+            )
+    whole = _played(items[root], list(chains))
+    if not chapters or whole is None:
+        return []
+    everything = list(range(len(chains)))
+    return [
+        *chapters,
+        {
+            "item": root,
+            "name": _shown(items[root].name, _WHOLE_NAME),
+            "count": 1,
+            "parts": everything,
+            "motion": whole,
+        },
+    ]
+
+
+#: What the whole is called where its item's name shows nothing.
+_WHOLE_NAME = "assembly"
+
+
+def _shown(name: str, otherwise: str) -> str:
+    """``name``, where it is one a name may be; ``otherwise`` where it shows nothing or
+    runs past a name. An item's name is the author's, checked nowhere else."""
+    return name if len(name) <= NAME_MAX and readable(name) else otherwise
+
+
+def _played(item: ItemV2, chains: Sequence[Sequence]) -> dict | None:
+    """The version-1 motion of ``item`` over the leaves ``chains`` lead to, each from
+    ``item``'s member down, numbered from 0; ``None`` where none comes off.
+
+    Every leaf a member placed whole holds goes out as far as the furthest of
+    them, so the member comes off as one: the same heading and the same
+    stretch for all of it.
+    """
+    releases = [_heading(chain) for chain in chains]
+    if not any(releases):
+        return None
+    runs = _runs(item, [chain[0] for chain in chains])
+    order = [ordinal for run in runs for ordinal in run] if runs else list(range(len(chains)))
+    motion = motion_payload(order, releases, steps=runs or None)
+    groups: dict[tuple[str, ...], list[int]] = {}
+    for ordinal, chain in enumerate(chains):
+        unit = next((depth for depth, link in enumerate(chain[:-1]) if link[1].use == "unit"), None)
+        held = tuple(link[0] for link in chain[: unit + 1]) if unit is not None else (ordinal,)
+        groups.setdefault(held, []).append(ordinal)
+    stretch = list(motion["stretch"])
+    for members in groups.values():
+        furthest = max(stretch[member] for member in members)
+        for member in members:
+            stretch[member] = furthest
+    motion["stretch"] = stretch
+    return motion
+
+
+def _records(items: Mapping[str, ItemV2], root: str) -> dict[str, dict]:
+    """Each distinct assembly item under ``root``, by key, as its own version-2 record:
+    its members by slot, a copy of a pattern each, in its own frame."""
+    records: dict[str, dict] = {}
+    ahead = [root]
+    while ahead:
+        key = ahead.pop()
+        item = items[key]
+        if key in records or isinstance(item.body, SolidBody):
+            continue
+        slots = [
+            (copy, placed)
+            for placed in item.body.members
+            for copy in (placed.copy_names() if placed.pattern is not None else [placed.name])
+        ]
+        taken: set[int] = set()
+        runs = []
+        for step in item.body.steps:
+            named = set(step.members)
+            run = [
+                slot
+                for slot, (copy, placed) in enumerate(slots)
+                if slot not in taken and (copy in named or placed.name in named)
+            ]
+            taken.update(run)
+            if run:
+                runs.append(run)
+        rest = [slot for slot in range(len(slots)) if slot not in taken]
+        if rest:
+            runs.append(rest)
+        records[key] = {
+            "motion": CHAPTERED,
+            "item": key,
+            "order": [slot for run in runs for slot in run],
+            "releases": [list(placed.release or ()) for _, placed in slots],
+            "steps": runs,
+            "use": [placed.use for _, placed in slots],
+            "text": [step.instruction for step in item.body.steps],
+        }
+        ahead.extend(placed.ref.key for placed in item.body.members)
+    return records
 
 
 def _heading(chain: Sequence[tuple[str, Placement, tuple]]) -> list[float]:

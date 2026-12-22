@@ -7,9 +7,11 @@ import {
   advancePlay,
   apartBox,
   nextJoint,
+  parseChapters,
   parseMotion,
   SECONDS_PER_JOINT,
   partOffsets,
+  shownBox,
   sceneHeading,
   largestDimension,
   type Motion,
@@ -545,5 +547,48 @@ describe("largestDimension", () => {
 
   it("is nothing for a model with no extent", () => {
     expect(largestDimension(new THREE.Box3())).toBe(0);
+  });
+});
+
+describe("parseChapters", () => {
+  const flat = { order: [0, 1], releases: [[], [0, 0, 1]], stretch: [1, 1], explode_fraction: 0.35 };
+  const chapter = (parts: number[]) => ({ item: "k", name: "n", count: 2, parts, motion: flat });
+
+  it("puts each chapter's motion on the drawn ordinals it lists", () => {
+    const chapters = parseChapters({ ...flat, motion: 2, chapters: [chapter([3, 5])] }, [0, 3, 5]);
+    expect(chapters).toHaveLength(1);
+    expect(chapters![0].parts).toEqual([3, 5]);
+    expect(chapters![0].motion.order).toEqual([3, 5]);
+    expect(chapters![0].motion.joints.flat().map((m) => m.part)).toEqual([5]);
+    expect(chapters![0].motion.shown).toEqual([3, 5]);
+  });
+
+  it.each([
+    ["a version-1 file", { ...flat }],
+    ["parts not drawn", { ...flat, motion: 2, chapters: [chapter([0, 9])] }],
+    ["one part", { ...flat, motion: 2, chapters: [chapter([0])] }],
+    ["a motion that would not play", { ...flat, motion: 2, chapters: [{ ...chapter([0, 1]), motion: {} }] }],
+    ["no chapters", { ...flat, motion: 2, chapters: [] }],
+  ])("plays none and leaves the file flat for %s", (_why, raw) => {
+    expect(parseChapters(raw, [0, 1])).toBeNull();
+  });
+});
+
+describe("shownBox", () => {
+  const box = (x: number) => {
+    const group = new THREE.Group();
+    group.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1)));
+    group.position.x = x;
+    return group;
+  };
+
+  it("measures a chapter by the parts it shows alone", () => {
+    const model = new THREE.Group();
+    const groups = new Map([[0, box(0)], [1, box(100)]]);
+    groups.forEach((g) => model.add(g));
+
+    expect(shownBox(model, groups, [0]).max.x).toBeCloseTo(0.5);
+    expect(shownBox(model, groups).max.x).toBeCloseTo(100.5);
+    expect(apartBox(groups, [[0, 0, 0], [0, 0, 0]], [0]).max.x).toBeCloseTo(0.5);
   });
 });

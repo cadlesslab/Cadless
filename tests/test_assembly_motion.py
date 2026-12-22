@@ -591,3 +591,59 @@ def test_a_file_whose_top_level_is_not_an_object_is_refused():
 def test_a_file_that_would_not_play_is_refused_with_what_is_wrong():
     with pytest.raises(ValueError, match="order lists 2 parts, but 3 are drawn"):
         read_motion(_encoded(_with(_shelf(), order=[0, 1])), _SHELF_PARTS)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"order": [0, "a"]},
+        {"order": [[0], 1]},
+        {"order": [0, 1], "steps": [[0], 1]},
+    ],
+)
+def test_chapter_problems_never_raises_on_a_record_of_any_shape(record):
+    from cadless.assembly_motion import chapter_problems
+
+    flat = {
+        "order": [0, 1],
+        "releases": [[], [0, 0, 1]],
+        "stretch": [1, 1],
+        "explode_fraction": 0.3,
+    }
+    item = {
+        "motion": 2,
+        "item": "k",
+        "use": ["unit", "unit"],
+        "releases": [[], []],
+        "steps": [[0, 1]],
+        "text": [],
+        **record,
+    }
+    payload = {
+        **flat,
+        "motion": 2,
+        "items": {"k": item},
+        "chapters": [{"item": "k", "name": "n", "count": 1, "parts": [0, 1], "motion": flat}],
+    }
+
+    assert chapter_problems(payload, [0, 1])
+
+
+def test_a_chapter_whose_name_shows_nothing_or_runs_past_a_name_is_refused():
+    from cadless.assembly_motion import chapter_problems
+    from cadless.assembly_tree import NAME_MAX
+
+    flat = {
+        "order": [0, 1],
+        "releases": [[], [0, 0, 1]],
+        "stretch": [1, 1],
+        "explode_fraction": 0.3,
+    }
+    for name in ("​", "n" * (NAME_MAX + 1)):
+        payload = {
+            **flat,
+            "motion": 2,
+            "items": {},
+            "chapters": [{"item": "k", "name": name, "count": 1, "parts": [0, 1], "motion": flat}],
+        }
+        assert chapter_problems(payload, [0, 1])

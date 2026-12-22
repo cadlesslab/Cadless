@@ -362,6 +362,7 @@ def test_a_preview_motion_for_its_own_parts_is_served(client, store):
         "assembly_step",
         "glb/0",
         "stl/0",
+        "3mf",
     ],
 )
 def test_the_artifact_routes_refuse_a_preview(client, preview, path):
@@ -528,3 +529,8 @@ def test_a_rebuilt_item_s_version_keeps_its_size(client, store):
 
     assert body["unverified"] is False
     assert (body["volume"], body["bbox"]) == (5.0, [1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize("kind", ["step", "stl", "3mf"])
+def test_a_preview_s_kept_solid_is_not_downloaded_by_its_number(client, preview, kind):
+    assert client.get(f"/versions/{preview}/solids/0/file/{kind}").status_code == 409

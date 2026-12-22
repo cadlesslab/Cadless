@@ -107,6 +107,8 @@ DEFAULT_VIEWS: tuple[str, ...] = VIEW_ORDER[:4]
 # Mesh artifact kinds the renderer can read, in preference order, and where an
 # item's thumbnail lands relative to its own directory.
 _THUMBNAIL_SOURCES = ("stl", "obj", "glb")
+# The kind a step kept in solids keeps its meshes under, one file per solid.
+_KEPT_KIND = "solid_glb"
 _THUMBNAIL_REL = "artifacts/thumbnail.png"
 _SUPERSAMPLE = 2  # draw at 2x then downscale for cheap antialiasing
 _MARGIN = 0.08  # bbox-fit margin as a fraction of the canvas
@@ -163,6 +165,49 @@ def load_meshes(
         left = None if most_drawn is None else most_drawn - sum(len(mesh) for mesh in meshes)
         meshes.append(load_mesh(path, most_bytes=size, most_drawn=left))
     return meshes
+
+
+def load_placed_meshes(
+    solids: Sequence[Path | str],
+    placed: Sequence[tuple[int, Sequence[float]]],
+    *,
+    most_bytes: int | None = None,
+    most_drawn: int | None = None,
+) -> list[np.ndarray]:
+    """The triangles of each part of a build kept in solids, placed as the build placed it.
+
+    ``solids`` are the build's kept meshes in the solids' order; ``placed`` gives
+    each part's solid and its twelve-number location, as
+    :func:`~cadless.artifact_kinds.placements` reads them. Each solid is read
+    once, as :func:`load_meshes` reads it, however many parts place it, and only
+    the solids some part places. ``most_drawn``, given, is held over every
+    placement, each a copy of its solid, before any copy is made: a few parts
+    placing one large solid again and again would otherwise build far more than
+    any file holds. Past :data:`MAX_COMPOSITE_PARTS` parts it raises
+    :class:`DrawingTooLarge` before reading anything.
+    """
+    from cadless.mesh_files import placed as moved  # noqa: PLC0415 - as the glb reader
+
+    if len(placed) > MAX_COMPOSITE_PARTS:
+        raise DrawingTooLarge(
+            f"too many parts to draw together: {len(placed)} > {MAX_COMPOSITE_PARTS}"
+        )
+    used = sorted({solid for solid, _ in placed})
+    if any(not 0 <= solid < len(solids) for solid in used):
+        raise ValueError("a part places a solid that is not kept")
+    read = dict(
+        zip(
+            used,
+            load_meshes(
+                [solids[solid] for solid in used], most_bytes=most_bytes, most_drawn=most_drawn
+            ),
+            strict=True,
+        )
+    )
+    hold_drawn(sum(len(read[solid]) for solid, _ in placed), most_drawn)
+    return [
+        moved(read[solid].reshape(-1, 3), location).reshape(-1, 3, 3) for solid, location in placed
+    ]
 
 
 def load_mesh(
@@ -627,8 +672,16 @@ def render_thumbnail(
     renderer draws.
     """
     tris = load_mesh(Path(mesh_path), most_bytes=most_bytes, most_drawn=most_drawn)
+    return _render_triangles(tris, out_path, size, most_seconds, mesh_path)
+
+
+def _render_triangles(
+    tris: np.ndarray, out_path: Path, size: int, most_seconds: float | None, what: object
+) -> Path:
+    """Draw ``tris`` to ``out_path`` through the first renderer that can, as
+    :func:`render_thumbnail` does; ``what`` names the drawing in a refusal."""
     if tris.size == 0:
-        raise ValueError(f"mesh has no triangles: {mesh_path}")
+        raise ValueError(f"mesh has no triangles: {what}")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = drawing_deadline(most_seconds)
@@ -643,7 +696,7 @@ def render_thumbnail(
             raise
         except Exception as exc:  # noqa: BLE001 — chain to the next renderer
             failures.append(f"{getattr(renderer, '__name__', renderer)}: {exc}")
-    raise RuntimeError(f"every thumbnail renderer failed for {mesh_path}: {'; '.join(failures)}")
+    raise RuntimeError(f"every thumbnail renderer failed for {what}: {'; '.join(failures)}")
 
 
 def render_item_thumbnail(
@@ -661,7 +714,12 @@ def render_item_thumbnail(
     this survived the move of the authoring stack to the private pipeline — it
     belongs to the reading side.
 
-    **It draws one part.** A step built as several parts holds several meshes
+    **A step kept in solids is drawn whole**: each part is its solid's kept
+    mesh, placed where the part sits, within ``most_bytes`` read of the solids
+    and ``most_drawn`` triangles over every placement. ``None`` where any solid's
+    file is missing.
+
+    **Any other step draws one part.** A step built as several parts holds several meshes
     of a kind, and the picture is of the first of them: the part the kind's
     bare key names. A picture of one part still shows a reader something true
     about the model, where a size or a volume taken from one part would be wrong
@@ -683,6 +741,22 @@ def render_item_thumbnail(
     final = manifest.steps[-1]
     item = Path(item_dir).resolve()
     parts = final.artifact_parts()
+    if final.placements is not None:
+        # A step kept in solids holds no part of its own to stand for it: it is
+        # drawn whole, each part its solid's mesh placed where the part sits.
+        solids = [step_artifact_path(item, final, key) for key in parts.get(_KEPT_KIND, [])]
+        if not solids or not all(path.exists() for path in solids):
+            return None
+        tris = np.concatenate(
+            load_placed_meshes(
+                solids,
+                [(placing.solid, placing.location) for placing in final.placements],
+                most_bytes=most_bytes,
+                most_drawn=most_drawn,
+            )
+        )
+        _render_triangles(tris, item_dir / _THUMBNAIL_REL, DEFAULT_SIZE, most_seconds, "the parts")
+        return _THUMBNAIL_REL
     for kind in _THUMBNAIL_SOURCES:
         keys = parts.get(kind)
         if not keys:

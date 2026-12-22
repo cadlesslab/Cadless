@@ -542,3 +542,359 @@ def test_a_row_another_build_wrote_is_read_as_numbered_parts(client, store, tmp_
 
     assert r.status_code == 200
     assert r.json()[0]["parts"] == [{"index": 0, "name": "part0", "path": [], "color": None}]
+
+
+# --- a version kept in solids keeps no part file: its whole is written on request ---
+
+
+def _triangle_glb() -> bytes:
+    """A GLB of one triangle, one by two millimetres, at its own origin."""
+    import json
+    import struct
+
+    binary = struct.pack("<9f", 0, 0, 0, 0.001, 0, 0, 0, 0.002, 0)
+    document = {
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 4}]}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(binary)}],
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    text = json.dumps(document).encode()
+    text += b" " * (-len(text) % 4)
+    body = (
+        struct.pack("<I4s", len(text), b"JSON") + text + struct.pack("<I4s", 36, b"BIN\0") + binary
+    )
+    return struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body
+
+
+def _seed_kept_only(store, *, mesh: bool = True):
+    """Two parts placing one solid four millimetres apart, and nothing of either part's own."""
+    at = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    parts = [
+        {"index": 0, "name": "a", "path": [], "color": None, "solid": 0, "location": at},
+        {"index": 1, "name": "b", "path": [], "color": None, "solid": 0, "location": _MOVED},
+    ]
+
+    async def go():
+        p = await store.create_project("P")
+        v = await store.add_version(p.id, "x", "result=1", ok=True, parts=parts)
+        d = Path(store.version_artifact_dir(v.id))
+        (d / "solid_0.glb").write_bytes(_triangle_glb())
+        (d / "solid_0.step").write_text("ISO-10303-21; solid")
+        (d / "assembly.glb").write_bytes(b"glTF-whole")
+        (d / "assembly.step").write_text("ISO-10303-21; whole")
+        for kind, name in (
+            ("solid_glb", "solid_0.glb"),
+            ("solid_step", "solid_0.step"),
+            ("assembly_glb", "assembly.glb"),
+            ("assembly_step", "assembly.step"),
+        ):
+            await store.add_artifact(v.id, kind, str(d / name))
+        if not mesh:
+            (d / "solid_0.glb").unlink()
+        return v.id
+
+    return asyncio.run(go())
+
+
+def test_the_whole_of_a_version_kept_in_solids_is_written_as_an_stl_on_request(
+    client, store, monkeypatch
+):
+    import struct
+    import tempfile
+
+    made: list[str] = []
+    real = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: made.append(real(**kw)) or made[-1])
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/stl")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/stl"
+    assert f"model_{vid}.stl" in r.headers["content-disposition"]
+    (count,) = struct.unpack_from("<I", r.content, 80)
+    assert count == 2
+    corners = [struct.unpack_from("<9f", r.content, 84 + 50 * n + 12) for n in range(2)]
+    assert sorted(round(c[3], 3) for c in corners) == [1.0, 5.0]
+    assert made and not any(Path(d).exists() for d in made)
+
+
+def test_the_whole_of_a_version_kept_in_solids_is_a_3mf_of_each_part(client, store):
+    import io
+    import zipfile
+
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/3mf")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/3mf"
+    model = zipfile.ZipFile(io.BytesIO(r.content)).read("3D/3dmodel.model").decode()
+    assert model.count("<object ") == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"), [("step", b"ISO-10303-21; whole"), ("glb", b"glTF-whole")]
+)
+def test_a_version_kept_in_solids_serves_its_whole_assembly_file_for_a_kind_it_has(
+    client, store, kind, body
+):
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200 and r.content == body
+
+
+def test_a_version_kept_in_solids_with_its_mesh_gone_writes_nothing(client, store):
+    vid = _seed_kept_only(store, mesh=False)
+
+    assert client.get(f"/versions/{vid}/artifacts/stl").status_code == 404
+
+
+def test_a_version_of_part_files_keeps_no_3mf_and_writes_none(client, store):
+    vid = _seed_with_whole_assembly(store)
+
+    assert client.get(f"/versions/{vid}/artifacts/3mf").status_code == 404
+
+
+# --- a distinct part's file by its number in a version ----------------------------
+
+
+def test_a_kept_solid_s_stl_is_at_its_own_origin_wherever_its_parts_place_it(client, store):
+    import struct
+
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/solids/0/file/stl")
+
+    assert r.status_code == 200 and r.headers["content-type"] == "model/stl"
+    assert f"model_{vid}_solid0.stl" in r.headers["content-disposition"]
+    (count,) = struct.unpack_from("<I", r.content, 80)
+    corner = struct.unpack_from("<9f", r.content, 84 + 12)
+    assert count == 1 and round(corner[3], 3) == 1.0  # not moved by four
+
+
+def test_a_kept_solid_s_step_and_3mf_are_offered_by_its_number(client, store):
+    vid = _seed_kept_only(store)
+
+    step = client.get(f"/versions/{vid}/solids/0/file/step")
+    three = client.get(f"/versions/{vid}/solids/0/file/3mf")
+
+    assert step.status_code == 200 and step.content == b"ISO-10303-21; solid"
+    assert three.status_code == 200 and three.headers["content-type"] == "model/3mf"
+
+
+@pytest.mark.parametrize("path", ["1/file/stl", "0/file/obj", "0/file/glb"])
+def test_a_solid_or_kind_a_version_does_not_keep_is_not_found(client, store, path):
+    vid = _seed_kept_only(store)
+
+    assert client.get(f"/versions/{vid}/solids/{path}").status_code == 404
+
+
+# --- a derived file leaves nothing behind, however its request ends -----------------
+
+
+@pytest.fixture
+def derived_dirs(tmp_path, monkeypatch):
+    """Where a derived file is written: a directory of this test's own, read after."""
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return lambda: sorted(p.name for p in scratch.iterdir())
+
+
+@pytest.mark.parametrize("ranged", ["bytes=999999999-", "bytes=x-y", "bytes=0-9"])
+def test_a_derived_file_asked_for_by_range_is_served_whole_and_leaves_nothing(
+    client, store, derived_dirs, ranged
+):
+    vid = _seed_kept_only(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/stl", headers={"Range": ranged})
+
+    assert r.status_code == 200 and len(r.content) == 84 + 50 * 2
+    assert derived_dirs() == []
+
+
+def test_a_derived_file_whose_writing_fails_unforeseen_leaves_nothing(
+    store, derived_dirs, monkeypatch
+):
+    from cadless import exporters
+
+    def broken(*args, **kwargs):
+        scratch = args[4]
+        Path(scratch, "partial.stl").write_bytes(b"x" * 1000)
+        raise RuntimeError("unforeseen")
+
+    monkeypatch.setattr(exporters, "derive", broken)
+
+    with TestClient(create_app(store=store), raise_server_exceptions=False) as c:
+        vid = _seed_kept_only(store)
+        assert c.get(f"/versions/{vid}/artifacts/stl").status_code == 500
+    assert derived_dirs() == []
+
+
+def test_a_derived_file_whose_request_is_cancelled_leaves_nothing(store, derived_dirs):
+    import threading
+
+    from backend.routers import artifacts
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow(scratch):
+        started.set()
+        release.wait(10)
+        Path(scratch, "late.stl").write_bytes(b"x")
+        return str(Path(scratch, "late.stl"))
+
+    async def go():
+        task = asyncio.ensure_future(artifacts.derived_response(slow, "stl", "m.stl"))
+        await asyncio.to_thread(started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        # The thread still writing finishes, then clears what it wrote.
+        for _ in range(200):
+            if not derived_dirs():
+                return
+            await asyncio.sleep(0.05)
+
+    asyncio.run(go())
+    assert derived_dirs() == []
+
+
+def test_no_more_than_two_derived_files_are_written_at_once(store):
+    import threading
+
+    from backend.routers import artifacts
+
+    lock, running, most = threading.Lock(), [0], [0]
+
+    def counted(scratch):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        threading.Event().wait(0.2)
+        with lock:
+            running[0] -= 1
+        Path(scratch, "m.stl").write_bytes(b"x")
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        await asyncio.gather(
+            *(artifacts.derived_response(counted, "stl", "m.stl") for _ in range(6))
+        )
+
+    asyncio.run(go())
+    assert most[0] == 2
+
+
+@pytest.mark.parametrize("vid", ["0", str(2**63), "99999999999999999999999"])
+def test_a_version_id_out_of_range_is_refused_not_failed(client, vid):
+    assert client.get(f"/versions/{vid}/artifacts/stl").status_code == 422
+    assert client.get(f"/versions/{vid}/solids/0/file/stl").status_code == 422
+
+
+# --- a version keeping both its solids and part files, as builds once did -----------
+
+
+def _seed_kept_and_part_files(store):
+    """``_seed_kept_only``'s two parts, with an STL and a STEP of each part as well."""
+    vid = _seed_kept_only(store)
+
+    async def go():
+        d = Path(store.version_artifact_dir(vid))
+        for n in range(2):
+            for kind in ("stl", "step"):
+                (d / f"model_p{n}.{kind}").write_bytes(b"part file")
+                await store.add_artifact(vid, kind, str(d / f"model_p{n}.{kind}"))
+
+    asyncio.run(go())
+    return vid
+
+
+@pytest.mark.parametrize(("kind", "whole"), [("stl", None), ("step", b"ISO-10303-21; whole")])
+def test_the_whole_of_a_version_keeping_part_files_beside_its_solids_is_served(
+    client, store, kind, whole
+):
+    vid = _seed_kept_and_part_files(store)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200
+    if whole is not None:
+        assert r.content == whole
+    else:
+        assert len(r.content) == 84 + 50 * 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "body"), [("step", b"ISO-10303-21; whole"), ("glb", b"glTF-whole")]
+)
+def test_a_whole_file_is_served_though_a_solid_s_mesh_is_gone(client, store, kind, body):
+    vid = _seed_kept_only(store, mesh=False)
+
+    r = client.get(f"/versions/{vid}/artifacts/{kind}")
+
+    assert r.status_code == 200 and r.content == body
+
+
+def test_a_derived_file_is_streamed_from_a_handle_once_its_directory_is_gone(
+    store, derived_dirs, monkeypatch
+):
+    from starlette.responses import StreamingResponse
+
+    from backend.routers import artifacts
+
+    body = b"x" * (3 * artifacts.STREAM_CHUNK + 5)
+
+    def write(scratch):
+        Path(scratch, "m.stl").write_bytes(body)
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        response = await artifacts.derived_response(write, "stl", "m.stl")
+        assert isinstance(response, StreamingResponse)
+        assert response.headers["content-length"] == str(len(body))
+        # Nothing left on disk before a byte is sent, and held a chunk at a time.
+        assert derived_dirs() == []
+        chunks = [chunk async for chunk in response.body_iterator]
+        return chunks
+
+    chunks = asyncio.run(go())
+
+    assert b"".join(chunks) == body
+    assert max(len(chunk) for chunk in chunks) <= artifacts.STREAM_CHUNK
+
+
+def test_a_derived_file_waiting_past_its_turn_is_refused_busy(store, monkeypatch):
+    from fastapi import HTTPException
+
+    from backend.routers import artifacts
+
+    monkeypatch.setattr(artifacts, "DERIVE_WAIT_SECS", 0.1)
+
+    def write(scratch):
+        Path(scratch, "m.stl").write_bytes(b"x")
+        return str(Path(scratch, "m.stl"))
+
+    async def go():
+        places = artifacts._places()
+        for _ in range(artifacts.MOST_DERIVING):
+            await places.acquire()
+        try:
+            with pytest.raises(HTTPException) as busy:
+                await artifacts.derived_response(write, "stl", "m.stl")
+        finally:
+            for _ in range(artifacts.MOST_DERIVING):
+                places.release()
+        return busy.value
+
+    busy = asyncio.run(go())
+
+    assert busy.status_code == 503 and busy.headers["Retry-After"]

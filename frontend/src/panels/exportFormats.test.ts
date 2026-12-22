@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import type { Version } from "../api";
-import { availableFormats, downloadFilename, partsOf, shareUrl } from "./exportFormats";
+import {
+  availableFormats,
+  distinctParts,
+  downloadFilename,
+  partsOf,
+  shareUrl,
+  wholeKinds,
+} from "./exportFormats";
 
 type Ref = Version["artifacts"][number];
 
@@ -77,5 +84,53 @@ describe("export formats", () => {
   it("builds a share URL with the project id in the path and the version in ?v", () => {
     const url = shareUrl("https://app.example", "/apps/cadless/", 2, 5);
     expect(url).toBe("https://app.example/apps/cadless/2?v=5");
+  });
+});
+
+describe("distinctParts", () => {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const part = (index: number, name: string, solid?: number, location = at) => ({
+    index, name, path: [], color: null,
+    ...(solid === undefined ? {} : { solid, location }),
+  });
+  const kept = (parts: Version["parts"], ...more: Ref[]) => ({
+    ...withArtifacts([
+      { kind: "solid_glb" as Ref["kind"], bytes: 1, part: 0 },
+      { kind: "solid_glb" as Ref["kind"], bytes: 1, part: 1 },
+      ...more,
+    ]),
+    parts,
+  });
+
+  it("counts each solid once, named by the first part placing it", () => {
+    const parts = [part(0, "wheel", 0), part(1, "body", 1), part(2, "spare", 0)];
+    expect(distinctParts(kept(parts))).toEqual([
+      { solid: 0, name: "wheel", count: 2, kinds: ["stl", "3mf"] },
+      { solid: 1, name: "body", count: 1, kinds: ["stl", "3mf"] },
+    ]);
+  });
+
+  it("offers a part's STEP only where its own STEP is kept", () => {
+    const step = { kind: "solid_step" as Ref["kind"], bytes: 1, part: 1 };
+    const found = distinctParts(kept([part(0, "a", 0), part(1, "b", 1)], step));
+    expect(found!.map((p) => p.kinds)).toEqual([["stl", "3mf"], ["step", "stl", "3mf"]]);
+  });
+
+  it("is none where any part does not say which solid it places, or how", () => {
+    expect(distinctParts(kept([part(0, "a", 0), part(1, "b")]))).toBeNull();
+    expect(distinctParts(kept([part(0, "a", 0), part(1, "b", 1, [1, 0, 0])]))).toBeNull();
+    expect(distinctParts(kept([]))).toBeNull();
+    expect(distinctParts(kept(undefined))).toBeNull();
+  });
+
+  it("is none where a solid a part places keeps no mesh", () => {
+    expect(distinctParts(kept([part(0, "a", 0), part(1, "b", 2)]))).toBeNull();
+  });
+});
+
+describe("wholeKinds", () => {
+  it("offers the whole's STEP only where its whole STEP is kept", () => {
+    expect(wholeKinds(version(["assembly_glb"]))).toEqual(["stl", "3mf"]);
+    expect(wholeKinds(version(["assembly_step"]))).toEqual(["step", "stl", "3mf"]);
   });
 });

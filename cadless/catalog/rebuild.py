@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cadless import exporters
-from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, parts_held
+from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_KINDS, parts_held, placements
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
@@ -106,9 +106,12 @@ class RebuiltStep:
     """What one step's rebuild left: its files, its measurements and its key.
 
     ``files`` maps each artifact key a manifest uses (``stl``, ``stl:1``,
-    ``assembly``, ``assembly_glb``) to the file the rebuild wrote. ``volume`` and
-    ``bbox`` are in the units the step is authored in, as a manifest records
-    them. ``key`` is the step's leaf key, or ``None`` with ``unkeyed`` saying why.
+    ``assembly``, ``assembly_glb``, ``solid_glb:1``) to the file the rebuild
+    wrote. ``volume`` and ``bbox`` are in the units the step is authored in, as
+    a manifest records them. ``placements`` says, for a step kept in solids,
+    which solid each part places and where, as a manifest records it, and is
+    ``None`` for any other. ``key`` is the step's leaf key, or ``None`` with
+    ``unkeyed`` saying why.
     """
 
     index: int
@@ -118,6 +121,7 @@ class RebuiltStep:
     parts: list[str] | None
     key: str | None
     unkeyed: str | None
+    placements: list[dict] | None = None
 
 
 Rebuilder = Callable[..., object]
@@ -260,6 +264,7 @@ def rebuild_steps(
             raise RebuildRefused(f"step {index} builds a solid that is not a valid closed solid")
         files = _written(step_dir)
         names = [part["name"] for part in res.parts] if res.parts else None
+        placed = _placed(res.parts, files)
         parts = parts_held(names, [key.split(":", 1)[0] for key in files])
         if parts > MOST_PARTS:
             raise RebuildRefused(
@@ -289,9 +294,27 @@ def rebuild_steps(
                 parts=names,
                 key=key,
                 unkeyed=unkeyed,
+                placements=placed,
             )
         )
     return rebuilt
+
+
+def _placed(parts: list | None, files: dict[str, Path]) -> list[dict] | None:
+    """Which solid each part places and where, for a step whose rebuild kept its
+    solids; ``None`` for one that kept none.
+
+    A rebuild that wrote kept solids without saying where its parts place them
+    is refused: its files could only be drawn at a guess, and a manifest
+    refuses a step holding them so.
+    """
+    kept = any(key.split(":", 1)[0] in SOLID_KINDS for key in files)
+    placed = placements(parts)
+    if not kept:
+        return None
+    if placed is None:
+        raise RebuildRefused("the rebuild kept solids and did not say where its parts place them")
+    return [{"solid": solid, "location": location} for solid, location in placed]
 
 
 def _written(step_dir: Path) -> dict[str, Path]:
@@ -306,6 +329,9 @@ def _written(step_dir: Path) -> dict[str, Path]:
     for kind in PART_KINDS:
         for part, path in enumerate(exporters.exported_parts(step_dir, kind)):
             files[kind if part == 0 else f"{kind}:{part}"] = path
+    for kind in SOLID_KINDS:
+        for solid, path in enumerate(exporters.solid_files(step_dir, kind)):
+            files[kind if solid == 0 else f"{kind}:{solid}"] = path
     whole = {name: kind for kind, name in ASSEMBLY_FILES.items()}
     for path in step_dir.iterdir():
         if path.name == MOTION_FILE:

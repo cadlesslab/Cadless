@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import zipfile
 from pathlib import Path
@@ -39,11 +40,30 @@ _PEGGED = (
 
 @pytest.fixture(scope="module")
 def pegged(tmp_path_factory):
-    """A build of three parts, two placing one solid, as its run leaves it."""
+    """A build of three parts, two placing one solid, as its run leaves it -- with, to
+    hold what is derived against, the part files in the world frame that the same
+    build writes where no kind it is asked for is kept in solids."""
     out = tmp_path_factory.mktemp("pegged")
     res = run_code(_PEGGED, export_dir=str(out))
     assert res.ok, res.error
+    assert not list(out.glob("model_p*")), "a build kept in solids writes no part file"
+    world = tmp_path_factory.mktemp("pegged-world")
+    alone = run_code(_PEGGED, export_dir=str(world), kinds=["step", "stl", "obj"])
+    assert alone.ok, alone.error
+    for written in world.glob("model_p*.stl"):
+        shutil.copyfile(written, out / written.name)
     return out, res.parts
+
+
+@pytest.fixture(scope="module")
+def one_part(tmp_path_factory):
+    """A build of one part, which keeps its files as it always has."""
+    out = tmp_path_factory.mktemp("one-part")
+    res = run_code(
+        "from build123d import *\nresult = Rot(10, 0, 30) * Box(6, 4, 10)\n", export_dir=str(out)
+    )
+    assert res.ok, res.error
+    return out
 
 
 def _sorted(corners: np.ndarray) -> np.ndarray:
@@ -533,20 +553,20 @@ def test_a_critic_whose_model_cannot_see_is_asked_before_anything_is_derived(peg
     assert derived == []
 
 
-def test_a_thumbnail_reads_a_stored_glb_as_the_stl_written_beside_it(pegged):
-    out, _ = pegged
+def test_a_thumbnail_reads_a_stored_glb_as_the_stl_written_beside_it(one_part):
+    out = one_part
 
     np.testing.assert_allclose(
-        _sorted(thumbnail.load_mesh(out / "model_p2.glb")), _stl(out / "model_p2.stl"), atol=2e-3
+        _sorted(thumbnail.load_mesh(out / "model.glb")), _stl(out / "model.stl"), atol=2e-3
     )
 
 
-def test_an_item_whose_final_step_keeps_only_glb_still_gets_a_picture(pegged, tmp_path):
+def test_an_item_whose_final_step_keeps_only_glb_still_gets_a_picture(one_part, tmp_path):
     from cadless.catalog.manifest import CatalogManifest
 
-    out, _ = pegged
+    out = one_part
     (tmp_path / "artifacts").mkdir()
-    (tmp_path / "artifacts" / "model.glb").write_bytes((out / "model_p0.glb").read_bytes())
+    (tmp_path / "artifacts" / "model.glb").write_bytes((out / "model.glb").read_bytes())
     step = {
         "index": 1,
         "instruction": "s",
@@ -565,3 +585,156 @@ def test_a_thumbnail_of_a_glb_past_its_triangles_is_refused_as_too_large_to_draw
     with pytest.raises(thumbnail.DrawingTooLarge):
         thumbnail.load_mesh(tmp_path / "one.glb", most_drawn=0)
     assert thumbnail.load_mesh(tmp_path / "one.glb", most_drawn=1).shape == (1, 3, 3)
+
+
+# --- (c) the readers that draw or measure a build kept in solids ------------------
+
+
+def _kept_alone(out: Path, into: Path) -> Path:
+    """The build's kept solids, copied to ``into`` with none of its part files."""
+    into.mkdir(parents=True, exist_ok=True)
+    for path in exporters.solid_files(out, "solid_glb"):
+        (into / path.name).write_bytes(path.read_bytes())
+    return into
+
+
+def test_each_part_placed_from_the_kept_solids_is_its_part_file(pegged):
+    out, parts = pegged
+    placed = [(part["solid"], part["location"]) for part in parts]
+
+    meshes = thumbnail.load_placed_meshes(exporters.solid_files(out, "solid_glb"), placed)
+
+    assert len(meshes) == 3
+    for part, mesh in enumerate(meshes):
+        np.testing.assert_allclose(_sorted(mesh), _stl(out / f"model_p{part}.stl"), atol=2e-3)
+
+
+def test_placements_past_the_triangles_drawn_are_refused_before_any_is_copied(pegged):
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    placed = [(part["solid"], part["location"]) for part in parts]
+    # The peg's triangles fit once; placed twice with the base they do not.
+    one_each = sum(len(thumbnail.load_mesh(path)) for path in solids)
+
+    with pytest.raises(thumbnail.DrawingTooLarge):
+        thumbnail.load_placed_meshes(solids, placed, most_drawn=one_each)
+    with pytest.raises(thumbnail.DrawingTooLarge):
+        thumbnail.load_placed_meshes(solids, placed * 22)
+
+
+def test_the_guide_and_the_motion_read_a_build_kept_in_solids_with_no_part_files(pegged, tmp_path):
+    from cadless.pipeline import _read_meshes
+
+    out, parts = pegged
+    alone = _kept_alone(out, tmp_path / "alone")
+
+    meshes = _read_meshes(alone, "unused", parts)
+
+    assert meshes is not None and len(meshes) == 3
+    for part, mesh in enumerate(meshes):
+        np.testing.assert_allclose(_sorted(mesh), _stl(out / f"model_p{part}.stl"), atol=2e-3)
+
+
+def test_the_motion_of_a_build_kept_in_solids_carries_its_travel(pegged, tmp_path):
+    from cadless.assembly_guide import MOTION_FILE
+    from cadless.pipeline import Pipeline
+
+    out, parts = pegged
+    alone = _kept_alone(out, tmp_path / "alone")
+
+    Pipeline._write_motion(alone, [0, 1, 2], [[], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], parts)
+
+    motion = json.loads((alone / MOTION_FILE).read_text())
+    assert motion["travel"][0] == 0.0 and min(motion["travel"][1:]) > 0.0
+
+
+def test_an_item_whose_final_step_is_kept_in_solids_is_drawn_whole(pegged, tmp_path):
+    from cadless.catalog.manifest import CatalogManifest
+
+    out, parts = pegged
+    item = tmp_path / "item"
+    _kept_alone(out, item / "artifacts")
+    step = {
+        "index": 1,
+        "instruction": "s",
+        "code": "steps/01.py",
+        "artifacts": {"solid_glb": "artifacts/solid_0.glb", "solid_glb:1": "artifacts/solid_1.glb"},
+        "placements": [{"solid": p["solid"], "location": p["location"]} for p in parts],
+    }
+    manifest = CatalogManifest.model_validate({"id": "h", "name": "H", "steps": [step]})
+    drawn: list[np.ndarray] = []
+    original = thumbnail.RENDERERS[:]
+    thumbnail.RENDERERS[:] = [lambda tris, path, size, **_: drawn.append(tris)] + original
+    try:
+        assert thumbnail.render_item_thumbnail(item, manifest) == "artifacts/thumbnail.png"
+    finally:
+        thumbnail.RENDERERS[:] = original
+
+    whole = np.concatenate([thumbnail.load_mesh(out / f"model_p{n}.stl") for n in range(3)])
+    np.testing.assert_allclose(_sorted(drawn[0]), _sorted(whole), atol=2e-3)
+
+
+def test_an_item_kept_in_solids_with_a_solid_missing_has_no_picture(pegged, tmp_path):
+    from cadless.catalog.manifest import CatalogManifest
+
+    out, parts = pegged
+    item = tmp_path / "item"
+    _kept_alone(out, item / "artifacts")
+    (item / "artifacts" / "solid_1.glb").unlink()
+    step = {
+        "index": 1,
+        "instruction": "s",
+        "code": "steps/01.py",
+        "artifacts": {"solid_glb": "artifacts/solid_0.glb", "solid_glb:1": "artifacts/solid_1.glb"},
+        "placements": [{"solid": p["solid"], "location": p["location"]} for p in parts],
+    }
+    manifest = CatalogManifest.model_validate({"id": "h", "name": "H", "steps": [step]})
+
+    assert thumbnail.render_item_thumbnail(item, manifest) is None
+
+
+# --- (d) a build kept in its solids is critiqued from them -------------------------
+
+
+def test_a_build_kept_in_its_solids_is_critiqued_from_beside_its_whole_assembly():
+    from cadless.pipeline import critique_path
+    from cadless.worker import ExecResult
+
+    placed = [{"index": 0, "name": "a", "solid": 0, "location": _HOME}]
+    kept = ExecResult(ok=True, parts=placed, assembly_glb_path="/run/assembly.glb")
+    files = ExecResult(ok=True, parts=placed, stl_path="/run/model.stl")
+    neither = ExecResult(ok=True, parts=[{"index": 0, "name": "a"}], assembly_glb_path="/x.glb")
+
+    assert critique_path(kept) == "/run/assembly.glb"
+    assert critique_path(files) == "/run/model.stl"
+    assert critique_path(neither) is None
+
+
+def test_a_build_kept_in_its_solids_with_none_beside_it_is_not_critiqued_from_that_file(
+    pegged, tmp_path
+):
+    _, parts = pegged
+    (tmp_path / "assembly.glb").write_bytes(b"glTF")
+
+    with pytest.raises(ValueError, match="not beside"):
+        with critique_subject(str(tmp_path / "assembly.glb"), parts):
+            pass
+
+
+def test_solids_whose_files_together_pass_the_bytes_a_derive_reads_are_refused_unread(
+    pegged, tmp_path, monkeypatch
+):
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    listed = sum(Path(path).stat().st_size for path in solids)
+    monkeypatch.setattr(exporters, "DERIVE_MOST_BYTES", listed - 1)
+    read = []
+    real = mesh_files.glb_bytes
+    monkeypatch.setattr(mesh_files, "glb_bytes", lambda *a: read.append(a) or real(*a))
+
+    with pytest.raises(mesh_files.MeshTooLarge, match="bytes"):
+        exporters.derive("stl", None, solids, parts, str(tmp_path), most_triangles=_MOST)
+
+    assert read == []
+    monkeypatch.setattr(exporters, "DERIVE_MOST_BYTES", listed)
+    assert exporters.derive("stl", None, solids, parts, str(tmp_path), most_triangles=_MOST)

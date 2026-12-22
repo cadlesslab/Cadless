@@ -55,6 +55,12 @@ export interface ViewportState {
   assemblySteps: number; // steps the model on screen comes apart in; 0 hides the control
   assemblyPosition: number; // 0 assembled … assemblySteps all out; a fraction is a step under way
   assemblyPlay: AssemblyPlay | null; // which way the parts move on their own; null when still
+  /** The chapters the motion on screen plays, by name and count; none for a flat one. */
+  assemblyChapters: readonly { name: string; count: number }[];
+  /** Which of them is chosen, by place; the last is the whole. */
+  assemblyChapter: number;
+  /** The parts the chosen chapter shows, every other one not drawn; null for all. */
+  chapterParts: readonly number[] | null;
   // parts, by the ordinal their files are numbered by
   hiddenParts: number[]; // not drawn
   highlightedParts: readonly number[]; // picked out from the part list: one part, or a group's
@@ -90,6 +96,9 @@ const initial: ViewportState = {
   assemblySteps: 0,
   assemblyPosition: 0,
   assemblyPlay: null,
+  assemblyChapters: [],
+  assemblyChapter: 0,
+  chapterParts: null,
   hiddenParts: [],
   highlightedParts: NONE,
   selectedPart: null,
@@ -192,6 +201,17 @@ export class ViewportStore {
     return assemblyPosition > 0 && this.state.tool !== "none"
       ? { assemblyPosition, tool: "none", measurePoints: [] }
       : { assemblyPosition };
+  }
+  /** The chapters the motion on screen plays; the whole, the last, is chosen. */
+  setAssemblyChapters(chapters: readonly { name: string; count: number }[]) {
+    this.set({ assemblyChapters: chapters, assemblyChapter: Math.max(chapters.length - 1, 0) });
+  }
+  /** Choose a chapter to play, assembled and still, as a new model would start. */
+  chooseAssemblyChapter(chapter: number) {
+    this.set({ assemblyChapter: chapter, assemblyPosition: 0, assemblyPlay: null });
+  }
+  setChapterParts(chapterParts: readonly number[] | null) {
+    this.set({ chapterParts });
   }
   playAssembly(assemblyPlay: AssemblyPlay) {
     this.set({ assemblyPlay });

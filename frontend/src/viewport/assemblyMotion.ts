@@ -52,6 +52,9 @@ export interface Motion {
    * the parts that move at once. A part moved by more than one joint ends up
    * where their movements add up to. */
   joints: Movement[][];
+  /** The parts a chapter shows, the only ones it moves and is measured by;
+   * absent for a motion played flat, which shows every part. */
+  shown?: readonly number[];
 }
 
 /** Below this a heading is not a direction: a zero-length vector is never
@@ -183,6 +186,66 @@ export function parseMotion(raw: unknown, parts: readonly number[]): Motion | nu
     travel: travels,
     joints: jointsOf(runs, groups, headings, travels),
   };
+}
+
+/** One chapter of a version-2 motion: a distinct sub-assembly built once, or the
+ * whole, shown alone and played over the parts it shows. */
+export interface Chapter {
+  name: string;
+  /** How many of it the whole places. */
+  count: number;
+  /** The ordinals of the parts it shows, the only ones drawn while it plays. */
+  parts: number[];
+  /** Its motion, over those parts by their own ordinals. */
+  motion: Motion;
+}
+
+/** The most chapters one file plays. Held equal to the engine's by a mirror test. */
+const MOST_CHAPTERS = 256;
+
+/** The chapters of a version-2 motion over the parts drawn, in the order they
+ * play; null where it has none, or where any one would not play, so the file
+ * plays flat from its version-1 keys as an older viewer plays it.
+ *
+ * Each chapter's motion names its parts from 0, in the order the chapter lists
+ * them; it is read over those and then put on the drawn ordinals, so whatever
+ * moves a part by its ordinal moves the right one. */
+export function parseChapters(raw: unknown, parts: readonly number[]): Chapter[] | null {
+  if (!isRecord(raw) || raw.motion !== 2 || !Array.isArray(raw.chapters)) return null;
+  if (raw.chapters.length === 0 || raw.chapters.length > MOST_CHAPTERS) return null;
+  const drawn = new Set(parts);
+  const chapters: Chapter[] = [];
+  for (const entry of raw.chapters) {
+    if (!isRecord(entry) || typeof entry.name !== "string") return null;
+    const count = entry.count;
+    const shown = entry.parts;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1) return null;
+    if (
+      !Array.isArray(shown) ||
+      shown.length < 2 ||
+      !shown.every((p) => typeof p === "number" && drawn.has(p)) ||
+      new Set(shown).size !== shown.length
+    ) {
+      return null;
+    }
+    const local = parseMotion(entry.motion, shown.map((_, n) => n));
+    if (local === null) return null;
+    const placed = shown as number[];
+    const travel: number[] = [];
+    local.travel.forEach((t, n) => (travel[placed[n]] = t));
+    chapters.push({
+      name: entry.name,
+      count,
+      parts: placed,
+      motion: {
+        order: local.order.map((n) => placed[n]),
+        travel,
+        joints: local.joints.map((joint) => joint.map((m) => ({ ...m, part: placed[m.part] }))),
+        shown: placed,
+      },
+    });
+  }
+  return chapters;
 }
 
 /** The runs `steps` cuts the order into, or null when it does not.
@@ -412,13 +475,33 @@ export function advancePlay(
 export function apartBox(
   groups: ReadonlyMap<number, THREE.Object3D>,
   offsets: readonly Vec3[],
+  shown?: readonly number[],
 ): THREE.Box3 {
   const box = new THREE.Box3();
+  const drawn = shown && new Set(shown);
   groups.forEach((group, part) => {
+    if (drawn && !drawn.has(part)) return;
     const at = drawnBox(group);
     const offset = offsets[part];
     if (offset) at.translate(new THREE.Vector3(...offset));
     box.union(at);
+  });
+  return box;
+}
+
+/** The box of the parts `shown` as they stand, from their own groups; of the
+ * whole `model` where every part is shown. A chapter is measured by the parts
+ * it draws: one hidden part would spread its travel and its framing. */
+export function shownBox(
+  model: THREE.Object3D,
+  groups: ReadonlyMap<number, THREE.Object3D>,
+  shown?: readonly number[],
+): THREE.Box3 {
+  if (!shown) return drawnBox(model);
+  const drawn = new Set(shown);
+  const box = new THREE.Box3();
+  groups.forEach((group, part) => {
+    if (drawn.has(part)) box.union(drawnBox(group));
   });
   return box;
 }

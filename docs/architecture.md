@@ -86,8 +86,10 @@ API's own `data` volume.
    reads and lays out, its triangles capped from file sizes before any read; a turned model is first
    copied centred in its file by `cadless/slicing.py`, a block at a time, so what it holds
    does not grow with the mesh. Each lives in a temporary directory, under the same gate.
-   A version kept in solids reaches the slicer (gated) and the critique (not) as part STLs
-   derived from its kept GLBs within triangle and point bounds counted first (`exporters.derive`).
+   A version kept in solids reaches the slicer (gated) and the critique (not)
+   as part STLs derived from its kept GLBs within triangle and point bounds
+   counted first (`exporters.derive`); its guide, motion travel and a catalog
+   step's thumbnail read those GLBs placed (`load_placed_meshes`).
    A scene's box reads a stored mesh's JSON alone; a merge (`cadless/scene_mesh.py`) sizes itself first.
 6. What the unauthenticated settings endpoint can change MUST stay tiered.
    Runtime tuning is settable; anything that multiplies per-turn spend, or that
@@ -280,44 +282,41 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    (STEP, GLB, STL, and OBJ, all four unless the caller named fewer) into a
    staging directory the API made for that build, which the API copies out once
    into its own run directory, held open by descriptor (`backend/run_dir.py`),
-   before anything reads them — one file per kind, or one per solid where the
-   build produced several. It reads the result as build123d's tree
-   (`cadless/assembly_tree.py`): parts are its solids in `solids()` order, which
-   numbers the part files, each named from its leaf's label or `part<i>`.
-   A build of several parts writes each part with its placement baked into its
-   geometry. Its parts are grouped by the solid each places — one shape placed
-   again, the same way round, by a location that only moves and turns it is one
-   solid — and each distinct solid is meshed once, as a copy in the units the
-   files are written in: a part's GLB, STL and OBJ are all written from that
-   mesh, and its STEP from the part as the tree baked it. Each part's GLB draws
-   the part where it sits: the glTF writer turns Z up to Y up inside a shape's
-   own placement, so a one-part build's placement goes under a holder that takes
-   the turn. A build of several parts also gets its whole as one GLB and one
-   STEP, from the same parts, naming each part and labelled group. A solid
-   several parts place is in each of them once: those parts' nodes in the GLB
-   read one mesh's data, each under its own placement, name and colour, and the
-   STEP places one product once per part. A build of several parts, its solids alone, also
-   keeps each distinct solid once at its own origin (`solid_<n>.glb`, `.step`); each part names
-   it in `solid` and `location` (a mirrored or unplaced part's is its world shape, at identity);
-   a version without them reads its world-frame part files. The API persists metadata — the part
-   names with the version, checked and bounded where they are stored, and
-   returned only where they number the files the version holds — and serves the
-   artifacts, copying a build's files only from the route's own staging
+   before anything reads them. It reads the result as build123d's tree
+   (`cadless/assembly_tree.py`): parts are its solids in `solids()` order, each
+   named from its leaf's label or `part<i>`. A build of one part writes one file
+   per kind, its placement baked in under a holder that takes the glTF writer's
+   Z-up turn. A build of several parts groups its parts by the solid each places
+   — one shape placed again, the same way round, by a location that only moves
+   and turns it — meshes each distinct solid once, and gets its whole as one GLB
+   and one STEP naming each part and labelled group, a solid placed by several
+   parts held once under each part's placement. Where it is its solids alone and
+   a GLB was asked, it is kept in its solids: each distinct solid once at its
+   own origin (`solid_<n>.glb`, `.step`), held to the run's caps a file at a
+   time, each part naming it in `solid` and `location`, and no part file in the
+   world frame; its STL, OBJ and 3MF are written on request
+   (`exporters.derive`). Any other build of several parts writes a file per part
+   per kind; a version without placements reads those. The API persists metadata
+   — the part names with the version, checked and bounded where they are stored,
+   and returned only where they number the files the version holds — and serves
+   the artifacts, copying a build's files only from the route's own staging
    directory, never from a directory a worker's report names. The viewport draws
-   a version in parts from its one GLB where the version has it, finding each
-   part by its place among the file's mesh-carrying nodes, depth first; where it has none,
-   or the file will not load, does not hold the parts the version numbers, or names them
-   otherwise, from each part's kept solid placed by its location, else from the part files.
-   A stored tree is also a scene (`cadless/scene.py`): each item once, each placement
-   a node relative to its parent; meshes by key, served only where a readable version holds
-   the key, and a members node's merged coarse mesh (an entry holding no files). A version
-   with no motion whose scene places its parts is drawn from it, instanced (`InstancedScene.tsx`).
+   a version in parts from its one GLB where it has it, each part found by its
+   place among the file's mesh-carrying nodes, depth first; otherwise from each
+   part's kept solid placed by its location, else from the part files.
+   A stored tree is also a scene (`cadless/scene.py`): each item once, each
+   placement a node relative to its parent; meshes by key, served only where a
+   readable version holds the key, and a members node's merged coarse mesh. A
+   version with no motion whose scene places its parts is drawn from it,
+   instanced (`InstancedScene.tsx`). A distinct part downloads once, at its
+   solid's own origin (`backend/routers/items.py`); the export panel lists a
+   version kept in solids as its distinct parts, each with its count.
    A thumbnail, a guide's drawings and the motion an assembly is played from are
    made *about* a build, and the whole-assembly files are one per build: all are
-   served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and MUST
-   stay out of the exporter registry (`EXPORTERS`, `cadless/exporters.py`), whose
-   per-part naming they do not meet — a kind added there is written and never
-   found. A mirror test holds those declarations against each other.
+   served by media type alone (`_MEDIA`, `backend/routers/artifacts.py`) and
+   MUST stay out of the exporter registry (`EXPORTERS`, `cadless/exporters.py`),
+   whose per-part naming they do not meet — a kind added there is written and
+   never found. A mirror test holds those declarations against each other.
 6. An execution failure can return to the provider as a repair prompt, and so
    can a post-build check that ran on a program which executed perfectly well:
    the render critique, the geometry assertions, and — on any build of several
@@ -379,24 +378,23 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    never below a gap a reader can see; what each part has to clear is never cut.
    The guide's drawings move the parts by the same travels, so the two agree on
    what "apart" is and the viewport never decides on its own how far is clear. The
-   usual spacing, with a count per part for pieces leaving the same way, is still
-   written beside it for a viewer that predates the measure, and alone, cut to
-   the same spread, when the meshes could not be measured. It is written
-   before the description and stands without it, because it is a measurement
-   rather than anything said about one; a version without
-   it — one never checked as an assembly, or rebuilt without the check — is
-   drawn with no player rather than one that guesses. A catalog version takes
-   its motion from its item instead: whoever baked the item wrote the same file,
-   optionally grouped into runs whose parts move at once and sub-assemblies that
-   come off whole and then apart, and an import (before writing anything) and
-   `load_manifest` refuse one the viewport could not play, by the one Python
-   statement of what it plays (`cadless/assembly_motion.py`, held to the
-   viewport's parser by a shared case file). The geometry behind such a motion
-   is the author's word: the engine checks the file's shape, never re-measures
-   the parts. Written by `motion_payload`, a sub-assembly's members are spaced
-   against its own size, and the viewport takes it off whole, as far as its
-   furthest member goes, before taking it apart, so a grouped motion can spread
-   past the bound by up to a sub-assembly's own spread as it comes apart.
+   usual spacing, with a count per part for pieces leaving the same way, is
+   still written beside it for a viewer that predates the measure, and alone,
+   cut to the same spread, when the meshes could not be measured. It is written
+   before the description and stands without it; a version without it is drawn
+   with no player rather than one that guesses. A catalog version takes its
+   motion from its item instead, optionally grouped into runs and sub-assemblies
+   that come off whole and then apart; an import and `load_manifest` refuse one
+   the viewport could not play, by the one Python statement of what it plays
+   (`cadless/assembly_motion.py`, held to the viewport's parser by a shared case
+   file). Its geometry is the author's word: the engine checks the file's shape
+   over the step's parts (one a `placements` entry where the step keeps solids),
+   never re-measures them. A sub-assembly's members are spaced against its own
+   size, and the viewport takes it off whole before taking it apart. A flattened
+   tree that places a sub-assembly whole writes motion version 2 beside the flat
+   keys (`chapter_problems`): each distinct sub-assembly a chapter over one
+   copy's parts, then the root; the viewport plays the chosen chapter alone, an
+   older one the flat keys.
 
 Catalog rebuilds enter at the validation/execution boundary without an LLM. The
 catalog authoring runs in a private pipeline; runtime containers mount

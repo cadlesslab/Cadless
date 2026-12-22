@@ -158,6 +158,8 @@ def test_export_writes_one_file_per_part(tmp_path):
     res = run_code(
         "from build123d import *\nresult = Box(10, 10, 10) + Pos(30, 0, 0) * Box(5, 5, 5)\n",
         export_dir=str(tmp_path),
+        # With no GLB asked, nothing is kept in solids, and each part has files of its own.
+        kinds=["step", "stl"],
     )
     assert res.ok, res.error
     assert res.part_count == 2
@@ -177,25 +179,38 @@ def test_each_part_of_a_split_build_is_drawn_where_it_is(tmp_path):
     with the OBJ written beside it: a GLB that disagrees draws that part away
     from its neighbours.
     """
+    from cadless import exporters
     from cadless.catalog.thumbnail import load_mesh
     from tests.glb_bounds import PLACEMENT_TOLERANCE_MM, glb_world_bounds
 
-    res = run_code(
+    code = (
         "from build123d import *\n"
         "with BuildPart() as built:\n"
         "    with Locations((100, 0, 0), (0, 70, 50)):\n"
         "        Box(10, 20, 30)\n"
-        "result = built.part\n",
-        export_dir=str(tmp_path),
+        "result = built.part\n"
     )
-    assert res.ok, res.error
+    kept = run_code(code, export_dir=str(tmp_path / "kept"))
+    # Asked for no glb, a build writes its parts' files in the world frame.
+    world = run_code(code, export_dir=str(tmp_path / "world"), kinds=["obj"])
+    assert kept.ok and world.ok, (kept.error, world.error)
+    derived = exporters.derive_each(
+        "obj",
+        exporters.solid_files(tmp_path / "kept", "solid_glb"),
+        kept.parts,
+        str(tmp_path / "derived"),
+        most_triangles=100_000,
+    )
     expected = {0: [-5, 60, 35, 5, 80, 65], 1: [95, -10, -15, 105, 10, 15]}
     for index in (0, 1):
-        vertices = load_mesh(tmp_path / f"model_p{index}.obj").reshape(-1, 3)
-        obj_box = [*vertices.min(axis=0), *vertices.max(axis=0)]
-        assert obj_box == pytest.approx(expected[index], abs=PLACEMENT_TOLERANCE_MM), index
-        low, high = glb_world_bounds(tmp_path / f"model_p{index}.glb")
-        assert [*low, *high] == pytest.approx(obj_box, abs=PLACEMENT_TOLERANCE_MM), f"part {index}"
+        for obj in (tmp_path / "world" / f"model_p{index}.obj", derived[index]):
+            vertices = load_mesh(Path(obj)).reshape(-1, 3)
+            obj_box = [*vertices.min(axis=0), *vertices.max(axis=0)]
+            assert obj_box == pytest.approx(expected[index], abs=PLACEMENT_TOLERANCE_MM), obj
+    low, high = glb_world_bounds(tmp_path / "kept" / "assembly.glb")
+    whole = [min(expected[0][i], expected[1][i]) for i in range(3)]
+    whole += [max(expected[0][i], expected[1][i]) for i in range(3, 6)]
+    assert [*low, *high] == pytest.approx(whole, abs=PLACEMENT_TOLERANCE_MM)
 
 
 _CAR = (
@@ -226,9 +241,10 @@ def test_a_labelled_assembly_reports_its_parts_by_name_in_solids_order(tmp_path)
         (2, "wheel_fl", ["car", "front_axle"]),
         (3, "wheel_fr", ["car", "front_axle"]),
     ]
-    assert sorted(p.name for p in tmp_path.glob("model_p*.stl")) == [
-        f"model_p{i}.stl" for i in range(4)
-    ]
+    # Kept in its solids: each part names the solid it places, numbered as the
+    # parts first place them, and no part has a file of its own.
+    assert [p["solid"] for p in res.parts] == [0, 1, 2, 3]
+    assert list(tmp_path.glob("model_p*")) == []
 
 
 def test_a_one_solid_build_reports_one_unnamed_part():
@@ -281,18 +297,25 @@ def _obj_box(path) -> list[float]:
 def test_a_placed_assembly_is_scaled_into_millimetres_part_by_part(tmp_path):
     """The export scale converts a part's position as well as its size.
 
-    The car here is placed 100 units out, and every part file lands at 2x its
-    place in the model, each under the file number its name was reported with.
+    The car here is placed 100 units out, and every part, derived from the solid
+    it places, lands at 2x its place in the model, each under the number its name
+    was reported with.
     """
+    from cadless import exporters
+
     code = _CAR + "result.location = Pos(100, 0, 0)\n"
 
-    res = run_code(code, export_dir=str(tmp_path), export_scale=2.0)
+    res = run_code(code, export_dir=str(tmp_path / "out"), export_scale=2.0)
 
     assert res.ok, res.error
     assert [p["name"] for p in res.parts] == ["chassis", "axle_f", "wheel_fl", "wheel_fr"]
+    solids = exporters.solid_files(tmp_path / "out", "solid_glb")
+    derived = exporters.derive_each(
+        "obj", solids, res.parts, str(tmp_path / "derived"), most_triangles=100_000
+    )
     for index, expected in enumerate(_built_boxes(code, 2.0)):
         # A cylinder's mesh falls short of its exact box by its tessellation.
-        assert _obj_box(tmp_path / f"model_p{index}.obj") == pytest.approx(expected, abs=0.01)
+        assert _obj_box(derived[index]) == pytest.approx(expected, abs=0.01)
 
 
 def test_a_placed_single_solid_is_scaled_about_the_origin(tmp_path):
@@ -326,12 +349,13 @@ def test_a_rebuild_leaves_none_of_the_previous_shape_behind(tmp_path):
         "from build123d import *\nresult = Box(10, 10, 10) + Pos(30, 0, 0) * Box(5, 5, 5)\n",
         export_dir=str(tmp_path),
     )
-    assert list(tmp_path.glob("model_p*.stl"))
+    assert list(tmp_path.glob("solid_*.glb"))
 
     run_code("from build123d import *\nresult = Box(8, 8, 8)", export_dir=str(tmp_path))
 
     assert (tmp_path / "model.stl").exists()
-    assert list(tmp_path.glob("model_p*.stl")) == []
+    assert list(tmp_path.glob("model_p*")) == []
+    assert [p for p in tmp_path.glob("solid_*") if p.suffix in (".glb", ".step")] == []
 
 
 def test_an_assembly_is_also_written_whole(tmp_path):
@@ -1589,6 +1613,91 @@ def test_a_solid_placed_twelve_times_is_kept_once_with_twelve_placements(tmp_pat
         assert _placed_centre(out, part) == pytest.approx([4 * i, 0, 0], abs=1e-6)
 
 
+def test_a_build_kept_in_its_solids_writes_no_part_file_in_the_world_frame(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+
+    payload = _child(tmp_path, capsys, _RACK, str(out))
+
+    assert payload["ok"] is True
+    assert list(out.glob("model*")) == []
+    assert sorted(p.name for p in out.iterdir() if not p.name.endswith(".brep")) == [
+        "assembly.glb",
+        "assembly.step",
+        "kit.json",
+        "solid_0.glb",
+        "solid_0.step",
+    ]
+    assert all(payload.get(f"{kind}_path") is None for kind in ("step", "glb", "stl", "obj"))
+    assert payload["assembly_glb_path"].endswith("assembly.glb")
+    assert len(payload["parts"]) == 12
+
+
+def test_a_build_kept_in_its_solids_clears_an_earlier_build_s_part_files(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("model_p0.stl", "model_p1.glb", "model.obj"):
+        (out / name).write_bytes(b"an earlier build's")
+
+    _child(tmp_path, capsys, _RACK, str(out))
+
+    assert list(out.glob("model*")) == []
+
+
+def test_kept_solids_past_the_run_s_cap_fail_a_build_kept_in_them(tmp_path):
+    whole = tmp_path / "whole"
+    assert run_code(_AXLED, export_dir=str(whole)).ok
+    kept = sum(p.stat().st_size for p in whole.glob("solid_*") if p.suffix != ".brep")
+    store = sum(p.stat().st_size for p in [*whole.glob("solid_*.brep"), whole / "kit.json"])
+    files = sum(p.stat().st_size for p in whole.iterdir()) - kept - store
+    cfg = Settings(worker_url="", worker_run_max_bytes=files + kept - 1)
+
+    res = run_code(_AXLED, export_dir=str(tmp_path / "cut"), config=cfg)
+
+    assert not res.ok
+    assert "cap" in (res.error or "")
+
+
+def test_the_child_stops_writing_kept_solids_at_the_first_past_the_run_s_cap(
+    tmp_path, capsys, monkeypatch
+):
+    # Held by the child itself, a solid at a time: no file is written once the
+    # run's cap is passed, so it is passed by one file at most, not by every
+    # file a block of them writes.
+    monkeypatch.setitem(sys.modules, "resource", None)
+    whole = tmp_path / "whole"
+    whole.mkdir()
+    monkeypatch.delenv(RUN_BYTES, raising=False)
+    assert _child(tmp_path, capsys, _AXLED, str(whole))["ok"] is True
+    before = sum(p.stat().st_size for p in whole.glob("assembly.*"))
+    kept = sorted(p.name for p in whole.glob("solid_*") if p.suffix in (".glb", ".step"))
+    assert len(kept) == 4
+    cut = tmp_path / "cut"
+    cut.mkdir()
+    monkeypatch.setenv(RUN_BYTES, str(before + 1))
+
+    payload = _child(tmp_path, capsys, _AXLED, str(cut))
+
+    assert payload["ok"] is False and "cap" in payload["error"]
+    assert [p.name for p in cut.glob("solid_*") if p.suffix in (".glb", ".step")] == [kept[0]]
+
+
+def test_files_kept_if_they_fit_stop_at_the_first_past_the_cap(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    monkeypatch.setenv(RUN_BYTES, "100")
+    budget = _Budget()
+    paths = [tmp_path / f"solid_{n}.step" for n in range(3)]
+    written = []
+
+    def each(path):
+        return lambda: written.append(path) or path.write_bytes(b"x" * 60)
+
+    assert not budget.kept_if_it_fits([(path, each(path)) for path in paths])
+
+    assert written == paths[:2] and budget.left == 100
+    assert not any(path.exists() for path in paths)
+
+
 def test_a_kept_solid_is_at_its_own_origin_and_not_where_a_part_places_it(tmp_path, capsys):
     from build123d import import_step
 
@@ -1708,11 +1817,12 @@ def test_files_kept_if_they_fit_give_back_what_they_took_where_they_do_not(monke
     budget = _Budget()
     small, large = tmp_path / "solid_0.glb", tmp_path / "solid_1.glb"
 
-    def write():
-        small.write_bytes(b"x" * 30)
-        large.write_bytes(b"x" * 90)
-
-    assert not budget.kept_if_it_fits([small, large], write)
+    assert not budget.kept_if_it_fits(
+        [
+            (small, lambda: small.write_bytes(b"x" * 30)),
+            (large, lambda: large.write_bytes(b"x" * 90)),
+        ]
+    )
 
     assert budget.left == 100
     assert not small.exists() and not large.exists()
@@ -2815,11 +2925,10 @@ def test_a_build_of_several_parts_writes_the_kinds_asked_and_their_whole_files(t
 
     assert payload["ok"] is True
     assert files == sorted(
-        [f"model_p{part}.{kind}" for part in range(4) for kind in ("glb", "step")]
-        + [f"solid_{n}.{kind}" for n in range(4) for kind in ("glb", "step")]
+        [f"solid_{n}.{kind}" for n in range(4) for kind in ("glb", "step")]
         + ["assembly.glb", "assembly.step", *_CAR_KEPT]
     )
-    assert payload["glb_path"].endswith("model_p0.glb")
+    assert "glb_path" not in payload
     assert "stl_path" not in payload
     assert "obj_path" not in payload
 
@@ -2840,9 +2949,7 @@ def test_a_kind_not_asked_for_leaves_nothing_of_an_earlier_build_behind(tmp_path
     payload, files = _written(tmp_path, capsys, _CAR, '["glb"]')
 
     assert files == sorted(
-        [f"model_p{part}.glb" for part in range(4)]
-        + [f"solid_{n}.glb" for n in range(4)]
-        + ["assembly.glb", "assembly.json", *_CAR_KEPT]
+        [f"solid_{n}.glb" for n in range(4)] + ["assembly.glb", "assembly.json", *_CAR_KEPT]
     )
     assert payload["assembly_glb_path"].endswith("assembly.glb")
     assert "assembly_step_path" not in payload
@@ -2979,14 +3086,12 @@ def test_run_code_writes_the_kind_asked_for_a_build_whose_order_it_confirms(tmp_
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "assembly.glb",
         "kit.json",
-        "model_p0.glb",
-        "model_p1.glb",
         "solid_0.brep",
         "solid_0.glb",
         "solid_1.brep",
         "solid_1.glb",
     ]
-    assert res.glb_path == str(tmp_path / "model_p0.glb")
+    assert res.glb_path is None
     assert res.assembly_glb_path == str(tmp_path / "assembly.glb")
     assert (res.step_path, res.stl_path, res.obj_path, res.assembly_step_path) == (None,) * 4
 
@@ -3003,9 +3108,9 @@ def test_a_kind_asked_for_is_written_as_a_run_asked_for_nothing_writes_it(tmp_pa
     assert run_code(_CAR, export_dir=str(every)).ok
     assert run_code(_CAR, export_dir=str(some), kinds=["glb", "step"]).ok
 
-    for name in ("model_p0.glb", "model_p3.glb", "assembly.glb"):
+    for name in ("solid_0.glb", "solid_3.glb", "assembly.glb"):
         assert (some / name).read_bytes() == (every / name).read_bytes(), name
-    for name in ("model_p0.step", "assembly.step"):
+    for name in ("solid_0.step", "assembly.step"):
         assert _less_its_time(some / name) == _less_its_time(every / name), name
 
 
@@ -3116,13 +3221,19 @@ _KEYS = (
 def test_a_part_s_mesh_files_are_the_same_whatever_else_the_run_writes(tmp_path, capsys):
     every = tmp_path / "every"
     assert _run_into(every, tmp_path, capsys, _KEYS, None, measure=False)["ok"]
+    # Asked for no glb, a build writes a file of each part: the same whatever else.
+    world = tmp_path / "world"
+    assert _run_into(world, tmp_path, capsys, _KEYS, '["stl", "obj"]', measure=False)["ok"]
 
-    for kind in ("glb", "stl", "obj"):
+    for kind in ("stl", "obj"):
         alone = tmp_path / kind
         assert _run_into(alone, tmp_path, capsys, _KEYS, f'["{kind}"]', measure=False)["ok"]
         for name in (f"model_p0.{kind}", f"model_p1.{kind}"):
-            assert (alone / name).read_bytes() == (every / name).read_bytes(), name
-    assert (tmp_path / "glb" / "assembly.glb").read_bytes() == (every / "assembly.glb").read_bytes()
+            assert (alone / name).read_bytes() == (world / name).read_bytes(), name
+    glb = tmp_path / "glb"
+    assert _run_into(glb, tmp_path, capsys, _KEYS, '["glb"]', measure=False)["ok"]
+    for name in ("solid_0.glb", "assembly.glb"):
+        assert (glb / name).read_bytes() == (every / name).read_bytes(), name
 
 
 def test_a_kind_added_to_the_registry_is_handed_parts_with_no_mesh_on_them(
@@ -3143,7 +3254,9 @@ def test_a_kind_added_to_the_registry_is_handed_parts_with_no_mesh_on_them(
 
     monkeypatch.setattr(exporters, "EXPORTERS", {**exporters.EXPORTERS, "probe": probe})
 
-    payload = _run_into(tmp_path / "out", tmp_path, capsys, _rack_of(2), None, measure=False)
+    # Asked for no glb, so its parts are written a file apiece, a meshed kind first.
+    asked = '["stl", "obj", "probe"]'
+    payload = _run_into(tmp_path / "out", tmp_path, capsys, _rack_of(2), asked, measure=False)
 
     assert payload["ok"] is True, payload.get("error")
     assert handed == [{None}] * 3
@@ -3169,7 +3282,9 @@ def test_a_part_s_step_is_written_from_the_part_as_the_tree_baked_it(tmp_path, c
     monkeypatch.setattr(assembly_tree, "build_tree", kept)
     monkeypatch.setattr(exporters, "EXPORTERS", {**exporters.EXPORTERS, "step": recorded})
 
-    payload = _run_into(tmp_path / "out", tmp_path, capsys, _KEYS, None, measure=False)
+    # Asked for no glb, so each part's STEP is written beside its meshes.
+    asked = '["step", "stl"]'
+    payload = _run_into(tmp_path / "out", tmp_path, capsys, _KEYS, asked, measure=False)
 
     assert payload["ok"] is True, payload.get("error")
     (tree,) = trees

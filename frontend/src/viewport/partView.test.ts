@@ -30,6 +30,15 @@ function view(hidden: number[], lit: number[] = [], selected: number | null = nu
 }
 
 describe("showPart", () => {
+  it("draws only the parts a chapter being played shows", () => {
+    const a = part();
+    const b = part();
+    showPart(a.group, 0, { ...view([]), chapterParts: [1] }, BLUE);
+    showPart(b.group, 1, { ...view([]), chapterParts: [1] }, BLUE);
+    expect(a.group.visible).toBe(false);
+    expect(b.group.visible).toBe(true);
+  });
+
   it("hides a part the list hid and shows the rest", () => {
     const a = part();
     const b = part();
@@ -94,6 +103,23 @@ describe("followPartView", () => {
     stop();
     viewportStore.setPartsHidden([1], false);
     expect(b.group.visible).toBe(false);
+  });
+
+  it("draws only a chapter's parts as soon as the chapter is chosen, and all once it ends", () => {
+    const a = part();
+    const b = part();
+    const groups = new Map<number, THREE.Object3D>([
+      [0, a.group],
+      [1, b.group],
+    ]);
+    const stop = followPartView(groups, () => BLUE);
+
+    viewportStore.setChapterParts([1]);
+    expect([a.group.visible, b.group.visible]).toEqual([false, true]);
+    viewportStore.setChapterParts(null);
+    expect([a.group.visible, b.group.visible]).toEqual([true, true]);
+
+    stop();
   });
 
   it("lights a part as soon as it is selected", () => {
