@@ -294,10 +294,13 @@ def test_a_root_that_does_not_exist_is_a_failure_not_a_clean_tree(tmp_path):
 
 
 def test_a_directory_the_walk_cannot_read_is_a_failure_not_skipped(tmp_path, monkeypatch):
+    # A readable file first, so the tree is not failed for holding nothing.
+    (tmp_path / "ok.txt").write_text("hello\n")
+
     def unreadable(root, onerror=None, **_):
+        yield str(root), [], ["ok.txt"]
         if onerror is not None:
             onerror(PermissionError(13, "Permission denied", str(root)))
-        return iter(())
 
     monkeypatch.setattr(leak_guard.os, "walk", unreadable)
 
@@ -308,23 +311,37 @@ _A_SECRET = "AKIA" + "A" * 16
 
 
 def test_a_secret_in_a_file_that_is_not_utf8_is_found(tmp_path):
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
     (tmp_path / "notes.txt").write_bytes(b"\xff key " + _A_SECRET.encode() + b"\n")
 
     assert leak_guard.run(tmp_path) is False
 
 
 def test_a_file_that_cannot_be_read_fails_the_scan(tmp_path, monkeypatch):
-    (tmp_path / "ok.txt").write_text("hello\n")
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
+    (tmp_path / "locked.txt").write_text("hello\n")
     real = Path.read_text
 
     def unreadable(self, *args, **kwargs):
-        if self.name == "ok.txt":
+        if self.name == "locked.txt":
             raise PermissionError(13, "Permission denied", str(self))
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(leak_guard.Path, "read_text", unreadable)
 
     assert leak_guard.run(tmp_path) is False
+
+
+def test_a_link_to_a_file_is_read_through(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "held.txt").write_text(_A_SECRET + "\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "ok.txt").write_text("hello\n")
+    (tree / "notes.txt").symlink_to(outside / "held.txt")
+
+    assert leak_guard.run(tree) is False
 
 
 def test_a_dangling_link_is_passed_over(tmp_path):
@@ -336,6 +353,7 @@ def test_a_dangling_link_is_passed_over(tmp_path):
 
 def test_a_tracked_file_under_a_skipped_name_deeper_in_is_scanned(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
     (tmp_path / "docs" / "build").mkdir(parents=True)
     (tmp_path / "docs" / "build" / "c.txt").write_text(_A_SECRET + "\n")
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
