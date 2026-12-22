@@ -18,6 +18,8 @@ from cadless.catalog.importer import imported_domain_dir
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house
 from cadless.config import settings
+from cadless.identity import LOCAL
+from cadless.scoped_store import ScopedStore
 from cadless.store import Store
 from tests.cls_fixtures import packed, rebuild_without_a_worker
 from tests.depot_origin import DEPOT_CATALOG_ID, DEPOT_DIGEST, DEPOT_SENTENCE
@@ -941,7 +943,9 @@ def test_a_cancelled_removal_keeps_the_gate_until_its_worker_is_done(with_receiv
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(import_gate=asyncio.Lock()))
         )
-        removing = asyncio.create_task(catalog_router.remove_catalog_item("recv-1", request, store))
+        removing = asyncio.create_task(
+            catalog_router.remove_catalog_item("recv-1", request, ScopedStore(store, LOCAL))
+        )
         await asyncio.to_thread(reached.wait, 20)
         removing.cancel()
         # Give the cancellation every chance to land before asking.

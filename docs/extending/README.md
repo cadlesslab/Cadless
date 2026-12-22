@@ -336,10 +336,11 @@ already here (never a default). It takes both package formats:
 
 Either way the item is a shared, read-only catalog item, as every placed
 package is; a person edits a copy. Its `source.json` records who placed it
-(`installed_by`, a key of this engine's own), and only they may replace it: an
-`overwrite` of an item someone else placed is refused without saying whose it
-is, and an item placed before installers were recorded is replaced only by
-this machine's own user, which no resolver can answer as. A call holds a place
+(`installed_by`, a key of this engine's own), and only they may replace or
+remove it: an `overwrite`, or a `DELETE /catalog/{id}`, of an item someone else
+placed is refused (403) without saying whose it is, and an item placed before
+installers were recorded is replaced or removed only by this machine's own
+user, which no resolver can answer as. A call holds a place
 among the packages arriving and waits for its turn at the import gate no
 longer than the route's jobs do, nor past the app's shutdown. A refusal is an
 `HTTPException` with the status the route would answer:
@@ -350,6 +351,7 @@ longer than the route's jobs do, nor past the app's shutdown. A refusal is an
 | 403 | an `overwrite` of a bundled item or of one another caller placed; nothing removed |
 | 409 | an id already here, without `overwrite` |
 | 413 | past a size cap or the caller's quota |
+| 429 | the caller already holds a place among the packages arriving (one each, but for this machine's own user); send it again after `Retry-After` |
 | 500 | this machine could not write its catalog or store; not the package's fault |
 | 503 | busy, nothing written: no place among the packages arriving, no turn at the gate in time, the build worker busy, or the app shutting down; send it again after `Retry-After` |
 
@@ -468,7 +470,8 @@ The last one needs a decision from you if you host untrusted callers.
 because that is what a catalogue item belongs to. This engine has no notion of
 privilege and will not invent one, so it cannot tell a caller who may curate
 from one who may not — **gate or replace those two routes**, and any curating
-route your own build adds, which this seam lets you do without editing this
+route your own build adds (a received item is replaced or removed only by
+whoever placed it, but anyone may import), which this seam lets you do without editing this
 tree. An import answers with a job, and `GET /packages/import/{job_id}` reads it
 only for the principal your resolver named when it was started, so that read
 needs no gate of its own for access. It is still a route the engine serves: a

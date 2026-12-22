@@ -99,6 +99,7 @@ from cadless.catalog.thumbnail import (
 )
 from cadless.config import Settings, settings
 from cadless.held_files import create, held_dir, write_new
+from cadless.identity import LOCAL
 from cadless.item_key import ItemKeyError, typed_params
 from cadless.plain_file import open_plain
 from cadless.server_paths import told_logged
@@ -165,6 +166,20 @@ def installer_of(item_dir: Path) -> str | None:
     source = read_source_json(item_dir)
     installer = source.get(INSTALLED_BY) if source is not None else None
     return installer if isinstance(installer, str) and installer else None
+
+
+def may_change(caller: str, item_dir: Path) -> bool:
+    """Whether the principal keyed ``caller`` may replace or remove the received
+    item in ``item_dir``: only whoever placed it may.
+
+    An item that names nobody was placed before installers were recorded, and
+    is changed only by this machine's own user. A build's resolver can never
+    answer with that principal (:func:`cadless.identity.check_principal`), so
+    on a build serving several people nobody changes such an item, while the
+    single user of an unhosted build, who placed it, still can.
+    """
+    installer = installer_of(item_dir)
+    return installer == caller if installer is not None else caller == LOCAL.key
 
 
 def _dir_name(item_id: str) -> str:

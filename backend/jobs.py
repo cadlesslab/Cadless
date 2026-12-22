@@ -164,6 +164,11 @@ class Jobs:
         return view
 
     @property
+    def deadline_secs(self) -> float:
+        """How long after its start each job is told to give up waiting."""
+        return self._deadline_secs
+
+    @property
     def closing(self) -> asyncio.Event:
         """The closing signal each job is handed, for work of the same kind run
         outside a job to give up its waiting at the same moment."""

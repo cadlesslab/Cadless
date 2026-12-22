@@ -20,8 +20,8 @@ import json
 import logging
 import re
 import tempfile
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Respons
 
 from backend.catalog_state import ledger_for
 from backend.deps import get_principal, get_store
+from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog.importer import (
@@ -50,8 +51,8 @@ from cadless.catalog.importer import (
     discard_staged,
     fill_thin,
     import_closure,
-    installer_of,
     keep_unrestored,
+    may_change,
     occupants_of,
     place_staged,
     put_back,
@@ -217,7 +218,7 @@ async def import_catalog(
     owner = store.principal.key
     if not jobs.has_room(owner):
         raise _too_many_jobs()
-    admissions = await _admission(request)
+    admissions = await _admission(request, owner)
     # The place is the job's once it starts, and given back when it settles:
     # a pending import holds its package in memory, so the admission limit is
     # what bounds those, as it bounded the imports a request used to wait on.
@@ -581,7 +582,7 @@ async def place_package(
     """
     try:
         _check_recorded(recorded)
-        admissions = await _admission(request)
+        admissions = await _admission(request, store.principal.key)
     except BaseException:
         if closing:
             payload.close()  # type: ignore[union-attr]
@@ -717,77 +718,16 @@ async def _place_read(
     return await to_completion(guarded())
 
 
-@asynccontextmanager
-async def _turn(
+def _turn(
     gate: asyncio.Lock,
     deadline: float | None,
     closing: asyncio.Event | None,
     *,
     what: str = "import",
-) -> AsyncIterator[None]:
-    """Hold ``gate``, waiting for it no later than ``deadline`` and only until
-    ``closing`` is set, where either is given.
-
-    A wait cut short refuses the import as busy: nothing was written, and the
-    gate being held this long, or the app shutting down, is the machine's
-    state, not the package's fault. ``closing`` is read again once the gate is
-    held, since the gate may have come free in the same moment it was set.
-    """
-    try:
-        async with asyncio.timeout_at(deadline):
-            taken = await _acquired(gate, closing)
-    except TimeoutError:
-        raise _not_started(
-            f"This {what} waited too long for its turn and was not started."
-        ) from None
-    if not taken:
-        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
-    if closing is not None and closing.is_set():
-        gate.release()
-        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
-    try:
-        yield
-    finally:
-        gate.release()
-
-
-async def _acquired(gate: asyncio.Lock, closing: asyncio.Event | None) -> bool:
-    """Take ``gate``, or give up waiting for it once ``closing`` is set; say which.
-
-    An acquire still waiting when this gives up is cancelled, and an
-    `asyncio.Lock` given a cancelled waiter's turn passes it on, so nothing is
-    left holding the gate.
-    """
-    if closing is None:
-        await gate.acquire()
-        return True
-    acquiring = asyncio.ensure_future(gate.acquire())
-    stopping = asyncio.ensure_future(closing.wait())
-    try:
-        await asyncio.wait({acquiring, stopping}, return_when=asyncio.FIRST_COMPLETED)
-    except BaseException:
-        # Cut short from outside — the deadline — perhaps just as the gate was
-        # handed over: then it is held here, and given back.
-        stopping.cancel()
-        if acquiring.done() and not acquiring.cancelled():
-            gate.release()
-        else:
-            acquiring.cancel()
-        raise
-    stopping.cancel()
-    if acquiring.done():
-        return True
-    acquiring.cancel()
-    return False
-
-
-def _not_started(why: str) -> HTTPException:
-    """The busy answer for an import that never got its turn."""
-    return HTTPException(
-        status_code=503,
-        detail=f"{why} Nothing was written; send it again.",
-        headers=_retry_after(),
-    )
+) -> AbstractAsyncContextManager[None]:
+    """:func:`backend.gate.turn`, refusing as busy with this route's
+    ``Retry-After``."""
+    return turn(gate, deadline, closing, what=what, headers=_retry_after())
 
 
 async def _write_in(
@@ -998,12 +938,10 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
     # their code in place of what another installed. Who installed it is never
     # said, so a refusal cannot be used to learn whose an item is.
     caller = store.principal.key
-    received = [seen for seen in in_the_way if seen.where is not None]
-    installers = [await asyncio.to_thread(installer_of, seen.where) for seen in received]
     others = [
         seen
-        for seen, installer in zip(received, installers, strict=True)
-        if not _may_replace(caller, installer)
+        for seen in in_the_way
+        if seen.where is not None and not await asyncio.to_thread(may_change, caller, seen.where)
     ]
     if others:
         named = ", ".join(repr(seen.occupant) for seen in others)
@@ -1015,18 +953,6 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
             ),
         )
     return in_the_way
-
-
-def _may_replace(caller: str, installer: str | None) -> bool:
-    """Whether ``caller`` may replace a received item ``installer`` placed.
-
-    An item that names nobody was placed before installers were recorded, and
-    is replaced only by this machine's own user. A build's resolver can never
-    answer with that principal (:func:`cadless.identity.check_principal`), so
-    on a build serving several people nobody replaces such an item, while the
-    single user of an unhosted build, who placed it, still can.
-    """
-    return installer == caller if installer is not None else caller == LOCAL.key
 
 
 async def _set_aside(in_the_way: list[Occupation]) -> list[tuple[Path, Path]]:
@@ -1137,11 +1063,12 @@ def _require_package_type(header: str) -> None:
         )
 
 
-async def _admission(request: Request) -> asyncio.BoundedSemaphore:
+async def _admission(request: Request, owner: str) -> _Place:
     """A place at receiving a package, or a refusal to take this one now.
 
-    Returns the semaphore the place was taken from; whoever ends up holding the
-    place releases it there, once.
+    Returns the place; whoever ends up holding it releases it, once. A caller
+    holds at most one place at a time, across this route and `place_package`
+    (a 429 for a second), unless it is this machine's own user.
 
     Taken before the read rather than after it, which is the whole point. A
     limit reached once the body is here has already let the memory be spent —
@@ -1172,6 +1099,16 @@ async def _admission(request: Request) -> asyncio.BoundedSemaphore:
         # more place than the limit says.
         admissions = asyncio.BoundedSemaphore(MAX_CONCURRENT_IMPORTS)
         request.app.state.import_admissions = admissions
+    # One place a caller, so one signed-in caller sending package after package
+    # cannot hold every place there is. Not this machine's own user, who is the
+    # only caller of a build that hosts nobody else and has nobody to crowd out.
+    holders = getattr(request.app.state, "import_place_holders", None)
+    if holders is None:
+        holders = set()
+        request.app.state.import_place_holders = holders
+    counted = owner != LOCAL.key
+    if counted and owner in holders:
+        raise _holding_one()
 
     if not admissions.locked():
         # Taken without waiting, and asked for separately because `wait_for` is
@@ -1189,7 +1126,43 @@ async def _admission(request: Request) -> asyncio.BoundedSemaphore:
                 headers=_retry_after(),
             ) from None
 
-    return admissions
+    # Asked after the wait too: another package of the same caller's may have
+    # taken its place while this one waited.
+    if owner in holders:
+        admissions.release()
+        raise _holding_one()
+    if counted:
+        holders.add(owner)
+    return _Place(admissions, holders, owner if counted else None)
+
+
+class _Place:
+    """A place among the packages arriving, held by one caller until released."""
+
+    def __init__(
+        self, admissions: asyncio.BoundedSemaphore, holders: set[str], owner: str | None
+    ) -> None:
+        self._admissions = admissions
+        self._holders = holders
+        self._owner = owner
+
+    def release(self) -> None:
+        """Give the place back, once."""
+        self._admissions.release()
+        if self._owner is not None:
+            self._holders.discard(self._owner)
+
+
+def _holding_one() -> HTTPException:
+    """The answer to a caller asking for a second place while holding one."""
+    return HTTPException(
+        status_code=429,
+        detail=(
+            "You are already sending a package to this machine; send this one once "
+            "that one has finished."
+        ),
+        headers=_retry_after(),
+    )
 
 
 def _retry_after() -> dict[str, str]:

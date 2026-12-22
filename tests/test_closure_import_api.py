@@ -866,3 +866,110 @@ def test_place_package_refuses_a_recorded_it_cannot_keep(store, rebuilt, tmp_pat
         assert refused.value.status_code == 400, refused.value.detail
     assert rebuilt.codes == []
     assert not list(imported_catalog_root().glob("*/l-bracket"))
+
+
+# --- Removing a received item: only its installer may ------------------------
+
+
+def _forget_installer(item_id: str) -> None:
+    """Make the item read as one placed before installers were recorded."""
+    source_path = importer.imported_item_dir(item_id) / "source.json"
+    source = json.loads(source_path.read_text())
+    del source["installed_by"]
+    source_path.write_text(json.dumps(source))
+
+
+def test_a_received_item_is_removed_only_by_the_caller_who_installed_it(client, two_callers):
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200  # placed by alice
+
+    refused = client.delete("/catalog/fixture-plate", headers=as_user("bob"))
+
+    assert refused.status_code == 403, refused.text
+    assert "alice" not in refused.json()["detail"]
+    assert "Nothing was removed" in refused.json()["detail"]
+    assert importer.imported_item_dir("fixture-plate") is not None
+    assert "fixture-plate" in client.portal.call(client.app.state.store.catalog_item_ids).values()
+    removed = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
+    assert removed.status_code == 204, removed.text
+    assert importer.imported_item_dir("fixture-plate") is None
+
+
+def test_an_item_recording_no_installer_is_not_removed_by_a_named_caller(client, two_callers):
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200
+    _forget_installer("fixture-plate")
+
+    refused = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
+
+    assert refused.status_code == 403, refused.text
+    assert importer.imported_item_dir("fixture-plate") is not None
+
+
+def test_an_item_recording_no_installer_is_removed_by_this_machines_own_user(client):
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200
+    _forget_installer("fixture-plate")
+
+    removed = client.delete("/catalog/fixture-plate")
+
+    assert removed.status_code == 204, removed.text
+    assert importer.imported_item_dir("fixture-plate") is None
+
+
+def test_a_removal_gives_up_its_wait_for_the_gate_at_its_deadline(client, monkeypatch):
+    monkeypatch.setattr(packages_router, "IMPORT_TURN_SECS", 0.3)
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200
+    gate = client.app.state.import_gate
+    client.portal.call(gate.acquire)
+    try:
+        refused = client.delete("/catalog/fixture-plate")
+    finally:
+        client.portal.call(gate.release)
+
+    assert refused.status_code == 503, refused.text
+    assert "Retry-After" in refused.headers
+    assert "Nothing was" in refused.json()["detail"]
+    assert importer.imported_item_dir("fixture-plate") is not None
+
+
+def test_one_caller_holds_at_most_one_place_among_the_packages_arriving(
+    store, rebuilt, monkeypatch
+):
+    payload, _ = fixture_plate()
+    request, alice = _placing(store, "alice")
+    bob = ScopedStore(store, Principal("bob", "Bob"))
+    monkeypatch.setattr(packages_router, "IMPORT_TURN_SECS", 1.0)
+
+    async def go():
+        gate = request.app.state.import_gate
+        await gate.acquire()
+        try:
+            first = asyncio.ensure_future(
+                packages_router.place_package(
+                    request, alice, payload, origin="o", expected_digest=None
+                )
+            )
+            await asyncio.sleep(0.3)
+            answers = []
+            for who in (alice, bob):
+                try:
+                    await packages_router.place_package(
+                        request, who, payload, origin="o", expected_digest=None
+                    )
+                except HTTPException as exc:
+                    answers.append(exc)
+            first_answer = await asyncio.gather(first, return_exceptions=True)
+            return answers, first_answer[0]
+        finally:
+            gate.release()
+
+    (second, others), first = asyncio.run(go())
+
+    assert second.status_code == 429, second.detail
+    assert "Retry-After" in second.headers
+    # Another caller is not held to alice's place: bob waited for the gate.
+    assert others.status_code == 503, others.detail
+    assert first.status_code == 503
+    assert request.app.state.import_admissions._value == packages_router.MAX_CONCURRENT_IMPORTS
