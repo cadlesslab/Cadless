@@ -355,7 +355,7 @@ longer than the route's jobs do, nor past the app's shutdown. A refusal is an
 | 500 | this machine could not write its catalog or store; not the package's fault |
 | 503 | busy, nothing written: no place among the packages arriving, no turn at the gate in time, the build worker busy, or the app shutting down; send it again after `Retry-After` |
 
-Releases up to 3.1.0 refuse format 2 here.
+Releases up to 3.2.0 refuse format 2 here.
 
 **Where a thin package's items come from.** A format-2 package may name items
 by key and carry none of their files. The importer fills each from the
