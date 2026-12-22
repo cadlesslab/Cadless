@@ -53,8 +53,9 @@ _NAME = r"""[^\s'",)\]]"""
 #: reaches another slash before any space: ``My Data/x``, ``x (copy)/f`` and
 #: ``Notes (draft/f``, a bracket left open, alike. One word is not taken: a
 #: bracket holding a slash and then a space before it closes with no other
-#: slash, as an error read after a path is, ``(Input/output error)``.
-_AN_ASIDE = r"""[^\s'"/)\]]*/[^\s'"/)\]]*[ \xa0][^'"/()\[\]\n]*[)\]]"""
+#: slash, and not followed by one, as an error read after a path is,
+#: ``(Input/output error)``; a directory's ``(old/new versions)/`` is.
+_AN_ASIDE = r"""[^\s'"/)\]]*/[^\s'"/)\]]*[ \xa0][^'"/()\[\]\n]*[)\]](?!/)"""
 _UNQUOTED = (
     r"/(?=/*[\w.~$@#-])" + _NAME + r"++"
     r"""(?:(?<!:)(?:[,)\]]+[ \xa0]*|[ \xa0]+)"""
