@@ -185,6 +185,20 @@ def test_a_file_opened_to_append_is_not_opened_through_a_link(tmp_path):
     assert not (tmp_path / "elsewhere").exists()
 
 
+@pytest.mark.parametrize("readers", [0, 1], ids=["no reader", "a reader"])
+def test_a_pipe_at_the_name_is_refused_rather_than_waited_on_or_written(
+    tmp_path, not_waited_on, readers
+):
+    os.mkfifo(tmp_path / "name")
+    reader = os.open(tmp_path / "name", os.O_RDONLY | os.O_NONBLOCK) if readers else None
+    try:
+        with not_waited_on(), held_dir(tmp_path) as held, pytest.raises(OSError):
+            open_to_append(held, "name")
+    finally:
+        if reader is not None:
+            os.close(reader)
+
+
 def test_a_file_opened_to_append_keeps_what_it_holds(tmp_path):
     (tmp_path / "name").write_text("held")
 

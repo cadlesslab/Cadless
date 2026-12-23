@@ -49,9 +49,17 @@ from urllib.parse import quote, quote_plus
 #: Each branch opens only where a run of what it reads opens, so a text costs
 #: what its length does, however it was written.
 _NAME = r"""[^\s'",)\]]"""
+#: A path runs on past a space or a closing bracket where a word follows that
+#: reaches another slash before any space: ``My Data/x``, ``x (copy)/f`` and
+#: ``Notes (draft/f``, a bracket left open, alike. One word is not taken: a
+#: bracket holding a slash and then a space before it closes with no other
+#: slash, and not followed by one, as an error read after a path is,
+#: ``(Input/output error)``; a directory's ``(old/new versions)/`` is.
+_AN_ASIDE = r"""[^\s'"/)\]]*/[^\s'"/)\]]*[ \xa0][^'"/()\[\]\n]*[)\]](?!/)"""
 _UNQUOTED = (
     r"/(?=/*[\w.~$@#-])" + _NAME + r"++"
-    r"""(?:(?<!:)(?:[,)\]]+[ \xa0]*|[ \xa0]+)[\w(\[][^\s'"/]*/""" + _NAME + r"*+)*+"
+    r"""(?:(?<!:)(?:[,)\]]+[ \xa0]*|[ \xa0]+)"""
+    r"""(?:\w|[(\[](?!""" + _AN_ASIDE + r"""))[^\s'"/]*/""" + _NAME + r"*+)*+"
 )
 _ENCODED = (
     r"(?:(?<![\w%])|(?<=%[0-9A-Fa-f]{2})(?<!%3[Aa])(?<!%2[Ff]))"

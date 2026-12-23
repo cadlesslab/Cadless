@@ -20,7 +20,16 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 
 from cadless.api_subset import RESULT_VARIABLE
-from cadless.closure import HERE, ClosureRefused, Leaf, Members, Placement, Stored, check_name
+from cadless.closure import (
+    HERE,
+    ClosureRefused,
+    Leaf,
+    Members,
+    PartOf,
+    Placement,
+    Stored,
+    check_name,
+)
 from cadless.item_key import ItemKeyError, canonical_pose
 from cadless.members import members_document
 
@@ -66,6 +75,10 @@ class LeafNode:
 
     ``part`` marks one solid of a recipe that builds several: such a leaf is
     held by its key alone, since its recipe builds the whole and not it.
+    ``part_at`` is, for such a leaf, where the build of the whole first places
+    it: its place among the build's solids and that place's location, as
+    :class:`~cadless.closure.PartOf` reads them; ``None`` where the store kept
+    no record of it, as for parts stored before it was kept.
     ``recipe`` is ``None`` for a node that has none to be built from.
     ``types`` ``None`` types each param as the recipe's literal writes it.
     """
@@ -75,6 +88,7 @@ class LeafNode:
     params: Mapping[str, object] = field(default_factory=dict)
     types: Mapping[str, str] | None = None
     part: int | None = None
+    part_at: tuple[int, tuple[float, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -658,6 +672,9 @@ class Closure:
     items: dict[str, Leaf | Members | Stored]
     root: str
     paths: dict[str, str]
+    #: What builds each :class:`Stored` label, where the tree records it: for a
+    #: script to write, never for a build, which reads the part by its key.
+    parts: dict[str, PartOf] = field(default_factory=dict)
 
     def told(self, said: str) -> str:
         """``said``, with each label it quotes told as its node's path."""
@@ -678,6 +695,7 @@ def to_closure(root: Node) -> Closure:
     """
     items: dict[str, Leaf | Members | Stored] = {}
     paths: dict[str, str] = {}
+    parts: dict[str, PartOf] = {}
 
     def label_of(node: Node, label: str, path: str) -> str:
         paths[label] = path
@@ -692,6 +710,11 @@ def to_closure(root: Node) -> Closure:
             items[label] = Members(tuple(placements))
         elif node.part is not None and node.key is not None:
             items[label] = Stored(node.key)
+            if node.recipe is not None and node.part_at is not None:
+                place, location = node.part_at
+                parts[label] = PartOf(
+                    node.recipe, dict(node.params), node.types, place, tuple(location)
+                )
         elif node.recipe is not None:
             items[label] = Leaf(node.recipe, dict(node.params), node.types)
         else:
@@ -699,7 +722,7 @@ def to_closure(root: Node) -> Closure:
         return label
 
     label_of(root, ROOT, "")
-    return Closure(items, ROOT, paths)
+    return Closure(items, ROOT, paths, parts)
 
 
 def _colour(color: tuple[float, ...] | None) -> tuple[float, float, float, float] | None:

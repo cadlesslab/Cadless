@@ -27,7 +27,7 @@ from tests.busy_child import busy_on_every_processor
 from tests.detached import DETACH, running
 from tests.measuring import measures
 
-pytestmark = pytest.mark.build123d
+pytestmark = [pytest.mark.build123d, pytest.mark.usefixtures("a_generous_build_clock")]
 
 
 def test_executes_valid_code_and_reports_geometry():

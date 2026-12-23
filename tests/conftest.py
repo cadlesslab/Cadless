@@ -10,7 +10,10 @@ The origin's constants and its reader stay in `tests/depot_origin.py`, which
 several modules import directly for the values they assert against.
 
 Every test also gets a data directory of its own, so nothing a test starts
-works on a directory a local run of the API uses.
+works on a directory a local run of the API uses; and a test serving the app on
+a live server can start it with no catalog to load. A test that builds, and
+does not time the build itself, can give it a clock a busy machine cannot run
+out.
 
 And a guard for a test of something that must not wait: a pipe with no writer
 is waited on for ever where it is opened to read it, so a reader that waits on
@@ -50,6 +53,38 @@ def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
     uses too, a test would remove that run's solids.
     """
     monkeypatch.setattr(settings, "data_dir", tmp_path_factory.mktemp("data"))
+
+
+@pytest.fixture
+def no_bundled_catalog(monkeypatch, tmp_path_factory):
+    """Start an app with no catalog to load, for a test of something else that serves it.
+
+    An app loads the bundled catalog into a fresh database at start, row by row,
+    which takes long enough on a busy machine that a test waiting for its server
+    to start would read it as a hang.
+    """
+    monkeypatch.setattr(settings, "catalog_root", tmp_path_factory.mktemp("no-catalog"))
+
+
+@pytest.fixture
+def a_generous_build_clock(monkeypatch):
+    """Give every build the test does not time itself two minutes rather than the
+    production clock: room for a slow machine, and a hung build still fails the
+    test within them.
+
+    An ordinary build of a test's model takes a few seconds alone, but can take
+    the whole production clock under the suite's parallel shards on a busy
+    machine, where it was refused for time though nothing about it was slow. A
+    test of the clock sets its own, which this leaves as it is: set here on the
+    settings and in the environment a fresh ``Settings()`` reads, never over a
+    value a test passes.
+    """
+    for name in ("exec_timeout_secs", "assembly_exec_timeout_secs"):
+        monkeypatch.setattr(settings, name, _GENEROUS_CLOCK_SECS)
+        monkeypatch.setenv(f"CADLESS_{name.upper()}", str(_GENEROUS_CLOCK_SECS))
+
+
+_GENEROUS_CLOCK_SECS = 120.0
 
 
 @pytest.fixture

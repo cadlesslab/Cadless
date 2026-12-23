@@ -15,6 +15,8 @@ from cadless.pipeline import Pipeline, generate_cad
 from cadless.printer_profile import AssemblySpec, BuildVolume
 from cadless.vlm_critique import Critique
 
+pytestmark = pytest.mark.usefixtures("a_generous_build_clock")
+
 GOOD = "from build123d import *\nresult = Box(10, 10, 10)\n"
 GOOD_PARAMS = (
     "from build123d import *\n"

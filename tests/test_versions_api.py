@@ -289,3 +289,33 @@ def test_rerun_executes_stored_code_and_creates_artifacts(client, store):
     assert data["ok"] is True, data["error"]
     kinds = {a["kind"] for a in data["version"]["artifacts"]}
     assert kinds == {"step", "glb", "stl", "obj"}
+
+
+# ---- the scale a version kept in solids was served at --------------------------
+
+_TWO_PARTS = (
+    "from build123d import *\n"
+    "result = Compound(children=[Box(4, 2, 1), Pos(10, 0, 0) * Cylinder(1, 3)])\n"
+)
+
+
+def test_a_version_serving_only_its_solids_is_measured_by_them_against_a_rebuild(tmp_path):
+    """A copy of a build kept in solids serves each distinct solid at its own origin and
+    no model-frame mesh, and may file no size: its solids alone tell its scale."""
+    from backend.routers.versions import _served_scale
+    from cadless.exporters import solid_files
+    from cadless.worker import run_code
+
+    served_dir, rebuilt_dir = tmp_path / "served", tmp_path / "rebuilt"
+    served_dir.mkdir()
+    rebuilt_dir.mkdir()
+    assert run_code(_TWO_PARTS, export_dir=str(served_dir), export_scale=1000.0).ok
+    assert run_code(_TWO_PARTS, export_dir=str(rebuilt_dir), export_scale=1.0).ok
+    served = [
+        SimpleNamespace(kind="solid_glb", path=str(path))
+        for path in solid_files(served_dir, "solid_glb")
+    ]
+    assert served
+    rebuilt = {"solid_glb": solid_files(rebuilt_dir, "solid_glb")}
+
+    assert _served_scale(served, rebuilt, 1.0, None) == 1000.0

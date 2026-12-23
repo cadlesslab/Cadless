@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -112,6 +113,8 @@ SKIP_DIRS = {
     "__pycache__",
     ".venv",
     ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
     "dist",
     "build",
     ".next",
@@ -142,24 +145,67 @@ BINARY_SUFFIXES = frozenset(
         ".ttf",
         ".ktx2",
         ".pdf",
+        ".gif",
     }
 )
 
 
+def _tracked_dirs(root: Path) -> set[Path] | None:
+    """Every directory under ``root`` that holds a file git tracks, or ``None``
+    where ``root`` is not a git checkout git can read."""
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    dirs: set[Path] = set()
+    for name in listed.decode("utf-8", "surrogateescape").split("\0"):
+        dirs.update(Path(name).parents)
+    return dirs
+
+
 def iter_text_files(root: Path):
-    """Yield (path, text) for every scannable text file under root."""
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+    """Yield (path, text) for every scannable text file under root.
+
+    A root that is not a directory, a directory the walk cannot read, or a
+    file it cannot read raises: a tree not scanned is not a clean tree, where
+    ``os.walk`` alone would yield nothing for either and let it pass. Only a
+    link to nothing is passed over, having no text to read. A file that is not
+    UTF-8 is read with what it cannot decode replaced, as :func:`scan_text`
+    reads one, so a byte that is not text cannot hide what follows it.
+
+    A directory named in :data:`SKIP_DIRS` is passed over unless git tracks a
+    file in it: a tracked file is published wherever it sits, so a name that
+    marks a build's output or a tool's cache does not hide one. Outside a git
+    checkout, the names are passed over at the top of the tree only.
+    """
+    if not root.is_dir():
+        raise NotADirectoryError(f"{root} is not a directory to scan")
+    tracked = _tracked_dirs(root)
+
+    def unread(error: OSError) -> None:
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unread):
+        here = Path(dirpath).relative_to(root)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS
+            or (here / d in tracked if tracked is not None else here != Path("."))
+        ]
         for name in filenames:
             if name in SKIP_FILE_NAMES:
                 continue
             path = Path(dirpath) / name
             if path.suffix.lower() in BINARY_SUFFIXES:
                 continue
-            try:
-                yield path, path.read_text(encoding="utf8")
-            except (UnicodeDecodeError, OSError):
+            if path.is_symlink() and not path.exists():
                 continue
+            yield path, path.read_text(encoding="utf-8", errors="replace")
 
 
 #: The address inside a Developer Certificate of Origin trailer.
@@ -200,8 +246,13 @@ def scan_tree(root: Path) -> list[str]:
     """Return one finding line per pattern match found under root."""
     compiled = _compiled()
     findings: list[str] = []
+    scanned = 0
     for path, text in iter_text_files(root):
+        scanned += 1
         findings += _findings_in(text, str(path.relative_to(root)), compiled)
+    if not scanned:
+        # A tree with nothing to read was not shown clean, only not looked at.
+        raise ValueError(f"{root} holds no file to scan")
     return findings
 
 

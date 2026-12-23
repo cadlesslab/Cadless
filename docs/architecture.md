@@ -351,8 +351,9 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    The nodes router (`routers/nodes.py`, via `node_edits.py`) reads a version's
    tree by path (`nacelle[2]/fan`) and changes it as a closure at its scale:
    stored leaves read, a touched leaf built; `split` halves a leaf (`keep=`). A
-   lone leaf is its version's script, a members tree its flattened one (bar a
-   multi-solid recipe's part: the parent's, `from_tree`); steps are the
+   lone leaf is its version's script, a members tree its flattened one (a
+   multi-solid recipe's part taken from the whole by its recorded place; with
+   none recorded, or off scale 1, the parent's, `from_tree`); steps are the
    version's, keying nothing. Chat: `CADLESS_AGENT_NODE_TOOLS`.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
@@ -430,7 +431,8 @@ catalog content read-only.
   cm, m, in, ft) or as bare figures, read as millimetres; a size written in
   another language's unit words backs no side, which holds the build to less
   and never refuses it.
-- The API and the worker share only the staging volume
+- The API and the worker share only the staging volume, and in the compose
+  stack the socket volume the API reaches the worker through
   ([ADR-0011](./adr/0011-item-store-trust.md) rule 1). `run_code` gives each
   delegated build a staging directory of its own and takes its files out once
   (`cadless/staging.py`): without following a link, only the names a build

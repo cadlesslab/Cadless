@@ -115,6 +115,7 @@ def test_skips_git_internals_and_binaries(tmp_path):
     hidden.mkdir()
     (hidden / "config").write_text("VT3-" + "9999\n")
     (tmp_path / "mesh.glb").write_bytes(b"VT3-" + b"9999")
+    (tmp_path / "ok.txt").write_text("hello\n")  # a tree with nothing to read fails
     assert leak_guard.run(tmp_path) is True
 
 
@@ -122,6 +123,7 @@ def test_skips_git_pointer_file_in_a_linked_worktree(tmp_path):
     # In a linked worktree .git is a file holding an absolute gitdir path, not
     # a directory, so pruning by directory name alone never reaches it.
     (tmp_path / ".git").write_text("gitdir: /home/" + "ubuntu" + "/repo/.git/worktrees/wt\n")
+    (tmp_path / "ok.txt").write_text("hello\n")  # a tree with nothing to read fails
     assert leak_guard.run(tmp_path) is True
 
 
@@ -285,3 +287,93 @@ class TestTheTextACommitIsPublishedWith:
 
 def test_repository_tree_is_clean():
     assert leak_guard.run(_ROOT) is True
+
+
+def test_a_root_that_does_not_exist_is_a_failure_not_a_clean_tree(tmp_path):
+    assert leak_guard.run(tmp_path / "nowhere") is False
+
+
+def test_a_directory_the_walk_cannot_read_is_a_failure_not_skipped(tmp_path, monkeypatch):
+    # A readable file first, so the tree is not failed for holding nothing.
+    (tmp_path / "ok.txt").write_text("hello\n")
+
+    def unreadable(root, onerror=None, **_):
+        yield str(root), [], ["ok.txt"]
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(root)))
+
+    monkeypatch.setattr(leak_guard.os, "walk", unreadable)
+
+    assert leak_guard.run(tmp_path) is False
+
+
+_A_SECRET = "AKIA" + "A" * 16
+
+
+def test_a_secret_in_a_file_that_is_not_utf8_is_found(tmp_path):
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
+    (tmp_path / "notes.txt").write_bytes(b"\xff key " + _A_SECRET.encode() + b"\n")
+
+    assert leak_guard.run(tmp_path) is False
+
+
+def test_a_file_that_cannot_be_read_fails_the_scan(tmp_path, monkeypatch):
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
+    (tmp_path / "locked.txt").write_text("hello\n")
+    real = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self.name == "locked.txt":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(leak_guard.Path, "read_text", unreadable)
+
+    assert leak_guard.run(tmp_path) is False
+
+
+def test_a_link_to_a_file_is_read_through(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "held.txt").write_text(_A_SECRET + "\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "ok.txt").write_text("hello\n")
+    (tree / "notes.txt").symlink_to(outside / "held.txt")
+
+    assert leak_guard.run(tree) is False
+
+
+def test_a_dangling_link_is_passed_over(tmp_path):
+    (tmp_path / "ok.txt").write_text("hello\n")
+    (tmp_path / "gone").symlink_to(tmp_path / "nowhere")
+
+    assert leak_guard.run(tmp_path) is True
+
+
+def test_a_tracked_file_under_a_skipped_name_deeper_in_is_scanned(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "ok.txt").write_text("hello\n")  # not failed for holding nothing
+    (tmp_path / "docs" / "build").mkdir(parents=True)
+    (tmp_path / "docs" / "build" / "c.txt").write_text(_A_SECRET + "\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+
+    assert leak_guard.run(tmp_path) is False
+
+
+def test_an_untracked_build_output_is_still_passed_over(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "ok.txt").write_text("hello\n")
+    (tmp_path / "web" / "node_modules").mkdir(parents=True)
+    (tmp_path / "web" / "node_modules" / "x.js").write_text(_A_SECRET + "\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "ok.txt"], check=True)
+
+    assert leak_guard.run(tmp_path) is True
+
+
+def test_a_tree_with_nothing_to_scan_is_a_failure(tmp_path):
+    assert leak_guard.run(tmp_path) is False
+
+
+def test_the_repositorys_animations_are_read_as_binary():
+    assert ".gif" in leak_guard.BINARY_SUFFIXES

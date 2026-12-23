@@ -2106,11 +2106,16 @@ def test_a_put_kept_waiting_past_the_gate_s_wait_is_refused(store, solids, tmp_p
     assert len(measured) == 1
 
 
+#: Longer than any wait in the gate test takes when the gate works, and short
+#: enough that a gate that does not fails the test instead of hanging it.
+_LONGEST_WAIT_SECS = 60.0
+
+
 def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
     store, solids, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.2)
-    measuring = threading.Event()
+    measuring, release = threading.Event(), threading.Event()
     guard, at_once, seen = threading.Lock(), [0], []
 
     def slow(solid):
@@ -2118,7 +2123,14 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
             at_once[0] += 1
             seen.append(at_once[0])
         measuring.set()
-        time.sleep(0.6)
+        if not release.is_set():
+            # Held until the second put has given way: a minute on the slowest
+            # machine, and a gate that let the second put past fails rather than
+            # hangs, held here with nothing to release it.
+            release.wait(_LONGEST_WAIT_SECS)
+        else:
+            # Long enough for a put let past the gate beside it to be counted.
+            time.sleep(0.6)
         with guard:
             at_once[0] -= 1
         return _FACTS
@@ -2137,9 +2149,12 @@ def test_a_put_refused_at_the_gate_leaves_it_passing_one_at_a_time(
         await asyncio.to_thread(measuring.wait, 5)
         with pytest.raises(SolidRefused, match="busy"):
             await put(2)
+        release.set()
         await first
-        # Waiting no longer than the gate is held, so neither gives way.
-        monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 5.0)
+        # Waiting a minute, far past how long the gate is held on any machine,
+        # so neither gives way; a permit the refused put kept fails them both
+        # in that minute rather than hanging.
+        monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", _LONGEST_WAIT_SECS)
         await asyncio.gather(put(3), put(4))
 
     asyncio.run(go())

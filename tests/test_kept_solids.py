@@ -738,3 +738,13 @@ def test_solids_whose_files_together_pass_the_bytes_a_derive_reads_are_refused_u
     assert read == []
     monkeypatch.setattr(exporters, "DERIVE_MOST_BYTES", listed)
     assert exporters.derive("stl", None, solids, parts, str(tmp_path), most_triangles=_MOST)
+
+
+def test_a_part_placed_by_a_number_past_a_float_is_read_as_no_placement():
+    """Read as a version not kept in solids, as the store reads such a part,
+    rather than raised out of every reader of the version's parts."""
+    from cadless.artifact_kinds import placements
+
+    parts = [{"solid": 0, "location": [10**400] + [0.0] * 11}]
+
+    assert placements(parts) is None

@@ -200,3 +200,48 @@ def test_a_part_with_a_blank_label_is_named_by_the_model():
 
     assert len(provider.calls) == 1
     assert guide.parts == ["axle_f", "left wheel"]
+
+
+class _Recording(FakeChatProvider):
+    """A scripted provider that keeps the params each turn was asked with."""
+
+    def __init__(self, script):
+        super().__init__(script=script)
+        self.asked: list = []
+
+    def stream_turn(self, **kw):
+        self.asked.append(kw["params"])
+        return super().stream_turn(**kw)
+
+
+def _chain(count: int) -> tuple[list[int], list[list[int]]]:
+    order = list(range(count))
+    joints = [[n - 1] if n else [] for n in order]
+    joints[0] = [1]
+    return order, joints
+
+
+def test_naming_many_parts_is_given_room_for_every_name():
+    many = 200
+    provider = _Recording([StreamChunk(StreamEvent.TEXT_DELTA, {"text": ""})])
+
+    GuideWriter(provider=provider).write("a long chain", CODE, *_chain(many))
+
+    (params,) = provider.asked
+    assert params.max_tokens >= 16 * many
+
+
+def test_a_reply_cut_at_its_cap_is_logged_as_cut_not_taken_for_a_decline(caplog):
+    cut = [
+        StreamChunk(StreamEvent.TEXT_DELTA, {"text": '{"parts": ["base", "arm'}),
+        StreamChunk(StreamEvent.TURN_DELTA, {"stop_reason": "max_tokens"}),
+    ]
+
+    guide = GuideWriter(provider=_provider_of(cut)).write("a lamp stand", CODE, ORDER, JOINTS)
+
+    assert guide == plain_guide(ORDER, JOINTS)
+    assert "cut" in caplog.text
+
+
+def _provider_of(script) -> FakeChatProvider:
+    return FakeChatProvider(script=script)

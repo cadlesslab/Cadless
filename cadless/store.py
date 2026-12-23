@@ -809,6 +809,11 @@ class Store:
             # stored solids. NULL on every earlier row: those versions are their
             # code and their files, and nothing of them was stored by key.
             await db.execute("ALTER TABLE script_versions ADD COLUMN root_key TEXT")
+        # Forgetting a node clears the root of any version it was: found by index,
+        # since a collection forgets many nodes in turn.
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_script_versions_root_key ON script_versions(root_key)"
+        )
         if "unverified_copy" not in cols:
             # Whether a version holds files copied from an item no rebuild
             # vouches for. NULL on every earlier row: no release before this one
@@ -1725,8 +1730,9 @@ class Store:
             ).fetchall():
                 version_project[r["id"]] = r["project_id"]
                 seeds.setdefault(r["project_id"], r["id"])
+        known: dict[int, Any] = {}
         roots = {
-            project_id: _lineage_root(project_id, projects, version_project)
+            project_id: _lineage_root(project_id, projects, version_project, known)
             for project_id in {r["project_id"] for r in unsettled}
         }
         items = sorted({root for root in roots.values() if isinstance(root, str)})
@@ -2637,6 +2643,7 @@ class Store:
                 types=types,
                 built_on=built_on,
                 then=hold,
+                layout=parts,
             )
             # Off the event loop: a layout may hold thousands of groups.
             built = await asyncio.to_thread(build_nodes, parts, held)
@@ -2765,6 +2772,7 @@ class Store:
                         params.get("values", {}),
                         params.get("types"),
                         doc.get("part"),
+                        _part_at(doc),
                     )
                 read[key] = made
                 return made
@@ -3426,7 +3434,8 @@ class Store:
         unless_held: bool = False,
         unused_since: str | None = None,
     ) -> bool:
-        """Remove the rows of ``key``: the node, its files, its holders and its members.
+        """Remove the rows of ``key``: the node, its files, its holders and its members,
+        and the root ``key`` was of any version.
 
         ``then`` is awaited once the rows are removed and before that is
         committed, in the one write transaction, so where it raises nothing is
@@ -3469,6 +3478,11 @@ class Store:
                     return False
             await _refuse_a_member(db, key)
             cursor = await db.execute("DELETE FROM nodes WHERE key = ?", (key,))
+            # A version whose root this was has no tree to read any more: it is
+            # read, re-run and edited as one that never recorded one.
+            await db.execute(
+                "UPDATE script_versions SET root_key = NULL WHERE root_key = ?", (key,)
+            )
             if then is not None:
                 await then()
             await db.commit()
@@ -3780,28 +3794,48 @@ async def _carry_publish_forward(db) -> None:
 _BROKEN = object()
 
 
-def _lineage_root(project_id: int, projects: Mapping[int, Any], version_project: Mapping[int, int]):
+def _lineage_root(
+    project_id: int,
+    projects: Mapping[int, Any],
+    version_project: Mapping[int, int],
+    known: dict[int, Any] | None = None,
+):
     """Where ``project_id``'s copies and branches lead: a catalog id, ``None`` or :data:`_BROKEN`.
 
     ``None`` is a person's own project at the end of the line, whose files are
     the engine's own builds. Walked to the end, so a copy of a copy answers for
     the item at the bottom of the line.
+
+    ``known`` holds what earlier walks found, by project, and is given every
+    project this walk passes: each leads where the walk does, so a line of
+    copies is walked once rather than again from each of them.
     """
-    seen: set[int] = set()
+    known = {} if known is None else known
+    # In the order passed, to fill ``known``, and asked of at every step: a dict.
+    seen: dict[int, None] = {}
     current: int | None = project_id
     while True:
+        if current in known:
+            found = known[current]
+            break
         if current is None or current in seen or current not in projects:
-            return _BROKEN
-        seen.add(current)
+            found = _BROKEN
+            break
+        seen[current] = None
         project = projects[current]
         if project["catalog_item_id"] is not None:
-            return project["catalog_item_id"]
+            found = project["catalog_item_id"]
+            break
         if project["derived_from_project_id"] is not None:
             current = project["derived_from_project_id"]
         elif project["branched_from_version_id"] is not None:
             current = version_project.get(project["branched_from_version_id"])
         else:
-            return None
+            found = None
+            break
+    for passed in seen:
+        known[passed] = found
+    return found
 
 
 def _made_by_copying(versions, projects: Mapping[int, Any], seeds: Mapping[int, int]) -> set[int]:
@@ -3903,3 +3937,22 @@ def get_store() -> Store:
     if _default_store is None:
         _default_store = Store()
     return _default_store
+
+
+def _part_at(doc: Mapping[str, Any]) -> tuple[int, tuple[float, ...]] | None:
+    """Where a part node's whole build first places it, as its document records it,
+    or ``None`` where it records none or not as a place and twelve finite numbers."""
+    place, location = doc.get("place"), doc.get("location")
+    try:
+        if (
+            doc.get("part") is None
+            or type(place) is not int
+            or place < 0
+            or not isinstance(location, list)
+            or len(location) != 12
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in location)
+        ):
+            return None
+    except OverflowError:  # an integer too large for a float: no number to place by
+        return None
+    return place, tuple(float(v) for v in location)

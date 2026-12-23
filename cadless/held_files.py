@@ -23,8 +23,10 @@ directories on its way, and a copy reads only a plain file; either refused is a
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import stat
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -150,7 +152,9 @@ def open_to_append(held: int, name: str) -> TextIO:
     """``name`` in the held directory open to append, made where it is missing.
 
     Never truncated, so a file another process holds open keeps what it has, and
-    not opened through a link at the name.
+    not opened through a link at the name. Anything but a plain file there is
+    refused with an ``OSError``, without waiting: a pipe opened to write waits for
+    a reader, and one with a reader would take the writes.
     """
     _one_entry(name)
     # Made exclusively, then opened where it is there, rather than in one open
@@ -163,11 +167,15 @@ def open_to_append(held: int, name: str) -> TextIO:
         except FileExistsError:
             pass
         try:
-            made = os.open(name, _APPEND, dir_fd=held)
+            # Not waited on: a pipe with no reader is refused at once (ENXIO).
+            made = os.open(name, _APPEND | os.O_NONBLOCK, dir_fd=held)
             break
         except FileNotFoundError:
             continue  # removed between the two: made again
     try:
+        if not stat.S_ISREG(os.fstat(made).st_mode):
+            raise OSError(errno.EINVAL, f"{name!r} is not a plain file to append to")
+        os.set_blocking(made, True)
         return os.fdopen(made, "a")
     except BaseException:
         os.close(made)

@@ -10,6 +10,8 @@ provider drive every rung deterministically.
 
 from __future__ import annotations
 
+import pytest
+
 from cadless.assertions import GeometryAssertions, GeometrySignature
 from cadless.judge import Rung, select_winner
 from cadless.pipeline import Attempt, GenerationResult
@@ -218,6 +220,42 @@ def test_a_candidate_the_critic_cannot_be_shown_is_not_a_match(caplog):
 
     assert (result.winner, result.rung) == (b, Rung.VLM)
     assert "past 10000084" in caplog.text
+
+
+def test_a_critic_whose_provider_fails_on_one_candidate_still_judges_the_rest(caplog):
+    """A provider failing once is one candidate unjudged, as for the cheap judge."""
+
+    class _Failing(_SpyCritic):
+        def critique(self, intent, mesh_path):
+            if mesh_path == "/a.stl":
+                raise ConnectionError("the provider dropped the connection")
+            return super().critique(intent, mesh_path)
+
+    a = _ok(code="A", glb_path="/a.glb", stl_path="/a.stl")
+    b = _ok(code="B", glb_path="/b.glb", stl_path="/b.stl")
+
+    result = select_winner(
+        [a, b], intent="a bracket", critic=_Failing({"/b.stl": True}), provider=_NeverProvider()
+    )
+
+    assert (result.winner, result.rung) == (b, Rung.VLM)
+    assert "dropped the connection" in caplog.text
+
+
+def test_a_critic_that_cannot_see_still_stops_the_race():
+    """A blind critic's refusal stops the race rather than reading as one
+    candidate unjudged, which would judge it on pictures no model saw: caught
+    and logged as another failure is, it goes red."""
+    from cadless.llm.provider import ImagesUnsupported
+
+    class _Blind(_SpyCritic):
+        def critique(self, intent, mesh_path):
+            raise ImagesUnsupported("text-only")
+
+    a = _ok(code="A", glb_path="/a.glb", stl_path="/a.stl")
+
+    with pytest.raises(ImagesUnsupported):
+        select_winner([a, a], intent="a bracket", critic=_Blind({}), provider=_NeverProvider())
 
 
 def test_vlm_rung_reads_the_artifact_the_renderer_can_load():

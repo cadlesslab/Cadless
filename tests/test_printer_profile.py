@@ -11,6 +11,7 @@ Whether a model fits that printer is :mod:`tests.test_print_fit`.
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 
@@ -352,3 +353,12 @@ def test_the_skirt_the_fit_leaves_room_for_is_the_one_the_slicer_is_told():
     profile = printer_profile.profile_from_settings({"printer_nozzle_diameter": 0.6})
 
     assert (profile["skirt-distance"], profile["first-layer-extrusion-width"]) == ("6", "0.6")
+
+
+@pytest.mark.parametrize("field", ["first_layer", "layer"])
+@pytest.mark.parametrize("value", [0.0, -0.2, math.nan, math.inf])
+def test_a_build_volume_refuses_a_layer_no_print_is_sliced_in(field, value):
+    # A layer of nought divided the height by zero, and a negative one counted
+    # layers up for ever.
+    with pytest.raises(ValueError, match="layer"):
+        printer_profile.BuildVolume(220.0, 220.0, 250.0, **{field: value})

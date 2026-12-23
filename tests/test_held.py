@@ -210,3 +210,20 @@ def test_the_holder_sets_the_child_s_limits_and_hands_on_what_it_is_named():
     child = int(reports[0][0].split()[1])
     assert reports == [(b"child %d" % child, holder.pid), (b"ended", holder.pid)]
     assert child != holder.pid
+
+
+def test_a_cpu_limit_past_the_hosts_hard_limit_is_held_to_it(monkeypatch):
+    """Asked for more than the host allows, the limit was refused and every build failed."""
+    import resource
+
+    set_to: dict = {}
+    monkeypatch.setattr(resource, "getrlimit", lambda which: (5, 20))
+    monkeypatch.setattr(resource, "setrlimit", lambda which, limits: set_to.update({which: limits}))
+    monkeypatch.setattr(_held.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(_held.signal, "pthread_sigmask", lambda *a: None)
+
+    _held.apply_limits(30)
+
+    # A second under it, so running out of time still ends on SIGXCPU, not on
+    # the SIGKILL that would read as a memory kill.
+    assert set_to[resource.RLIMIT_CPU] == (19, 20)

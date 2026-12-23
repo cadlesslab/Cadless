@@ -77,21 +77,32 @@ def apply_limits(cpu_secs: int, file_bytes: int | None = None) -> None:
     never raise it. Python ignores the signal a write past it sends, so the
     write fails instead, and the child with it.
 
-    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more.
+    The CPU limit's soft limit is ``cpu_secs`` and its hard one a second more,
+    each held to the hard limit this process already has, the soft one to a
+    second under it.
     Past the soft limit the kernel sends SIGXCPU, which ends the child, so
     running out of CPU time ends it on a signal of its own rather than on the
     SIGKILL the hard limit sends: that is also how a container's memory limit
     ends a process, and the two are then told apart. The child is given
     SIGXCPU's default action, unblocked, whatever it inherited from the process
     that started it. That default is to dump core, where SIGKILL's is not, and a
-    core holds the process's environment, so no core is written at all.
+    core holds the process's environment, so the core limit is nought: no core
+    file is written. A host whose ``core_pattern`` pipes cores to a program is
+    not held by that limit, which the kernel does not apply to a pipe; the
+    environment then reaches that program, so such a host must not pipe them.
 
     SIGXFSZ, which a write past ``file_bytes`` sends, is given the same. A
     native program such as the slicer then ends on it, which is how a caller tells its
     cap from a refusal; inheriting it blocked, the program would see the write
     fail and exit as if it had refused its input. Python still ignores it.
     """
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs + 1))
+    # Never past the hard limit this process holds, which it cannot raise: asked
+    # for more, the kernel refuses the whole limit and nothing could be built.
+    # Held to it, the run has the time the host allows, and the soft limit stays
+    # a second under the hard one, so running out of time still ends on SIGXCPU.
+    _soft, most = resource.getrlimit(resource.RLIMIT_CPU)
+    hard = cpu_secs + 1 if most == resource.RLIM_INFINITY else min(cpu_secs + 1, most)
+    resource.setrlimit(resource.RLIMIT_CPU, (min(cpu_secs, hard - 1) if hard > 1 else hard, hard))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGXCPU, signal.SIG_DFL)
     signal.signal(signal.SIGXFSZ, signal.SIG_DFL)

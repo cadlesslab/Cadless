@@ -508,8 +508,11 @@ face indices are 1-based.
 ## Test conventions
 
 The suite is flat: every `test_*.py` sits directly under `tests/`, named after
-the module it covers, with **no `conftest.py` anywhere in the repository**. There
-is no shared fixture layer, and that shapes everything below.
+the module it covers. **`tests/conftest.py` is the only shared fixture layer**,
+and it stays thin: a data directory of each test's own, a short socket
+directory, a guard against waiting, an app started with no catalog to load,
+and a build clock a busy machine cannot run out. Everything else a module needs
+it builds itself, and that shapes everything below.
 
 **Markers** are declared in `pyproject.toml` and applied at module level, not
 per test:

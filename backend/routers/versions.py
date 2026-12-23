@@ -35,6 +35,7 @@ from backend.deps import get_store
 from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
+from cadless import scene_mesh
 from cadless.artifact_kinds import SOLID_KINDS
 from cadless.binary_stl import FACETS_AT, facet_blocks, facet_count
 from cadless.catalog.domains import MM_PER_UNIT
@@ -259,9 +260,29 @@ def _obj_box(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
     return lows, highs
 
 
-#: The meshes a rerun measures, in the order it trusts them: both are written from
-#: the same scaled result, in the same frame.
-_EXTENTS = {"stl": _stl_box, "obj": _obj_box}
+#: The most a solid's GLB may spend on its JSON chunk for its box to be read: as
+#: much as a scene reads of a leaf's.
+_MOST_GLB_HEAD = 8 * 1024 * 1024
+
+
+def _glb_box(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest corners of the box the binary glTF at ``path`` draws,
+    read from its header and JSON chunk alone (each accessor's own bounds)."""
+    with open_plain(path) as fh:
+        head = fh.read(scene_mesh.HEAD_BYTES)
+        size = scene_mesh.json_length(head)
+        if size > _MOST_GLB_HEAD:
+            raise ValueError("its JSON is larger than a rerun reads")
+        box = scene_mesh.bounds(head + fh.read(size))
+    if box is None:
+        raise ValueError("it draws nothing")
+    return np.array(box[0], dtype=float), np.array(box[1], dtype=float)
+
+
+#: The kinds a rerun measures, in turn. A solid's GLB stands at its own origin,
+#: not where the model places it, but every solid of a build is scaled about its
+#: own origin by the build's one scale, so the box around them all scales with it.
+_EXTENTS = {"stl": _stl_box, "obj": _obj_box, "solid_glb": _glb_box}
 
 
 def _measured(kind: str, paths: Sequence[str | Path]) -> float | None:

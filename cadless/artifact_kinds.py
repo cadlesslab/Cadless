@@ -107,8 +107,8 @@ def placements(parts: list | None) -> list[tuple[int, list[float]]] | None:
     places it at, twelve numbers in millimetres in the build's frame. A version
     built before solids were kept carries neither, and its readers keep to its
     world-frame part files; so does one whose list is missing or empty, or
-    where any part lacks either, since a part with no placement could only be
-    drawn at a guess.
+    where any part lacks either, or places it by an integer too large for a
+    float, since a part with no placement could only be drawn at a guess.
     """
     if not parts:
         return None
@@ -118,7 +118,10 @@ def placements(parts: list | None) -> list[tuple[int, list[float]]] | None:
         location = part.get("location") if isinstance(part, dict) else None
         if type(solid) is not int or not isinstance(location, list) or len(location) != 12:
             return None
-        found.append((solid, [float(value) for value in location]))
+        try:
+            found.append((solid, [float(value) for value in location]))
+        except OverflowError:  # an integer too large for a float places nothing
+            return None
     return found
 
 

@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from cadless.store import Store
 
+pytestmark = pytest.mark.usefixtures("a_generous_build_clock")
+
 PARAMS_CODE = (
     "from build123d import *\n"
     'params = {"size": 10}\n'

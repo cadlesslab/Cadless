@@ -944,6 +944,21 @@ def _tree_kept(store, solids, version, sources, owner=A):
     )
 
 
+def test_each_part_of_a_kept_build_records_where_the_build_first_places_it(store, solids, tmp_path):
+    """So a node edit can write a script taking each part out of the whole build."""
+    version = _version(store, A, parts=_CAR_PARTS)
+    _tree_kept(store, solids, version, _sources(tmp_path))
+
+    tree = asyncio.run(store.version_tree(version.id))
+
+    body, axle = tree.members
+    first_wheel, second_wheel = axle.node.members
+    assert body.node.part_at == (0, tuple(map(float, _CAR[0]["location"])))
+    # The wheel is laid out twice, first at place 1.
+    assert first_wheel.node.part_at == (1, tuple(map(float, _CAR[1]["location"])))
+    assert second_wheel.node.part_at == first_wheel.node.part_at
+
+
 def test_a_build_of_several_parts_asks_the_worker_its_toolchain_once(store, solids, tmp_path):
     made, _ = solids
     asked = []
@@ -2024,3 +2039,23 @@ def test_a_clone_of_a_version_whose_root_was_retired_has_no_root(store, solids, 
     (copied,) = asyncio.run(store.list_versions(clone.id))
     assert copied.root_key is None
     assert asyncio.run(store.node_holders(key)) == []
+
+
+def test_a_recalled_root_is_no_longer_its_versions_root(store, solids, tmp_path):
+    """A version naming a node that is gone has a tree no read can follow."""
+    made, _ = solids
+    version = _version(store, A)
+    root = _keep(store, version, _run(tmp_path / "r", {"solid.brep": b"brep"}))
+    assert root is not None
+
+    assert asyncio.run(solid_store.retire_solid(store, made, root))
+
+    assert _read(store, version.id).root_key is None
+
+
+def test_a_part_document_placed_by_a_number_past_a_float_records_no_place():
+    from cadless.store import _part_at
+
+    doc = {"part": 1, "place": 0, "location": [10**400] + [0.0] * 11}
+
+    assert _part_at(doc) is None

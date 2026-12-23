@@ -1854,7 +1854,7 @@ def test_parts_the_walk_cannot_see_past_are_named_rather_than_called_trapped():
     # one moves either meets the other or stops at a contact nothing measured
     # past. That is not a trapped part, and the line says which parts and why.
     pair = [_as_nurbs(Box(20, 20, 10)), _as_nurbs(Pos(20, 0, 0) * Box(20, 20, 10))]
-    m = measure_assembly(pair)
+    m = measure_assembly(pair, time_budget=_UNHURRIED_SECS)
     assert m.order is None
     assert m.trapped == []
     assert any("part 1 and part 2 touch" in reason for reason in m.unchecked)
@@ -1967,7 +1967,7 @@ def test_a_clash_probe_that_cannot_run_names_the_parts(monkeypatch):
 
 def test_parts_the_walk_cannot_see_past_are_named_by_their_build():
     pair = [_as_nurbs(Box(20, 20, 10)), _as_nurbs(Pos(20, 0, 0) * Box(20, 20, 10))]
-    m = measure_assembly(pair, names=["base", "lid"])
+    m = measure_assembly(pair, time_budget=_UNHURRIED_SECS, names=["base", "lid"])
     assert any("base and lid touch" in reason for reason in m.unchecked)
 
 
@@ -2740,3 +2740,9 @@ def test_a_walk_measures_the_gap_afresh_once_it_has_moved():
     m = measure_assembly([block, frame], order=[1, 0], releases=[[1, 0, 0], [0, 0, 1]], binds=True)
 
     assert m.declared["outcome"] == "blocked"
+
+
+#: A budget no measurement of a test's few parts comes near: given to a test of
+#: what a line says, where the 10 s default ran out under the suite's four shards
+#: and the line said the clock ended it instead.
+_UNHURRIED_SECS = 600.0

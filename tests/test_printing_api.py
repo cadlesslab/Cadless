@@ -1937,7 +1937,7 @@ def test_a_model_in_one_piece_still_slices(client, version_with_stl, monkeypatch
 
 
 def test_a_stopping_server_ends_a_slice_in_flight_within_its_graceful_timeout(
-    client, store, version_with_stl, monkeypatch, tmp_path
+    client, store, version_with_stl, monkeypatch, tmp_path, no_bundled_catalog
 ):
     # Served as the entry point and the image serve it. A slice runs in a thread
     # no request can cut short, and uvicorn runs the lifespan's shutdown, which
