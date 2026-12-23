@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/cadlesslab/Cadless/compare/frontend-v2.1.0...frontend-v2.2.0) (2026-12-22)
+
+
+### Features
+
+* keep multi-part builds in their solids, download distinct parts, play nested motion in chapters ([#231](https://github.com/cadlesslab/Cadless/issues/231)) ([991cfe7](https://github.com/cadlesslab/Cadless/commit/991cfe7e4bfbb8076768c000a4e1de0286e0e2d1))
+
 ## [2.1.0](https://github.com/cadlesslab/Cadless/compare/frontend-v2.0.0...frontend-v2.1.0) (2026-12-21)
 
 
