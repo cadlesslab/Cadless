@@ -122,18 +122,83 @@ def test_a_client_that_posts_a_bare_option_text_keeps_working(client, store, mon
     assert _said(provider.calls[-1]["messages"][2]) == "mm"
 
 
-@pytest.mark.parametrize("answered", [{"answers": None}, {"message": "PLA"}])
-def test_an_answer_keeps_the_assembly_flag_of_the_message_it_answers(client, monkeypatch, answered):
-    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
-    one = [{"text": "PLA or PETG?"}]
-    pid, _, pipeline = _asked(client, monkeypatch, one, after=[_BUILD], assembly=True)
-    if "answers" in answered:
-        answered = {"answers": _answers(("PLA or PETG?", "PLA"))}
+_ONE = [{"text": "PLA or PETG?"}]
+_PLA = {"answers": [{"question": "PLA or PETG?", "answer": "PLA"}]}
 
-    # Sent with the toggle off, as a tapped chip or a form of another client is.
-    _post(client, pid, assembly=False, **answered)
+
+@pytest.mark.parametrize("answered", [_PLA, {"message": "PLA"}])
+def test_an_answer_that_names_no_flag_keeps_the_asking_turn_s(client, monkeypatch, answered):
+    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
+    pid, _, pipeline = _asked(client, monkeypatch, _ONE, after=[_BUILD], assembly=True)
+
+    # Sent with no flag at all, as a tapped chip or a form of another client is.
+    _post(client, pid, **answered)
 
     assert pipeline.assemblies and pipeline.assemblies[-1] is not None
+
+
+@pytest.mark.parametrize("answered", [_PLA, {"message": "never mind, make a cube"}])
+def test_a_flag_the_turn_sends_switched_off_stays_off(client, monkeypatch, answered):
+    # A client that sends its toggles says what this turn asks: a message typed
+    # with the toggle off is not made an assembly by the question before it.
+    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
+    pid, _, pipeline = _asked(client, monkeypatch, _ONE, after=[_BUILD], assembly=True)
+
+    _post(client, pid, assembly=False, forge=False, **answered)
+
+    assert pipeline.assemblies == [None]
+
+
+class _FailsOnce(ScriptedProvider):
+    """A scripted provider whose ``failing`` call raises, as a provider outage does."""
+
+    def __init__(self, turns, *, failing: int) -> None:
+        super().__init__(turns)
+        self._failing = failing
+
+    def stream_turn(self, **kwargs):
+        if len(self.calls) == self._failing:
+            self.calls.append(kwargs)
+            raise RuntimeError("the provider is away")
+        yield from super().stream_turn(**kwargs)
+
+
+def _answered_and_failed(client, monkeypatch):
+    """A project whose form was answered on a turn that then failed, stored rows and all."""
+    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
+    provider = _FailsOnce(
+        [_clarify_turn(tool_use_id="tu-1", questions=_ONE), _BUILD, _text_turn("Done.")],
+        failing=1,
+    )
+    pipeline = StubPipeline()
+    _install(monkeypatch, provider, pipeline=pipeline)
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _post(client, pid, message="make a bolt", assembly=True)
+    failed = _post(client, pid, **_PLA)
+    assert [e["event"] for e in failed][-1] == "error"
+    return pid, pipeline
+
+
+def test_a_form_whose_turn_failed_can_be_sent_again(client, store, monkeypatch):
+    pid, pipeline = _answered_and_failed(client, monkeypatch)
+    assert [row.role for row in _messages(store, pid)] == ["user", "assistant"] * 2
+
+    events = _post(client, pid, **_PLA)
+
+    assert [e["event"] for e in events][-1] == "turn_end"
+    assert _messages(store, pid)[4].content == "PLA"
+    # and still as the assembly the asking turn was
+    assert pipeline.assemblies and pipeline.assemblies[-1] is not None
+
+
+def test_a_form_is_not_answered_past_a_turn_that_ran(client, store, monkeypatch):
+    pid, _ = _answered_and_failed(client, monkeypatch)
+    _post(client, pid, message="never mind, make a cube")
+
+    events = _post(client, pid, **_PLA)
+
+    assert [e["event"] for e in events] == ["error"]
+    assert "no question waiting" in events[0]["detail"]
 
 
 def test_a_turn_that_did_not_ask_for_an_assembly_is_not_made_one_by_its_answer(client, monkeypatch):
@@ -150,10 +215,12 @@ def test_the_flags_of_the_asking_turn_are_kept_with_its_questions(client, store,
     (asked,) = [b for b in _messages(store, pid)[1].blocks if b.kind == "clarification"]
     assert asked.input["turn"] == {"assembly": True, "forge": True}
     # and through a second question asked of the answer, sent with both off
-    flags = chat._kept_flags(
-        chat.ChatRequest(message="mm"), {"turn": {"assembly": True, "forge": True}}
-    )
+    asking = {"turn": {"assembly": True, "forge": True}}
+    flags = chat._kept_flags(chat.ChatRequest(message="mm"), asking)
     assert (flags.assembly, flags.forge) == (True, True)
+    # each flag on its own: the one the turn names is the turn's
+    mixed = chat._kept_flags(chat.ChatRequest(message="mm", forge=False), asking)
+    assert (mixed.assembly, mixed.forge) == (True, False)
     plain = chat._kept_flags(chat.ChatRequest(message="mm", forge=True), {"turn": "yes"})
     assert (plain.assembly, plain.forge) == (False, True)
 
@@ -193,6 +260,7 @@ def test_answers_with_no_question_pending_are_refused(client, monkeypatch):
     [
         {"answers": _answers(*[("Q?", "a")] * 4)},
         {"answers": [{"question": "Q?", "answer": ""}]},
+        {"answers": [{"question": "Q?", "answer": " \t\n "}]},
         {"answers": [{"question": "Q?", "answer": "a", "extra": 1}]},
         {"answers": [{"question": "Q?", "answer": "a" * 2001}]},
         {"answers": []},

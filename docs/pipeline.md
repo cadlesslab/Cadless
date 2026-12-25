@@ -414,11 +414,16 @@ Instead the stored clarification replays to later turns as the assistant's own
 words ("I asked: 1. … (options: …; recommended: …)"), so the history holds each
 question with its answer and a provider need not repeat the questions as prose.
 Answers to a question the last reply did not ask, or sent when the transcript
-does not end on a clarification, are refused before the turn starts. A client
-that answers in `message` alone keeps working. Either way the answer keeps the
-`assembly` and `forge` opt-ins of the turn that asked: they are stored with the
-clarification, and a reply to it has them on whatever its own flags say, since
-a tapped option or another client's form carries no toggle of its own.
+does not end on a clarification, are refused before the turn starts; a turn
+that failed, stopped or was interrupted after the answers were sent leaves the
+clarification answerable, so the same form can be sent again. An answer that is
+blank is refused at the boundary. A client that answers in `message` alone
+keeps working. Either way the answer keeps each of the `assembly` and `forge`
+opt-ins of the turn that asked — they are stored with the clarification —
+where its own request does not name that flag, as a tapped option or another
+client's form does not; a flag the request names, on or off, is the turn's own,
+so a message typed with a toggle off is not opted in by the question before it.
+The form names only the toggles that are on.
 
 A turn may carry **reference images** alongside (or instead of) its text. They
 are gated at the request boundary — format, per-image and per-turn size, count,

@@ -675,10 +675,11 @@ describe("chat SSE client", () => {
 
     await api.streamChat(7, "stainless", () => {}, undefined, false, [], true, answers);
 
+    // A form names only the toggles that are on: one it leaves out is kept as
+    // the turn that asked had it, and one sent off would switch it off.
     expect(JSON.parse(fetchFn.mock.calls[0][1].body)).toEqual({
       message: "stainless",
       images: [],
-      forge: false,
       assembly: true,
       answers,
     });
@@ -687,7 +688,10 @@ describe("chat SSE client", () => {
       sseResponse(['data: {"event":"turn_end","stop_reason":"end_turn"}\n\n']),
     );
     await api.streamChat(7, "a cube", () => {});
-    expect(JSON.parse(fetchFn.mock.calls[1][1].body)).not.toHaveProperty("answers");
+    const typed = JSON.parse(fetchFn.mock.calls[1][1].body);
+    expect(typed).not.toHaveProperty("answers");
+    // A typed turn says both, off as much as on.
+    expect(typed).toMatchObject({ forge: false, assembly: false });
   });
 
   it("sends assembly:true when the turn opts into assembly output", async () => {

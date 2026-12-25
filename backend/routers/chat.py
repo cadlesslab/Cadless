@@ -35,10 +35,10 @@ import logging
 from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -124,7 +124,12 @@ class ClarificationAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(min_length=1, max_length=ANSWER_MOST_CHARS)
-    answer: str = Field(min_length=1, max_length=ANSWER_MOST_CHARS)
+    # Held to its length once the space around it is gone: an answer of nothing
+    # but space would be filed as a numbered line saying nothing.
+    answer: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=ANSWER_MOST_CHARS),
+    ]
 
 
 class ChatRequest(BaseModel):
@@ -508,11 +513,29 @@ def _asked_text(questions: list[dict]) -> str:
     return "I asked:\n" + "\n".join(lines) if lines else ""
 
 
+#: How a reply's row is marked where its turn did not run to its end.
+_UNFINISHED = frozenset({"error", "interrupted", "stopped"})
+
+
 def _pending_clarification(rows: list) -> dict | None:
-    """What the last reply asked, where the transcript ends on a clarification."""
-    if not rows or rows[-1].role != "assistant":
+    """What the last reply asked, where the transcript ends on a clarification.
+
+    Read past the turns after it that did not run to their end -- a message and
+    a reply marked failed, interrupted or stopped: the answers such a turn
+    carried were stored with it and answered by nothing, and sending them again
+    is the same reply to the same questions.
+    """
+    end = len(rows)
+    while (
+        end >= 3
+        and rows[end - 1].role == "assistant"
+        and rows[end - 1].status in _UNFINISHED
+        and rows[end - 2].role == "user"
+    ):
+        end -= 2
+    if not end or rows[end - 1].role != "assistant":
         return None
-    for block in rows[-1].blocks:
+    for block in rows[end - 1].blocks:
         if block.kind == "clarification" and isinstance(block.input, dict):
             return block.input
     return None
@@ -555,18 +578,20 @@ def _kept_flags(body: ChatRequest, pending: dict | None) -> ChatRequest:
 
     A reply to a clarification continues the request that was asked about, and
     a tapped option or another client's form carries no toggle of its own: the
-    answer to a question about an assembly would otherwise build one part.
-    Nothing is switched off: a flag this turn sets stays set.
+    answer to a question about an assembly would otherwise build one part. Only
+    a flag the request does not name is kept so. One it names, on or off, is
+    this turn's own: a message typed with a toggle off is about whatever it
+    says, and is not opted in by the question before it.
     """
     turn = pending.get("turn") if pending is not None else None
     if not isinstance(turn, dict):
         return body
-    return body.model_copy(
-        update={
-            "assembly": body.assembly or turn.get("assembly") is True,
-            "forge": body.forge or turn.get("forge") is True,
-        }
-    )
+    kept = {
+        flag: True
+        for flag in ("assembly", "forge")
+        if flag not in body.model_fields_set and turn.get(flag) is True
+    }
+    return body.model_copy(update=kept)
 
 
 def _with_turn_flags(blocks: list, body: ChatRequest) -> list:

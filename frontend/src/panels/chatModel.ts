@@ -128,9 +128,9 @@ function questionsFromInput(input: Record<string, unknown> | null | undefined): 
 }
 
 /** The one message whose questions can be answered: the last that asks any,
- * unless the user has said something since. The server takes answers to the
- * questions the transcript ends on and to no earlier ones, and a turn that
- * failed after them leaves them the last thing asked. */
+ * unless the user has said something since. Answers are to the last questions
+ * asked and to no earlier ones; a form whose turn failed is sent again by
+ * Retry, not answered afresh. */
 export function answerableId(messages: ChatMessage[]): string | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
