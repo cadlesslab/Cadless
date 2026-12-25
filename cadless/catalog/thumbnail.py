@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from cadless.assembly_tree import MAX_PARTS
 from cadless.binary_stl import COUNT, FACET, FACETS_AT, HEADER
 from cadless.catalog.manifest import CatalogManifest, step_artifact_path
 from cadless.held_files import held_dir, replace
@@ -48,6 +49,12 @@ DEFAULT_SIZE = 384
 #: Well above what a split is meant to produce -- the generator is asked for the
 #: fewest parts that each fit the bed -- so reaching it means something has gone
 #: wrong rather than that somebody built an elaborate assembly.
+#:
+#: A build kept in solids reads each distinct solid once, however many parts
+#: place it, and a placement is a copy of a solid read, counted in the triangles
+#: drawn: so there it is the solids read that are held to this, and the parts to
+#: :data:`~cadless.assembly_tree.MAX_PARTS`, the most a step kept in solids
+#: places. A kit of many copies of a few solids is drawn whole.
 MAX_COMPOSITE_PARTS = 64
 
 #: The most triangles one call draws from: the model's own, however many frames
@@ -183,16 +190,19 @@ def load_placed_meshes(
     the solids some part places. ``most_drawn``, given, is held over every
     placement, each a copy of its solid, before any copy is made: a few parts
     placing one large solid again and again would otherwise build far more than
-    any file holds. Past :data:`MAX_COMPOSITE_PARTS` parts it raises
+    any file holds. Past :data:`MAX_COMPOSITE_PARTS` distinct solids placed, or
+    :data:`~cadless.assembly_tree.MAX_PARTS` parts, it raises
     :class:`DrawingTooLarge` before reading anything.
     """
     from cadless.mesh_files import placed as moved  # noqa: PLC0415 - as the glb reader
 
-    if len(placed) > MAX_COMPOSITE_PARTS:
-        raise DrawingTooLarge(
-            f"too many parts to draw together: {len(placed)} > {MAX_COMPOSITE_PARTS}"
-        )
+    if len(placed) > MAX_PARTS:
+        raise DrawingTooLarge(f"too many parts to draw together: {len(placed)} > {MAX_PARTS}")
     used = sorted({solid for solid, _ in placed})
+    if len(used) > MAX_COMPOSITE_PARTS:
+        raise DrawingTooLarge(
+            f"too many solids to draw together: {len(used)} > {MAX_COMPOSITE_PARTS}"
+        )
     if any(not 0 <= solid < len(solids) for solid in used):
         raise ValueError("a part places a solid that is not kept")
     read = dict(

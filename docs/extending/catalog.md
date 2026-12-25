@@ -144,7 +144,9 @@ pipeline measures and fills in, and which an import replaces with its rebuild's.
 A build that publishes produces this same shape from a project without running
 any of that: it reads the ladder out of the store, copies the exports each step
 already has, and renders the thumbnail from the final step's mesh — its first
-part, for a step built as several parts (`catalog/thumbnail.py`). Nothing is
+part, for a step built as several parts; a step kept in solids is drawn whole,
+from at most 64 distinct solids however many parts place them, and an item past
+that is listed without one (`catalog/thumbnail.py`). Nothing is
 re-run and nothing is re-baked, so the only things it has to ask for are the
 ones a project does not carry — an address, a licence and a domain. A version's
 size and volume are filed in millimetres while `geometry` is in the domain's
