@@ -149,7 +149,7 @@ however many parts place its solids. A caller that bounds both what is read of
 the solids and the triangles drawn, as an import does (the bytes of a binary STL
 of 200,000 triangles, 200,000 triangles over every placement, and 20 CPU seconds
 for reading, placing and painting together), draws a kit of any number of
-distinct solids within those bounds; one that bounds neither is held to 64
+distinct solids within those bounds; one that leaves either open is held to 64
 distinct solids. An item past a bound is listed without a picture
 (`catalog/thumbnail.py`). Nothing is
 re-run and nothing is re-baked, so the only things it has to ask for are the
