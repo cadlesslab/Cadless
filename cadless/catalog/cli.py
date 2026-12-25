@@ -172,7 +172,12 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             import_closure(package, stored=totals)
             package = opening.package
         already = set((await store.catalog_item_ids()).values())
-        result = import_package(package, origin=f"the file {path.name}", already_loaded=already)
+        result = import_package(
+            package,
+            origin=f"the file {path.name}",
+            already_loaded=already,
+            installed_by=LOCAL.key,
+        )
         placed = result.item_dir
         pid = await load_house(store, ledger, placed)
     except BaseException as exc:

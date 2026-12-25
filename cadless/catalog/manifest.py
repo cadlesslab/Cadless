@@ -397,8 +397,8 @@ _FIRST_SCHEMA = 1
 
 #: Why a schema-2 item is refused wherever an item is opened as a project.
 NOT_OPENABLE = (
-    "a schema-2 item cannot be opened yet: this engine reads, checks and stores one, "
-    "but does not build or open a tree of items"
+    "a schema-2 item cannot be opened on its own: it opens only as the root of its "
+    "closure, as a catalog item of the closure's flattened script"
 )
 
 

@@ -18,15 +18,17 @@ procedures for each.
 | Offer a way out of a chat turn your server refused | `registerChatRemedy` | [below](#offering-a-way-out-of-a-refused-chat-turn) |
 | Put a header on every API call the front end makes | `registerRequestHeaders` | [below](#adding-a-header-to-every-request) |
 | Say an item can arrive a new way | `register_origin` | [below](#recording-what-your-build-knows) |
+| Place a package your build fetched | `backend.routers.packages.place_package` | [below](#recording-what-your-build-knows) |
 | Fetch the items a thin package names by key | `register_item_resolver` | [below](#recording-what-your-build-knows) |
 | Remember something about a project | `Store.record_plugin_data` | [below](#recording-what-your-build-knows) |
 | Host this for more than one person | `register_principal_resolver` | [below](#saying-who-is-asking) |
 | Name a part or an assembly by what it is, from code of your own | `cadless.item_key` (standard library only) and its shared test vectors | [item-keys.md](./item-keys.md) |
 
 Ten of these are registries you extend with a single entry, one is a protocol
-you satisfy by writing a class, one is a place to keep your own record, one is a
-library you call rather than extend, one is the worker itself, and the rest are
-data or a directory on disk. None of them requires touching the pipeline.
+you satisfy by writing a class, one is a place to keep your own record, two are
+a library and a function you call rather than extend, one is the worker itself,
+and the rest are data or a directory on disk. None of them requires touching
+the pipeline.
 
 ## Adding routes and panels from outside this tree
 
@@ -293,7 +295,7 @@ whole point: an engine holding one of them would be holding a vocabulary for an
 arrival it does not implement, and moving one without the other makes every item
 received before the move stop being recognised.
 
-Pass what you want recorded through `import_package(..., recorded={"depot":
+Pass what you want recorded through `place_package(..., recorded={"depot":
 {...}})`, keyed by your origin. Keys this engine writes itself are refused
 rather than silently overwritten — a provenance record must stay what the import
 witnessed.
@@ -308,6 +310,52 @@ Two things follow from this that are worth knowing before you rely on them:
   {kind}` answers which items are already held from one of them. The frontend
   reads both rather than keeping its own table, so a registered origin is
   spelled correctly wherever an item shows it, without this tree being edited.
+
+**Placing what you fetched.** Hand the bytes to
+`backend.routers.packages.place_package(request, store, payload, origin=...,
+recorded=..., expected_digest=..., overwrite=...)` rather than checking them
+yourself: it is the import route's checks, one copy of them. `store` is the
+caller's view (`get_store`), `origin` a label for the provenance sentence
+(`label_for` trims your text to one), `recorded` plain JSON of at most 16 KiB
+(anything else is a `ValueError`), `expected_digest` what your source says the
+package hashes to, and `overwrite` the person's answer about replacing an item
+already here (never a default). It takes both package formats:
+
+- **Format 1** is checked, every step rebuilt on the build worker unless a
+  signer the operator trusts signed it, and placed and loaded as a catalog
+  item.
+- **Format 2** (a closure by key) is taken as `POST /packages/import` takes it:
+  a thin package's items filled from the caller's holds or your resolver, and
+  refused naming the keys where there is neither; every item read strictly,
+  gated and kept under its key, held by the caller within their quota; and the
+  root opened as a catalog item whose one version is the closure's flattened
+  script, holding the root's node and its domain's scale. Your `recorded`
+  travels with it as with format 1. The answer adds `root` and `keys`, and its
+  `digest` is the format-2 package's, the one your `expected_digest` is
+  checked against.
+
+Either way the item is a shared, read-only catalog item, as every placed
+package is; a person edits a copy. Its `source.json` records who placed it
+(`installed_by`, a key of this engine's own), and only they may replace or
+remove it: an `overwrite`, or a `DELETE /catalog/{id}`, of an item someone else
+placed is refused (403) without saying whose it is, and an item placed before
+installers were recorded is replaced or removed only by this machine's own
+user, which no resolver can answer as. A call holds a place
+among the packages arriving and waits for its turn at the import gate no
+longer than the route's jobs do, nor past the app's shutdown. A refusal is an
+`HTTPException` with the status the route would answer:
+
+| Status | Meaning |
+| --- | --- |
+| 400 | the package refused for what it carries, or its digest not the one expected |
+| 403 | an `overwrite` of a bundled item or of one another caller placed; nothing removed |
+| 409 | an id already here, without `overwrite` |
+| 413 | past a size cap or the caller's quota |
+| 429 | the caller already holds a place among the packages arriving (one each, but for this machine's own user); send it again after `Retry-After` |
+| 500 | this machine could not write its catalog or store; not the package's fault |
+| 503 | busy, nothing written: no place among the packages arriving, no turn at the gate in time, the build worker busy, or the app shutting down; send it again after `Retry-After` |
+
+Releases up to 3.2.0 refuse format 2 here.
 
 **Where a thin package's items come from.** A format-2 package may name items
 by key and carry none of their files. The importer fills each from the
@@ -422,7 +470,8 @@ The last one needs a decision from you if you host untrusted callers.
 because that is what a catalogue item belongs to. This engine has no notion of
 privilege and will not invent one, so it cannot tell a caller who may curate
 from one who may not — **gate or replace those two routes**, and any curating
-route your own build adds, which this seam lets you do without editing this
+route your own build adds (a received item is replaced or removed only by
+whoever placed it, but anyone may import), which this seam lets you do without editing this
 tree. An import answers with a job, and `GET /packages/import/{job_id}` reads it
 only for the principal your resolver named when it was started, so that read
 needs no gate of its own for access. It is still a route the engine serves: a

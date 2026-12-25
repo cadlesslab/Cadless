@@ -16,11 +16,12 @@ would be the one nobody was reading.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import tempfile
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
@@ -28,6 +29,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Respons
 
 from backend.catalog_state import ledger_for
 from backend.deps import get_principal, get_store
+from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog.importer import (
@@ -50,6 +52,7 @@ from cadless.catalog.importer import (
     fill_thin,
     import_closure,
     keep_unrestored,
+    may_change,
     occupants_of,
     place_staged,
     put_back,
@@ -69,7 +72,7 @@ from cadless.catalog.pack import (
     read_cls,
 )
 from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
-from cadless.identity import Principal
+from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
@@ -171,6 +174,10 @@ SPOOL_THRESHOLD_BYTES = 4 * 1024 * 1024
 MAX_ORIGIN_LENGTH = 128
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f]")
 
+# How much a build may ask to have recorded beside an item it places, as JSON:
+# the ids its source answers for, never anything near the size of a package.
+MAX_RECORDED_BYTES = 16 * 1024
+
 # What a package may arrive as. None of these are a type a form can be submitted
 # as, which is the point: it is what makes a browser ask permission before
 # sending one from another site.
@@ -211,7 +218,7 @@ async def import_catalog(
     owner = store.principal.key
     if not jobs.has_room(owner):
         raise _too_many_jobs()
-    admissions = await _admission(request)
+    admissions = await _admission(request, owner)
     # The place is the job's once it starts, and given back when it settles:
     # a pending import holds its package in memory, so the admission limit is
     # what bounds those, as it bounded the imports a request used to wait on.
@@ -226,13 +233,8 @@ async def import_catalog(
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
         if package.format_version == CLOSURE_FORMAT:
-            # A thin package's items filled in first, from the caller's own
-            # holds or a registered source, so every check after reads them as
-            # carried; nothing is fetched for an item the caller holds.
-            package = await to_completion(
-                _answered(fill_thin, package, set(await store.imported_held()))
-            )
-            opening = await to_completion(_check_closure_now(app, store, package))
+            package, opening = await to_completion(_opened(app, store, package))
+            await to_completion(_check_now(store, opening.package))
 
             async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
                 try:
@@ -410,20 +412,26 @@ async def _check_now(store: ScopedStore, package: ClsPackage) -> None:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-async def _check_closure_now(
+async def _opened(
     app: FastAPI, store: ScopedStore, package: ClsPackage
-) -> ClosureOpening:
-    """Every refusal of the format-2 ``package`` that does not need its rebuild, made
-    now: the closure read and gated, its root flattened, the caller's quota and
-    the store's caps, and the format-1 checks of the package that opens the root.
+) -> tuple[ClsPackage, ClosureOpening]:
+    """The format-2 ``package`` with its thin items filled, and the opening of its
+    root, or a refusal made before anything is written.
 
-    A pass claims nothing, as :func:`_check_now`'s does not: the job checks the
-    quota and the caps again inside the import gate.
+    A thin package's items are filled first, from the caller's own holds or a
+    registered source, so every check after reads them as carried; nothing is
+    fetched for an item the caller holds. Then the closure is read and gated, its
+    root flattened, and the caller's quota and the store's caps counted. Both
+    entrances take a closure through here, so what one has to satisfy is one
+    answer.
+
+    A pass claims nothing: :func:`_place_closure` checks the quota and the caps
+    again inside the import gate.
     """
+    package = await _answered(fill_thin, package, set(await store.imported_held()))
     opening = await _answered(closure_as_item, package)
     await _refuse_past_room(app, store, opening)
-    await _check_now(store, opening.package)
-    return opening
+    return package, opening
 
 
 async def _refuse_past_room(app: FastAPI, store: ScopedStore, opening: ClosureOpening) -> None:
@@ -454,11 +462,20 @@ async def _place_closure(
     *,
     origin: str,
     expected_digest: str | None,
+    recorded: Mapping[str, Any] | None = None,
+    overwrite: bool = False,
     turn_deadline: float | None = None,
     closing: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     """Keep a format-2 package's items under their keys for the caller, and open its
     root as a catalog item, one import at a time.
+
+    ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
+    write of the root as they go to a format-1 package's.
+
+    First under the gate, the root's id: taken, it is refused (409), or where
+    ``overwrite`` is set, what is in the way must be the caller's to replace
+    (:func:`_replaceable`), before any hold is recorded or item kept.
 
     Under the gate, in order: the caller's quota and the store's caps, checked
     again, so nothing is written past either; the caller's holds, recorded before
@@ -476,13 +493,20 @@ async def _place_closure(
 
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
+            # What the root's write would refuse for its id, refused before any
+            # item is held or kept: a closure written only to be taken back
+            # costs the store a write and the caller a wait for nothing.
+            if overwrite:
+                await _replaceable(store, opening.package)
+            else:
+                await _check_now(store, opening.package)
             await _refuse_past_room(app, store, opening)
             totals = await app.state.store.imported_totals()
             added = await store.hold_imported(opening.sizes)
             try:
                 await _answered(import_closure, package, stored=totals)
                 placed = await _write_in(
-                    store, ledger, opening.package, origin, None, False, expected_digest
+                    store, ledger, opening.package, origin, recorded, overwrite, expected_digest
                 )
             except BaseException:
                 await _let_go(store, added)
@@ -533,17 +557,92 @@ async def place_package(
     that is not the caller: the read runs in a worker thread, so a caller closing
     it on the way out closes a file still being read. The other entrance passes
     bytes that own nothing and leaves this false.
+
+    A format-2 package (a closure by key) is taken as the import route takes
+    one: its thin items filled from the caller's holds or the registered
+    resolver, refused naming them where there is neither; its items checked and
+    kept under their keys, held by the caller ``store`` speaks for, within its
+    quota; and its root opened as a catalog item whose one version is the
+    closure's flattened script. The answer adds ``root`` and ``keys`` to a
+    format-1 answer, and ``digest`` is the format-2 package's. ``store`` must
+    be a view for a principal: the holds are that principal's, and so is the
+    item placed — only they may replace it later (:func:`_replaceable`).
+
+    Held to the route's bounds on what is in flight: a place among the
+    packages arriving (:func:`_admission`, a busy 503 past
+    :data:`IMPORT_ADMISSION_TIMEOUT`) for the whole of it, and a turn at the
+    import gate waited for no longer than :data:`IMPORT_TURN_SECS`, nor once
+    the app begins closing, each a busy 503 with nothing written. Run as a task
+    of its own, so a caller that goes away leaves the work to end, and its
+    place to be given back, where the work ends.
+
+    ``recorded`` must be a mapping keyed by text whose whole is plain JSON of at
+    most :data:`MAX_RECORDED_BYTES`; anything else is a build's bug, refused
+    with ``ValueError`` before the package is read.
     """
-    package = await _read(payload, expected_digest=expected_digest, closing=closing)
-    return await _place_read(
-        request.app,
-        store,
-        package,
-        origin=origin,
-        recorded=recorded,
-        expected_digest=expected_digest,
-        overwrite=overwrite,
-    )
+    try:
+        _check_recorded(recorded)
+        admissions = await _admission(request, store.principal.key)
+    except BaseException:
+        if closing:
+            payload.close()  # type: ignore[union-attr]
+        raise
+    app = request.app
+    turn_deadline = asyncio.get_running_loop().time() + IMPORT_TURN_SECS
+    stopping = import_jobs(app).closing
+
+    async def placing() -> dict[str, Any]:
+        try:
+            package = await _read(payload, expected_digest=expected_digest, closing=closing)
+            if package.format_version == CLOSURE_FORMAT:
+                package, opening = await _opened(app, store, package)
+                return await _place_closure(
+                    app,
+                    store,
+                    package,
+                    opening,
+                    origin=origin,
+                    expected_digest=expected_digest,
+                    recorded=recorded,
+                    overwrite=overwrite,
+                    turn_deadline=turn_deadline,
+                    closing=stopping,
+                )
+            return await _place_read(
+                app,
+                store,
+                package,
+                origin=origin,
+                recorded=recorded,
+                expected_digest=expected_digest,
+                overwrite=overwrite,
+                turn_deadline=turn_deadline,
+                closing=stopping,
+            )
+        finally:
+            admissions.release()
+
+    return await to_completion(placing())
+
+
+def _check_recorded(recorded: Mapping[str, Any] | None) -> None:
+    """Refuse a ``recorded`` that is not a mapping keyed by text whose whole is
+    plain JSON of at most :data:`MAX_RECORDED_BYTES`, with ``ValueError``.
+
+    It is written into the item's ``source.json`` and read back by whichever
+    origin reader recognises it, so it has to survive that round trip as what
+    it was, and it has no business being large.
+    """
+    if recorded is None:
+        return
+    if not isinstance(recorded, Mapping) or not all(isinstance(key, str) for key in recorded):
+        raise ValueError("recorded must be a mapping keyed by origin keys")
+    try:
+        written = json.dumps(dict(recorded), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"recorded must be plain JSON: {exc}") from None
+    if len(written.encode("utf-8")) > MAX_RECORDED_BYTES:
+        raise ValueError(f"recorded must be at most {MAX_RECORDED_BYTES} bytes as JSON")
 
 
 async def _read(
@@ -619,77 +718,16 @@ async def _place_read(
     return await to_completion(guarded())
 
 
-@asynccontextmanager
-async def _turn(
+def _turn(
     gate: asyncio.Lock,
     deadline: float | None,
     closing: asyncio.Event | None,
     *,
     what: str = "import",
-) -> AsyncIterator[None]:
-    """Hold ``gate``, waiting for it no later than ``deadline`` and only until
-    ``closing`` is set, where either is given.
-
-    A wait cut short refuses the import as busy: nothing was written, and the
-    gate being held this long, or the app shutting down, is the machine's
-    state, not the package's fault. ``closing`` is read again once the gate is
-    held, since the gate may have come free in the same moment it was set.
-    """
-    try:
-        async with asyncio.timeout_at(deadline):
-            taken = await _acquired(gate, closing)
-    except TimeoutError:
-        raise _not_started(
-            f"This {what} waited too long for its turn and was not started."
-        ) from None
-    if not taken:
-        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
-    if closing is not None and closing.is_set():
-        gate.release()
-        raise _not_started(f"This machine is shutting down, so this {what} was not started.")
-    try:
-        yield
-    finally:
-        gate.release()
-
-
-async def _acquired(gate: asyncio.Lock, closing: asyncio.Event | None) -> bool:
-    """Take ``gate``, or give up waiting for it once ``closing`` is set; say which.
-
-    An acquire still waiting when this gives up is cancelled, and an
-    `asyncio.Lock` given a cancelled waiter's turn passes it on, so nothing is
-    left holding the gate.
-    """
-    if closing is None:
-        await gate.acquire()
-        return True
-    acquiring = asyncio.ensure_future(gate.acquire())
-    stopping = asyncio.ensure_future(closing.wait())
-    try:
-        await asyncio.wait({acquiring, stopping}, return_when=asyncio.FIRST_COMPLETED)
-    except BaseException:
-        # Cut short from outside — the deadline — perhaps just as the gate was
-        # handed over: then it is held here, and given back.
-        stopping.cancel()
-        if acquiring.done() and not acquiring.cancelled():
-            gate.release()
-        else:
-            acquiring.cancel()
-        raise
-    stopping.cancel()
-    if acquiring.done():
-        return True
-    acquiring.cancel()
-    return False
-
-
-def _not_started(why: str) -> HTTPException:
-    """The busy answer for an import that never got its turn."""
-    return HTTPException(
-        status_code=503,
-        detail=f"{why} Nothing was written; send it again.",
-        headers=_retry_after(),
-    )
+) -> AbstractAsyncContextManager[None]:
+    """:func:`backend.gate.turn`, refusing as busy with this route's
+    ``Retry-After``."""
+    return turn(gate, deadline, closing, what=what, headers=_retry_after())
 
 
 async def _write_in(
@@ -726,6 +764,7 @@ async def _write_in(
             origin=origin,
             recorded=recorded,
             already_loaded=None if overwrite else already_loaded,
+            installed_by=store.principal.key,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -869,7 +908,7 @@ async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 
 async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupation]:
     """Everything standing where the package would go, refused whole if any of
-    it is bundled.
+    it is bundled or was placed by another caller.
 
     Only items that arrived as packages. The bundled catalog ships with the
     image and the deployment mounts it read-only: it is a product asset, not
@@ -892,6 +931,25 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
             detail=(
                 f"{named} did not arrive here as a package, so it is not "
                 "something a download may replace. Nothing was removed."
+            ),
+        )
+    # A received item is its installer's to replace, and nobody else's: the
+    # catalog is shared, so a replacement by anyone would let one caller put
+    # their code in place of what another installed. Who installed it is never
+    # said, so a refusal cannot be used to learn whose an item is.
+    caller = store.principal.key
+    others = [
+        seen
+        for seen in in_the_way
+        if seen.where is not None and not await asyncio.to_thread(may_change, caller, seen.where)
+    ]
+    if others:
+        named = ", ".join(repr(seen.occupant) for seen in others)
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{named} was not placed here by you, so it is not something your "
+                "download may replace. Nothing was removed."
             ),
         )
     return in_the_way
@@ -1005,11 +1063,12 @@ def _require_package_type(header: str) -> None:
         )
 
 
-async def _admission(request: Request) -> asyncio.BoundedSemaphore:
+async def _admission(request: Request, owner: str) -> _Place:
     """A place at receiving a package, or a refusal to take this one now.
 
-    Returns the semaphore the place was taken from; whoever ends up holding the
-    place releases it there, once.
+    Returns the place; whoever ends up holding it releases it, once. A caller
+    holds at most one place at a time, across this route and `place_package`
+    (a 429 for a second), unless it is this machine's own user.
 
     Taken before the read rather than after it, which is the whole point. A
     limit reached once the body is here has already let the memory be spent —
@@ -1040,6 +1099,16 @@ async def _admission(request: Request) -> asyncio.BoundedSemaphore:
         # more place than the limit says.
         admissions = asyncio.BoundedSemaphore(MAX_CONCURRENT_IMPORTS)
         request.app.state.import_admissions = admissions
+    # One place a caller, so one signed-in caller sending package after package
+    # cannot hold every place there is. Not this machine's own user, who is the
+    # only caller of a build that hosts nobody else and has nobody to crowd out.
+    holders = getattr(request.app.state, "import_place_holders", None)
+    if holders is None:
+        holders = set()
+        request.app.state.import_place_holders = holders
+    counted = owner != LOCAL.key
+    if counted and owner in holders:
+        raise _holding_one()
 
     if not admissions.locked():
         # Taken without waiting, and asked for separately because `wait_for` is
@@ -1057,7 +1126,43 @@ async def _admission(request: Request) -> asyncio.BoundedSemaphore:
                 headers=_retry_after(),
             ) from None
 
-    return admissions
+    # Asked after the wait too: another package of the same caller's may have
+    # taken its place while this one waited.
+    if owner in holders:
+        admissions.release()
+        raise _holding_one()
+    if counted:
+        holders.add(owner)
+    return _Place(admissions, holders, owner if counted else None)
+
+
+class _Place:
+    """A place among the packages arriving, held by one caller until released."""
+
+    def __init__(
+        self, admissions: asyncio.BoundedSemaphore, holders: set[str], owner: str | None
+    ) -> None:
+        self._admissions = admissions
+        self._holders = holders
+        self._owner = owner
+
+    def release(self) -> None:
+        """Give the place back, once."""
+        self._admissions.release()
+        if self._owner is not None:
+            self._holders.discard(self._owner)
+
+
+def _holding_one() -> HTTPException:
+    """The answer to a caller asking for a second place while holding one."""
+    return HTTPException(
+        status_code=429,
+        detail=(
+            "You are already sending a package to this machine; send this one once "
+            "that one has finished."
+        ),
+        headers=_retry_after(),
+    )
 
 
 def _retry_after() -> dict[str, str]:

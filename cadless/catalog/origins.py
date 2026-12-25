@@ -49,6 +49,7 @@ ENGINE_PROVENANCE_KEYS = frozenset(
         "rebuilt",
         "signed",
         "closure",
+        "installed_by",
     }
 )
 

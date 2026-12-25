@@ -21,6 +21,8 @@ from fastapi import HTTPException
 from backend.routers import packages as packages_router
 from cadless.catalog.importer import imported_catalog_root, imported_domain_dir
 from cadless.config import settings
+from cadless.identity import LOCAL
+from cadless.scoped_store import ScopedStore
 from cadless.store import Store
 from tests.cls_fixtures import rebuild_without_a_worker
 
@@ -123,7 +125,7 @@ def _run(tmp_path, steps):
         async def place(payload: bytes, *, overwrite: bool = False):
             return await packages_router.place_package(
                 request,
-                store=store,
+                store=ScopedStore(store, LOCAL),
                 payload=payload,
                 origin="x.cls",
                 expected_digest=None,

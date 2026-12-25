@@ -30,11 +30,14 @@ from pydantic import BaseModel
 
 from backend.catalog_state import catalog_metadata, ledger_for
 from backend.deps import get_store
+from backend.gate import RETRY_AFTER_SECS, turn
 from backend.unstoppable import to_completion
 from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
 from cadless.catalog.importer import (
     RootScan,
     discard_item_dir,
+    imported_item_dir,
+    may_change,
     preview_items,
     received_origins,
     scan_startup_catalog,
@@ -77,6 +80,16 @@ BUNDLED_REFUSAL = (
     "This catalog item's files are in the catalog this app loads at startup, "
     "so removing it here would not outlast the next start."
 )
+
+
+def _not_yours(house_id: str) -> str:
+    """The refusal of a removal of a received item another caller placed, which
+    does not say whose it is."""
+    return (
+        f"{house_id!r} was not placed here by you, so it is not something you may "
+        "remove. Nothing was removed."
+    )
+
 
 # Said when a catalog root could not be read. Not a refusal about the item: the
 # app cannot see where this one's files are, and clearing a record on the
@@ -602,8 +615,23 @@ async def remove_catalog_item(
         raise HTTPException(status_code=404, detail="catalog item not found")
     ledger = ledger_for(store)
 
+    # Waited for no longer than an import job waits for its turn, nor past the
+    # app beginning to shut down: a gate held that long is a busy answer, with
+    # nothing removed. Both are the import jobs' own, made by the packages
+    # router once it serves an import, and only an import holds the gate for
+    # long; before any has run nothing does, and the wait is not bounded.
+    jobs = getattr(request.app.state, "import_jobs", None)
+    deadline = asyncio.get_running_loop().time() + jobs.deadline_secs if jobs is not None else None
+    closing = jobs.closing if jobs is not None else None
+
     async def guarded() -> None:
-        async with request.app.state.import_gate:
+        async with turn(
+            request.app.state.import_gate,
+            deadline,
+            closing,
+            what="removal",
+            headers={"Retry-After": str(RETRY_AFTER_SECS)},
+        ):
             await _remove_under_the_gate(store, ledger, house_id)
 
     await to_completion(guarded())
@@ -611,6 +639,16 @@ async def remove_catalog_item(
 
 async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: str) -> None:
     """The removal itself, which must finish once it starts. The caller holds the gate."""
+    # A received item is its installer's to remove, and nobody else's: the
+    # catalog is shared, so a removal by anyone would let one caller take away
+    # what another installed. Asked under the gate, which no import or other
+    # removal holds meanwhile, so the item asked about is the one removed. Who
+    # installed it is never said.
+    received = await asyncio.to_thread(imported_item_dir, house_id)
+    if received is not None and not await asyncio.to_thread(
+        may_change, store.principal.key, received
+    ):
+        raise HTTPException(status_code=403, detail=_not_yours(house_id))
     # One walk decides "did this arrive here" and does the removal, so nothing
     # can change underneath between asking and acting.
     if await remove_imported_house(store, ledger, house_id):
