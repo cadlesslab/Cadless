@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.3.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.2.0...backend-v3.3.0) (2026-12-25)
+
+
+### Features
+
+* place a format-2 package through place_package, and let only its installer replace an item ([#233](https://github.com/cadlesslab/Cadless/issues/233)) ([04bb73a](https://github.com/cadlesslab/Cadless/commit/04bb73a69624f142420dc2db6ad2ddf5f7d62c39))
+* write a node-edited tree of a build's parts as one script, and settle open review notes ([#232](https://github.com/cadlesslab/Cadless/issues/232)) ([c2ae02c](https://github.com/cadlesslab/Cadless/commit/c2ae02cef865a1ebf1ce5166713a6d1a0c0d009a))
+
 ## [3.2.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.1.0...backend-v3.2.0) (2026-12-22)
 
 
