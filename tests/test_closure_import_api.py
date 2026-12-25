@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.routers import packages as packages_router
+from cadless.assembly_guide import motion_payload
 from cadless.catalog import cli as cli_module
 from cadless.catalog import importer
 from cadless.catalog.cli import main
@@ -150,6 +151,92 @@ def test_the_fixture_plate_imported_by_route_opens_as_an_item_whose_version_buil
     assert rebuilt.codes == [flat.code]
     parts = run_script(version.code, "<opened>")["result"].solids()
     assert len(parts) == 3
+
+
+#: The flat motion a build measures for three parts, as the build worker writes
+#: it beside the exports: what an imported closure kept before its own.
+MEASURED = motion_payload([2, 1, 0], [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], []])
+
+
+def a_released_kit() -> tuple[bytes, dict]:
+    """A plate and a clamp placed whole, each member with a release: a closure
+    whose authored motion is chaptered. The package, and the motion its
+    flattened root carries."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    clamp = assembly(
+        "clamp",
+        [
+            member("jaw", jaw, release=[1.0, 0.0, 0.0]),
+            member("screw", screw, at=_pose(0, 6, 0), release=[0.0, 1.0, 0.0]),
+        ],
+    )
+    root = assembly(
+        "released-kit",
+        [member("plate", plate), member("clamp", clamp, at=_pose(0, 0, 10), release=[0, 0, 1.0])],
+    )
+    documents = [root, clamp, plate, jaw, screw]
+    items = {doc["key"]: item_from_document(doc) for doc in documents}
+    motion = flatten(items, root["key"]).motion
+    return pack_closure(documents, root["key"], meta=META), motion
+
+
+def measured_three_parts(rebuilt: FakeRebuild) -> None:
+    """Have the stand-in build three parts and measure :data:`MEASURED` for them."""
+    rebuilt.parts = ["plate", "jaw", "screw"]
+    rebuilt.files = {
+        **{f"model_p{part}.glb": b"glTF" for part in range(3)},
+        "assembly.json": json.dumps(MEASURED).encode(),
+    }
+
+
+def served_motion(client: TestClient, store: Store, project_id: int) -> dict:
+    (version,) = asyncio.run(store.list_versions(project_id))
+    answer = client.get(f"/versions/{version.id}/artifacts/assembly")
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+def test_an_imported_closure_serves_its_authored_chaptered_motion_not_the_measured_one(
+    client, store, rebuilt
+):
+    payload, authored = a_released_kit()
+    assert authored["motion"] == 2
+    measured_three_parts(rebuilt)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    served = served_motion(client, store, answer.json()["project_id"])
+    assert served == authored
+    assert [chapter["name"] for chapter in served["chapters"]] == ["clamp", "released-kit"]
+
+
+def test_an_imported_closure_with_no_authored_motion_keeps_the_measured_one(client, store, rebuilt):
+    payload, docs = fixture_plate()
+    items = {doc["key"]: item_from_document(doc) for doc in docs.values()}
+    assert flatten(items, docs["root"]["key"]).motion is None
+    measured_three_parts(rebuilt)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert served_motion(client, store, answer.json()["project_id"]) == MEASURED
+
+
+def test_the_cli_keeps_an_imported_closure_s_authored_motion(store, tmp_path, rebuilt, capsys):
+    payload, authored = a_released_kit()
+    measured_three_parts(rebuilt)
+    path = tmp_path / "released-kit.cls"
+    path.write_bytes(payload)
+
+    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert code == 0, capsys.readouterr().out
+    item = imported_catalog_root() / "mech-catalog" / "released-kit"
+    (step,) = json.loads((item / "manifest.json").read_text())["steps"]
+    assert json.loads((item / step["artifacts"]["assembly"]).read_text()) == authored
 
 
 @pytest.mark.parametrize("quota", ["MOST_HELD_ITEMS_PER_SOURCE", "MOST_HELD_BYTES_PER_SOURCE"])

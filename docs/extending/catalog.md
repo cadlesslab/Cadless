@@ -435,8 +435,12 @@ closure it opens (`closure`: the root key and the format-2 digest). That package
 then goes the format-1 way: checked, rebuilt on the build worker, placed and
 loaded, so the item's one version's code is the flattened script, built at its
 domain's scale, and that version holds the root's node (its declared interface,
-offers resolved) for a search to find. The flattened motion is not written into
-the opened item yet.
+offers resolved) for a search to find. Where the closure has a motion (some
+member comes off along a release), the opened item keeps the flattened motion,
+chapters included, in place of the one its rebuild measured; it is handed to the
+import by the entrance holding the opening, never carried in a package, and read
+back over the rebuilt parts before the item is placed. A closure with none keeps
+the measured motion.
 
 The store holds at most 10,000 items and 1 GiB, counted by holds: each
 holder's hold counts, so a key held by two callers counts twice. Every item of

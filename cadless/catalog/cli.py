@@ -159,6 +159,7 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
     path = Path(args.file)
     added: list[str] = []
     placed: Path | None = None
+    motion: bytes | None = None
     try:
         with path.open("rb") as fp:
             package = read_cls(fp, expected_digest=args.digest or None)
@@ -170,13 +171,14 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             refuse_past_store_caps(totals, opening.sizes)
             added = await store.hold_imported(opening.sizes, owner=LOCAL.key)
             import_closure(package, stored=totals)
-            package = opening.package
+            package, motion = opening.package, opening.motion
         already = set((await store.catalog_item_ids()).values())
         result = import_package(
             package,
             origin=f"the file {path.name}",
             already_loaded=already,
             installed_by=LOCAL.key,
+            motion=motion,
         )
         placed = result.item_dir
         pid = await load_house(store, ledger, placed)
