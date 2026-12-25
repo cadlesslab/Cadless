@@ -35,12 +35,14 @@ Which checks a build faces
 --------------------------
 A turn that asked for an assembly faces every check, against the printer it is
 for. Any other build of several parts faces :data:`PARTS_CHECKS` alone: whether
-two parts share volume, which is wrong in any model. Fitting the bed is
+two parts share volume, which is wrong in any model, and whether a part stands
+clear of every other, which in a model of parts meant to go together is a part
+left floating -- a table top built above its legs. Fitting the bed is
 :mod:`cadless.print_fit`'s question for a build nobody asked to split, as it is
 for a lone part nobody asked to split -- a lone part on a turn that did ask is
-held to the room here, by :func:`evaluate_lone_part`; parts that touch nothing
-are not wrong in a model nobody asked to join -- an exploded view, a set of
-separate objects; and a part that cannot come out is not wrong in one printed in
+held to the room here, by :func:`evaluate_lone_part`; parts are not held to a
+printer's clearance, or to forming one connected whole, in a model nobody asked
+to join; and a part that cannot come out is not wrong in one printed in
 place -- a chain, a ball in a cage. The requested size is held to by
 :func:`evaluate_requested_size` on a turn that asked and gave one, whatever the
 build came back as: one part, a measured split, or parts nothing could measure.
@@ -101,6 +103,13 @@ MATING_TOLERANCE_FLOOR_MM = 1.0
 MATING_TOLERANCE_MOST_MM = (
     PRINTER_PROFILE_LIMITS["printer_joint_clearance"][1] * MATING_TOLERANCE_FACTOR
 )
+
+#: How far a part may sit from its nearest neighbour and still count as touching
+#: one, in a build nobody asked to join. The floor of the mating tolerance and
+#: no printer's own figure: a build that never asked was built for no printer,
+#: and what it is held to is that a part meant to rest on or fasten to another
+#: meets it, give or take the gap a joint that moves is left.
+CONTACT_TOLERANCE_MM = MATING_TOLERANCE_FLOOR_MM
 
 #: Below this shared volume a boolean intersection is arithmetic noise rather than
 #: interpenetration. Faces that merely touch intersect at exactly zero, and the
@@ -497,8 +506,16 @@ class AssemblyReport:
 #: Every check of the parts, for a turn that asked for an assembly.
 ASSEMBLY_CHECKS = frozenset({"fit", "overlap", "mating", "order"})
 
+#: The name the contact check goes by: that no part stands clear of every other.
+#: Not among :data:`ASSEMBLY_CHECKS`, whose mating check says the same of a
+#: loose part, in a joint's words, and more.
+CONTACT_CHECK = "contact"
+
 #: The checks any other build of several parts faces (see the module docstring).
-PARTS_CHECKS = frozenset({"overlap"})
+PARTS_CHECKS = frozenset({"overlap", CONTACT_CHECK})
+
+# Every name :func:`evaluate_assembly` judges under.
+_KNOWN_CHECKS = ASSEMBLY_CHECKS | {CONTACT_CHECK}
 
 #: The name the requested-size check goes by in a verdict. In neither set above:
 #: it judges the whole build rather than its parts, through
@@ -548,7 +565,7 @@ def evaluate_assembly(
     change what the sentences call a part and nothing that is judged.
     """
     report = AssemblyReport()
-    for name in sorted(checks - ASSEMBLY_CHECKS):
+    for name in sorted(checks - _KNOWN_CHECKS):
         report.unchecked.append(f"no check is named {name!r}, so nothing was judged under it")
     if measurements is None:
         return report
@@ -578,6 +595,8 @@ def evaluate_assembly(
     if "overlap" in checks:
         _check_overlap(measurements, report, labels, joined="mating" in checks)
     _check_mating(measurements, spec, report, labels, judge="mating" in checks)
+    if CONTACT_CHECK in checks and "mating" not in checks:
+        _check_contact(measurements, report, labels)
     if "order" in checks:
         _check_order(measurements, report, labels)
     return report
@@ -1005,6 +1024,39 @@ def _check_mating(
             f"the parts fall into {len(groups)} separate groups that do not meet each other, "
             "so they do not reassemble into one shape"
         )
+
+
+def _check_contact(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequence[str]) -> None:
+    """Name each part measured clear of every other part.
+
+    Said only of a part whose distance to every other was measured, and nothing
+    is said of one that was not: a build nobody asked to join is not refused
+    over a joint's measurement, and calling a part apart on a distance nobody
+    took sends the repair after parts that may meet. Nor of a part the order
+    search showed trapped: a link of a chain or a ball in a cage touches
+    nothing and is held all the same, by the parts it cannot come out of.
+    """
+    count = len(m.part_bboxes)
+    neighbours, _problems, measured = _read_gaps(m.gaps, count, CONTACT_TOLERANCE_MM, labels)
+    seen: Counter[int] = Counter(part for pair in measured for part in pair)
+    held = {index for index in m.trapped if type(index) is int}
+    alone = [
+        index
+        for index in range(count)
+        if not neighbours[index] and seen[index] == count - 1 and index not in held
+    ]
+    if not alone:
+        return
+    names = [_at(labels, index) for index in alone]
+    which = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    one = len(names) == 1
+    report.failures.append(
+        f"{which} {'touches' if one else 'touch'} no other part: {'it' if one else 'each'} "
+        f"comes no closer than {_size1(CONTACT_TOLERANCE_MM)} mm to any of them; a part that "
+        "rests on or fastens to another must meet it, so place it where its face lies on the "
+        "other's -- faces that only touch share no volume -- and keep every size the request "
+        "gave"
+    )
 
 
 def _is_permutation(order, count: int) -> bool:

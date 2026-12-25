@@ -245,7 +245,9 @@ def test_an_accepted_edit_keeps_its_motion_and_draws_no_guide(client, store):
     and this edit has no turn to show them in."""
     _pid, vid = _seed(store, code=TWO_BOXES, params={"gap": 5})
 
-    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 10}})
+    # Near enough to count as meeting: parts standing apart are a finding, and
+    # a build with one is not described.
+    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 0.5}})
 
     assert r.status_code == 200, r.text
     kinds = {a["kind"] for a in r.json()["version"]["artifacts"]}

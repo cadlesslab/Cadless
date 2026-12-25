@@ -121,7 +121,7 @@ def test_an_unasked_rebuild_whose_parts_share_volume_is_kept_with_its_verdict(mo
 
     assert rb.ok is True
     assert rb.assembly["ok"] is False
-    assert rb.assembly["checks"] == ["overlap"]
+    assert rb.assembly["checks"] == ["contact", "overlap"]
     assert any("share" in line for line in rb.assembly["failures"]), rb.assembly["failures"]
 
 

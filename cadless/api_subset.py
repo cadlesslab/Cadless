@@ -310,10 +310,14 @@ Assemblies: a model of several parts is a Compound of separate solids.
     the finished product with Pos(...) * Rot(...) * part.
   * Give every part a name: part.label = "wheel_fl". Give a sub-assembly its own
     Compound(children=[...], label="front_axle"); nesting is allowed.
-  * Leave clearance at every joint so that no two parts share any volume (the
-    engine measures this), and never fuse two parts that must move or be printed
-    apart -- a part printed in place, like a link of a chain, is still its own
-    part.
+  * A part that rests on or is fastened to another meets it face to face, at the
+    sizes asked: a table top sits on its legs, with no gap between them. Faces
+    that only touch are fine; no two parts share any volume (the engine measures
+    both).
+  * Leave clearance only at a joint that moves or is printed in place -- a
+    hinge, a slide, a link of a chain -- and take it out of the hole or socket,
+    never out of a size the request gave. Never fuse two parts that must move or
+    be printed apart: a part printed in place is still its own part.
   * result = Compound(children=[...]) of the parts. A one-part model is just that
     part.
 """

@@ -13,6 +13,7 @@ import math
 import pytest
 
 from cadless.assembly_check import (
+    CONTACT_CHECK,
     ORDER_ENDINGS,
     ORDER_ERROR_KINDS,
     PARTS_CHECKS,
@@ -1227,10 +1228,82 @@ def test_the_parts_checks_do_not_hold_a_part_to_the_bed():
     assert report.ok
 
 
-def test_the_parts_checks_let_parts_stand_apart():
-    """An exploded view, or a set of separate objects, is not a failed joint."""
+def test_the_parts_checks_name_a_part_that_touches_no_other():
+    # A top left 50 mm clear of its legs: wrong whatever the printer, and without
+    # the build having been asked for joints.
+    names = ["leg_a", "leg_b", "top"]
+    m = _m(
+        part_bboxes=[[40.0, 40.0, 430.0]] * 2 + [[400.0, 400.0, 20.0]],
+        gaps=[[0, 1, 0.0], [0, 2, 50.0], [1, 2, 50.0]],
+        order=[0, 1, 2],
+    )
+    report = evaluate_assembly(m, SPEC, checks=PARTS_CHECKS, names=names)
+    assert report.unchecked == []
+    (why,) = report.failures
+    assert why.startswith("top touches no other part: it comes no closer than 1 mm to any")
+    assert "leg_a" not in why and "leg_b" not in why
+
+
+def test_the_parts_checks_name_every_part_that_stands_apart_in_one_sentence():
     report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC, checks=PARTS_CHECKS)
-    assert report.ok
+    (why,) = report.failures
+    assert why.startswith("part 1 and part 2 touch no other part: each comes no closer than 1 mm")
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.2, 1.0])
+def test_the_parts_checks_report_nothing_of_parts_that_meet(gap):
+    # Touching, or as near as a joint that moves is left: the same for every
+    # printer, so not the clearance one printer's profile happens to hold.
+    wide = AssemblySpec(volume=SPEC.volume, clearance_mm=2.0)
+    assert evaluate_assembly(_m(gaps=[[0, 1, gap]]), wide, checks=PARTS_CHECKS).ok
+    assert evaluate_assembly(_m(gaps=[[0, 1, gap]]), SPEC, checks=PARTS_CHECKS).ok
+
+
+def test_the_parts_checks_hold_touching_to_the_same_distance_for_every_printer():
+    # Within a wide clearance's mating tolerance, and still apart.
+    wide = AssemblySpec(volume=SPEC.volume, clearance_mm=2.0)
+    report = evaluate_assembly(_m(gaps=[[0, 1, 3.0]]), wide, checks=PARTS_CHECKS)
+    assert len(report.failures) == 1
+
+
+@pytest.mark.parametrize("gaps", [[], [[0, 1, math.nan]], [["x"]]])
+def test_a_part_is_not_said_to_touch_nothing_over_a_distance_nobody_measured(gaps):
+    m = _m(
+        part_bboxes=[[10.0, 10.0, 10.0]] * 3,
+        gaps=[[0, 2, 0.0], *gaps],
+        order=[0, 1, 2],
+    )
+    report = evaluate_assembly(m, SPEC, checks=PARTS_CHECKS)
+    # Part 2's distance to part 1 was never measured, so nothing calls it apart;
+    # and a build nobody asked to join is not refused over a joint's measurement.
+    assert report.failures == []
+    assert report.unchecked == []
+
+
+def test_a_captive_part_that_touches_nothing_is_not_said_to_float():
+    # A ball in a cage: clear of the cage all round, and neither comes off the
+    # other. A third part standing off from both is still named.
+    caged = _m(
+        part_bboxes=[[30.0, 30.0, 30.0], [10.0, 10.0, 10.0], [5.0, 5.0, 5.0]],
+        gaps=[[0, 1, 2.0], [0, 2, 40.0], [1, 2, 52.0]],
+        order=None,
+        trapped=[0, 1],
+    )
+    report = evaluate_assembly(caged, SPEC, checks=PARTS_CHECKS, names=["cage", "ball", "cap"])
+    (why,) = report.failures
+    assert why.startswith("cap touches no other part")
+
+
+def test_a_turn_that_asked_says_a_loose_part_once_in_the_mating_check_s_words():
+    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC)
+    assert [f for f in report.failures if "touch" in f] == []
+    assert sum("mates with nothing" in f for f in report.failures) == 1
+
+
+def test_the_contact_check_is_one_a_caller_may_name():
+    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC, checks=frozenset({CONTACT_CHECK}))
+    assert report.unchecked == []
+    assert len(report.failures) == 1
 
 
 def test_the_parts_checks_still_describe_the_joints():
