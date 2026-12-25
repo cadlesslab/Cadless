@@ -324,8 +324,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    assembly, whether a build of one part fits the bed at all and whether the
    whole build is the overall size the request gave. A turn that asked for an
    assembly is held to every check against its printer; any other build only to
-   whether two parts share volume and whether a part stands clear of every other
-   — the bed, a printer's clearance, and a part that cannot come out being no
+   whether two parts share volume — the bed, a printer's clearance, parts that
+   stand apart (noted, not ruled) and a part that cannot come out being no
    fault in a model nobody asked to split or join. That check on an assembly
    turn is the one that can end a turn rather than only prolong it: a build
    whose parts overlap, do not fit the bed, do not mate, or admit no

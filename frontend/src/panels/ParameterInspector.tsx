@@ -66,6 +66,8 @@ export function ParameterInspector({ readOnly = false }: { readOnly?: boolean } 
   // Only beside the version it is about: once another one is on screen, what
   // the check said of this edit says nothing about the model in view.
   const shown = outcome?.versionId === version.id ? outcome : null;
+  const ruled =
+    shown?.findings != null && shown.findings.failures.length + shown.findings.unchecked.length > 0;
 
   return (
     <div className="params">
@@ -93,9 +95,10 @@ export function ParameterInspector({ readOnly = false }: { readOnly?: boolean } 
       })}
       {shown && !shown.ok && (
         // The reason, unless the check's findings below already give it: the
-        // error of a refused assembly restates them.
+        // error of a refused assembly restates them. What the check only noted
+        // is no reason.
         <p className="params-error" role="alert">
-          The edit was not kept{shown.error && !shown.findings ? `: ${shown.error}` : "."}
+          The edit was not kept{shown.error && !ruled ? `: ${shown.error}` : "."}
         </p>
       )}
       {shown?.findings && <AssemblyCheck {...shown.findings} kept={shown.ok} />}

@@ -744,15 +744,25 @@ def test_a_build_that_did_not_ask_is_not_held_to_the_bed(monkeypatch):
     assert gen.repairs == 0
 
 
-def test_an_unasked_part_that_touches_no_other_is_repaired_and_then_handed_over(monkeypatch):
+def test_an_unasked_part_that_touches_no_other_is_noted_and_never_repaired(monkeypatch):
+    """Parts standing apart are no fault in a build nobody asked to join: said
+    beside the verdict, with the build accepted, described and not sent back."""
     gen = FakeGen()
-    result, _ = _run(gen, _loose_and_oversized(), monkeypatch, assembly=None, tries=2)
-    assert gen.repairs == 1
-    assert "touch no other part" in gen.last_repair_error
-    # Nobody asked for an assembly, so the last attempt is handed over with it.
+    result, events = _run(gen, _loose_and_oversized(), monkeypatch, assembly=None, tries=3)
+    assert gen.repairs == 0
     assert result.ok
-    assert result.assembly["ok"] is False
-    assert any("touch no other part" in f for f in result.assembly["failures"])
+    assert result.assembly["ok"] is True
+    assert result.assembly["failures"] == []
+    (note,) = result.assembly["notes"]
+    assert note.startswith("part 1 and part 2 touch no other part")
+    assert ("assembly", "ok") in _stages(events)
+    assert ("assembly", "error") not in _stages(events)
+
+
+def test_a_verdict_with_nothing_to_note_carries_an_empty_list(monkeypatch):
+    for assembly in (None, SPEC):
+        result, _ = _run(FakeGen(), _sound(), monkeypatch, assembly=assembly)
+        assert result.assembly["notes"] == []
 
 
 def test_a_turn_that_asked_is_still_held_to_the_bed(monkeypatch):
@@ -817,7 +827,7 @@ def test_the_verdict_says_which_checks_the_build_was_held_to(monkeypatch):
     asked, _ = _run(FakeGen(), _sound(), monkeypatch)
     unasked, _ = _run(FakeGen(), _sound(), monkeypatch, assembly=None)
     assert asked.assembly["checks"] == ["fit", "mating", "order", "overlap"]
-    assert unasked.assembly["checks"] == ["contact", "overlap"]
+    assert unasked.assembly["checks"] == ["overlap"]
 
 
 def test_an_unasked_failure_is_reported_as_a_failed_stage(monkeypatch):

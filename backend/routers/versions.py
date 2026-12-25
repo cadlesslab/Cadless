@@ -70,6 +70,7 @@ class ReparametrizeRequest(BaseModel):
 class AssemblyFindingsOut(BaseModel):
     failures: list[str]
     unchecked: list[str]
+    notes: list[str] = []
 
 
 class ReparametrizeResponse(BaseModel):

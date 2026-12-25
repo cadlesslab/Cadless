@@ -198,11 +198,13 @@ function guideFromInput(input: Record<string, unknown> | null | undefined) {
  * so an entry of the wrong type cannot reach the page as something else. */
 function findingsFrom(verdict: unknown): AssemblyFindings | null {
   if (typeof verdict !== "object" || verdict === null) return null;
-  const { failures, unchecked } = verdict as Record<string, unknown>;
+  const { failures, unchecked, notes } = verdict as Record<string, unknown>;
   const words = (raw: unknown) =>
     Array.isArray(raw) ? raw.filter((l): l is string => typeof l === "string" && l.trim() !== "") : [];
-  const found = { failures: words(failures), unchecked: words(unchecked) };
-  return found.failures.length || found.unchecked.length ? found : null;
+  const noted = words(notes);
+  const found: AssemblyFindings = { failures: words(failures), unchecked: words(unchecked) };
+  if (noted.length) found.notes = noted;
+  return found.failures.length || found.unchecked.length || noted.length ? found : null;
 }
 
 // Parsed once per stored block: the transcript is rebuilt on every streamed

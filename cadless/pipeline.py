@@ -144,6 +144,7 @@ def _judge_parts(
                 "measured": True,
                 "failures": list(lone.failures),
                 "unchecked": list(lone.unchecked),
+                "notes": list(lone.notes),
                 "joints": None,
                 "releases": [],
                 "checks": [
@@ -177,6 +178,9 @@ def _judge_parts(
         "measured": True,
         "failures": list(report.failures),
         "unchecked": list(report.unchecked),
+        # What the check saw and held against nothing: for a reader, and no part
+        # of ``ok`` or of what a repair is sent after.
+        "notes": list(report.notes),
         "joints": report.joints,
         # Off the measurements rather than the verdict: which way a part came out
         # is something measured, not something ruled, and the report carries
@@ -248,8 +252,9 @@ class GenerationResult:
     #: The assembly check of the build this result carries, or ``None`` where
     #: there was nothing to check: a build of one part on a turn that did not ask
     #: for an assembly. ``{"ok", "order", "attempt", "measured"}``, plus
-    #: ``failures``, ``unchecked``, ``joints``, ``releases`` and ``checks`` (which
-    #: of them the build was held to) once something was measured.
+    #: ``failures``, ``unchecked``, ``notes`` (what was seen and held against
+    #: nothing), ``joints``, ``releases`` and ``checks`` (which of them the build
+    #: was held to) once something was measured.
     #:
     #: ``joints`` is one sorted neighbour list per part, and ``releases`` one unit
     #: heading per part -- the way the order search took that part out -- with an

@@ -659,7 +659,12 @@ export function ChatMessage({
             frames={msg.frames}
           />
         ) : msg.kind === "assembly-findings" ? (
-          <AssemblyCheck failures={msg.failures} unchecked={msg.unchecked} kept={msg.kept} />
+          <AssemblyCheck
+            failures={msg.failures}
+            unchecked={msg.unchecked}
+            notes={msg.notes}
+            kept={msg.kept}
+          />
         ) : msg.kind === "result" ? (
           <ResultByVersion
             versionId={msg.versionId}

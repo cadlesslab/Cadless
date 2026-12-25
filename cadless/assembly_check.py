@@ -35,9 +35,11 @@ Which checks a build faces
 --------------------------
 A turn that asked for an assembly faces every check, against the printer it is
 for. Any other build of several parts faces :data:`PARTS_CHECKS` alone: whether
-two parts share volume, which is wrong in any model, and whether a part stands
-clear of every other, which in a model of parts meant to go together is a part
-left floating -- a table top built above its legs. Fitting the bed is
+two parts share volume, which is wrong in any model. Parts that stand apart are
+no fault there -- a set of pieces is a model too -- but a part measured clear of
+every other is noted, in ``notes``, which no verdict turns on: a table top built
+above its legs is worth a sentence, and not a repair. A caller that wants it
+ruled names :data:`CONTACT_CHECK`, and it is then a failure. Fitting the bed is
 :mod:`cadless.print_fit`'s question for a build nobody asked to split, as it is
 for a lone part nobody asked to split -- a lone part on a turn that did ask is
 held to the room here, by :func:`evaluate_lone_part`; parts are not held to a
@@ -583,6 +585,9 @@ class AssemblyReport:
     #: How the order check ended, as :attr:`AssemblyMeasurements.search` words
     #: it. ``None`` where the order was not judged.
     search: dict | None = None
+    #: What the check saw and holds against nothing: sentences for a reader,
+    #: outside :attr:`ok` and :meth:`repair_signal`.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -590,7 +595,7 @@ class AssemblyReport:
 
         An ``unchecked`` entry counts against it. That is the whole difference
         between this and :class:`cadless.assertions.AssertionReport`, and the
-        reason is in the module docstring.
+        reason is in the module docstring. A note does not.
         """
         return not self.failures and not self.unchecked
 
@@ -611,12 +616,13 @@ class AssemblyReport:
 ASSEMBLY_CHECKS = frozenset({"fit", "overlap", "mating", "order"})
 
 #: The name the contact check goes by: that no part stands clear of every other.
-#: Not among :data:`ASSEMBLY_CHECKS`, whose mating check says the same of a
-#: loose part, in a joint's words, and more.
+#: In neither set here, so it fails a build only for a caller that names it:
+#: :data:`ASSEMBLY_CHECKS`' mating check says the same of a loose part, in a
+#: joint's words, and more, and a build held to neither has such a part noted.
 CONTACT_CHECK = "contact"
 
 #: The checks any other build of several parts faces (see the module docstring).
-PARTS_CHECKS = frozenset({"overlap", CONTACT_CHECK})
+PARTS_CHECKS = frozenset({"overlap"})
 
 # Every name :func:`evaluate_assembly` judges under.
 _KNOWN_CHECKS = ASSEMBLY_CHECKS | {CONTACT_CHECK}
@@ -664,7 +670,9 @@ def evaluate_assembly(
     where it does not say which check it bears on; a name that is no check is
     reported rather than ignored, so a misspelling cannot pass a build unjudged.
     The joints are described whichever are named: a guide to parts that came
-    apart still says which ones touch.
+    apart still says which ones touch. A part measured clear of every other is a
+    failure under :data:`CONTACT_CHECK`, the mating check's to say where that is
+    named, and otherwise a note.
 
     ``names`` are the parts' names in part order, as their build gave them; they
     change what the sentences call a part and nothing that is judged.
@@ -708,8 +716,8 @@ def evaluate_assembly(
     _check_mating(
         measurements, spec, report, labels, judge="mating" in checks, clearances=clearances
     )
-    if CONTACT_CHECK in checks and "mating" not in checks:
-        _check_contact(measurements, report, labels)
+    if "mating" not in checks:
+        _check_contact(measurements, report, labels, fails=CONTACT_CHECK in checks)
     if "order" in checks:
         _check_order(measurements, report, labels)
     return report
@@ -1204,8 +1212,10 @@ def _pair_tolerances(
     return own, problems
 
 
-def _check_contact(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequence[str]) -> None:
-    """Name each part measured clear of every other part.
+def _check_contact(
+    m: AssemblyMeasurements, report: AssemblyReport, labels: Sequence[str], *, fails: bool
+) -> None:
+    """Name each part measured clear of every other part: a failure where ``fails``, else a note.
 
     Said only of a part whose distance to every other was measured, and nothing
     is said of one that was not: a build nobody asked to join is not refused
@@ -1228,13 +1238,21 @@ def _check_contact(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequ
     names = [_at(labels, index) for index in alone]
     which = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
     one = len(names) == 1
-    report.failures.append(
+    seen_apart = (
         f"{which} {'touches' if one else 'touch'} no other part: {'it' if one else 'each'} "
-        f"comes no closer than {_size1(CONTACT_TOLERANCE_MM)} mm to any of them; a part that "
-        "rests on or fastens to another must meet it, so place it where its face lies on the "
-        "other's -- faces that only touch share no volume -- and keep every size the request "
-        "gave"
+        f"comes no closer than {_size1(CONTACT_TOLERANCE_MM)} mm to any of them; "
     )
+    if fails:
+        report.failures.append(
+            seen_apart + "a part that rests on or fastens to another must meet it, so place it "
+            "where its face lies on the other's -- faces that only touch share no volume -- and "
+            "keep every size the request gave"
+        )
+    else:
+        report.notes.append(
+            seen_apart + "parts that stand apart are no fault, and one meant to rest on or "
+            "fasten to another would meet it face to face"
+        )
 
 
 def _is_permutation(order, count: int) -> bool:

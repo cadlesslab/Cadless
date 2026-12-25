@@ -405,6 +405,15 @@ describe("messagesFromBlocks", () => {
     expect(msgs[1]).toMatchObject({ failures: [FAILURE], kept: true });
   });
 
+  it("shows what the check only noted on a build it accepted", () => {
+    const note = "top touches no other part: it comes no closer than 1 mm to any of them";
+    const msgs = messagesFromBlocks([
+      storedResult({ ok: true, assembly: { ok: true, failures: [], unchecked: [], notes: [note, 4] } }),
+    ]);
+    expect(msgs.map((m) => m.kind)).toEqual(["text", "assembly-findings"]);
+    expect(msgs[1]).toMatchObject({ failures: [], unchecked: [], notes: [note], kept: true });
+  });
+
   it("keeps only the findings that are words", () => {
     const msgs = messagesFromBlocks([
       storedResult({ ok: false, assembly: { failures: [FAILURE, 3, "  "], unchecked: [null] } }),

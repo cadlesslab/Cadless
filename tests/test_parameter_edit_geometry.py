@@ -41,19 +41,20 @@ def test_an_edit_that_breaks_an_assembly_is_refused(tmp_path):
 
 
 def test_an_accepted_edit_is_described(tmp_path):
-    out = _default_reparametrize(TWO_BOXES, {"gap": 0.5}, export_dir=str(tmp_path))
+    out = _default_reparametrize(TWO_BOXES, {"gap": 10}, export_dir=str(tmp_path))
 
     assert out["ok"] is True, out["error"]
     assert out["guide"]["parts"] == ["left", "right"]
 
 
-def test_an_edit_that_leaves_a_part_touching_no_other_is_kept_with_the_finding(tmp_path):
+def test_an_edit_that_leaves_parts_apart_is_accepted_and_described_with_a_note(tmp_path):
     out = _default_reparametrize(TWO_BOXES, {"gap": 10}, export_dir=str(tmp_path))
 
-    assert out["ok"] is True  # nobody asked for an assembly, so it is kept...
-    assert out["assembly"]["ok"] is False  # ...with the parts standing apart on it
-    assert any("left and right touch no other part" in f for f in out["assembly"]["failures"])
-    assert out["guide"] is None
+    assert out["assembly"]["ok"] is True
+    assert out["assembly"]["failures"] == []
+    (note,) = out["assembly"]["notes"]
+    assert note.startswith("left and right touch no other part")
+    assert out["guide"]["parts"] == ["left", "right"]
 
 
 def test_an_edit_exports_its_files_where_the_turn_collects_them(tmp_path):

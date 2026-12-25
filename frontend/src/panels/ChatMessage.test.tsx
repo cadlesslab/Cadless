@@ -338,6 +338,21 @@ describe("ChatMessage", () => {
     expect(within(box).queryByText("On a build that was not kept.")).toBeNull();
   });
 
+  it("shows what the check only noted under a heading of its own", () => {
+    const note = "top touches no other part: it comes no closer than 1 mm to any of them";
+    const { getByRole, queryByText } = renderMsg({
+      kind: "assembly-findings",
+      id: "m21-a0",
+      failures: [],
+      unchecked: [],
+      notes: [note],
+      kept: true,
+    });
+    const box = getByRole("group", { name: "Assembly check" });
+    expect(within(box).getByRole("list", { name: "Noted, not a fault" }).textContent).toBe(note);
+    expect(queryByText("Not accepted")).toBeNull();
+  });
+
   it("leaves out a heading whose list is empty", () => {
     const { queryByText } = renderMsg({
       kind: "assembly-findings",

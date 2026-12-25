@@ -223,13 +223,14 @@ export type ChatEvent =
   // stream arrives on a 200, and has no status of its own.
   | { event: "error"; detail: string; status?: number };
 
-/** What the assembly check found wrong with a build, in its own words.
+/** What the assembly check has to say of a build, in its own words.
  *
  * `failures` are what it ruled against; `unchecked` what it could not establish
- * either way. */
+ * either way; `notes` what it saw and holds against nothing. */
 export interface AssemblyFindings {
   failures: string[];
   unchecked: string[];
+  notes?: string[];
 }
 
 /** One render the critique reviewer was shown: which way the camera was pointing,

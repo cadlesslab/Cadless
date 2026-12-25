@@ -100,6 +100,7 @@ class SplitRequest(BaseModel):
 class AssemblyFindingsOut(BaseModel):
     failures: list[str]
     unchecked: list[str]
+    notes: list[str] = []
 
 
 class ChangeResponse(BaseModel):
