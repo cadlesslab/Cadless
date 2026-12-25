@@ -641,12 +641,106 @@ def test_placements_past_the_parts_a_step_places_are_refused_before_any_is_read(
         thumbnail.load_placed_meshes(solids, [(solid, location)] * 2001)
 
 
-def test_more_distinct_solids_than_a_drawing_reads_are_refused_before_any_is_read(tmp_path):
+def test_more_distinct_solids_than_a_drawing_reads_unbounded_are_refused_before_any_is_read(
+    tmp_path,
+):
     solids = [tmp_path / f"solid_{n}.glb" for n in range(65)]  # never read: none exists
-    location = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    placed = [(n, _HOME) for n in range(65)]
 
-    with pytest.raises(thumbnail.DrawingTooLarge, match="65 > 64"):
-        thumbnail.load_placed_meshes(solids, [(n, location) for n in range(65)])
+    # With nothing else bounding what is read, the count of solids is the bound;
+    # one bound alone leaves the other cost open, so it lifts nothing.
+    for bounds in ({}, {"most_bytes": 10**6}, {"most_drawn": 10**6}):
+        with pytest.raises(thumbnail.DrawingTooLarge, match="65 > 64"):
+            thumbnail.load_placed_meshes(solids, placed, **bounds)
+
+
+def _kit_of_solids(item: Path, solids: int, parts: int):
+    """An item whose one step keeps ``solids`` one-triangle solids and places ``parts`` of them."""
+    from cadless.catalog.manifest import CatalogManifest
+
+    (item / "artifacts").mkdir(parents=True)
+    artifacts = {}
+    for n in range(solids):
+        corners = np.array([[n, 0, 0], [n + 0.001, 0, 0], [n, 0.002, 0]], dtype="<f4").tobytes()
+        (item / "artifacts" / f"solid_{n}.glb").write_bytes(_glb(_triangle(), corners))
+        artifacts["solid_glb" if n == 0 else f"solid_glb:{n}"] = f"artifacts/solid_{n}.glb"
+    step = {
+        "index": 1,
+        "instruction": "s",
+        "code": "steps/01.py",
+        "artifacts": artifacts,
+        "placements": [{"solid": n % solids, "location": _HOME} for n in range(parts)],
+    }
+    return CatalogManifest.model_validate({"id": "kit", "name": "Kit", "steps": [step]})
+
+
+def test_a_kit_of_517_parts_over_270_solids_is_drawn_within_the_bounds_an_import_holds(tmp_path):
+    from cadless.catalog import importer
+
+    manifest = _kit_of_solids(tmp_path, solids=270, parts=517)
+    drawn: list[np.ndarray] = []
+    original = thumbnail.RENDERERS[:]
+    thumbnail.RENDERERS[:] = [lambda tris, path, size, **_: drawn.append(tris)] + original
+    try:
+        kept = importer._drawn(manifest, tmp_path)
+    finally:
+        thumbnail.RENDERERS[:] = original
+
+    assert kept.thumbnail == "artifacts/thumbnail.png"
+    assert len(drawn[0]) == 517
+
+
+def test_a_kit_of_many_solids_past_the_triangles_drawn_has_no_picture_and_no_copy(
+    tmp_path, monkeypatch
+):
+    from cadless import mesh_files
+    from cadless.catalog import importer
+
+    manifest = _kit_of_solids(tmp_path, solids=270, parts=517)
+    copied: list[int] = []
+    monkeypatch.setattr(mesh_files, "placed", lambda *a, **k: copied.append(1))
+    monkeypatch.setattr(importer, "DRAWN_MOST_TRIANGLES", 516)
+
+    # Refused, and the item is kept without a picture, as any drawing past a bound is.
+    assert importer._drawn(manifest, tmp_path).thumbnail is None
+    assert copied == []
+    solids = sorted((tmp_path / "artifacts").glob("solid_*.glb"))
+    with pytest.raises(thumbnail.DrawingTooLarge):
+        thumbnail.load_placed_meshes(
+            solids, [(n, _HOME) for n in range(270)], most_bytes=10**6, most_drawn=269
+        )
+
+
+def test_a_kit_of_many_solids_past_the_bytes_read_is_refused_before_any_is_read(
+    tmp_path, monkeypatch
+):
+    _kit_of_solids(tmp_path, solids=270, parts=270)
+    solids = sorted((tmp_path / "artifacts").glob("solid_*.glb"))
+    listed = sum(path.stat().st_size for path in solids)
+    monkeypatch.setattr(thumbnail, "load_mesh", lambda *a, **k: pytest.fail("a solid was read"))
+
+    with pytest.raises(thumbnail.MeshesTooLarge):
+        thumbnail.load_placed_meshes(
+            solids, [(n, _HOME) for n in range(270)], most_bytes=listed - 1, most_drawn=10**6
+        )
+
+
+def test_reading_a_kit_s_solids_is_on_the_drawing_s_clock(tmp_path, monkeypatch):
+    manifest = _kit_of_solids(tmp_path, solids=270, parts=270)
+    real, read = thumbnail.load_mesh, []
+
+    def counted(path, **bounds):
+        read.append(path)
+        return real(path, **bounds)
+
+    monkeypatch.setattr(thumbnail, "load_mesh", counted)
+
+    # No time at all: the clock is read before each solid, so none is.
+    with pytest.raises(thumbnail.DrawingTooLarge, match="time"):
+        thumbnail.render_item_thumbnail(
+            tmp_path, manifest, most_bytes=10**6, most_drawn=10**6, most_seconds=-1.0
+        )
+    assert read == []
 
 
 def test_the_guide_and_the_motion_read_a_build_kept_in_solids_with_no_part_files(pegged, tmp_path):
