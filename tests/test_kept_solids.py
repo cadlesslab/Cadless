@@ -618,8 +618,35 @@ def test_placements_past_the_triangles_drawn_are_refused_before_any_is_copied(pe
 
     with pytest.raises(thumbnail.DrawingTooLarge):
         thumbnail.load_placed_meshes(solids, placed, most_drawn=one_each)
-    with pytest.raises(thumbnail.DrawingTooLarge):
-        thumbnail.load_placed_meshes(solids, placed * 22)
+
+
+def test_many_placements_of_a_few_solids_are_drawn(pegged):
+    """A kit of many copies: the solids read are what a drawing counts, not the parts."""
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    placed = [(part["solid"], part["location"]) for part in parts] * 22
+
+    meshes = thumbnail.load_placed_meshes(solids, placed)
+
+    assert len(meshes) == 66
+    np.testing.assert_allclose(meshes[3], meshes[0])
+
+
+def test_placements_past_the_parts_a_step_places_are_refused_before_any_is_read(pegged):
+    out, parts = pegged
+    solids = exporters.solid_files(out, "solid_glb")
+    (solid, location) = (parts[0]["solid"], parts[0]["location"])
+
+    with pytest.raises(thumbnail.DrawingTooLarge, match="2001 > 2000"):
+        thumbnail.load_placed_meshes(solids, [(solid, location)] * 2001)
+
+
+def test_more_distinct_solids_than_a_drawing_reads_are_refused_before_any_is_read(tmp_path):
+    solids = [tmp_path / f"solid_{n}.glb" for n in range(65)]  # never read: none exists
+    location = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+    with pytest.raises(thumbnail.DrawingTooLarge, match="65 > 64"):
+        thumbnail.load_placed_meshes(solids, [(n, location) for n in range(65)])
 
 
 def test_the_guide_and_the_motion_read_a_build_kept_in_solids_with_no_part_files(pegged, tmp_path):

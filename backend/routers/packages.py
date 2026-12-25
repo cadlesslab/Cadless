@@ -506,7 +506,14 @@ async def _place_closure(
             try:
                 await _answered(import_closure, package, stored=totals)
                 placed = await _write_in(
-                    store, ledger, opening.package, origin, recorded, overwrite, expected_digest
+                    store,
+                    ledger,
+                    opening.package,
+                    origin,
+                    recorded,
+                    overwrite,
+                    expected_digest,
+                    motion=opening.motion,
                 )
             except BaseException:
                 await _let_go(store, added)
@@ -738,8 +745,13 @@ async def _write_in(
     recorded: Mapping[str, Any] | None,
     overwrite: bool,
     expected_digest: str | None,
+    *,
+    motion: bytes | None = None,
 ) -> dict[str, Any]:
     """Write the package into the catalog and load it. The caller holds the gate.
+
+    ``motion`` is a closure's opening's own, kept as the item's motion
+    (:func:`~cadless.catalog.importer.import_package`).
 
     Its own function so the gate can be held by a task rather than by the
     request: everything here has to happen or not, and a cancelled request must
@@ -765,6 +777,7 @@ async def _write_in(
             recorded=recorded,
             already_loaded=None if overwrite else already_loaded,
             installed_by=store.principal.key,
+            motion=motion,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

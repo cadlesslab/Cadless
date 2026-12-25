@@ -25,6 +25,7 @@ from pathlib import Path
 from cadless import exporters
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_KINDS, parts_held, placements
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
+from cadless.assembly_tree import MAX_PARTS
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key
@@ -52,10 +53,22 @@ MOST_CODE_BYTES = 256 * 1024
 #: steps.
 MOST_PACKAGE_CODE_BYTES = 1024 * 1024
 
-#: The most parts one step's rebuild may build. Each part is a file of every part
-#: kind kept in the item, and the number of parts is what lets a few lines of code
-#: leave thousands of files.
+#: The most parts one step's rebuild may build where it keeps a file of every
+#: part kind for each part: there the number of parts is what lets a few lines
+#: of code leave thousands of files.
 MOST_PARTS = 64
+
+#: The most parts one step's rebuild may build where it keeps them in solids: a
+#: file of each solid kind for each distinct solid, and a placement for each
+#: part. Its files grow with the distinct solids, which the kept-file and
+#: kept-byte caps below bound, so the parts are held to what a manifest reads a
+#: step kept in solids under, which is also what a schema-2 tree may place:
+#: a nested kit opens as one step whose parts are its tree's placements.
+#:
+#: Rejected: raising :data:`MOST_PARTS` for every step. A step kept in part
+#: files would then be bounded by the kept-file cap alone, a change to what a
+#: format-1 package of many parts may leave.
+MOST_PLACED_PARTS = MAX_PARTS
 
 #: The most bytes, and the most files, an import keeps of what its rebuilds wrote,
 #: counted after each step. They are the ceilings a package is read under, so an
@@ -199,8 +212,8 @@ def rebuild_steps(
     past :data:`MOST_CODE_BYTES` before it is built, when a step's code does not
     build or runs past its clock, when the worker reports that a step built a
     solid that would not be read back to be measured again, for a step of more
-    than :data:`MOST_PARTS`
-    parts, when what the steps rebuilt so far comes to more than
+    than :data:`MOST_PARTS` parts kept in part files or :data:`MOST_PLACED_PARTS`
+    kept in solids, when what the steps rebuilt so far comes to more than
     :data:`MOST_KEPT_BYTES` or :data:`MOST_KEPT_FILES`, and when the budget runs
     out; and :class:`RebuildUnavailable` when nothing could run it.
     """
@@ -265,10 +278,15 @@ def rebuild_steps(
         files = _written(step_dir)
         names = [part["name"] for part in res.parts] if res.parts else None
         placed = _placed(res.parts, files)
-        parts = parts_held(names, [key.split(":", 1)[0] for key in files])
-        if parts > MOST_PARTS:
+        kinds = [key.split(":", 1)[0] for key in files]
+        parts = parts_held(names, kinds)
+        in_part_files = placed is None or any(kind in PART_KINDS for kind in kinds)
+        most = MOST_PARTS if in_part_files else MOST_PLACED_PARTS
+        if parts > most:
+            kept_as = "in part files" if in_part_files else "in solids"
             raise RebuildRefused(
-                f"step {index} built {parts} parts, and an import keeps at most {MOST_PARTS} a step",
+                f"step {index} built {parts} parts, and an import keeps at most {most} a step "
+                f"kept {kept_as}",
                 too_large=True,
             )
         kept_files += len(files)
@@ -334,6 +352,10 @@ def _written(step_dir: Path) -> dict[str, Path]:
             files[kind if solid == 0 else f"{kind}:{solid}"] = path
     whole = {name: kind for kind, name in ASSEMBLY_FILES.items()}
     for path in step_dir.iterdir():
+        # Only a plain file is one: a directory or a link under the name would
+        # be kept as a file nothing could read, and served as one.
+        if not path.is_file() or path.is_symlink():
+            continue
         if path.name == MOTION_FILE:
             files[MOTION_KIND] = path
         elif path.name in whole:

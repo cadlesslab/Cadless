@@ -14,6 +14,7 @@ is half-written is a catalog item that is half-there.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -33,11 +34,13 @@ from typing import Any
 from pydantic_core import PydanticSerializationError
 
 from cadless import binary_stl
+from cadless.assembly_motion import MAX_MOTION_BYTES, MOTION_FILE, MOTION_KIND, read_motion
 from cadless.catalog import rebuild as _rebuild_caps
 from cadless.catalog.domains import get_domain
-from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.flatten import Flattened, FlattenRefused, flatten
 from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
+    MIN_DRAWN_PARTS,
     NOT_OPENABLE,
     CatalogManifest,
     CatalogStep,
@@ -657,6 +660,7 @@ def import_package(
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
     installed_by: str | None = None,
+    motion: bytes | None = None,
 ) -> ImportResult:
     """Write a package into the catalog, or refuse to: :func:`stage_package`,
     then :func:`place_staged`.
@@ -697,6 +701,9 @@ def import_package(
     ``installed_by`` is the key of the principal placing it, recorded in its
     ``source.json`` so that only they may replace it later; left out, nobody is
     recorded, and only this machine's own user may.
+
+    ``motion`` is the motion a closure's opening authored (:class:`ClosureOpening`),
+    kept for its one step in place of the motion the rebuild measured.
     """
     staged = stage_package(
         package,
@@ -706,6 +713,7 @@ def import_package(
         rebuild=rebuild,
         config=config,
         installed_by=installed_by,
+        motion=motion,
     )
     try:
         return place_staged(staged, already_loaded=already_loaded)
@@ -739,6 +747,7 @@ def stage_package(
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
     installed_by: str | None = None,
+    motion: bytes | None = None,
 ) -> StagedImport:
     """Check a package and rebuild it, or take it on a trusted signature, into a
     staging directory, or refuse it and leave nothing behind.
@@ -752,7 +761,16 @@ def stage_package(
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
     try:
         manifest = _staged(
-            package, manifest, staging, origin, recorded, rebuild, config, signed, installed_by
+            package,
+            manifest,
+            staging,
+            origin,
+            recorded,
+            rebuild,
+            config,
+            signed,
+            installed_by,
+            motion,
         )
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -876,15 +894,21 @@ def _staged(
     config: Settings | None,
     signed: Accepted | None = None,
     installed_by: str | None = None,
+    motion: bytes | None = None,
 ) -> CatalogManifest:
     """Write the item into ``staging``: the steps' code, their rebuild or, where
     ``signed``, the part files the signature vouches for, its picture, the
-    provenance and the manifest. Returns the manifest written."""
+    provenance and the manifest. Returns the manifest written.
+
+    ``motion``, given, is kept as the rebuilt step's motion (:func:`_authored`).
+    """
     try:
         _write_entries(package, (step.code for step in manifest.steps), staging)
         if signed is None:
             rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
             manifest = _as_rebuilt(manifest, rebuilt, staging)
+            if motion is not None:
+                manifest = _authored(manifest, staging, motion)
             vouched = ("rebuilt", _rebuild_record(rebuilt))
         else:
             parts = (path for step in manifest.steps for path in step.artifacts.values())
@@ -1302,6 +1326,33 @@ def _as_rebuilt(
         for step, built in zip(manifest.steps, rebuilt, strict=True)
     ]
     return manifest.model_copy(update={"steps": steps})
+
+
+def _authored(manifest: CatalogManifest, staging: Path, motion: bytes) -> CatalogManifest:
+    """The manifest with ``motion`` as its one step's motion, written over the
+    motion the step's rebuild measured.
+
+    For a closure's opening, whose code is its root flattened: the measured
+    motion is the build's guess at an order and its headings, where the closure
+    states both, sub-assembly by sub-assembly. ``motion`` is the engine's own,
+    flattened from the checked closure and handed over in process; it never
+    comes from a package, so a package that claims to open a closure is rebuilt
+    and measured like any other. It is read back with the manifest before the
+    item is placed, so one that does not play over the rebuilt parts refuses the
+    import rather than being kept.
+
+    The rebuild's file is removed, not written through: what is at its name is
+    whatever the build left there.
+    """
+    (step,) = manifest.steps
+    step_dir = staging / "artifacts" / f"step-{step.index}"
+    with held_dir(step_dir) as held:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(MOTION_FILE, dir_fd=held)
+        write_new(held, MOTION_FILE, motion)
+    relative = (step_dir / MOTION_FILE).relative_to(staging).as_posix()
+    authored = step.model_copy(update={"artifacts": {**step.artifacts, MOTION_KIND: relative}})
+    return manifest.model_copy(update={"steps": [authored]})
 
 
 def _drawn(manifest: CatalogManifest, staging: Path) -> CatalogManifest:
@@ -1784,12 +1835,17 @@ class ClosureOpening:
     closure's flattened script (:func:`~cadless.catalog.flatten.flatten`), so a
     version of it builds what the closure builds and every reader of a script
     reads it. ``sizes`` gives, by key, the bytes the store keeps for each item;
-    ``root`` is the closure's root key.
+    ``root`` is the closure's root key. ``motion`` is the flattened motion, the
+    file the opened version plays (:func:`import_package`'s ``motion``), or
+    ``None`` where the rebuild's measured motion is kept: where nothing in the
+    closure comes off along anything, or its motion would not be kept
+    (:func:`_playable`).
     """
 
     package: ClsPackage
     sizes: Mapping[str, int]
     root: str
+    motion: bytes | None = None
 
 
 def closure_as_item(package: ClsPackage) -> ClosureOpening:
@@ -1847,7 +1903,40 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
     except (ClsError, PackError) as exc:
         raise CatalogImportError(f"this package's root cannot be opened: {exc}") from exc
     sizes = {key: sum(map(len, found.files().values())) for key, found in checked.items()}
-    return ClosureOpening(package=opened, sizes=sizes, root=root_key)
+    return ClosureOpening(package=opened, sizes=sizes, root=root_key, motion=_playable(flat))
+
+
+def _playable(flat: Flattened) -> bytes | None:
+    """The flattened motion as the file the opened item keeps, or ``None`` where
+    the item is to keep the motion its rebuild measures.
+
+    Settled here, before any hold is recorded or anything is built, as the
+    read-back after the rebuild would settle it: the opened step draws one part
+    for each of the flattened parts, or none where there is only one, so a
+    motion that would not play over those is not handed on. Neither is one past
+    :data:`~cadless.assembly_motion.MAX_MOTION_BYTES`, which every step's
+    instructions are copied into. Handed on, either would refuse, at the end of
+    its build, a closure that imports with the measured motion; so each falls
+    back to that motion, logged.
+
+    The instructions are counted before the file is written: each character is
+    at least a byte of it, so a motion whose instructions alone are past the cap
+    is never written out to be measured.
+    """
+    if flat.motion is None:
+        return None
+    texts = (text for record in flat.motion.get("items", {}).values() for text in record["text"])
+    if sum(map(len, texts)) > MAX_MOTION_BYTES:
+        logger.info("the closure's motion holds more instructions than a motion may take")
+        return None
+    raw = flat.assembly_json()
+    drawn = len(flat.parts)
+    try:
+        read_motion(raw, range(drawn if drawn >= MIN_DRAWN_PARTS else 0))
+    except ValueError as exc:
+        logger.info("the closure's motion is not kept; its rebuild's is: %s", exc)
+        return None
+    return raw
 
 
 def refuse_past_source_quota(held: Mapping[str, int], sizes: Mapping[str, int]) -> None:

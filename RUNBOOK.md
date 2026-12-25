@@ -131,8 +131,11 @@ are not recalled, and the operator retires those.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 256 KiB, or steps whose code comes to more than 1 MiB
   together, a file counted once for every step that names it. Refused once a
-  step is built: a step of more than 64 parts, or a rebuild that, counted after
-  each step, keeps more than 128 MiB or 2,000 files across the import. The
+  step is built: a step kept in part files (a file of every part kind for each
+  part) of more than 64 parts, a step kept in solids (a file per distinct solid
+  and a placement per part, as a format-2 kit's opened root is) of more than
+  2,000 parts, or a rebuild that, counted after each step, keeps more than
+  128 MiB or 2,000 files across the import. The
   refusal names the step, or says "together" for the code of all of them.
 - **Time budget (413).** Each step runs on the bake clock, cut to what is left of
   900 s for the whole import, and no step starts once the budget is spent. It is

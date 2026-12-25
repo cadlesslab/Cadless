@@ -165,7 +165,9 @@ class Flattened:
         """The motion as the file a build writes it to, or ``None`` where there is none."""
         if self.motion is None:
             return None
-        return json.dumps(self.motion).encode("utf-8")
+        # Unescaped, as the motion's reader takes it: escaped, every character
+        # past ASCII in a step's instruction would take six bytes of the file.
+        return json.dumps(self.motion, ensure_ascii=False).encode("utf-8")
 
 
 def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:

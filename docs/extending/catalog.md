@@ -59,9 +59,12 @@ for every step that names it, each step on the bake clock or on what is left of
 900 s for the whole import, whichever is less. Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
 are a manifest that names no steps and code under `steps/` that no step names,
-either of which refuses the package. A step of more than 64 parts, or a rebuild
-that comes to more than a package may carry unpacked (128 MiB, or 2,000 files)
-counted after each step, refuses the package.
+either of which refuses the package. A step kept in part files (a file of every
+part kind for each part) of more than 64 parts, a step kept in solids (a file of
+each kind for each distinct solid, and a placement for each part, as a format-2
+kit's opened root is) of more than 2,000 parts, or a rebuild that comes to more
+than a package may carry unpacked (128 MiB, or 2,000 files) counted after each
+step, refuses the package.
 
 ### A trusted signer's signature
 
@@ -141,7 +144,9 @@ pipeline measures and fills in, and which an import replaces with its rebuild's.
 A build that publishes produces this same shape from a project without running
 any of that: it reads the ladder out of the store, copies the exports each step
 already has, and renders the thumbnail from the final step's mesh — its first
-part, for a step built as several parts (`catalog/thumbnail.py`). Nothing is
+part, for a step built as several parts; a step kept in solids is drawn whole,
+from at most 64 distinct solids however many parts place them, and an item past
+that is listed without one (`catalog/thumbnail.py`). Nothing is
 re-run and nothing is re-baked, so the only things it has to ask for are the
 ones a project does not carry — an address, a licence and a domain. A version's
 size and volume are filed in millimetres while `geometry` is in the domain's
@@ -250,7 +255,9 @@ parts again: the author vouches that they clear one another along the headings
 given. An imported item keeps no motion of its package's: the package's file is
 checked before anything is built and then dropped, and the item plays the motion
 its rebuild measured, a part at a time, or none where that rebuild established
-no order. The motion is measured in the API process from what the package's
+no order. The one exception is a format-2 kit's opened root, which plays the
+motion the engine flattens from the kit itself (see [Schema 2 items and package format 2](#schema-2-items-and-package-format-2)).
+The motion is measured in the API process from what the package's
 code built, so a step whose part meshes hold more than a 200,000-triangle
 binary STL between them keeps its motion without `travel`.
 
@@ -432,8 +439,15 @@ closure it opens (`closure`: the root key and the format-2 digest). That package
 then goes the format-1 way: checked, rebuilt on the build worker, placed and
 loaded, so the item's one version's code is the flattened script, built at its
 domain's scale, and that version holds the root's node (its declared interface,
-offers resolved) for a search to find. The flattened motion is not written into
-the opened item yet.
+offers resolved) for a search to find. Where some part comes off along a
+release (a part inside a whole-placed member, along that member's own), the
+opened item keeps the flattened motion, chapters included, in place of the one
+its rebuild measured. It is handed to the import by the entrance holding the
+opening, never carried in a package, and settled before anything is held or
+built: a root of one part, which is drawn whole, or a motion past the 1 MiB a
+motion may take (every step's instruction is copied into it), keeps the
+measured motion instead. A closure in which nothing comes off keeps the measured
+motion too.
 
 The store holds at most 10,000 items and 1 GiB, counted by holds: each
 holder's hold counts, so a key held by two callers counts twice. Every item of

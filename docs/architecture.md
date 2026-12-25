@@ -394,8 +394,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    size, and the viewport takes it off whole before taking it apart. A flattened
    tree that places a sub-assembly whole writes motion version 2 beside the flat
    keys (`chapter_problems`): each distinct sub-assembly a chapter over one
-   copy's parts, then the root; the viewport plays the chosen chapter alone, an
-   older one the flat keys.
+   copy's parts, then the root, and an imported closure keeps it over the measured
+   one; the viewport plays the chosen chapter alone, an older one the flat keys.
 
 Catalog rebuilds enter at the validation/execution boundary without an LLM. The
 catalog authoring runs in a private pipeline; runtime containers mount

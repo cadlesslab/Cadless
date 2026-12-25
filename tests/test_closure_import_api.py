@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import re
 import time
@@ -23,15 +24,22 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.routers import packages as packages_router
+from cadless.assembly_guide import motion_payload
 from cadless.catalog import cli as cli_module
 from cadless.catalog import importer
 from cadless.catalog.cli import main
-from cadless.catalog.flatten import flatten
+from cadless.catalog.flatten import Flattened, flatten
 from cadless.catalog.importer import imported_catalog_root, imported_item_store
 from cadless.catalog.item import item_from_document
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.manifest import read_source_json
-from cadless.catalog.pack import ITEM_DOCUMENT, ITEM_RECIPE, document_bytes, pack_closure
+from cadless.catalog.pack import (
+    ITEM_DOCUMENT,
+    ITEM_RECIPE,
+    document_bytes,
+    pack_closure,
+    read_cls,
+)
 from cadless.catalog.resolvers import register_item_resolver, unregister_item_resolver
 from cadless.config import settings
 from cadless.identity import (
@@ -150,6 +158,206 @@ def test_the_fixture_plate_imported_by_route_opens_as_an_item_whose_version_buil
     assert rebuilt.codes == [flat.code]
     parts = run_script(version.code, "<opened>")["result"].solids()
     assert len(parts) == 3
+
+
+#: The flat motion a build measures for three parts, as the build worker writes
+#: it beside the exports: what an imported closure kept before its own.
+MEASURED = motion_payload([2, 1, 0], [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], []])
+
+
+def a_released_kit() -> tuple[bytes, dict]:
+    """A plate and a clamp placed whole, each member with a release: a closure
+    whose authored motion is chaptered. The package, and the motion its
+    flattened root carries."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    screw = leaf("screw", recipe=SCREW, params=_float_params(r=1.0, h=8.0))
+    clamp = assembly(
+        "clamp",
+        [
+            member("jaw", jaw, release=[1.0, 0.0, 0.0]),
+            member("screw", screw, at=_pose(0, 6, 0), release=[0.0, 1.0, 0.0]),
+        ],
+    )
+    root = assembly(
+        "released-kit",
+        [member("plate", plate), member("clamp", clamp, at=_pose(0, 0, 10), release=[0, 0, 1.0])],
+    )
+    documents = [root, clamp, plate, jaw, screw]
+    items = {doc["key"]: item_from_document(doc) for doc in documents}
+    motion = flatten(items, root["key"]).motion
+    return pack_closure(documents, root["key"], meta=META), motion
+
+
+def measured_three_parts(rebuilt: FakeRebuild) -> None:
+    """Have the stand-in build three parts and measure :data:`MEASURED` for them."""
+    rebuilt.parts = ["plate", "jaw", "screw"]
+    rebuilt.files = {
+        **{f"model_p{part}.glb": b"glTF" for part in range(3)},
+        "assembly.json": json.dumps(MEASURED).encode(),
+    }
+
+
+def served_motion(client: TestClient, store: Store, project_id: int) -> dict:
+    (version,) = asyncio.run(store.list_versions(project_id))
+    answer = client.get(f"/versions/{version.id}/artifacts/assembly")
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+def test_an_imported_closure_serves_its_authored_chaptered_motion_not_the_measured_one(
+    client, store, rebuilt
+):
+    payload, authored = a_released_kit()
+    assert authored["motion"] == 2
+    measured_three_parts(rebuilt)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    served = served_motion(client, store, answer.json()["project_id"])
+    assert served == authored
+    assert [chapter["name"] for chapter in served["chapters"]] == ["clamp", "released-kit"]
+
+
+def test_an_imported_closure_with_no_authored_motion_keeps_the_measured_one(client, store, rebuilt):
+    payload, docs = fixture_plate()
+    items = {doc["key"]: item_from_document(doc) for doc in docs.values()}
+    assert flatten(items, docs["root"]["key"]).motion is None
+    measured_three_parts(rebuilt)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert served_motion(client, store, answer.json()["project_id"]) == MEASURED
+
+
+def measured_parts(rebuilt: FakeRebuild, count: int, *, motion: bool = True) -> dict | None:
+    """Have the stand-in build ``count`` parts, measuring a flat motion over them
+    where ``motion`` is set, as a build of no more parts than it measures does;
+    the motion it measures, or ``None``."""
+    measured = motion_payload(list(range(count)), [[1.0, 0.0, 0.0]] * count) if motion else None
+    rebuilt.parts = [f"p{part}" for part in range(count)]
+    rebuilt.files = {f"model_p{part}.glb": b"glTF" for part in range(count)}
+    if measured is not None:
+        rebuilt.files["assembly.json"] = json.dumps(measured).encode()
+    return measured
+
+
+def clamps_instructed(count: int, text: str) -> tuple[bytes, dict]:
+    """A root placing ``count`` distinct clamps whole, each instructed with
+    ``text``, which the motion's record of each clamp repeats. The package, and
+    the motion its flattened root carries."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    jaw = leaf("jaw", recipe=JAW, params=_float_params(w=4.0))
+    clamps = [
+        assembly(
+            f"clamp-{n}",
+            [
+                member("jaw", jaw, release=[1.0, 0.0, 0.0]),
+                member("plate", plate, at=_pose(0, 6, 0), release=[0.0, 1.0, 0.0]),
+            ],
+            steps=[{"instruction": text, "members": ["jaw"]}],
+        )
+        for n in range(count)
+    ]
+    root = assembly(
+        "instructed-kit",
+        [
+            member(f"c{n}", clamp, at=_pose(0, 0, 10 * n), release=[0, 0, 1.0])
+            for n, clamp in enumerate(clamps)
+        ],
+    )
+    documents = [root, *clamps, plate, jaw]
+    items = {doc["key"]: item_from_document(doc) for doc in documents}
+    return pack_closure(documents, root["key"], meta=META), flatten(items, root["key"]).motion
+
+
+#: An instruction of 100,000 characters each three bytes in UTF-8: 300,000 bytes
+#: written as it is, 600,000 escaped.
+LONG_INSTRUCTION = "\uac00" * 100_000
+
+
+def test_a_closure_whose_build_measures_no_motion_serves_the_authored_one(client, store, rebuilt):
+    """A build past the parts it measures writes no motion: the authored one is kept alone."""
+    payload, authored = a_released_kit()
+    measured_parts(rebuilt, 3, motion=False)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert served_motion(client, store, answer.json()["project_id"]) == authored
+
+
+def test_a_closure_whose_instructions_fit_only_unescaped_serves_its_authored_motion(
+    client, store, rebuilt
+):
+    payload, authored = clamps_instructed(2, LONG_INSTRUCTION)
+    measured_parts(rebuilt, 4)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert served_motion(client, store, answer.json()["project_id"]) == authored
+
+
+def test_a_closure_whose_motion_is_past_the_cap_imports_with_the_measured_one(
+    client, store, rebuilt
+):
+    """Four records of 300,000 bytes each: past the 1 MiB a motion may take."""
+    payload, authored = clamps_instructed(4, LONG_INSTRUCTION)
+    assert authored is not None
+    measured = measured_parts(rebuilt, 8)
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
+    assert served_motion(client, store, answer.json()["project_id"]) == measured
+
+
+def test_a_closure_whose_instructions_alone_are_past_the_cap_writes_no_motion(monkeypatch):
+    """Counted before the file is written: 1,200,000 characters are past 1 MiB
+    however they are encoded, and the file is never made to find that out."""
+    payload, authored = clamps_instructed(2, hashlib.shake_256(b"instructions").hexdigest(300_000))
+    assert authored is not None
+    written = []
+    real = Flattened.assembly_json
+    monkeypatch.setattr(Flattened, "assembly_json", lambda flat: written.append(flat) or real(flat))
+
+    opening = importer.closure_as_item(read_cls(payload))
+
+    assert opening.motion is None
+    assert written == []
+
+
+def test_a_root_placing_one_released_member_imports_with_no_motion(client, store, rebuilt):
+    """One part is drawn whole, with nothing to move: its motion would not play."""
+    plate = leaf("plate", recipe=PLATE, params=_float_params(w=30.0))
+    root = assembly("lone-plate", [member("plate", plate, release=[0.0, 0.0, 1.0])])
+    items = {doc["key"]: item_from_document(doc) for doc in (root, plate)}
+    assert flatten(items, root["key"]).motion is not None
+    rebuilt.parts = ["plate"]
+    rebuilt.files = {"model.glb": b"glTF"}
+
+    answer = send(client, pack_closure([root, plate], root["key"], meta=META))
+
+    assert answer.status_code == 200, answer.text
+    (version,) = asyncio.run(store.list_versions(answer.json()["project_id"]))
+    assert client.get(f"/versions/{version.id}/artifacts/assembly").status_code == 404
+
+
+def test_the_cli_keeps_an_imported_closure_s_authored_motion(store, tmp_path, rebuilt, capsys):
+    payload, authored = a_released_kit()
+    measured_three_parts(rebuilt)
+    path = tmp_path / "released-kit.cls"
+    path.write_bytes(payload)
+
+    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+
+    assert code == 0, capsys.readouterr().out
+    item = imported_catalog_root() / "mech-catalog" / "released-kit"
+    (step,) = json.loads((item / "manifest.json").read_text())["steps"]
+    assert json.loads((item / step["artifacts"]["assembly"]).read_text()) == authored
 
 
 @pytest.mark.parametrize("quota", ["MOST_HELD_ITEMS_PER_SOURCE", "MOST_HELD_BYTES_PER_SOURCE"])
