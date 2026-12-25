@@ -4,6 +4,7 @@ The policy that reads these numbers is tested in ``tests/test_assembly_check.py`
 against synthetic values; here the numbers themselves come from real solids.
 """
 
+import dataclasses
 import json
 import math
 import subprocess
@@ -41,7 +42,7 @@ from build123d import (
     scale,
 )
 
-from cadless.assembly_check import evaluate_assembly, read_check_request
+from cadless.assembly_check import AssemblyMeasurements, evaluate_assembly, read_check_request
 from cadless.assembly_measure import _BLOCKED as BLOCKED
 from cadless.assembly_measure import _FREE as FREE
 from cadless.assembly_measure import _UNDECIDED as UNDECIDED
@@ -2206,8 +2207,10 @@ def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search):
     assert m.order is None
     assert m.trapped == []
     assert m.unchecked == [
-        "assembly order: the check ran out of budget before it could confirm the declared order"
+        "assembly order: the check ran out of budget before it could confirm the declared order "
+        "(2 of 2 probes and 0.0 of 10.0 s spent)"
     ]
+    assert m.search["ending"] == "out_of_budget"
 
 
 def test_a_declared_order_is_not_reached_when_the_pairs_were_not_all_measured(no_search):
@@ -2746,3 +2749,44 @@ def test_a_walk_measures_the_gap_afresh_once_it_has_moved():
 #: what a line says, where the 10 s default ran out under the suite's four shards
 #: and the line said the clock ended it instead.
 _UNHURRIED_SECS = 600.0
+
+
+# --- how the order search ended ---------------------------------------------
+
+
+def test_a_search_that_ruled_says_so_with_what_it_spent():
+    found = measure_assembly(_mated_pair(), probe_budget=500, time_budget=60.0).search
+    assert found["ending"] == "ruled"
+    assert found["allowed"] == {"probes": 500, "seconds": 60.0}
+    assert 0 < found["spent"]["probes"] <= 500
+    assert 0.0 <= found["spent"]["seconds"] < 60.0
+    assert measure_assembly(_caged()).search["ending"] == "ruled"
+
+
+def test_a_search_out_of_budget_says_what_it_spent_of_what_it_was_allowed():
+    # Probes for the one pair, and none for the sweep its first heading needs.
+    m = measure_assembly(_touching_pair(), probe_budget=2, time_budget=60.0)
+    assert m.order is None
+    assert m.search["ending"] == "out_of_budget"
+    assert m.search["spent"]["probes"] == m.search["allowed"]["probes"] == 2
+    (line,) = [reason for reason in m.unchecked if reason.startswith("assembly order:")]
+    assert line.startswith("assembly order: the search ran out of budget before it could rule (")
+    assert "2 of 2 probes and 0.0 of 60.0 s spent" in line
+
+
+def test_a_measurement_out_of_budget_at_the_pairs_ends_the_order_as_out_of_budget():
+    m = measure_assembly(_caged(), probe_budget=1)
+    assert m.search["ending"] == "out_of_budget"
+    assert m.search["allowed"]["probes"] == 1
+    assert evaluate_assembly(m, _WIDEST_CLEARANCE).search == m.search
+
+
+def test_a_build_of_too_many_parts_ends_the_order_as_an_error_of_its_own_kind():
+    row = [Pos(30 * index, 0, 0) * Box(10, 10, 10) for index in range(501)]
+    assert measure_assembly(row).search == {"ending": "error", "kind": "pairs_unmeasured"}
+
+
+def test_an_ending_survives_the_payload_it_is_sent_in():
+    m = measure_assembly(_touching_pair(), probe_budget=2)
+    sent = json.loads(json.dumps(dataclasses.asdict(m)))
+    assert AssemblyMeasurements.from_payload(sent).search == m.search

@@ -163,6 +163,59 @@ _PAIRS_UNCHECKED_PREFIX = "overlap and gap between every pair:"
 _SHARED_UNCHECKED_PREFIX = "shared volume between"
 _GAP_UNCHECKED_PREFIX = "gap between"
 
+#: How the order check can end, searched or declared. ``ruled``: an order was
+#: found or confirmed, or parts were shown trapped or blocked. ``out_of_budget``:
+#: the probes or the clock ran out first. ``error``: it stopped for a reason of
+#: one of :data:`ORDER_ERROR_KINDS`.
+ORDER_ENDINGS = frozenset({"ruled", "out_of_budget", "error"})
+
+#: Why an order check that ended in ``error`` did. ``pairs_unmeasured``: not every
+#: pair was measured, so no order was looked for. ``no_size``: a part has no
+#: measurable size. ``unmeasured``: the kernel would not measure a pair.
+#: ``contact``: parts touch where the check cannot follow their surfaces.
+#: ``unbounded``: no box holds a part for certain. ``mismatch``: a declared order
+#: does not describe the build. ``no_request``: the worker takes no declared
+#: order. ``unreadable``: the order, the trapped parts or a declared order's
+#: record name parts the build does not have. ``other``: a reason this release
+#: does not know. ``no_result``: neither an order, trapped parts nor a reason.
+ORDER_ERROR_KINDS = frozenset(
+    {
+        "pairs_unmeasured",
+        "no_size",
+        "unmeasured",
+        "contact",
+        "unbounded",
+        "mismatch",
+        "no_request",
+        "unreadable",
+        "other",
+        "no_result",
+    }
+)
+
+# What the reasons the measurement writes say after the prefix, by the ending
+# each stands for. Written from these and read by them, so the two agree.
+_ORDER_NOT_LOOKED_FOR = f"{_ORDER_UNCHECKED_PREFIX} not looked for, as not every pair was measured"
+_ORDER_SEARCH_SPENT = f"{_ORDER_UNCHECKED_PREFIX} the search ran out of budget"
+_ORDER_CONFIRM_SPENT = f"{_ORDER_UNCHECKED_PREFIX} the check ran out of budget"
+_ORDER_NO_SIZE = f"{_ORDER_UNCHECKED_PREFIX} a part has no measurable size"
+_ORDER_UNMEASURED = f"{_ORDER_UNCHECKED_PREFIX} the geometry kernel could not measure"
+_ORDER_CONTACT = "touch where the check cannot follow"
+_ORDER_UNBOUNDED = f"{_ORDER_UNCHECKED_PREFIX} nothing bounds"
+_ORDER_MISMATCH = f"{_ORDER_UNCHECKED_PREFIX} the declared order does not describe the build"
+_ORDER_NO_REQUEST = f"{_ORDER_UNCHECKED_PREFIX} the declared order was not checked"
+_PAIRS_SPENT = "ran out of budget"
+_ORDER_SAID = (
+    (_ORDER_SEARCH_SPENT, "out_of_budget", None),
+    (_ORDER_CONFIRM_SPENT, "out_of_budget", None),
+    (_ORDER_NOT_LOOKED_FOR, "error", "pairs_unmeasured"),
+    (_ORDER_NO_SIZE, "error", "no_size"),
+    (_ORDER_UNMEASURED, "error", "unmeasured"),
+    (_ORDER_UNBOUNDED, "error", "unbounded"),
+    (_ORDER_MISMATCH, "error", "mismatch"),
+    (_ORDER_NO_REQUEST, "error", "no_request"),
+)
+
 #: How an order a caller declared can come out. ``confirmed``: every part went on
 #: in the order given. ``blocked``: a part met one placed before it along every
 #: heading tried for it, and each of those was measured. ``undecided``: a part was
@@ -338,6 +391,12 @@ class AssemblyMeasurements:
     along, ``[]`` where none was declared for it, with the ``blockers`` it met.
     A binding order that was not confirmed leaves ``order`` ``None`` and
     ``trapped`` empty: no search ran, so nothing was shown trapped.
+
+    ``search`` says how the order check ended: its ``ending``, one of
+    :data:`ORDER_ENDINGS`; for an ``error`` its ``kind``, one of
+    :data:`ORDER_ERROR_KINDS`; and what the measurement ``spent`` of what it was
+    ``allowed``, each as ``probes`` and ``seconds``. ``None`` from a worker that
+    says none, where the ending is read off the tables and the reasons.
     """
 
     part_bboxes: list[list[float]] = field(default_factory=list)
@@ -350,6 +409,7 @@ class AssemblyMeasurements:
     overlap_boxes: list[list[float]] = field(default_factory=list)
     freed_without_overlaps: bool | None = None
     declared: dict | None = None
+    search: dict | None = None
 
     @classmethod
     def from_payload(cls, data: object) -> AssemblyMeasurements | None:
@@ -387,6 +447,7 @@ class AssemblyMeasurements:
             overlap_boxes=tables["overlap_boxes"] or [],
             freed_without_overlaps=_ruling(data.get("freed_without_overlaps")),
             declared=_declared(data.get("declared")),
+            search=_search(data.get("search")),
         )
 
 
@@ -406,6 +467,9 @@ class AssemblyReport:
     #: the model as JSON and ``json.dumps`` turns integer keys into strings
     #: without saying so, so a round trip would hand back a different type.
     joints: list[list[int]] | None = None
+    #: How the order check ended, as :attr:`AssemblyMeasurements.search` words
+    #: it. ``None`` where the order was not judged.
+    search: dict | None = None
 
     @property
     def ok(self) -> bool:
@@ -984,9 +1048,12 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
     declared = _unconfirmed(m)
     if declared is not None:
         if declared["outcome"] == "blocked":
-            _fail_declared_order(m, declared, report, labels)
+            if _fail_declared_order(m, declared, report, labels):
+                report.search = _ended(m, "ruled")
+            else:
+                report.search = _ended(m, "error", "unreadable")
         else:
-            _say_if_no_reason_was_given(m, report)
+            report.search = _said_ending(m, report)
         return
     if m.order is not None:
         # An order that is not a permutation of the parts describes a different
@@ -999,6 +1066,9 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
                 f"{_ORDER_UNCHECKED_PREFIX} the order given, {_quoted(m.order)}, is not a sequence "
                 f"of all {len(m.part_bboxes)} parts"
             )
+            report.search = _ended(m, "error", "unreadable")
+            return
+        report.search = _ended(m, "ruled")
         return
     if m.trapped:
         if not all(type(index) is int and 0 <= index < len(m.part_bboxes) for index in m.trapped):
@@ -1007,7 +1077,9 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
                 f"{_ORDER_UNCHECKED_PREFIX} the parts given as trapped, {_quoted(m.trapped)}, are not "
                 f"all among the {len(m.part_bboxes)} parts"
             )
+            report.search = _ended(m, "error", "unreadable")
             return
+        report.search = _ended(m, "ruled")
         trapped = ", ".join(_at(labels, index) for index in sorted(m.trapped))
         if m.freed_without_overlaps is True and _overlapping(m, labels):
             # A part sharing volume with another is blocked every way it could
@@ -1028,21 +1100,61 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
             "through another part; reorient the joint so it slides in along one axis"
         )
         return
-    _say_if_no_reason_was_given(m, report)
+    report.search = _said_ending(m, report)
 
 
-def _say_if_no_reason_was_given(m: AssemblyMeasurements, report: AssemblyReport) -> None:
-    """Refuse an order check that came back with neither a result nor a reason.
+def _said_ending(m: AssemblyMeasurements, report: AssemblyReport) -> dict:
+    """How an order check that ruled nothing ended, said on ``report`` where nothing says it.
 
-    The executor normally says why it could not rule, and that reason is already
-    on the report. A payload carrying neither is inconsistent, and this is the
-    only thing between it and reading as a pass.
+    Read off the reasons the measurement gave. With none about the order, a
+    measurement that stopped at the pairs is one that looked for no order, and
+    that is said for it: a worker of a release that wrote no line of the order's
+    own there left a report reading as a search that came back with nothing. A
+    payload carrying neither a result nor any reason is inconsistent, and saying
+    so is the only thing between it and reading as a pass.
     """
-    if not any(
-        isinstance(reason, str) and reason.startswith(_ORDER_UNCHECKED_PREFIX)
-        for reason in m.unchecked
-    ):
+    reasons = [reason for reason in m.unchecked if isinstance(reason, str)]
+    about = [reason for reason in reasons if reason.startswith(_ORDER_UNCHECKED_PREFIX)]
+    pairs = [reason for reason in reasons if reason.startswith(_PAIRS_UNCHECKED_PREFIX)]
+    if not about and not pairs:
         report.unchecked.append(f"{_ORDER_UNCHECKED_PREFIX} no result and no reason was given")
+        return {"ending": "error", "kind": "no_result"}
+    if not about:
+        report.unchecked.append(_ORDER_NOT_LOOKED_FOR)
+        about = [_ORDER_NOT_LOOKED_FOR]
+    claimed = m.search
+    if claimed is not None and claimed["ending"] != "ruled":
+        return dict(claimed)
+    ending, kind = order_ending(about)
+    if kind == "pairs_unmeasured" and any(_PAIRS_SPENT in reason for reason in pairs):
+        ending, kind = "out_of_budget", None
+    return _ended(None, ending, kind)
+
+
+def order_ending(reasons: Sequence[str]) -> tuple[str, str | None]:
+    """The ending the order's own ``reasons`` stand for, and for an error its kind.
+
+    The first reason of a kind this release writes decides; reasons of none are
+    an error of kind ``other``.
+    """
+    for reason in reasons:
+        for said, ending, kind in _ORDER_SAID:
+            if reason.startswith(said):
+                return ending, kind
+        if _ORDER_CONTACT in reason:
+            return "error", "contact"
+    return "error", "other"
+
+
+def _ended(m: AssemblyMeasurements | None, ending: str, kind: str | None = None) -> dict:
+    """The record of an ending, with the figures ``m`` carries for that same ending."""
+    record: dict = {"ending": ending}
+    if kind is not None:
+        record["kind"] = kind
+    claimed = None if m is None else m.search
+    if claimed is not None and claimed["ending"] == ending and "spent" in claimed:
+        record["spent"], record["allowed"] = dict(claimed["spent"]), dict(claimed["allowed"])
+    return record
 
 
 def _unconfirmed(m: AssemblyMeasurements) -> dict | None:
@@ -1059,8 +1171,11 @@ def _unconfirmed(m: AssemblyMeasurements) -> dict | None:
 
 def _fail_declared_order(
     m: AssemblyMeasurements, declared: dict, report: AssemblyReport, labels: Sequence[str]
-) -> None:
+) -> bool:
     """Say where an author's order stopped at a clash the measurement saw.
+
+    ``False`` where the record names a part the build does not have, which is
+    said as not established in place of a failure.
 
     A sentence for each thing the author can change: the shared volume, where
     the part cannot move at all whatever heading it is given; the heading or
@@ -1076,7 +1191,7 @@ def _fail_declared_order(
             f"{_ORDER_UNCHECKED_PREFIX} the parts a declared order is said to stop at, "
             f"{_quoted([part, *blockers])}, are not all among the {count} parts"
         )
-        return
+        return False
     stops = f"the declared assembly order fails at {_at(labels, part)}: "
     readable, _problems = _read_overlaps(m, labels)
     sharing = {
@@ -1090,7 +1205,7 @@ def _fail_declared_order(
             f"{stops}it shares volume with {_listed_parts(labels, overlapped)} where it stands, "
             "so it cannot move at all; fix the shared volume first"
         )
-        return
+        return True
     which = _listed_parts(labels, blockers)
     if declared["heading"]:
         along = ", ".join(
@@ -1100,12 +1215,13 @@ def _fail_declared_order(
             f"{stops}along its declared heading ({along}) it passes through {which}, which the "
             "order places before it"
         )
-        return
+        return True
     report.failures.append(
         f"{stops}no heading was declared for it, and along every heading the check tries it "
         f"passes through a part the order places before it ({which}); declare the heading it "
         "comes off along"
     )
+    return True
 
 
 #: How many decimals a heading's components are said to in a sentence. They are
@@ -1296,6 +1412,38 @@ def _declared(value: object) -> dict | None:
             return None
         record["heading"] = [float(component) for component in heading]
         record["blockers"] = blockers
+    return record
+
+
+def _search(value: object) -> dict | None:
+    """How the order check ended, as a payload says it, or ``None``.
+
+    Rebuilt from the keys it is read by, each checked, as a declared order's
+    record is: an ending of no known name, an error of no known kind, or
+    figures that are not counts and seconds, is read as no record at all.
+    """
+    if not isinstance(value, dict):
+        return None
+    ending, kind = value.get("ending"), value.get("kind")
+    if not isinstance(ending, str) or ending not in ORDER_ENDINGS:
+        return None
+    record: dict = {"ending": ending}
+    if ending == "error":
+        if not isinstance(kind, str) or kind not in ORDER_ERROR_KINDS:
+            return None
+        record["kind"] = kind
+    spent, allowed = value.get("spent"), value.get("allowed")
+    if spent is None and allowed is None:
+        return record
+    for name, figures in (("spent", spent), ("allowed", allowed)):
+        if not isinstance(figures, dict):
+            return None
+        probes, seconds = figures.get("probes"), _number(figures.get("seconds"))
+        if type(probes) is not int or probes < 0 or _number(probes) is None:
+            return None
+        if seconds is None or not math.isfinite(seconds) or seconds < 0.0:
+            return None
+        record[name] = {"probes": probes, "seconds": seconds}
     return record
 
 

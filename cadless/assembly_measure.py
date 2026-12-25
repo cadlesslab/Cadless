@@ -14,6 +14,9 @@ from collections.abc import Mapping, Sequence
 
 from cadless.assembly_check import (
     _GAP_UNCHECKED_PREFIX,
+    _ORDER_CONFIRM_SPENT,
+    _ORDER_NOT_LOOKED_FOR,
+    _ORDER_SEARCH_SPENT,
     _ORDER_UNCHECKED_PREFIX,
     _PAIRS_UNCHECKED_PREFIX,
     _SHARED_UNCHECKED_PREFIX,
@@ -23,6 +26,7 @@ from cadless.assembly_check import (
     _at,
     _measurement,
     declared_headings,
+    order_ending,
     part_labels,
 )
 from cadless.print_fit import _dimensions
@@ -167,7 +171,7 @@ def measure_assembly(
     overlap_boxes: list[list[float]] = []
     gaps: list[list[float]] = []
 
-    def stopped() -> AssemblyMeasurements:
+    def stopped(search: dict) -> AssemblyMeasurements:
         """What a measurement that stops at the pairs hands back: no order looked for.
 
         Said in a line of its own, since a report with no order and no word on
@@ -179,12 +183,10 @@ def measure_assembly(
             gaps=gaps,
             order=None,
             trapped=[],
-            unchecked=[
-                *unchecked,
-                f"{_ORDER_UNCHECKED_PREFIX} not looked for, as not every pair was measured",
-            ],
+            unchecked=[*unchecked, _ORDER_NOT_LOOKED_FOR],
             overlap_boxes=overlap_boxes,
             declared=(None if order is None else {"binds": bool(binds), "outcome": "unreached"}),
+            search=search,
         )
 
     if len(parts) > MEASURED_PARTS_MOST:
@@ -192,7 +194,7 @@ def measure_assembly(
             f"{_PAIRS_UNCHECKED_PREFIX} the build has {len(parts)} parts and the check "
             f"measures the pairs of no more than {MEASURED_PARTS_MOST}"
         )
-        return stopped()
+        return stopped({"ending": "error", "kind": "pairs_unmeasured"})
     budget = _Budget(probe_budget, time_budget)
     scene = _Scene(parts)
     done = 0
@@ -234,7 +236,7 @@ def measure_assembly(
                     f"budget after {done} of "
                     f"{len(parts) * (len(parts) - 1) // 2} pairs"
                 )
-                return stopped()
+                return stopped({"ending": "out_of_budget", **budget.figures()})
             if apart is not None:
                 # Boxes that hold them sit farther apart than any mating tolerance
                 # reaches, so they share nothing and the kernel is not asked how
@@ -285,6 +287,22 @@ def measure_assembly(
             parts, budget, scene, labels, order, releases, binds
         )
     established, trapped, order_unchecked, proved = found
+    blocked = declared is not None and declared["binds"] and declared["outcome"] == "blocked"
+    if established is not None or trapped or blocked:
+        search = {"ending": "ruled"}
+    else:
+        ending, kind = order_ending(order_unchecked)
+        search = {"ending": ending} if kind is None else {"ending": ending, "kind": kind}
+    search.update(budget.figures())
+    if search["ending"] == "out_of_budget":
+        # With what was spent of what was allowed, after the words a reader
+        # already tells this ending by.
+        order_unchecked = [
+            f"{reason} ({budget.said()})"
+            if reason.startswith((_ORDER_SEARCH_SPENT, _ORDER_CONFIRM_SPENT))
+            else reason
+            for reason in order_unchecked
+        ]
     unchecked.extend(order_unchecked)
     return AssemblyMeasurements(
         part_bboxes=boxes,
@@ -299,6 +317,7 @@ def measure_assembly(
             _freed_without_overlaps(parts, budget, scene, labels, overlaps) if trapped else None
         ),
         declared=declared,
+        search=search,
     )
 
 
@@ -445,7 +464,7 @@ def _disassembly_order(parts, budget, scene=None, labels=None, ignoring=None):
     spent = (
         None,
         [],
-        [f"{_ORDER_UNCHECKED_PREFIX} the search ran out of budget before it could rule"],
+        [f"{_ORDER_SEARCH_SPENT} before it could rule"],
         [],
     )
     try:
@@ -596,10 +615,7 @@ def _confirm_order(parts, budget, scene, labels, order, releases):
         return (
             None,
             {"outcome": "unreached"},
-            [
-                f"{_ORDER_UNCHECKED_PREFIX} the check ran out of budget before it could confirm "
-                "the declared order"
-            ],
+            [f"{_ORDER_CONFIRM_SPENT} before it could confirm the declared order"],
         )
     except _Unbounded as unbounded:
         return None, {"outcome": "unreached"}, [_unbounded_reason(unbounded.indices, labels)]
@@ -2269,8 +2285,9 @@ class _Budget:
     """
 
     def __init__(self, probes: int, seconds: float) -> None:
-        self._left = probes
-        self._deadline = time.monotonic() + seconds
+        self._left = self._allowed = probes
+        self._started = time.monotonic()
+        self._deadline = self._started + seconds
 
     def spend(self) -> None:
         if self._left <= 0 or time.monotonic() >= self._deadline:
@@ -2284,8 +2301,27 @@ class _Budget:
     def with_probes(self, probes: int) -> _Budget:
         """A budget of ``probes`` that runs out at this one's deadline."""
         fresh = _Budget(probes, 0.0)
-        fresh._deadline = self._deadline
+        fresh._started, fresh._deadline = self._started, self._deadline
         return fresh
+
+    def figures(self) -> dict:
+        """What was spent of what was allowed, each as probes and seconds."""
+        seconds = self._deadline - self._started
+        return {
+            "spent": {
+                "probes": self._allowed - self._left,
+                "seconds": max(0.0, time.monotonic() - self._started),
+            },
+            "allowed": {"probes": self._allowed, "seconds": seconds},
+        }
+
+    def said(self) -> str:
+        """:meth:`figures` for a sentence."""
+        spent, allowed = (self.figures()[key] for key in ("spent", "allowed"))
+        return (
+            f"{spent['probes']} of {allowed['probes']} probes and "
+            f"{spent['seconds']:.1f} of {allowed['seconds']:.1f} s spent"
+        )
 
     def check(self) -> None:
         """Raise once the clock has run out, spending nothing.

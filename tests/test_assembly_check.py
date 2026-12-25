@@ -6,12 +6,15 @@ live OCCT. The geometry that produces those numbers is tested in
 ``tests/test_assembly_measure.py``.
 """
 
+import dataclasses
 import json
 import math
 
 import pytest
 
 from cadless.assembly_check import (
+    ORDER_ENDINGS,
+    ORDER_ERROR_KINDS,
     PARTS_CHECKS,
     AssemblyMeasurements,
     AssemblyReport,
@@ -1815,3 +1818,111 @@ def test_a_long_narrow_part_is_cut_as_the_room_needs():
 
     (failure,) = report.failures
     assert "cut it into 2 along its width," in failure
+
+
+# --- how the order search ended --------------------------------------------
+
+
+def test_a_measurement_stopped_at_the_pairs_by_an_earlier_worker_says_how_the_order_ended():
+    # What a worker sent before it wrote the order's own line: the pairs ran out
+    # of budget, no order, nothing trapped, and no word on the order. Read as it
+    # came, the report said "no result and no reason was given".
+    stopped = AssemblyMeasurements.from_payload(
+        {
+            "part_bboxes": [[10.0, 10.0, 10.0]] * 3,
+            "overlaps": [],
+            "gaps": [[0, 1, 0.2]],
+            "order": None,
+            "trapped": [],
+            "unchecked": [
+                "overlap and gap between every pair: the measurement ran out of budget "
+                "after 1 of 3 pairs"
+            ],
+        }
+    )
+    report = evaluate_assembly(stopped, SPEC)
+    about_the_order = [line for line in report.unchecked if line.startswith("assembly order:")]
+    assert about_the_order == ["assembly order: not looked for, as not every pair was measured"]
+    assert report.search == {"ending": "out_of_budget"}
+
+
+@pytest.mark.parametrize(
+    ("measured", "ending"),
+    [
+        ({}, {"ending": "ruled"}),
+        ({"order": None, "trapped": [1]}, {"ending": "ruled"}),
+        (
+            {
+                "order": None,
+                "unchecked": ["assembly order: the search ran out of budget before it could rule"],
+            },
+            {"ending": "out_of_budget"},
+        ),
+        (
+            {"order": None, "unchecked": ["assembly order: a part has no measurable size"]},
+            {"ending": "error", "kind": "no_size"},
+        ),
+        (
+            {
+                "order": None,
+                "unchecked": [
+                    "assembly order: bridge and key A touch where the check cannot follow "
+                    "their surfaces exactly, so it could not prove they come apart; a small "
+                    "gap between them lets it rule"
+                ],
+            },
+            {"ending": "error", "kind": "contact"},
+        ),
+        (
+            {"order": None, "unchecked": ["assembly order: something no release says"]},
+            {"ending": "error", "kind": "other"},
+        ),
+        ({"order": None}, {"ending": "error", "kind": "no_result"}),
+        ({"order": [0, 0]}, {"ending": "error", "kind": "unreadable"}),
+    ],
+)
+def test_every_ending_of_the_order_search_is_one_of_a_closed_set(measured, ending):
+    report = evaluate_assembly(_m(**measured), SPEC)
+    assert report.search == ending
+    assert report.search["ending"] in ORDER_ENDINGS
+    assert report.search.get("kind", "no_size") in ORDER_ERROR_KINDS
+    # and an ending that is no ruling is always said in a line of the order's own
+    said = any(line.startswith("assembly order:") for line in report.unchecked)
+    assert said == (ending["ending"] != "ruled")
+
+
+def test_the_figures_a_search_spent_are_handed_on_with_its_ending():
+    figures = {
+        "ending": "out_of_budget",
+        "spent": {"probes": 20000, "seconds": 3.5},
+        "allowed": {"probes": 20000, "seconds": 10.0},
+    }
+    why = "assembly order: the search ran out of budget before it could rule"
+    measured = AssemblyMeasurements.from_payload(
+        {**dataclasses.asdict(_m(order=None, unchecked=[why])), "search": figures}
+    )
+    assert evaluate_assembly(measured, SPEC).search == figures
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "ruled",
+        {"ending": "gave up"},
+        {"ending": "error", "kind": "tired"},
+        {"ending": "out_of_budget", "spent": {"probes": True}, "allowed": {}},
+        {"ending": "ruled"},  # beside no order and nothing trapped: not what the tables say
+    ],
+)
+def test_an_ending_a_payload_claims_is_believed_only_where_the_tables_agree(sent):
+    measured = AssemblyMeasurements.from_payload(
+        {**dataclasses.asdict(_m(order=None)), "search": sent}
+    )
+    report = evaluate_assembly(measured, SPEC)
+    assert report.search == {"ending": "error", "kind": "no_result"}
+    assert not report.ok
+
+
+def test_an_order_nobody_is_held_to_has_no_ending_to_report():
+    report = evaluate_assembly(_m(order=None), SPEC, checks=PARTS_CHECKS)
+    assert report.search is None
