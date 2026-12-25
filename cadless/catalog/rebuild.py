@@ -352,6 +352,10 @@ def _written(step_dir: Path) -> dict[str, Path]:
             files[kind if solid == 0 else f"{kind}:{solid}"] = path
     whole = {name: kind for kind, name in ASSEMBLY_FILES.items()}
     for path in step_dir.iterdir():
+        # Only a plain file is one: a directory or a link under the name would
+        # be kept as a file nothing could read, and served as one.
+        if not path.is_file() or path.is_symlink():
+            continue
         if path.name == MOTION_FILE:
             files[MOTION_KIND] = path
         elif path.name in whole:

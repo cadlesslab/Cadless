@@ -412,6 +412,45 @@ def test_a_step_kept_in_solids_that_also_wrote_part_files_keeps_the_part_file_ca
         rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
 
 
+def test_a_step_that_names_more_parts_than_the_part_file_cap_and_keeps_no_files_is_refused(
+    tmp_path,
+):
+    """Named parts and no file: nothing says the parts are kept in solids."""
+    named = ExecResult(
+        ok=True,
+        volume=1.0,
+        bbox=(1.0, 1.0, 1.0),
+        parts=[{"index": n, "name": f"p{n}"} for n in range(65)],
+    )
+
+    with pytest.raises(RebuildRefused, match="step 1 built 65 parts") as refused:
+        rebuild_steps(
+            [BOX],
+            tmp_path,
+            scale=1.0,
+            settings=_settings(),
+            rebuild=_Builder(writes=(), results=[named]),
+        )
+
+    assert refused.value.too_large
+
+
+@pytest.mark.parametrize("name", ["assembly.json", "assembly.glb"])
+def test_a_directory_under_a_whole_build_file_s_name_is_not_kept(tmp_path, name):
+    builder = _Builder(writes=("model.stl",))
+
+    def with_a_directory(code, **kwargs):
+        (Path(kwargs["export_dir"]) / name / "inside").mkdir(parents=True)
+        return builder(code, **kwargs)
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=with_a_directory
+    )
+
+    assert set(step.files) == {"stl"}
+    assert not (tmp_path / "step-1" / name).exists()
+
+
 def test_a_step_that_keeps_no_solids_says_nothing_of_placements(tmp_path):
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
