@@ -59,9 +59,12 @@ for every step that names it, each step on the bake clock or on what is left of
 900 s for the whole import, whichever is less. Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
 are a manifest that names no steps and code under `steps/` that no step names,
-either of which refuses the package. A step of more than 64 parts, or a rebuild
-that comes to more than a package may carry unpacked (128 MiB, or 2,000 files)
-counted after each step, refuses the package.
+either of which refuses the package. A step kept in part files (a file of every
+part kind for each part) of more than 64 parts, a step kept in solids (a file of
+each kind for each distinct solid, and a placement for each part, as a format-2
+kit's opened root is) of more than 2,000 parts, or a rebuild that comes to more
+than a package may carry unpacked (128 MiB, or 2,000 files) counted after each
+step, refuses the package.
 
 ### A trusted signer's signature
 

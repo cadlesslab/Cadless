@@ -372,6 +372,46 @@ def test_a_step_kept_in_solids_keeps_each_solid_s_files_and_where_its_parts_plac
     assert step.placements[2]["location"][3] == 10.0
 
 
+def _kept_in_solids(parts: int) -> _Builder:
+    """A rebuild that keeps one solid, placed ``parts`` times: a nested kit's files
+    are one set per distinct solid, however many times the tree places it."""
+    measured = ExecResult(
+        ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0), parts=_placed_parts(*[0] * parts)
+    )
+    return _Builder(writes=("solid_0.glb", "solid_0.step", "assembly.glb"), results=[measured])
+
+
+@pytest.mark.parametrize("parts", [65, 2000])
+def test_a_step_kept_in_solids_keeps_parts_past_the_part_file_cap(tmp_path, parts):
+    """A format-2 kit opens as one step whose parts are its tree's placements."""
+    (step,) = rebuild_steps(
+        [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_kept_in_solids(parts)
+    )
+
+    assert len(step.placements) == parts
+    assert len(step.files) == 3
+
+
+def test_a_step_kept_in_solids_past_the_placements_a_manifest_reads_is_refused(tmp_path):
+    parts = 2001
+
+    with pytest.raises(RebuildRefused, match="step 1 built 2001 parts") as refused:
+        rebuild_steps(
+            [BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_kept_in_solids(parts)
+        )
+
+    assert refused.value.too_large
+
+
+def test_a_step_kept_in_solids_that_also_wrote_part_files_keeps_the_part_file_cap(tmp_path):
+    """Part files are what the part-file cap bounds, whatever else the step keeps."""
+    builder = _kept_in_solids(65)
+    builder.writes = (*builder.writes, *_parts(65))
+
+    with pytest.raises(RebuildRefused, match="step 1 built 65 parts"):
+        rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=builder)
+
+
 def test_a_step_that_keeps_no_solids_says_nothing_of_placements(tmp_path):
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
