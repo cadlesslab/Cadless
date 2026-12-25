@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.3.0...backend-v3.4.0) (2026-12-25)
+
+
+### Features
+
+* import and play format-2 kits of hundreds of parts ([#237](https://github.com/cadlesslab/Cadless/issues/237)) ([870ca52](https://github.com/cadlesslab/Cadless/commit/870ca528bf55f2a88d822bd83ad0063686732c1b))
+
 ## [3.3.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.2.0...backend-v3.3.0) (2026-12-25)
 
 
