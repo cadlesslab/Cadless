@@ -451,6 +451,25 @@ def test_a_directory_under_a_whole_build_file_s_name_is_not_kept(tmp_path, name)
     assert not (tmp_path / "step-1" / name).exists()
 
 
+def test_a_link_to_a_plain_file_under_the_motion_s_name_is_not_kept(tmp_path):
+    """The file it reaches is a plain one, and still not the build's to name."""
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}")
+    builder = _Builder(writes=("model.stl",))
+
+    def with_a_link(code, **kwargs):
+        (Path(kwargs["export_dir"]) / "assembly.json").symlink_to(elsewhere)
+        return builder(code, **kwargs)
+
+    (step,) = rebuild_steps(
+        [BOX], tmp_path / "out", scale=1.0, settings=_settings(), rebuild=with_a_link
+    )
+
+    assert set(step.files) == {"stl"}
+    assert not (tmp_path / "out" / "step-1" / "assembly.json").is_symlink()
+    assert elsewhere.read_text() == "{}"
+
+
 def test_a_step_that_keeps_no_solids_says_nothing_of_placements(tmp_path):
     (step,) = rebuild_steps([BOX], tmp_path, scale=1.0, settings=_settings(), rebuild=_Builder())
 
