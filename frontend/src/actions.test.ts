@@ -72,6 +72,21 @@ describe("Stop on a running chat turn", () => {
     return store;
   }
 
+  it("sends a form's answers with the turn, and shows them as the turn's own words", () => {
+    const store = new Store({ ...initialState, activeProjectId: 1 });
+    const answers = [{ question: "Metric or imperial?", answer: "mm" }];
+    actions.chat(store, "", false, [], true, answers, "1. mm");
+    expect(store.get().chatPending).toBe("1. mm");
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), false, [], true, answers,
+    );
+    // A turn without a form goes out with no argument for one.
+    endStream();
+    const plain = running();
+    expect(plain.get().chatPending).toBe("a cube");
+    expect(vi.mocked(api.streamChat).mock.calls[1]).toHaveLength(7);
+  });
+
   // Lets the stop request's answer land, and whatever it sets off run.
   const answered = () => new Promise((resolve) => setTimeout(resolve, 0));
 

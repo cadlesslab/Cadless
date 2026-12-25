@@ -396,8 +396,29 @@ The agent exposes five tools to the model (`build_tools()`):
 | `generate_model(spec, requested_mm)` | Fresh pipeline run. After an `edit_model` or `set_parameters` call in the same turn it regenerates the model being edited instead: it is held to that model's assembly spec and recorded as an assembly when the model was one, until the user sends another message into the running turn. `requested_mm`, optional, gives the overall sides the user asked for — one, two or all three — in millimetres, or, for a resize that keeps the current model's proportions, the model's measured size times one factor — passed only where the context states that size. A build is held only to the sides the user's own words state — the turn's messages and the user's earlier ones since the current model was built, not one sent into an earlier running turn, read from what the user typed — at the user's figure, whatever else the call passes; a proportional resize of the measured model, by an edit or a regeneration of the model being edited, keeps all three, since two of them are that model's times the factor. On a turn that asked for an assembly the first one kept holds for every build after it until the user sends another message into the running turn, so a later call that restates the request smaller is still judged against the request. |
 | `edit_model(change, requested_mm)` | Refinement run on the current version's code, with the same optional size. |
 | `set_parameters(params)` | Deterministic `params`-block override + rebuild (`params.py`, `pipeline.rebuild`) — no LLM in the loop. Its parts are measured and judged as a generated build's last attempt is, held as well to an overall size a build call pinned earlier in the same turn, and its files land in the turn's export directory. |
-| `ask_clarification(questions)` | Ends the turn and asks the user (max 3 questions). |
+| `ask_clarification(questions)` | Ends the turn and asks the user (max 3 questions), each with the `options` offered for it and the one of them `recommended`, where the model gives either. |
 | `submit_plan(steps)` | Streams a brief plan (max 8 steps); does **not** end the turn. |
+
+A clarification is **answered as one form**. The chat shows the questions
+together, each with its options as a group and the recommended one marked, a
+line for anything else, and one submit; "Decide for me" answers every question
+with its recommended option (else the first offered, else that the choice is
+the model's). The answers go out on the chat request as `answers`, a list of
+`{question, answer}` beside `message` — the question as it was asked — and the
+route files the turn's message from them: each answer on a line numbered as
+its question was, a question left unanswered keeping its number, then whatever
+was typed beside them; one answer to the one question asked is the bare reply.
+The questions are not repeated in that message, which is read as what the user
+said — a size in a question would otherwise stand as one the user gave.
+Instead the stored clarification replays to later turns as the assistant's own
+words ("I asked: 1. … (options: …; recommended: …)"), so the history holds each
+question with its answer and a provider need not repeat the questions as prose.
+Answers to a question the last reply did not ask, or sent when the transcript
+does not end on a clarification, are refused before the turn starts. A client
+that answers in `message` alone keeps working. Either way the answer keeps the
+`assembly` and `forge` opt-ins of the turn that asked: they are stored with the
+clarification, and a reply to it has them on whatever its own flags say, since
+a tapped option or another client's form carries no toggle of its own.
 
 A turn may carry **reference images** alongside (or instead of) its text. They
 are gated at the request boundary — format, per-image and per-turn size, count,

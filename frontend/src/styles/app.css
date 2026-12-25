@@ -335,10 +335,19 @@ body.resizing { cursor: col-resize; user-select: none; }
 .example-chip:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .example-chip:disabled { opacity: 0.5; cursor: default; }
 
-/* clarification questions + quick-reply chips */
+/* a clarification as one form: each question with its options, a line for
+   anything else, and the two ways to send */
 .clarification { display: flex; flex-direction: column; gap: var(--space-3); }
-.clarify-q { display: flex; flex-direction: column; gap: var(--space-2); }
-.clarify-text { margin: 0; }
+.clarify-q { margin: 0; padding: 0; border: 0; min-width: 0; }
+/* A legend is laid out by its fieldset, not as a flex child: its own margin. */
+.clarify-text { margin: 0 0 var(--space-2); padding: 0; }
+.clarify-chip[aria-pressed="true"] {
+  background: var(--accent-weak); border-color: var(--accent); color: var(--accent);
+}
+.clarify-recommended { color: var(--muted); font-size: var(--text-xs); }
+.clarify-chip[aria-pressed="true"] .clarify-recommended { color: inherit; }
+.clarify-input { width: 100%; font-size: var(--text-sm); }
+.clarify-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .clarify-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .clarify-chip {
   font: inherit; font-size: var(--text-xs);

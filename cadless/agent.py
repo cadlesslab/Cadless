@@ -610,8 +610,9 @@ def _plain_tools() -> list[ToolDef]:
                 f"your turn: you will not act until the user replies. Ask at most "
                 f"{MAX_CLARIFICATION_QUESTIONS} questions, only the essential ones — "
                 "prefer sensible defaults over over-asking. Provide `options` for a "
-                "question when a few choices cover the likely answers (rendered as "
-                "quick-reply chips)."
+                "question when a few choices cover the likely answers, and name the one "
+                "you would pick as `recommended`: the questions are shown together as "
+                "one form, answered in one reply."
             ),
             input_schema={
                 "type": "object",
@@ -631,6 +632,13 @@ def _plain_tools() -> list[ToolDef]:
                                     "items": {"type": "string"},
                                     "description": (
                                         "Optional quick-reply choices for this question."
+                                    ),
+                                },
+                                "recommended": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional: the one of `options` you would pick, "
+                                        "shown as the recommended choice."
                                     ),
                                 },
                             },
@@ -1124,7 +1132,8 @@ def _normalize_questions(raw: Any) -> list[dict]:
     """Coerce a model-supplied ``questions`` payload to ``[{text, options?}]``.
 
     Drops malformed/empty entries, keeps only ``text`` + (optional, string-list)
-    ``options``, and hard-caps the count at :data:`MAX_CLARIFICATION_QUESTIONS`.
+    ``options`` + ``recommended`` where it is one of those options, and hard-caps
+    the count at :data:`MAX_CLARIFICATION_QUESTIONS`.
     """
     out: list[dict] = []
     for q in raw if isinstance(raw, list) else []:
@@ -1139,6 +1148,8 @@ def _normalize_questions(raw: Any) -> list[dict]:
             options = [str(o) for o in opts if isinstance(o, (str, int, float))]
             if options:
                 question["options"] = options
+                if q.get("recommended") in options:
+                    question["recommended"] = q["recommended"]
         out.append(question)
         if len(out) >= MAX_CLARIFICATION_QUESTIONS:
             break

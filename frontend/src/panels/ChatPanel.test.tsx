@@ -466,7 +466,57 @@ describe("ChatPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Forge/i }));
     fireEvent.click(screen.getByRole("button", { name: /Assembly/i }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
-    expect(api.streamChat).toHaveBeenCalledWith(1, "Yes, regenerate it", expect.any(Function), expect.any(Object), true, [], true);
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), true, [], true,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
+  it("answers three questions in one request, with the composer's options", async () => {
+    const asked: MessageOut[] = [
+      clarifying()[0],
+      {
+        ...clarifying()[1],
+        blocks: [
+          {
+            kind: "clarification",
+            input: {
+              questions: [
+                { text: "Metric or imperial?", options: ["mm", "in"], recommended: "mm" },
+                { text: "Through-hole or blind?", options: ["through", "blind"] },
+                { text: "What is it for?" },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: asked });
+    fireEvent.click(await screen.findByRole("button", { name: /Assembly/i }));
+    fireEvent.click(screen.getByRole("button", { name: "mm recommended" }));
+    fireEvent.click(screen.getByRole("button", { name: "blind" }));
+    fireEvent.change(screen.getByLabelText("What is it for?"), { target: { value: "a bracket" } });
+    expect(api.streamChat).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send answers" }));
+    expect(api.streamChat).toHaveBeenCalledTimes(1);
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), false, [], true,
+      [
+        { question: "Metric or imperial?", answer: "mm" },
+        { question: "Through-hole or blind?", answer: "blind" },
+        { question: "What is it for?", answer: "a bracket" },
+      ],
+    );
+  });
+
+  it("offers answers only to the questions the transcript ends on", () => {
+    const later: MessageOut[] = [
+      ...clarifying(),
+      { id: 3, seq: 3, role: "user", content: null, status: "ok", error: null, version_id: null, created_at: "", blocks: [{ kind: "text", text: "never mind" }] },
+    ];
+    renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: later });
+    expect(screen.getByRole("button", { name: "Yes, regenerate it" })).toBeDisabled();
   });
 
   it.each([
@@ -486,10 +536,11 @@ describe("ChatPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Yes, regenerate it" }));
     // The default mock fails the turn, so Retry is on offer.
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
-    expect(vi.mocked(api.streamChat).mock.calls.map((call) => call[1])).toEqual([
-      "a cube",
-      "Yes, regenerate it",
-      "Yes, regenerate it",
+    const answered = [{ question: "Regenerate it?", answer: "Yes, regenerate it" }];
+    expect(vi.mocked(api.streamChat).mock.calls.map((call) => [call[1], call[7]])).toEqual([
+      ["a cube", undefined],
+      ["", answered],
+      ["", answered],
     ]);
   });
 

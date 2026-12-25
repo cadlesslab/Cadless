@@ -62,6 +62,7 @@ from backend.version_solid import keep_solid
 from cadless import user_settings
 from cadless.agent import (
     GENERATE_MODEL,
+    MAX_CLARIFICATION_QUESTIONS,
     STOPPED_STOP,
     Agent,
     SessionSteerRegistry,
@@ -113,8 +114,27 @@ class ImageAttachment(BaseModel):
     data: str  # base64; decoded once at the boundary to measure and to validate
 
 
+#: The most characters of a question or of an answer to one a turn carries.
+ANSWER_MOST_CHARS = 2000
+
+
+class ClarificationAnswer(BaseModel):
+    """One answer of a clarification form: the question as it was asked, and the reply."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=ANSWER_MOST_CHARS)
+    answer: str = Field(min_length=1, max_length=ANSWER_MOST_CHARS)
+
+
 class ChatRequest(BaseModel):
     message: str = ""
+    # The answers to the questions the last reply asked, each beside its
+    # question, sent together where a client shows them as one form. ``None``
+    # from a client that answers in ``message`` alone, as a typed reply does.
+    answers: list[ClarificationAnswer] | None = Field(
+        default=None, min_length=1, max_length=MAX_CLARIFICATION_QUESTIONS
+    )
     # Reference images for this turn. They reach the model that writes the script
     # and are not carried into later turns — see ``_replay_history``.
     images: list[ImageAttachment] = Field(default_factory=list)
@@ -145,8 +165,8 @@ class ChatRequest(BaseModel):
         handing over a photograph with no caption is a real way to ask for a part,
         and rejecting it would make the attachment useless on its own.
         """
-        if not self.message.strip() and not self.images:
-            raise ValueError("a turn needs a message or at least one image")
+        if not self.message.strip() and not self.images and not self.answers:
+            raise ValueError("a turn needs a message, an answer or at least one image")
         return self
 
 
@@ -452,7 +472,119 @@ def _replayed_block(block: ContentBlock, role: str = "user") -> str:
         return "" if role == "assistant" and text.startswith(_CRITIQUE_PREFIX) else text
     if block.kind == "image" and role != "assistant":
         return f"[reference image: {block.reading}]" if block.reading else "[a reference image]"
+    if block.kind == "clarification" and role == "assistant":
+        return _asked_text(_asked_questions(block.input))
     return ""
+
+
+def _asked_questions(asked: object) -> list[dict]:
+    """The questions a stored clarification block holds, each a ``text`` with its
+    ``options`` and the one ``recommended`` where it has them."""
+    raw = asked.get("questions") if isinstance(asked, dict) else None
+    questions = []
+    for question in raw if isinstance(raw, list) else []:
+        if isinstance(question, dict) and isinstance(question.get("text"), str):
+            questions.append(question)
+    return questions
+
+
+def _asked_text(questions: list[dict]) -> str:
+    """A clarification's questions as the assistant's own words, numbered.
+
+    Replayed so the next turn reads what was asked beside what was answered:
+    the answers of a form are numbered as these are, and without the questions
+    a provider had to repeat each as prose for the reply to mean anything.
+    """
+    lines = []
+    for number, question in enumerate(questions, start=1):
+        options = question.get("options")
+        offered = ""
+        if isinstance(options, list) and options:
+            offered = f" (options: {' / '.join(str(option) for option in options)}"
+            if question.get("recommended") in options:
+                offered += f"; recommended: {question['recommended']}"
+            offered += ")"
+        lines.append(f"{number}. {question['text']}{offered}")
+    return "I asked:\n" + "\n".join(lines) if lines else ""
+
+
+def _pending_clarification(rows: list) -> dict | None:
+    """What the last reply asked, where the transcript ends on a clarification."""
+    if not rows or rows[-1].role != "assistant":
+        return None
+    for block in rows[-1].blocks:
+        if block.kind == "clarification" and isinstance(block.input, dict):
+            return block.input
+    return None
+
+
+def _answered_text(body: ChatRequest, pending: dict | None) -> str:
+    """The turn's message: a form's answers, numbered as their questions were, then
+    whatever was typed beside them. ``body.message`` as it is where no form was sent.
+
+    Raises ``ValueError`` where an answer is to a question the last reply did
+    not ask. The questions are not repeated here: they are the model's words,
+    and the turn's message is read as what the user said -- a size in a
+    question would otherwise stand as one the user gave. One answer to the one
+    question asked, with nothing typed, is the bare reply a tapped option sends.
+    """
+    if not body.answers:
+        return body.message
+    asked = [question["text"] for question in _asked_questions(pending)]
+    placed: dict[int, str] = {}
+    for given in body.answers:
+        at = next(
+            (i for i, text in enumerate(asked) if text == given.question and i not in placed),
+            None,
+        )
+        if at is None:
+            raise ValueError(
+                "these answers are to a question the last reply did not ask; answer the "
+                "questions it shows, or type a reply"
+            )
+        placed[at] = given.answer.strip()
+    typed = body.message.strip()
+    if len(asked) == 1 and not typed:
+        return placed[0]
+    answers = "\n".join(f"{at + 1}. {placed[at]}" for at in sorted(placed))
+    return f"{answers}\n\n{typed}" if typed else answers
+
+
+def _kept_flags(body: ChatRequest, pending: dict | None) -> ChatRequest:
+    """``body`` with the opt-ins of the turn whose question it answers still on.
+
+    A reply to a clarification continues the request that was asked about, and
+    a tapped option or another client's form carries no toggle of its own: the
+    answer to a question about an assembly would otherwise build one part.
+    Nothing is switched off: a flag this turn sets stays set.
+    """
+    turn = pending.get("turn") if pending is not None else None
+    if not isinstance(turn, dict):
+        return body
+    return body.model_copy(
+        update={
+            "assembly": body.assembly or turn.get("assembly") is True,
+            "forge": body.forge or turn.get("forge") is True,
+        }
+    )
+
+
+def _with_turn_flags(blocks: list, body: ChatRequest) -> list:
+    """``blocks`` with the turn's opt-ins written into each clarification among them,
+    for :func:`_kept_flags` to read when it is answered."""
+    return [
+        block.model_copy(
+            update={
+                "input": {
+                    **(block.input or {}),
+                    "turn": {"assembly": body.assembly, "forge": body.forge},
+                }
+            }
+        )
+        if block.kind == "clarification"
+        else block
+        for block in blocks
+    ]
 
 
 async def _replay_history(store: ScopedStore, session_id: int) -> list:
@@ -767,6 +899,15 @@ async def chat(
     session = await store.get_or_create_session(project_id)
     # Read before this turn's message is stored: the turn reads its own words.
     earlier = await store.list_messages(session.id)
+    pending = _pending_clarification(earlier)
+    if body.answers and pending is None:
+        return _refusal("there is no question waiting for these answers; type a reply instead")
+    try:
+        body = _kept_flags(body, pending).model_copy(
+            update={"message": _answered_text(body, pending), "answers": None}
+        )
+    except ValueError as exc:
+        return _refusal(str(exc))
     history = _replay_rows(earlier)
     code, params, current_is_assembly, current_size, current = await _current_model(
         store, project_id
@@ -1140,7 +1281,7 @@ async def chat(
                     elif ev.kind == "turn_end":
                         result = ev.data.get("result")
                         if result is not None:
-                            produced_blocks = result.blocks
+                            produced_blocks = _with_turn_flags(result.blocks, body)
                         stop_reason = ev.data.get("stop_reason")
                         emit({"event": "turn_end", "stop_reason": stop_reason})
                     else:

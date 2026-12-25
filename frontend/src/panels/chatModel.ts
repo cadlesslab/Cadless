@@ -6,6 +6,7 @@
 import type {
   AssemblyFindings,
   ChatEvent,
+  ClarificationAnswer,
   ClarificationQuestion,
   ContentBlock,
   CritiqueView,
@@ -114,11 +115,59 @@ function questionsFromInput(input: Record<string, unknown> | null | undefined): 
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((q): q is Record<string, unknown> => typeof q === "object" && q !== null)
-    .map((q) => ({
-      text: String(q.text ?? ""),
-      options: Array.isArray(q.options) ? q.options.map(String) : undefined,
-    }))
+    .map((q) => {
+      const options = Array.isArray(q.options) ? q.options.map(String) : undefined;
+      // Only where it is one of the options: a mark on nothing would mark none.
+      const recommended =
+        typeof q.recommended === "string" && options?.includes(q.recommended)
+          ? q.recommended
+          : undefined;
+      return { text: String(q.text ?? ""), options, ...(recommended ? { recommended } : {}) };
+    })
     .filter((q) => q.text);
+}
+
+/** The one message whose questions can be answered: the last that asks any,
+ * unless the user has said something since. The server takes answers to the
+ * questions the transcript ends on and to no earlier ones, and a turn that
+ * failed after them leaves them the last thing asked. */
+export function answerableId(messages: ChatMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.kind === "clarification") return m.id;
+    if (m.kind === "live-chat" && m.turn.clarification && m.turn.clarification.length > 0)
+      return m.id;
+    if (m.kind === "user" || ((m.kind === "text" || m.kind === "image") && m.role === "user"))
+      return null;
+  }
+  return null;
+}
+
+/** What "Decide for me" answers each question with: the option the model
+ * recommended, else the first it offered, else that the choice is the model's. */
+export function decidedAnswers(questions: ClarificationQuestion[]): ClarificationAnswer[] {
+  return questions.map((q) => ({
+    question: q.text,
+    answer:
+      (q.recommended && q.options?.includes(q.recommended) ? q.recommended : q.options?.[0]) ??
+      DECIDE_FOR_ME,
+  }));
+}
+
+/** The answer to a question that offers no option to decide between. */
+export const DECIDE_FOR_ME = "Decide for me";
+
+/** A form's answers as the server files the turn's message: numbered as the
+ * questions were, a question left unanswered keeping its number, then whatever
+ * was typed beside them; one answer to the one question asked, with nothing
+ * typed, is the bare reply. `answered` is each question's answer by its place,
+ * `undefined` where it has none. */
+export function answersText(answered: (string | undefined)[], note: string): string {
+  const given = answered.flatMap((answer, i) => (answer ? [{ i, answer }] : []));
+  if (given.length === 0) return note;
+  if (answered.length === 1 && !note) return given[0].answer;
+  const lines = given.map(({ i, answer }) => `${i + 1}. ${answer}`).join("\n");
+  return note ? `${lines}\n\n${note}` : lines;
 }
 
 /** Coerce a persisted plan block's `input.steps` payload into a string list.

@@ -244,10 +244,19 @@ export interface CritiqueView {
   png_b64: string;
 }
 
-/** One clarifying question with optional quick-reply chips. */
+/** One clarifying question, with the options offered for it and the one of
+ * them the model would pick, where it gave either. */
 export interface ClarificationQuestion {
   text: string;
   options?: string[];
+  recommended?: string;
+}
+
+/** One answer of a clarification form: the question as it was asked, and the
+ * reply to it. */
+export interface ClarificationAnswer {
+  question: string;
+  answer: string;
 }
 
 /** The headers one request goes out with: this file's default, then whatever a
@@ -1374,6 +1383,7 @@ export async function streamChat(
   forge = false,
   images: ImageAttachment[] = [],
   assembly = false,
+  answers: ClarificationAnswer[] = [],
 ): Promise<void> {
   let res: Response;
   try {
@@ -1406,6 +1416,10 @@ export async function streamChat(
         images: images.map((i) => ({ media_type: i.media_type, data: i.data })),
         forge,
         assembly,
+        // The answers of a clarification form, each beside its question. Left
+        // off a turn that has none: the server reads an empty list as a form
+        // that answered nothing.
+        ...(answers.length > 0 ? { answers } : {}),
       }),
       signal,
     });

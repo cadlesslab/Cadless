@@ -91,7 +91,7 @@ class ContentBlock(BaseModel):
     def of_clarification(cls, *, questions: list[dict[str, Any]], **kw: Any) -> ContentBlock:
         """A neutral clarification block carrying quick-reply ``questions``.
 
-        Each question is ``{text, options?[]}``. The questions live under ``input``
+        Each question is ``{text, options?[], recommended?}``. The questions live under ``input``
         (reusing the tool_use payload field) so the persisted ``blocks_json`` and
         the frontend ``ContentBlock`` mapping restore them on reload.
         """
