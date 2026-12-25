@@ -2095,6 +2095,12 @@ def test_a_request_carries_the_pose_each_part_goes_on_at():
         ([[], [], [[1, 2.0, *_ASIDE[1:]]]], "does more than turn and move"),
         ([[], [], [[1, -1.0, *_ASIDE[1:]]]], "does more than turn and move"),
         ([[], [], [[1, *_ASIDE[:3], math.inf, *_ASIDE[4:]]]], "slot 2"),
+        # Finite, and past what their products can be summed at.
+        ([[], [], [[1, *[1.3e154] * 12]]], "does more than turn and move"),
+        ([[], [], [[1, *[-1.7e308] * 12]]], "does more than turn and move"),
+        # The part going on is ruled where it was built: moved aside for its
+        # own step, a part that cannot go on would read as one that can.
+        ([[], [], [[1, *_ASIDE], [2, *_ASIDE]]], "slot 2 places part 2, the part that goes on"),
     ],
 )
 def test_poses_that_cannot_be_used_are_refused_saying_which(poses, said):
@@ -2136,3 +2142,40 @@ def test_the_placed_boxes_are_read_from_a_payload_and_judged_by_nothing():
     odd = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": "none"})
     assert odd.placed_boxes == []
     assert evaluate_assembly(odd, SPEC).ok
+
+
+_BOX = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]
+
+
+@pytest.mark.parametrize(
+    "boxes",
+    [
+        [_BOX],
+        [_BOX, _BOX, _BOX],
+        [_BOX, [0.0, 0.0, 0.0]],
+        [_BOX, [*_BOX[:5], math.nan]],
+        [_BOX, [*_BOX[:5], "10"]],
+        [_BOX, [*_BOX[:5], True]],
+        [_BOX, {"min": [0, 0, 0]}],
+        [_BOX, [[0.0] * 6]],
+    ],
+    ids=["too few", "too many", "three numbers", "nan", "text", "a flag", "an object", "nested"],
+)
+def test_placed_boxes_that_are_not_a_box_per_part_are_read_as_none(boxes):
+    # Nothing judges them, so nothing else would stop a table of another shape
+    # reaching whoever draws from it.
+    m = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": boxes})
+    assert m.placed_boxes == []
+
+
+def test_a_part_with_no_placed_box_keeps_its_empty_slot():
+    boxes = [_BOX, []]
+    m = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": boxes})
+    assert m.placed_boxes == boxes
+
+
+def test_a_request_s_poses_come_after_the_fields_a_caller_may_pass_by_place():
+    # CheckRequest is public and takes its fields by place: one put among them
+    # would hand a caller's time budget to it.
+    request = CheckRequest([0, 1], None, True, 4.0, 7)
+    assert (request.time_budget, request.probe_budget, request.poses) == (4.0, 7, None)

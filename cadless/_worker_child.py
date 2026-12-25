@@ -866,7 +866,7 @@ def _asked(check_file: str, kinds_text: str):
         try:
             with open(check_file, encoding="utf-8") as fh:  # trusted path from parent
                 request = read_check_request(json.load(fh))
-        except (OSError, ValueError, RecursionError) as refused:
+        except (OSError, ValueError, ArithmeticError, RecursionError) as refused:
             _emit({"ok": False, "error": f"the assembly check's request cannot be used: {refused}"})
             return None
     # Text in the argument rather than a file: it names a few of the registry's

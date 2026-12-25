@@ -274,8 +274,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    `CADLESS_WORKER_URL` is configured; local development and tests use a
    resource-limited subprocess fallback. A caller may hand it what it asks of
    the assembly check (`CheckRequest` in `cadless/assembly_check.py`): an order
-   to confirm in place of the search, a heading per part, and budgets of its
-   own. It reaches the child on either path and is read before the script runs.
+   to confirm in place of the search, a heading per part, `poses` per step, and
+   budgets. It reaches the child on either path and is read before the script.
    A caller may also name the export kinds the run writes, which travel and are
    read the same way; a run that names none writes every kind.
 5. The worker executes build123d and writes the export kinds the run asked for

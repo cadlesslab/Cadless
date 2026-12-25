@@ -269,9 +269,10 @@ class CheckRequest:
     order: list[int] | None = None
     releases: list[list[float]] | None = None
     binds: bool = True
-    poses: list[list[list[float]]] | None = None
     time_budget: float | None = None
     probe_budget: int | None = None
+    # Last, after every field an earlier release took by place.
+    poses: list[list[list[float]]] | None = None
 
 
 def read_check_request(data: object) -> CheckRequest | None:
@@ -395,6 +396,13 @@ def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[flo
                 )
             if part in moved:
                 raise ValueError(f"the pose in slot {position} places part {part} twice")
+            if part == position:
+                # Ruled where it was built: moved for its own step, a part that
+                # cannot go on would be ruled somewhere it can.
+                raise ValueError(
+                    f"the pose in slot {position} places part {part}, the part that goes on at "
+                    "that step"
+                )
             if not _turns_and_moves(numbers):
                 raise ValueError(
                     f"the pose in slot {position} does more than turn and move part {part}"
@@ -407,6 +415,10 @@ def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[flo
 def _turns_and_moves(numbers: Sequence[float]) -> bool:
     """Whether twelve numbers, three rows of four, are a turn and a move and nothing more."""
     rows = [numbers[at : at + 3] for at in (0, 4, 8)]
+    # No number of a turn is past one, and one far past it cannot be multiplied
+    # and summed at all.
+    if any(abs(value) > 1.0 + _TURN_PRECISION for row in rows for value in row):
+        return False
     for i, row in enumerate(rows):
         for j, other in enumerate(rows):
             dot = math.fsum(a * b for a, b in zip(row, other, strict=True))
@@ -562,7 +574,7 @@ class AssemblyMeasurements:
             freed_without_overlaps=_ruling(data.get("freed_without_overlaps")),
             declared=_declared(data.get("declared")),
             search=_search(data.get("search")),
-            placed_boxes=tables["placed_boxes"] or [],
+            placed_boxes=_placed_boxes(tables["placed_boxes"], len(tables["part_bboxes"] or [])),
         )
 
 
@@ -1627,6 +1639,24 @@ def _listed(value: object) -> list | None:
     if value is None:
         return []
     return list(value) if isinstance(value, list) else None
+
+
+def _placed_boxes(table: list | None, count: int) -> list[list[float]]:
+    """``table`` where it is a box for each of ``count`` parts, and ``[]`` otherwise.
+
+    A box is six finite numbers, or ``[]`` for a part whose box could not be
+    taken. Read whole or not at all: no check reads these, so nothing else
+    would keep a table of another shape from whoever draws the parts from it.
+    """
+    if table is None or len(table) != count:
+        return []
+    for box in table:
+        if not isinstance(box, list) or len(box) not in (0, 6):
+            return []
+        read = [_number(value) for value in box]
+        if any(number is None or not math.isfinite(number) for number in read):
+            return []
+    return table
 
 
 def _ruling(value: object) -> bool | None:

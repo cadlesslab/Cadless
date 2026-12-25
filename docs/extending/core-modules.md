@@ -122,7 +122,7 @@ measurement:
 
 ```python
 CheckRequest(order=[0, 1, 2], releases=[[], [0, 0, 1], [1, 0, 0]],
-             binds=True, poses=None, time_budget=None, probe_budget=None)
+             binds=True, time_budget=None, probe_budget=None, poses=None)
 ```
 
 `order` is the order the parts go together in and `releases` the heading each
@@ -145,7 +145,11 @@ ruled against the parts placed before it as they stand at that pose, and a part
 blocked there is reported with the heading and the parts it met, its record
 saying `posed`; the pairs are still measured where the parts were built, and a
 search, where one runs, is of the parts as built. A scale, a shear or a mirror
-is refused, and so are more than 10,000 entries between the slots.
+is refused, and so are more than 10,000 entries between the slots and an entry
+in a part's own slot for that part, which is ruled where it was built. A worker
+of a release that takes no poses rules a step as built; where it calls a part
+blocked at a step a pose was declared for, the order is read as not established
+rather than as refused.
 
 What comes back says where the parts stand as well as how big they are:
 `assembly.part_bboxes` holds each part's size — the three sides of the box

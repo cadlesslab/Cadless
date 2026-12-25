@@ -1723,7 +1723,7 @@ def _read_asked(check, kinds):
             check = {field.name: getattr(check, field.name) for field in fields(check)}
         try:
             check = read_check_request(check)
-        except ValueError as refused:
+        except (ValueError, ArithmeticError) as refused:
             return ExecResult(
                 ok=False, error=f"the assembly check's request cannot be used: {refused}"
             )
@@ -1749,9 +1749,21 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
     if check is None or check.order is None or not check.binds or not result.ok:
         return result
     measured = result.assembly
-    if measured is not None and measured.declared is not None and measured.declared["binds"]:
+    unposed = _ruled_without_its_pose(measured, check)
+    if (
+        measured is not None
+        and measured.declared is not None
+        and measured.declared["binds"]
+        and unposed is None
+    ):
         return result
     measured = measured or AssemblyMeasurements()
+    why = (
+        "the declared order was not checked: the worker that ran the build takes no request"
+        if unposed is None
+        else f"the declared order was not checked at the pose declared for part {unposed + 1}: "
+        "the worker that ran the build takes no poses"
+    )
     unanswered = replace(
         measured,
         order=None,
@@ -1761,11 +1773,28 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
         declared=None,
         unchecked=[
             *measured.unchecked,
-            f"{_ORDER_UNCHECKED_PREFIX} the declared order was not checked: the worker that "
-            "ran the build takes no request",
+            f"{_ORDER_UNCHECKED_PREFIX} {why}",
         ],
     )
     return replace(result, assembly=unanswered)
+
+
+def _ruled_without_its_pose(
+    measured: AssemblyMeasurements | None, check: CheckRequest
+) -> int | None:
+    """The part a result calls blocked as built where ``check`` declared a pose for its step.
+
+    A worker of a release that takes no poses rules every step with the parts
+    as built, and a part it finds in the way there says nothing of the pose it
+    was to be ruled at. ``None`` where the result says no such thing.
+    """
+    declared = measured.declared if measured is not None else None
+    if not check.poses or declared is None or declared.get("outcome") != "blocked":
+        return None
+    part = declared["part"]
+    if declared.get("posed") is True or part >= len(check.poses) or not check.poses[part]:
+        return None
+    return part
 
 
 #: The statuses a gateway in front of the worker answers with when the worker
