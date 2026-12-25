@@ -275,7 +275,7 @@ def clamps_instructed(count: int, text: str) -> tuple[bytes, dict]:
 
 #: An instruction of 100,000 characters each three bytes in UTF-8: 300,000 bytes
 #: written as it is, 600,000 escaped.
-LONG_INSTRUCTION = "가" * 100_000
+LONG_INSTRUCTION = "\uac00" * 100_000
 
 
 def test_a_closure_whose_build_measures_no_motion_serves_the_authored_one(client, store, rebuilt):
