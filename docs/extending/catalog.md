@@ -253,7 +253,9 @@ parts again: the author vouches that they clear one another along the headings
 given. An imported item keeps no motion of its package's: the package's file is
 checked before anything is built and then dropped, and the item plays the motion
 its rebuild measured, a part at a time, or none where that rebuild established
-no order. The motion is measured in the API process from what the package's
+no order. The one exception is a format-2 kit's opened root, which plays the
+motion the engine flattens from the kit itself (see [Schema 2 items and package format 2](#schema-2-items-and-package-format-2)).
+The motion is measured in the API process from what the package's
 code built, so a step whose part meshes hold more than a 200,000-triangle
 binary STL between them keeps its motion without `travel`.
 
@@ -435,12 +437,15 @@ closure it opens (`closure`: the root key and the format-2 digest). That package
 then goes the format-1 way: checked, rebuilt on the build worker, placed and
 loaded, so the item's one version's code is the flattened script, built at its
 domain's scale, and that version holds the root's node (its declared interface,
-offers resolved) for a search to find. Where the closure has a motion (some
-member comes off along a release), the opened item keeps the flattened motion,
-chapters included, in place of the one its rebuild measured; it is handed to the
-import by the entrance holding the opening, never carried in a package, and read
-back over the rebuilt parts before the item is placed. A closure with none keeps
-the measured motion.
+offers resolved) for a search to find. Where some part comes off along a
+release (a part inside a whole-placed member, along that member's own), the
+opened item keeps the flattened motion, chapters included, in place of the one
+its rebuild measured. It is handed to the import by the entrance holding the
+opening, never carried in a package, and settled before anything is held or
+built: a root of one part, which is drawn whole, or a motion past the 1 MiB a
+motion may take (every step's instruction is copied into it), keeps the
+measured motion instead. A closure in which nothing comes off keeps the measured
+motion too.
 
 The store holds at most 10,000 items and 1 GiB, counted by holds: each
 holder's hold counts, so a key held by two callers counts twice. Every item of
