@@ -2790,3 +2790,103 @@ def test_an_ending_survives_the_payload_it_is_sent_in():
     m = measure_assembly(_touching_pair(), probe_budget=2)
     sent = json.loads(json.dumps(dataclasses.asdict(m)))
     assert AssemblyMeasurements.from_payload(sent).search == m.search
+
+
+# --- the pose each step is built at -------------------------------------------
+
+
+def _peg_under_a_gate():
+    """A base, a gate held over it, and a peg standing on the base under the gate."""
+    return [Box(40, 40, 10), Pos(0, 0, 30) * Box(10, 10, 10), Pos(0, 0, 10) * Box(10, 10, 10)]
+
+
+_GATE_ASIDE = [1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+_GOING_UP = [[], [0, 0, 1], [0, 0, 1]]
+
+
+def test_a_part_is_confirmed_at_the_pose_declared_for_its_step(no_search):
+    # With the gate where it was built the peg cannot come down onto the base.
+    as_built = measure_assembly(_peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP)
+    assert as_built.declared["outcome"] == "blocked"
+    assert (as_built.declared["part"], as_built.declared["blockers"]) == (2, [1])
+    assert "posed" not in as_built.declared
+
+    # The peg goes on while the gate is swung aside, and the gate before it.
+    posed = measure_assembly(
+        _peg_under_a_gate(),
+        order=[0, 1, 2],
+        releases=_GOING_UP,
+        poses=[[], [], [[1, *_GATE_ASIDE]]],
+    )
+    assert posed.declared == {"binds": True, "outcome": "confirmed"}
+    assert posed.order == [0, 1, 2]
+    assert posed.releases[2] == [0.0, 0.0, 1.0]
+
+
+def test_a_part_blocked_at_its_declared_pose_names_the_part_the_heading_and_what_it_met(
+    no_search,
+):
+    # Built with the gate aside, and the peg's step declared with the gate over it.
+    base, gate, peg = _peg_under_a_gate()
+    parts = [base, Pos(30, 0, 0) * gate, peg]
+    assert (
+        measure_assembly(parts, order=[0, 1, 2], releases=_GOING_UP).declared["outcome"]
+        == "confirmed"
+    )
+
+    back = [1.0, 0.0, 0.0, -30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    m = measure_assembly(parts, order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *back]]])
+    assert m.declared == {
+        "binds": True,
+        "outcome": "blocked",
+        "part": 2,
+        "heading": [0.0, 0.0, 1.0],
+        "blockers": [1],
+        "posed": True,
+    }
+    assert m.order is None
+    report = evaluate_assembly(m, _SPEC, names=["base", "gate", "peg"])
+    assert any(
+        "fails at peg, at the pose declared for it: along its declared heading (0, 0, 1) it "
+        "passes through gate" in failure
+        for failure in report.failures
+    )
+
+
+def test_a_pose_turns_a_part_as_well_as_moving_it(no_search):
+    # The gate turned a quarter about the base's edge stands beside the peg's path.
+    turned = [0.0, 0.0, 1.0, -50.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 30.0]
+    m = measure_assembly(
+        _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *turned]]]
+    )
+    assert m.declared["outcome"] == "confirmed"
+
+
+def test_poses_that_do_not_describe_the_build_are_a_mismatch(no_search):
+    m = measure_assembly(_mated_pair(), order=[0, 1], poses=[[], [], []])
+    assert m.declared == {"binds": True, "outcome": "mismatch"}
+    assert any("poses are given for 3 parts where there are 2" in line for line in m.unchecked)
+
+
+def test_the_pairs_are_measured_where_the_parts_were_built_whatever_pose_a_step_has():
+    plain = measure_assembly(_peg_under_a_gate())
+    posed = measure_assembly(
+        _peg_under_a_gate(),
+        order=[0, 1, 2],
+        releases=_GOING_UP,
+        poses=[[], [], [[1, *_GATE_ASIDE]]],
+    )
+    assert posed.gaps == plain.gaps and posed.overlaps == plain.overlaps
+
+
+# --- where each part stands ---------------------------------------------------
+
+
+def test_the_measurement_says_where_each_part_stands_as_well_as_its_size():
+    m = measure_assembly(_mated_pair())
+    assert m.part_bboxes == [[20.0, 20.0, 10.0], [20.0, 20.0, 10.0]]
+    first, second = m.placed_boxes
+    assert first == pytest.approx([-10, -10, -5, 10, 10, 5], abs=1e-6)
+    assert second == pytest.approx([10 + CLEARANCE, -10, -5, 30 + CLEARANCE, 10, 5], abs=1e-6)
+    sent = json.loads(json.dumps(dataclasses.asdict(m)))
+    assert AssemblyMeasurements.from_payload(sent).placed_boxes == m.placed_boxes

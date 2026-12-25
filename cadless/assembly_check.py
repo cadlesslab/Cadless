@@ -54,7 +54,7 @@ import itertools
 import math
 import reprlib
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from cadless.assembly_motion import _is_slot, _unit
@@ -251,6 +251,15 @@ class CheckRequest:
     kit would go out with steps its author never wrote. An order that is only a
     hint is tried first and searched past.
 
+    ``poses`` holds in each part's slot where the parts stand when that part
+    goes on, for an order no single pose holds -- a crank turned between two of
+    its pistons: an entry for each part that stands elsewhere than it was built,
+    its ordinal and then the twelve numbers, three rows of a turn and a move in
+    millimetres, that take it from where it was built to where it stands. ``[]``
+    in the slot of a part that goes on with every part as built, and no slots at
+    all where every part does. The part is then ruled against the parts placed
+    before it as they stand at that pose.
+
     ``time_budget`` bounds the measurement in seconds and ``probe_budget`` in
     units of kernel work; ``None`` leaves each as the measurement sets it.
     """
@@ -258,6 +267,7 @@ class CheckRequest:
     order: list[int] | None = None
     releases: list[list[float]] | None = None
     binds: bool = True
+    poses: list[list[list[float]]] | None = None
     time_budget: float | None = None
     probe_budget: int | None = None
 
@@ -275,9 +285,11 @@ def read_check_request(data: object) -> CheckRequest | None:
         return None
     if not isinstance(data, dict):
         raise ValueError(f"the request is {_quoted(data)} rather than an object")
-    order, releases = data.get("order"), data.get("releases")
+    order, releases, poses = data.get("order"), data.get("releases"), data.get("poses")
     if isinstance(releases, list | tuple) and not releases:
         releases = None  # no slots at all: no heading is declared for any part
+    if isinstance(poses, list | tuple) and not poses:
+        poses = None  # no slots at all: every part goes on with the parts as built
     headings = None
     if order is not None:
         listed = isinstance(order, list | tuple)
@@ -285,8 +297,15 @@ def read_check_request(data: object) -> CheckRequest | None:
             raise ValueError("the order names no part")
         # Held to its own length: how many parts the build has is not known yet.
         headings = declared_headings(order, releases, len(order) if listed else 0)
+        if poses is not None:
+            poses = [
+                [[part, *location] for part, location in slot]
+                for slot in declared_poses(poses, len(order))
+            ]
     elif releases is not None:
         raise ValueError("headings are given for no order")
+    elif poses is not None:
+        raise ValueError("poses are given for no order")
     binds = data.get("binds", True)
     if not isinstance(binds, bool):
         raise ValueError(f"whether the order binds is {_quoted(binds)} rather than true or false")
@@ -315,9 +334,85 @@ def read_check_request(data: object) -> CheckRequest | None:
             else [list(heading or ()) for heading in headings]
         ),
         binds=binds,
+        poses=poses,
         time_budget=seconds,
         probe_budget=probes,
     )
+
+
+#: The most entries the poses of one request may hold between them: each is a
+#: part moved for one step, and each pose that differs from the last is a scene
+#: the measurement works out afresh.
+POSED_ENTRIES_MOST = 10_000
+
+#: How far the product of two rows of a pose's turn may be from a turn's -- one
+#: for a row with itself, nought for two rows.
+_TURN_PRECISION = 1.0e-9
+
+
+def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[float, ...]], ...]]:
+    """Each part's declared pose: the parts it moves, each with its twelve numbers.
+
+    Raises ``ValueError`` where ``poses`` does not describe ``count`` parts: not
+    one slot per part, or a slot that is not a list of entries, each a part's
+    ordinal and the twelve finite numbers of a turn and a move. A scale, a shear
+    or a mirror is refused: it would rule a part of another size or shape than
+    the one built. No slots at all, as ``None`` or an empty list, declares none.
+    """
+    if poses is None or (isinstance(poses, list | tuple) and not poses):
+        return [()] * count
+    if not isinstance(poses, list | tuple):
+        raise ValueError(
+            f"the poses are {_quoted(poses)} rather than a list with a slot for each part"
+        )
+    if len(poses) != count:
+        raise ValueError(f"poses are given for {len(poses)} parts where there are {count}")
+    if sum(len(slot) for slot in poses if isinstance(slot, list | tuple)) > POSED_ENTRIES_MOST:
+        raise ValueError(f"the poses move more than {POSED_ENTRIES_MOST} parts between them")
+    read = []
+    for position, slot in enumerate(poses):
+        if not isinstance(slot, list | tuple):
+            raise ValueError(f"the pose in slot {position} is not a list of the parts it moves")
+        moved: dict[int, tuple[float, ...]] = {}
+        for entry in slot:
+            if (
+                not isinstance(entry, list | tuple)
+                or len(entry) != 13
+                or type(entry[0]) is not int
+                or not 0 <= entry[0] < count
+            ):
+                raise ValueError(
+                    f"the pose in slot {position} holds an entry that is not one of the "
+                    f"{count} parts' ordinals and twelve numbers"
+                )
+            part, numbers = entry[0], [_number(value) for value in entry[1:]]
+            if any(number is None or not math.isfinite(number) for number in numbers):
+                raise ValueError(
+                    f"the pose in slot {position} places part {part} by numbers that are not "
+                    "all finite"
+                )
+            if part in moved:
+                raise ValueError(f"the pose in slot {position} places part {part} twice")
+            if not _turns_and_moves(numbers):
+                raise ValueError(
+                    f"the pose in slot {position} does more than turn and move part {part}"
+                )
+            moved[part] = tuple(numbers)
+        read.append(tuple(sorted(moved.items())))
+    return read
+
+
+def _turns_and_moves(numbers: Sequence[float]) -> bool:
+    """Whether twelve numbers, three rows of four, are a turn and a move and nothing more."""
+    rows = [numbers[at : at + 3] for at in (0, 4, 8)]
+    for i, row in enumerate(rows):
+        for j, other in enumerate(rows):
+            dot = math.fsum(a * b for a, b in zip(row, other, strict=True))
+            if abs(dot - (i == j)) > _TURN_PRECISION:
+                return False
+    (a, b, c), (d, e, f), (g, h, k) = rows
+    # Rows that are a turn's or a mirror's: the sign of this tells them apart.
+    return a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g) > 0.0
 
 
 def declared_headings(
@@ -399,7 +494,14 @@ class AssemblyMeasurements:
     or undecided, and where it was blocked the ``heading`` that part was ruled
     along, ``[]`` where none was declared for it, with the ``blockers`` it met.
     A binding order that was not confirmed leaves ``order`` ``None`` and
-    ``trapped`` empty: no search ran, so nothing was shown trapped.
+    ``trapped`` empty: no search ran, so nothing was shown trapped. Where the
+    part was ruled at a pose declared for its step, the record says ``posed``.
+
+    ``part_bboxes`` holds each part's size, the three sides of the box around it
+    where the build placed it, in millimetres; ``placed_boxes`` that box itself,
+    ``[x0, y0, z0, x1, y1, z1]`` in the frame the parts are measured and their
+    files written in, or ``[]`` for a part with no finite box. No check reads
+    the placed boxes.
 
     ``search`` says how the order check ended: its ``ending``, one of
     :data:`ORDER_ENDINGS`; for an ``error`` its ``kind``, one of
@@ -419,6 +521,7 @@ class AssemblyMeasurements:
     freed_without_overlaps: bool | None = None
     declared: dict | None = None
     search: dict | None = None
+    placed_boxes: list[list[float]] = field(default_factory=list)
 
     @classmethod
     def from_payload(cls, data: object) -> AssemblyMeasurements | None:
@@ -457,6 +560,7 @@ class AssemblyMeasurements:
             freed_without_overlaps=_ruling(data.get("freed_without_overlaps")),
             declared=_declared(data.get("declared")),
             search=_search(data.get("search")),
+            placed_boxes=tables["placed_boxes"] or [],
         )
 
 
@@ -546,6 +650,7 @@ def evaluate_assembly(
     *,
     checks: frozenset[str] = ASSEMBLY_CHECKS,
     names: Sequence[str | None] | None = None,
+    clearances: Sequence[Sequence[float]] | None = None,
 ) -> AssemblyReport:
     """Check ``measurements`` against ``spec``; pure, and never raises.
 
@@ -563,6 +668,12 @@ def evaluate_assembly(
 
     ``names`` are the parts' names in part order, as their build gave them; they
     change what the sentences call a part and nothing that is judged.
+
+    ``clearances`` are the clearances pairs of parts were made with where that
+    is not ``spec``'s, as ``[i, j, millimetres]`` entries naming two parts by
+    their ordinals: such a pair is read as mating within the tolerance its own
+    clearance gives, and every other pair within ``spec``'s. An entry that
+    cannot be read counts against mating as a gap that could not be would.
     """
     report = AssemblyReport()
     for name in sorted(checks - _KNOWN_CHECKS):
@@ -594,7 +705,9 @@ def evaluate_assembly(
         _check_fit(measurements, spec, report, labels)
     if "overlap" in checks:
         _check_overlap(measurements, report, labels, joined="mating" in checks)
-    _check_mating(measurements, spec, report, labels, judge="mating" in checks)
+    _check_mating(
+        measurements, spec, report, labels, judge="mating" in checks, clearances=clearances
+    )
     if CONTACT_CHECK in checks and "mating" not in checks:
         _check_contact(measurements, report, labels)
     if "order" in checks:
@@ -911,7 +1024,10 @@ def _check_overlap(
 
 
 def mating_graph(
-    gaps: list[list[float]], part_count: int, tolerance: float
+    gaps: list[list[float]],
+    part_count: int,
+    tolerance: float,
+    pair_tolerances: Mapping[frozenset[int], float] | None = None,
 ) -> tuple[dict[int, set[int]], list[str]]:
     """Which parts sit close enough to count as joined, and what could not be read.
 
@@ -926,9 +1042,12 @@ def mating_graph(
     A ``tolerance`` past ``MATING_TOLERANCE_MOST_MM`` is read as that bound. Past
     it a gap may be the distance between two parts' boxes, which says only that
     the parts are at least that far apart, and read against a wider tolerance it
-    would join parts that are not.
+    would join parts that are not. ``pair_tolerances`` gives a pair of parts a
+    tolerance of its own, held to the same bound.
     """
-    neighbours, problems, _ = _read_gaps(gaps, part_count, tolerance)
+    neighbours, problems, _ = _read_gaps(
+        gaps, part_count, tolerance, pair_tolerances=pair_tolerances
+    )
     return neighbours, problems
 
 
@@ -937,6 +1056,7 @@ def _read_gaps(
     part_count: int,
     tolerance: float,
     labels: Sequence[str] | None = None,
+    pair_tolerances: Mapping[frozenset[int], float] | None = None,
 ) -> tuple[dict[int, set[int]], list[str], set[frozenset[int]]]:
     """:func:`mating_graph`, with the pairs whose distance was measured as well.
 
@@ -949,6 +1069,7 @@ def _read_gaps(
     problems: list[str] = []
     measured: set[frozenset[int]] = set()
     tolerance = min(tolerance, MATING_TOLERANCE_MOST_MM)
+    own = pair_tolerances or {}
     for entry in gaps:
         pair = _pair(entry)
         if pair is None:
@@ -973,7 +1094,8 @@ def _read_gaps(
             )
             continue
         measured.add(frozenset((first, second)))
-        if distance <= tolerance:
+        within = min(own.get(frozenset((first, second)), tolerance), MATING_TOLERANCE_MOST_MM)
+        if distance <= within:
             neighbours[first].add(second)
             neighbours[second].add(first)
     return neighbours, problems, measured
@@ -986,14 +1108,17 @@ def _check_mating(
     labels: Sequence[str],
     *,
     judge: bool,
+    clearances: Sequence[Sequence[float]] | None = None,
 ) -> None:
     count = len(m.part_bboxes)
     tolerance = mating_tolerance(spec.clearance_mm)
-    neighbours, problems, measured = _read_gaps(m.gaps, count, tolerance, labels)
+    own, unread = _pair_tolerances(clearances, count, labels)
+    neighbours, problems, measured = _read_gaps(m.gaps, count, tolerance, labels, own)
     report.joints = [sorted(neighbours[index]) for index in range(count)]
     if not judge:
         return
     report.unchecked.extend(problems)
+    report.unchecked.extend(unread)
 
     # A part is called loose, or the parts apart, only on distances that were
     # measured: one nobody took -- a probe with no number, a budget spent, a pair
@@ -1016,14 +1141,67 @@ def _check_mating(
     if alone:
         loose = ", ".join(_at(labels, index) for index in alone)
         report.failures.append(
-            f"{loose} comes no closer than {_size1(tolerance)} mm to any other part; "
-            "a part that mates with nothing is not joined to the assembly"
+            f"{loose} comes no closer than {_size1(tolerance)} mm to any other part"
+            f"{', or than the tolerance of a pair declared with its own clearance' if own else ''}"
+            "; a part that mates with nothing is not joined to the assembly"
         )
     if len(groups) - len(alone) > 1:
         report.failures.append(
             f"the parts fall into {len(groups)} separate groups that do not meet each other, "
             "so they do not reassemble into one shape"
         )
+
+
+def _pair_tolerances(
+    clearances: object, count: int, labels: Sequence[str]
+) -> tuple[dict[frozenset[int], float], list[str]]:
+    """The mating tolerance of each pair declared with a clearance of its own, and
+    why each entry that cannot be read is not one.
+
+    Said in the words of a gap that could not be measured, since that is the
+    check a clearance nobody could read leaves unruled.
+    """
+    if clearances is None:
+        return {}, []
+    if not isinstance(clearances, list | tuple):
+        return {}, [
+            f"{_GAP_UNCHECKED_PREFIX} the parts: the clearances of pairs are "
+            f"{_quoted(clearances)} rather than a list"
+        ]
+    own: dict[frozenset[int], float] = {}
+    problems: list[str] = []
+    for entry in clearances:
+        pair = _pair(entry)
+        if pair is None:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: unreadable entry {_quoted(entry)} among "
+                "the clearances of pairs"
+            )
+            continue
+        first, second, clearance = pair
+        if not (0 <= first < count and 0 <= second < count):
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: the clearance entry {_quoted(entry)} names "
+                "a part that does not exist"
+            )
+        elif first == second:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: the clearance entry {_quoted(entry)} names "
+                "one part twice"
+            )
+        elif _measurement(clearance) is None:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and {_at(labels, second)}: "
+                f"{clearance!r} is not a clearance"
+            )
+        elif frozenset((first, second)) in own:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and {_at(labels, second)}: "
+                "their clearance is given twice"
+            )
+        else:
+            own[frozenset((first, second))] = mating_tolerance(clearance)
+    return own, problems
 
 
 def _check_contact(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequence[str]) -> None:
@@ -1244,12 +1422,18 @@ def _fail_declared_order(
             f"{_quoted([part, *blockers])}, are not all among the {count} parts"
         )
         return False
-    stops = f"the declared assembly order fails at {_at(labels, part)}: "
+    posed = declared.get("posed") is True
+    stops = (
+        f"the declared assembly order fails at {_at(labels, part)}"
+        f"{', at the pose declared for it' if posed else ''}: "
+    )
     readable, _problems = _read_overlaps(m, labels)
+    # Read off where the parts were built, which says nothing of a part ruled
+    # at a pose it was moved to.
     sharing = {
         frozenset((first, second))
         for first, second, shared in readable
-        if shared > OVERLAP_EPSILON_MM3
+        if shared > OVERLAP_EPSILON_MM3 and not posed
     }
     overlapped = [other for other in blockers if frozenset((part, other)) in sharing]
     if overlapped:
@@ -1416,6 +1600,7 @@ _TABLES = {
     "unchecked": "which measurements could not be taken",
     "releases": None,
     "overlap_boxes": None,
+    "placed_boxes": None,
 }
 
 
@@ -1464,6 +1649,8 @@ def _declared(value: object) -> dict | None:
             return None
         record["heading"] = [float(component) for component in heading]
         record["blockers"] = blockers
+        if value.get("posed") is True:
+            record["posed"] = True
     return record
 
 

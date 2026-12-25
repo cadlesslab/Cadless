@@ -2709,6 +2709,32 @@ def test_a_rebuild_confirms_the_order_its_stored_motion_holds_without_a_search(t
     assert confirmed.result.assembly.order == json.loads(stored)["order"]
 
 
+_PEG_UNDER_A_GATE = (
+    "from build123d import *\n"
+    "base = Box(40, 40, 10)\n"
+    "gate = Pos(0, 0, 30) * Box(10, 10, 10)\n"
+    "peg = Pos(0, 0, 10) * Box(10, 10, 10)\n"
+    "result = Compound(children=[base, gate, peg])\n"
+)
+
+
+def test_run_code_rules_a_part_at_the_pose_declared_for_its_step():
+    from cadless.assembly_check import CheckRequest
+
+    going_up = [[], [0, 0, 1], [0, 0, 1]]
+    as_built = run_code(_PEG_UNDER_A_GATE, check=CheckRequest(order=[0, 1, 2], releases=going_up))
+    assert as_built.assembly.declared["outcome"] == "blocked"
+
+    aside = [1, 1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    posed = run_code(
+        _PEG_UNDER_A_GATE,
+        check=CheckRequest(order=[0, 1, 2], releases=going_up, poses=[[], [], [aside]]),
+    )
+    assert posed.ok
+    assert posed.assembly.declared == {"binds": True, "outcome": "confirmed"}
+    assert len(posed.assembly.placed_boxes) == 3
+
+
 def test_run_code_says_where_a_declared_order_stops():
     from cadless.assembly_check import CheckRequest
 
@@ -2757,6 +2783,7 @@ def test_a_request_reaches_the_child_as_a_file_named_last(monkeypatch):
         "order": [1, 0],
         "releases": [[], [0.0, 0.0, 1.0]],
         "binds": True,
+        "poses": None,
         "time_budget": None,
         "probe_budget": None,
     }

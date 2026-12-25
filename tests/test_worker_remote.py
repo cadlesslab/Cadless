@@ -1084,6 +1084,7 @@ def test_run_code_remote_sends_what_was_asked_of_the_check(monkeypatch):
         "order": [1, 0],
         "releases": [[], [0.0, 0.0, 1.0]],
         "binds": True,
+        "poses": None,
         "time_budget": None,
         "probe_budget": None,
     }
