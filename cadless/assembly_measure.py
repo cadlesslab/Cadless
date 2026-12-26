@@ -2358,6 +2358,9 @@ class _Budget:
 
     def __init__(self, probes: int, seconds: float) -> None:
         self._left = self._allowed = probes
+        # Kept as it was set: worked back out of the two clock readings below it
+        # comes to a figure a rounding away from the one the caller gave.
+        self._seconds = seconds
         self._started = time.monotonic()
         self._deadline = self._started + seconds
 
@@ -2372,19 +2375,21 @@ class _Budget:
 
     def with_probes(self, probes: int) -> _Budget:
         """A budget of ``probes`` that runs out at this one's deadline."""
-        fresh = _Budget(probes, 0.0)
+        fresh = _Budget(probes, self._seconds)
         fresh._started, fresh._deadline = self._started, self._deadline
         return fresh
 
     def figures(self) -> dict:
-        """What was spent of what was allowed, each as probes and seconds."""
-        seconds = self._deadline - self._started
+        """What was spent of what was allowed, each as probes and seconds.
+
+        The seconds allowed are the figure the budget was set with. The seconds
+        spent are read off the clock, to the millisecond: a difference of two
+        readings carries digits past that which say nothing.
+        """
+        spent = max(0.0, time.monotonic() - self._started)
         return {
-            "spent": {
-                "probes": self._allowed - self._left,
-                "seconds": max(0.0, time.monotonic() - self._started),
-            },
-            "allowed": {"probes": self._allowed, "seconds": seconds},
+            "spent": {"probes": self._allowed - self._left, "seconds": round(spent, 3)},
+            "allowed": {"probes": self._allowed, "seconds": self._seconds},
         }
 
     def said(self) -> str:

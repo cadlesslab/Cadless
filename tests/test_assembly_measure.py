@@ -2754,6 +2754,23 @@ _UNHURRIED_SECS = 600.0
 # --- how the order search ended ---------------------------------------------
 
 
+def test_the_time_allowed_is_the_figure_that_was_set_whatever_the_clock_reads(monkeypatch):
+    # Worked back out of two clock readings, sixty seconds came to
+    # 59.99999999999994 from a start at this reading.
+    import cadless.assembly_measure as measure
+
+    start = 489.65510899028465
+    assert (start + 60.0) - start != 60.0
+    monkeypatch.setattr(measure.time, "monotonic", lambda: start)
+
+    found = measure_assembly(_mated_pair(), probe_budget=500, time_budget=60.0)
+
+    assert found.search["allowed"] == {"probes": 500, "seconds": 60.0}
+    budget = measure._Budget(7, 60.0)
+    assert budget.with_probes(3).figures()["allowed"] == {"probes": 3, "seconds": 60.0}
+    assert budget.said() == "0 of 7 probes and 0.0 of 60.0 s spent"
+
+
 def test_a_search_that_ruled_says_so_with_what_it_spent():
     found = measure_assembly(_mated_pair(), probe_budget=500, time_budget=60.0).search
     assert found["ending"] == "ruled"
