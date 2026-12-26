@@ -648,8 +648,17 @@ def test_more_distinct_solids_than_a_drawing_reads_unbounded_are_refused_before_
     placed = [(n, _HOME) for n in range(65)]
 
     # With nothing else bounding what is read, the count of solids is the bound;
-    # one bound alone leaves the other cost open, so it lifts nothing.
-    for bounds in ({}, {"most_bytes": 10**6}, {"most_drawn": 10**6}):
+    # a bound left open leaves a cost of reading many solids open, so only the
+    # bytes read, the triangles drawn and the time, together, lift it.
+    clock = thumbnail.drawing_deadline(20.0)
+    for bounds in (
+        {},
+        {"most_bytes": 10**6},
+        {"most_drawn": 10**6},
+        {"most_bytes": 10**6, "most_drawn": 10**6},
+        {"most_bytes": 10**6, "deadline": clock},
+        {"most_drawn": 10**6, "deadline": clock},
+    ):
         with pytest.raises(thumbnail.DrawingTooLarge, match="65 > 64"):
             thumbnail.load_placed_meshes(solids, placed, **bounds)
 
@@ -707,7 +716,11 @@ def test_a_kit_of_many_solids_past_the_triangles_drawn_has_no_picture_and_no_cop
     solids = sorted((tmp_path / "artifacts").glob("solid_*.glb"))
     with pytest.raises(thumbnail.DrawingTooLarge):
         thumbnail.load_placed_meshes(
-            solids, [(n, _HOME) for n in range(270)], most_bytes=10**6, most_drawn=269
+            solids,
+            [(n, _HOME) for n in range(270)],
+            most_bytes=10**6,
+            most_drawn=269,
+            deadline=thumbnail.drawing_deadline(20.0),
         )
 
 
@@ -721,8 +734,58 @@ def test_a_kit_of_many_solids_past_the_bytes_read_is_refused_before_any_is_read(
 
     with pytest.raises(thumbnail.MeshesTooLarge):
         thumbnail.load_placed_meshes(
-            solids, [(n, _HOME) for n in range(270)], most_bytes=listed - 1, most_drawn=10**6
+            solids,
+            [(n, _HOME) for n in range(270)],
+            most_bytes=listed - 1,
+            most_drawn=10**6,
+            deadline=thumbnail.drawing_deadline(20.0),
         )
+
+
+def _late_once_read(monkeypatch, late: float) -> None:
+    """A CPU clock that reads nought until a solid has been read, and ``late`` after."""
+    now = [0.0]
+    real = thumbnail.load_mesh
+
+    def read(path, **bounds):
+        mesh = real(path, **bounds)
+        now[0] = late
+        return mesh
+
+    monkeypatch.setattr(thumbnail, "load_mesh", read)
+    monkeypatch.setattr(thumbnail.time, "thread_time", lambda: now[0])
+
+
+def test_placing_a_kit_s_parts_is_on_the_drawing_s_clock(tmp_path, monkeypatch):
+    _kit_of_solids(tmp_path, solids=1, parts=3)
+    solids = sorted((tmp_path / "artifacts").glob("solid_*.glb"))
+    _late_once_read(monkeypatch, late=11.0)
+
+    # Read in time, and past it before the first part is placed.
+    with pytest.raises(thumbnail.DrawingTooLarge, match="past its time placing the parts"):
+        thumbnail.load_placed_meshes(
+            solids, [(0, _HOME)] * 3, most_bytes=10**6, most_drawn=10**6, deadline=10.0
+        )
+
+
+def test_a_kit_is_painted_on_the_clock_its_solids_were_read_on(tmp_path, monkeypatch):
+    # One time for reading, placing and painting together: read at 0 s with 20 s
+    # allowed, the painting at 15 s has until 20 s, not a fresh 20 s of its own.
+    manifest = _kit_of_solids(tmp_path, solids=1, parts=1)
+    _late_once_read(monkeypatch, late=15.0)
+    until: list = []
+
+    def painter(tris, path, size, **bounds):
+        until.append(bounds.get("deadline"))
+        return thumbnail.render_software(tris, path, size)
+
+    monkeypatch.setattr(thumbnail, "RENDERERS", [painter])
+
+    thumbnail.render_item_thumbnail(
+        tmp_path, manifest, most_bytes=10**6, most_drawn=10**6, most_seconds=20.0
+    )
+
+    assert until == [20.0]
 
 
 def test_reading_a_kit_s_solids_is_on_the_drawing_s_clock(tmp_path, monkeypatch):

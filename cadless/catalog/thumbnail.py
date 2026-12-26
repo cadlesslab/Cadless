@@ -55,9 +55,9 @@ DEFAULT_SIZE = 384
 #: drawn: so there it is the solids read that are held to this, and the parts to
 #: :data:`~cadless.assembly_tree.MAX_PARTS`, the most a step kept in solids
 #: places. A kit of many copies of a few solids is drawn whole. And where the
-#: caller bounds both what is read of the solids and the triangles drawn, those
-#: bounds hold the cost this count stands for, so a kit of more distinct solids
-#: than this is drawn as well.
+#: caller bounds what is read of the solids, the triangles drawn and the time,
+#: those bounds hold the cost this count stands for, so a kit of more distinct
+#: solids than this is drawn as well.
 MAX_COMPOSITE_PARTS = 64
 
 #: The most triangles one call draws from: the model's own, however many frames
@@ -210,9 +210,9 @@ def load_placed_meshes(
     placing one large solid again and again would otherwise build far more than
     any file holds. Past :data:`~cadless.assembly_tree.MAX_PARTS` parts it
     raises :class:`DrawingTooLarge` before reading anything, and so it does past
-    :data:`MAX_COMPOSITE_PARTS` distinct solids placed unless both ``most_bytes``
-    and ``most_drawn`` are given: one alone leaves the other cost of reading
-    many solids open. ``deadline``, given, is a reading of
+    :data:`MAX_COMPOSITE_PARTS` distinct solids placed unless ``most_bytes``,
+    ``most_drawn`` and ``deadline`` are all given: one left out leaves a cost
+    of reading many solids open. ``deadline`` is a reading of
     :func:`drawing_deadline`, held before each solid is read and while the
     parts are placed, so reading and placing are on the clock the drawing is.
     """
@@ -221,7 +221,7 @@ def load_placed_meshes(
     if len(placed) > MAX_PARTS:
         raise DrawingTooLarge(f"too many parts to draw together: {len(placed)} > {MAX_PARTS}")
     used = sorted({solid for solid, _ in placed})
-    bounded = most_bytes is not None and most_drawn is not None
+    bounded = most_bytes is not None and most_drawn is not None and deadline is not None
     if not bounded and len(used) > MAX_COMPOSITE_PARTS:
         raise DrawingTooLarge(
             f"too many solids to draw together: {len(used)} > {MAX_COMPOSITE_PARTS}"

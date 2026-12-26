@@ -145,12 +145,12 @@ A build that publishes produces this same shape from a project without running
 any of that: it reads the ladder out of the store, copies the exports each step
 already has, and renders the thumbnail from the final step's mesh — its first
 part, for a step built as several parts; a step kept in solids is drawn whole,
-however many parts place its solids. A caller that bounds both what is read of
-the solids and the triangles drawn, as an import does (the bytes of a binary STL
-of 200,000 triangles, 200,000 triangles over every placement, and 20 CPU seconds
-for reading, placing and painting together), draws a kit of any number of
-distinct solids within those bounds; one that leaves either open is held to 64
-distinct solids. An item past a bound is listed without a picture
+however many parts place its solids. A caller that bounds what is read of the
+solids, the triangles drawn and the time, as an import does (the bytes of a
+binary STL of 200,000 triangles, 200,000 triangles over every placement, and 20
+CPU seconds for reading, placing and painting together), draws a kit of any
+number of distinct solids within those bounds; one that leaves any of the three
+open is held to 64 distinct solids. An item past a bound is listed without a picture
 (`catalog/thumbnail.py`). Nothing is
 re-run and nothing is re-baked, so the only things it has to ask for are the
 ones a project does not carry — an address, a licence and a domain. A version's
