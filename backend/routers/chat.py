@@ -61,6 +61,7 @@ from backend.unstoppable import to_completion
 from backend.version_solid import keep_solid
 from cadless import user_settings
 from cadless.agent import (
+    CLARIFICATION_TEXT_MOST,
     GENERATE_MODEL,
     MAX_CLARIFICATION_QUESTIONS,
     STOPPED_STOP,
@@ -114,8 +115,9 @@ class ImageAttachment(BaseModel):
     data: str  # base64; decoded once at the boundary to measure and to validate
 
 
-#: The most characters of a question or of an answer to one a turn carries.
-ANSWER_MOST_CHARS = 2000
+#: The most characters of a question or of an answer to one a turn carries:
+#: what a question asked may hold, so every one asked can be answered.
+ANSWER_MOST_CHARS = CLARIFICATION_TEXT_MOST
 
 
 class ClarificationAnswer(BaseModel):
@@ -145,8 +147,10 @@ class ChatRequest(BaseModel):
     images: list[ImageAttachment] = Field(default_factory=list)
     # Per-turn forge opt-in (C4): a fresh generation races best-of-N when
     # this is True AND the global ``forge_enabled`` kill-switch is on (both-true
-    # gate). Default False => today's single-generation behavior. Forge is per-turn,
-    # not a persistent project setting: each turn opts in explicitly.
+    # gate). Default False => today's single-generation behavior. Forge is no
+    # persistent project setting: a turn opts in by naming it, and the one turn
+    # that has it without doing so is a reply to a clarification that names no
+    # flag, which keeps the asking turn's (``_kept_flags``).
     forge: bool = False
     # Per-turn assembly opt-in: the model is asked for interlocking parts sized to
     # the saved printer when this is True AND the global ``assembly_enabled``
@@ -157,9 +161,9 @@ class ChatRequest(BaseModel):
     # False -- switched off for the turn, or from a client that does not start it
     # from the record -- is still framed and checked as an assembly. This
     # field therefore means "this turn is asking", never "this turn is the only
-    # thing that decides" -- unlike ``forge``, which really is per-turn, because
-    # forgetting a race costs a cheaper generation while forgetting an assembly
-    # drops the bed and the clearance a model in pieces was split for.
+    # thing that decides" -- unlike ``forge``, which no version's record brings
+    # back, because forgetting a race costs a cheaper generation while forgetting
+    # an assembly drops the bed and the clearance a model in pieces was split for.
     assembly: bool = False
 
     @model_validator(mode="after")
@@ -527,32 +531,63 @@ def _asked_by(row) -> dict | None:
     return None
 
 
-def _filed_answers(row) -> list[str] | None:
-    """The questions a user's row was filed from answers to, or ``None`` for a typed one."""
-    if row.role != "user":
-        return None
+def _filed_from_answers(row) -> bool:
+    """Whether a user's row was filed from a form's answers rather than typed."""
+    return row.role == "user" and any(
+        block.kind == "clarification"
+        and isinstance(block.input, dict)
+        and isinstance(block.input.get("answers"), list)
+        for block in row.blocks
+    )
+
+
+def _answers_block(answers: list[ClarificationAnswer], typed: str) -> ContentBlock:
+    """The mark a user's row carries where its message was filed from a form's answers.
+
+    Kept in the kind the questions were asked in, under keys no reader of
+    questions looks at, so it shows as nothing and replays as nothing; the
+    row's words are its message. ``typed`` is what was typed beside the
+    answers, kept apart so the row's own words can be read without the
+    numbering the message files them under (:func:`_said_by`).
+    """
+    mark: dict = {"answers": [answer.model_dump() for answer in answers]}
+    if typed:
+        mark["typed"] = typed
+    return ContentBlock(kind="clarification", input=mark)
+
+
+def _heard_of(answers: list[str], typed: str) -> str:
+    """The user's own words in a form's turn: each answer, then what was typed."""
+    said = "\n".join(answers)
+    return f"{said}\n\n{typed}" if said and typed else said or typed
+
+
+def _heard_text(body: ChatRequest) -> str:
+    """What the user said on this turn, for the lengths they are taken to have given.
+
+    The message as it is, but for a form: its answers are filed numbered as
+    their questions were, and read as lengths that 1, 2 and 3 would back a
+    side of a few millimetres nobody gave.
+    """
+    if not body.answers:
+        return body.message
+    return _heard_of([given.answer for given in body.answers], body.message.strip())
+
+
+def _said_by(row) -> str:
+    """What the user said in a stored row, as :func:`_heard_text` reads a turn."""
     for block in row.blocks:
         if block.kind == "clarification" and isinstance(block.input, dict):
             answers = block.input.get("answers")
             if isinstance(answers, list):
-                return [
-                    a["question"]
+                given = [
+                    a["answer"]
                     for a in answers
-                    if isinstance(a, dict) and isinstance(a.get("question"), str)
+                    if isinstance(a, dict) and isinstance(a.get("answer"), str)
                 ]
-    return None
-
-
-def _answers_block(answers: list[ClarificationAnswer]) -> ContentBlock:
-    """The mark a user's row carries where its message was filed from a form's answers.
-
-    Kept in the kind the questions were asked in, under a key no reader of
-    questions looks at, so it shows as nothing and replays as nothing; the
-    row's words are its message.
-    """
-    return ContentBlock(
-        kind="clarification", input={"answers": [answer.model_dump() for answer in answers]}
-    )
+                typed = block.input.get("typed")
+                return _heard_of(given, typed if isinstance(typed, str) else "")
+    return row.content or ""
 
 
 def _pending_clarification(rows: list) -> dict | None:
@@ -561,24 +596,22 @@ def _pending_clarification(rows: list) -> dict | None:
     The last reply's own question is the one pending, however that reply's turn
     ended: a turn that failed after asking still asked. Where the last reply
     holds none, it is read past only if its turn did not run to its end and was
-    filed from a form's answers -- those answers were stored and answered by
-    nothing, and sending them again is the same reply to the same questions --
-    and only back to the questions those answers were to. A message typed since
-    has moved the conversation on, whether or not its turn failed.
+    filed from a form's answers: those answers were stored and answered by
+    nothing, and sending them again is the same reply to the same questions.
+    Such a turn's answers were to the questions reached this way when it was
+    sent, so the questions reached past it are the ones it answered. A message
+    typed since has moved the conversation on, whether or not its turn failed,
+    and so has a form's turn that ran to its end.
     """
-    resent: list[list[str]] = []
     end = len(rows)
     while end:
         asked = _asked_by(rows[end - 1])
         if asked is not None:
-            texts = {question["text"] for question in _asked_questions(asked)}
-            return asked if all(texts.issuperset(filed) for filed in resent) else None
+            return asked
         if end < 2 or rows[end - 1].role != "assistant" or rows[end - 1].status not in _UNFINISHED:
             return None
-        filed = _filed_answers(rows[end - 2])
-        if filed is None:
+        if not _filed_from_answers(rows[end - 2]):
             return None
-        resent.append(filed)
         end -= 2
     return None
 
@@ -710,8 +743,10 @@ def _earlier_lengths(rows: list, version: ScriptVersion | None) -> list[float]:
     """The lengths the user's earlier messages state, in mm, since the current
     model, ``version``, was built.
 
-    Read from each user row's ``content`` -- what the user typed, or what a
-    copied project's transcript carried over -- rather than from the replayed
+    Read from each user row's own words (:func:`_said_by`) -- what the user
+    typed or answered, or what a copied project's transcript carried over,
+    without the numbering a form's answers are filed under -- rather than from
+    the replayed
     history: that carries an image's reading and, once compacted, a synopsis,
     both written by a model, and a figure from either would back a side the
     orchestrator chose. Only rows since the current model was built, since
@@ -721,7 +756,7 @@ def _earlier_lengths(rows: list, version: ScriptVersion | None) -> list[float]:
     Merged as :func:`cadless.agent.heard_lengths` merges them, so a retry that
     repeats a size does not back a second side.
     """
-    said = [row.content or "" for row in _since_current_model(rows, version) if row.role == "user"]
+    said = [_said_by(row) for row in _since_current_model(rows, version) if row.role == "user"]
     lengths: list[float] = []
     for text in said[-_EARLIER_MOST:]:
         lengths = heard_lengths(lengths, text)
@@ -970,6 +1005,7 @@ async def chat(
     if body.answers and pending is None:
         return _refusal("there is no question waiting for these answers; type a reply instead")
     filed_from = list(body.answers or [])
+    typed_beside, heard = body.message.strip(), _heard_text(body)
     try:
         body = _kept_flags(body, pending).model_copy(
             update={"message": _answered_text(body, pending), "answers": None}
@@ -988,7 +1024,7 @@ async def chat(
     user_blocks = list(image_blocks)
     if filed_from:
         # Marked as a form's answers, for a later turn to know a reply sent again.
-        user_blocks.append(_answers_block(filed_from))
+        user_blocks.append(_answers_block(filed_from, typed_beside))
     if user_blocks and body.message.strip():
         user_blocks.append(ContentBlock.of_text(body.message))
     user_message = await store.add_message(
@@ -1220,6 +1256,7 @@ async def chat(
                 nonlocal plan_total, plan_cursor, chain_parent, inherits_assembly
                 for ev in agent.stream_turn(
                     user_text=body.message,
+                    heard_text=heard,
                     context=context,
                     history=history,
                     steer=_steer_registry.source_for(session.id),

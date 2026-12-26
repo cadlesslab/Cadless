@@ -409,7 +409,10 @@ route files the turn's message from them: each answer on a line numbered as
 its question was, a question left unanswered keeping its number, then whatever
 was typed beside them; one answer to the one question asked is the bare reply.
 The questions are not repeated in that message, which is read as what the user
-said — a size in a question would otherwise stand as one the user gave.
+said — a size in a question would otherwise stand as one the user gave. Nor is
+the numbering read as the user's: the lengths the user is taken to have given
+are read from the answers and what was typed beside them, on that turn and on
+later ones, so the 1, 2 and 3 of a form back no side of a build.
 Instead the stored clarification replays to later turns as the assistant's own
 words ("I asked: 1. … (options: …; recommended: …)"), so the history holds each
 question with its answer and a provider need not repeat the questions as prose.

@@ -126,6 +126,9 @@ _LEAVES_AT_ONCE = 4
 # questions. Anything beyond is truncated (the model is told to ask sparingly).
 MAX_CLARIFICATION_QUESTIONS = 3
 
+#: The most characters of a question, of an option, and of an answer to one.
+CLARIFICATION_TEXT_MOST = 2000
+
 # Hard cap: a single ``submit_plan`` call may list at most this many steps. The
 # plan is meant to be a brief overview, not an exhaustive script.
 MAX_PLAN_STEPS = 8
@@ -1128,12 +1131,20 @@ def _in_millimetres(payload: dict, scale: float) -> dict:
     return payload
 
 
+def _option(raw: object) -> str:
+    """An option as it is offered: trimmed, and no longer than an answer may be."""
+    return str(raw).strip()[:CLARIFICATION_TEXT_MOST].strip()
+
+
 def _normalize_questions(raw: Any) -> list[dict]:
     """Coerce a model-supplied ``questions`` payload to ``[{text, options?}]``.
 
     Drops malformed/empty entries, keeps only ``text`` + (optional, string-list)
     ``options`` + ``recommended`` where it is one of those options, and hard-caps
-    the count at :data:`MAX_CLARIFICATION_QUESTIONS`.
+    the count at :data:`MAX_CLARIFICATION_QUESTIONS`. A question and an option
+    are cut to :data:`CLARIFICATION_TEXT_MOST` and a blank option is dropped,
+    so that every question asked can be answered by a client that sends the
+    question back beside its answer.
     """
     out: list[dict] = []
     for q in raw if isinstance(raw, list) else []:
@@ -1142,14 +1153,16 @@ def _normalize_questions(raw: Any) -> list[dict]:
         text = q.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
-        question: dict[str, Any] = {"text": text}
+        question: dict[str, Any] = {"text": text[:CLARIFICATION_TEXT_MOST]}
         opts = q.get("options")
         if isinstance(opts, list):
-            options = [str(o) for o in opts if isinstance(o, (str, int, float))]
+            options = [_option(o) for o in opts if isinstance(o, (str, int, float))]
+            options = [option for option in options if option]
             if options:
                 question["options"] = options
-                if q.get("recommended") in options:
-                    question["recommended"] = q["recommended"]
+                recommended = q.get("recommended")
+                if isinstance(recommended, str) and _option(recommended) in options:
+                    question["recommended"] = _option(recommended)
         out.append(question)
         if len(out) >= MAX_CLARIFICATION_QUESTIONS:
             break
@@ -1669,6 +1682,7 @@ class Agent:
         context: ToolContext,
         history: Sequence[Message] | None = None,
         steer: SteerSource | None = None,
+        heard_text: str | None = None,
     ) -> AgentResult:
         """Run the tool loop for one user message; return the new neutral blocks.
 
@@ -1677,6 +1691,10 @@ class Agent:
         a user turn so the next model call sees it, and persisted in order as a
         neutral ``text`` block. Steering is checked INSIDE the cap-guarded loop,
         so it can never bypass the tool-iter / token / time caps.
+
+        ``heard_text`` is the user's own words where ``user_text`` was composed
+        from them: the lengths the user is taken to have given are read from
+        it, and from ``user_text`` where there is none.
         """
         messages: list[Message] = list(history or [])
         ctx_block = _model_context_block(context)
@@ -1701,7 +1719,11 @@ class Agent:
         if user_text.strip() or not context.images:
             user_content.append(ContentBlock.of_text(user_text))
         messages.append(Message(role="user", content=user_content))
-        context.stated_mm = heard_lengths(context.stated_mm, user_text)
+        # The user's own words where the caller composed the message from them:
+        # what it added -- a form's numbering -- is no length the user gave.
+        context.stated_mm = heard_lengths(
+            context.stated_mm, user_text if heard_text is None else heard_text
+        )
 
         produced: list[ContentBlock] = []  # new blocks for persistence
         result = AgentResult()
@@ -1821,6 +1843,7 @@ class Agent:
         history: Sequence[Message] | None = None,
         steer: SteerSource | None = None,
         stop: StopSignal | None = None,
+        heard_text: str | None = None,
     ):
         """Run one user turn, yielding neutral :class:`StreamEventOut`s as it goes.
 
@@ -1859,7 +1882,11 @@ class Agent:
         if user_text.strip() or not context.images:
             user_content.append(ContentBlock.of_text(user_text))
         messages.append(Message(role="user", content=user_content))
-        context.stated_mm = heard_lengths(context.stated_mm, user_text)
+        # The user's own words where the caller composed the message from them:
+        # what it added -- a form's numbering -- is no length the user gave.
+        context.stated_mm = heard_lengths(
+            context.stated_mm, user_text if heard_text is None else heard_text
+        )
 
         produced: list[ContentBlock] = []
         result = AgentResult()

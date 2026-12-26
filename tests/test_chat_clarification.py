@@ -191,7 +191,7 @@ def test_a_form_whose_turn_failed_can_be_sent_again(client, store, monkeypatch):
     assert pipeline.assemblies and pipeline.assemblies[-1] is not None
 
 
-def test_a_form_is_not_answered_past_a_turn_that_ran(client, store, monkeypatch):
+def test_a_form_is_not_answered_past_a_typed_turn(client, store, monkeypatch):
     pid, _ = _answered_and_failed(client, monkeypatch)
     _post(client, pid, message="never mind, make a cube")
 
@@ -199,6 +199,20 @@ def test_a_form_is_not_answered_past_a_turn_that_ran(client, store, monkeypatch)
 
     assert [e["event"] for e in events] == ["error"]
     assert "no question waiting" in events[0]["detail"]
+
+
+def test_a_form_is_not_answered_again_once_its_turn_ran(client, store, monkeypatch):
+    # Answered, and the turn ran to its end: the same form sent again is a
+    # reply to a question nobody is waiting on.
+    pid, provider, _ = _asked(client, monkeypatch, _ONE)
+    assert [e["event"] for e in _post(client, pid, **_PLA)][-1] == "turn_end"
+    assert _messages(store, pid)[3].status == "ok"
+
+    events = _post(client, pid, **_PLA)
+
+    assert [e["event"] for e in events] == ["error"]
+    assert "no question waiting" in events[0]["detail"]
+    assert len(provider.calls) == 2
 
 
 def test_a_form_whose_turn_failed_twice_can_still_be_sent_again(client, store, monkeypatch):
@@ -308,6 +322,99 @@ def test_the_flags_of_the_asking_turn_are_kept_with_its_questions(client, store,
     assert (plain.assembly, plain.forge) == (False, True)
 
 
+# --- the lengths the user is taken to have given ------------------------------
+
+_SIZED = _tool_turn(
+    tool_use_id="tu-2",
+    name="generate_model",
+    tool_input={"spec": "a plate", "requested_mm": [60, 40, 2.5]},
+)
+_PLATE = _answers(
+    ("Metric or imperial?", "mm"),
+    ("Through-hole or blind?", "60 x 40 mm"),
+    ("What is it for?", "Decide for me"),
+)
+
+
+def test_a_form_s_numbering_backs_no_side_of_the_build_it_answers(client, monkeypatch):
+    # The message is filed "1. mm / 2. 60 x 40 mm / 3. Decide for me". Read as
+    # lengths, its 1, 2 and 3 would back a 2.5 mm thickness nobody gave, and a
+    # build away from it would be refused.
+    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
+    pid, _, pipeline = _asked(client, monkeypatch, after=[_SIZED], assembly=True)
+
+    _post(client, pid, answers=_PLATE)
+
+    assert pipeline.assemblies[-1].requested_mm == (60.0, 40.0)
+
+
+def test_a_form_s_numbering_backs_no_side_of_a_later_turn_s_build(client, monkeypatch):
+    monkeypatch.setattr(chat.settings, "assembly_enabled", True)
+    pid, _, pipeline = _asked(
+        client, monkeypatch, after=[_text_turn("Noted."), _SIZED], assembly=True
+    )
+    _post(client, pid, answers=_PLATE, message="rounded corners")
+
+    _post(client, pid, message="go ahead", assembly=True)
+
+    assert pipeline.assemblies[-1].requested_mm == (60.0, 40.0)
+
+
+class _Row:
+    def __init__(self, content, mark=None, role="user"):
+        self.role, self.content, self.version_id = role, content, None
+        self.blocks = (
+            [chat.ContentBlock(kind="clarification", input=mark)] if mark is not None else []
+        )
+
+
+@pytest.mark.parametrize(
+    ("row", "heard"),
+    [
+        # typed: every number is the user's
+        (_Row("1. a plate 60 x 40 mm\n2. make it 3 thick"), [1.0, 60.0, 40.0, 2.0, 3.0]),
+        # a form: the answers, and what was typed beside them, without the numbering
+        (
+            _Row(
+                "1. PETG\n2. 60 x 40 mm\n\n5 mm corners",
+                {
+                    "answers": [
+                        {"question": "A?", "answer": "PETG"},
+                        {"question": "B?", "answer": "60 x 40 mm"},
+                    ],
+                    "typed": "5 mm corners",
+                },
+            ),
+            [60.0, 40.0, 5.0],
+        ),
+        # an answer that is itself a numbered line keeps its own number
+        (
+            _Row("3 holes", {"answers": [{"question": "How many?", "answer": "3 holes"}]}),
+            [3.0],
+        ),
+        # a mark of another shape says nothing the user gave
+        (_Row("1. x\n2. y", {"answers": [{"question": "A?"}, "b", {"answer": 7}]}), []),
+    ],
+    ids=["typed", "a form", "one answer", "an unreadable mark"],
+)
+def test_the_lengths_a_row_gives_are_read_from_its_answers_not_their_numbers(row, heard):
+    assert chat._earlier_lengths([row], None) == heard
+
+
+def test_what_is_heard_of_a_form_is_its_answers_and_what_was_typed_beside_them():
+    body = chat.ChatRequest(
+        message=" 5 mm corners ",
+        answers=[
+            {"question": "A?", "answer": "PETG"},
+            {"question": "B?", "answer": "60 x 40 mm"},
+        ],
+    )
+    assert chat._heard_text(body) == "PETG\n60 x 40 mm\n\n5 mm corners"
+    assert chat.heard_lengths([], chat._heard_text(body)) == [60.0, 40.0, 5.0]
+    typed = chat.ChatRequest(message="1. a 60 mm cube")
+    assert chat._heard_text(typed) == "1. a 60 mm cube"
+
+
 @pytest.mark.parametrize(
     ("answers", "said"),
     [
@@ -368,3 +475,26 @@ def test_a_recommended_option_is_kept_only_where_it_is_one_of_the_options():
         {"text": "B?", "options": ["x", "y"]},
         {"text": "C?"},
     ]
+
+
+def test_every_question_asked_can_be_answered_through_the_form():
+    # An answer is refused past 2,000 characters and where it is blank, so a
+    # question or an option of either kind would be one no form could send.
+    asked = _normalize_questions(
+        [
+            {"text": "Q" * 2500, "options": ["  ", "", "ok", " padded ", "o" * 2500, 7]},
+            {"text": "Only blanks?", "options": [" ", "\t"], "recommended": " "},
+        ]
+    )
+    assert asked == [
+        {"text": "Q" * 2000, "options": ["ok", "padded", "o" * 2000, "7"]},
+        {"text": "Only blanks?"},
+    ]
+    for question in asked:
+        for option in question.get("options", ["free text"]):
+            chat.ClarificationAnswer(question=question["text"], answer=option)
+
+
+def test_a_recommended_option_is_matched_as_it_is_kept():
+    asked = _normalize_questions([{"text": "A?", "options": [" x ", "y"], "recommended": " x "}])
+    assert asked == [{"text": "A?", "options": ["x", "y"], "recommended": "x"}]
