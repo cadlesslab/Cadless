@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends
 from pydantic import AfterValidator, BaseModel, Field
 
 from backend import node_edits
+from backend.assembly import AssemblyFindingsOut
 from backend.catalog_state import is_unverified
 from backend.deps import get_store
 from backend.schemas import VersionOut
@@ -95,12 +96,6 @@ class SplitRequest(BaseModel):
     normal: list[float] = Field(min_length=3, max_length=3)
     insert_along: list[int] = Field(min_length=3, max_length=3)
     clearance: float
-
-
-class AssemblyFindingsOut(BaseModel):
-    failures: list[str]
-    unchecked: list[str]
-    notes: list[str] = []
 
 
 class ChangeResponse(BaseModel):

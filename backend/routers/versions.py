@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from backend import artifact_io, node_edits
-from backend.assembly import assembly_findings, assembly_spec_for
+from backend.assembly import AssemblyFindingsOut, assembly_findings, assembly_spec_for
 from backend.catalog_state import (
     authoring_units,
     built_scale,
@@ -65,12 +65,6 @@ class RerunResponse(BaseModel):
 
 class ReparametrizeRequest(BaseModel):
     params: dict[str, Any]
-
-
-class AssemblyFindingsOut(BaseModel):
-    failures: list[str]
-    unchecked: list[str]
-    notes: list[str] = []
 
 
 class ReparametrizeResponse(BaseModel):

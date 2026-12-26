@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
+from pydantic import BaseModel
+
 from cadless import printer_profile, user_settings
 from cadless.config import settings
 from cadless.printer_profile import AssemblySpec
@@ -27,6 +29,14 @@ async def assembly_spec_for(wanted: bool) -> AssemblySpec | None:
     if not (settings.assembly_enabled and wanted):
         return None
     return printer_profile.assembly_spec(await asyncio.to_thread(user_settings.load))
+
+
+class AssemblyFindingsOut(BaseModel):
+    """What :func:`assembly_findings` shows a reader, as a route answers with it."""
+
+    failures: list[str]
+    unchecked: list[str]
+    notes: list[str] = []
 
 
 def assembly_findings(verdict: object) -> dict | None:
