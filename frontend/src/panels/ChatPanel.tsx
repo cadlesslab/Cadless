@@ -5,13 +5,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import * as api from "../api";
+import type { ClarificationAnswer } from "../api";
 
 import { Button, IconButton } from "../components";
 import { useActiveProject, useActiveVersion, useStoreSelector } from "../state";
 import { useApp } from "../useApp";
 import { ChatComposer, type ComposerAttachment } from "./ChatComposer";
-import { ChatMessage } from "./ChatMessage";
-import { type ChatMessage as Msg, chatTranscript } from "./chatModel";
+import { ChatMessage, type OnAnswer } from "./ChatMessage";
+import { type ChatMessage as Msg, type TurnFlags, answerable, chatTranscript } from "./chatModel";
 import { EXAMPLE_PROMPTS } from "./examples";
 
 function EmptyState({ onPick, disabled }: { onPick: (p: string) => void; disabled: boolean }) {
@@ -195,6 +196,9 @@ export function ChatPanel({
   // that clears the field once a turn has gone out.
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const lastText = useRef("");
+  // The options the last turn went out with: those of a question it asks,
+  // until the transcript reloads with its own record of them.
+  const sentWith = useRef<TurnFlags | null>(null);
   const replay = useRef<() => void>(() => {});
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -240,23 +244,67 @@ export function ChatPanel({
   // this engine did not build, and the backend refuses it, so none is offered.
   const copyable = useActiveVersion()?.unverified !== true;
 
-  function runChat(message: string, images: ComposerAttachment[] = []) {
+  function runChat(
+    message: string,
+    images: ComposerAttachment[] = [],
+    answers: ClarificationAnswer[] = [],
+    shown: string = message,
+  ) {
     if (generating || activeProjectId == null || readOnly) return;
-    lastText.current = message;
+    lastText.current = shown;
     const opted = forge;
     const optedAssembly = assembly;
+    sentWith.current = { forge: opted, assembly: optedAssembly };
+    // A turn with no form is sent as it always was, with no argument for one.
+    const send = () =>
+      answers.length > 0
+        ? app.chat(message, opted, images, optedAssembly, answers, shown)
+        : app.chat(message, opted, images, optedAssembly);
     // Captured, not read from state on replay: Retry re-sends the turn that
     // failed, and by then the composer has been emptied of the very pictures
     // that turn was about — and the toggles may have been flipped since.
     replay.current = () => {
       if (generating || activeProjectId == null) return;
-      app.chat(message, opted, images, optedAssembly);
+      send();
     };
-    app.chat(message, opted, images, optedAssembly);
+    send();
   }
-  // A clarification chip answers through the same path as the composer, and is
-  // disabled where the composer is: with no open project, or on a read-only one.
-  const answer = activeProjectId == null || readOnly ? null : (text: string) => runChat(text);
+  // A clarification form answers through the same path as the composer, and is
+  // disabled where the composer is: with no open project, or on a read-only
+  // one. Only the last questions asked can be answered.
+  const answer: OnAnswer | null =
+    activeProjectId == null || readOnly
+      ? null
+      : (answers, note, shown) => runChat(note, [], answers, shown);
+  const asking = answerable(messages);
+  const lastId = asking?.id ?? null;
+  // Questions that become answerable put the options of the turn that asked
+  // on the toggles, so an answer goes out as the request it continues unless
+  // the user switches one -- and what goes out is what the toggles show. From
+  // the transcript where it keeps them; for a turn still on screen from its
+  // events, from what this panel sent it with. A question stored without them
+  // leaves the toggles as they are: what this panel last sent, perhaps in
+  // another project, says nothing of the turn that asked it.
+  // Once per question and per offer: the user's own switch stands after that,
+  // and an option that comes on offer later starts from the question too. A
+  // question is known by its project, its words and the options it was asked
+  // with, not by its message: the same one is on screen from the turn's events
+  // and again, under another id, from the transcript reloaded after them.
+  const askedWith = asking?.turn ?? (asking?.live ? sentWith.current : null);
+  const askedForge = askedWith?.forge;
+  const askedAssembly = askedWith?.assembly;
+  const askedWords = asking ? JSON.stringify(asking.questions.map((q) => q.text)) : null;
+  const shownFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (askedWords == null || askedForge === undefined || askedAssembly === undefined) return;
+    const key = JSON.stringify([
+      activeProjectId, askedWords, askedForge, askedAssembly, offered.forge, offered.assembly,
+    ]);
+    if (shownFor.current === key) return;
+    shownFor.current = key;
+    setForge(offered.forge && askedForge);
+    setAssembly(offered.assembly && askedAssembly);
+  }, [activeProjectId, askedWords, askedForge, askedAssembly, offered.forge, offered.assembly]);
   function submit() {
     const text = value.trim();
     // A picture on its own is a request the server accepts, so an empty field
@@ -334,7 +382,8 @@ export function ChatPanel({
                     app={app}
                     onRetry={() => replay.current()}
                     onEdit={editLast}
-                    onAnswer={answer}
+                    // A round's captures are pictures: none asks anything.
+                    onAnswer={null}
                   />
                 ))}
               </div>
@@ -345,7 +394,7 @@ export function ChatPanel({
                 app={app}
                 onRetry={() => replay.current()}
                 onEdit={editLast}
-                onAnswer={answer}
+                onAnswer={row.msg.id === lastId ? answer : null}
               />
             ),
           )

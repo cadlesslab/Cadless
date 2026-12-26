@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
+from pydantic import BaseModel
+
 from cadless import printer_profile, user_settings
 from cadless.config import settings
 from cadless.printer_profile import AssemblySpec
@@ -29,13 +31,22 @@ async def assembly_spec_for(wanted: bool) -> AssemblySpec | None:
     return printer_profile.assembly_spec(await asyncio.to_thread(user_settings.load))
 
 
+class AssemblyFindingsOut(BaseModel):
+    """What :func:`assembly_findings` shows a reader, as a route answers with it."""
+
+    failures: list[str]
+    unchecked: list[str]
+    notes: list[str] = []
+
+
 def assembly_findings(verdict: object) -> dict | None:
-    """What the assembly check found wrong with a build, for a reader.
+    """What the assembly check has to say of a build, for a reader.
 
     The check's own sentences, failures kept apart from what it could not
-    establish, so a reader can ask for the fix without a model having to relay
-    them. ``None`` where there is nothing to show: no verdict, a build that was
-    no assembly, or one the check accepted.
+    establish and from what it only noted, so a reader can ask for the fix
+    without a model having to relay them. ``None`` where there is nothing to
+    show: no verdict, a build that was no assembly, or one the check accepted
+    with nothing to note.
 
     Read defensively, keeping only lists of non-blank strings: a request must not
     fail on the verdict's shape, nor show a reader anything but sentences.
@@ -50,6 +61,7 @@ def assembly_findings(verdict: object) -> dict | None:
 
     failures = sentences(verdict.get("failures"))
     unchecked = sentences(verdict.get("unchecked"))
-    if not failures and not unchecked:
+    notes = sentences(verdict.get("notes"))
+    if not failures and not unchecked and not notes:
         return None
-    return {"failures": failures, "unchecked": unchecked}
+    return {"failures": failures, "unchecked": unchecked, "notes": notes}

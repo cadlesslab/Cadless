@@ -35,12 +35,16 @@ Which checks a build faces
 --------------------------
 A turn that asked for an assembly faces every check, against the printer it is
 for. Any other build of several parts faces :data:`PARTS_CHECKS` alone: whether
-two parts share volume, which is wrong in any model. Fitting the bed is
+two parts share volume, which is wrong in any model. Parts that stand apart are
+no fault there -- a set of pieces is a model too -- but a part measured clear of
+every other is noted, in ``notes``, which no verdict turns on: a table top built
+above its legs is worth a sentence, and not a repair. A caller that wants it
+ruled names :data:`CONTACT_CHECK`, and it is then a failure. Fitting the bed is
 :mod:`cadless.print_fit`'s question for a build nobody asked to split, as it is
 for a lone part nobody asked to split -- a lone part on a turn that did ask is
-held to the room here, by :func:`evaluate_lone_part`; parts that touch nothing
-are not wrong in a model nobody asked to join -- an exploded view, a set of
-separate objects; and a part that cannot come out is not wrong in one printed in
+held to the room here, by :func:`evaluate_lone_part`; parts are not held to a
+printer's clearance, or to forming one connected whole, in a model nobody asked
+to join; and a part that cannot come out is not wrong in one printed in
 place -- a chain, a ball in a cage. The requested size is held to by
 :func:`evaluate_requested_size` on a turn that asked and gave one, whatever the
 build came back as: one part, a measured split, or parts nothing could measure.
@@ -52,7 +56,7 @@ import itertools
 import math
 import reprlib
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from cadless.assembly_motion import _is_slot, _unit
@@ -101,6 +105,13 @@ MATING_TOLERANCE_FLOOR_MM = 1.0
 MATING_TOLERANCE_MOST_MM = (
     PRINTER_PROFILE_LIMITS["printer_joint_clearance"][1] * MATING_TOLERANCE_FACTOR
 )
+
+#: How far a part may sit from its nearest neighbour and still count as touching
+#: one, in a build nobody asked to join. The floor of the mating tolerance and
+#: no printer's own figure: a build that never asked was built for no printer,
+#: and what it is held to is that a part meant to rest on or fasten to another
+#: meets it, give or take the gap a joint that moves is left.
+CONTACT_TOLERANCE_MM = MATING_TOLERANCE_FLOOR_MM
 
 #: Below this shared volume a boolean intersection is arithmetic noise rather than
 #: interpenetration. Faces that merely touch intersect at exactly zero, and the
@@ -163,6 +174,59 @@ _PAIRS_UNCHECKED_PREFIX = "overlap and gap between every pair:"
 _SHARED_UNCHECKED_PREFIX = "shared volume between"
 _GAP_UNCHECKED_PREFIX = "gap between"
 
+#: How the order check can end, searched or declared. ``ruled``: an order was
+#: found or confirmed, or parts were shown trapped or blocked. ``out_of_budget``:
+#: the probes or the clock ran out first. ``error``: it stopped for a reason of
+#: one of :data:`ORDER_ERROR_KINDS`.
+ORDER_ENDINGS = frozenset({"ruled", "out_of_budget", "error"})
+
+#: Why an order check that ended in ``error`` did. ``pairs_unmeasured``: not every
+#: pair was measured, so no order was looked for. ``no_size``: a part has no
+#: measurable size. ``unmeasured``: the kernel would not measure a pair.
+#: ``contact``: parts touch where the check cannot follow their surfaces.
+#: ``unbounded``: no box holds a part for certain. ``mismatch``: a declared order
+#: does not describe the build. ``no_request``: the worker takes no declared
+#: order. ``unreadable``: the order, the trapped parts or a declared order's
+#: record name parts the build does not have. ``other``: a reason this release
+#: does not know. ``no_result``: neither an order, trapped parts nor a reason.
+ORDER_ERROR_KINDS = frozenset(
+    {
+        "pairs_unmeasured",
+        "no_size",
+        "unmeasured",
+        "contact",
+        "unbounded",
+        "mismatch",
+        "no_request",
+        "unreadable",
+        "other",
+        "no_result",
+    }
+)
+
+# What the reasons the measurement writes say after the prefix, by the ending
+# each stands for. Written from these and read by them, so the two agree.
+_ORDER_NOT_LOOKED_FOR = f"{_ORDER_UNCHECKED_PREFIX} not looked for, as not every pair was measured"
+_ORDER_SEARCH_SPENT = f"{_ORDER_UNCHECKED_PREFIX} the search ran out of budget"
+_ORDER_CONFIRM_SPENT = f"{_ORDER_UNCHECKED_PREFIX} the check ran out of budget"
+_ORDER_NO_SIZE = f"{_ORDER_UNCHECKED_PREFIX} a part has no measurable size"
+_ORDER_UNMEASURED = f"{_ORDER_UNCHECKED_PREFIX} the geometry kernel could not measure"
+_ORDER_CONTACT = "touch where the check cannot follow"
+_ORDER_UNBOUNDED = f"{_ORDER_UNCHECKED_PREFIX} nothing bounds"
+_ORDER_MISMATCH = f"{_ORDER_UNCHECKED_PREFIX} the declared order does not describe the build"
+_ORDER_NO_REQUEST = f"{_ORDER_UNCHECKED_PREFIX} the declared order was not checked"
+_PAIRS_SPENT = "ran out of budget"
+_ORDER_SAID = (
+    (_ORDER_SEARCH_SPENT, "out_of_budget", None),
+    (_ORDER_CONFIRM_SPENT, "out_of_budget", None),
+    (_ORDER_NOT_LOOKED_FOR, "error", "pairs_unmeasured"),
+    (_ORDER_NO_SIZE, "error", "no_size"),
+    (_ORDER_UNMEASURED, "error", "unmeasured"),
+    (_ORDER_UNBOUNDED, "error", "unbounded"),
+    (_ORDER_MISMATCH, "error", "mismatch"),
+    (_ORDER_NO_REQUEST, "error", "no_request"),
+)
+
 #: How an order a caller declared can come out. ``confirmed``: every part went on
 #: in the order given. ``blocked``: a part met one placed before it along every
 #: heading tried for it, and each of those was measured. ``undecided``: a part was
@@ -189,6 +253,15 @@ class CheckRequest:
     kit would go out with steps its author never wrote. An order that is only a
     hint is tried first and searched past.
 
+    ``poses`` holds in each part's slot where the parts stand when that part
+    goes on, for an order no single pose holds -- a crank turned between two of
+    its pistons: an entry for each part that stands elsewhere than it was built,
+    its ordinal and then the twelve numbers, three rows of a turn and a move in
+    millimetres, that take it from where it was built to where it stands. ``[]``
+    in the slot of a part that goes on with every part as built, and no slots at
+    all where every part does. The part is then ruled against the parts placed
+    before it as they stand at that pose.
+
     ``time_budget`` bounds the measurement in seconds and ``probe_budget`` in
     units of kernel work; ``None`` leaves each as the measurement sets it.
     """
@@ -198,6 +271,8 @@ class CheckRequest:
     binds: bool = True
     time_budget: float | None = None
     probe_budget: int | None = None
+    # Last, after every field an earlier release took by place.
+    poses: list[list[list[float]]] | None = None
 
 
 def read_check_request(data: object) -> CheckRequest | None:
@@ -213,9 +288,11 @@ def read_check_request(data: object) -> CheckRequest | None:
         return None
     if not isinstance(data, dict):
         raise ValueError(f"the request is {_quoted(data)} rather than an object")
-    order, releases = data.get("order"), data.get("releases")
+    order, releases, poses = data.get("order"), data.get("releases"), data.get("poses")
     if isinstance(releases, list | tuple) and not releases:
         releases = None  # no slots at all: no heading is declared for any part
+    if isinstance(poses, list | tuple) and not poses:
+        poses = None  # no slots at all: every part goes on with the parts as built
     headings = None
     if order is not None:
         listed = isinstance(order, list | tuple)
@@ -223,8 +300,15 @@ def read_check_request(data: object) -> CheckRequest | None:
             raise ValueError("the order names no part")
         # Held to its own length: how many parts the build has is not known yet.
         headings = declared_headings(order, releases, len(order) if listed else 0)
+        if poses is not None:
+            poses = [
+                [[part, *location] for part, location in slot]
+                for slot in declared_poses(poses, len(order))
+            ]
     elif releases is not None:
         raise ValueError("headings are given for no order")
+    elif poses is not None:
+        raise ValueError("poses are given for no order")
     binds = data.get("binds", True)
     if not isinstance(binds, bool):
         raise ValueError(f"whether the order binds is {_quoted(binds)} rather than true or false")
@@ -253,9 +337,132 @@ def read_check_request(data: object) -> CheckRequest | None:
             else [list(heading or ()) for heading in headings]
         ),
         binds=binds,
+        poses=poses,
         time_budget=seconds,
         probe_budget=probes,
     )
+
+
+#: The most entries the poses of one request may hold between them: each is a
+#: part moved for one step, and each pose that differs from the last is a scene
+#: the measurement works out afresh.
+POSED_ENTRIES_MOST = 10_000
+
+#: The farthest a pose may move a part along any axis, in millimetres: a
+#: kilometre, past any build and well short of where the kernel, asked to stand
+#: a part, answers with an error or rules a part in the way as clear of it.
+POSE_MOVE_MOST_MM = 1.0e6
+
+#: How far the product of two rows of a pose's turn may be from a turn's -- one
+#: for a row with itself, nought for two rows. What a turn kept in single
+#: precision, or written to seven decimals, is within; a scale or a shear of a
+#: hundredth of a thousandth is not. A turn within it is made exact before it is
+#: used (:func:`_exact_turn`).
+_TURN_PRECISION = 1.0e-6
+
+
+def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[float, ...]], ...]]:
+    """Each part's declared pose: the parts it moves, each with its twelve numbers.
+
+    Raises ``ValueError`` where ``poses`` does not describe ``count`` parts: not
+    one slot per part, or a slot that is not a list of entries, each a part's
+    ordinal and the twelve finite numbers of a turn and a move. A scale, a shear
+    or a mirror is refused: it would rule a part of another size or shape than
+    the one built. No slots at all, as ``None`` or an empty list, declares none.
+    """
+    if poses is None or (isinstance(poses, list | tuple) and not poses):
+        return [()] * count
+    if not isinstance(poses, list | tuple):
+        raise ValueError(
+            f"the poses are {_quoted(poses)} rather than a list with a slot for each part"
+        )
+    if len(poses) != count:
+        raise ValueError(f"poses are given for {len(poses)} parts where there are {count}")
+    if sum(len(slot) for slot in poses if isinstance(slot, list | tuple)) > POSED_ENTRIES_MOST:
+        raise ValueError(f"the poses move more than {POSED_ENTRIES_MOST} parts between them")
+    read = []
+    for position, slot in enumerate(poses):
+        if not isinstance(slot, list | tuple):
+            raise ValueError(f"the pose in slot {position} is not a list of the parts it moves")
+        moved: dict[int, tuple[float, ...]] = {}
+        for entry in slot:
+            if (
+                not isinstance(entry, list | tuple)
+                or len(entry) != 13
+                or type(entry[0]) is not int
+                or not 0 <= entry[0] < count
+            ):
+                raise ValueError(
+                    f"the pose in slot {position} holds an entry that is not one of the "
+                    f"{count} parts' ordinals and twelve numbers"
+                )
+            part, numbers = entry[0], [_number(value) for value in entry[1:]]
+            if any(number is None or not math.isfinite(number) for number in numbers):
+                raise ValueError(
+                    f"the pose in slot {position} places part {part} by numbers that are not "
+                    "all finite"
+                )
+            if part in moved:
+                raise ValueError(f"the pose in slot {position} places part {part} twice")
+            if part == position:
+                # Ruled where it was built: moved for its own step, a part that
+                # cannot go on would be ruled somewhere it can.
+                raise ValueError(
+                    f"the pose in slot {position} places part {part}, the part that goes on at "
+                    "that step"
+                )
+            if not _turns_and_moves(numbers):
+                raise ValueError(
+                    f"the pose in slot {position} does more than turn and move part {part}"
+                )
+            numbers = _exact_turn(numbers)
+            if any(abs(numbers[at]) > POSE_MOVE_MOST_MM for at in (3, 7, 11)):
+                raise ValueError(
+                    f"the pose in slot {position} moves part {part} farther than "
+                    f"{POSE_MOVE_MOST_MM:.0f} mm"
+                )
+            moved[part] = tuple(numbers)
+        read.append(tuple(sorted(moved.items())))
+    return read
+
+
+def _turns_and_moves(numbers: Sequence[float]) -> bool:
+    """Whether twelve numbers, three rows of four, are a turn and a move and nothing more."""
+    rows = [numbers[at : at + 3] for at in (0, 4, 8)]
+    # No number of a turn is past one, and one far past it cannot be multiplied
+    # and summed at all.
+    if any(abs(value) > 1.0 + _TURN_PRECISION for row in rows for value in row):
+        return False
+    for i, row in enumerate(rows):
+        for j, other in enumerate(rows):
+            dot = math.fsum(a * b for a, b in zip(row, other, strict=True))
+            if abs(dot - (i == j)) > _TURN_PRECISION:
+                return False
+    (a, b, c), (d, e, f), (g, h, k) = rows
+    # Rows that are a turn's or a mirror's: the sign of this tells them apart.
+    return a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g) > 0.0
+
+
+def _exact_turn(numbers: Sequence[float]) -> list[float]:
+    """Twelve numbers that are a turn within :data:`_TURN_PRECISION`, with the turn
+    made exact: its rows at unit length and square to one another, the move as given.
+
+    The first row keeps its direction, the second what of its own is square to
+    the first, and the third is the one square to both, so a turn stays a turn.
+    """
+    first, second = numbers[0:3], numbers[4:7]
+    length = math.sqrt(math.fsum(a * a for a in first))
+    first = [a / length for a in first]
+    along = math.fsum(a * b for a, b in zip(first, second, strict=True))
+    second = [b - along * a for a, b in zip(first, second, strict=True)]
+    length = math.sqrt(math.fsum(b * b for b in second))
+    second = [b / length for b in second]
+    third = [
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    ]
+    return [*first, numbers[3], *second, numbers[7], *third, numbers[11]]
 
 
 def declared_headings(
@@ -337,7 +544,21 @@ class AssemblyMeasurements:
     or undecided, and where it was blocked the ``heading`` that part was ruled
     along, ``[]`` where none was declared for it, with the ``blockers`` it met.
     A binding order that was not confirmed leaves ``order`` ``None`` and
-    ``trapped`` empty: no search ran, so nothing was shown trapped.
+    ``trapped`` empty: no search ran, so nothing was shown trapped. Where the
+    part was ruled at a pose declared for its step, the record says ``posed``,
+    and so does that of an order confirmed with a pose at any step.
+
+    ``part_bboxes`` holds each part's size, the three sides of the box around it
+    where the build placed it, in millimetres; ``placed_boxes`` that box itself,
+    ``[x0, y0, z0, x1, y1, z1]`` in the frame the parts are measured and their
+    files written in, or ``[]`` for a part with no finite box. No check reads
+    the placed boxes.
+
+    ``search`` says how the order check ended: its ``ending``, one of
+    :data:`ORDER_ENDINGS`; for an ``error`` its ``kind``, one of
+    :data:`ORDER_ERROR_KINDS`; and what the measurement ``spent`` of what it was
+    ``allowed``, each as ``probes`` and ``seconds``. ``None`` from a worker that
+    says none, where the ending is read off the tables and the reasons.
     """
 
     part_bboxes: list[list[float]] = field(default_factory=list)
@@ -350,6 +571,8 @@ class AssemblyMeasurements:
     overlap_boxes: list[list[float]] = field(default_factory=list)
     freed_without_overlaps: bool | None = None
     declared: dict | None = None
+    search: dict | None = None
+    placed_boxes: list[list[float]] = field(default_factory=list)
 
     @classmethod
     def from_payload(cls, data: object) -> AssemblyMeasurements | None:
@@ -387,6 +610,8 @@ class AssemblyMeasurements:
             overlap_boxes=tables["overlap_boxes"] or [],
             freed_without_overlaps=_ruling(data.get("freed_without_overlaps")),
             declared=_declared(data.get("declared")),
+            search=_search(data.get("search")),
+            placed_boxes=_placed_boxes(tables["placed_boxes"], len(tables["part_bboxes"] or [])),
         )
 
 
@@ -406,6 +631,12 @@ class AssemblyReport:
     #: the model as JSON and ``json.dumps`` turns integer keys into strings
     #: without saying so, so a round trip would hand back a different type.
     joints: list[list[int]] | None = None
+    #: How the order check ended, as :attr:`AssemblyMeasurements.search` words
+    #: it. ``None`` where the order was not judged.
+    search: dict | None = None
+    #: What the check saw and holds against nothing: sentences for a reader,
+    #: outside :attr:`ok` and :meth:`repair_signal`.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -413,7 +644,7 @@ class AssemblyReport:
 
         An ``unchecked`` entry counts against it. That is the whole difference
         between this and :class:`cadless.assertions.AssertionReport`, and the
-        reason is in the module docstring.
+        reason is in the module docstring. A note does not.
         """
         return not self.failures and not self.unchecked
 
@@ -433,8 +664,17 @@ class AssemblyReport:
 #: Every check of the parts, for a turn that asked for an assembly.
 ASSEMBLY_CHECKS = frozenset({"fit", "overlap", "mating", "order"})
 
+#: The name the contact check goes by: that no part stands clear of every other.
+#: In neither set here, so it fails a build only for a caller that names it:
+#: :data:`ASSEMBLY_CHECKS`' mating check says the same of a loose part, in a
+#: joint's words, and more, and a build held to neither has such a part noted.
+CONTACT_CHECK = "contact"
+
 #: The checks any other build of several parts faces (see the module docstring).
 PARTS_CHECKS = frozenset({"overlap"})
+
+# Every name :func:`evaluate_assembly` judges under.
+_KNOWN_CHECKS = ASSEMBLY_CHECKS | {CONTACT_CHECK}
 
 #: The name the requested-size check goes by in a verdict. In neither set above:
 #: it judges the whole build rather than its parts, through
@@ -465,6 +705,7 @@ def evaluate_assembly(
     *,
     checks: frozenset[str] = ASSEMBLY_CHECKS,
     names: Sequence[str | None] | None = None,
+    clearances: Sequence[Sequence[float]] | None = None,
 ) -> AssemblyReport:
     """Check ``measurements`` against ``spec``; pure, and never raises.
 
@@ -478,13 +719,21 @@ def evaluate_assembly(
     where it does not say which check it bears on; a name that is no check is
     reported rather than ignored, so a misspelling cannot pass a build unjudged.
     The joints are described whichever are named: a guide to parts that came
-    apart still says which ones touch.
+    apart still says which ones touch. A part measured clear of every other is a
+    failure under :data:`CONTACT_CHECK`, the mating check's to say where that is
+    named, and otherwise a note.
 
     ``names`` are the parts' names in part order, as their build gave them; they
     change what the sentences call a part and nothing that is judged.
+
+    ``clearances`` are the clearances pairs of parts were made with where that
+    is not ``spec``'s, as ``[i, j, millimetres]`` entries naming two parts by
+    their ordinals: such a pair is read as mating within the tolerance its own
+    clearance gives, and every other pair within ``spec``'s. An entry that
+    cannot be read counts against mating as a gap that could not be would.
     """
     report = AssemblyReport()
-    for name in sorted(checks - ASSEMBLY_CHECKS):
+    for name in sorted(checks - _KNOWN_CHECKS):
         report.unchecked.append(f"no check is named {name!r}, so nothing was judged under it")
     if measurements is None:
         return report
@@ -513,7 +762,11 @@ def evaluate_assembly(
         _check_fit(measurements, spec, report, labels)
     if "overlap" in checks:
         _check_overlap(measurements, report, labels, joined="mating" in checks)
-    _check_mating(measurements, spec, report, labels, judge="mating" in checks)
+    _check_mating(
+        measurements, spec, report, labels, judge="mating" in checks, clearances=clearances
+    )
+    if "mating" not in checks:
+        _check_contact(measurements, report, labels, fails=CONTACT_CHECK in checks)
     if "order" in checks:
         _check_order(measurements, report, labels)
     return report
@@ -828,7 +1081,10 @@ def _check_overlap(
 
 
 def mating_graph(
-    gaps: list[list[float]], part_count: int, tolerance: float
+    gaps: list[list[float]],
+    part_count: int,
+    tolerance: float,
+    pair_tolerances: Mapping[frozenset[int], float] | None = None,
 ) -> tuple[dict[int, set[int]], list[str]]:
     """Which parts sit close enough to count as joined, and what could not be read.
 
@@ -843,9 +1099,12 @@ def mating_graph(
     A ``tolerance`` past ``MATING_TOLERANCE_MOST_MM`` is read as that bound. Past
     it a gap may be the distance between two parts' boxes, which says only that
     the parts are at least that far apart, and read against a wider tolerance it
-    would join parts that are not.
+    would join parts that are not. ``pair_tolerances`` gives a pair of parts a
+    tolerance of its own, held to the same bound.
     """
-    neighbours, problems, _ = _read_gaps(gaps, part_count, tolerance)
+    neighbours, problems, _ = _read_gaps(
+        gaps, part_count, tolerance, pair_tolerances=pair_tolerances
+    )
     return neighbours, problems
 
 
@@ -854,6 +1113,7 @@ def _read_gaps(
     part_count: int,
     tolerance: float,
     labels: Sequence[str] | None = None,
+    pair_tolerances: Mapping[frozenset[int], float] | None = None,
 ) -> tuple[dict[int, set[int]], list[str], set[frozenset[int]]]:
     """:func:`mating_graph`, with the pairs whose distance was measured as well.
 
@@ -866,6 +1126,7 @@ def _read_gaps(
     problems: list[str] = []
     measured: set[frozenset[int]] = set()
     tolerance = min(tolerance, MATING_TOLERANCE_MOST_MM)
+    own = pair_tolerances or {}
     for entry in gaps:
         pair = _pair(entry)
         if pair is None:
@@ -890,7 +1151,8 @@ def _read_gaps(
             )
             continue
         measured.add(frozenset((first, second)))
-        if distance <= tolerance:
+        within = min(own.get(frozenset((first, second)), tolerance), MATING_TOLERANCE_MOST_MM)
+        if distance <= within:
             neighbours[first].add(second)
             neighbours[second].add(first)
     return neighbours, problems, measured
@@ -903,14 +1165,17 @@ def _check_mating(
     labels: Sequence[str],
     *,
     judge: bool,
+    clearances: Sequence[Sequence[float]] | None = None,
 ) -> None:
     count = len(m.part_bboxes)
     tolerance = mating_tolerance(spec.clearance_mm)
-    neighbours, problems, measured = _read_gaps(m.gaps, count, tolerance, labels)
+    own, unread = _pair_tolerances(clearances, count, labels)
+    neighbours, problems, measured = _read_gaps(m.gaps, count, tolerance, labels, own)
     report.joints = [sorted(neighbours[index]) for index in range(count)]
     if not judge:
         return
     report.unchecked.extend(problems)
+    report.unchecked.extend(unread)
 
     # A part is called loose, or the parts apart, only on distances that were
     # measured: one nobody took -- a probe with no number, a budget spent, a pair
@@ -933,13 +1198,109 @@ def _check_mating(
     if alone:
         loose = ", ".join(_at(labels, index) for index in alone)
         report.failures.append(
-            f"{loose} comes no closer than {_size1(tolerance)} mm to any other part; "
-            "a part that mates with nothing is not joined to the assembly"
+            f"{loose} comes no closer than {_size1(tolerance)} mm to any other part"
+            f"{', or than the tolerance of a pair declared with its own clearance' if own else ''}"
+            "; a part that mates with nothing is not joined to the assembly"
         )
     if len(groups) - len(alone) > 1:
         report.failures.append(
             f"the parts fall into {len(groups)} separate groups that do not meet each other, "
             "so they do not reassemble into one shape"
+        )
+
+
+def _pair_tolerances(
+    clearances: object, count: int, labels: Sequence[str]
+) -> tuple[dict[frozenset[int], float], list[str]]:
+    """The mating tolerance of each pair declared with a clearance of its own, and
+    why each entry that cannot be read is not one.
+
+    Said in the words of a gap that could not be measured, since that is the
+    check a clearance nobody could read leaves unruled.
+    """
+    if clearances is None:
+        return {}, []
+    if not isinstance(clearances, list | tuple):
+        return {}, [
+            f"{_GAP_UNCHECKED_PREFIX} the parts: the clearances of pairs are "
+            f"{_quoted(clearances)} rather than a list"
+        ]
+    own: dict[frozenset[int], float] = {}
+    problems: list[str] = []
+    for entry in clearances:
+        pair = _pair(entry)
+        if pair is None:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: unreadable entry {_quoted(entry)} among "
+                "the clearances of pairs"
+            )
+            continue
+        first, second, clearance = pair
+        if not (0 <= first < count and 0 <= second < count):
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: the clearance entry {_quoted(entry)} names "
+                "a part that does not exist"
+            )
+        elif first == second:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} two parts: the clearance entry {_quoted(entry)} names "
+                "one part twice"
+            )
+        elif _measurement(clearance) is None:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and {_at(labels, second)}: "
+                f"{clearance!r} is not a clearance"
+            )
+        elif frozenset((first, second)) in own:
+            problems.append(
+                f"{_GAP_UNCHECKED_PREFIX} {_at(labels, first)} and {_at(labels, second)}: "
+                "their clearance is given twice"
+            )
+        else:
+            own[frozenset((first, second))] = mating_tolerance(clearance)
+    return own, problems
+
+
+def _check_contact(
+    m: AssemblyMeasurements, report: AssemblyReport, labels: Sequence[str], *, fails: bool
+) -> None:
+    """Name each part measured clear of every other part: a failure where ``fails``, else a note.
+
+    Said only of a part whose distance to every other was measured, and nothing
+    is said of one that was not: a build nobody asked to join is not refused
+    over a joint's measurement, and calling a part apart on a distance nobody
+    took sends the repair after parts that may meet. Nor of a part the order
+    search showed trapped: a link of a chain or a ball in a cage touches
+    nothing and is held all the same, by the parts it cannot come out of.
+    """
+    count = len(m.part_bboxes)
+    neighbours, _problems, measured = _read_gaps(m.gaps, count, CONTACT_TOLERANCE_MM, labels)
+    seen: Counter[int] = Counter(part for pair in measured for part in pair)
+    held = {index for index in m.trapped if type(index) is int}
+    alone = [
+        index
+        for index in range(count)
+        if not neighbours[index] and seen[index] == count - 1 and index not in held
+    ]
+    if not alone:
+        return
+    names = [_at(labels, index) for index in alone]
+    which = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    one = len(names) == 1
+    seen_apart = (
+        f"{which} {'touches' if one else 'touch'} no other part: {'it' if one else 'each'} "
+        f"comes no closer than {_size1(CONTACT_TOLERANCE_MM)} mm to any of them; "
+    )
+    if fails:
+        report.failures.append(
+            seen_apart + "a part that rests on or fastens to another must meet it, so place it "
+            "where its face lies on the other's -- faces that only touch share no volume -- and "
+            "keep every size the request gave"
+        )
+    else:
+        report.notes.append(
+            seen_apart + "parts that stand apart are no fault, and one meant to rest on or "
+            "fasten to another would meet it face to face"
         )
 
 
@@ -984,9 +1345,12 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
     declared = _unconfirmed(m)
     if declared is not None:
         if declared["outcome"] == "blocked":
-            _fail_declared_order(m, declared, report, labels)
+            if _fail_declared_order(m, declared, report, labels):
+                report.search = _ended(m, "ruled")
+            else:
+                report.search = _ended(m, "error", "unreadable")
         else:
-            _say_if_no_reason_was_given(m, report)
+            report.search = _said_ending(m, report)
         return
     if m.order is not None:
         # An order that is not a permutation of the parts describes a different
@@ -999,6 +1363,9 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
                 f"{_ORDER_UNCHECKED_PREFIX} the order given, {_quoted(m.order)}, is not a sequence "
                 f"of all {len(m.part_bboxes)} parts"
             )
+            report.search = _ended(m, "error", "unreadable")
+            return
+        report.search = _ended(m, "ruled")
         return
     if m.trapped:
         if not all(type(index) is int and 0 <= index < len(m.part_bboxes) for index in m.trapped):
@@ -1007,7 +1374,9 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
                 f"{_ORDER_UNCHECKED_PREFIX} the parts given as trapped, {_quoted(m.trapped)}, are not "
                 f"all among the {len(m.part_bboxes)} parts"
             )
+            report.search = _ended(m, "error", "unreadable")
             return
+        report.search = _ended(m, "ruled")
         trapped = ", ".join(_at(labels, index) for index in sorted(m.trapped))
         if m.freed_without_overlaps is True and _overlapping(m, labels):
             # A part sharing volume with another is blocked every way it could
@@ -1028,21 +1397,61 @@ def _check_order(m: AssemblyMeasurements, report: AssemblyReport, labels: Sequen
             "through another part; reorient the joint so it slides in along one axis"
         )
         return
-    _say_if_no_reason_was_given(m, report)
+    report.search = _said_ending(m, report)
 
 
-def _say_if_no_reason_was_given(m: AssemblyMeasurements, report: AssemblyReport) -> None:
-    """Refuse an order check that came back with neither a result nor a reason.
+def _said_ending(m: AssemblyMeasurements, report: AssemblyReport) -> dict:
+    """How an order check that ruled nothing ended, said on ``report`` where nothing says it.
 
-    The executor normally says why it could not rule, and that reason is already
-    on the report. A payload carrying neither is inconsistent, and this is the
-    only thing between it and reading as a pass.
+    Read off the reasons the measurement gave. With none about the order, a
+    measurement that stopped at the pairs is one that looked for no order, and
+    that is said for it: a worker of a release that wrote no line of the order's
+    own there left a report reading as a search that came back with nothing. A
+    payload carrying neither a result nor any reason is inconsistent, and saying
+    so is the only thing between it and reading as a pass.
     """
-    if not any(
-        isinstance(reason, str) and reason.startswith(_ORDER_UNCHECKED_PREFIX)
-        for reason in m.unchecked
-    ):
+    reasons = [reason for reason in m.unchecked if isinstance(reason, str)]
+    about = [reason for reason in reasons if reason.startswith(_ORDER_UNCHECKED_PREFIX)]
+    pairs = [reason for reason in reasons if reason.startswith(_PAIRS_UNCHECKED_PREFIX)]
+    if not about and not pairs:
         report.unchecked.append(f"{_ORDER_UNCHECKED_PREFIX} no result and no reason was given")
+        return {"ending": "error", "kind": "no_result"}
+    if not about:
+        report.unchecked.append(_ORDER_NOT_LOOKED_FOR)
+        about = [_ORDER_NOT_LOOKED_FOR]
+    claimed = m.search
+    if claimed is not None and claimed["ending"] != "ruled":
+        return dict(claimed)
+    ending, kind = order_ending(about)
+    if kind == "pairs_unmeasured" and any(_PAIRS_SPENT in reason for reason in pairs):
+        ending, kind = "out_of_budget", None
+    return _ended(None, ending, kind)
+
+
+def order_ending(reasons: Sequence[str]) -> tuple[str, str | None]:
+    """The ending the order's own ``reasons`` stand for, and for an error its kind.
+
+    The first reason of a kind this release writes decides; reasons of none are
+    an error of kind ``other``.
+    """
+    for reason in reasons:
+        for said, ending, kind in _ORDER_SAID:
+            if reason.startswith(said):
+                return ending, kind
+        if _ORDER_CONTACT in reason:
+            return "error", "contact"
+    return "error", "other"
+
+
+def _ended(m: AssemblyMeasurements | None, ending: str, kind: str | None = None) -> dict:
+    """The record of an ending, with the figures ``m`` carries for that same ending."""
+    record: dict = {"ending": ending}
+    if kind is not None:
+        record["kind"] = kind
+    claimed = None if m is None else m.search
+    if claimed is not None and claimed["ending"] == ending and "spent" in claimed:
+        record["spent"], record["allowed"] = dict(claimed["spent"]), dict(claimed["allowed"])
+    return record
 
 
 def _unconfirmed(m: AssemblyMeasurements) -> dict | None:
@@ -1059,8 +1468,11 @@ def _unconfirmed(m: AssemblyMeasurements) -> dict | None:
 
 def _fail_declared_order(
     m: AssemblyMeasurements, declared: dict, report: AssemblyReport, labels: Sequence[str]
-) -> None:
+) -> bool:
     """Say where an author's order stopped at a clash the measurement saw.
+
+    ``False`` where the record names a part the build does not have, which is
+    said as not established in place of a failure.
 
     A sentence for each thing the author can change: the shared volume, where
     the part cannot move at all whatever heading it is given; the heading or
@@ -1076,13 +1488,19 @@ def _fail_declared_order(
             f"{_ORDER_UNCHECKED_PREFIX} the parts a declared order is said to stop at, "
             f"{_quoted([part, *blockers])}, are not all among the {count} parts"
         )
-        return
-    stops = f"the declared assembly order fails at {_at(labels, part)}: "
+        return False
+    posed = declared.get("posed") is True
+    stops = (
+        f"the declared assembly order fails at {_at(labels, part)}"
+        f"{', at the pose declared for it' if posed else ''}: "
+    )
     readable, _problems = _read_overlaps(m, labels)
+    # Read off where the parts were built, which says nothing of a part ruled
+    # at a pose it was moved to.
     sharing = {
         frozenset((first, second))
         for first, second, shared in readable
-        if shared > OVERLAP_EPSILON_MM3
+        if shared > OVERLAP_EPSILON_MM3 and not posed
     }
     overlapped = [other for other in blockers if frozenset((part, other)) in sharing]
     if overlapped:
@@ -1090,7 +1508,7 @@ def _fail_declared_order(
             f"{stops}it shares volume with {_listed_parts(labels, overlapped)} where it stands, "
             "so it cannot move at all; fix the shared volume first"
         )
-        return
+        return True
     which = _listed_parts(labels, blockers)
     if declared["heading"]:
         along = ", ".join(
@@ -1100,12 +1518,13 @@ def _fail_declared_order(
             f"{stops}along its declared heading ({along}) it passes through {which}, which the "
             "order places before it"
         )
-        return
+        return True
     report.failures.append(
         f"{stops}no heading was declared for it, and along every heading the check tries it "
         f"passes through a part the order places before it ({which}); declare the heading it "
         "comes off along"
     )
+    return True
 
 
 #: How many decimals a heading's components are said to in a sentence. They are
@@ -1248,6 +1667,7 @@ _TABLES = {
     "unchecked": "which measurements could not be taken",
     "releases": None,
     "overlap_boxes": None,
+    "placed_boxes": None,
 }
 
 
@@ -1256,6 +1676,24 @@ def _listed(value: object) -> list | None:
     if value is None:
         return []
     return list(value) if isinstance(value, list) else None
+
+
+def _placed_boxes(table: list | None, count: int) -> list[list[float]]:
+    """``table`` where it is a box for each of ``count`` parts, and ``[]`` otherwise.
+
+    A box is six finite numbers, or ``[]`` for a part whose box could not be
+    taken. Read whole or not at all: no check reads these, so nothing else
+    would keep a table of another shape from whoever draws the parts from it.
+    """
+    if table is None or len(table) != count:
+        return []
+    for box in table:
+        if not isinstance(box, list) or len(box) not in (0, 6):
+            return []
+        read = [_number(value) for value in box]
+        if any(number is None or not math.isfinite(number) for number in read):
+            return []
+    return table
 
 
 def _ruling(value: object) -> bool | None:
@@ -1296,6 +1734,40 @@ def _declared(value: object) -> dict | None:
             return None
         record["heading"] = [float(component) for component in heading]
         record["blockers"] = blockers
+    if outcome in ("blocked", "confirmed") and value.get("posed") is True:
+        record["posed"] = True
+    return record
+
+
+def _search(value: object) -> dict | None:
+    """How the order check ended, as a payload says it, or ``None``.
+
+    Rebuilt from the keys it is read by, each checked, as a declared order's
+    record is: an ending of no known name, an error of no known kind, or
+    figures that are not counts and seconds, is read as no record at all.
+    """
+    if not isinstance(value, dict):
+        return None
+    ending, kind = value.get("ending"), value.get("kind")
+    if not isinstance(ending, str) or ending not in ORDER_ENDINGS:
+        return None
+    record: dict = {"ending": ending}
+    if ending == "error":
+        if not isinstance(kind, str) or kind not in ORDER_ERROR_KINDS:
+            return None
+        record["kind"] = kind
+    spent, allowed = value.get("spent"), value.get("allowed")
+    if spent is None and allowed is None:
+        return record
+    for name, figures in (("spent", spent), ("allowed", allowed)):
+        if not isinstance(figures, dict):
+            return None
+        probes, seconds = figures.get("probes"), _number(figures.get("seconds"))
+        if type(probes) is not int or probes < 0 or _number(probes) is None:
+            return None
+        if seconds is None or not math.isfinite(seconds) or seconds < 0.0:
+            return None
+        record[name] = {"probes": probes, "seconds": seconds}
     return record
 
 

@@ -6,6 +6,7 @@
 import type {
   AssemblyFindings,
   ChatEvent,
+  ClarificationAnswer,
   ClarificationQuestion,
   ContentBlock,
   CritiqueView,
@@ -26,7 +27,7 @@ export type ChatMessage =
   | { kind: "result"; id: string; versionId: number | null; ok: boolean; error: string | null }
   // A clarification turn: questions + optional quick-reply chips that
   // send a normal user message on click.
-  | { kind: "clarification"; id: string; questions: ClarificationQuestion[] }
+  | { kind: "clarification"; id: string; questions: ClarificationQuestion[]; turn?: TurnFlags }
   // An ordered plan, rendered as a numbered list ahead of the action card.
   | { kind: "plan"; id: string; steps: string[] }
   // How a multi-part build goes together, shown after the card that produced it.
@@ -60,6 +61,9 @@ export type ChatMessage =
   | ({ kind: "assembly-findings"; id: string } & BuildFindings)
   // The in-flight `POST /chat` turn, rendered incrementally from its SSE events.
   | { kind: "live-chat"; id: "live-chat"; turn: LiveTurn };
+
+/** The per-turn options a turn was sent with. */
+export type TurnFlags = { assembly: boolean; forge: boolean };
 
 /** The assembly check's findings on one build, and whether that build was kept,
  * since findings arrive on builds of both kinds. */
@@ -114,11 +118,77 @@ function questionsFromInput(input: Record<string, unknown> | null | undefined): 
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((q): q is Record<string, unknown> => typeof q === "object" && q !== null)
-    .map((q) => ({
-      text: String(q.text ?? ""),
-      options: Array.isArray(q.options) ? q.options.map(String) : undefined,
-    }))
+    .map((q) => {
+      const options = Array.isArray(q.options) ? q.options.map(String) : undefined;
+      // Only where it is one of the options: a mark on nothing would mark none.
+      const recommended =
+        typeof q.recommended === "string" && options?.includes(q.recommended)
+          ? q.recommended
+          : undefined;
+      return { text: String(q.text ?? ""), options, ...(recommended ? { recommended } : {}) };
+    })
     .filter((q) => q.text);
+}
+
+/** The options of the turn that asked, as a stored clarification keeps them, or
+ * undefined where it keeps none that can be read. */
+function turnFromInput(input: Record<string, unknown> | null | undefined): TurnFlags | undefined {
+  const turn = input?.turn as Record<string, unknown> | null | undefined;
+  if (typeof turn?.assembly !== "boolean" || typeof turn.forge !== "boolean") return undefined;
+  return { assembly: turn.assembly, forge: turn.forge };
+}
+
+/** The one message whose questions can be answered, with the options of the
+ * turn that asked where the transcript keeps them: the last message that asks
+ * any, whichever way its turn ended, unless the user has said something since.
+ * `live` where it is the turn still on screen from its events and not yet the
+ * transcript's. Answers are to the last questions asked and to no earlier ones;
+ * a form whose turn failed is sent again by Retry, not answered afresh. */
+export function answerable(
+  messages: ChatMessage[],
+): { id: string; questions: ClarificationQuestion[]; live: boolean; turn?: TurnFlags } | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.kind === "clarification")
+      return { id: m.id, questions: m.questions, live: false, turn: m.turn };
+    if (m.kind === "live-chat" && m.turn.clarification && m.turn.clarification.length > 0)
+      return { id: m.id, questions: m.turn.clarification, live: true };
+    if (m.kind === "user" || ((m.kind === "text" || m.kind === "image") && m.role === "user"))
+      return null;
+  }
+  return null;
+}
+
+/** The id of the one message whose questions can be answered, or null. */
+export function answerableId(messages: ChatMessage[]): string | null {
+  return answerable(messages)?.id ?? null;
+}
+
+/** What "Decide for me" answers each question with: the option the model
+ * recommended, else the first it offered, else that the choice is the model's. */
+export function decidedAnswers(questions: ClarificationQuestion[]): ClarificationAnswer[] {
+  return questions.map((q) => ({
+    question: q.text,
+    answer:
+      (q.recommended && q.options?.includes(q.recommended) ? q.recommended : q.options?.[0]) ??
+      DECIDE_FOR_ME,
+  }));
+}
+
+/** The answer to a question that offers no option to decide between. */
+export const DECIDE_FOR_ME = "Decide for me";
+
+/** A form's answers as the server files the turn's message: numbered as the
+ * questions were, a question left unanswered keeping its number, then whatever
+ * was typed beside them; one answer to the one question asked, with nothing
+ * typed, is the bare reply. `answered` is each question's answer by its place,
+ * `undefined` where it has none. */
+export function answersText(answered: (string | undefined)[], note: string): string {
+  const given = answered.flatMap((answer, i) => (answer ? [{ i, answer }] : []));
+  if (given.length === 0) return note;
+  if (answered.length === 1 && !note) return given[0].answer;
+  const lines = given.map(({ i, answer }) => `${i + 1}. ${answer}`).join("\n");
+  return note ? `${lines}\n\n${note}` : lines;
 }
 
 /** Coerce a persisted plan block's `input.steps` payload into a string list.
@@ -149,11 +219,13 @@ function guideFromInput(input: Record<string, unknown> | null | undefined) {
  * so an entry of the wrong type cannot reach the page as something else. */
 function findingsFrom(verdict: unknown): AssemblyFindings | null {
   if (typeof verdict !== "object" || verdict === null) return null;
-  const { failures, unchecked } = verdict as Record<string, unknown>;
+  const { failures, unchecked, notes } = verdict as Record<string, unknown>;
   const words = (raw: unknown) =>
     Array.isArray(raw) ? raw.filter((l): l is string => typeof l === "string" && l.trim() !== "") : [];
-  const found = { failures: words(failures), unchecked: words(unchecked) };
-  return found.failures.length || found.unchecked.length ? found : null;
+  const noted = words(notes);
+  const found: AssemblyFindings = { failures: words(failures), unchecked: words(unchecked) };
+  if (noted.length) found.notes = noted;
+  return found.failures.length || found.unchecked.length || noted.length ? found : null;
 }
 
 // Parsed once per stored block: the transcript is rebuilt on every streamed
@@ -233,8 +305,14 @@ export function messagesFromBlocks(messages: MessageOut[]): ChatMessage[] {
     const clarBlock = m.blocks.find((b) => b.kind === "clarification");
     if (clarBlock) {
       const questions = questionsFromInput(clarBlock.input);
+      const turn = turnFromInput(clarBlock.input);
       if (questions.length)
-        out.push({ kind: "clarification", id: text ? `${id}-c` : id, questions });
+        out.push({
+          kind: "clarification",
+          id: text ? `${id}-c` : id,
+          questions,
+          ...(turn ? { turn } : {}),
+        });
     }
     if (m.role === "assistant" && m.version_id != null) {
       out.push({

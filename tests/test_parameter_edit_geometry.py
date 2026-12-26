@@ -47,6 +47,16 @@ def test_an_accepted_edit_is_described(tmp_path):
     assert out["guide"]["parts"] == ["left", "right"]
 
 
+def test_an_edit_that_leaves_parts_apart_is_accepted_and_described_with_a_note(tmp_path):
+    out = _default_reparametrize(TWO_BOXES, {"gap": 10}, export_dir=str(tmp_path))
+
+    assert out["assembly"]["ok"] is True
+    assert out["assembly"]["failures"] == []
+    (note,) = out["assembly"]["notes"]
+    assert note.startswith("left and right touch no other part")
+    assert out["guide"]["parts"] == ["left", "right"]
+
+
 def test_an_edit_exports_its_files_where_the_turn_collects_them(tmp_path):
     out = _default_reparametrize(TWO_BOXES, {"gap": 10}, export_dir=str(tmp_path))
 

@@ -640,6 +640,8 @@ def _finish(
             asked: dict = {}
             if declares:
                 asked.update(order=request.order, releases=request.releases, binds=request.binds)
+                if request.poses is not None:
+                    asked["poses"] = request.poses
             if request is not None and request.probe_budget is not None:
                 asked["probe_budget"] = request.probe_budget
             # The names the tree gave, so what the measurement could not

@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import type { ChatEvent, MessageOut, ProgressEvent, Version } from "../api";
-import { liveTurnFromEvents, messagesFromBlocks, toMessages } from "./chatModel";
+import {
+  answerableId,
+  answersText,
+  decidedAnswers,
+  liveTurnFromEvents,
+  messagesFromBlocks,
+  toMessages,
+} from "./chatModel";
 
 function version(over: Partial<Version> = {}): Version {
   return {
@@ -193,6 +200,100 @@ describe("messagesFromBlocks", () => {
     ]);
   });
 
+  it("keeps a question's recommended option only where it is one of its options", () => {
+    const [asked] = messagesFromBlocks([
+      msg({
+        id: 6,
+        role: "assistant",
+        blocks: [
+          {
+            kind: "clarification",
+            input: {
+              questions: [
+                { text: "A?", options: ["x", "y"], recommended: "y" },
+                { text: "B?", options: ["x", "y"], recommended: "z" },
+                { text: "C?", recommended: "x" },
+              ],
+              turn: { assembly: true, forge: false },
+            },
+          },
+        ],
+      }),
+    ]);
+    expect(asked).toEqual({
+      kind: "clarification",
+      id: "m6",
+      // The options of the turn that asked, for the toggles an answer goes out with.
+      turn: { assembly: true, forge: false },
+      questions: [
+        { text: "A?", options: ["x", "y"], recommended: "y" },
+        { text: "B?", options: ["x", "y"] },
+        { text: "C?", options: undefined },
+      ],
+    });
+  });
+
+  it("shows a turn filed from a form's answers as its words, with no questions of its own", () => {
+    const msgs = messagesFromBlocks([
+      msg({
+        id: 7,
+        role: "user",
+        blocks: [
+          { kind: "clarification", input: { answers: [{ question: "A?", answer: "x" }] } },
+          { kind: "text", text: "x" },
+        ],
+      }),
+    ]);
+    expect(msgs).toEqual([{ kind: "text", id: "m7", role: "user", text: "x" }]);
+  });
+
+  it("reads the asking turn's options only where both are a yes or a no", () => {
+    const stored = (turn: unknown) =>
+      messagesFromBlocks([
+        msg({ id: 6, role: "assistant", blocks: [{ kind: "clarification", input: { questions: [{ text: "A?" }], turn } }] }),
+      ])[0];
+    expect(stored({ assembly: false, forge: true })).toMatchObject({ turn: { assembly: false, forge: true } });
+    expect(stored({ assembly: "yes", forge: true })).not.toHaveProperty("turn");
+    expect(stored(undefined)).not.toHaveProperty("turn");
+  });
+
+  it("lets only the last questions asked be answered, and none once the user has spoken", () => {
+    const asks = (id: string) => ({ kind: "clarification" as const, id, questions: [{ text: "A?" }] });
+    const says = (id: string) => ({ kind: "text" as const, id, role: "user", text: "ok" });
+    const reply = { kind: "text" as const, id: "m9", role: "assistant", text: "Done." };
+    expect(answerableId([asks("m2"), says("m3"), asks("m4")])).toBe("m4");
+    expect(answerableId([asks("m2"), says("m3")])).toBeNull();
+    // A turn that failed after them leaves them the last thing asked.
+    const failed = liveTurnFromEvents([{ event: "error", detail: "boom" }]);
+    expect(answerableId([asks("m2"), { kind: "live-chat", id: "live-chat", turn: failed }])).toBe("m2");
+    const asking = liveTurnFromEvents([{ event: "clarification", questions: [{ text: "B?" }] }]);
+    expect(answerableId([asks("m2"), { kind: "live-chat", id: "live-chat", turn: asking }])).toBe("live-chat");
+    expect(answerableId([reply])).toBeNull();
+  });
+
+  it("writes a form's answers as the server files them", () => {
+    expect(answersText(["mm", undefined, "a bracket"], "")).toBe("1. mm\n3. a bracket");
+    expect(answersText(["mm", "blind"], "stainless")).toBe("1. mm\n2. blind\n\nstainless");
+    // One answer to the one question asked is the bare reply.
+    expect(answersText(["PETG"], "")).toBe("PETG");
+    expect(answersText(["PETG"], "thin walls")).toBe("1. PETG\n\nthin walls");
+    expect(answersText([undefined, undefined], "just build it")).toBe("just build it");
+  });
+
+  it("decides each question by its recommended option, then its first, then the model", () => {
+    expect(
+      decidedAnswers([
+        { text: "A?", options: ["x", "y"], recommended: "y" },
+        { text: "B?", options: ["x", "y"] },
+        { text: "C?" },
+      ]),
+    ).toEqual([
+      { question: "A?", answer: "y" },
+      { question: "B?", answer: "x" },
+      { question: "C?", answer: "Decide for me" },
+    ]);
+  });
+
   it("maps a plan block to an ordered plan message ahead of the result card", () => {
     const msgs = messagesFromBlocks([
       msg({
@@ -328,6 +429,15 @@ describe("messagesFromBlocks", () => {
     ]);
     expect(msgs.map((m) => m.kind)).toEqual(["text", "assembly-findings"]);
     expect(msgs[1]).toMatchObject({ failures: [FAILURE], kept: true });
+  });
+
+  it("shows what the check only noted on a build it accepted", () => {
+    const note = "top touches no other part: it comes no closer than 1 mm to any of them";
+    const msgs = messagesFromBlocks([
+      storedResult({ ok: true, assembly: { ok: true, failures: [], unchecked: [], notes: [note, 4] } }),
+    ]);
+    expect(msgs.map((m) => m.kind)).toEqual(["text", "assembly-findings"]);
+    expect(msgs[1]).toMatchObject({ failures: [], unchecked: [], notes: [note], kept: true });
   });
 
   it("keeps only the findings that are words", () => {

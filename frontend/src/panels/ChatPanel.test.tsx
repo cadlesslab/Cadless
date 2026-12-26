@@ -466,7 +466,135 @@ describe("ChatPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Forge/i }));
     fireEvent.click(screen.getByRole("button", { name: /Assembly/i }));
     fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
-    expect(api.streamChat).toHaveBeenCalledWith(1, "Yes, regenerate it", expect.any(Function), expect.any(Object), true, [], true);
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), true, [], true,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
+  it("answers three questions in one request, with the composer's options", async () => {
+    const asked: MessageOut[] = [
+      clarifying()[0],
+      {
+        ...clarifying()[1],
+        blocks: [
+          {
+            kind: "clarification",
+            input: {
+              questions: [
+                { text: "Metric or imperial?", options: ["mm", "in"], recommended: "mm" },
+                { text: "Through-hole or blind?", options: ["through", "blind"] },
+                { text: "What is it for?" },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: asked });
+    fireEvent.click(await screen.findByRole("button", { name: /Assembly/i }));
+    fireEvent.click(screen.getByRole("button", { name: "mm recommended" }));
+    fireEvent.click(screen.getByRole("button", { name: "blind" }));
+    fireEvent.change(screen.getByLabelText("What is it for?"), { target: { value: "a bracket" } });
+    expect(api.streamChat).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send answers" }));
+    expect(api.streamChat).toHaveBeenCalledTimes(1);
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), false, [], true,
+      [
+        { question: "Metric or imperial?", answer: "mm" },
+        { question: "Through-hole or blind?", answer: "blind" },
+        { question: "What is it for?", answer: "a bracket" },
+      ],
+    );
+  });
+
+  function askedWith(turn: { assembly: boolean; forge: boolean }): MessageOut[] {
+    const [said, asked] = clarifying();
+    const block = { kind: "clarification" as const, input: { ...asked.blocks[0].input, turn } };
+    return [said, { ...asked, blocks: [block] }];
+  }
+
+  it("shows the options of the turn that asked on the toggles, and sends them with the answer", async () => {
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, {
+      activeProjectId: 1,
+      projects: [project],
+      messages: askedWith({ assembly: true, forge: false }),
+    });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    expect(screen.getByRole("button", { name: /Forge/i })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), false, [], true,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
+  it("sends an option the user switched off before answering as off", async () => {
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, {
+      activeProjectId: 1,
+      projects: [project],
+      messages: askedWith({ assembly: true, forge: true }),
+    });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(assembly);
+    fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), true, [], false,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
+  it("keeps a toggle the user switched when the same question arrives under another id", async () => {
+    // A turn's question is on screen from its events, then again from the
+    // reloaded transcript: one question, and the user's switch in between stands.
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    const asked = askedWith({ assembly: true, forge: false });
+    const { store } = renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: asked });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(assembly);
+    expect(assembly).toHaveAttribute("aria-pressed", "false");
+
+    // Gone from the screen for a moment, as when the turn's events are cleared
+    // before the transcript arrives, and back under the stored message's id.
+    act(() => store.set({ messages: [asked[0]] }));
+    act(() => store.set({ messages: [asked[0], { ...asked[1], id: 9, seq: 9 }] }));
+
+    expect(screen.getByRole("button", { name: /Assembly/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("leaves the toggles as they are for a question stored without its turn's options", async () => {
+    // A question from before options were kept with it: what this panel last
+    // sent, in whatever project, says nothing of the turn that asked it.
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    const { store } = renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project] });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    fireEvent.click(assembly);
+    send("a cube");
+    expect(api.streamChat).toHaveBeenCalledWith(1, "a cube", expect.any(Function), expect.any(Object), false, [], true);
+    await screen.findByRole("button", { name: "Retry" });
+    fireEvent.click(assembly);
+    expect(assembly).toHaveAttribute("aria-pressed", "false");
+
+    act(() => store.set({ messages: clarifying(), chatEvents: [] }));
+
+    await screen.findByRole("button", { name: "Yes, regenerate it" });
+    expect(screen.getByRole("button", { name: /Assembly/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("offers answers only to the questions the transcript ends on", () => {
+    const later: MessageOut[] = [
+      ...clarifying(),
+      { id: 3, seq: 3, role: "user", content: null, status: "ok", error: null, version_id: null, created_at: "", blocks: [{ kind: "text", text: "never mind" }] },
+    ];
+    renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: later });
+    expect(screen.getByRole("button", { name: "Yes, regenerate it" })).toBeDisabled();
   });
 
   it.each([
@@ -486,10 +614,11 @@ describe("ChatPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Yes, regenerate it" }));
     // The default mock fails the turn, so Retry is on offer.
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
-    expect(vi.mocked(api.streamChat).mock.calls.map((call) => call[1])).toEqual([
-      "a cube",
-      "Yes, regenerate it",
-      "Yes, regenerate it",
+    const answered = [{ question: "Regenerate it?", answer: "Yes, regenerate it" }];
+    expect(vi.mocked(api.streamChat).mock.calls.map((call) => [call[1], call[7]])).toEqual([
+      ["a cube", undefined],
+      ["", answered],
+      ["", answered],
     ]);
   });
 

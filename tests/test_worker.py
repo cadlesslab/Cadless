@@ -2709,6 +2709,33 @@ def test_a_rebuild_confirms_the_order_its_stored_motion_holds_without_a_search(t
     assert confirmed.result.assembly.order == json.loads(stored)["order"]
 
 
+_PEG_UNDER_A_GATE = (
+    "from build123d import *\n"
+    "base = Box(40, 40, 10)\n"
+    "gate = Pos(0, 0, 30) * Box(10, 10, 10)\n"
+    "peg = Pos(0, 0, 10) * Box(10, 10, 10)\n"
+    "result = Compound(children=[base, gate, peg])\n"
+)
+
+
+def test_run_code_rules_a_part_at_the_pose_declared_for_its_step():
+    from cadless.assembly_check import CheckRequest
+
+    going_up = [[], [0, 0, 1], [0, 0, 1]]
+    as_built = run_code(_PEG_UNDER_A_GATE, check=CheckRequest(order=[0, 1, 2], releases=going_up))
+    assert as_built.assembly.declared["outcome"] == "blocked"
+
+    aside = [1, 1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    posed = run_code(
+        _PEG_UNDER_A_GATE,
+        check=CheckRequest(order=[0, 1, 2], releases=going_up, poses=[[], [], [aside]]),
+    )
+    assert posed.ok
+    assert posed.assembly.declared == {"binds": True, "outcome": "confirmed", "posed": True}
+    assert posed.assembly.order == [0, 1, 2]
+    assert len(posed.assembly.placed_boxes) == 3
+
+
 def test_run_code_says_where_a_declared_order_stops():
     from cadless.assembly_check import CheckRequest
 
@@ -2757,6 +2784,7 @@ def test_a_request_reaches_the_child_as_a_file_named_last(monkeypatch):
         "order": [1, 0],
         "releases": [[], [0.0, 0.0, 1.0]],
         "binds": True,
+        "poses": None,
         "time_budget": None,
         "probe_budget": None,
     }
@@ -2834,6 +2862,103 @@ def test_an_order_that_binds_is_not_established_by_a_result_that_says_nothing_of
     ]
     spec = AssemblySpec(volume=BuildVolume(210.0, 200.0, 195.0), clearance_mm=0.2)
     assert not evaluate_assembly(res.assembly, spec).ok
+
+
+_HALF_TURN = [-1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _blocked_as_built(**more):
+    declared = {
+        "binds": True,
+        "outcome": "blocked",
+        "part": 1,
+        "heading": [1.0, 0.0, 0.0],
+        "blockers": [0],
+        **more,
+    }
+    return {
+        **_NO_RECORD,
+        "assembly": {**_NO_RECORD["assembly"], "order": None, "declared": declared},
+    }
+
+
+def test_a_part_blocked_as_built_is_not_the_answer_for_a_step_with_a_pose(monkeypatch):
+    # A worker of a release that takes no poses rules the step with every part
+    # as built, and says blocked of a part the declared pose may free.
+    from cadless.assembly_check import CheckRequest, evaluate_assembly
+    from cadless.printer_profile import AssemblySpec, BuildVolume
+
+    _forged(monkeypatch, _blocked_as_built())
+    check = CheckRequest(order=[0, 1], poses=[[], [[0, *_HALF_TURN]]])
+
+    res = run_code("result = 1\n", check=check)
+
+    assert res.assembly.declared is None
+    assert res.assembly.unchecked == [
+        "assembly order: the declared order was not checked at the pose declared for part 2: "
+        "the worker that ran the build takes no poses"
+    ]
+    spec = AssemblySpec(volume=BuildVolume(210.0, 200.0, 195.0), clearance_mm=0.2)
+    report = evaluate_assembly(res.assembly, spec)
+    assert report.failures == [] and len(report.unchecked) == 1
+
+
+def _confirmed(**more):
+    declared = {"binds": True, "outcome": "confirmed", **more}
+    return {**_NO_RECORD, "assembly": {**_NO_RECORD["assembly"], "declared": declared}}
+
+
+def test_an_order_confirmed_as_built_is_not_the_answer_where_poses_were_sent(monkeypatch):
+    # A worker of a release that takes no poses confirms the order with every
+    # part as built, which says nothing of a step blocked at its declared pose.
+    from cadless.assembly_check import CheckRequest, evaluate_assembly
+    from cadless.printer_profile import AssemblySpec, BuildVolume
+
+    _forged(monkeypatch, _confirmed())
+    check = CheckRequest(order=[1, 0], poses=[[[1, *_HALF_TURN]], []])
+
+    res = run_code("result = 1\n", check=check)
+
+    assert res.assembly.order is None
+    assert res.assembly.declared is None
+    assert res.assembly.unchecked == [
+        "assembly order: the declared order was not checked at the poses declared for it: "
+        "the worker that ran the build takes no poses"
+    ]
+    spec = AssemblySpec(volume=BuildVolume(210.0, 200.0, 195.0), clearance_mm=0.2)
+    assert not evaluate_assembly(res.assembly, spec).ok
+
+
+def test_an_order_confirmed_at_its_poses_or_sent_with_none_stands(monkeypatch):
+    from cadless.assembly_check import CheckRequest
+
+    _forged(monkeypatch, _confirmed(posed=True))
+    posed = run_code(
+        "result = 1\n", check=CheckRequest(order=[1, 0], poses=[[[1, *_HALF_TURN]], []])
+    )
+    assert posed.assembly.order == [1, 0]
+
+    for none in (None, [[], []]):
+        _forged(monkeypatch, _confirmed())
+        plain = run_code("result = 1\n", check=CheckRequest(order=[1, 0], poses=none))
+        assert plain.assembly.order == [1, 0]
+
+
+def test_a_part_blocked_at_its_pose_or_at_a_step_with_none_stands(monkeypatch):
+    from cadless.assembly_check import CheckRequest
+
+    _forged(monkeypatch, _blocked_as_built(posed=True))
+    posed = run_code(
+        "result = 1\n", check=CheckRequest(order=[0, 1], poses=[[], [[0, *_HALF_TURN]]])
+    )
+    assert posed.assembly.declared["outcome"] == "blocked"
+
+    # Blocked at a step that declares no pose: ruled as built, as it was asked.
+    _forged(monkeypatch, _blocked_as_built())
+    elsewhere = run_code(
+        "result = 1\n", check=CheckRequest(order=[1, 0], poses=[[[1, *_HALF_TURN]], []])
+    )
+    assert elsewhere.assembly.declared["outcome"] == "blocked"
 
 
 def test_a_search_that_trapped_parts_is_not_the_answer_to_an_order_that_binds(monkeypatch):

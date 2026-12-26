@@ -663,6 +663,38 @@ describe("chat SSE client", () => {
     });
   });
 
+  it("sends a clarification form's answers, and none on a turn without a form", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(
+      sseResponse(['data: {"event":"turn_end","stop_reason":"end_turn"}\n\n']),
+    );
+    vi.stubGlobal("fetch", fetchFn);
+    const answers = [
+      { question: "Metric or imperial?", answer: "mm" },
+      { question: "Through-hole or blind?", answer: "blind" },
+    ];
+
+    await api.streamChat(7, "stainless", () => {}, undefined, false, [], true, answers);
+
+    // A form says both toggles as a typed turn does, off as much as on: the
+    // toggles on screen are the user's, and one switched off is sent as off.
+    expect(JSON.parse(fetchFn.mock.calls[0][1].body)).toEqual({
+      message: "stainless",
+      images: [],
+      forge: false,
+      assembly: true,
+      answers,
+    });
+
+    fetchFn.mockResolvedValue(
+      sseResponse(['data: {"event":"turn_end","stop_reason":"end_turn"}\n\n']),
+    );
+    await api.streamChat(7, "a cube", () => {});
+    const typed = JSON.parse(fetchFn.mock.calls[1][1].body);
+    expect(typed).not.toHaveProperty("answers");
+    // A typed turn says both, off as much as on.
+    expect(typed).toMatchObject({ forge: false, assembly: false });
+  });
+
   it("sends assembly:true when the turn opts into assembly output", async () => {
     const fetchFn = vi.fn().mockResolvedValue(
       sseResponse(['data: {"event":"turn_end","stop_reason":"end_turn"}\n\n']),

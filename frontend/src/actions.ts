@@ -202,6 +202,8 @@ export function chat(
   forge = false,
   images: api.ImageAttachment[] = [],
   assembly = false,
+  answers: api.ClarificationAnswer[] = [],
+  shown: string = message,
 ): void {
   const pid = store.get().activeProjectId;
   if (pid == null || store.get().generating) return;
@@ -209,7 +211,9 @@ export function chat(
   store.set({
     generating: true,
     chatEvents: [],
-    chatPending: message,
+    // What the turn's own bubble reads until the transcript reloads: for a
+    // clarification form, its answers as the server will file them.
+    chatPending: shown,
     abortChat: () => controller.abort(),
     chatProjectId: pid,
   });
@@ -231,16 +235,13 @@ export function chat(
     if (!errored) store.set({ chatEvents: [] });
   };
 
-  void api
-    .streamChat(
-      pid,
-      message,
-      (e) => store.set({ chatEvents: [...store.get().chatEvents, e] }),
-      controller.signal,
-      forge,
-      images,
-      assembly,
-    )
+  const onEvent = (e: api.ChatEvent) => store.set({ chatEvents: [...store.get().chatEvents, e] });
+  // A turn with no form goes out as it always did, with no argument for one.
+  const turn =
+    answers.length > 0
+      ? api.streamChat(pid, message, onEvent, controller.signal, forge, images, assembly, answers)
+      : api.streamChat(pid, message, onEvent, controller.signal, forge, images, assembly);
+  void turn
     .catch((e: unknown) => {
       const detail = e instanceof Error ? e.message : "chat failed";
       const status = e instanceof api.ApiError ? e.status : undefined;

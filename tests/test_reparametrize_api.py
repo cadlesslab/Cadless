@@ -220,6 +220,18 @@ def test_an_edit_that_makes_two_parts_overlap_is_kept_with_its_findings(client, 
 
 
 @pytest.mark.build123d
+def test_an_edit_that_leaves_parts_apart_is_kept_with_a_note_and_no_finding(client, store):
+    _pid, vid = _seed(store, code=TWO_BOXES, params={"gap": 5})
+
+    r = client.post(f"/versions/{vid}/reparametrize", json={"params": {"gap": 10}})
+
+    assert r.status_code == 200, r.text
+    found = r.json()["assembly_findings"]
+    assert found["failures"] == [] and found["unchecked"] == []
+    assert any("left and right touch no other part" in line for line in found["notes"])
+
+
+@pytest.mark.build123d
 def test_an_edit_that_breaks_an_assembly_is_refused_with_its_findings(client, store, monkeypatch):
     from cadless.config import settings
 

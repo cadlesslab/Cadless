@@ -2039,7 +2039,7 @@ def test_a_long_message_costs_little_memory_to_read(text):
 _RC_CAR = "Make an RC car, 400 mm long, with four wheels on two axles, to print in parts."
 
 
-def _held_to(loop, user_text, call, *, start_size_mm=None, said_before=None):
+def _held_to(loop, user_text, call, *, start_size_mm=None, said_before=None, **more):
     """What a turn's one build was held to, given the user's words and the call's size.
 
     ``said_before`` is what the chat route reads from the user's earlier messages.
@@ -2053,10 +2053,21 @@ def _held_to(loop, user_text, call, *, start_size_mm=None, said_before=None):
     context.stated_mm = said_before
     agent = Agent(provider=provider, model="fake-model")
     if loop == "run_turn":
-        agent.run_turn(user_text=user_text, context=context)
+        agent.run_turn(user_text=user_text, context=context, **more)
     else:
-        list(agent.stream_turn(user_text=user_text, context=context))
+        list(agent.stream_turn(user_text=user_text, context=context, **more))
     return [spec.requested_mm for spec in pipeline.assemblies]
+
+
+@pytest.mark.parametrize("loop", ["run_turn", "stream_turn"])
+def test_a_message_s_lengths_are_read_from_the_user_s_own_words_where_given(loop):
+    # The route files a form's answers numbered; the numbering is the route's,
+    # and a thickness the orchestrator chose is not held for sitting beside a 2.
+    call = ("generate_model", {"spec": "a plate", "requested_mm": [60, 40, 2.5]})
+    filed = "1. PETG\n2. 60 x 40 mm\n3. Decide for me"
+    assert _held_to(loop, filed, call) == [(60.0, 40.0, 2.0)]  # the 2 of "2."
+    heard = "PETG\n60 x 40 mm\nDecide for me"
+    assert _held_to(loop, filed, call, heard_text=heard) == [(60.0, 40.0)]
 
 
 @pytest.mark.parametrize("loop", ["run_turn", "stream_turn"])

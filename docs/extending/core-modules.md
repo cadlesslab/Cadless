@@ -122,7 +122,7 @@ measurement:
 
 ```python
 CheckRequest(order=[0, 1, 2], releases=[[], [0, 0, 1], [1, 0, 0]],
-             binds=True, time_budget=None, probe_budget=None)
+             binds=True, time_budget=None, probe_budget=None, poses=None)
 ```
 
 `order` is the order the parts go together in and `releases` the heading each
@@ -135,7 +135,39 @@ check tries its own headings for — except the part that goes on first, which
 is ruled along none. With an order the measurement rules the parts
 in it and searches for none, unless `binds=False` and the order does not hold;
 `assembly.declared` says how it came out, and an order that binds and does not
-hold fails the check at the first part that cannot go on. It is the
+hold fails the check at the first part that cannot go on. `poses` is for an
+order no single pose holds — a crank turned between two of its pistons: in a
+part's slot, an entry for each part that stands elsewhere than it was built
+while that part goes on, the part's ordinal and then twelve numbers, the three
+rows of a turn and a move in millimetres that take it from where it was built
+to where it stands (`[]` for a step with every part as built). The part is then
+ruled against the parts placed before it as they stand at that pose, and a part
+blocked there is reported with the heading and the parts it met, its record
+saying `posed`; the pairs are still measured where the parts were built, and a
+search, where one runs, is of the parts as built. A turn is taken where its
+rows are a turn's to within a millionth, as one kept in single precision or
+written to seven decimals is, and is made exact before it is used; a scale, a
+shear or a mirror is refused, and so are a move of more than 1,000,000 mm along
+an axis, more than 10,000 entries between the slots, and an entry in a part's
+own slot for that part, which is ruled where it was built. A pose the kernel
+cannot stand the parts at leaves the order not established. An order
+confirmed with a pose at any step says `posed` in its record too. A worker of a
+release that takes no poses rules every step as built and says no `posed`:
+where poses were sent and it calls a part blocked at a step that has one, or
+the order confirmed, the order is read as not established.
+
+What comes back says where the parts stand as well as how big they are:
+`assembly.part_bboxes` holds each part's size — the three sides of the box
+around it where the build placed it, in millimetres — and
+`assembly.placed_boxes` that box itself, `[x0, y0, z0, x1, y1, z1]` in the
+frame the part files are written in (`[]` for a part with no finite box). No
+check reads the placed boxes.
+
+A caller that rules the measurements itself can give a pair of parts a
+clearance of its own: `evaluate_assembly(measurements, spec, clearances=[[0, 1,
+0.5]])` reads that pair as mating within the tolerance 0.5 mm gives, and every
+other pair within the spec's. An entry that cannot be read is reported as a gap
+that could not be established, never passed over. It is the
 worked example of an input on this path: one reader
 (`read_check_request`) checks it in `run_code`, and again in the child before
 the script runs; it reaches the child as a file named in an argument of its own

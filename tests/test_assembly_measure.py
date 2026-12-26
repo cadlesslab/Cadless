@@ -4,6 +4,7 @@ The policy that reads these numbers is tested in ``tests/test_assembly_check.py`
 against synthetic values; here the numbers themselves come from real solids.
 """
 
+import dataclasses
 import json
 import math
 import subprocess
@@ -41,7 +42,7 @@ from build123d import (
     scale,
 )
 
-from cadless.assembly_check import evaluate_assembly, read_check_request
+from cadless.assembly_check import AssemblyMeasurements, evaluate_assembly, read_check_request
 from cadless.assembly_measure import _BLOCKED as BLOCKED
 from cadless.assembly_measure import _FREE as FREE
 from cadless.assembly_measure import _UNDECIDED as UNDECIDED
@@ -2206,8 +2207,10 @@ def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search):
     assert m.order is None
     assert m.trapped == []
     assert m.unchecked == [
-        "assembly order: the check ran out of budget before it could confirm the declared order"
+        "assembly order: the check ran out of budget before it could confirm the declared order "
+        "(2 of 2 probes and 0.0 of 10.0 s spent)"
     ]
+    assert m.search["ending"] == "out_of_budget"
 
 
 def test_a_declared_order_is_not_reached_when_the_pairs_were_not_all_measured(no_search):
@@ -2746,3 +2749,223 @@ def test_a_walk_measures_the_gap_afresh_once_it_has_moved():
 #: what a line says, where the 10 s default ran out under the suite's four shards
 #: and the line said the clock ended it instead.
 _UNHURRIED_SECS = 600.0
+
+
+# --- how the order search ended ---------------------------------------------
+
+
+def test_the_time_allowed_is_the_figure_that_was_set_whatever_the_clock_reads(monkeypatch):
+    # Worked back out of two clock readings, sixty seconds came to
+    # 59.99999999999994 from a start at this reading.
+    import cadless.assembly_measure as measure
+
+    start = 489.65510899028465
+    assert (start + 60.0) - start != 60.0
+    monkeypatch.setattr(measure.time, "monotonic", lambda: start)
+
+    found = measure_assembly(_mated_pair(), probe_budget=500, time_budget=60.0)
+
+    assert found.search["allowed"] == {"probes": 500, "seconds": 60.0}
+    budget = measure._Budget(7, 60.0)
+    assert budget.with_probes(3).figures()["allowed"] == {"probes": 3, "seconds": 60.0}
+    assert budget.said() == "0 of 7 probes and 0.0 of 60.0 s spent"
+
+
+def test_a_search_that_ruled_says_so_with_what_it_spent():
+    found = measure_assembly(_mated_pair(), probe_budget=500, time_budget=60.0).search
+    assert found["ending"] == "ruled"
+    assert found["allowed"] == {"probes": 500, "seconds": 60.0}
+    assert 0 < found["spent"]["probes"] <= 500
+    assert 0.0 <= found["spent"]["seconds"] < 60.0
+    assert measure_assembly(_caged()).search["ending"] == "ruled"
+
+
+def test_a_search_out_of_budget_says_what_it_spent_of_what_it_was_allowed():
+    # Probes for the one pair, and none for the sweep its first heading needs.
+    m = measure_assembly(_touching_pair(), probe_budget=2, time_budget=60.0)
+    assert m.order is None
+    assert m.search["ending"] == "out_of_budget"
+    assert m.search["spent"]["probes"] == m.search["allowed"]["probes"] == 2
+    (line,) = [reason for reason in m.unchecked if reason.startswith("assembly order:")]
+    assert line.startswith("assembly order: the search ran out of budget before it could rule (")
+    assert "2 of 2 probes and 0.0 of 60.0 s spent" in line
+
+
+def test_a_measurement_out_of_budget_at_the_pairs_ends_the_order_as_out_of_budget():
+    m = measure_assembly(_caged(), probe_budget=1)
+    assert m.search["ending"] == "out_of_budget"
+    assert m.search["allowed"]["probes"] == 1
+    assert evaluate_assembly(m, _WIDEST_CLEARANCE).search == m.search
+
+
+def test_a_build_of_too_many_parts_ends_the_order_as_an_error_of_its_own_kind():
+    row = [Pos(30 * index, 0, 0) * Box(10, 10, 10) for index in range(501)]
+    assert measure_assembly(row).search == {"ending": "error", "kind": "pairs_unmeasured"}
+
+
+def test_an_ending_survives_the_payload_it_is_sent_in():
+    m = measure_assembly(_touching_pair(), probe_budget=2)
+    sent = json.loads(json.dumps(dataclasses.asdict(m)))
+    assert AssemblyMeasurements.from_payload(sent).search == m.search
+
+
+# --- the pose each step is built at -------------------------------------------
+
+
+def _peg_under_a_gate():
+    """A base, a gate held over it, and a peg standing on the base under the gate."""
+    return [Box(40, 40, 10), Pos(0, 0, 30) * Box(10, 10, 10), Pos(0, 0, 10) * Box(10, 10, 10)]
+
+
+_GATE_ASIDE = [1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+_GOING_UP = [[], [0, 0, 1], [0, 0, 1]]
+
+
+def test_a_part_is_confirmed_at_the_pose_declared_for_its_step(no_search):
+    # With the gate where it was built the peg cannot come down onto the base.
+    as_built = measure_assembly(_peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP)
+    assert as_built.declared["outcome"] == "blocked"
+    assert (as_built.declared["part"], as_built.declared["blockers"]) == (2, [1])
+    assert "posed" not in as_built.declared
+
+    # The peg goes on while the gate is swung aside, and the gate before it.
+    posed = measure_assembly(
+        _peg_under_a_gate(),
+        order=[0, 1, 2],
+        releases=_GOING_UP,
+        poses=[[], [], [[1, *_GATE_ASIDE]]],
+    )
+    # Said of a confirmed order too: a caller that sent poses has to tell an
+    # order confirmed at them from one a worker confirmed with the parts as built.
+    assert posed.declared == {"binds": True, "outcome": "confirmed", "posed": True}
+    assert posed.order == [0, 1, 2]
+    assert posed.releases[2] == [0.0, 0.0, 1.0]
+
+
+def test_a_binding_order_that_was_blocked_is_an_order_ruled(no_search):
+    # Blocked is a ruling: the check ran to its end and found the part in the way.
+    m = measure_assembly(_peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP)
+    assert m.declared["outcome"] == "blocked"
+    assert m.search["ending"] == "ruled"
+    assert "kind" not in m.search
+
+
+@pytest.mark.parametrize("centre", [(math.inf, 0.0, 0.0), (math.nan, 0.0, 0.0)])
+def test_a_part_whose_box_is_not_finite_has_no_placed_box(centre):
+    # A corner that is not a number is one no payload can carry.
+    m = measure_assembly([_Awkward(), _Awkward(centre=centre)])
+    assert m.placed_boxes == [[-5.0, -5.0, -5.0, 5.0, 5.0, 5.0], []]
+
+
+def _gate_lifted(by):
+    return [[], [], [[1, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, by]]]
+
+
+def test_a_part_in_the_way_is_not_cleared_by_moving_it_past_what_the_kernel_can_rule(no_search):
+    # Lifted straight up the gate is still over the peg, however far. Past
+    # 1e15 mm the kernel called the peg free; such a move is no build's.
+    near = measure_assembly(
+        _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=_gate_lifted(1e5)
+    )
+    assert near.declared["outcome"] == "blocked"
+    for far in (1e18, 1e100, 1e200, 1e308):
+        m = measure_assembly(
+            _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=_gate_lifted(far)
+        )
+        assert m.declared == {"binds": True, "outcome": "mismatch"}, far
+        assert m.order is None
+        assert any("farther than" in reason for reason in m.unchecked)
+
+
+def test_a_pose_the_kernel_cannot_build_leaves_the_order_not_established(no_search):
+    # A part the kernel fails to stand where the pose puts it: said as an order
+    # that could not be ruled, where it raised and the whole build was lost.
+    parts = _peg_under_a_gate()
+    gate = parts[1]
+    placed = gate.moved
+
+    def moved(location):
+        if abs(location.position.X - 30.0) < 1e-9:
+            raise RuntimeError("Standard_ConstructionError")
+        return placed(location)
+
+    gate.moved = moved
+
+    m = measure_assembly(
+        parts, order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *_GATE_ASIDE]]]
+    )
+
+    assert m.declared == {"binds": True, "outcome": "unreached"}
+    assert m.order is None
+    (why,) = [reason for reason in m.unchecked if reason.startswith("assembly order:")]
+    assert "could not be ruled at the pose declared for part 3" in why
+    assert m.search["ending"] == "error"
+
+
+def test_a_part_blocked_at_its_declared_pose_names_the_part_the_heading_and_what_it_met(
+    no_search,
+):
+    # Built with the gate aside, and the peg's step declared with the gate over it.
+    base, gate, peg = _peg_under_a_gate()
+    parts = [base, Pos(30, 0, 0) * gate, peg]
+    assert (
+        measure_assembly(parts, order=[0, 1, 2], releases=_GOING_UP).declared["outcome"]
+        == "confirmed"
+    )
+
+    back = [1.0, 0.0, 0.0, -30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    m = measure_assembly(parts, order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *back]]])
+    assert m.declared == {
+        "binds": True,
+        "outcome": "blocked",
+        "part": 2,
+        "heading": [0.0, 0.0, 1.0],
+        "blockers": [1],
+        "posed": True,
+    }
+    assert m.order is None
+    report = evaluate_assembly(m, _SPEC, names=["base", "gate", "peg"])
+    assert any(
+        "fails at peg, at the pose declared for it: along its declared heading (0, 0, 1) it "
+        "passes through gate" in failure
+        for failure in report.failures
+    )
+
+
+def test_a_pose_turns_a_part_as_well_as_moving_it(no_search):
+    # The gate turned a quarter about the base's edge stands beside the peg's path.
+    turned = [0.0, 0.0, 1.0, -50.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 30.0]
+    m = measure_assembly(
+        _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *turned]]]
+    )
+    assert m.declared["outcome"] == "confirmed"
+
+
+def test_poses_that_do_not_describe_the_build_are_a_mismatch(no_search):
+    m = measure_assembly(_mated_pair(), order=[0, 1], poses=[[], [], []])
+    assert m.declared == {"binds": True, "outcome": "mismatch"}
+    assert any("poses are given for 3 parts where there are 2" in line for line in m.unchecked)
+
+
+def test_the_pairs_are_measured_where_the_parts_were_built_whatever_pose_a_step_has():
+    plain = measure_assembly(_peg_under_a_gate())
+    posed = measure_assembly(
+        _peg_under_a_gate(),
+        order=[0, 1, 2],
+        releases=_GOING_UP,
+        poses=[[], [], [[1, *_GATE_ASIDE]]],
+    )
+    assert posed.gaps == plain.gaps and posed.overlaps == plain.overlaps
+
+
+# --- where each part stands ---------------------------------------------------
+
+
+def test_the_measurement_says_where_each_part_stands_as_well_as_its_size():
+    m = measure_assembly(_mated_pair())
+    assert m.part_bboxes == [[20.0, 20.0, 10.0], [20.0, 20.0, 10.0]]
+    first, second = m.placed_boxes
+    assert first == pytest.approx([-10, -10, -5, 10, 10, 5], abs=1e-6)
+    assert second == pytest.approx([10 + CLEARANCE, -10, -5, 30 + CLEARANCE, 10, 5], abs=1e-6)
+    sent = json.loads(json.dumps(dataclasses.asdict(m)))
+    assert AssemblyMeasurements.from_payload(sent).placed_boxes == m.placed_boxes

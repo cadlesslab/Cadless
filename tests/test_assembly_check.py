@@ -6,17 +6,26 @@ live OCCT. The geometry that produces those numbers is tested in
 ``tests/test_assembly_measure.py``.
 """
 
+import dataclasses
 import json
 import math
 
+import numpy as np
 import pytest
 
 from cadless.assembly_check import (
+    CONTACT_CHECK,
+    MATING_TOLERANCE_MOST_MM,
+    ORDER_ENDINGS,
+    ORDER_ERROR_KINDS,
     PARTS_CHECKS,
+    POSE_MOVE_MOST_MM,
+    POSED_ENTRIES_MOST,
     AssemblyMeasurements,
     AssemblyReport,
     CheckRequest,
     declared_headings,
+    declared_poses,
     evaluate_assembly,
     evaluate_lone_part,
     evaluate_requested_size,
@@ -1224,10 +1233,99 @@ def test_the_parts_checks_do_not_hold_a_part_to_the_bed():
     assert report.ok
 
 
-def test_the_parts_checks_let_parts_stand_apart():
-    """An exploded view, or a set of separate objects, is not a failed joint."""
-    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC, checks=PARTS_CHECKS)
+def test_the_parts_checks_note_a_part_that_touches_no_other_and_do_not_fail_it():
+    # A top left 50 mm clear of its legs: worth saying, whatever the printer, and
+    # no fault in a build nobody asked to join -- parts may be meant to stand apart.
+    names = ["leg_a", "leg_b", "top"]
+    m = _m(
+        part_bboxes=[[40.0, 40.0, 430.0]] * 2 + [[400.0, 400.0, 20.0]],
+        gaps=[[0, 1, 0.0], [0, 2, 50.0], [1, 2, 50.0]],
+        order=[0, 1, 2],
+    )
+    report = evaluate_assembly(m, SPEC, checks=PARTS_CHECKS, names=names)
     assert report.ok
+    assert report.repair_signal() is None
+    assert report.failures == [] and report.unchecked == []
+    (why,) = report.notes
+    assert why.startswith("top touches no other part: it comes no closer than 1 mm to any")
+    assert "no fault" in why
+    assert "leg_a" not in why and "leg_b" not in why
+
+
+def test_the_parts_checks_are_overlap_alone():
+    assert PARTS_CHECKS == frozenset({"overlap"})
+
+
+def test_the_parts_checks_note_every_part_that_stands_apart_in_one_sentence():
+    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC, checks=PARTS_CHECKS)
+    (why,) = report.notes
+    assert why.startswith("part 1 and part 2 touch no other part: each comes no closer than 1 mm")
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.2, 1.0])
+def test_the_parts_checks_report_nothing_of_parts_that_meet(gap):
+    # Touching, or as near as a joint that moves is left: the same for every
+    # printer, so not the clearance one printer's profile happens to hold.
+    wide = AssemblySpec(volume=SPEC.volume, clearance_mm=2.0)
+    assert evaluate_assembly(_m(gaps=[[0, 1, gap]]), wide, checks=PARTS_CHECKS).notes == []
+    assert evaluate_assembly(_m(gaps=[[0, 1, gap]]), SPEC, checks=PARTS_CHECKS).notes == []
+    named = frozenset({CONTACT_CHECK})
+    assert evaluate_assembly(_m(gaps=[[0, 1, gap]]), wide, checks=named).ok
+
+
+def test_the_parts_checks_hold_touching_to_the_same_distance_for_every_printer():
+    # Within a wide clearance's mating tolerance, and still apart.
+    wide = AssemblySpec(volume=SPEC.volume, clearance_mm=2.0)
+    report = evaluate_assembly(_m(gaps=[[0, 1, 3.0]]), wide, checks=PARTS_CHECKS)
+    assert len(report.notes) == 1
+    named = evaluate_assembly(_m(gaps=[[0, 1, 3.0]]), wide, checks=frozenset({CONTACT_CHECK}))
+    assert len(named.failures) == 1
+
+
+@pytest.mark.parametrize("gaps", [[], [[0, 1, math.nan]], [["x"]]])
+def test_a_part_is_not_said_to_touch_nothing_over_a_distance_nobody_measured(gaps):
+    m = _m(
+        part_bboxes=[[10.0, 10.0, 10.0]] * 3,
+        gaps=[[0, 2, 0.0], *gaps],
+        order=[0, 1, 2],
+    )
+    # Part 2's distance to part 1 was never measured, so nothing calls it apart;
+    # and a build nobody asked to join is not refused over a joint's measurement.
+    for checks in (PARTS_CHECKS, frozenset({CONTACT_CHECK})):
+        report = evaluate_assembly(m, SPEC, checks=checks)
+        assert report.failures == []
+        assert report.unchecked == []
+        assert report.notes == []
+
+
+def test_a_captive_part_that_touches_nothing_is_not_said_to_float():
+    # A ball in a cage: clear of the cage all round, and neither comes off the
+    # other. A third part standing off from both is still named.
+    caged = _m(
+        part_bboxes=[[30.0, 30.0, 30.0], [10.0, 10.0, 10.0], [5.0, 5.0, 5.0]],
+        gaps=[[0, 1, 2.0], [0, 2, 40.0], [1, 2, 52.0]],
+        order=None,
+        trapped=[0, 1],
+    )
+    report = evaluate_assembly(caged, SPEC, checks=PARTS_CHECKS, names=["cage", "ball", "cap"])
+    (why,) = report.notes
+    assert why.startswith("cap touches no other part")
+
+
+def test_a_turn_that_asked_says_a_loose_part_once_in_the_mating_check_s_words():
+    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC)
+    assert report.notes == []
+    assert [f for f in report.failures if "touch" in f] == []
+    assert sum("mates with nothing" in f for f in report.failures) == 1
+
+
+def test_the_contact_check_is_one_a_caller_may_name():
+    report = evaluate_assembly(_m(gaps=[[0, 1, 30.0]]), SPEC, checks=frozenset({CONTACT_CHECK}))
+    assert report.unchecked == []
+    assert report.notes == []
+    (why,) = report.failures
+    assert "must meet it" in why
+    assert not report.ok
 
 
 def test_the_parts_checks_still_describe_the_joints():
@@ -1815,3 +1913,378 @@ def test_a_long_narrow_part_is_cut_as_the_room_needs():
 
     (failure,) = report.failures
     assert "cut it into 2 along its width," in failure
+
+
+# --- how the order search ended --------------------------------------------
+
+
+def test_a_measurement_stopped_at_the_pairs_by_an_earlier_worker_says_how_the_order_ended():
+    # What a worker sent before it wrote the order's own line: the pairs ran out
+    # of budget, no order, nothing trapped, and no word on the order. Read as it
+    # came, the report said "no result and no reason was given".
+    stopped = AssemblyMeasurements.from_payload(
+        {
+            "part_bboxes": [[10.0, 10.0, 10.0]] * 3,
+            "overlaps": [],
+            "gaps": [[0, 1, 0.2]],
+            "order": None,
+            "trapped": [],
+            "unchecked": [
+                "overlap and gap between every pair: the measurement ran out of budget "
+                "after 1 of 3 pairs"
+            ],
+        }
+    )
+    report = evaluate_assembly(stopped, SPEC)
+    about_the_order = [line for line in report.unchecked if line.startswith("assembly order:")]
+    assert about_the_order == ["assembly order: not looked for, as not every pair was measured"]
+    assert report.search == {"ending": "out_of_budget"}
+
+
+@pytest.mark.parametrize(
+    ("measured", "ending"),
+    [
+        ({}, {"ending": "ruled"}),
+        ({"order": None, "trapped": [1]}, {"ending": "ruled"}),
+        (
+            {
+                "order": None,
+                "unchecked": ["assembly order: the search ran out of budget before it could rule"],
+            },
+            {"ending": "out_of_budget"},
+        ),
+        (
+            {"order": None, "unchecked": ["assembly order: a part has no measurable size"]},
+            {"ending": "error", "kind": "no_size"},
+        ),
+        (
+            {
+                "order": None,
+                "unchecked": [
+                    "assembly order: bridge and key A touch where the check cannot follow "
+                    "their surfaces exactly, so it could not prove they come apart; a small "
+                    "gap between them lets it rule"
+                ],
+            },
+            {"ending": "error", "kind": "contact"},
+        ),
+        (
+            {"order": None, "unchecked": ["assembly order: something no release says"]},
+            {"ending": "error", "kind": "other"},
+        ),
+        ({"order": None}, {"ending": "error", "kind": "no_result"}),
+        ({"order": [0, 0]}, {"ending": "error", "kind": "unreadable"}),
+    ],
+)
+def test_every_ending_of_the_order_search_is_one_of_a_closed_set(measured, ending):
+    report = evaluate_assembly(_m(**measured), SPEC)
+    assert report.search == ending
+    assert report.search["ending"] in ORDER_ENDINGS
+    assert report.search.get("kind", "no_size") in ORDER_ERROR_KINDS
+    # and an ending that is no ruling is always said in a line of the order's own
+    said = any(line.startswith("assembly order:") for line in report.unchecked)
+    assert said == (ending["ending"] != "ruled")
+
+
+def test_the_figures_a_search_spent_are_handed_on_with_its_ending():
+    figures = {
+        "ending": "out_of_budget",
+        "spent": {"probes": 20000, "seconds": 3.5},
+        "allowed": {"probes": 20000, "seconds": 10.0},
+    }
+    why = "assembly order: the search ran out of budget before it could rule"
+    measured = AssemblyMeasurements.from_payload(
+        {**dataclasses.asdict(_m(order=None, unchecked=[why])), "search": figures}
+    )
+    assert evaluate_assembly(measured, SPEC).search == figures
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        "ruled",
+        {"ending": "gave up"},
+        {"ending": "error", "kind": "tired"},
+        {"ending": "out_of_budget", "spent": {"probes": True}, "allowed": {}},
+        {"ending": "ruled"},  # beside no order and nothing trapped: not what the tables say
+    ],
+)
+def test_an_ending_a_payload_claims_is_believed_only_where_the_tables_agree(sent):
+    measured = AssemblyMeasurements.from_payload(
+        {**dataclasses.asdict(_m(order=None)), "search": sent}
+    )
+    report = evaluate_assembly(measured, SPEC)
+    assert report.search == {"ending": "error", "kind": "no_result"}
+    assert not report.ok
+
+
+def test_an_order_nobody_is_held_to_has_no_ending_to_report():
+    report = evaluate_assembly(_m(order=None), SPEC, checks=PARTS_CHECKS)
+    assert report.search is None
+
+
+# --- a clearance of a pair's own ---------------------------------------------
+
+_THREE = dict(part_bboxes=[[50.0, 50.0, 50.0]] * 3, order=[0, 1, 2])
+
+
+def test_a_pair_declared_with_its_own_clearance_is_ruled_against_that_figure():
+    # The step's 0.2 mm joins parts within 1 mm; the pair's own 0.5 mm, within 2.
+    m = _m(**_THREE, gaps=[[0, 1, 1.5], [1, 2, 1.5], [0, 2, 60.0]])
+    stepwide = evaluate_assembly(m, SPEC, names=["a", "b", "c"])
+    assert stepwide.joints == [[], [], []]
+    paired = evaluate_assembly(m, SPEC, names=["a", "b", "c"], clearances=[[0, 1, 0.5]])
+    # The pair declared is joined, and every other pair is still held to the step's.
+    assert paired.joints == [[1], [0], []]
+    assert paired.unchecked == []
+    (loose,) = [f for f in paired.failures if "mates with nothing" in f]
+    assert loose.startswith("c comes no closer than")
+
+
+def test_a_pair_s_own_clearance_can_be_tighter_than_the_step_s():
+    wide = AssemblySpec(volume=SPEC.volume, clearance_mm=2.0)
+    m = _m(gaps=[[0, 1, 3.0]])
+    assert evaluate_assembly(m, wide).ok
+    assert not evaluate_assembly(m, wide, clearances=[[1, 0, 0.2]]).ok
+
+
+@pytest.mark.parametrize(
+    ("clearances", "said"),
+    [
+        ("0-1", "rather than a list"),
+        ([[0, 1]], "unreadable entry"),
+        ([[0, 1, -0.5]], "not a clearance"),
+        ([[0, 1, math.nan]], "not a clearance"),
+        ([[0, 1, True]], "unreadable entry"),
+        ([[0, 5, 0.5]], "names a part that does not exist"),
+        ([[1, 1, 0.5]], "names one part twice"),
+        ([[0, 1, 0.5], [1, 0, 0.3]], "is given twice"),
+    ],
+)
+def test_a_clearance_that_cannot_be_read_is_said_and_never_passed_over(clearances, said):
+    report = evaluate_assembly(_m(), SPEC, clearances=clearances)
+    assert any(said in line and line.startswith("gap between") for line in report.unchecked)
+    assert not report.ok
+    # and it bears on mating alone: a build not held to mating is not refused over it
+    assert evaluate_assembly(_m(), SPEC, checks=PARTS_CHECKS, clearances=clearances).ok
+
+
+def test_the_mating_graph_takes_a_tolerance_of_a_pair_s_own():
+    gaps = [[0, 1, 1.5], [1, 2, 1.5]]
+    neighbours, problems = mating_graph(gaps, 3, 1.0, pair_tolerances={frozenset((1, 2)): 2.0})
+    assert neighbours == {0: set(), 1: {2}, 2: {1}}
+    assert problems == []
+
+
+# --- the pose each step is built at ------------------------------------------
+
+_ASIDE = [1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def test_a_request_carries_the_pose_each_part_goes_on_at():
+    request = read_check_request({"order": [0, 1, 2], "poses": [[], [], [[1, *_ASIDE]]]})
+    assert request.poses == [[], [], [[1, *_ASIDE]]]
+    assert read_check_request({"order": [0, 1], "poses": []}).poses is None
+    assert read_check_request({"order": [0, 1]}).poses is None
+
+
+@pytest.mark.parametrize(
+    ("poses", "said"),
+    [
+        ("aside", "rather than a list with a slot for each part"),
+        ([[], []], "poses are given for 2 parts where there are 3"),
+        ([[], [], [[1, 1.0]]], "slot 2"),
+        ([[], [], [[7, *_ASIDE]]], "slot 2"),
+        ([[], [], [[1.0, *_ASIDE]]], "slot 2"),
+        ([[], [], [[1, *_ASIDE], [1, *_ASIDE]]], "places part 1 twice"),
+        ([[], [], [[1, 2.0, *_ASIDE[1:]]]], "does more than turn and move"),
+        ([[], [], [[1, -1.0, *_ASIDE[1:]]]], "does more than turn and move"),
+        ([[], [], [[1, *_ASIDE[:3], math.inf, *_ASIDE[4:]]]], "slot 2"),
+        # Finite, and past what their products can be summed at.
+        ([[], [], [[1, *[1.3e154] * 12]]], "does more than turn and move"),
+        ([[], [], [[1, *[-1.7e308] * 12]]], "does more than turn and move"),
+        # A move no build is the size of: the kernel answers such a pose with
+        # an error or with a wrong ruling, so it is refused before the run.
+        (
+            [[], [[2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1e200]], []],
+            "slot 1 moves part 2 farther than 1000000 mm",
+        ),
+        (
+            [[], [], [[1, *_ASIDE[:3], -1000000.5, *_ASIDE[4:]]]],
+            "slot 2 moves part 1 farther than 1000000 mm",
+        ),
+        # The part going on is ruled where it was built: moved aside for its
+        # own step, a part that cannot go on would read as one that can.
+        ([[], [], [[1, *_ASIDE], [2, *_ASIDE]]], "slot 2 places part 2, the part that goes on"),
+    ],
+)
+def test_poses_that_cannot_be_used_are_refused_saying_which(poses, said):
+    with pytest.raises(ValueError, match=said):
+        read_check_request({"order": [0, 1, 2], "poses": poses})
+
+
+def _every_part_moved(count, slots):
+    """Poses for ``count`` parts whose first ``slots`` slots each move every other part."""
+    return [
+        [[part, *_ASIDE] for part in range(count) if part != slot] if slot < slots else []
+        for slot in range(count)
+    ]
+
+
+def test_poses_may_move_ten_thousand_parts_between_them_and_no_more():
+    # 101 others moved in each of 99 slots is 9,999 entries, and one more is the most.
+    order = list(range(102))
+    most = _every_part_moved(102, 99)
+    most[99] = [[0, *_ASIDE]]
+    assert sum(len(slot) for slot in most) == POSED_ENTRIES_MOST
+    assert read_check_request({"order": order, "poses": most}).poses == most
+    most[99].append([1, *_ASIDE])
+    with pytest.raises(ValueError, match="move more than 10000 parts between them"):
+        read_check_request({"order": order, "poses": most})
+
+
+@pytest.mark.parametrize("kind", ["of no such kind", None, 7])
+def test_an_error_ending_of_no_known_kind_is_read_as_no_record(kind):
+    # A kind is what a reader branches on: one nobody defined is no ending.
+    payload = {**dataclasses.asdict(_m()), "search": {"ending": "error", "kind": kind}}
+    assert AssemblyMeasurements.from_payload(payload).search is None
+    known = {**dataclasses.asdict(_m()), "search": {"ending": "error", "kind": "contact"}}
+    assert AssemblyMeasurements.from_payload(known).search == {"ending": "error", "kind": "contact"}
+
+
+def test_a_pair_s_own_tolerance_is_held_to_the_bound_every_tolerance_is():
+    # Past the bound a gap may be the distance between two boxes, which read
+    # against a wider tolerance would join parts that are not.
+    gaps = [[0, 1, MATING_TOLERANCE_MOST_MM + 1.0]]
+    wide = {frozenset((0, 1)): MATING_TOLERANCE_MOST_MM + 5.0}
+    neighbours, problems = mating_graph(gaps, 2, 1.0, pair_tolerances=wide)
+    assert problems == []
+    assert neighbours == {0: set(), 1: set()}
+    near = [[0, 1, MATING_TOLERANCE_MOST_MM]]
+    assert mating_graph(near, 2, 1.0, pair_tolerances=wide)[0] == {0: {1}, 1: {0}}
+
+
+def test_a_pose_may_move_a_part_as_far_as_the_bound_and_no_farther():
+    at_most = [1, *_ASIDE[:3], POSE_MOVE_MOST_MM, *_ASIDE[4:7], -POSE_MOVE_MOST_MM, *_ASIDE[8:]]
+    request = read_check_request({"order": [0, 1, 2], "poses": [[], [], [at_most]]})
+    assert request.poses[2] == [at_most]
+
+
+def _about_z(degrees, stored):
+    """A turn about z by ``degrees``, each number as ``stored`` keeps it, and no move."""
+    c, s = stored(math.cos(math.radians(degrees))), stored(math.sin(math.radians(degrees)))
+    return [c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [lambda value: float(np.float32(value)), lambda value: round(value, 7)],
+    ids=["float32", "seven decimals"],
+)
+def test_a_turn_kept_at_the_precision_files_keep_is_a_turn_and_is_made_exact(stored):
+    # A matrix read back from a file is a turn to seven figures, not to sixteen.
+    for degrees in range(7, 360, 7):
+        turn = _about_z(degrees, stored)
+        (_, _, slot) = declared_poses([[], [], [[1, *turn]]], 3)
+        ((part, numbers),) = slot
+        rows = [numbers[at : at + 3] for at in (0, 4, 8)]
+        for i, row in enumerate(rows):
+            for j, other in enumerate(rows):
+                dot = sum(a * b for a, b in zip(row, other, strict=True))
+                assert abs(dot - (i == j)) < 1e-12, (degrees, i, j)
+        assert numbers == pytest.approx(turn, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [1.00001, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.00001, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+    ],
+    ids=["a scale", "a shear", "a mirror"],
+)
+def test_what_is_a_hundredth_of_a_thousandth_from_a_turn_is_still_refused(turn):
+    with pytest.raises(ValueError, match="does more than turn and move"):
+        declared_poses([[], [], [[1, *turn]]], 3)
+
+
+def test_poses_are_given_for_no_order():
+    with pytest.raises(ValueError, match="poses are given for no order"):
+        read_check_request({"poses": [[], []]})
+
+
+def test_a_part_blocked_at_its_declared_pose_is_said_at_that_pose():
+    record = {**_BLOCKED_AT_KEY, "posed": True}
+    # Where the parts stand as built says nothing of a pose they were moved to,
+    # so an overlap measured as built is not what the part is said to be held by.
+    report = _declared(record, overlaps=[[0, 1, 40.0]])
+    (why,) = [f for f in report.failures if "declared assembly order" in f]
+    assert why == (
+        "the declared assembly order fails at key A, at the pose declared for it: along its "
+        "declared heading (0.5, 0, 0.866) it passes through bridge, which the order places "
+        "before it"
+    )
+    assert AssemblyMeasurements.from_payload({"declared": record}).declared == record
+    assert (
+        "posed"
+        not in AssemblyMeasurements.from_payload({"declared": {**record, "posed": "yes"}}).declared
+    )
+
+
+def test_a_confirmed_order_s_record_keeps_that_it_was_ruled_at_its_poses():
+    record = {"binds": True, "outcome": "confirmed", "posed": True}
+    assert AssemblyMeasurements.from_payload({"declared": record}).declared == record
+    for other in ({"posed": 1}, {}):
+        read = AssemblyMeasurements.from_payload({"declared": {**record, **other, "posed": 1}})
+        assert "posed" not in read.declared
+
+
+# --- where each part stands ---------------------------------------------------
+
+
+def test_the_placed_boxes_are_read_from_a_payload_and_judged_by_nothing():
+    boxes = [[0.0, 0.0, 0.0, 10.0, 10.0, 10.0], [10.2, 0.0, 0.0, 20.2, 10.0, 10.0]]
+    m = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": boxes})
+    assert m.placed_boxes == boxes
+    assert evaluate_assembly(m, SPEC).ok
+    odd = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": "none"})
+    assert odd.placed_boxes == []
+    assert evaluate_assembly(odd, SPEC).ok
+
+
+_BOX = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]
+
+
+@pytest.mark.parametrize(
+    "boxes",
+    [
+        [_BOX],
+        [_BOX, _BOX, _BOX],
+        [_BOX, [0.0, 0.0, 0.0]],
+        [_BOX, [*_BOX[:5], math.nan]],
+        [_BOX, [*_BOX[:5], "10"]],
+        [_BOX, [*_BOX[:5], True]],
+        [_BOX, {"min": [0, 0, 0]}],
+        [_BOX, [[0.0] * 6]],
+    ],
+    ids=["too few", "too many", "three numbers", "nan", "text", "a flag", "an object", "nested"],
+)
+def test_placed_boxes_that_are_not_a_box_per_part_are_read_as_none(boxes):
+    # Nothing judges them, so nothing else would stop a table of another shape
+    # reaching whoever draws from it.
+    m = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": boxes})
+    assert m.placed_boxes == []
+
+
+def test_a_part_with_no_placed_box_keeps_its_empty_slot():
+    boxes = [_BOX, []]
+    m = AssemblyMeasurements.from_payload({**dataclasses.asdict(_m()), "placed_boxes": boxes})
+    assert m.placed_boxes == boxes
+
+
+def test_a_request_s_poses_come_after_the_fields_a_caller_may_pass_by_place():
+    # CheckRequest is public and takes its fields by place: one put among them
+    # would hand a caller's time budget to it.
+    request = CheckRequest([0, 1], None, True, 4.0, 7)
+    assert (request.time_budget, request.probe_budget, request.poses) == (4.0, 7, None)

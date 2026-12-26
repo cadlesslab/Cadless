@@ -274,8 +274,8 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    `CADLESS_WORKER_URL` is configured; local development and tests use a
    resource-limited subprocess fallback. A caller may hand it what it asks of
    the assembly check (`CheckRequest` in `cadless/assembly_check.py`): an order
-   to confirm in place of the search, a heading per part, and budgets of its
-   own. It reaches the child on either path and is read before the script runs.
+   to confirm in place of the search, a heading per part, `poses` per step, and
+   budgets. It reaches the child on either path and is read before the script.
    A caller may also name the export kinds the run writes, which travel and are
    read the same way; a run that names none writes every kind.
 5. The worker executes build123d and writes the export kinds the run asked for
@@ -324,9 +324,9 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    assembly, whether a build of one part fits the bed at all and whether the
    whole build is the overall size the request gave. A turn that asked for an
    assembly is held to every check against its printer; any other build only to
-   whether two parts share volume — the bed, parts that touch nothing, and a
-   part that cannot come out being no fault in a model nobody asked to split,
-   which may be an exploded view or printed in place. That check on an assembly
+   whether two parts share volume — the bed, a printer's clearance, parts that
+   stand apart (noted, not ruled) and a part that cannot come out being no
+   fault in a model nobody asked to split or join. That check on an assembly
    turn is the one that can end a turn rather than only prolong it: a build
    whose parts overlap, do not fit the bed, do not mate, or admit no
    collision-free assembly order, or that is not the size the request gave, is

@@ -1749,9 +1749,18 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
     if check is None or check.order is None or not check.binds or not result.ok:
         return result
     measured = result.assembly
-    if measured is not None and measured.declared is not None and measured.declared["binds"]:
+    unposed = _ruled_without_its_pose(measured, check)
+    if (
+        measured is not None
+        and measured.declared is not None
+        and measured.declared["binds"]
+        and unposed is None
+    ):
         return result
     measured = measured or AssemblyMeasurements()
+    why = unposed or (
+        "the declared order was not checked: the worker that ran the build takes no request"
+    )
     unanswered = replace(
         measured,
         order=None,
@@ -1761,11 +1770,36 @@ def _held_to_its_order(result: ExecResult, check: CheckRequest | None) -> ExecRe
         declared=None,
         unchecked=[
             *measured.unchecked,
-            f"{_ORDER_UNCHECKED_PREFIX} the declared order was not checked: the worker that "
-            "ran the build takes no request",
+            f"{_ORDER_UNCHECKED_PREFIX} {why}",
         ],
     )
     return replace(result, assembly=unanswered)
+
+
+def _ruled_without_its_pose(
+    measured: AssemblyMeasurements | None, check: CheckRequest
+) -> str | None:
+    """Why a result does not answer for the poses ``check`` declared, or ``None`` where it does.
+
+    A worker of a release that takes no poses rules every step with the parts
+    as built. A part it finds in the way at a step with a pose says nothing of
+    that pose, and neither does an order it confirms: a step blocked where the
+    parts were to stand would pass. So where poses were sent, a part blocked at
+    a step that has one, and an order confirmed, stand only on a record saying
+    it was ruled at them.
+    """
+    declared = measured.declared if measured is not None else None
+    if declared is None or declared.get("posed") is True:
+        return None
+    poses = check.poses or []
+    outcome = declared.get("outcome")
+    if outcome == "confirmed" and any(poses):
+        at = "at the poses declared for it"
+    elif outcome == "blocked" and declared["part"] < len(poses) and poses[declared["part"]]:
+        at = f"at the pose declared for part {declared['part'] + 1}"
+    else:
+        return None
+    return f"the declared order was not checked {at}: the worker that ran the build takes no poses"
 
 
 #: The statuses a gateway in front of the worker answers with when the worker

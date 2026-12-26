@@ -54,7 +54,10 @@ DEFAULT_SIZE = 384
 #: place it, and a placement is a copy of a solid read, counted in the triangles
 #: drawn: so there it is the solids read that are held to this, and the parts to
 #: :data:`~cadless.assembly_tree.MAX_PARTS`, the most a step kept in solids
-#: places. A kit of many copies of a few solids is drawn whole.
+#: places. A kit of many copies of a few solids is drawn whole. And where the
+#: caller bounds what is read of the solids, the triangles drawn and the time,
+#: those bounds hold the cost this count stands for, so a kit of more distinct
+#: solids than this is drawn as well.
 MAX_COMPOSITE_PARTS = 64
 
 #: The most triangles one call draws from: the model's own, however many frames
@@ -148,10 +151,23 @@ def drawing_deadline(most_seconds: float | None) -> float | None:
     return None if most_seconds is None else time.thread_time() + most_seconds
 
 
+def hold_time(deadline: float | None, doing: str) -> None:
+    """Raise :class:`DrawingTooLarge` where this thread's CPU clock is past ``deadline``."""
+    if deadline is not None and time.thread_time() > deadline:
+        raise DrawingTooLarge(f"past its time {doing}")
+
+
 def load_meshes(
-    paths: Sequence[Path | str], *, most_bytes: int | None = None, most_drawn: int | None = None
+    paths: Sequence[Path | str],
+    *,
+    most_bytes: int | None = None,
+    most_drawn: int | None = None,
+    deadline: float | None = None,
 ) -> list[np.ndarray]:
     """The triangles of each of ``paths``, read as :func:`load_mesh` reads one.
+
+    ``deadline``, given, is a reading of :func:`drawing_deadline`, held before
+    each file is read.
 
     ``most_bytes``, given, is weighed before any is read: paths that list more
     than that between them raise :class:`MeshesTooLarge`. Each is then read to
@@ -169,6 +185,7 @@ def load_meshes(
             raise MeshesTooLarge(f"{len(paths)} meshes of {sum(listed)} bytes, past {most_bytes}")
     meshes: list[np.ndarray] = []
     for path, size in zip(paths, listed, strict=True):
+        hold_time(deadline, "reading the meshes")
         left = None if most_drawn is None else most_drawn - sum(len(mesh) for mesh in meshes)
         meshes.append(load_mesh(path, most_bytes=size, most_drawn=left))
     return meshes
@@ -180,6 +197,7 @@ def load_placed_meshes(
     *,
     most_bytes: int | None = None,
     most_drawn: int | None = None,
+    deadline: float | None = None,
 ) -> list[np.ndarray]:
     """The triangles of each part of a build kept in solids, placed as the build placed it.
 
@@ -190,16 +208,21 @@ def load_placed_meshes(
     the solids some part places. ``most_drawn``, given, is held over every
     placement, each a copy of its solid, before any copy is made: a few parts
     placing one large solid again and again would otherwise build far more than
-    any file holds. Past :data:`MAX_COMPOSITE_PARTS` distinct solids placed, or
-    :data:`~cadless.assembly_tree.MAX_PARTS` parts, it raises
-    :class:`DrawingTooLarge` before reading anything.
+    any file holds. Past :data:`~cadless.assembly_tree.MAX_PARTS` parts it
+    raises :class:`DrawingTooLarge` before reading anything, and so it does past
+    :data:`MAX_COMPOSITE_PARTS` distinct solids placed unless ``most_bytes``,
+    ``most_drawn`` and ``deadline`` are all given: one left out leaves a cost
+    of reading many solids open. ``deadline`` is a reading of
+    :func:`drawing_deadline`, held before each solid is read and while the
+    parts are placed, so reading and placing are on the clock the drawing is.
     """
     from cadless.mesh_files import placed as moved  # noqa: PLC0415 - as the glb reader
 
     if len(placed) > MAX_PARTS:
         raise DrawingTooLarge(f"too many parts to draw together: {len(placed)} > {MAX_PARTS}")
     used = sorted({solid for solid, _ in placed})
-    if len(used) > MAX_COMPOSITE_PARTS:
+    bounded = most_bytes is not None and most_drawn is not None and deadline is not None
+    if not bounded and len(used) > MAX_COMPOSITE_PARTS:
         raise DrawingTooLarge(
             f"too many solids to draw together: {len(used)} > {MAX_COMPOSITE_PARTS}"
         )
@@ -209,15 +232,21 @@ def load_placed_meshes(
         zip(
             used,
             load_meshes(
-                [solids[solid] for solid in used], most_bytes=most_bytes, most_drawn=most_drawn
+                [solids[solid] for solid in used],
+                most_bytes=most_bytes,
+                most_drawn=most_drawn,
+                deadline=deadline,
             ),
             strict=True,
         )
     )
     hold_drawn(sum(len(read[solid]) for solid, _ in placed), most_drawn)
-    return [
-        moved(read[solid].reshape(-1, 3), location).reshape(-1, 3, 3) for solid, location in placed
-    ]
+    meshes = []
+    for number, (solid, location) in enumerate(placed):
+        if number % _CLOCK_EVERY == 0:
+            hold_time(deadline, "placing the parts")
+        meshes.append(moved(read[solid].reshape(-1, 3), location).reshape(-1, 3, 3))
+    return meshes
 
 
 def load_mesh(
@@ -686,15 +715,24 @@ def render_thumbnail(
 
 
 def _render_triangles(
-    tris: np.ndarray, out_path: Path, size: int, most_seconds: float | None, what: object
+    tris: np.ndarray,
+    out_path: Path,
+    size: int,
+    most_seconds: float | None,
+    what: object,
+    *,
+    deadline: float | None = None,
 ) -> Path:
     """Draw ``tris`` to ``out_path`` through the first renderer that can, as
-    :func:`render_thumbnail` does; ``what`` names the drawing in a refusal."""
+    :func:`render_thumbnail` does; ``what`` names the drawing in a refusal.
+    ``deadline``, given, is the clock already running for this drawing, held in
+    place of one begun here from ``most_seconds``."""
     if tris.size == 0:
         raise ValueError(f"mesh has no triangles: {what}")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = drawing_deadline(most_seconds)
+    if deadline is None:
+        deadline = drawing_deadline(most_seconds)
     bounded = {} if deadline is None else {"deadline": deadline}
     failures: list[str] = []
     for renderer in RENDERERS:
@@ -726,8 +764,9 @@ def render_item_thumbnail(
 
     **A step kept in solids is drawn whole**: each part is its solid's kept
     mesh, placed where the part sits, within ``most_bytes`` read of the solids
-    and ``most_drawn`` triangles over every placement. ``None`` where any solid's
-    file is missing.
+    and ``most_drawn`` triangles over every placement, and with reading and
+    placing them inside ``most_seconds`` as the painting is. ``None`` where any
+    solid's file is missing.
 
     **Any other step draws one part.** A step built as several parts holds several meshes
     of a kind, and the picture is of the first of them: the part the kind's
@@ -754,6 +793,9 @@ def render_item_thumbnail(
     if final.placements is not None:
         # A step kept in solids holds no part of its own to stand for it: it is
         # drawn whole, each part its solid's mesh placed where the part sits.
+        # The clock starts before the solids are looked for: there may be as
+        # many as there are parts.
+        deadline = drawing_deadline(most_seconds)
         solids = [step_artifact_path(item, final, key) for key in parts.get(_KEPT_KIND, [])]
         if not solids or not all(path.exists() for path in solids):
             return None
@@ -763,9 +805,17 @@ def render_item_thumbnail(
                 [(placing.solid, placing.location) for placing in final.placements],
                 most_bytes=most_bytes,
                 most_drawn=most_drawn,
+                deadline=deadline,
             )
         )
-        _render_triangles(tris, item_dir / _THUMBNAIL_REL, DEFAULT_SIZE, most_seconds, "the parts")
+        _render_triangles(
+            tris,
+            item_dir / _THUMBNAIL_REL,
+            DEFAULT_SIZE,
+            most_seconds,
+            "the parts",
+            deadline=deadline,
+        )
         return _THUMBNAIL_REL
     for kind in _THUMBNAIL_SOURCES:
         keys = parts.get(kind)

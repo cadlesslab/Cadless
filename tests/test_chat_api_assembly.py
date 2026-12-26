@@ -82,6 +82,7 @@ def test_a_refused_assembly_streams_the_checks_findings_with_its_tool_result(
     assert tresult["assembly_findings"] == {
         "failures": _REFUSED["failures"],
         "unchecked": _REFUSED["unchecked"],
+        "notes": [],
     }
 
 
@@ -133,6 +134,22 @@ def test_only_the_findings_that_are_words_are_shown():
     assert assembly_findings(verdict) == {
         "failures": ["part 1 overlaps part 2"],
         "unchecked": ["x"],
+        "notes": [],
+    }
+
+
+def test_an_accepted_build_with_a_note_shows_the_note_alone():
+    verdict = {
+        "ok": True,
+        "failures": [],
+        "unchecked": [],
+        "notes": ["top touches no other part", 3],
+    }
+
+    assert assembly_findings(verdict) == {
+        "failures": [],
+        "unchecked": [],
+        "notes": ["top touches no other part"],
     }
 
 

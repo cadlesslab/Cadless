@@ -35,10 +35,10 @@ import logging
 from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -61,7 +61,9 @@ from backend.unstoppable import to_completion
 from backend.version_solid import keep_solid
 from cadless import user_settings
 from cadless.agent import (
+    CLARIFICATION_TEXT_MOST,
     GENERATE_MODEL,
+    MAX_CLARIFICATION_QUESTIONS,
     STOPPED_STOP,
     Agent,
     SessionSteerRegistry,
@@ -113,15 +115,42 @@ class ImageAttachment(BaseModel):
     data: str  # base64; decoded once at the boundary to measure and to validate
 
 
+#: The most characters of a question or of an answer to one a turn carries:
+#: what a question asked may hold, so every one asked can be answered.
+ANSWER_MOST_CHARS = CLARIFICATION_TEXT_MOST
+
+
+class ClarificationAnswer(BaseModel):
+    """One answer of a clarification form: the question as it was asked, and the reply."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=ANSWER_MOST_CHARS)
+    # Held to its length once the space around it is gone: an answer of nothing
+    # but space would be filed as a numbered line saying nothing.
+    answer: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=ANSWER_MOST_CHARS),
+    ]
+
+
 class ChatRequest(BaseModel):
     message: str = ""
+    # The answers to the questions the last reply asked, each beside its
+    # question, sent together where a client shows them as one form. ``None``
+    # from a client that answers in ``message`` alone, as a typed reply does.
+    answers: list[ClarificationAnswer] | None = Field(
+        default=None, min_length=1, max_length=MAX_CLARIFICATION_QUESTIONS
+    )
     # Reference images for this turn. They reach the model that writes the script
     # and are not carried into later turns — see ``_replay_history``.
     images: list[ImageAttachment] = Field(default_factory=list)
     # Per-turn forge opt-in (C4): a fresh generation races best-of-N when
     # this is True AND the global ``forge_enabled`` kill-switch is on (both-true
-    # gate). Default False => today's single-generation behavior. Forge is per-turn,
-    # not a persistent project setting: each turn opts in explicitly.
+    # gate). Default False => today's single-generation behavior. Forge is no
+    # persistent project setting: a turn opts in by naming it, and the one turn
+    # that has it without doing so is a reply to a clarification that names no
+    # flag, which keeps the asking turn's (``_kept_flags``).
     forge: bool = False
     # Per-turn assembly opt-in: the model is asked for interlocking parts sized to
     # the saved printer when this is True AND the global ``assembly_enabled``
@@ -132,9 +161,9 @@ class ChatRequest(BaseModel):
     # False -- switched off for the turn, or from a client that does not start it
     # from the record -- is still framed and checked as an assembly. This
     # field therefore means "this turn is asking", never "this turn is the only
-    # thing that decides" -- unlike ``forge``, which really is per-turn, because
-    # forgetting a race costs a cheaper generation while forgetting an assembly
-    # drops the bed and the clearance a model in pieces was split for.
+    # thing that decides" -- unlike ``forge``, which no version's record brings
+    # back, because forgetting a race costs a cheaper generation while forgetting
+    # an assembly drops the bed and the clearance a model in pieces was split for.
     assembly: bool = False
 
     @model_validator(mode="after")
@@ -145,8 +174,8 @@ class ChatRequest(BaseModel):
         handing over a photograph with no caption is a real way to ask for a part,
         and rejecting it would make the attachment useless on its own.
         """
-        if not self.message.strip() and not self.images:
-            raise ValueError("a turn needs a message or at least one image")
+        if not self.message.strip() and not self.images and not self.answers:
+            raise ValueError("a turn needs a message, an answer or at least one image")
         return self
 
 
@@ -452,7 +481,210 @@ def _replayed_block(block: ContentBlock, role: str = "user") -> str:
         return "" if role == "assistant" and text.startswith(_CRITIQUE_PREFIX) else text
     if block.kind == "image" and role != "assistant":
         return f"[reference image: {block.reading}]" if block.reading else "[a reference image]"
+    if block.kind == "clarification" and role == "assistant":
+        return _asked_text(_asked_questions(block.input))
     return ""
+
+
+def _asked_questions(asked: object) -> list[dict]:
+    """The questions a stored clarification block holds, each a ``text`` with its
+    ``options`` and the one ``recommended`` where it has them."""
+    raw = asked.get("questions") if isinstance(asked, dict) else None
+    questions = []
+    for question in raw if isinstance(raw, list) else []:
+        if isinstance(question, dict) and isinstance(question.get("text"), str):
+            questions.append(question)
+    return questions
+
+
+def _asked_text(questions: list[dict]) -> str:
+    """A clarification's questions as the assistant's own words, numbered.
+
+    Replayed so the next turn reads what was asked beside what was answered:
+    the answers of a form are numbered as these are, and without the questions
+    a provider had to repeat each as prose for the reply to mean anything.
+    """
+    lines = []
+    for number, question in enumerate(questions, start=1):
+        options = question.get("options")
+        offered = ""
+        if isinstance(options, list) and options:
+            offered = f" (options: {' / '.join(str(option) for option in options)}"
+            if question.get("recommended") in options:
+                offered += f"; recommended: {question['recommended']}"
+            offered += ")"
+        lines.append(f"{number}. {question['text']}{offered}")
+    return "I asked:\n" + "\n".join(lines) if lines else ""
+
+
+#: How a reply's row is marked where its turn did not run to its end.
+_UNFINISHED = frozenset({"error", "interrupted", "stopped"})
+
+
+def _asked_by(row) -> dict | None:
+    """The clarification a reply's row holds, or ``None``."""
+    if row.role != "assistant":
+        return None
+    for block in row.blocks:
+        if block.kind == "clarification" and isinstance(block.input, dict):
+            return block.input
+    return None
+
+
+def _filed_from_answers(row) -> bool:
+    """Whether a user's row was filed from a form's answers rather than typed."""
+    return row.role == "user" and any(
+        block.kind == "clarification"
+        and isinstance(block.input, dict)
+        and isinstance(block.input.get("answers"), list)
+        for block in row.blocks
+    )
+
+
+def _answers_block(answers: list[ClarificationAnswer], typed: str) -> ContentBlock:
+    """The mark a user's row carries where its message was filed from a form's answers.
+
+    Kept in the kind the questions were asked in, under keys no reader of
+    questions looks at, so it shows as nothing and replays as nothing; the
+    row's words are its message. ``typed`` is what was typed beside the
+    answers, kept apart so the row's own words can be read without the
+    numbering the message files them under (:func:`_said_by`).
+    """
+    mark: dict = {"answers": [answer.model_dump() for answer in answers]}
+    if typed:
+        mark["typed"] = typed
+    return ContentBlock(kind="clarification", input=mark)
+
+
+def _heard_of(answers: list[str], typed: str) -> str:
+    """The user's own words in a form's turn: each answer, then what was typed."""
+    said = "\n".join(answers)
+    return f"{said}\n\n{typed}" if said and typed else said or typed
+
+
+def _heard_text(body: ChatRequest) -> str:
+    """What the user said on this turn, for the lengths they are taken to have given.
+
+    The message as it is, but for a form: its answers are filed numbered as
+    their questions were, and read as lengths that 1, 2 and 3 would back a
+    side of a few millimetres nobody gave.
+    """
+    if not body.answers:
+        return body.message
+    return _heard_of([given.answer for given in body.answers], body.message.strip())
+
+
+def _said_by(row) -> str:
+    """What the user said in a stored row, as :func:`_heard_text` reads a turn."""
+    for block in row.blocks:
+        if block.kind == "clarification" and isinstance(block.input, dict):
+            answers = block.input.get("answers")
+            if isinstance(answers, list):
+                given = [
+                    a["answer"]
+                    for a in answers
+                    if isinstance(a, dict) and isinstance(a.get("answer"), str)
+                ]
+                typed = block.input.get("typed")
+                return _heard_of(given, typed if isinstance(typed, str) else "")
+    return row.content or ""
+
+
+def _pending_clarification(rows: list) -> dict | None:
+    """What the last reply asked, where the transcript ends on a clarification.
+
+    The last reply's own question is the one pending, however that reply's turn
+    ended: a turn that failed after asking still asked. Where the last reply
+    holds none, it is read past only if its turn did not run to its end and was
+    filed from a form's answers: those answers were stored and answered by
+    nothing, and sending them again is the same reply to the same questions.
+    Such a turn's answers were to the questions reached this way when it was
+    sent, so the questions reached past it are the ones it answered. A message
+    typed since has moved the conversation on, whether or not its turn failed,
+    and so has a form's turn that ran to its end.
+    """
+    end = len(rows)
+    while end:
+        asked = _asked_by(rows[end - 1])
+        if asked is not None:
+            return asked
+        if end < 2 or rows[end - 1].role != "assistant" or rows[end - 1].status not in _UNFINISHED:
+            return None
+        if not _filed_from_answers(rows[end - 2]):
+            return None
+        end -= 2
+    return None
+
+
+def _answered_text(body: ChatRequest, pending: dict | None) -> str:
+    """The turn's message: a form's answers, numbered as their questions were, then
+    whatever was typed beside them. ``body.message`` as it is where no form was sent.
+
+    Raises ``ValueError`` where an answer is to a question the last reply did
+    not ask. The questions are not repeated here: they are the model's words,
+    and the turn's message is read as what the user said -- a size in a
+    question would otherwise stand as one the user gave. One answer to the one
+    question asked, with nothing typed, is the bare reply a tapped option sends.
+    """
+    if not body.answers:
+        return body.message
+    asked = [question["text"] for question in _asked_questions(pending)]
+    placed: dict[int, str] = {}
+    for given in body.answers:
+        at = next(
+            (i for i, text in enumerate(asked) if text == given.question and i not in placed),
+            None,
+        )
+        if at is None:
+            raise ValueError(
+                "these answers are to a question the last reply did not ask; answer the "
+                "questions it shows, or type a reply"
+            )
+        placed[at] = given.answer.strip()
+    typed = body.message.strip()
+    if len(asked) == 1 and not typed:
+        return placed[0]
+    answers = "\n".join(f"{at + 1}. {placed[at]}" for at in sorted(placed))
+    return f"{answers}\n\n{typed}" if typed else answers
+
+
+def _kept_flags(body: ChatRequest, pending: dict | None) -> ChatRequest:
+    """``body`` with the opt-ins of the turn whose question it answers still on.
+
+    A reply to a clarification continues the request that was asked about, and
+    a tapped option or another client's form carries no toggle of its own: the
+    answer to a question about an assembly would otherwise build one part. Only
+    a flag the request does not name is kept so. One it names, on or off, is
+    this turn's own: a message typed with a toggle off is about whatever it
+    says, and is not opted in by the question before it.
+    """
+    turn = pending.get("turn") if pending is not None else None
+    if not isinstance(turn, dict):
+        return body
+    kept = {
+        flag: True
+        for flag in ("assembly", "forge")
+        if flag not in body.model_fields_set and turn.get(flag) is True
+    }
+    return body.model_copy(update=kept)
+
+
+def _with_turn_flags(blocks: list, body: ChatRequest) -> list:
+    """``blocks`` with the turn's opt-ins written into each clarification among them,
+    for :func:`_kept_flags` to read when it is answered."""
+    return [
+        block.model_copy(
+            update={
+                "input": {
+                    **(block.input or {}),
+                    "turn": {"assembly": body.assembly, "forge": body.forge},
+                }
+            }
+        )
+        if block.kind == "clarification"
+        else block
+        for block in blocks
+    ]
 
 
 async def _replay_history(store: ScopedStore, session_id: int) -> list:
@@ -511,8 +743,10 @@ def _earlier_lengths(rows: list, version: ScriptVersion | None) -> list[float]:
     """The lengths the user's earlier messages state, in mm, since the current
     model, ``version``, was built.
 
-    Read from each user row's ``content`` -- what the user typed, or what a
-    copied project's transcript carried over -- rather than from the replayed
+    Read from each user row's own words (:func:`_said_by`) -- what the user
+    typed or answered, or what a copied project's transcript carried over,
+    without the numbering a form's answers are filed under -- rather than from
+    the replayed
     history: that carries an image's reading and, once compacted, a synopsis,
     both written by a model, and a figure from either would back a side the
     orchestrator chose. Only rows since the current model was built, since
@@ -522,7 +756,7 @@ def _earlier_lengths(rows: list, version: ScriptVersion | None) -> list[float]:
     Merged as :func:`cadless.agent.heard_lengths` merges them, so a retry that
     repeats a size does not back a second side.
     """
-    said = [row.content or "" for row in _since_current_model(rows, version) if row.role == "user"]
+    said = [_said_by(row) for row in _since_current_model(rows, version) if row.role == "user"]
     lengths: list[float] = []
     for text in said[-_EARLIER_MOST:]:
         lengths = heard_lengths(lengths, text)
@@ -767,6 +1001,17 @@ async def chat(
     session = await store.get_or_create_session(project_id)
     # Read before this turn's message is stored: the turn reads its own words.
     earlier = await store.list_messages(session.id)
+    pending = _pending_clarification(earlier)
+    if body.answers and pending is None:
+        return _refusal("there is no question waiting for these answers; type a reply instead")
+    filed_from = list(body.answers or [])
+    typed_beside, heard = body.message.strip(), _heard_text(body)
+    try:
+        body = _kept_flags(body, pending).model_copy(
+            update={"message": _answered_text(body, pending), "answers": None}
+        )
+    except ValueError as exc:
+        return _refusal(str(exc))
     history = _replay_rows(earlier)
     code, params, current_is_assembly, current_size, current = await _current_model(
         store, project_id
@@ -777,6 +1022,9 @@ async def chat(
     # ``content``, so once there is a picture the words have to be carried beside it
     # explicitly or they disappear from the transcript.
     user_blocks = list(image_blocks)
+    if filed_from:
+        # Marked as a form's answers, for a later turn to know a reply sent again.
+        user_blocks.append(_answers_block(filed_from, typed_beside))
     if user_blocks and body.message.strip():
         user_blocks.append(ContentBlock.of_text(body.message))
     user_message = await store.add_message(
@@ -1008,6 +1256,7 @@ async def chat(
                 nonlocal plan_total, plan_cursor, chain_parent, inherits_assembly
                 for ev in agent.stream_turn(
                     user_text=body.message,
+                    heard_text=heard,
                     context=context,
                     history=history,
                     steer=_steer_registry.source_for(session.id),
@@ -1140,7 +1389,7 @@ async def chat(
                     elif ev.kind == "turn_end":
                         result = ev.data.get("result")
                         if result is not None:
-                            produced_blocks = result.blocks
+                            produced_blocks = _with_turn_flags(result.blocks, body)
                         stop_reason = ev.data.get("stop_reason")
                         emit({"event": "turn_end", "stop_reason": stop_reason})
                     else:

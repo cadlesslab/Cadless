@@ -141,7 +141,116 @@ describe("ChatMessage", () => {
       />,
     );
     fireEvent.click(getByText("mm"));
-    expect(onAnswer).toHaveBeenCalledWith("mm");
+    // One question has nothing to wait for: a tap answers it, as the bare
+    // reply the turn's own bubble will read.
+    expect(onAnswer).toHaveBeenCalledWith(
+      [{ question: "Metric or imperial?", answer: "mm" }],
+      "",
+      "mm",
+    );
+  });
+
+  const threeQuestions: Msg = {
+    kind: "clarification",
+    id: "m6",
+    questions: [
+      { text: "Metric or imperial?", options: ["mm", "in"], recommended: "mm" },
+      { text: "Through-hole or blind?", options: ["through", "blind"] },
+      { text: "What is it for?" },
+    ],
+  };
+
+  function renderForm(onAnswer: Parameters<typeof ChatMessage>[0]["onAnswer"], msg = threeQuestions) {
+    return renderWithProviders(
+      <ChatMessage msg={msg} app={app} onRetry={() => {}} onEdit={() => {}} onAnswer={onAnswer} />,
+    );
+  }
+
+  it("answers three questions with one submit, and none with a tap", () => {
+    const onAnswer = vi.fn();
+    const { getByRole, getByLabelText } = renderForm(onAnswer);
+    fireEvent.click(getByRole("button", { name: "in" }));
+    fireEvent.click(getByRole("button", { name: "blind" }));
+    fireEvent.change(getByLabelText("What is it for?"), { target: { value: " a shelf bracket " } });
+    // A tap picks; nothing has been sent, so the other questions are still open.
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(getByRole("button", { name: "in" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(getByLabelText("Anything else"), { target: { value: "stainless" } });
+    fireEvent.click(getByRole("button", { name: "Send answers" }));
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith(
+      [
+        { question: "Metric or imperial?", answer: "in" },
+        { question: "Through-hole or blind?", answer: "blind" },
+        { question: "What is it for?", answer: "a shelf bracket" },
+      ],
+      "stainless",
+      "1. in\n2. blind\n3. a shelf bracket\n\nstainless",
+    );
+  });
+
+  it("marks the recommended option and no other", () => {
+    const { getByRole } = renderForm(() => {});
+    expect(getByRole("button", { name: "mm recommended" })).not.toBeNull();
+    expect(getByRole("button", { name: "in" }).textContent).toBe("in");
+    expect(getByRole("button", { name: "through" }).textContent).toBe("through");
+  });
+
+  it("sends only the questions answered, each by its own number", () => {
+    const onAnswer = vi.fn();
+    const { getByRole } = renderForm(onAnswer);
+    expect(getByRole("button", { name: "Send answers" })).toBeDisabled();
+    fireEvent.click(getByRole("button", { name: "through" }));
+    // A second tap takes a pick back, and a tap on another option moves it.
+    fireEvent.click(getByRole("button", { name: "through" }));
+    expect(getByRole("button", { name: "Send answers" })).toBeDisabled();
+    fireEvent.click(getByRole("button", { name: "through" }));
+    fireEvent.click(getByRole("button", { name: "blind" }));
+    fireEvent.click(getByRole("button", { name: "Send answers" }));
+    expect(onAnswer).toHaveBeenCalledWith(
+      [{ question: "Through-hole or blind?", answer: "blind" }],
+      "",
+      "2. blind",
+    );
+  });
+
+  it("answers every question with its recommended option on Decide for me", () => {
+    const onAnswer = vi.fn();
+    const { getByRole } = renderForm(onAnswer);
+    fireEvent.click(getByRole("button", { name: "in" }));
+    fireEvent.click(getByRole("button", { name: "Decide for me" }));
+    // The recommended option, else the first offered, else the model's choice;
+    // whatever was picked before is not what was asked for.
+    expect(onAnswer).toHaveBeenCalledWith(
+      [
+        { question: "Metric or imperial?", answer: "mm" },
+        { question: "Through-hole or blind?", answer: "through" },
+        { question: "What is it for?", answer: "Decide for me" },
+      ],
+      "",
+      "1. mm\n2. through\n3. Decide for me",
+    );
+  });
+
+  it("shows a form nothing can answer disabled", () => {
+    const { getByRole, getByLabelText } = renderForm(null);
+    expect(getByRole("button", { name: "in" })).toBeDisabled();
+    expect(getByLabelText("What is it for?")).toBeDisabled();
+    expect(getByLabelText("Anything else")).toBeDisabled();
+    expect(getByRole("button", { name: "Decide for me" })).toBeDisabled();
+  });
+
+  it("renders a clarification that opens a turn as the same form", () => {
+    // A provider that asks before anything was generated sends the event first.
+    const turn = liveTurnFromEvents([
+      { event: "clarification", questions: threeQuestions.kind === "clarification" ? threeQuestions.questions : [] },
+    ]);
+    const onAnswer = vi.fn();
+    const { getByRole, container } = renderForm(onAnswer, { kind: "live-chat", id: "live-chat", turn });
+    expect(container.querySelector("form.clarification")).not.toBeNull();
+    expect(getByRole("button", { name: "mm recommended" })).not.toBeNull();
+    fireEvent.click(getByRole("button", { name: "Decide for me" }));
+    expect(onAnswer).toHaveBeenCalledTimes(1);
   });
 
   it("renders a persisted thinking block as a collapsed 'Thought' pane", () => {
@@ -227,6 +336,21 @@ describe("ChatMessage", () => {
     const box = getByRole("group", { name: "Assembly check" });
     within(box).getByText("On the build that was kept.");
     expect(within(box).queryByText("On a build that was not kept.")).toBeNull();
+  });
+
+  it("shows what the check only noted under a heading of its own", () => {
+    const note = "top touches no other part: it comes no closer than 1 mm to any of them";
+    const { getByRole, queryByText } = renderMsg({
+      kind: "assembly-findings",
+      id: "m21-a0",
+      failures: [],
+      unchecked: [],
+      notes: [note],
+      kept: true,
+    });
+    const box = getByRole("group", { name: "Assembly check" });
+    expect(within(box).getByRole("list", { name: "Noted, not a fault" }).textContent).toBe(note);
+    expect(queryByText("Not accepted")).toBeNull();
   });
 
   it("leaves out a heading whose list is empty", () => {

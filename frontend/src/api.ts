@@ -223,13 +223,14 @@ export type ChatEvent =
   // stream arrives on a 200, and has no status of its own.
   | { event: "error"; detail: string; status?: number };
 
-/** What the assembly check found wrong with a build, in its own words.
+/** What the assembly check has to say of a build, in its own words.
  *
  * `failures` are what it ruled against; `unchecked` what it could not establish
- * either way. */
+ * either way; `notes` what it saw and holds against nothing. */
 export interface AssemblyFindings {
   failures: string[];
   unchecked: string[];
+  notes?: string[];
 }
 
 /** One render the critique reviewer was shown: which way the camera was pointing,
@@ -244,10 +245,19 @@ export interface CritiqueView {
   png_b64: string;
 }
 
-/** One clarifying question with optional quick-reply chips. */
+/** One clarifying question, with the options offered for it and the one of
+ * them the model would pick, where it gave either. */
 export interface ClarificationQuestion {
   text: string;
   options?: string[];
+  recommended?: string;
+}
+
+/** One answer of a clarification form: the question as it was asked, and the
+ * reply to it. */
+export interface ClarificationAnswer {
+  question: string;
+  answer: string;
 }
 
 /** The headers one request goes out with: this file's default, then whatever a
@@ -1374,6 +1384,7 @@ export async function streamChat(
   forge = false,
   images: ImageAttachment[] = [],
   assembly = false,
+  answers: ClarificationAnswer[] = [],
 ): Promise<void> {
   let res: Response;
   try {
@@ -1404,8 +1415,13 @@ export async function streamChat(
       body: JSON.stringify({
         message,
         images: images.map((i) => ({ media_type: i.media_type, data: i.data })),
+        // Both toggles on every turn, off as much as on: what is on screen is
+        // what the user chose for this turn, a form's answers included.
         forge,
         assembly,
+        // The answers of a clarification form, each beside its question. Left
+        // off a turn that has none rather than sent empty.
+        ...(answers.length > 0 ? { answers } : {}),
       }),
       signal,
     });

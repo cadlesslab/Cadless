@@ -14,6 +14,9 @@ from collections.abc import Mapping, Sequence
 
 from cadless.assembly_check import (
     _GAP_UNCHECKED_PREFIX,
+    _ORDER_CONFIRM_SPENT,
+    _ORDER_NOT_LOOKED_FOR,
+    _ORDER_SEARCH_SPENT,
     _ORDER_UNCHECKED_PREFIX,
     _PAIRS_UNCHECKED_PREFIX,
     _SHARED_UNCHECKED_PREFIX,
@@ -23,6 +26,8 @@ from cadless.assembly_check import (
     _at,
     _measurement,
     declared_headings,
+    declared_poses,
+    order_ending,
     part_labels,
 )
 from cadless.print_fit import _dimensions
@@ -133,6 +138,7 @@ def measure_assembly(
     releases: Sequence[Sequence[float]] | None = None,
     binds: bool = True,
     known: Mapping[tuple[int, int], tuple[float | None, float | None, bool]] | None = None,
+    poses: Sequence[Sequence[Sequence[float]]] | None = None,
 ) -> AssemblyMeasurements:
     """Measure the relations between ``parts``, which must already be in millimetres.
 
@@ -148,7 +154,11 @@ def measure_assembly(
     part has one. Given an order, the parts are ruled in it and no order is
     searched for, unless ``binds`` is false and the order does not hold. What is
     handed in is held to the parts here, since a request is read before there is
-    a build to count.
+    a build to count. ``poses`` gives, in a part's slot, where parts stand when
+    that part goes on, as :class:`~cadless.assembly_check.CheckRequest` words
+    it: the part is ruled against the parts placed before it as they stand
+    there. The pairs are measured where the parts were built, whatever pose a
+    step has, and a search, where one runs, is of the parts as built.
 
     ``known`` answers pairs ``(i, j)``, ``i < j``, already measured elsewhere:
     the volume they share, how far apart they stand, and whether that distance
@@ -161,13 +171,14 @@ def measure_assembly(
     """
     known = known or {}
     boxes = [_extent(part) for part in parts]
+    placed_boxes = [_placed_box(part) for part in parts]
     labels = part_labels(len(parts), names)
     unchecked: list[str] = []
     overlaps: list[list[float]] = []
     overlap_boxes: list[list[float]] = []
     gaps: list[list[float]] = []
 
-    def stopped() -> AssemblyMeasurements:
+    def stopped(search: dict) -> AssemblyMeasurements:
         """What a measurement that stops at the pairs hands back: no order looked for.
 
         Said in a line of its own, since a report with no order and no word on
@@ -179,12 +190,11 @@ def measure_assembly(
             gaps=gaps,
             order=None,
             trapped=[],
-            unchecked=[
-                *unchecked,
-                f"{_ORDER_UNCHECKED_PREFIX} not looked for, as not every pair was measured",
-            ],
+            unchecked=[*unchecked, _ORDER_NOT_LOOKED_FOR],
             overlap_boxes=overlap_boxes,
             declared=(None if order is None else {"binds": bool(binds), "outcome": "unreached"}),
+            search=search,
+            placed_boxes=placed_boxes,
         )
 
     if len(parts) > MEASURED_PARTS_MOST:
@@ -192,7 +202,7 @@ def measure_assembly(
             f"{_PAIRS_UNCHECKED_PREFIX} the build has {len(parts)} parts and the check "
             f"measures the pairs of no more than {MEASURED_PARTS_MOST}"
         )
-        return stopped()
+        return stopped({"ending": "error", "kind": "pairs_unmeasured"})
     budget = _Budget(probe_budget, time_budget)
     scene = _Scene(parts)
     done = 0
@@ -234,7 +244,7 @@ def measure_assembly(
                     f"budget after {done} of "
                     f"{len(parts) * (len(parts) - 1) // 2} pairs"
                 )
-                return stopped()
+                return stopped({"ending": "out_of_budget", **budget.figures()})
             if apart is not None:
                 # Boxes that hold them sit farther apart than any mating tolerance
                 # reaches, so they share nothing and the kernel is not asked how
@@ -282,9 +292,25 @@ def measure_assembly(
         found, declared = _disassembly_order(parts, budget, scene, labels), None
     else:
         found, declared, budget = _declared_order(
-            parts, budget, scene, labels, order, releases, binds
+            parts, budget, scene, labels, order, releases, binds, poses
         )
     established, trapped, order_unchecked, proved = found
+    blocked = declared is not None and declared["binds"] and declared["outcome"] == "blocked"
+    if established is not None or trapped or blocked:
+        search = {"ending": "ruled"}
+    else:
+        ending, kind = order_ending(order_unchecked)
+        search = {"ending": ending} if kind is None else {"ending": ending, "kind": kind}
+    search.update(budget.figures())
+    if search["ending"] == "out_of_budget":
+        # With what was spent of what was allowed, after the words a reader
+        # already tells this ending by.
+        order_unchecked = [
+            f"{reason} ({budget.said()})"
+            if reason.startswith((_ORDER_SEARCH_SPENT, _ORDER_CONFIRM_SPENT))
+            else reason
+            for reason in order_unchecked
+        ]
     unchecked.extend(order_unchecked)
     return AssemblyMeasurements(
         part_bboxes=boxes,
@@ -299,6 +325,8 @@ def measure_assembly(
             _freed_without_overlaps(parts, budget, scene, labels, overlaps) if trapped else None
         ),
         declared=declared,
+        search=search,
+        placed_boxes=placed_boxes,
     )
 
 
@@ -334,6 +362,19 @@ def _freed_without_overlaps(parts, budget, scene, labels, overlaps) -> bool | No
 def _extent(part) -> list[float]:
     size = part.bounding_box().size
     return [float(size.X), float(size.Y), float(size.Z)]
+
+
+def _placed_box(part) -> list[float]:
+    """The box around the part where it stands, ``[x0, y0, z0, x1, y1, z1]``; ``[]``
+    where a corner of it is not finite, which no payload can carry."""
+    box = part.bounding_box()
+    centre, size = box.center(), box.size
+    middle = [float(centre.X), float(centre.Y), float(centre.Z)]
+    half = [float(size.X) / 2.0, float(size.Y) / 2.0, float(size.Z) / 2.0]
+    corners = [at - reach for at, reach in zip(middle, half, strict=True)] + [
+        at + reach for at, reach in zip(middle, half, strict=True)
+    ]
+    return corners if all(math.isfinite(corner) for corner in corners) else []
 
 
 def _placed(part) -> bool:
@@ -445,7 +486,7 @@ def _disassembly_order(parts, budget, scene=None, labels=None, ignoring=None):
     spent = (
         None,
         [],
-        [f"{_ORDER_UNCHECKED_PREFIX} the search ran out of budget before it could rule"],
+        [f"{_ORDER_SEARCH_SPENT} before it could rule"],
         [],
     )
     try:
@@ -493,7 +534,7 @@ def _disassembly_order(parts, budget, scene=None, labels=None, ignoring=None):
     return list(reversed(removed)), [], [], releases
 
 
-def _declared_order(parts, budget, scene, labels, order, releases, binds):
+def _declared_order(parts, budget, scene, labels, order, releases, binds, poses=None):
     """Rule an order the caller declared, and say how it came out.
 
     Returns what :func:`_disassembly_order` returns, the record of the declared
@@ -520,7 +561,7 @@ def _declared_order(parts, budget, scene, labels, order, releases, binds):
     established, as any slow ruling can.
     """
     probes = budget.left()
-    proved, record, reasons = _confirm_order(parts, budget, scene, labels, order, releases)
+    proved, record, reasons = _confirm_order(parts, budget, scene, labels, order, releases, poses)
     record = {"binds": bool(binds), **record}
     if proved is not None:
         return (list(order), [], [], proved), record, budget
@@ -530,7 +571,7 @@ def _declared_order(parts, budget, scene, labels, order, releases, binds):
     return _disassembly_order(parts, searching, scene, labels), record, searching
 
 
-def _confirm_order(parts, budget, scene, labels, order, releases):
+def _confirm_order(parts, budget, scene, labels, order, releases, poses=None):
     """The heading each part was proved to come off along, or where the order stopped.
 
     Returns those headings, ``None`` where the order was not confirmed; the
@@ -548,11 +589,17 @@ def _confirm_order(parts, budget, scene, labels, order, releases):
     was measured, as the search calls a part trapped. Where one stopped at a
     contact it could not see past, or at a pair the kernel would not measure,
     the part is undecided, and the reasons say which pairs.
+
+    A part with a pose declared for its step is ruled among the parts as they
+    stand at that pose: in a scene of its own, since every box, sweep and
+    shared volume the first one holds is of the parts where they were built.
+    Steps that share a pose share its scene.
     """
     from build123d import Vector
 
     try:
         headings = declared_headings(order, releases, len(parts))
+        standing = declared_poses(poses, len(parts))
     except ValueError as mismatch:
         return (
             None,
@@ -572,45 +619,84 @@ def _confirm_order(parts, budget, scene, labels, order, releases):
             [f"{_ORDER_UNCHECKED_PREFIX} a part has no measurable size"],
         )
     proved: list[list[float]] = [[] for _ in parts]
+    # The parts, their scene and their spheres at each pose a step declares; the
+    # first is the build as it stands.
+    built = (parts, scene, None)
+    posed: dict[tuple, tuple] = {}
     try:
-        spheres = _spheres(scene, budget)
         for position in range(1, len(order)):
             index, before = order[position], list(order[:position])
-            scene.undecided.clear()
-            scene.refused.clear()
-            scene.blocking.clear()
+            pose = standing[index]
+            if pose and pose not in posed:
+                try:
+                    stood = _stood(parts, pose)
+                except Exception:  # noqa: BLE001 - a pose nobody could build rules nothing
+                    return (
+                        None,
+                        {"outcome": "unreached"},
+                        [
+                            f"{_ORDER_UNCHECKED_PREFIX} the geometry kernel could not measure "
+                            "the parts where the declared pose stands them, so the order could "
+                            f"not be ruled at the pose declared for {_at(labels, index)}"
+                        ],
+                    )
+                posed[pose] = (stood, _Scene(stood), None)
+            here, there, spheres = posed[pose] if pose else built
+            if spheres is None:
+                spheres = _spheres(there, budget)
+                if pose:
+                    posed[pose] = (here, there, spheres)
+                else:
+                    built = (here, there, spheres)
+            there.undecided.clear()
+            there.refused.clear()
+            there.blocking.clear()
             heading = headings[index]
             if heading is None:
-                freed = _can_be_freed(parts, spheres, index, before, look_ahead, budget, scene)
+                freed = _can_be_freed(here, spheres, index, before, look_ahead, budget, there)
             else:
                 freed = Vector(*heading)
                 verdict = _rule_heading(
-                    parts, spheres, index, before, freed, look_ahead, budget, scene
+                    here, spheres, index, before, freed, look_ahead, budget, there
                 )
                 if verdict != _FREE:
                     freed = None
             if freed is None:
-                return _stopped_at(index, heading, scene, labels)
+                return _stopped_at(index, heading, there, labels, posed=bool(pose))
             proved[index] = [float(freed.X), float(freed.Y), float(freed.Z)]
     except _BudgetSpent:
         return (
             None,
             {"outcome": "unreached"},
-            [
-                f"{_ORDER_UNCHECKED_PREFIX} the check ran out of budget before it could confirm "
-                "the declared order"
-            ],
+            [f"{_ORDER_CONFIRM_SPENT} before it could confirm the declared order"],
         )
     except _Unbounded as unbounded:
         return None, {"outcome": "unreached"}, [_unbounded_reason(unbounded.indices, labels)]
-    return proved, {"outcome": "confirmed"}, []
+    # Said where any step had a pose: a caller that sent poses tells by it an
+    # order confirmed at them from one a worker that takes none confirmed as built.
+    return proved, {"outcome": "confirmed", **({"posed": True} if any(standing) else {})}, []
 
 
-def _stopped_at(index, heading, scene, labels):
+def _stood(parts, pose):
+    """``parts`` as they stand at ``pose``: each part it names moved from where it
+    was built by its twelve numbers, the rest as built."""
+    from build123d import Location  # noqa: PLC0415 - the kernel, only once asked
+    from OCP.gp import gp_Trsf  # noqa: PLC0415 - as above
+
+    stood = list(parts)
+    for part, numbers in pose:
+        motion = gp_Trsf()
+        motion.SetValues(*numbers)
+        stood[part] = parts[part].moved(Location(motion))
+    return stood
+
+
+def _stopped_at(index, heading, scene, labels, posed=False):
     """What :func:`_confirm_order` answers for a part that was not shown free.
 
     Read off what the scene holds, which is this part's alone: the scene is
-    cleared before each part is ruled.
+    cleared before each part is ruled. ``posed`` says the part was ruled at a
+    pose declared for its step, which a blocked record then carries.
     """
     reasons = _unruled_reasons(scene, labels)
     if reasons:
@@ -621,6 +707,8 @@ def _stopped_at(index, heading, scene, labels):
         "heading": [] if heading is None else list(heading),
         "blockers": sorted({other for _moving, other in scene.blocking}),
     }
+    if posed:
+        blocked["posed"] = True
     return None, blocked, []
 
 
@@ -2269,8 +2357,12 @@ class _Budget:
     """
 
     def __init__(self, probes: int, seconds: float) -> None:
-        self._left = probes
-        self._deadline = time.monotonic() + seconds
+        self._left = self._allowed = probes
+        # Kept as it was set: worked back out of the two clock readings below it
+        # comes to a figure a rounding away from the one the caller gave.
+        self._seconds = seconds
+        self._started = time.monotonic()
+        self._deadline = self._started + seconds
 
     def spend(self) -> None:
         if self._left <= 0 or time.monotonic() >= self._deadline:
@@ -2283,9 +2375,30 @@ class _Budget:
 
     def with_probes(self, probes: int) -> _Budget:
         """A budget of ``probes`` that runs out at this one's deadline."""
-        fresh = _Budget(probes, 0.0)
-        fresh._deadline = self._deadline
+        fresh = _Budget(probes, self._seconds)
+        fresh._started, fresh._deadline = self._started, self._deadline
         return fresh
+
+    def figures(self) -> dict:
+        """What was spent of what was allowed, each as probes and seconds.
+
+        The seconds allowed are the figure the budget was set with. The seconds
+        spent are read off the clock, to the millisecond: a difference of two
+        readings carries digits past that which say nothing.
+        """
+        spent = max(0.0, time.monotonic() - self._started)
+        return {
+            "spent": {"probes": self._allowed - self._left, "seconds": round(spent, 3)},
+            "allowed": {"probes": self._allowed, "seconds": self._seconds},
+        }
+
+    def said(self) -> str:
+        """:meth:`figures` for a sentence."""
+        spent, allowed = (self.figures()[key] for key in ("spent", "allowed"))
+        return (
+            f"{spent['probes']} of {allowed['probes']} probes and "
+            f"{spent['seconds']:.1f} of {allowed['seconds']:.1f} s spent"
+        )
 
     def check(self) -> None:
         """Raise once the clock has run out, spending nothing.

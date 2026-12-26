@@ -49,3 +49,14 @@ def test_describe_policy_snapshot():
     assert "build123d" in policy["allowed_import_modules"]
     assert "subprocess" in policy["banned_import_modules"]
     assert "export_stl" in policy["build123d_withheld"]
+
+
+def test_the_brief_asks_for_clearance_only_where_a_joint_moves():
+    # Told to leave clearance at every joint, a table was built with its top
+    # hovering over legs a clearance short of the length asked.
+    said = " ".join(a.API_SUBSET_DOC.split())
+    assert "clearance at every joint" not in said
+    assert "rests on or is fastened to another meets it face to face" in said
+    assert "Leave clearance only at a joint that moves or is printed in place" in said
+    # and what the engine measures is still named, so a fixed joint is not fused
+    assert "no two parts share any volume" in said

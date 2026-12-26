@@ -4,12 +4,13 @@
 import { useEffect, useRef, useState } from "react";
 
 import { attachmentUrl, guideFrameUrl } from "../api";
-import type { ClarificationQuestion, Version } from "../api";
-import { IconButton, CadlessIcon } from "../components";
+import type { ClarificationAnswer, ClarificationQuestion, Version } from "../api";
+import { Button, IconButton, CadlessIcon, TextInput } from "../components";
 import { measureText } from "../measures";
 import { useStoreSelector } from "../state";
 import type { useApp } from "../useApp";
 import { AssemblyCheck } from "./AssemblyCheck";
+import { answersText, decidedAnswers } from "./chatModel";
 import type { CritiqueRound, LiveTurn, ChatMessage as Msg } from "./chatModel";
 import { remedyFor } from "./chatRemedies";
 import { Markdown } from "./markdown";
@@ -228,40 +229,124 @@ function CodegenStatus({ code, streaming }: { code: string; streaming: boolean }
   );
 }
 
-/** A clarification turn: the assistant's questions, each optionally
- * with quick-reply chips. Clicking a chip hands its label to `onAnswer` rather
- * than sending it from here, so the answer goes out as a typed one would and
- * resumes the conversation. With no `onAnswer` the chips are shown disabled. */
+/** How a clarification is answered: the answers, each beside its question,
+ * whatever was typed beside them, and the two as the turn's own bubble reads. */
+export type OnAnswer = (answers: ClarificationAnswer[], note: string, shown: string) => void;
+
+/** A clarification turn as one form: each question with its options as a group,
+ * the option the model recommends marked, a line for anything else, and one
+ * submit that hands every answer to `onAnswer` together -- the answers go out
+ * as one turn, where an option that sent itself ended the clarification with
+ * the other questions unanswered. "Decide for me" answers every question with
+ * its recommended option. A clarification of one question is still answered by
+ * a tap on an option, there being nothing else to wait for. With no `onAnswer`
+ * the form is shown disabled. */
 function Clarification({
   questions,
   onAnswer,
 }: {
   questions: ClarificationQuestion[];
-  onAnswer: ((text: string) => void) | null;
+  onAnswer: OnAnswer | null;
 }) {
+  // Each question's answer by its place: the option picked, or what was typed
+  // for a question that offers none.
+  const [answered, setAnswered] = useState<Record<number, string>>({});
+  const [note, setNote] = useState("");
+  const disabled = onAnswer == null;
+  const one = questions.length === 1;
+  const byPlace = questions.map((_, i) => answered[i]?.trim() || undefined);
+  const said = note.trim();
+  const send = (given: (string | undefined)[], beside: string) => {
+    const answers = questions.flatMap((q, i) =>
+      given[i] ? [{ question: q.text, answer: given[i] as string }] : [],
+    );
+    onAnswer?.(answers, beside, answersText(given, beside));
+  };
+  const pick = (i: number, option: string) => {
+    if (one) return send([option], said);
+    // A second tap on the option picked takes the pick back.
+    setAnswered((now) => ({ ...now, [i]: now[i] === option ? "" : option }));
+  };
   return (
-    <div className="clarification">
-      {questions.map((q, i) => (
-        <div className="clarify-q" key={i}>
-          <p className="clarify-text">{q.text}</p>
-          {q.options && q.options.length > 0 && (
-            <div className="clarify-chips">
-              {q.options.map((opt) => (
-                <button
-                  key={opt}
-                  type="button"
-                  className="clarify-chip"
-                  disabled={onAnswer == null}
-                  onClick={() => onAnswer?.(opt)}
-                >
-                  {opt}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      ))}
-    </div>
+    <form
+      className="clarification"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (byPlace.some(Boolean) || said) send(byPlace, said);
+      }}
+    >
+      {questions.map((q, i) => {
+        const options = q.options ?? [];
+        return (
+          <fieldset className="clarify-q" key={i} disabled={disabled}>
+            <legend className="clarify-text">{q.text}</legend>
+            {options.length > 0 ? (
+              <div className="clarify-chips">
+                {options.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className="clarify-chip"
+                    aria-pressed={one ? undefined : answered[i] === opt}
+                    onClick={() => pick(i, opt)}
+                  >
+                    {opt}
+                    {q.recommended === opt && (
+                      <span className="clarify-recommended"> recommended</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <TextInput
+                className="clarify-input"
+                aria-label={q.text}
+                placeholder="Your answer"
+                value={answered[i] ?? ""}
+                onChange={(e) => setAnswered((now) => ({ ...now, [i]: e.target.value }))}
+              />
+            )}
+          </fieldset>
+        );
+      })}
+      <TextInput
+        className="clarify-input"
+        aria-label="Anything else"
+        placeholder="Anything else (optional)"
+        value={note}
+        disabled={disabled}
+        onChange={(e) => setNote(e.target.value)}
+      />
+      <div className="clarify-actions">
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          disabled={disabled || !(byPlace.some(Boolean) || said)}
+        >
+          {one ? "Send answer" : "Send answers"}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={disabled}
+          onClick={() => {
+            const decided = decidedAnswers(questions);
+            onAnswer?.(
+              decided,
+              "",
+              answersText(
+                decided.map((d) => d.answer),
+                "",
+              ),
+            );
+          }}
+        >
+          Decide for me
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -406,7 +491,7 @@ function LiveChat({
   app: App;
   onRetry: () => void;
   onEdit: () => void;
-  onAnswer: ((text: string) => void) | null;
+  onAnswer: OnAnswer | null;
 }) {
   // Surface a turn-level error (abort / provider failure) through the reused
   // StagedProgress error UI, so it settles to a stopped state with Retry/Edit.
@@ -498,7 +583,7 @@ export function ChatMessage({
   app: App;
   onRetry: () => void;
   onEdit: () => void;
-  onAnswer: ((text: string) => void) | null;
+  onAnswer: OnAnswer | null;
 }) {
   // A picture takes its side of the thread from its role, ahead of the
   // fallthrough below — which takes any unbranched kind to be an assistant result
@@ -574,7 +659,12 @@ export function ChatMessage({
             frames={msg.frames}
           />
         ) : msg.kind === "assembly-findings" ? (
-          <AssemblyCheck failures={msg.failures} unchecked={msg.unchecked} kept={msg.kept} />
+          <AssemblyCheck
+            failures={msg.failures}
+            unchecked={msg.unchecked}
+            notes={msg.notes}
+            kept={msg.kept}
+          />
         ) : msg.kind === "result" ? (
           <ResultByVersion
             versionId={msg.versionId}

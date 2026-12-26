@@ -100,6 +100,20 @@ describe("ParameterInspector", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("gives the reason an edit was not kept where the check only noted something", async () => {
+    // A note is no finding against the build, so it does not stand in for why.
+    await edit(
+      {
+        ok: false, error: "the export failed", version: { ...version({ gap: 6 }), id: 8, ok: false },
+        assembly_findings: { failures: [], unchecked: [], notes: ["left touches no other part"] },
+      },
+      7,
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The edit was not kept: the export failed",
+    );
+  });
+
   it("keeps an older version on screen when an edit of it is not kept", async () => {
     // Version 9 is current; version 7, opened from the history, is the one edited.
     vi.mocked(api.reparametrize).mockResolvedValueOnce({
