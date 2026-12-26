@@ -283,18 +283,24 @@ export function ChatPanel({
   // the user switches one -- and what goes out is what the toggles show. From
   // the transcript where it keeps them, else from the turn this panel sent.
   // Once per question and per offer: the user's own switch stands after that,
-  // and an option that comes on offer later starts from the question too.
+  // and an option that comes on offer later starts from the question too. A
+  // question is known by its project, its words and the options it was asked
+  // with, not by its message: the same one is on screen from the turn's events
+  // and again, under another id, from the transcript reloaded after them.
   const askedForge = (asking?.turn ?? sentWith.current)?.forge;
   const askedAssembly = (asking?.turn ?? sentWith.current)?.assembly;
+  const askedWords = asking ? JSON.stringify(asking.questions.map((q) => q.text)) : null;
   const shownFor = useRef<string | null>(null);
   useEffect(() => {
-    if (lastId == null || askedForge === undefined || askedAssembly === undefined) return;
-    const key = `${lastId}|${offered.forge}|${offered.assembly}`;
+    if (askedWords == null || askedForge === undefined || askedAssembly === undefined) return;
+    const key = JSON.stringify([
+      activeProjectId, askedWords, askedForge, askedAssembly, offered.forge, offered.assembly,
+    ]);
     if (shownFor.current === key) return;
     shownFor.current = key;
     setForge(offered.forge && askedForge);
     setAssembly(offered.assembly && askedAssembly);
-  }, [lastId, askedForge, askedAssembly, offered.forge, offered.assembly]);
+  }, [activeProjectId, askedWords, askedForge, askedAssembly, offered.forge, offered.assembly]);
   function submit() {
     const text = value.trim();
     // A picture on its own is a request the server accepts, so an empty field

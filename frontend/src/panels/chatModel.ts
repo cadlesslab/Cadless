@@ -143,12 +143,14 @@ function turnFromInput(input: Record<string, unknown> | null | undefined): TurnF
  * any, whichever way its turn ended, unless the user has said something since.
  * Answers are to the last questions asked and to no earlier ones; a form whose
  * turn failed is sent again by Retry, not answered afresh. */
-export function answerable(messages: ChatMessage[]): { id: string; turn?: TurnFlags } | null {
+export function answerable(
+  messages: ChatMessage[],
+): { id: string; questions: ClarificationQuestion[]; turn?: TurnFlags } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.kind === "clarification") return { id: m.id, turn: m.turn };
+    if (m.kind === "clarification") return { id: m.id, questions: m.questions, turn: m.turn };
     if (m.kind === "live-chat" && m.turn.clarification && m.turn.clarification.length > 0)
-      return { id: m.id };
+      return { id: m.id, questions: m.turn.clarification };
     if (m.kind === "user" || ((m.kind === "text" || m.kind === "image") && m.role === "user"))
       return null;
   }

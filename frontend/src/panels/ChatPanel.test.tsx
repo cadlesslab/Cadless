@@ -550,6 +550,22 @@ describe("ChatPanel", () => {
     );
   });
 
+  it("keeps a toggle the user switched when the same question arrives under another id", async () => {
+    // A turn's question is on screen from its events, then again from the
+    // reloaded transcript: one question, and the user's switch in between stands.
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    const asked = askedWith({ assembly: true, forge: false });
+    const { store } = renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project], messages: asked });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(assembly);
+    expect(assembly).toHaveAttribute("aria-pressed", "false");
+
+    act(() => store.set({ messages: [asked[0], { ...asked[1], id: 9, seq: 9 }] }));
+
+    expect(screen.getByRole("button", { name: /Assembly/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("offers answers only to the questions the transcript ends on", () => {
     const later: MessageOut[] = [
       ...clarifying(),
