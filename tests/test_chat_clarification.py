@@ -152,12 +152,12 @@ def test_a_flag_the_turn_sends_switched_off_stays_off(client, monkeypatch, answe
 class _FailsOnce(ScriptedProvider):
     """A scripted provider whose ``failing`` call raises, as a provider outage does."""
 
-    def __init__(self, turns, *, failing: int) -> None:
+    def __init__(self, turns, *, failing: int | tuple[int, ...]) -> None:
         super().__init__(turns)
-        self._failing = failing
+        self._failing = (failing,) if isinstance(failing, int) else failing
 
     def stream_turn(self, **kwargs):
-        if len(self.calls) == self._failing:
+        if len(self.calls) in self._failing:
             self.calls.append(kwargs)
             raise RuntimeError("the provider is away")
         yield from super().stream_turn(**kwargs)
@@ -199,6 +199,89 @@ def test_a_form_is_not_answered_past_a_turn_that_ran(client, store, monkeypatch)
 
     assert [e["event"] for e in events] == ["error"]
     assert "no question waiting" in events[0]["detail"]
+
+
+def test_a_form_whose_turn_failed_twice_can_still_be_sent_again(client, store, monkeypatch):
+    provider = _FailsOnce(
+        [_clarify_turn(tool_use_id="tu-1", questions=_ONE), _text_turn("Done.")], failing=(1, 2)
+    )
+    _install(monkeypatch, provider, pipeline=StubPipeline())
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _post(client, pid, message="make a bolt")
+    for _ in range(2):
+        assert [e["event"] for e in _post(client, pid, **_PLA)][-1] == "error"
+
+    assert [e["event"] for e in _post(client, pid, **_PLA)][-1] == "turn_end"
+
+
+def test_a_question_is_not_answerable_past_typed_turns_that_failed(client, store, monkeypatch):
+    # Only a turn filed from the form's own answers is the same reply sent
+    # again; a message typed since has moved the conversation on, failed or not.
+    provider = _FailsOnce(
+        [_clarify_turn(tool_use_id="tu-1", questions=_ONE), _text_turn("Done.")],
+        failing=(1, 2, 3),
+    )
+    _install(monkeypatch, provider, pipeline=StubPipeline())
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _post(client, pid, message="make a bolt")
+    for typed in ("a cube instead", "a sphere then", "anything at all"):
+        assert [e["event"] for e in _post(client, pid, message=typed)][-1] == "error"
+
+    events = _post(client, pid, **_PLA)
+
+    assert [e["event"] for e in events] == ["error"]
+    assert "no question waiting" in events[0]["detail"]
+    assert len(provider.calls) == 4
+
+
+def test_a_question_asked_by_a_turn_that_ended_on_a_failure_is_the_one_answered(
+    client, store, monkeypatch
+):
+    # The answer's turn built, failed, and asked again: its reply is stored as
+    # failed and holds the new question, which is the one on screen.
+    again = [{"text": "Hex or socket head?", "options": ["hex", "socket"]}]
+    provider = ScriptedProvider(
+        [
+            _clarify_turn(tool_use_id="tu-1", questions=_ONE),
+            _BUILD,
+            _clarify_turn(tool_use_id="tu-3", questions=again),
+            _text_turn("Done."),
+        ]
+    )
+    _install(monkeypatch, provider, pipeline=StubPipeline(ok=False, error="it did not build"))
+    pid = client.post("/projects", json={"name": "P"}).json()["id"]
+    _post(client, pid, message="make a bolt")
+    _post(client, pid, **_PLA)
+    reply = _messages(store, pid)[3]
+    assert reply.status == "error"
+    assert [b.input["questions"][0]["text"] for b in reply.blocks if b.kind == "clarification"] == [
+        "Hex or socket head?"
+    ]
+
+    older = _post(client, pid, **_PLA)
+    assert [e["event"] for e in older] == ["error"]
+    assert "did not ask" in older[0]["detail"]
+
+    newer = _post(client, pid, answers=_answers(("Hex or socket head?", "hex")))
+    assert [e["event"] for e in newer][-1] == "turn_end"
+    assert _messages(store, pid)[4].content == "hex"
+
+
+def test_a_turn_filed_from_a_form_is_marked_as_one_and_reads_as_its_words(
+    client, store, monkeypatch
+):
+    pid, provider, _ = _asked(client, monkeypatch, _ONE)
+    _post(client, pid, **_PLA)
+    _post(client, pid, message="thanks")
+
+    filed = _messages(store, pid)[2]
+    assert [b.input for b in filed.blocks if b.kind == "clarification"] == [
+        {"answers": [{"question": "PLA or PETG?", "answer": "PLA"}]}
+    ]
+    # What a later turn and a reloaded transcript read is the words alone.
+    assert _said(provider.calls[-1]["messages"][2]) == "PLA"
+    shown = client.get(f"/projects/{pid}/messages").json()[2]
+    assert [b["text"] for b in shown["blocks"] if b["kind"] == "text"] == ["PLA"]
 
 
 def test_a_turn_that_did_not_ask_for_an_assembly_is_not_made_one_by_its_answer(client, monkeypatch):

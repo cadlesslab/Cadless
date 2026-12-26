@@ -517,27 +517,69 @@ def _asked_text(questions: list[dict]) -> str:
 _UNFINISHED = frozenset({"error", "interrupted", "stopped"})
 
 
+def _asked_by(row) -> dict | None:
+    """The clarification a reply's row holds, or ``None``."""
+    if row.role != "assistant":
+        return None
+    for block in row.blocks:
+        if block.kind == "clarification" and isinstance(block.input, dict):
+            return block.input
+    return None
+
+
+def _filed_answers(row) -> list[str] | None:
+    """The questions a user's row was filed from answers to, or ``None`` for a typed one."""
+    if row.role != "user":
+        return None
+    for block in row.blocks:
+        if block.kind == "clarification" and isinstance(block.input, dict):
+            answers = block.input.get("answers")
+            if isinstance(answers, list):
+                return [
+                    a["question"]
+                    for a in answers
+                    if isinstance(a, dict) and isinstance(a.get("question"), str)
+                ]
+    return None
+
+
+def _answers_block(answers: list[ClarificationAnswer]) -> ContentBlock:
+    """The mark a user's row carries where its message was filed from a form's answers.
+
+    Kept in the kind the questions were asked in, under a key no reader of
+    questions looks at, so it shows as nothing and replays as nothing; the
+    row's words are its message.
+    """
+    return ContentBlock(
+        kind="clarification", input={"answers": [answer.model_dump() for answer in answers]}
+    )
+
+
 def _pending_clarification(rows: list) -> dict | None:
     """What the last reply asked, where the transcript ends on a clarification.
 
-    Read past the turns after it that did not run to their end -- a message and
-    a reply marked failed, interrupted or stopped: the answers such a turn
-    carried were stored with it and answered by nothing, and sending them again
-    is the same reply to the same questions.
+    The last reply's own question is the one pending, however that reply's turn
+    ended: a turn that failed after asking still asked. Where the last reply
+    holds none, it is read past only if its turn did not run to its end and was
+    filed from a form's answers -- those answers were stored and answered by
+    nothing, and sending them again is the same reply to the same questions --
+    and only back to the questions those answers were to. A message typed since
+    has moved the conversation on, whether or not its turn failed.
     """
+    resent: list[list[str]] = []
     end = len(rows)
-    while (
-        end >= 3
-        and rows[end - 1].role == "assistant"
-        and rows[end - 1].status in _UNFINISHED
-        and rows[end - 2].role == "user"
-    ):
+    while end:
+        asked = _asked_by(rows[end - 1])
+        if asked is not None:
+            texts = {question["text"] for question in _asked_questions(asked)}
+            return asked if all(texts.issuperset(filed) for filed in resent) else None
+        if end < 2 or rows[end - 1].role != "assistant" or rows[end - 1].status not in _UNFINISHED:
+            return None
+        filed = _filed_answers(rows[end - 2])
+        if filed is None:
+            return None
+        resent.append(filed)
         end -= 2
-    if not end or rows[end - 1].role != "assistant":
-        return None
-    for block in rows[end - 1].blocks:
-        if block.kind == "clarification" and isinstance(block.input, dict):
-            return block.input
     return None
 
 
@@ -927,6 +969,7 @@ async def chat(
     pending = _pending_clarification(earlier)
     if body.answers and pending is None:
         return _refusal("there is no question waiting for these answers; type a reply instead")
+    filed_from = list(body.answers or [])
     try:
         body = _kept_flags(body, pending).model_copy(
             update={"message": _answered_text(body, pending), "answers": None}
@@ -943,6 +986,9 @@ async def chat(
     # ``content``, so once there is a picture the words have to be carried beside it
     # explicitly or they disappear from the transcript.
     user_blocks = list(image_blocks)
+    if filed_from:
+        # Marked as a form's answers, for a later turn to know a reply sent again.
+        user_blocks.append(_answers_block(filed_from))
     if user_blocks and body.message.strip():
         user_blocks.append(ContentBlock.of_text(body.message))
     user_message = await store.add_message(
