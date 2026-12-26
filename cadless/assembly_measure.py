@@ -661,7 +661,9 @@ def _confirm_order(parts, budget, scene, labels, order, releases, poses=None):
         )
     except _Unbounded as unbounded:
         return None, {"outcome": "unreached"}, [_unbounded_reason(unbounded.indices, labels)]
-    return proved, {"outcome": "confirmed"}, []
+    # Said where any step had a pose: a caller that sent poses tells by it an
+    # order confirmed at them from one a worker that takes none confirmed as built.
+    return proved, {"outcome": "confirmed", **({"posed": True} if any(standing) else {})}, []
 
 
 def _stood(parts, pose):

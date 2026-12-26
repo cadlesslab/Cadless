@@ -509,7 +509,8 @@ class AssemblyMeasurements:
     along, ``[]`` where none was declared for it, with the ``blockers`` it met.
     A binding order that was not confirmed leaves ``order`` ``None`` and
     ``trapped`` empty: no search ran, so nothing was shown trapped. Where the
-    part was ruled at a pose declared for its step, the record says ``posed``.
+    part was ruled at a pose declared for its step, the record says ``posed``,
+    and so does that of an order confirmed with a pose at any step.
 
     ``part_bboxes`` holds each part's size, the three sides of the box around it
     where the build placed it, in millimetres; ``placed_boxes`` that box itself,
@@ -1697,8 +1698,8 @@ def _declared(value: object) -> dict | None:
             return None
         record["heading"] = [float(component) for component in heading]
         record["blockers"] = blockers
-        if value.get("posed") is True:
-            record["posed"] = True
+    if outcome in ("blocked", "confirmed") and value.get("posed") is True:
+        record["posed"] = True
     return record
 
 

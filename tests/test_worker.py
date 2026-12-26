@@ -2731,7 +2731,8 @@ def test_run_code_rules_a_part_at_the_pose_declared_for_its_step():
         check=CheckRequest(order=[0, 1, 2], releases=going_up, poses=[[], [], [aside]]),
     )
     assert posed.ok
-    assert posed.assembly.declared == {"binds": True, "outcome": "confirmed"}
+    assert posed.assembly.declared == {"binds": True, "outcome": "confirmed", "posed": True}
+    assert posed.assembly.order == [0, 1, 2]
     assert len(posed.assembly.placed_boxes) == 3
 
 
@@ -2900,6 +2901,47 @@ def test_a_part_blocked_as_built_is_not_the_answer_for_a_step_with_a_pose(monkey
     spec = AssemblySpec(volume=BuildVolume(210.0, 200.0, 195.0), clearance_mm=0.2)
     report = evaluate_assembly(res.assembly, spec)
     assert report.failures == [] and len(report.unchecked) == 1
+
+
+def _confirmed(**more):
+    declared = {"binds": True, "outcome": "confirmed", **more}
+    return {**_NO_RECORD, "assembly": {**_NO_RECORD["assembly"], "declared": declared}}
+
+
+def test_an_order_confirmed_as_built_is_not_the_answer_where_poses_were_sent(monkeypatch):
+    # A worker of a release that takes no poses confirms the order with every
+    # part as built, which says nothing of a step blocked at its declared pose.
+    from cadless.assembly_check import CheckRequest, evaluate_assembly
+    from cadless.printer_profile import AssemblySpec, BuildVolume
+
+    _forged(monkeypatch, _confirmed())
+    check = CheckRequest(order=[1, 0], poses=[[[1, *_HALF_TURN]], []])
+
+    res = run_code("result = 1\n", check=check)
+
+    assert res.assembly.order is None
+    assert res.assembly.declared is None
+    assert res.assembly.unchecked == [
+        "assembly order: the declared order was not checked at the poses declared for it: "
+        "the worker that ran the build takes no poses"
+    ]
+    spec = AssemblySpec(volume=BuildVolume(210.0, 200.0, 195.0), clearance_mm=0.2)
+    assert not evaluate_assembly(res.assembly, spec).ok
+
+
+def test_an_order_confirmed_at_its_poses_or_sent_with_none_stands(monkeypatch):
+    from cadless.assembly_check import CheckRequest
+
+    _forged(monkeypatch, _confirmed(posed=True))
+    posed = run_code(
+        "result = 1\n", check=CheckRequest(order=[1, 0], poses=[[[1, *_HALF_TURN]], []])
+    )
+    assert posed.assembly.order == [1, 0]
+
+    for none in (None, [[], []]):
+        _forged(monkeypatch, _confirmed())
+        plain = run_code("result = 1\n", check=CheckRequest(order=[1, 0], poses=none))
+        assert plain.assembly.order == [1, 0]
 
 
 def test_a_part_blocked_at_its_pose_or_at_a_step_with_none_stands(monkeypatch):

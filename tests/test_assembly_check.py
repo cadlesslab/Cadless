@@ -2131,6 +2131,14 @@ def test_a_part_blocked_at_its_declared_pose_is_said_at_that_pose():
     )
 
 
+def test_a_confirmed_order_s_record_keeps_that_it_was_ruled_at_its_poses():
+    record = {"binds": True, "outcome": "confirmed", "posed": True}
+    assert AssemblyMeasurements.from_payload({"declared": record}).declared == record
+    for other in ({"posed": 1}, {}):
+        read = AssemblyMeasurements.from_payload({"declared": {**record, **other, "posed": 1}})
+        assert "posed" not in read.declared
+
+
 # --- where each part stands ---------------------------------------------------
 
 

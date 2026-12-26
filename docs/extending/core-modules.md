@@ -146,10 +146,11 @@ blocked there is reported with the heading and the parts it met, its record
 saying `posed`; the pairs are still measured where the parts were built, and a
 search, where one runs, is of the parts as built. A scale, a shear or a mirror
 is refused, and so are more than 10,000 entries between the slots and an entry
-in a part's own slot for that part, which is ruled where it was built. A worker
-of a release that takes no poses rules a step as built; where it calls a part
-blocked at a step a pose was declared for, the order is read as not established
-rather than as refused.
+in a part's own slot for that part, which is ruled where it was built. An order
+confirmed with a pose at any step says `posed` in its record too. A worker of a
+release that takes no poses rules every step as built and says no `posed`:
+where poses were sent and it calls a part blocked at a step that has one, or
+the order confirmed, the order is read as not established.
 
 What comes back says where the parts stand as well as how big they are:
 `assembly.part_bboxes` holds each part's size — the three sides of the box

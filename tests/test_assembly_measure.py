@@ -2818,7 +2818,9 @@ def test_a_part_is_confirmed_at_the_pose_declared_for_its_step(no_search):
         releases=_GOING_UP,
         poses=[[], [], [[1, *_GATE_ASIDE]]],
     )
-    assert posed.declared == {"binds": True, "outcome": "confirmed"}
+    # Said of a confirmed order too: a caller that sent poses has to tell an
+    # order confirmed at them from one a worker confirmed with the parts as built.
+    assert posed.declared == {"binds": True, "outcome": "confirmed", "posed": True}
     assert posed.order == [0, 1, 2]
     assert posed.releases[2] == [0.0, 0.0, 1.0]
 
