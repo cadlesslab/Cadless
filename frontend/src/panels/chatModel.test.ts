@@ -223,12 +223,38 @@ describe("messagesFromBlocks", () => {
     expect(asked).toEqual({
       kind: "clarification",
       id: "m6",
+      // The options of the turn that asked, for the toggles an answer goes out with.
+      turn: { assembly: true, forge: false },
       questions: [
         { text: "A?", options: ["x", "y"], recommended: "y" },
         { text: "B?", options: ["x", "y"] },
         { text: "C?", options: undefined },
       ],
     });
+  });
+
+  it("shows a turn filed from a form's answers as its words, with no questions of its own", () => {
+    const msgs = messagesFromBlocks([
+      msg({
+        id: 7,
+        role: "user",
+        blocks: [
+          { kind: "clarification", input: { answers: [{ question: "A?", answer: "x" }] } },
+          { kind: "text", text: "x" },
+        ],
+      }),
+    ]);
+    expect(msgs).toEqual([{ kind: "text", id: "m7", role: "user", text: "x" }]);
+  });
+
+  it("reads the asking turn's options only where both are a yes or a no", () => {
+    const stored = (turn: unknown) =>
+      messagesFromBlocks([
+        msg({ id: 6, role: "assistant", blocks: [{ kind: "clarification", input: { questions: [{ text: "A?" }], turn } }] }),
+      ])[0];
+    expect(stored({ assembly: false, forge: true })).toMatchObject({ turn: { assembly: false, forge: true } });
+    expect(stored({ assembly: "yes", forge: true })).not.toHaveProperty("turn");
+    expect(stored(undefined)).not.toHaveProperty("turn");
   });
 
   it("lets only the last questions asked be answered, and none once the user has spoken", () => {

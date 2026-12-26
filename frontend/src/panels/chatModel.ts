@@ -27,7 +27,7 @@ export type ChatMessage =
   | { kind: "result"; id: string; versionId: number | null; ok: boolean; error: string | null }
   // A clarification turn: questions + optional quick-reply chips that
   // send a normal user message on click.
-  | { kind: "clarification"; id: string; questions: ClarificationQuestion[] }
+  | { kind: "clarification"; id: string; questions: ClarificationQuestion[]; turn?: TurnFlags }
   // An ordered plan, rendered as a numbered list ahead of the action card.
   | { kind: "plan"; id: string; steps: string[] }
   // How a multi-part build goes together, shown after the card that produced it.
@@ -61,6 +61,9 @@ export type ChatMessage =
   | ({ kind: "assembly-findings"; id: string } & BuildFindings)
   // The in-flight `POST /chat` turn, rendered incrementally from its SSE events.
   | { kind: "live-chat"; id: "live-chat"; turn: LiveTurn };
+
+/** The per-turn options a turn was sent with. */
+export type TurnFlags = { assembly: boolean; forge: boolean };
 
 /** The assembly check's findings on one build, and whether that build was kept,
  * since findings arrive on builds of both kinds. */
@@ -127,20 +130,34 @@ function questionsFromInput(input: Record<string, unknown> | null | undefined): 
     .filter((q) => q.text);
 }
 
-/** The one message whose questions can be answered: the last that asks any,
- * unless the user has said something since. Answers are to the last questions
- * asked and to no earlier ones; a form whose turn failed is sent again by
- * Retry, not answered afresh. */
-export function answerableId(messages: ChatMessage[]): string | null {
+/** The options of the turn that asked, as a stored clarification keeps them, or
+ * undefined where it keeps none that can be read. */
+function turnFromInput(input: Record<string, unknown> | null | undefined): TurnFlags | undefined {
+  const turn = input?.turn as Record<string, unknown> | null | undefined;
+  if (typeof turn?.assembly !== "boolean" || typeof turn.forge !== "boolean") return undefined;
+  return { assembly: turn.assembly, forge: turn.forge };
+}
+
+/** The one message whose questions can be answered, with the options of the
+ * turn that asked where the transcript keeps them: the last message that asks
+ * any, whichever way its turn ended, unless the user has said something since.
+ * Answers are to the last questions asked and to no earlier ones; a form whose
+ * turn failed is sent again by Retry, not answered afresh. */
+export function answerable(messages: ChatMessage[]): { id: string; turn?: TurnFlags } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.kind === "clarification") return m.id;
+    if (m.kind === "clarification") return { id: m.id, turn: m.turn };
     if (m.kind === "live-chat" && m.turn.clarification && m.turn.clarification.length > 0)
-      return m.id;
+      return { id: m.id };
     if (m.kind === "user" || ((m.kind === "text" || m.kind === "image") && m.role === "user"))
       return null;
   }
   return null;
+}
+
+/** The id of the one message whose questions can be answered, or null. */
+export function answerableId(messages: ChatMessage[]): string | null {
+  return answerable(messages)?.id ?? null;
 }
 
 /** What "Decide for me" answers each question with: the option the model
@@ -284,8 +301,14 @@ export function messagesFromBlocks(messages: MessageOut[]): ChatMessage[] {
     const clarBlock = m.blocks.find((b) => b.kind === "clarification");
     if (clarBlock) {
       const questions = questionsFromInput(clarBlock.input);
+      const turn = turnFromInput(clarBlock.input);
       if (questions.length)
-        out.push({ kind: "clarification", id: text ? `${id}-c` : id, questions });
+        out.push({
+          kind: "clarification",
+          id: text ? `${id}-c` : id,
+          questions,
+          ...(turn ? { turn } : {}),
+        });
     }
     if (m.role === "assistant" && m.version_id != null) {
       out.push({

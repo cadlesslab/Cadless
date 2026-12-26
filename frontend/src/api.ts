@@ -1415,13 +1415,13 @@ export async function streamChat(
       body: JSON.stringify({
         message,
         images: images.map((i) => ({ media_type: i.media_type, data: i.data })),
-        // A turn says both toggles, off as much as on. A form's answers name
-        // only the ones that are on: the reply continues the request its
-        // questions were asked about, and a toggle left out is one that
-        // request's own setting stands for.
-        ...(answers.length > 0
-          ? { ...(forge ? { forge } : {}), ...(assembly ? { assembly } : {}), answers }
-          : { forge, assembly }),
+        // Both toggles on every turn, off as much as on: what is on screen is
+        // what the user chose for this turn, a form's answers included.
+        forge,
+        assembly,
+        // The answers of a clarification form, each beside its question. Left
+        // off a turn that has none rather than sent empty.
+        ...(answers.length > 0 ? { answers } : {}),
       }),
       signal,
     });

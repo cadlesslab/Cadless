@@ -510,6 +510,46 @@ describe("ChatPanel", () => {
     );
   });
 
+  function askedWith(turn: { assembly: boolean; forge: boolean }): MessageOut[] {
+    const [said, asked] = clarifying();
+    const block = { kind: "clarification" as const, input: { ...asked.blocks[0].input, turn } };
+    return [said, { ...asked, blocks: [block] }];
+  }
+
+  it("shows the options of the turn that asked on the toggles, and sends them with the answer", async () => {
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, {
+      activeProjectId: 1,
+      projects: [project],
+      messages: askedWith({ assembly: true, forge: false }),
+    });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    expect(screen.getByRole("button", { name: /Forge/i })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), false, [], true,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
+  it("sends an option the user switched off before answering as off", async () => {
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    renderWithProviders(<ChatPanel />, {
+      activeProjectId: 1,
+      projects: [project],
+      messages: askedWith({ assembly: true, forge: true }),
+    });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    await waitFor(() => expect(assembly).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.click(assembly);
+    fireEvent.click(screen.getByRole("button", { name: "Yes, regenerate it" }));
+    expect(api.streamChat).toHaveBeenCalledWith(
+      1, "", expect.any(Function), expect.any(Object), true, [], false,
+      [{ question: "Regenerate it?", answer: "Yes, regenerate it" }],
+    );
+  });
+
   it("offers answers only to the questions the transcript ends on", () => {
     const later: MessageOut[] = [
       ...clarifying(),

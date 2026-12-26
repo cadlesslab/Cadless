@@ -12,7 +12,7 @@ import { useActiveProject, useActiveVersion, useStoreSelector } from "../state";
 import { useApp } from "../useApp";
 import { ChatComposer, type ComposerAttachment } from "./ChatComposer";
 import { ChatMessage, type OnAnswer } from "./ChatMessage";
-import { type ChatMessage as Msg, answerableId, chatTranscript } from "./chatModel";
+import { type ChatMessage as Msg, type TurnFlags, answerable, chatTranscript } from "./chatModel";
 import { EXAMPLE_PROMPTS } from "./examples";
 
 function EmptyState({ onPick, disabled }: { onPick: (p: string) => void; disabled: boolean }) {
@@ -196,6 +196,9 @@ export function ChatPanel({
   // that clears the field once a turn has gone out.
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const lastText = useRef("");
+  // The options the last turn went out with: those of a question it asks,
+  // until the transcript reloads with its own record of them.
+  const sentWith = useRef<TurnFlags | null>(null);
   const replay = useRef<() => void>(() => {});
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -251,6 +254,7 @@ export function ChatPanel({
     lastText.current = shown;
     const opted = forge;
     const optedAssembly = assembly;
+    sentWith.current = { forge: opted, assembly: optedAssembly };
     // A turn with no form is sent as it always was, with no argument for one.
     const send = () =>
       answers.length > 0
@@ -272,7 +276,25 @@ export function ChatPanel({
     activeProjectId == null || readOnly
       ? null
       : (answers, note, shown) => runChat(note, [], answers, shown);
-  const lastId = answerableId(messages);
+  const asking = answerable(messages);
+  const lastId = asking?.id ?? null;
+  // Questions that become answerable put the options of the turn that asked
+  // on the toggles, so an answer goes out as the request it continues unless
+  // the user switches one -- and what goes out is what the toggles show. From
+  // the transcript where it keeps them, else from the turn this panel sent.
+  // Once per question and per offer: the user's own switch stands after that,
+  // and an option that comes on offer later starts from the question too.
+  const askedForge = (asking?.turn ?? sentWith.current)?.forge;
+  const askedAssembly = (asking?.turn ?? sentWith.current)?.assembly;
+  const shownFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastId == null || askedForge === undefined || askedAssembly === undefined) return;
+    const key = `${lastId}|${offered.forge}|${offered.assembly}`;
+    if (shownFor.current === key) return;
+    shownFor.current = key;
+    setForge(offered.forge && askedForge);
+    setAssembly(offered.assembly && askedAssembly);
+  }, [lastId, askedForge, askedAssembly, offered.forge, offered.assembly]);
   function submit() {
     const text = value.trim();
     // A picture on its own is a request the server accepts, so an empty field

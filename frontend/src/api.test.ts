@@ -675,11 +675,12 @@ describe("chat SSE client", () => {
 
     await api.streamChat(7, "stainless", () => {}, undefined, false, [], true, answers);
 
-    // A form names only the toggles that are on: one it leaves out is kept as
-    // the turn that asked had it, and one sent off would switch it off.
+    // A form says both toggles as a typed turn does, off as much as on: the
+    // toggles on screen are the user's, and one switched off is sent as off.
     expect(JSON.parse(fetchFn.mock.calls[0][1].body)).toEqual({
       message: "stainless",
       images: [],
+      forge: false,
       assembly: true,
       answers,
     });

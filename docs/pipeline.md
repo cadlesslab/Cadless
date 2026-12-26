@@ -414,16 +414,20 @@ Instead the stored clarification replays to later turns as the assistant's own
 words ("I asked: 1. … (options: …; recommended: …)"), so the history holds each
 question with its answer and a provider need not repeat the questions as prose.
 Answers to a question the last reply did not ask, or sent when the transcript
-does not end on a clarification, are refused before the turn starts; a turn
-that failed, stopped or was interrupted after the answers were sent leaves the
-clarification answerable, so the same form can be sent again. An answer that is
-blank is refused at the boundary. A client that answers in `message` alone
-keeps working. Either way the answer keeps each of the `assembly` and `forge`
-opt-ins of the turn that asked — they are stored with the clarification —
-where its own request does not name that flag, as a tapped option or another
-client's form does not; a flag the request names, on or off, is the turn's own,
-so a message typed with a toggle off is not opted in by the question before it.
-The form names only the toggles that are on.
+does not end on a clarification, are refused before the turn starts. The
+question pending is the last reply's own, however that reply's turn ended: a
+turn that failed after asking still asked. A turn filed from a form's answers
+is stored marked as one, and where it failed, stopped or was interrupted the
+same form can be sent again, to the questions those answers were to; a message
+typed since ends that, whether or not its turn failed. An answer that is blank
+is refused at the boundary. A client that answers in `message` alone keeps
+working. The answer keeps each of the `assembly` and `forge` opt-ins of the
+turn that asked — they are stored with the clarification — only where its own
+request does not name that flag, as a tapped option of another client does
+not; a flag the request names, on or off, is the turn's own. The chat names
+both on every turn: when questions become answerable it sets its toggles to
+the options of the turn that asked, and an answer goes out with what the
+toggles then show, so the user can switch either off first.
 
 A turn may carry **reference images** alongside (or instead of) its text. They
 are gated at the request boundary — format, per-image and per-turn size, count,
