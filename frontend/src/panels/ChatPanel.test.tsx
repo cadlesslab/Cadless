@@ -561,8 +561,30 @@ describe("ChatPanel", () => {
     fireEvent.click(assembly);
     expect(assembly).toHaveAttribute("aria-pressed", "false");
 
+    // Gone from the screen for a moment, as when the turn's events are cleared
+    // before the transcript arrives, and back under the stored message's id.
+    act(() => store.set({ messages: [asked[0]] }));
     act(() => store.set({ messages: [asked[0], { ...asked[1], id: 9, seq: 9 }] }));
 
+    expect(screen.getByRole("button", { name: /Assembly/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("leaves the toggles as they are for a question stored without its turn's options", async () => {
+    // A question from before options were kept with it: what this panel last
+    // sent, in whatever project, says nothing of the turn that asked it.
+    vi.mocked(api.fetchPrintCapability).mockResolvedValueOnce(capabilityWith({ forge_enabled: true, assembly_enabled: true }));
+    const { store } = renderWithProviders(<ChatPanel />, { activeProjectId: 1, projects: [project] });
+    const assembly = await screen.findByRole("button", { name: /Assembly/i });
+    fireEvent.click(assembly);
+    send("a cube");
+    expect(api.streamChat).toHaveBeenCalledWith(1, "a cube", expect.any(Function), expect.any(Object), false, [], true);
+    await screen.findByRole("button", { name: "Retry" });
+    fireEvent.click(assembly);
+    expect(assembly).toHaveAttribute("aria-pressed", "false");
+
+    act(() => store.set({ messages: clarifying(), chatEvents: [] }));
+
+    await screen.findByRole("button", { name: "Yes, regenerate it" });
     expect(screen.getByRole("button", { name: /Assembly/i })).toHaveAttribute("aria-pressed", "false");
   });
 

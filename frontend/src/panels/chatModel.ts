@@ -141,16 +141,18 @@ function turnFromInput(input: Record<string, unknown> | null | undefined): TurnF
 /** The one message whose questions can be answered, with the options of the
  * turn that asked where the transcript keeps them: the last message that asks
  * any, whichever way its turn ended, unless the user has said something since.
- * Answers are to the last questions asked and to no earlier ones; a form whose
- * turn failed is sent again by Retry, not answered afresh. */
+ * `live` where it is the turn still on screen from its events and not yet the
+ * transcript's. Answers are to the last questions asked and to no earlier ones;
+ * a form whose turn failed is sent again by Retry, not answered afresh. */
 export function answerable(
   messages: ChatMessage[],
-): { id: string; questions: ClarificationQuestion[]; turn?: TurnFlags } | null {
+): { id: string; questions: ClarificationQuestion[]; live: boolean; turn?: TurnFlags } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.kind === "clarification") return { id: m.id, questions: m.questions, turn: m.turn };
+    if (m.kind === "clarification")
+      return { id: m.id, questions: m.questions, live: false, turn: m.turn };
     if (m.kind === "live-chat" && m.turn.clarification && m.turn.clarification.length > 0)
-      return { id: m.id, questions: m.turn.clarification };
+      return { id: m.id, questions: m.turn.clarification, live: true };
     if (m.kind === "user" || ((m.kind === "text" || m.kind === "image") && m.role === "user"))
       return null;
   }

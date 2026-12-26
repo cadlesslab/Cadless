@@ -281,14 +281,18 @@ export function ChatPanel({
   // Questions that become answerable put the options of the turn that asked
   // on the toggles, so an answer goes out as the request it continues unless
   // the user switches one -- and what goes out is what the toggles show. From
-  // the transcript where it keeps them, else from the turn this panel sent.
+  // the transcript where it keeps them; for a turn still on screen from its
+  // events, from what this panel sent it with. A question stored without them
+  // leaves the toggles as they are: what this panel last sent, perhaps in
+  // another project, says nothing of the turn that asked it.
   // Once per question and per offer: the user's own switch stands after that,
   // and an option that comes on offer later starts from the question too. A
   // question is known by its project, its words and the options it was asked
   // with, not by its message: the same one is on screen from the turn's events
   // and again, under another id, from the transcript reloaded after them.
-  const askedForge = (asking?.turn ?? sentWith.current)?.forge;
-  const askedAssembly = (asking?.turn ?? sentWith.current)?.assembly;
+  const askedWith = asking?.turn ?? (asking?.live ? sentWith.current : null);
+  const askedForge = askedWith?.forge;
+  const askedAssembly = askedWith?.assembly;
   const askedWords = asking ? JSON.stringify(asking.questions.map((q) => q.text)) : null;
   const shownFor = useRef<string | null>(null);
   useEffect(() => {
@@ -378,7 +382,8 @@ export function ChatPanel({
                     app={app}
                     onRetry={() => replay.current()}
                     onEdit={editLast}
-                    onAnswer={m.id === lastId ? answer : null}
+                    // A round's captures are pictures: none asks anything.
+                    onAnswer={null}
                   />
                 ))}
               </div>
