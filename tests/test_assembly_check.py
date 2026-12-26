@@ -10,17 +10,22 @@ import dataclasses
 import json
 import math
 
+import numpy as np
 import pytest
 
 from cadless.assembly_check import (
     CONTACT_CHECK,
+    MATING_TOLERANCE_MOST_MM,
     ORDER_ENDINGS,
     ORDER_ERROR_KINDS,
     PARTS_CHECKS,
+    POSE_MOVE_MOST_MM,
+    POSED_ENTRIES_MOST,
     AssemblyMeasurements,
     AssemblyReport,
     CheckRequest,
     declared_headings,
+    declared_poses,
     evaluate_assembly,
     evaluate_lone_part,
     evaluate_requested_size,
@@ -2098,6 +2103,16 @@ def test_a_request_carries_the_pose_each_part_goes_on_at():
         # Finite, and past what their products can be summed at.
         ([[], [], [[1, *[1.3e154] * 12]]], "does more than turn and move"),
         ([[], [], [[1, *[-1.7e308] * 12]]], "does more than turn and move"),
+        # A move no build is the size of: the kernel answers such a pose with
+        # an error or with a wrong ruling, so it is refused before the run.
+        (
+            [[], [[2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1e200]], []],
+            "slot 1 moves part 2 farther than 1000000 mm",
+        ),
+        (
+            [[], [], [[1, *_ASIDE[:3], -1000000.5, *_ASIDE[4:]]]],
+            "slot 2 moves part 1 farther than 1000000 mm",
+        ),
         # The part going on is ruled where it was built: moved aside for its
         # own step, a part that cannot go on would read as one that can.
         ([[], [], [[1, *_ASIDE], [2, *_ASIDE]]], "slot 2 places part 2, the part that goes on"),
@@ -2106,6 +2121,92 @@ def test_a_request_carries_the_pose_each_part_goes_on_at():
 def test_poses_that_cannot_be_used_are_refused_saying_which(poses, said):
     with pytest.raises(ValueError, match=said):
         read_check_request({"order": [0, 1, 2], "poses": poses})
+
+
+def _every_part_moved(count, slots):
+    """Poses for ``count`` parts whose first ``slots`` slots each move every other part."""
+    return [
+        [[part, *_ASIDE] for part in range(count) if part != slot] if slot < slots else []
+        for slot in range(count)
+    ]
+
+
+def test_poses_may_move_ten_thousand_parts_between_them_and_no_more():
+    # 101 others moved in each of 99 slots is 9,999 entries, and one more is the most.
+    order = list(range(102))
+    most = _every_part_moved(102, 99)
+    most[99] = [[0, *_ASIDE]]
+    assert sum(len(slot) for slot in most) == POSED_ENTRIES_MOST
+    assert read_check_request({"order": order, "poses": most}).poses == most
+    most[99].append([1, *_ASIDE])
+    with pytest.raises(ValueError, match="move more than 10000 parts between them"):
+        read_check_request({"order": order, "poses": most})
+
+
+@pytest.mark.parametrize("kind", ["of no such kind", None, 7])
+def test_an_error_ending_of_no_known_kind_is_read_as_no_record(kind):
+    # A kind is what a reader branches on: one nobody defined is no ending.
+    payload = {**dataclasses.asdict(_m()), "search": {"ending": "error", "kind": kind}}
+    assert AssemblyMeasurements.from_payload(payload).search is None
+    known = {**dataclasses.asdict(_m()), "search": {"ending": "error", "kind": "contact"}}
+    assert AssemblyMeasurements.from_payload(known).search == {"ending": "error", "kind": "contact"}
+
+
+def test_a_pair_s_own_tolerance_is_held_to_the_bound_every_tolerance_is():
+    # Past the bound a gap may be the distance between two boxes, which read
+    # against a wider tolerance would join parts that are not.
+    gaps = [[0, 1, MATING_TOLERANCE_MOST_MM + 1.0]]
+    wide = {frozenset((0, 1)): MATING_TOLERANCE_MOST_MM + 5.0}
+    neighbours, problems = mating_graph(gaps, 2, 1.0, pair_tolerances=wide)
+    assert problems == []
+    assert neighbours == {0: set(), 1: set()}
+    near = [[0, 1, MATING_TOLERANCE_MOST_MM]]
+    assert mating_graph(near, 2, 1.0, pair_tolerances=wide)[0] == {0: {1}, 1: {0}}
+
+
+def test_a_pose_may_move_a_part_as_far_as_the_bound_and_no_farther():
+    at_most = [1, *_ASIDE[:3], POSE_MOVE_MOST_MM, *_ASIDE[4:7], -POSE_MOVE_MOST_MM, *_ASIDE[8:]]
+    request = read_check_request({"order": [0, 1, 2], "poses": [[], [], [at_most]]})
+    assert request.poses[2] == [at_most]
+
+
+def _about_z(degrees, stored):
+    """A turn about z by ``degrees``, each number as ``stored`` keeps it, and no move."""
+    c, s = stored(math.cos(math.radians(degrees))), stored(math.sin(math.radians(degrees)))
+    return [c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [lambda value: float(np.float32(value)), lambda value: round(value, 7)],
+    ids=["float32", "seven decimals"],
+)
+def test_a_turn_kept_at_the_precision_files_keep_is_a_turn_and_is_made_exact(stored):
+    # A matrix read back from a file is a turn to seven figures, not to sixteen.
+    for degrees in range(7, 360, 7):
+        turn = _about_z(degrees, stored)
+        (_, _, slot) = declared_poses([[], [], [[1, *turn]]], 3)
+        ((part, numbers),) = slot
+        rows = [numbers[at : at + 3] for at in (0, 4, 8)]
+        for i, row in enumerate(rows):
+            for j, other in enumerate(rows):
+                dot = sum(a * b for a, b in zip(row, other, strict=True))
+                assert abs(dot - (i == j)) < 1e-12, (degrees, i, j)
+        assert numbers == pytest.approx(turn, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [1.00001, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.00001, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+    ],
+    ids=["a scale", "a shear", "a mirror"],
+)
+def test_what_is_a_hundredth_of_a_thousandth_from_a_turn_is_still_refused(turn):
+    with pytest.raises(ValueError, match="does more than turn and move"):
+        declared_poses([[], [], [[1, *turn]]], 3)
 
 
 def test_poses_are_given_for_no_order():

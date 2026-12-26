@@ -628,7 +628,18 @@ def _confirm_order(parts, budget, scene, labels, order, releases, poses=None):
             index, before = order[position], list(order[:position])
             pose = standing[index]
             if pose and pose not in posed:
-                stood = _stood(parts, pose)
+                try:
+                    stood = _stood(parts, pose)
+                except Exception:  # noqa: BLE001 - a pose nobody could build rules nothing
+                    return (
+                        None,
+                        {"outcome": "unreached"},
+                        [
+                            f"{_ORDER_UNCHECKED_PREFIX} the geometry kernel could not measure "
+                            "the parts where the declared pose stands them, so the order could "
+                            f"not be ruled at the pose declared for {_at(labels, index)}"
+                        ],
+                    )
                 posed[pose] = (stood, _Scene(stood), None)
             here, there, spheres = posed[pose] if pose else built
             if spheres is None:

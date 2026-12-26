@@ -144,9 +144,13 @@ to where it stands (`[]` for a step with every part as built). The part is then
 ruled against the parts placed before it as they stand at that pose, and a part
 blocked there is reported with the heading and the parts it met, its record
 saying `posed`; the pairs are still measured where the parts were built, and a
-search, where one runs, is of the parts as built. A scale, a shear or a mirror
-is refused, and so are more than 10,000 entries between the slots and an entry
-in a part's own slot for that part, which is ruled where it was built. An order
+search, where one runs, is of the parts as built. A turn is taken where its
+rows are a turn's to within a millionth, as one kept in single precision or
+written to seven decimals is, and is made exact before it is used; a scale, a
+shear or a mirror is refused, and so are a move of more than 1,000,000 mm along
+an axis, more than 10,000 entries between the slots, and an entry in a part's
+own slot for that part, which is ruled where it was built. A pose the kernel
+cannot stand the parts at leaves the order not established. An order
 confirmed with a pose at any step says `posed` in its record too. A worker of a
 release that takes no poses rules every step as built and says no `posed`:
 where poses were sent and it calls a part blocked at a step that has one, or

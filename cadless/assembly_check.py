@@ -348,9 +348,17 @@ def read_check_request(data: object) -> CheckRequest | None:
 #: the measurement works out afresh.
 POSED_ENTRIES_MOST = 10_000
 
+#: The farthest a pose may move a part along any axis, in millimetres: a
+#: kilometre, past any build and well short of where the kernel, asked to stand
+#: a part, answers with an error or rules a part in the way as clear of it.
+POSE_MOVE_MOST_MM = 1.0e6
+
 #: How far the product of two rows of a pose's turn may be from a turn's -- one
-#: for a row with itself, nought for two rows.
-_TURN_PRECISION = 1.0e-9
+#: for a row with itself, nought for two rows. What a turn kept in single
+#: precision, or written to seven decimals, is within; a scale or a shear of a
+#: hundredth of a thousandth is not. A turn within it is made exact before it is
+#: used (:func:`_exact_turn`).
+_TURN_PRECISION = 1.0e-6
 
 
 def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[float, ...]], ...]]:
@@ -407,6 +415,12 @@ def declared_poses(poses: object, count: int) -> list[tuple[tuple[int, tuple[flo
                 raise ValueError(
                     f"the pose in slot {position} does more than turn and move part {part}"
                 )
+            numbers = _exact_turn(numbers)
+            if any(abs(numbers[at]) > POSE_MOVE_MOST_MM for at in (3, 7, 11)):
+                raise ValueError(
+                    f"the pose in slot {position} moves part {part} farther than "
+                    f"{POSE_MOVE_MOST_MM:.0f} mm"
+                )
             moved[part] = tuple(numbers)
         read.append(tuple(sorted(moved.items())))
     return read
@@ -427,6 +441,28 @@ def _turns_and_moves(numbers: Sequence[float]) -> bool:
     (a, b, c), (d, e, f), (g, h, k) = rows
     # Rows that are a turn's or a mirror's: the sign of this tells them apart.
     return a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g) > 0.0
+
+
+def _exact_turn(numbers: Sequence[float]) -> list[float]:
+    """Twelve numbers that are a turn within :data:`_TURN_PRECISION`, with the turn
+    made exact: its rows at unit length and square to one another, the move as given.
+
+    The first row keeps its direction, the second what of its own is square to
+    the first, and the third is the one square to both, so a turn stays a turn.
+    """
+    first, second = numbers[0:3], numbers[4:7]
+    length = math.sqrt(math.fsum(a * a for a in first))
+    first = [a / length for a in first]
+    along = math.fsum(a * b for a, b in zip(first, second, strict=True))
+    second = [b - along * a for a, b in zip(first, second, strict=True)]
+    length = math.sqrt(math.fsum(b * b for b in second))
+    second = [b / length for b in second]
+    third = [
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    ]
+    return [*first, numbers[3], *second, numbers[7], *third, numbers[11]]
 
 
 def declared_headings(

@@ -2825,6 +2825,66 @@ def test_a_part_is_confirmed_at_the_pose_declared_for_its_step(no_search):
     assert posed.releases[2] == [0.0, 0.0, 1.0]
 
 
+def test_a_binding_order_that_was_blocked_is_an_order_ruled(no_search):
+    # Blocked is a ruling: the check ran to its end and found the part in the way.
+    m = measure_assembly(_peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP)
+    assert m.declared["outcome"] == "blocked"
+    assert m.search["ending"] == "ruled"
+    assert "kind" not in m.search
+
+
+@pytest.mark.parametrize("centre", [(math.inf, 0.0, 0.0), (math.nan, 0.0, 0.0)])
+def test_a_part_whose_box_is_not_finite_has_no_placed_box(centre):
+    # A corner that is not a number is one no payload can carry.
+    m = measure_assembly([_Awkward(), _Awkward(centre=centre)])
+    assert m.placed_boxes == [[-5.0, -5.0, -5.0, 5.0, 5.0, 5.0], []]
+
+
+def _gate_lifted(by):
+    return [[], [], [[1, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, by]]]
+
+
+def test_a_part_in_the_way_is_not_cleared_by_moving_it_past_what_the_kernel_can_rule(no_search):
+    # Lifted straight up the gate is still over the peg, however far. Past
+    # 1e15 mm the kernel called the peg free; such a move is no build's.
+    near = measure_assembly(
+        _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=_gate_lifted(1e5)
+    )
+    assert near.declared["outcome"] == "blocked"
+    for far in (1e18, 1e100, 1e200, 1e308):
+        m = measure_assembly(
+            _peg_under_a_gate(), order=[0, 1, 2], releases=_GOING_UP, poses=_gate_lifted(far)
+        )
+        assert m.declared == {"binds": True, "outcome": "mismatch"}, far
+        assert m.order is None
+        assert any("farther than" in reason for reason in m.unchecked)
+
+
+def test_a_pose_the_kernel_cannot_build_leaves_the_order_not_established(no_search):
+    # A part the kernel fails to stand where the pose puts it: said as an order
+    # that could not be ruled, where it raised and the whole build was lost.
+    parts = _peg_under_a_gate()
+    gate = parts[1]
+    placed = gate.moved
+
+    def moved(location):
+        if abs(location.position.X - 30.0) < 1e-9:
+            raise RuntimeError("Standard_ConstructionError")
+        return placed(location)
+
+    gate.moved = moved
+
+    m = measure_assembly(
+        parts, order=[0, 1, 2], releases=_GOING_UP, poses=[[], [], [[1, *_GATE_ASIDE]]]
+    )
+
+    assert m.declared == {"binds": True, "outcome": "unreached"}
+    assert m.order is None
+    (why,) = [reason for reason in m.unchecked if reason.startswith("assembly order:")]
+    assert "could not be ruled at the pose declared for part 3" in why
+    assert m.search["ending"] == "error"
+
+
 def test_a_part_blocked_at_its_declared_pose_names_the_part_the_heading_and_what_it_met(
     no_search,
 ):

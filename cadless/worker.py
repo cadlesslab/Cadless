@@ -1723,7 +1723,7 @@ def _read_asked(check, kinds):
             check = {field.name: getattr(check, field.name) for field in fields(check)}
         try:
             check = read_check_request(check)
-        except (ValueError, ArithmeticError) as refused:
+        except ValueError as refused:
             return ExecResult(
                 ok=False, error=f"the assembly check's request cannot be used: {refused}"
             )
