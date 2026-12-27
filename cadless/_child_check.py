@@ -58,7 +58,7 @@ def read_request(check_file: str):
 
 
 def assembly_measured(
-    parts: list,
+    parts: tuple,
     names: list[str],
     *,
     request,
@@ -73,7 +73,8 @@ def assembly_measured(
     build of one part has no relation to measure and is left alone, unless an
     order was declared for it: whether that order is this build's is then for
     the measurement to say, where saying nothing would leave the caller to take
-    silence for agreement. ``names`` are the names the build's tree gave, so
+    silence for agreement. ``parts`` arrive as a tuple, which nothing here can
+    add to or reorder: they are the child's, exported after this. ``names`` are the names the build's tree gave, so
     what the measurement could not establish is worded as everything else a
     reader is shown; ``elapsed`` is how long the child has run, and ``scale``
     what the parts were scaled by from the units overlaps are reported in.
@@ -95,4 +96,7 @@ def assembly_measured(
             asked["poses"] = request.poses
     if request is not None and request.probe_budget is not None:
         asked["probe_budget"] = request.probe_budget
-    return asdict(measure_assembly(parts, time_budget=budget, names=names, scale=scale, **asked))
+    # A list of its own for the measurement, which takes one: the child's stays
+    # as it was whatever is done to this one.
+    measured = measure_assembly(list(parts), time_budget=budget, names=names, scale=scale, **asked)
+    return asdict(measured)

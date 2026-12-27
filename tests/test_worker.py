@@ -7,6 +7,7 @@ import logging
 import marshal
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -420,6 +421,39 @@ def test_a_multi_part_build_reports_assembly_measurements_when_asked():
     assert res.assembly is not None
     assert len(res.assembly.part_bboxes) == 2
     assert res.assembly.order is not None
+
+
+def test_asking_for_the_check_changes_no_byte_of_what_a_build_keeps(tmp_path):
+    """What asks the measurement is no part of a leaf's key, so it must leave a
+    build's kept solids as they are: the files the store keeps are the same
+    bytes whether or not a check was asked of the build."""
+    code = "from build123d import *\nresult = Box(20, 20, 10) + Pos(20.2, 0, 0) * Box(20, 20, 10)\n"
+    from cadless.assembly_check import CheckRequest
+
+    plain, asked = tmp_path / "plain", tmp_path / "asked"
+
+    first = run_code(code, export_dir=str(plain), kinds=["stl", "step"])
+    second = run_code(
+        code, export_dir=str(asked), kinds=["stl", "step"], check=CheckRequest(order=[0, 1])
+    )
+
+    assert first.ok and second.ok, (first.error, second.error)
+    assert second.assembly is not None and first.assembly is None
+    kept = sorted(path.name for path in plain.iterdir())
+    assert kept == sorted(path.name for path in asked.iterdir())
+    assert any(name.startswith("solid_") for name in kept)
+
+    def held(path):
+        # A STEP file's header says when it was written, and nothing else here does.
+        written_at = rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+        return (
+            re.sub(written_at, b"", path.read_bytes())
+            if path.suffix == ".step"
+            else path.read_bytes()
+        )
+
+    for name in kept:
+        assert held(plain / name) == held(asked / name), name
 
 
 def test_a_build_that_did_not_ask_carries_no_assembly_measurements():
@@ -1766,7 +1800,7 @@ def test_a_build_clears_an_earlier_build_s_kept_solids(tmp_path, capsys):
 
 
 def test_a_build_asked_for_no_glb_or_step_keeps_no_solid_and_places_none(tmp_path):
-    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["stl"])
+    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["stl", "step"])
 
     assert res.ok
     assert [p for p in tmp_path.glob("solid_*") if p.suffix in (".glb", ".step")] == []
@@ -1900,7 +1934,7 @@ def test_a_build_of_more_parts_than_a_layout_may_hold_leaves_none_and_stands(tmp
     # Its parts are written one by one, which takes most of the usual clock.
     cfg = Settings(worker_url="", exec_timeout_secs=120.0)
 
-    res = run_code(code, export_dir=str(tmp_path), kinds=["stl"], config=cfg)
+    res = run_code(code, export_dir=str(tmp_path), kinds=["stl", "step"], config=cfg)
 
     assert res.ok
     assert list(tmp_path.glob("solid_*.brep")) == []
@@ -1971,7 +2005,7 @@ def test_a_measurement_leaves_no_solid(tmp_path):
     kit["solids"] = [base64.b64encode(data).decode("ascii") for data in kit["solids"]]
 
     measured = worker.measure_locally(
-        kit, export_dir=str(out), scale=1.0, check=None, kinds=["stl"], config=Settings()
+        kit, export_dir=str(out), scale=1.0, check=None, kinds=["stl", "step"], config=Settings()
     )
 
     assert measured.ok, measured.error

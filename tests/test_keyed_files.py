@@ -41,7 +41,7 @@ PINNED_RUN_AND_BAKE = {
     "api_subset.py": "594ed096cf03c4239c829ee92f4da23a52ef4254c90ce10a0c5f26003386931e",
     "params.py": "dc8b9232dac9814f627d9b85252eda6f3923d4d97c0eb401d9333a8060820cc0",
     "child_launch.py": "44b85ab03d13efaaf662fa36337fd57380ec62c234b3aa3f899b1444a32194b0",
-    "_worker_child.py": "b5807b120383100846371a90339e47cb00f30fd923c8b015b3a79cdf9618754e",
+    "_worker_child.py": "958d6454b4682c0b1720c4fe06827101d4b7c9cc8da5b08bcc35b1c79bb980f5",
     "assembly_tree.py": "03c296d09a398cc4926b650a2c2f5f2ba5a6bd56924ac5f6db60526c7e42486d",
     "exporters.py": "4f5939f3468f2ff3671d4c871ea2d7ca9da39dc580fd0420ccff2ebd9d1d0ea5",
     "solid_bytes.py": "5acb0a071b50de79c20e6bff0b010caa3ecdf80a2256457c48f9c5b26630a5b6",
@@ -58,7 +58,7 @@ PINNED_HELPER_SOURCES = {
 PINNED_FONTS = "fbdcc5a7c8a91226b5e07fb81b00e9aee7e92040955f6f9d9584f93a7bebc7e4"
 
 # ``runtime_digest`` of the run-and-bake pins: the line the docs carry.
-PINNED_RUN_AND_BAKE_DIGEST = "d8b7de240e32eb48805a7edb6fcc62e9456510a3eaebc4fd24189d274b3a5baa"
+PINNED_RUN_AND_BAKE_DIGEST = "9c603412f03560a8e3597b504352c65ddb5bc70c2b6c0c1d90b0f1f91b1ade50"
 
 _MOVED = (
     "{files} changed, and a leaf key covers every byte of it: this commit moves every "
@@ -74,6 +74,9 @@ def _sha256(name: str) -> str:
 
 
 def test_no_commit_moves_the_leaf_keys_without_saying_so() -> None:
+    """Policy lock: a leaf key covers these files whole, so a commit that changes
+    one moves every key, and the pin makes that a decision. Losing it, a release
+    that changes no build again costs every catalog a rebuild of every solid."""
     pinned = {**PINNED_RUN_AND_BAKE, **PINNED_HELPER_SOURCES}
     keyed = {*RUN_AND_BAKE_FILES, *(name for files in HELPER_SOURCES.values() for name in files)}
     assert set(pinned) == keyed, "a file joined or left the keyed files: pin it, and say so"
@@ -122,8 +125,8 @@ def engine_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_rewording_the_prompt_or_the_asking_of_the_check_keeps_every_leaf_key(
     engine_copy: Path, name: str
 ) -> None:
-    """3.5.0 moved every key for twelve lines of prompt wording and two lines that
-    hand a declared pose to the check, neither of which changed a build."""
+    """A release moved every key for a reworded prompt and for handing one more
+    field of a request to the check, neither of which changed a build."""
     before = _leaf_keys()
     changed = engine_copy / name
     changed.write_text(changed.read_text(encoding="utf-8") + "\n_LATER = 1\n", encoding="utf-8")

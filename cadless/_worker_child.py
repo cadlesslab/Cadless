@@ -597,10 +597,12 @@ def _finish(
         parts = _parts_to_export(result, tree, export_scale)
         # What is asked of the measurement, and the asking, are beside this file
         # rather than in it: they shape no solid, and are no part of a leaf's key.
+        # Handed the parts as a tuple, so code no key covers cannot add to, drop
+        # from or reorder what is exported and kept below.
         from cadless._child_check import assembly_measured  # noqa: PLC0415 - lazy
 
         assembly = assembly_measured(
-            parts,
+            tuple(parts),
             [part.name for part in tree.parts],
             request=request,
             check_assembly=check_assembly,
