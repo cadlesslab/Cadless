@@ -2026,6 +2026,16 @@ def rulings(monkeypatch):
 
 
 @pytest.fixture
+def stopped_clock(monkeypatch):
+    """The measurement's clock held at one reading, so the seconds a budget says
+    it spent are none whatever the machine is doing: read from the real clock,
+    a tenth of a second passes on a busy one and the figure asserted moves."""
+    import cadless.assembly_measure as module
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: 489.5)
+
+
+@pytest.fixture
 def no_search(monkeypatch):
     import cadless.assembly_measure as module
 
@@ -2200,7 +2210,7 @@ def test_a_hint_of_other_parts_leaves_the_search_to_rule():
     assert m.unchecked == []
 
 
-def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search):
+def test_a_budget_spent_on_a_declared_order_is_reported_as_that(no_search, stopped_clock):
     # Enough for the one pair, and nothing for the sweep the heading needs.
     m = measure_assembly(_touching_pair(), probe_budget=2, order=[0, 1], releases=[[], [1, 0, 0]])
     assert m.declared == {"binds": True, "outcome": "unreached"}
@@ -2780,7 +2790,7 @@ def test_a_search_that_ruled_says_so_with_what_it_spent():
     assert measure_assembly(_caged()).search["ending"] == "ruled"
 
 
-def test_a_search_out_of_budget_says_what_it_spent_of_what_it_was_allowed():
+def test_a_search_out_of_budget_says_what_it_spent_of_what_it_was_allowed(stopped_clock):
     # Probes for the one pair, and none for the sweep its first heading needs.
     m = measure_assembly(_touching_pair(), probe_budget=2, time_budget=60.0)
     assert m.order is None
