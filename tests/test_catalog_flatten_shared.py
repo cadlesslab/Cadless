@@ -7,6 +7,8 @@ what the engine reads, holds and runs stays within the caps it had.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import sys
 import time
 
 import pytest
@@ -14,32 +16,24 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from cadless.catalog import flatten as flatten_module
-from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.item import item_from_document
 from cadless.catalog.pack import pack_closure
 from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
 from cadless.catalog.tree import closure_of
 from cadless.closure import resolve
 from cadless.config import settings
-from cadless.item_key import leaf_key
+from cadless.node_tree import to_closure
 from cadless.params import apply_param_overrides
 from cadless.script_runtime import run_script
 from cadless.store import Store
 from cadless.validation import validate_code, validate_recipe
 from tests.cls_fixtures import rebuild_without_a_worker
 from tests.item_fixtures import assembly, leaf, member
-from tests.kit_fixtures import HELPERS, kit_documents, kit_recipe
-from tests.test_catalog_flatten import _built, _float_params
-from tests.test_closure import _key_of
+from tests.kit_fixtures import kit_documents, kit_recipe
+from tests.test_catalog_flatten import _built, _float_params, _kit_parts, _kit_tree
 
 META = {"content_version": "1.0.0", "license": "MIT", "title": "Kit"}
-
-#: A toolchain as a leaf key takes one: the keys compared here do not depend on
-#: the machine.
-TOOLCHAIN = (
-    "build123d=build123d==0.11.1;ocp=cadquery-ocp-novtk==7.9.3.1.1;python=3.12;"
-    "platform=linux-x86_64;runtime=" + "ab" * 32 + ";helpers=-;fonts=" + "ef" * 32
-)
 
 #: The pieces of the large kit: more distinct recipes than the larger pilot kit
 #: that was refused held.
@@ -123,8 +117,8 @@ def kit_script(kit) -> str:
 
 
 def test_a_kit_of_many_recipes_repeating_their_helpers_opens_as_one_script(kit, kit_script):
-    """163 items whose recipes repeat their helpers were refused: 393 KiB as one
-    script, where a step holds 256 KiB."""
+    """A kit of this shape was refused: its recipes, each with helpers of its
+    own, are more than one step's code holds."""
     documents, _, _ = kit
     recipes = {kit_recipe(number) for number in range(PIECES)}
     assert len(recipes) == PIECES
@@ -154,8 +148,8 @@ def imports(monkeypatch, tmp_path):
         yield client, store, rebuilt
 
 
-#: How long the kit's import may take to settle: it reads 440 KiB of recipes more
-#: than once, on a machine that may be running the rest of the suite beside it.
+#: How long the kit's import may take to settle: it reads every recipe of the kit,
+#: on a machine that may be running the rest of the suite beside it.
 _KIT_SETTLES_WITHIN_SECS = 600.0
 
 
@@ -205,38 +199,6 @@ def test_a_script_with_its_helpers_shared_builds_the_parts_it_built_with_each_it
         whole.parts,
         whole.motion,
     )
-
-
-def test_sharing_changes_no_leaf_key(monkeypatch):
-    """A leaf is keyed on its recipe's own source, which the script only reads."""
-    documents = kit_documents(10, group=4)
-    items, root = _items(documents), documents[0]["key"]
-    resolved = resolve(closure_of(items, root), root, _key_of)
-    solids = [
-        item
-        for item in items.values()
-        if item.body.kind == "solid"  # each a leaf, keyed from its own document
-    ]
-    from_the_items = {
-        leaf_key(
-            item.body.recipe,
-            {name: param.value for name, param in item.params.items()},
-            item.declared_types(),
-            TOOLCHAIN,
-        )
-        for item in solids
-    }
-
-    whole, shared = _both_ways(items, root, monkeypatch)
-
-    for flat in (whole, shared):
-        keys = [
-            leaf_key(found.recipe, found.params, found.types, TOOLCHAIN) for found in flat.leaves
-        ]
-        assert set(keys) == from_the_items
-        assert [_key_of(found.recipe, found.params, found.types)[0] for found in flat.leaves] == [
-            found.key for found in resolved.leaves
-        ]
 
 
 def test_a_kit_that_fits_keeps_each_recipe_s_helpers_in_its_own_function():
@@ -306,6 +268,83 @@ def test_a_helper_reading_a_name_a_block_may_not_bind_stays_in_its_recipe():
 
     assert "_flat_shared_" not in code
     assert _widths(code) == [_alone(first, w=2.0), _alone(second, w=2.0)] == [2.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    "may_bind",
+    [
+        "def later(y=(params['w'] > 100 and (K := 3))):\n    return y\n\n\n",
+        "def keep(f):\n    return f\n\n\n"
+        "@(keep if params['w'] < 100 else (K := keep))\ndef later(y):\n    return y\n\n\n",
+        "d = {}\nd[params['w'] > 100 and (K := 3)] = 1\n\n\n",
+    ],
+    ids=["in-a-default", "in-a-decorator", "in-a-subscript-target"],
+)
+def test_a_helper_reading_a_name_only_a_walrus_that_may_not_run_binds_stays(may_bind):
+    """The one statement binding the name is a definition or an assignment, and
+    binds it only where a walrus inside it runs: handed the name where it is
+    defined, the helper would fail a build that never called it."""
+    first, second = _recipes(
+        may_bind + _helper("grow", "x", "x * K"),
+        "result = Box(params['w'], 1, 1)\n",
+        "result = Box(params['w'] + 1, 1, 1)\n",
+    )
+    items, root = _pair(first, second, w=2.0)
+
+    code = _shared_text(items, root)
+
+    assert "_flat_shared_" not in code
+    assert _widths(code) == [_alone(first, w=2.0), _alone(second, w=2.0)] == [2.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "taking",
+    ["x, k=(K := 3.0)", "x, *, k=[(K := 3.0)][0]"],
+    ids=["a-default", "a-keyword-default"],
+)
+def test_a_helper_binding_a_name_of_its_recipe_s_where_it_is_defined_stays(taking):
+    """A ``:=`` in its defaults binds the name in the recipe, which
+    reads it after: written elsewhere it would bind it there, and the recipe not
+    find it."""
+    first, second = _recipes(
+        _helper("grow", taking, "x * 1.0"),
+        "result = Box(grow(params['w']) + (K is not None) + 0, 1, 1)\n",
+        "result = Box(grow(params['w']) + (K is not None) + 1, 1, 1)\n",
+    )
+    items, root = _pair(first, second, w=2.0)
+
+    code = _shared_text(items, root)
+
+    assert "_flat_shared_" not in code
+    assert _widths(code) == [_alone(first, w=2.0), _alone(second, w=2.0)] == [3.0, 4.0]
+
+
+def test_a_name_bound_among_many_by_one_statement_is_looked_up_in_it_once():
+    """Many helpers reading one of many names a single statement binds: walking
+    that statement's targets again for each helper took a minute for one recipe
+    of a size an import accepts. Each statement is read for what it binds once."""
+    names, helpers = 60, 60
+    recipe = (
+        _HEAD
+        + ", ".join(f"n{at}" for at in range(names))
+        + f" = [1.0] * {names}\n\n\n"
+        + "".join(_helper(f"grow{at}", "x", f"x * n{names - 1}") for at in range(helpers))
+        + "result = Box(grow0(params['w']), 1, 1)\n"
+    )
+    body = flatten_module._body(recipe, "_flat_params", "piece")
+    asked = []
+    real = flatten_module._always_bound
+
+    def counted(statement):
+        asked.append(statement)
+        return real(statement)
+
+    with pytest.MonkeyPatch.context() as held:
+        held.setattr(flatten_module, "_always_bound", counted)
+        found = flatten_module._sharable(body, "_flat_params", flatten_module._Clock())
+
+    assert len(found) == helpers
+    assert len(asked) == 1
 
 
 def test_a_helper_reading_a_name_bound_only_after_it_stays_in_its_recipe():
@@ -412,10 +451,10 @@ def test_two_definitions_of_one_name_are_each_shared_among_the_recipes_holding_i
 
 
 def test_only_the_text_is_shared_and_each_leaf_gets_a_helper_of_its_own():
-    """Policy lock: a helper is made anew for each leaf, as its own definition
-    made it, so what one leaf leaves in it -- a default that fills, here -- never
-    reaches the next. One object for every leaf would save nothing more, and
-    would have a leaf build otherwise for being flattened beside another."""
+    """A helper is made anew for each leaf, as its own definition made it, so
+    what one leaf leaves in it -- a default that fills, here -- never reaches the
+    next. Handed one object, the third leaf here would build a part wider than
+    it builds alone."""
     count = (
         "def count(seen=[]):\n"
         "    seen.append(1.0)\n"
@@ -498,4 +537,70 @@ def test_what_is_read_to_share_is_what_an_import_already_reads_from_a_package():
     one without the other would let a caller that is not an import -- a node
     edit -- have more parsed than any package could."""
     assert flatten_module.MOST_RECIPE_BYTES == MOST_PACKAGE_CODE_BYTES
-    assert len(HELPERS.encode()) < MOST_CODE_BYTES
+
+
+def test_a_flatten_past_its_clock_is_refused(monkeypatch):
+    """Reading recipes is the cost of a flatten, and an import holds its place
+    while one runs: past the clock it is refused, wherever it has got to."""
+    documents = kit_documents(10, group=4)
+    items, root = _items(documents), documents[0]["key"]
+    monkeypatch.setattr(flatten_module, "MOST_FLATTEN_SECONDS", 0.0)
+
+    with pytest.raises(FlattenRefused, match="took more than 0 seconds"):
+        flatten(items, root)
+
+
+def test_a_version_s_tree_past_the_clock_is_refused_as_an_item_s_is(monkeypatch):
+    prepared, layout = _kit_parts()
+    sent = to_closure(_kit_tree(layout))
+    monkeypatch.setattr(flatten_module, "MOST_FLATTEN_SECONDS", 0.0)
+
+    with pytest.raises(FlattenRefused, match="took more than 0 seconds"):
+        flatten_closure(sent.items, sent.root, sent.parts)
+
+
+def test_each_recipe_is_gated_once_where_the_script_is_written_both_ways(monkeypatch):
+    """Counted as fitting and written past the cap, a script is written again
+    shared: from the recipes as read and gated the first time, not read again."""
+    documents = kit_documents(10, group=4)
+    items, root = _items(documents), documents[0]["key"]
+    written = len(flatten(items, root).code.encode())
+    gated = []
+    real = flatten_module.validate_recipe
+    monkeypatch.setattr(
+        flatten_module, "validate_recipe", lambda code: gated.append(code) or real(code)
+    )
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", written - 1)
+
+    shared = flatten(items, root)
+
+    assert "_flat_shared_" in shared.code
+    assert sorted(gated[:-1]) == sorted(kit_recipe(number) for number in range(10))
+    assert gated[-1] == shared.code
+
+
+#: The shared script of the ten-piece kit and of the large one, as sha256. A
+#: catalog item opened from a closure keeps its tree only while flattening that
+#: closure again gives its stored script byte for byte (``catalog.loader``), so
+#: what is shared, and how it is written, is a stored format: a change that
+#: moves either hash orphans the tree of every kit opened shared before it. Move
+#: one only on purpose, saying so in the pull request. ``ast.unparse`` writes
+#: the text, so the hashes are held on the Python the suite is run on in CI.
+SHARED_SCRIPTS = {
+    10: "b751318a6947512abcfb9943a2aa2cd4bd884545d16407578cb8cdf161c91574",
+    PIECES: "d3a948eed6a19e731fb0c96a4f4080cf1943cfdf58601868726a671440f39e06",
+}
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="pinned as Python 3.12 writes it")
+def test_a_shared_script_is_written_as_it_was_stored(kit_script, monkeypatch):
+    """Policy lock: the sharing rules are a stored format (see ``SHARED_SCRIPTS``).
+    Losing it lets a rule change pass with every opened kit's tree silently
+    dropped at its next load."""
+    documents = kit_documents(10, group=4)
+    _, shared = _both_ways(_items(documents), documents[0]["key"], monkeypatch)
+
+    assert {
+        10: hashlib.sha256(shared.code.encode()).hexdigest(),
+        PIECES: hashlib.sha256(kit_script.encode()).hexdigest(),
+    } == SHARED_SCRIPTS

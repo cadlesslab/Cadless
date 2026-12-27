@@ -377,7 +377,16 @@ recipe by 256 KiB and the distinct recipes together by 1 MiB
 (`flatten.MOST_RECIPE_BYTES`, which is `rebuild.MOST_PACKAGE_CODE_BYTES`), refused
 before any recipe is read, as is a tree whose params and largest recipe are past
 256 KiB by themselves. The script that results is still at most 256 KiB, so what is
-gated, stored and run as the item's one step is what a step always could be. It runs every
+gated, stored and run as the item's one step is what a step always could be. A
+flatten is also held to 60 seconds of its thread's processor time
+(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes, and refused past it:
+reading recipes is what it costs, and an import holds its place while one runs.
+
+What is shared, and how it is written, is a stored format. An item opened from a
+closure keeps its tree only while flattening that closure again gives its stored
+script byte for byte, so a change to the sharing rules would drop the tree of every
+kit opened shared before it. `tests/test_catalog_flatten_shared.py` pins the hash of
+two shared scripts; move one only on purpose, and say so in the release notes. It runs every
 leaf under one build's time and memory limits, where the closure gives each leaf its
 own, so a tree the closure builds can run out of either flattened.
 

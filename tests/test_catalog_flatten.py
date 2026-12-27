@@ -1040,6 +1040,12 @@ def test_a_tree_the_closure_refuses_is_refused():
             "result = Box(params['w'], 1, 1)\n",
             "'piece' does not pass the recipe gate",
         ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+            "d[params['w'] > 100 and (len := 1)] = 2\n"
+            "result = Box(len([params['w']]), 1, 1)\n",
+            "binds 'len', which the runtime provides, where a use may come first",
+        ),
     ],
     ids=[
         "read",
@@ -1068,6 +1074,7 @@ def test_a_tree_the_closure_refuses_is_refused():
         "yield-in-a-lambda",
         "await",
         "ungated",
+        "walrus-in-a-subscript-target",
     ],
 )
 def test_a_leaf_recipe_that_would_not_build_alike_inside_a_script_is_refused(recipe, refusal):
