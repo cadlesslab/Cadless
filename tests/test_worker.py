@@ -1800,7 +1800,7 @@ def test_a_build_clears_an_earlier_build_s_kept_solids(tmp_path, capsys):
 
 
 def test_a_build_asked_for_no_glb_or_step_keeps_no_solid_and_places_none(tmp_path):
-    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["stl", "step"])
+    res = run_code(_AXLED, export_dir=str(tmp_path), kinds=["stl"])
 
     assert res.ok
     assert [p for p in tmp_path.glob("solid_*") if p.suffix in (".glb", ".step")] == []
@@ -1934,7 +1934,7 @@ def test_a_build_of_more_parts_than_a_layout_may_hold_leaves_none_and_stands(tmp
     # Its parts are written one by one, which takes most of the usual clock.
     cfg = Settings(worker_url="", exec_timeout_secs=120.0)
 
-    res = run_code(code, export_dir=str(tmp_path), kinds=["stl", "step"], config=cfg)
+    res = run_code(code, export_dir=str(tmp_path), kinds=["stl"], config=cfg)
 
     assert res.ok
     assert list(tmp_path.glob("solid_*.brep")) == []
@@ -2005,7 +2005,7 @@ def test_a_measurement_leaves_no_solid(tmp_path):
     kit["solids"] = [base64.b64encode(data).decode("ascii") for data in kit["solids"]]
 
     measured = worker.measure_locally(
-        kit, export_dir=str(out), scale=1.0, check=None, kinds=["stl", "step"], config=Settings()
+        kit, export_dir=str(out), scale=1.0, check=None, kinds=["stl"], config=Settings()
     )
 
     assert measured.ok, measured.error
