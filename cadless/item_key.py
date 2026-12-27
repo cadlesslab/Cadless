@@ -583,7 +583,11 @@ _NAMED_BINDINGS = (
 #: made in ``child_launch.py``, which is; the child refuses to run under any other
 #: interpreter settings than the ones that file sets. So a change to the worker's
 #: clocks, caps, messages or transport keeps every key, and so does a change to how
-#: it carries a solid the child left, which is not keyed at all.
+#: it carries a solid the child left, which is not keyed at all. Nor are two files
+#: that stand beside keyed ones and shape no solid: ``api_subset_doc.py``, the
+#: words that describe the allow-list to a model, and ``_child_check.py``, what the
+#: child asks of the measurement of a build it has finished. A change to any file
+#: named here moves every key, so ``tests/test_keyed_files.py`` pins their bytes.
 RUN_AND_BAKE_FILES = (
     "script_runtime.py",
     "api_subset.py",

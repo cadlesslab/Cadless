@@ -50,20 +50,28 @@ the namespace a script runs in are one layer.
 `BUILD123D_WITHHELD`, `COPY_NAMES`, `SCRIPT_BUILTINS` and `WRITABLE_ATTRIBUTES`
 also decide what the namespace hands a script and what it checks after the
 script runs; `BANNED_IMPORT_MODULES` only names, for the policy snapshot, the
-modules that most need refusing. `API_SUBSET_DOC` is the prose the system prompt
-embeds. (`ALLOWED_EXAMPLE` and `REJECTED_EXAMPLE` are test fixtures, not prompt
-content.) Allowing a new import is one entry in a
+modules that most need refusing. Allowing a new import is one entry in a
 frozenset — you should almost never need to touch the walker. The file and
 `validation.py` are copied into the server as they are, so `validation.py`
 takes the policy in its one `from cadless.api_subset import (` statement and
-nothing else from the package.
+nothing else from the package, and `api_subset.py` imports nothing at all.
+
+**The words for the model live beside the policy, in
+`cadless/api_subset_doc.py`.** `API_SUBSET_DOC` is the prose the system prompt
+embeds and `RESULT_SHAPE` what the prompts say `result` may be.
+(`ALLOWED_EXAMPLE` and `REJECTED_EXAMPLE` are test fixtures, not prompt
+content.) They are apart because a leaf key covers the whole bytes of
+`api_subset.py` ([item-keys.md](./item-keys.md#the-toolchain)): in that file,
+a reworded sentence moved every key and rebuilt every stored solid, and here
+it moves none. A copy of `api_subset.py` kept elsewhere that reads any of
+those four names takes `api_subset_doc.py` as well.
 
 Two cautions. Every relaxation is a security decision rather than a convenience
 patch, for the reasons ADR-0003 gives.
 
 And **the gate and the prompt are only partly wired together.** The builtins
-line of `API_SUBSET_DOC` is built from `SCRIPT_BUILTINS`, but the rest is
-hand-written prose. Adding `numpy` to `ALLOWED_IMPORT_MODULES` widens what the
+line of `API_SUBSET_DOC` is built from `SCRIPT_BUILTINS` and its fonts from
+`SHIPPED_FONTS`, but the rest is hand-written prose. Adding `numpy` to `ALLOWED_IMPORT_MODULES` widens what the
 validator accepts while the prompt still tells the model that only build123d,
 `math` and `copy` are available — so the capability exists and nothing ever uses
 it. Change both in the same commit.
@@ -581,7 +589,10 @@ than failing.
 - [ ] Policy changes made in `api_subset.py`, not in the AST walker
 - [ ] Any widened allow-list, builtin or handed-over name justified as a
       security decision, not convenience
-- [ ] `API_SUBSET_DOC` updated in the same commit as any allow-list change
+- [ ] `API_SUBSET_DOC` (in `api_subset_doc.py`) updated in the same commit as any
+      allow-list change
+- [ ] No prompt wording added to `api_subset.py`: it is keyed, and
+      `tests/test_keyed_files.py` fails a change to it until its pin is moved
 - [ ] Scripts run only through `script_runtime.run_script`, never another
       `exec` (`tests/test_script_reach.py` holds `cadless/`, `backend/` and
       `worker/` to that one)

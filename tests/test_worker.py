@@ -588,7 +588,7 @@ def test_a_dangling_link_where_a_part_file_goes_is_cleared(tmp_path):
 def test_the_measurement_takes_a_share_of_the_time_left():
     """A build that already ran long is not pushed past its own timeout."""
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     share = assembly_measure.MEASUREMENT_TIME_SHARE
     assert measurement_budget(30.0, 0.0) == pytest.approx(30.0 * share)
@@ -598,7 +598,7 @@ def test_the_measurement_takes_a_share_of_the_time_left():
 
 def test_a_worker_with_no_clock_measures_on_the_fixed_budget():
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     assert measurement_budget(0.0, 5.0) == assembly_measure.MEASUREMENT_TIME_BUDGET_SECONDS
 
@@ -2552,7 +2552,7 @@ _BRIDGE_THEN_KEYS = {"order": [0, 3, 1, 2], "releases": [[], _ALONG_A_KEY, _ALON
 
 def test_a_budget_the_caller_asks_for_is_kept_where_it_is_the_smaller():
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     share = assembly_measure.MEASUREMENT_TIME_SHARE
     assert measurement_budget(30.0, 0.0, 4.0) == 4.0
@@ -2561,7 +2561,7 @@ def test_a_budget_the_caller_asks_for_is_kept_where_it_is_the_smaller():
 
 
 def test_a_worker_with_no_clock_measures_on_the_budget_it_is_asked_for():
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     assert measurement_budget(0.0, 5.0, 77.0) == 77.0
 

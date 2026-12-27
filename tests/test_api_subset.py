@@ -3,6 +3,7 @@
 import ast
 
 from cadless import api_subset as a
+from cadless import api_subset_doc as d
 
 
 def test_allowed_and_banned_modules_are_disjoint():
@@ -19,12 +20,12 @@ def test_is_module_allowed_takes_the_exact_name_only():
 
 def test_examples_are_syntactically_valid_python():
     # Both examples must parse; only their *policy* validity differs.
-    ast.parse(a.ALLOWED_EXAMPLE)
-    ast.parse(a.REJECTED_EXAMPLE)
+    ast.parse(d.ALLOWED_EXAMPLE)
+    ast.parse(d.REJECTED_EXAMPLE)
 
 
 def test_allowed_example_only_imports_allowed_modules():
-    tree = ast.parse(a.ALLOWED_EXAMPLE)
+    tree = ast.parse(d.ALLOWED_EXAMPLE)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert a.is_module_allowed(node.module)
@@ -34,7 +35,7 @@ def test_allowed_example_only_imports_allowed_modules():
 
 
 def test_rejected_example_trips_the_policy():
-    tree = ast.parse(a.REJECTED_EXAMPLE)
+    tree = ast.parse(d.REJECTED_EXAMPLE)
     banned_hits = [
         n.names[0].name
         for n in ast.walk(tree)
@@ -54,7 +55,7 @@ def test_describe_policy_snapshot():
 def test_the_brief_asks_for_clearance_only_where_a_joint_moves():
     # Told to leave clearance at every joint, a table was built with its top
     # hovering over legs a clearance short of the length asked.
-    said = " ".join(a.API_SUBSET_DOC.split())
+    said = " ".join(d.API_SUBSET_DOC.split())
     assert "clearance at every joint" not in said
     assert "rests on or is fastened to another meets it face to face" in said
     assert "Leave clearance only at a joint that moves or is printed in place" in said

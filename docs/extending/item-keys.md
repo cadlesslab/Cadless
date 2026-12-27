@@ -297,6 +297,39 @@ code moves every key as well, a single part's included. A key names the solid, s
 file exported from it in some format depends on that format's exporter as well,
 and is keyed with it by whatever stores it.
 
+### What moves the keyed files, and their pin
+
+A leaf key covers whole files, so any byte of one moves every key, whether or
+not it changes a build. Two kinds of change did that for nothing and are now
+kept out of them:
+
+- **The words for the model.** The prompt's account of the allow-list
+  (`API_SUBSET_DOC`, `RESULT_SHAPE`) and its two examples are in
+  `cadless/api_subset_doc.py`, which no key covers. `api_subset.py` holds only
+  what the gate and the runtime read, and imports nothing.
+- **What is asked of the check of a finished build.** Reading a check request,
+  the share of the clock the measurement gets, and the call that hands the
+  measurement the parts already built are in `cadless/_child_check.py`, which
+  no key covers; the measurement and the check it calls never were keyed.
+  Everything else stays in `_worker_child.py`, keyed whole: its `--measure`
+  mode and the export run through the same function that bakes a build's
+  solid and report through the child's own state, so there is no clean line to
+  cut them along. A change to how a finished build is exported, or to how the
+  child reports, still moves every key.
+
+`tests/test_keyed_files.py` pins the sha256 of every keyed engine file (the
+run-and-bake files, the helpers' sources, the fonts' digest). A commit that
+changes one fails there until the pin is moved on purpose, with a row here
+saying what moved the keys and why. The digest below is `runtime_digest` of
+the run-and-bake files alone, without `build123d requirements`, so it is the
+same on every machine.
+
+| Engine | Run-and-bake files | What moved them |
+| --- | --- | --- |
+| 3.3.0, 3.4.0 | `3afb72eb1f95028218e33fb7ab67ff25a74a4c2390b759a3679995812a702886` | |
+| 3.5.0 | `f976b993bdf5e8c155dac47a11088c14b331492889be2edfa379d3b4480c322b` | prompt wording in `api_subset.py`, and two lines of `_worker_child.py` handing a declared pose to the check; no build changed |
+| after 3.5.0 | `d8b7de240e32eb48805a7edb6fcc62e9456510a3eaebc4fd24189d274b3a5baa` | the prompt text and the asking of the check moved out of the keyed files, as above: every leaf key moves once more, for the last time for either reason; no build changed |
+
 ## Leaf keys
 
 `leaf_key(source, params, types, toolchain)` takes the toolchain as text, so a key

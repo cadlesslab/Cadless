@@ -194,30 +194,6 @@ def _not_a_shape_payload(result) -> dict:
     return {"ok": False, "error": message, "error_type": "TypeError", "message": message}
 
 
-def measurement_budget(wall_secs: float, elapsed: float, asked: float | None = None) -> float:
-    """How many seconds the assembly measurement may spend.
-
-    A share of the time left rather than of the whole clock: the clock covers the
-    build, the measurement and the export together, and a build that already ran
-    long would otherwise be pushed past it by the measurement and return nothing.
-    With no clock to divide, the fixed budget.
-
-    ``asked`` is a figure the caller set for itself. It is kept where it is the
-    smaller and never lengthens the share: the export comes after the
-    measurement on the same clock, so a measurement let run past its share can
-    leave the files unwritten and the whole build unreported, where one stopped
-    at its share says what it did not establish and the files are written. A
-    caller that wants longer lengthens the clock. With no clock there is
-    nothing to stay inside, and the figure asked for stands.
-    """
-    from cadless import assembly_measure  # noqa: PLC0415 - lazy, as below
-
-    if wall_secs <= 0:
-        return assembly_measure.MEASUREMENT_TIME_BUDGET_SECONDS if asked is None else asked
-    share = max(0.0, wall_secs - elapsed) * assembly_measure.MEASUREMENT_TIME_SHARE
-    return share if asked is None else min(asked, share)
-
-
 def _error_payload(exc: BaseException, code: str, *, prefix: str = "") -> dict:
     """Build the structured failure payload for one execution exception.
 
@@ -619,39 +595,21 @@ def _finish(
         tree = _read_tree(result, export_scale)
         summary["parts"] = tree.as_payload()["parts"]
         parts = _parts_to_export(result, tree, export_scale)
-        # A request asks for the measurement, whatever the flag says. A build of
-        # one part has no relation to measure and is left alone, unless an order
-        # was declared for it: whether that order is this build's is then for
-        # the measurement to say, where saying nothing would leave the caller
-        # to take silence for agreement.
-        declares = request is not None and request.order is not None
-        if (check_assembly or request is not None) and (len(parts) > 1 or declares):
-            from dataclasses import asdict  # noqa: PLC0415 - lazy, as the exporters are
+        # What is asked of the measurement, and the asking, are beside this file
+        # rather than in it: they shape no solid, and are no part of a leaf's key.
+        from cadless._child_check import assembly_measured  # noqa: PLC0415 - lazy
 
-            from cadless.assembly_measure import measure_assembly  # noqa: PLC0415
-
-            budget = measurement_budget(
-                wall_secs,
-                time.monotonic() - _STARTED,
-                None if request is None else request.time_budget,
-            )
-            # Handed on only where it was asked, so a measurement nothing was
-            # asked of is called as it always was.
-            asked: dict = {}
-            if declares:
-                asked.update(order=request.order, releases=request.releases, binds=request.binds)
-                if request.poses is not None:
-                    asked["poses"] = request.poses
-            if request is not None and request.probe_budget is not None:
-                asked["probe_budget"] = request.probe_budget
-            # The names the tree gave, so what the measurement could not
-            # establish is worded as everything else a reader is shown.
-            names = [part.name for part in tree.parts]
-            summary["assembly"] = asdict(
-                measure_assembly(
-                    parts, time_budget=budget, names=names, scale=measure_scale, **asked
-                )
-            )
+        assembly = assembly_measured(
+            parts,
+            [part.name for part in tree.parts],
+            request=request,
+            check_assembly=check_assembly,
+            wall_secs=wall_secs,
+            elapsed=time.monotonic() - _STARTED,
+            scale=measure_scale,
+        )
+        if assembly is not None:
+            summary["assembly"] = assembly
         if export_dir:
             from pathlib import Path  # noqa: PLC0415 - lazy, as below
 
@@ -861,11 +819,10 @@ def _asked(check_file: str, kinds_text: str):
     """
     request = None
     if check_file:
-        from cadless.assembly_check import read_check_request  # noqa: PLC0415 - lazy, as below
+        from cadless._child_check import read_request  # noqa: PLC0415 - lazy, as below
 
         try:
-            with open(check_file, encoding="utf-8") as fh:  # trusted path from parent
-                request = read_check_request(json.load(fh))
+            request = read_request(check_file)
         except (OSError, ValueError, RecursionError) as refused:
             _emit({"ok": False, "error": f"the assembly check's request cannot be used: {refused}"})
             return None
@@ -948,6 +905,7 @@ def _load_kernel() -> None:
     from OCP.BRepMesh import BRepMesh_IncrementalMesh  # noqa: PLC0415 - as above
     from OCP.OSD import OSD_ThreadPool  # noqa: PLC0415 - as above
 
+    import cadless._child_check  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.assembly_measure  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.assembly_tree  # noqa: F401, PLC0415 - loaded before the limit
     import cadless.exporters  # noqa: F401, PLC0415 - loaded before the limit

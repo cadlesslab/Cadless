@@ -1126,6 +1126,7 @@ _NOT_HASHED = {
     "validation": "the code gate: it refuses a recipe or lets it run, never shapes it",
     "joinery": "a helper, hashed into the leaves that call it",
     "assembly_measure": "measures the parts it is given",
+    "_child_check": "asks that measurement of the parts a build already made, and reads the request for it; what it returns goes in the report, never in a solid",
     "assembly_check": "the record of those measurements",
     "config": "clocks, limits and addresses",
     "print_fit": "reads the sizes a build reports",
