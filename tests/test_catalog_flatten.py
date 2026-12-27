@@ -336,10 +336,12 @@ def test_a_tree_the_cap_holds_exactly_still_flattens(monkeypatch):
 
 
 def test_what_a_deep_tree_brings_is_counted_in_full_before_a_line_is_written(monkeypatch):
-    # A byte under what is counted for it: its two recipes, its two calls, its nine
-    # parts and sixteen groups, each with the prefix as often as it is written.
-    # Leaving out any of them, or the prefix anywhere, counts it under the cap.
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 8301)
+    # A byte under what is counted for it whatever its recipes share: the larger of
+    # its two recipes, its two calls, its nine parts and sixteen groups, each with
+    # the prefix as often as it is written. Leaving out any of them, or the prefix
+    # anywhere, counts it under the cap. The smaller recipe is not counted here:
+    # what it holds could be written once with the larger one's.
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 8301 - len(JAW.encode()))
 
     def unwritten(*args, **kwargs):
         raise AssertionError("wrote a script already past the cap")
@@ -347,7 +349,7 @@ def test_what_a_deep_tree_brings_is_counted_in_full_before_a_line_is_written(mon
     monkeypatch.setattr(flatten_module, "_Script", unwritten)
     items, root = _deep_chain()
 
-    with pytest.raises(FlattenRefused, match="more than 8301 bytes"):
+    with pytest.raises(FlattenRefused, match=f"more than {8301 - len(JAW.encode())} bytes"):
         flatten(items, root)
 
 
@@ -838,7 +840,9 @@ def test_a_release_of_no_length_is_no_heading():
 
 
 def test_a_tree_past_the_cap_is_refused_before_it_is_resolved(monkeypatch):
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
+    # Past it by one recipe alone, which nothing shared with another takes out.
+    assert len(SCREW.encode()) > 100
+    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 100)
 
     def unreached(*args, **kwargs):
         raise AssertionError("resolved a tree already past the cap")
@@ -846,7 +850,7 @@ def test_a_tree_past_the_cap_is_refused_before_it_is_resolved(monkeypatch):
     monkeypatch.setattr(flatten_module, "resolve", unreached)
     items, root = _fixture_plate()
 
-    with pytest.raises(FlattenRefused, match="more than 200 bytes"):
+    with pytest.raises(FlattenRefused, match="more than 100 bytes"):
         flatten(items, root)
 
 
