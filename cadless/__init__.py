@@ -7,4 +7,4 @@ isolated worker, and exporting STEP (engineering) + glTF (display).
  for the locked architecture decisions.
 """
 
-__version__ = "3.4.0"
+__version__ = "3.5.0"

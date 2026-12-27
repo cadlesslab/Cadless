@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.5.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.4.0...backend-v3.5.0) (2026-12-26)
+
+
+### Features
+
+* say how the order check ended, note parts that stand apart, pose a step, and answer a clarification as one form ([#239](https://github.com/cadlesslab/Cadless/issues/239)) ([569403b](https://github.com/cadlesslab/Cadless/commit/569403bd69b310b99bab0fb0c8d8e5410865c8fb))
+
 ## [3.4.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.3.0...backend-v3.4.0) (2026-12-25)
 
 
