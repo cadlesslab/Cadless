@@ -1,18 +1,25 @@
 /** Generated-code panel: syntax highlight, copy, collapse, error line. */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { IconButton, Tooltip, useToast } from "../components";
-import { extractErrorLine, highlightLines } from "./codeHighlight";
+import { extractErrorLine, highlightPython } from "./codeHighlight";
 
 const COLLAPSE_THRESHOLD = 12; // lines shown when collapsed
+
+/** The most lines drawn at once. A kit's script can hold tens of thousands, and
+ * a row is highlighted and laid out for each one drawn; copying takes them all. */
+export const MOST_ROWS = 2000;
 
 export function CodePanel({ code, error }: { code: string; error?: string | null }) {
   const toast = useToast();
   const [collapsed, setCollapsed] = useState(false);
-  const lines = highlightLines(code);
+  const lines = useMemo(() => code.replace(/\n$/, "").split("\n"), [code]);
   const errorLine = extractErrorLine(error);
   const collapsible = lines.length > COLLAPSE_THRESHOLD;
-  const shown = collapsed && collapsible ? lines.slice(0, COLLAPSE_THRESHOLD) : lines;
+  const most = collapsed && collapsible ? COLLAPSE_THRESHOLD : MOST_ROWS;
+  // Only the lines drawn are highlighted, so a long script costs what is shown of it.
+  const shown = useMemo(() => lines.slice(0, most).map(highlightPython), [lines, most]);
+  const hidden = lines.length - shown.length;
 
   async function copy() {
     try {
@@ -49,8 +56,10 @@ export function CodePanel({ code, error }: { code: string; error?: string | null
             </div>
           );
         })}
-        {collapsed && collapsible && (
-          <div className="code-line code-more">… {lines.length - COLLAPSE_THRESHOLD} more lines</div>
+        {hidden > 0 && (
+          <div className="code-line code-more">
+            … {hidden} more lines{collapsed ? "" : " (Copy code takes the whole script)"}
+          </div>
         )}
       </pre>
     </div>
