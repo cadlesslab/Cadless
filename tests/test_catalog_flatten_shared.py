@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import sys
 import time
 
@@ -640,22 +641,52 @@ def test_each_recipe_is_gated_once_where_the_script_is_written_both_ways(monkeyp
 #: what is shared, and how it is written, is a stored format: a change that
 #: moves either hash orphans the tree of every kit opened shared before it. Move
 #: one only on purpose, saying so in the pull request. ``ast.unparse`` writes
-#: the text, so the hashes are held on the Python the suite is run on in CI.
+#: the text, so the hashes are held for each Python by its minor version: one
+#: with none recorded fails in CI, so a new Python cannot change what is stored
+#: unseen.
 SHARED_SCRIPTS = {
-    10: "b751318a6947512abcfb9943a2aa2cd4bd884545d16407578cb8cdf161c91574",
-    PIECES: "d3a948eed6a19e731fb0c96a4f4080cf1943cfdf58601868726a671440f39e06",
+    (3, 12): {
+        10: "b751318a6947512abcfb9943a2aa2cd4bd884545d16407578cb8cdf161c91574",
+        PIECES: "d3a948eed6a19e731fb0c96a4f4080cf1943cfdf58601868726a671440f39e06",
+    },
 }
 
 
-@pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="pinned as Python 3.12 writes it")
+def _stored_scripts(version: tuple[int, int], in_ci: bool) -> dict[int, str]:
+    """The hashes held for Python ``version``. With none: a failure in CI, where a
+    Python the hashes were never taken on must not pass, and a skip elsewhere."""
+    stored = SHARED_SCRIPTS.get(version)
+    if stored is None:
+        said = f"no shared script is pinned as Python {version[0]}.{version[1]} writes it"
+        if in_ci:
+            pytest.fail(f"{said}: record its hashes in SHARED_SCRIPTS, or stored trees can move")
+        pytest.skip(said)
+    return stored
+
+
+def test_a_python_no_script_is_pinned_for_fails_in_ci_and_is_skipped_elsewhere():
+    def ended(in_ci: bool) -> type | None:
+        # Caught here by name: a skip let through would skip this test too.
+        try:
+            _stored_scripts((3, 99), in_ci=in_ci)
+        except (pytest.fail.Exception, pytest.skip.Exception) as raised:
+            return type(raised)
+        return None
+
+    assert _stored_scripts((3, 12), in_ci=True) is SHARED_SCRIPTS[3, 12]
+    assert ended(in_ci=True) is pytest.fail.Exception
+    assert ended(in_ci=False) is pytest.skip.Exception
+
+
 def test_a_shared_script_is_written_as_it_was_stored(kit_script, monkeypatch):
     """Policy lock: the sharing rules are a stored format (see ``SHARED_SCRIPTS``).
     Losing it lets a rule change pass with every opened kit's tree silently
     dropped at its next load."""
+    stored = _stored_scripts(sys.version_info[:2], in_ci=bool(os.environ.get("CI")))
     documents = kit_documents(10, group=4)
     _, shared = _both_ways(_items(documents), documents[0]["key"], monkeypatch)
 
     assert {
         10: hashlib.sha256(shared.code.encode()).hexdigest(),
         PIECES: hashlib.sha256(kit_script.encode()).hexdigest(),
-    } == SHARED_SCRIPTS
+    } == stored

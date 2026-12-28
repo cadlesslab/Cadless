@@ -391,7 +391,8 @@ What is shared, and how it is written, is a stored format. An item opened from a
 closure keeps its tree only while flattening that closure again gives its stored
 script byte for byte, so a change to the sharing rules would drop the tree of every
 kit opened shared before it. `tests/test_catalog_flatten_shared.py` pins the hash of
-two shared scripts; move one only on purpose, and say so in the release notes. It runs every
+two shared scripts for each Python it has been run on, and fails in CI on one it has
+none for; move one only on purpose, and say so in the release notes. It runs every
 leaf under one build's time and memory limits, where the closure gives each leaf its
 own, so a tree the closure builds can run out of either flattened.
 
