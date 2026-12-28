@@ -8,7 +8,8 @@ stable and cacheable.
 
 from __future__ import annotations
 
-from cadless.api_subset import API_SUBSET_DOC, RESULT_SHAPE, RESULT_VARIABLE
+from cadless.api_subset import RESULT_VARIABLE
+from cadless.api_subset_doc import API_SUBSET_DOC, RESULT_SHAPE
 from cadless.params import PARAMS_VARIABLE
 
 _ROLE = """\

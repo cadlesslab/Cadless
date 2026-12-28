@@ -17,6 +17,19 @@ The script:
   once for each distinct leaf with a dict of its own holding that leaf's params.
   Two placements of one recipe that differ only in params are two calls, and
   two solids.
+- **A function several recipes repeat written once**, where the script would not
+  fit otherwise. A kit's recipes tend to open with the same helper functions,
+  and a script of a hundred of them is mostly those. A top-level function that
+  two or more recipes define alike -- the same text once comments and layout
+  are gone -- is written once, as a function that defines it and returns it,
+  taking the names of the recipe's own that it reads; each recipe calls that
+  where its definition stood. So each recipe still gets a function object of
+  its own, made where and when its own definition made one, from the values
+  its own names held there: only the text is shared, and nothing a leaf does
+  to its helper reaches another leaf. Shared only where every such name is
+  bound once, before the definition, by a statement that always binds it; any
+  other definition stays where it stands. A script that fits without this is
+  written without it, byte for byte as it always was.
 - **Each recipe's imports in its own function**, a ``*`` written out as the
   names the recipe reads from that module. Hoisted to the top, one recipe's
   ``from math import *`` would put ``math.pow`` in place of the builtin every
@@ -48,8 +61,35 @@ Bounded by :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, the most a step's
 code may hold: the script is a version's code, and one past it could not be
 carried as a step. Every leaf's params are in the script, so a tree of a few
 small documents can ask for a script many times their size; what it must hold
-is counted from the closure before any recipe is read, and a tree past the cap
-is refused then.
+whatever is shared -- every param, and its largest recipe -- is counted from the
+closure before any recipe is read, and a tree past the cap is refused then.
+
+What is read to write it is bounded too, since recipes that repeat their
+helpers hold more than the script they share them into: each recipe by
+``MOST_CODE_BYTES``, so no one parse costs more than a step's does, and the
+distinct recipes together by :data:`MOST_RECIPE_BYTES`, which is
+:data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES`, the most code an
+import reads from one package already. So sharing lets a tree bring no more
+code than a package could before, and what is gated, stored and run is one
+script within the cap a step always had.
+
+And how long it takes is bounded, by :data:`MOST_FLATTEN_SECONDS` of its
+thread's processor time, for every caller: an import, a node edit, a load
+checking that an opened item is still its closure's. The worst case is that
+clock and one recipe more: the clock is looked at between recipes and between
+a recipe's definitions, and reading one recipe at the cap -- keying it, gating
+it, turning it into a function -- is a few seconds of processor time, its
+gate the longest stretch of them. A recipe is walked a fixed number of times
+however many names it binds, a definition is left unshared where its symbol
+table would take long to read (:data:`MOST_SCOPE_WORK`), and each
+statement of a recipe is read once for what it binds, however many
+definitions read a name of it, so no recipe within the cap costs its size
+squared to share.
+
+What is shared and how it is written is a stored format: a load keeps an
+opened item's tree only where flattening its closure again gives the stored
+script byte for byte (``catalog.loader``), so a change to these rules is a
+change to every kit opened shared before it, and is made on purpose.
 
 One script runs every leaf under one build's time and memory limits, where the
 closure builds each leaf in a child of its own under limits of its own; so a
@@ -77,6 +117,8 @@ import functools
 import hashlib
 import json
 import math
+import symtable
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -84,7 +126,7 @@ from cadless.assembly_guide import motion_payload
 from cadless.assembly_motion import CHAPTERED, HEADING_EPSILON, require_chapters, require_motion
 from cadless.assembly_tree import NAME_MAX, readable
 from cadless.catalog.item import ItemV2, Placement, SolidBody
-from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
 from cadless.catalog.tree import closure_of
 from cadless.closure import (
     HERE,
@@ -108,6 +150,22 @@ PARAM_SEPARATOR = ":"
 
 #: What a leaf's name joins the names on its path with.
 PATH_SEPARATOR = "/"
+
+#: The most bytes the distinct recipes of one tree may hold together, each as
+#: written: what is read, parsed and compared to write one script. The script
+#: itself is held to ``MOST_CODE_BYTES``; recipes that repeat their helpers hold
+#: more than the script that shares them, and this is what bounds that -- by the
+#: most code an import reads from one package, so no more than is read already.
+MOST_RECIPE_BYTES = MOST_PACKAGE_CODE_BYTES
+
+#: The most seconds of its thread's processor time one flatten may take. Reading
+#: recipes is what a flatten costs -- each is parsed to be keyed, gated, and
+#: turned into a function -- and whoever asked waits for it: an import holds one
+#: of the few places imports have. Processor time rather than the wall's, so a
+#: busy machine refuses nothing it would write when idle. Looked at between
+#: recipes and between a recipe's definitions, so a flatten runs past it by at
+#: most what one recipe within ``MOST_CODE_BYTES`` costs to read once.
+MOST_FLATTEN_SECONDS = 60.0
 
 #: What a recipe may not hold at its top level: each is refused outside a
 #: function, and inside the one it is wrapped in would end it or turn it into
@@ -174,27 +232,30 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     """The item ``root`` heads in ``items``, by key, as one script.
 
     Raises :class:`FlattenRefused` for whatever the closure refuses; for a
-    script past ``MOST_CODE_BYTES``, counted from the closure before any recipe
-    is read; for a recipe, or the script, that does not pass the recipe gate;
+    script past ``MOST_CODE_BYTES`` even with what its recipes repeat written
+    once, and for recipes past :data:`MOST_RECIPE_BYTES` together, each counted
+    from the closure before any recipe is read; for a recipe, or the script,
+    that does not pass the recipe gate;
     and for a recipe that would build otherwise as the body of a function --
     one that yields anywhere, returns or awaits at its top level, imports ``*``
     inside a block, binds a name the runtime also provides where a use of it may
-    come first, or changes by name what it imports.
+    come first, or changes by name what it imports; and for a tree that takes
+    more than :data:`MOST_FLATTEN_SECONDS` of processor time to write.
     """
+    clock = _Clock()
     try:
         closure = closure_of(items, root)
-        _bounded(_least_size(closure.values()))
+        _readable(closure.values())
         item = items[root]
         if isinstance(item.body, SolidBody):
             return _solid(item)
-        resolved = resolve(closure, root, _identity())
+        resolved = resolve(closure, root, _identity(clock))
+        leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
+        code = _written(leaves, resolved.parts, clock)
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
-    leaves, ordinals = _leaves(resolved.leaves, resolved.parts)
-    prefix = _prefix({leaf.recipe for leaf in leaves})
-    _bounded(_written_size(leaves, resolved.parts, prefix))
-    code = _Script(leaves, prefix).write(resolved.parts)
-    _gated(code, "the script written")
+    except _PastTheClock:
+        raise FlattenRefused(_past_the_clock()) from None
     return Flattened(
         code=code,
         params=_literal(leaves),
@@ -220,7 +281,7 @@ def flatten_closure(
     built: the whole recipe run once for each set of params its parts share,
     and the solid at the part's place taken from it, moved back by where that
     build placed it, so it stands at its own origin as the store keeps it.
-    Refused as :func:`flatten` refuses, and for a stored leaf ``parts`` does not
+    Refused as :func:`flatten` refuses, its clock included, and for a stored leaf ``parts`` does not
     name: no recipe builds it alone, so no script can hold it.
     """
     parts = parts or {}
@@ -230,21 +291,21 @@ def flatten_closure(
         )
     if isinstance(items.get(root), Leaf):
         raise FlattenRefused("a tree that is one leaf is its own recipe, not a flattened script")
+    clock = _Clock()
     try:
         # Each build once, as the script writes it, not once for each part
         # placed from it: a build's params are written once.
         builds = {(part.recipe, _params_key(part.params)): part for part in parts.values()}
         recipes = [Leaf(part.recipe, part.params) for part in builds.values()]
-        _bounded(_least_size([*items.values(), *recipes]))  # type: ignore[list-item]
-        resolved = resolve(items, root, _identity())
+        _readable([*items.values(), *recipes])  # type: ignore[list-item]
+        resolved = resolve(items, root, _identity(clock))
         whole = _parts_of(resolved.leaves, parts)
+        leaves, ordinals = _leaves(whole, resolved.parts)
+        code = _written(leaves, resolved.parts, clock)
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
-    leaves, ordinals = _leaves(whole, resolved.parts)
-    prefix = _prefix({leaf.recipe for leaf in leaves})
-    _bounded(_written_size(leaves, resolved.parts, prefix))
-    code = _Script(leaves, prefix).write(resolved.parts)
-    _gated(code, "the script written")
+    except _PastTheClock:
+        raise FlattenRefused(_past_the_clock()) from None
     return Flattened(
         code=code, params=_literal(leaves), leaves=tuple(leaves), parts=ordinals, motion=None
     )
@@ -294,7 +355,33 @@ def _readable_place(part: PartOf) -> bool:
         return False
 
 
-def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
+class _PastTheClock(Exception):
+    """A flatten has taken more than :data:`MOST_FLATTEN_SECONDS`. Not a refusal
+    itself, so nothing between here and the flatten takes it for one of its own."""
+
+
+def _past_the_clock() -> str:
+    return (
+        f"it took more than {MOST_FLATTEN_SECONDS:g} seconds to read its recipes, the most "
+        "one script is written in: it needs fewer or smaller recipes"
+    )
+
+
+class _Clock:
+    """The processor time one flatten has taken, from where it was started."""
+
+    def __init__(self) -> None:
+        self.started = time.thread_time()
+
+    def check(self) -> None:
+        """Raise :class:`_PastTheClock` once :data:`MOST_FLATTEN_SECONDS` have gone."""
+        if time.thread_time() - self.started >= MOST_FLATTEN_SECONDS:
+            raise _PastTheClock
+
+
+def _identity(
+    clock: _Clock | None = None,
+) -> Callable[[str, Mapping[str, object], Mapping[str, str]], tuple[str, str]]:
     """What tells two leaves apart for the closure, for one call of :func:`flatten`.
 
     A recipe as a leaf key reads it, and its typed params: so two recipes that
@@ -303,10 +390,12 @@ def _identity() -> Callable[[str, Mapping[str, object], Mapping[str, str]], tupl
     recipe is read once, however many params it is placed with.
     """
     canonical: dict[str, bytes] = {}
+    clock = clock or _Clock()
 
     def identity(recipe: str, params: Mapping[str, object], types: Mapping[str, str]):
         text = canonical.get(recipe)
         if text is None:
+            clock.check()
             text = canonical[recipe] = canonical_recipe(recipe)
         return hashlib.sha256(text + b"\0" + canonical_params(params, types)).hexdigest(), ""
 
@@ -341,18 +430,54 @@ def _size(text: str) -> int:
     return len(text.encode("utf-8", "surrogatepass"))
 
 
-def _least_size(closure: Iterable[Leaf | Members]) -> int:
-    """A first measure of a script of ``closure``, taken before anything is resolved:
-    each distinct recipe as written, and the name and value of each param of each of
-    the closure's leaves. Recipes are counted as written, comments and all, so it
-    is a cap on what the recipes bring rather than a bound below the script."""
+def _readable(closure: Iterable[Leaf | Members]) -> None:
+    """Refuse ``closure`` for what it brings, before anything is resolved or read.
+
+    What no sharing takes out of a script -- the name and value of each param of
+    each leaf, and the largest recipe -- is held to ``MOST_CODE_BYTES``, and the
+    distinct recipes together to :data:`MOST_RECIPE_BYTES`. Recipes are counted
+    as written, comments and all, so each is a cap on what the recipes bring
+    rather than a bound below the script."""
     recipes = set()
-    size = 0
+    params = 0
     for item in closure:
         if isinstance(item, Leaf):
             recipes.add(item.recipe)
-            size += sum(_size(name) + _size(str(v)) for name, v in item.params.items())
-    return size + sum(_size(recipe) for recipe in recipes)
+            params += sum(_size(name) + _size(str(v)) for name, v in item.params.items())
+    sizes = [_size(recipe) for recipe in recipes]
+    _bounded(params + max(sizes, default=0))
+    if sum(sizes) > MOST_RECIPE_BYTES:
+        raise FlattenRefused(
+            f"its recipes hold more than {MOST_RECIPE_BYTES} bytes together, the most that "
+            "are read to write one script"
+        )
+
+
+def _written(leaves: list[FlatLeaf], parts: Sequence[dict], clock: _Clock) -> str:
+    """The script of ``leaves`` placing ``parts``, gated: as it always was where that
+    fits ``MOST_CODE_BYTES``, and otherwise with what its recipes repeat written once.
+
+    Counted before a line is written, and refused then where even its lines and
+    its largest recipe are past the cap: sharing takes neither out. Each recipe
+    is read and gated once, whichever way the script is written, and both ways
+    where it is written twice. Raises :class:`FlattenRefused` for a script past
+    the cap either way."""
+    prefix = _prefix({leaf.recipe for leaf in leaves})
+    lines = _lines_size(leaves, parts, prefix)
+    recipes = [_size(recipe) for recipe in {leaf.recipe for leaf in leaves}]
+    fits = lines + sum(recipes) <= MOST_CODE_BYTES
+    if not fits:
+        _bounded(lines + max(recipes, default=0))
+    script = _Script(leaves, prefix, clock=clock)
+    code = script.write(parts) if fits else None
+    if code is None or _size(code) > MOST_CODE_BYTES:
+        code = script.write(parts, share=True)
+        _bounded(_size(code))
+    clock.check()
+    _gated(code, "the script written")
+    # Gating the whole script is the last of the work, and counted with the rest.
+    clock.check()
+    return code
 
 
 #: What the script writes on a part's line, on a group's own lines and on a leaf's
@@ -373,17 +498,18 @@ _PREFIX_IN_PART = 2
 _PREFIX_IN_GROUP = 1
 
 
-def _written_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict], prefix: str) -> int:
-    """A measure of the script of ``leaves`` placing ``parts``, taken before a line is
-    written: every recipe as written, every entry of the literal, and each call,
+def _lines_size(leaves: Sequence[FlatLeaf], parts: Sequence[dict], prefix: str) -> int:
+    """A measure of the script of ``leaves`` placing ``parts`` apart from its recipes,
+    taken before a line is written: every entry of the literal, and each call,
     part and group line at the least it takes -- its fixed text, its names, its
     indentation and the prefix as often as it is written there.
 
-    A cap on what the tree brings rather than a bound below the text: recipes are
-    counted with their comments, and numbers at their shortest. What passes it
-    can still be refused once the text is written and measured."""
+    With every recipe as written beside it, a cap on what the tree brings rather
+    than a bound below the text: recipes are counted with their comments, and
+    numbers at their shortest. What passes it can still be past the cap once the
+    text is written and measured."""
     p = _size(prefix)
-    size = sum(_size(recipe) for recipe in {leaf.recipe for leaf in leaves})
+    size = 0
     for leaf in leaves:
         size += _CALL_LINE + _PREFIX_IN_CALL * p + _size(leaf.name)
         size += sum(_size(repr(k)) + _size(repr(leaf.params[n])) for n, k in leaf.keys.items())
@@ -486,8 +612,17 @@ def _literal(leaves: Sequence[FlatLeaf]) -> dict[str, object]:
 class _Script:
     """The script's text, from its leaves and the parts the closure places."""
 
-    def __init__(self, leaves: list[FlatLeaf], prefix: str):
+    def __init__(
+        self,
+        leaves: list[FlatLeaf],
+        prefix: str,
+        *,
+        share: bool = False,
+        clock: _Clock | None = None,
+    ):
         self.leaves = leaves
+        self.share = share
+        self.clock = clock or _Clock()
         # Each recipe once, numbered, and named by the first leaf built from it.
         self.number: dict[str, int] = {}
         first: dict[str, str] = {}
@@ -495,14 +630,17 @@ class _Script:
             self.number.setdefault(leaf.recipe, len(self.number))
             first.setdefault(leaf.recipe, leaf.name)
         for recipe, leaf_name in first.items():
+            self.clock.check()
             _gated(recipe, f"the recipe of {leaf_name!r}")
         # Every name the script binds starts with a prefix no recipe's name does,
         # so no recipe reads one of them in place of a name of its own.
         self.prefix = prefix
-        self.functions = [
-            _function(recipe, f"{prefix}recipe_{self.number[recipe]}", f"{prefix}params", name)
-            for recipe, name in first.items()
-        ]
+        self.argument = f"{prefix}params"
+        # Each recipe read once, however often the script is written.
+        self.bodies = []
+        for recipe, name in first.items():
+            self.clock.check()
+            self.bodies.append(_body(recipe, self.argument, name))
         orders = {leaf.recipe: tuple(leaf.params) for leaf in leaves}
         self.names = [
             f"{prefix}names_{self.number[recipe]} = {_text(orders[recipe])}" for recipe in first
@@ -513,8 +651,20 @@ class _Script:
         p, n = self.prefix, self.number[leaf.recipe]
         return f"{p}recipe_{n}({p}given({_text(leaf.name)}, {p}names_{n}))"
 
-    def write(self, parts: Sequence[dict]) -> str:
+    def write(self, parts: Sequence[dict], *, share: bool | None = None) -> str:
+        """The script's text. With ``share``, what several recipes repeat is written
+        once: asked for only where the script would not fit with each recipe
+        holding its own."""
         p = self.prefix
+        share = self.share if share is None else share
+        # A list of its own for each recipe where definitions are taken out of
+        # it, so the recipes as read stay whole for the next writing.
+        bodies = [list(body) for body in self.bodies] if share else self.bodies
+        shared = _share(bodies, p, self.argument, self.clock) if share else []
+        functions = [
+            _function(body, f"{p}recipe_{number}", self.argument)
+            for number, body in enumerate(bodies)
+        ]
         # Each whole build a part is taken from, once, by the leaf holding its params.
         builds = [
             f"    {self._build(leaf)},"
@@ -570,7 +720,8 @@ class _Script:
                 f"{PARAMS_VARIABLE} = {_text(_literal(self.leaves))}",
                 *self.names,
                 "",
-                *(f"\n{function}\n" for function in self.functions),
+                *(f"\n{function}\n" for function in shared),
+                *(f"\n{function}\n" for function in functions),
                 "",
                 f"def {p}given(leaf, names):",
                 f"    return {{name: {PARAMS_VARIABLE}[leaf + {_text(PARAM_SEPARATOR)} + name]"
@@ -604,7 +755,6 @@ class _Script:
                 "",
             ]
         )
-        _bounded(_size(text))
         return text
 
     def _children(self, nodes: list, parts: Sequence[dict], depth: int) -> list[str]:
@@ -683,10 +833,11 @@ def _text(value: object) -> str:
 # --- a recipe as a function -----------------------------------------------------------
 
 
-def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
-    """``recipe`` as the function ``name`` of its params, ``argument``, returning its ``result``.
+def _body(recipe: str, argument: str, leaf_name: str) -> list[ast.stmt]:
+    """``recipe``'s statements as the body of a function of its params, ``argument``.
 
     Its params literal goes, and every read of ``params`` reads ``argument``.
+    Raises :class:`FlattenRefused` for a recipe that would build otherwise there.
     """
     module = ast.parse(recipe)
     used = _uses(module)
@@ -714,9 +865,247 @@ def _function(recipe: str, name: str, argument: str, leaf_name: str) -> str:
     for node in ast.walk(ast.Module(body=body, type_ignores=[])):
         if isinstance(node, ast.Name) and node.id == PARAMS_VARIABLE:
             node.id = argument
+    return body
+
+
+def _function(body: list[ast.stmt], name: str, argument: str) -> str:
+    """``body`` as the function ``name`` of its params, ``argument``, returning its ``result``."""
     function = ast.parse(f"def {name}({argument}):\n    return result\n").body[0]
     function.body[:0] = body
     return ast.unparse(ast.fix_missing_locations(function))
+
+
+# --- what several recipes repeat, written once ------------------------------------------
+
+
+#: What a definition takes in its recipe's function besides its own text: the
+#: indent of each of its lines, and the line end after its last.
+_DEFINITION_INDENT = 4
+_DEFINITION_END = 1
+
+#: The blank lines a shared function is set off by in the script.
+_SHARED_SPACING = 3
+
+
+def _share(
+    bodies: Sequence[list[ast.stmt]], prefix: str, argument: str, clock: _Clock | None = None
+) -> list[str]:
+    """Write once each function two or more of ``bodies`` define alike, and have each
+    call it where its definition stood; the functions written, in the order met.
+
+    A definition is one to share where :func:`_sharable` says a recipe's is, and
+    two are alike where their text is, comments and layout gone, and they take
+    the same names of their recipes' own. Each is written as a function of
+    those names that defines it and returns it, so a recipe calling it gets a
+    function object of its own made from its own values, as its definition
+    made one. Left where it stands: a definition whose sharing would write
+    more than it saves.
+    """
+    found = [_sharable(body, argument, clock) for body in bodies]
+    holders: dict[tuple[str, tuple[str, ...]], int] = {}
+    for definitions in found:
+        for _, text, takes in definitions:
+            holders[text, takes] = holders.get((text, takes), 0) + 1
+    written: dict[tuple[str, tuple[str, ...]], str] = {}
+    shared = []
+    for body, definitions in zip(bodies, found, strict=True):
+        for index, text, takes in definitions:
+            name = written.get((text, takes))
+            if name is None:
+                if holders[text, takes] < 2:
+                    continue
+                name = f"{prefix}shared_{len(shared)}"
+                made = ast.parse(f"def {name}({', '.join(takes)}):\n    return x\n").body[0]
+                made.body[0].value.id = body[index].name
+                made.body.insert(0, body[index])
+                once = ast.unparse(ast.fix_missing_locations(made))
+                call = f"    {body[index].name} = {name}({', '.join(takes)})\n"
+                held = text.count("\n") + 1
+                each = _size(text) + _DEFINITION_INDENT * held + _DEFINITION_END
+                if _size(once) + _SHARED_SPACING + holders[text, takes] * _size(call) >= (
+                    holders[text, takes] * each
+                ):
+                    holders[text, takes] = 0
+                    continue
+                written[text, takes] = name
+                shared.append(once)
+            call = f"{body[index].name} = {name}({', '.join(takes)})"
+            body[index] = ast.parse(call).body[0]
+    return shared
+
+
+def _sharable(
+    body: list[ast.stmt], argument: str, clock: _Clock | None = None
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """Each top-level function of ``body`` that builds alike written elsewhere: where it
+    stands, its text, and the names of the recipe's own it reads, in order.
+
+    Inside the recipe's function a definition reads the recipe's names as they
+    are when it is called; written elsewhere it is handed them as they are where
+    it is defined. The two are one where each such name is bound once in the
+    recipe, before the definition, by a statement that binds it whatever
+    happens -- an import, a definition, a plain assignment -- and never again:
+    it then holds one value from the definition on. ``argument``, the recipe's
+    params, is such a name where the recipe never binds it again. A name the
+    recipe never binds is the runtime's or nobody's, found when the function is
+    called wherever it was defined, and is not handed on. The definition's own
+    name must be bound by it alone, since it finds itself by that name; and it
+    must bind nothing else, since a name bound by a ``:=`` in its defaults or its
+    decorators would be bound where it is written, and not in its recipe.
+
+    Each statement is read for what it always binds once, however many
+    definitions read a name of it.
+
+    None of a recipe holding ``global`` or ``nonlocal``: the gate refuses one,
+    and nothing here reasons about a name bound from another scope.
+    """
+    if any(
+        isinstance(node, (ast.Global, ast.Nonlocal))
+        for node in ast.walk(ast.Module(body=body, type_ignores=[]))
+    ):
+        return []
+    binders: dict[str, list[int]] = {}
+    for index, statement in enumerate(body):
+        for name in _bound([statement]):
+            binders.setdefault(name, []).append(index)
+    clock = clock or _Clock()
+    always: dict[int, frozenset[str]] = {}
+    found = []
+    for index, statement in enumerate(body):
+        if not isinstance(statement, ast.FunctionDef) or getattr(statement, "type_params", None):
+            continue
+        if binders.get(statement.name) != [index] or _binds_outside_its_body(statement):
+            continue
+        clock.check()
+        if _scope_work(statement) > MOST_SCOPE_WORK:
+            continue
+        text = ast.unparse(statement)
+        reads = _reads_from_outside(text)
+        if reads is None:
+            continue
+        takes = []
+        for name in sorted(reads - {statement.name}):
+            where = binders.get(name)
+            if where is None:
+                if name == argument:
+                    takes.append(name)
+                continue
+            if len(where) != 1 or where[0] >= index:
+                break
+            if where[0] not in always:
+                always[where[0]] = _always_bound(body[where[0]])
+            if name not in always[where[0]]:
+                break
+            takes.append(name)
+        else:
+            found.append((index, text, tuple(takes)))
+    return found
+
+
+def _always_bound(statement: ast.stmt) -> frozenset[str]:
+    """The names ``statement`` has bound once it has run, whatever happened in it.
+
+    An import's names, a definition's own name, and the names a plain assignment
+    assigns to: its targets, and those inside a tuple, a list or a star of them.
+    Nothing reached through a subscript or an attribute, and nothing a ``:=``
+    binds anywhere in the statement -- in a default, a decorator, an index --
+    which is bound only where that expression runs.
+    """
+    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        return frozenset(a.asname or a.name.partition(".")[0] for a in statement.names)
+    if isinstance(statement, ast.FunctionDef):
+        return frozenset({statement.name})
+    if isinstance(statement, ast.Assign):
+        ahead = list(statement.targets)
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        ahead = [statement.target]
+    else:
+        return frozenset()
+    names = set()
+    while ahead:
+        target = ahead.pop()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            ahead.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            ahead.append(target.value)
+    return frozenset(names)
+
+
+def _binds_outside_its_body(definition: ast.FunctionDef) -> bool:
+    """Whether ``definition`` binds a name where it stands besides its own: by a
+    ``:=`` in a decorator or a default, each run where it is defined. One in an
+    annotation is looked for too, though no function may hold a definition with
+    one, so the script of such a recipe is refused once written."""
+    return any(
+        isinstance(node, ast.NamedExpr)
+        for part in (*definition.decorator_list, definition.args, definition.returns)
+        if part is not None
+        for node in ast.walk(part)
+    )
+
+
+#: The most scopes times names one definition is read for sharing with. Python's
+#: symbol table looks each name of a scope up in every scope under it, in one
+#: stretch nothing interrupts; a definition past this stays where it stands,
+#: which is always what its recipe wrote.
+MOST_SCOPE_WORK = 250_000
+
+_SCOPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _scope_work(definition: ast.FunctionDef) -> int:
+    """A bound on what reading ``definition``'s symbol table takes: the scopes it
+    holds, itself among them, times the names written anywhere in it."""
+    scopes = 0
+    names: set[str] = set()
+    for node in ast.walk(definition):
+        if isinstance(node, _SCOPES):
+            scopes += 1
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.alias):
+            names.update((node.name, node.asname or ""))
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        else:
+            for field in ("name", "rest"):
+                named = getattr(node, field, None)
+                if isinstance(named, str):
+                    names.add(named)
+    return scopes * len(names)
+
+
+def _reads_from_outside(definition: str) -> set[str] | None:
+    """Every name the function ``definition`` writes reads from outside itself: in its
+    defaults, decorators and annotations, and in its body and every scope under
+    it, as Python's own symbol table resolves them. ``None`` where that cannot
+    be told: a class under it, or text the table cannot be made of."""
+    try:
+        table = symtable.symtable(definition, "<recipe>", "exec")
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    names = {symbol.get_name() for symbol in table.get_symbols() if symbol.is_referenced()}
+    ahead = list(table.get_children())
+    while ahead:
+        scope = ahead.pop()
+        if scope.get_type() == "class":
+            return None
+        names.update(symbol.get_name() for symbol in scope.get_symbols() if symbol.is_global())
+        ahead.extend(scope.get_children())
+    return names
 
 
 @functools.cache
@@ -814,66 +1203,143 @@ def _shadows_the_runtime(body: list[ast.stmt], used: set[str]) -> str | None:
     helper of its own. Used before the recipe binds it, such a name finds the
     runtime's at the top level and nothing in a function, where binding it
     anywhere makes it the function's own. So a recipe that binds one and uses it
-    is refused unless :func:`_bound_before_use` shows every use comes after it is
-    bound for good.
+    is refused unless :class:`_Bindings` shows every use comes after it is bound
+    for good.
     """
-    for name in sorted(_bound(body) & _runtime_names() & used):
-        if not _bound_before_use(body, name):
+    binds = [_bound([statement]) for statement in body]
+    names = set().union(*binds) & _runtime_names() & used
+    if not names:
+        return None
+    read = _Bindings(body, binds, names)
+    for name in sorted(names):
+        if not read.bound_before_use(name):
             return f"binds {name!r}, which the runtime provides, where a use may come first"
     return None
 
 
-def _bound_before_use(body: list[ast.stmt], name: str) -> bool:
-    """Whether every use of ``name`` in ``body`` comes once it is bound, and it stays so.
+class _Bindings:
+    """Where ``body`` binds and uses each of ``names``, read once for all of them:
+    the recipe is walked a fixed number of times, however many names it binds."""
 
-    It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
-    nothing uses it before the first top-level statement that binds it (a
-    function counts as using what it uses where it is defined), and that
-    statement either binds it whatever happens -- an import, or an assignment
-    whose value does not touch it -- or is a ``for`` binding it whose body holds
-    every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
-    one by ``:=``, an annotation alone -- cannot be told from the text to come
-    first.
-    """
-    module = ast.Module(body=body, type_ignores=[])
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Del)) or (
-            isinstance(node, ast.ExceptHandler) and node.name == name
-        ):
+    def __init__(self, body: list[ast.stmt], binds: Sequence[set[str]], names: set[str]):
+        self.body = body
+        # The first top-level statement binding each name, and the first using it
+        # of those before the last such statement.
+        self.first: dict[str, int] = {}
+        for index, bound in enumerate(binds):
+            for name in bound & names:
+                self.first.setdefault(name, index)
+        self.used_first: dict[str, int] = {}
+        for index, statement in enumerate(body[: max(self.first.values())]):
+            for name in _uses(statement) & names:
+                self.used_first.setdefault(name, index)
+        self.unbound: set[str] = set()
+        self.uses: dict[str, list[ast.AST]] = {name: [] for name in names}
+        for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+            if isinstance(node, ast.Name) and node.id in names:
+                if isinstance(node.ctx, ast.Del):
+                    self.unbound.add(node.id)
+                if isinstance(node.ctx, (ast.Load, ast.Del)):
+                    self.uses[node.id].append(node)
+            elif isinstance(node, ast.ExceptHandler) and node.name in names:
+                self.unbound.add(node.name)
+            elif (
+                isinstance(node, ast.AugAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id in names
+            ):
+                self.uses[node.target.id].append(node)
+        self._assigned: dict[int, tuple[set[str], set[str], frozenset[str]]] = {}
+        self._inside: dict[int, set[int]] = {}
+
+    def bound_before_use(self, name: str) -> bool:
+        """Whether every use of ``name`` comes once it is bound, and it stays so.
+
+        It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
+        nothing uses it before the first top-level statement that binds it (a
+        function counts as using what it uses where it is defined), and that
+        statement either binds it whatever happens -- an import, or an assignment
+        whose value does not touch it -- or is a ``for`` binding it whose body holds
+        every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
+        one by a ``:=`` that may not run, an annotation alone -- cannot be told from
+        the text to come first.
+        """
+        if name in self.unbound:
             return False
-    first = next(i for i, statement in enumerate(body) if name in _bound([statement]))
-    if any(name in _uses(statement) for statement in body[:first]):
+        first = self.first[name]
+        if self.used_first.get(name, first) < first:
+            return False
+        statement = self.body[first]
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return True
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            touched, read_in_targets, bound = self._assignment(first)
+            # Assigned to, or bound by a ``:=`` its targets always run: not by
+            # one that runs or not as the expression around it goes.
+            return name not in touched and name not in read_in_targets and name in bound
+        if isinstance(statement, ast.For):
+            # A use in what it loops over is not in its body, so it is refused here too.
+            if first not in self._inside:
+                self._inside[first] = {id(n) for part in statement.body for n in ast.walk(part)}
+            return all(id(n) in self._inside[first] for n in self.uses[name])
         return False
-    statement = body[first]
-    if isinstance(statement, (ast.Import, ast.ImportFrom)):
-        return True
-    if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
-        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-        touched = [n for n in ast.walk(statement.value) if isinstance(n, ast.Name) and n.id == name]
-        read_in_targets = any(
-            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
-            for target in targets
-            for n in ast.walk(target)
-        )
-        return not touched and not read_in_targets
-    if isinstance(statement, ast.For):
-        # A use in what it loops over is not in its body, so it is refused here too.
-        inside = {id(n) for part in statement.body for n in ast.walk(part)}
-        return all(id(n) in inside for n in _use_nodes(module, name))
-    return False
+
+    def _assignment(self, index: int) -> tuple[set[str], set[str], frozenset[str]]:
+        """Of the assignment at ``index``: every name its value holds, every name its
+        targets read, and the names it has bound once it has run."""
+        if index not in self._assigned:
+            statement = self.body[index]
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            touched = {n.id for n in ast.walk(statement.value) if isinstance(n, ast.Name)}
+            read_in_targets = {
+                n.id
+                for target in targets
+                for n in ast.walk(target)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            bound = _always_bound(statement) | _bound_in_passing(targets)
+            self._assigned[index] = touched, read_in_targets, bound
+        return self._assigned[index]
 
 
-def _use_nodes(node: ast.AST, name: str) -> Iterator[ast.AST]:
-    for found in ast.walk(node):
-        if isinstance(found, ast.Name) and found.id == name:
-            if isinstance(found.ctx, (ast.Load, ast.Del)):
-                yield found
-        elif (
-            isinstance(found, ast.AugAssign)
-            and isinstance(found.target, ast.Name)
-            and found.target.id == name
-        ):
-            yield found
+#: The expressions that run every expression written directly under them, each
+#: time they run themselves: no ``and``, ``or``, conditional, chained comparison,
+#: comprehension or ``lambda``, each of which may leave one out.
+_RUNS_ALL_OF_ITSELF = (
+    ast.Subscript,
+    ast.Attribute,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.Starred,
+    ast.Slice,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.NamedExpr,
+    ast.JoinedStr,
+    ast.FormattedValue,
+)
+
+
+def _bound_in_passing(targets: Sequence[ast.expr]) -> frozenset[str]:
+    """The names a ``:=`` inside ``targets`` binds whenever they are assigned to: one
+    in an index or under an attribute, reached only through expressions that
+    run all of themselves."""
+    names = set()
+    ahead: list[ast.AST] = list(targets)
+    while ahead:
+        node = ahead.pop()
+        if not isinstance(node, _RUNS_ALL_OF_ITSELF):
+            continue
+        if isinstance(node, ast.NamedExpr):
+            names.add(node.target.id)
+            ahead.append(node.value)
+        else:
+            ahead.extend(ast.iter_child_nodes(node))
+    return frozenset(names)
 
 
 def _uses(node: ast.AST) -> set[str]:

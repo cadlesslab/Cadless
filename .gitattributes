@@ -1,0 +1,2 @@
+# A leaf key covers the bytes of engine files: one line ending on every checkout.
+cadless/**/*.py text eol=lf

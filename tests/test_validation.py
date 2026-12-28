@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from cadless import validation
-from cadless.api_subset import ALLOWED_EXAMPLE, REJECTED_EXAMPLE
+from cadless.api_subset_doc import ALLOWED_EXAMPLE, REJECTED_EXAMPLE
 from cadless.few_shot import FEW_SHOT
 from cadless.validation import validate_code, validate_recipe
 

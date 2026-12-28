@@ -359,8 +359,40 @@ a `with` would hold that build context open for every later leaf), returns or aw
 at its top level, imports `*` inside a block, binds a name the runtime provides (a
 builtin) where a use of it may come first, changes, by name, anything it imports
 (every leaf of the script shares those), or uses an imported module other than by
-reading an attribute of it. The script is held to the code a step may hold, counted
-before any recipe is read and again before any line of it is written. It runs every
+reading an attribute of it. The script is held to the code a step may hold (256
+KiB), counted before any recipe is read and again before any line of it is written.
+
+A kit's recipes tend to open with the same helper functions, and written each in
+its own function those alone can pass that cap. So where the script would not fit,
+a top-level function that two or more recipes define alike (the same text once
+comments and layout are gone) is written once, as a function that defines it and
+returns it, and each recipe calls that where its definition stood, handing it the
+names of its own the definition reads. Each recipe still gets a function object of
+its own, made from its own values where its definition made one; only the text is
+shared. A definition is shared only where each name of the recipe's it reads is
+bound once, before it, by an import, a definition or a plain assignment; any other
+stays where it stands, as does one holding more scopes and names than
+`flatten.MOST_SCOPE_WORK` allows their product, which Python's symbol table would
+take long to read. A script that fits without this is written without it, byte
+for byte as before. What is read to do this is bounded as an import's code is: each
+recipe by 256 KiB and the distinct recipes together by 1 MiB
+(`flatten.MOST_RECIPE_BYTES`, which is `rebuild.MOST_PACKAGE_CODE_BYTES`), refused
+before any recipe is read, as is a tree whose params and largest recipe are past
+256 KiB by themselves. The script that results is still at most 256 KiB, so what is
+gated, stored and run as the item's one step is what a step always could be. A
+flatten is also held to 60 seconds of its thread's processor time
+(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes and definitions and
+once more after the whole script is gated, and refused past it as needing fewer or
+smaller recipes: reading recipes is what it costs, and an import holds its place
+while one runs. The clock is read between pieces of work and stops none: the longest
+is one recipe's gate, a few seconds for a recipe at its cap.
+
+What is shared, and how it is written, is a stored format. An item opened from a
+closure keeps its tree only while flattening that closure again gives its stored
+script byte for byte, so a change to the sharing rules would drop the tree of every
+kit opened shared before it. `tests/test_catalog_flatten_shared.py` pins the hash of
+two shared scripts for each Python it has been run on, and fails in CI on one it has
+none for; move one only on purpose, and say so in the release notes. It runs every
 leaf under one build's time and memory limits, where the closure gives each leaf its
 own, so a tree the closure builds can run out of either flattened.
 

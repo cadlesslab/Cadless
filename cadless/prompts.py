@@ -15,7 +15,8 @@ from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
-from cadless.api_subset import RESULT_SHAPE, RESULT_VARIABLE
+from cadless.api_subset import RESULT_VARIABLE
+from cadless.api_subset_doc import RESULT_SHAPE
 from cadless.config import settings
 from cadless.few_shot import render_few_shot
 from cadless.joint_sizes import (

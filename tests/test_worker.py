@@ -7,6 +7,7 @@ import logging
 import marshal
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -422,6 +423,39 @@ def test_a_multi_part_build_reports_assembly_measurements_when_asked():
     assert res.assembly.order is not None
 
 
+def test_asking_for_the_check_changes_no_byte_of_what_a_build_keeps(tmp_path):
+    """What asks the measurement is no part of a leaf's key, so it must leave a
+    build's kept solids as they are: the files the store keeps are the same
+    bytes whether or not a check was asked of the build."""
+    code = "from build123d import *\nresult = Box(20, 20, 10) + Pos(20.2, 0, 0) * Box(20, 20, 10)\n"
+    from cadless.assembly_check import CheckRequest
+
+    plain, asked = tmp_path / "plain", tmp_path / "asked"
+
+    first = run_code(code, export_dir=str(plain), kinds=["stl", "step"])
+    second = run_code(
+        code, export_dir=str(asked), kinds=["stl", "step"], check=CheckRequest(order=[0, 1])
+    )
+
+    assert first.ok and second.ok, (first.error, second.error)
+    assert second.assembly is not None and first.assembly is None
+    kept = sorted(path.name for path in plain.iterdir())
+    assert kept == sorted(path.name for path in asked.iterdir())
+    assert any(name.startswith("solid_") for name in kept)
+
+    def held(path):
+        # A STEP file's header says when it was written, and nothing else here does.
+        written_at = rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+        return (
+            re.sub(written_at, b"", path.read_bytes())
+            if path.suffix == ".step"
+            else path.read_bytes()
+        )
+
+    for name in kept:
+        assert held(plain / name) == held(asked / name), name
+
+
 def test_a_build_that_did_not_ask_carries_no_assembly_measurements():
     res = run_code(
         "from build123d import *\nresult = Box(20, 20, 10) + Pos(20.2, 0, 0) * Box(20, 20, 10)\n"
@@ -588,7 +622,7 @@ def test_a_dangling_link_where_a_part_file_goes_is_cleared(tmp_path):
 def test_the_measurement_takes_a_share_of_the_time_left():
     """A build that already ran long is not pushed past its own timeout."""
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     share = assembly_measure.MEASUREMENT_TIME_SHARE
     assert measurement_budget(30.0, 0.0) == pytest.approx(30.0 * share)
@@ -598,7 +632,7 @@ def test_the_measurement_takes_a_share_of_the_time_left():
 
 def test_a_worker_with_no_clock_measures_on_the_fixed_budget():
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     assert measurement_budget(0.0, 5.0) == assembly_measure.MEASUREMENT_TIME_BUDGET_SECONDS
 
@@ -2552,7 +2586,7 @@ _BRIDGE_THEN_KEYS = {"order": [0, 3, 1, 2], "releases": [[], _ALONG_A_KEY, _ALON
 
 def test_a_budget_the_caller_asks_for_is_kept_where_it_is_the_smaller():
     from cadless import assembly_measure
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     share = assembly_measure.MEASUREMENT_TIME_SHARE
     assert measurement_budget(30.0, 0.0, 4.0) == 4.0
@@ -2561,7 +2595,7 @@ def test_a_budget_the_caller_asks_for_is_kept_where_it_is_the_smaller():
 
 
 def test_a_worker_with_no_clock_measures_on_the_budget_it_is_asked_for():
-    from cadless._worker_child import measurement_budget
+    from cadless._child_check import measurement_budget
 
     assert measurement_budget(0.0, 5.0, 77.0) == 77.0
 
