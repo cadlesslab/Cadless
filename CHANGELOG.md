@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.6.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.5.0...backend-v3.6.0) (2026-12-28)
+
+
+### Features
+
+* open kits whose recipes repeat their helpers, and keep leaf keys across a release that changes no build ([#242](https://github.com/cadlesslab/Cadless/issues/242)) ([6ce3447](https://github.com/cadlesslab/Cadless/commit/6ce3447784d3309d141798920c4c8b997a1435e2))
+
 ## [3.5.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.4.0...backend-v3.5.0) (2026-12-26)
 
 
