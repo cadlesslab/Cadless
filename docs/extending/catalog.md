@@ -371,7 +371,9 @@ names of its own the definition reads. Each recipe still gets a function object 
 its own, made from its own values where its definition made one; only the text is
 shared. A definition is shared only where each name of the recipe's it reads is
 bound once, before it, by an import, a definition or a plain assignment; any other
-stays where it stands. A script that fits without this is written without it, byte
+stays where it stands, as does one holding more scopes and names than
+`flatten.MOST_SCOPE_WORK` allows their product, which Python's symbol table would
+take long to read. A script that fits without this is written without it, byte
 for byte as before. What is read to do this is bounded as an import's code is: each
 recipe by 256 KiB and the distinct recipes together by 1 MiB
 (`flatten.MOST_RECIPE_BYTES`, which is `rebuild.MOST_PACKAGE_CODE_BYTES`), refused
@@ -379,8 +381,11 @@ before any recipe is read, as is a tree whose params and largest recipe are past
 256 KiB by themselves. The script that results is still at most 256 KiB, so what is
 gated, stored and run as the item's one step is what a step always could be. A
 flatten is also held to 60 seconds of its thread's processor time
-(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes, and refused past it:
-reading recipes is what it costs, and an import holds its place while one runs.
+(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes and definitions and
+once more after the whole script is gated, and refused past it as needing fewer or
+smaller recipes: reading recipes is what it costs, and an import holds its place
+while one runs. The clock is read between pieces of work and stops none: the longest
+is one recipe's gate, a few seconds for a recipe at its cap.
 
 What is shared, and how it is written, is a stored format. An item opened from a
 closure keeps its tree only while flattening that closure again gives its stored

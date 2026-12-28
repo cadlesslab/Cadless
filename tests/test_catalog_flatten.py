@@ -1046,6 +1046,30 @@ def test_a_tree_the_closure_refuses_is_refused():
             "result = Box(len([params['w']]), 1, 1)\n",
             "binds 'len', which the runtime provides, where a use may come first",
         ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+            "d[params['w'] < 100 or (len := 1)] = 2\n"
+            "result = Box(len([params['w']]), 1, 1)\n",
+            "binds 'len', which the runtime provides, where a use may come first",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+            "d[(len := 1) if params['w'] > 100 else 0] = 2\n"
+            "result = Box(len([params['w']]), 1, 1)\n",
+            "binds 'len', which the runtime provides, where a use may come first",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+            "d[2 < params['w'] < (len := 3)] = 2\n"
+            "result = Box(len([params['w']]), 1, 1)\n",
+            "binds 'len', which the runtime provides, where a use may come first",
+        ),
+        (
+            "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+            "d[sum((len := 1) for _ in range(0))] = 2\n"
+            "result = Box(len([params['w']]), 1, 1)\n",
+            "binds 'len', which the runtime provides, where a use may come first",
+        ),
     ],
     ids=[
         "read",
@@ -1075,6 +1099,10 @@ def test_a_tree_the_closure_refuses_is_refused():
         "await",
         "ungated",
         "walrus-in-a-subscript-target",
+        "walrus-after-an-or",
+        "walrus-in-a-conditional",
+        "walrus-late-in-a-comparison",
+        "walrus-in-a-generator",
     ],
 )
 def test_a_leaf_recipe_that_would_not_build_alike_inside_a_script_is_refused(recipe, refusal):
@@ -1082,6 +1110,69 @@ def test_a_leaf_recipe_that_would_not_build_alike_inside_a_script_is_refused(rec
 
     with pytest.raises(FlattenRefused, match=refusal):
         flatten(items, root)
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "from build123d import *\nparams = {'w': 1.0}\nd = {}\n"
+        "d[(abs := 7.0)] = 1\nresult = Box(abs, params['w'], 1)\n",
+        "from build123d import *\nparams = {'w': 1.0}\n"
+        "(round := Box(2, params['w'], 1)).label = 'x'\nresult = round\n",
+        "from build123d import *\nparams = {'w': 1.0}\nd = {2: [0] * 9}\n"
+        "d[max(1, -(len := 3.0)) + 1][0:(min := 5)] = 1, 2\nresult = Box(len, min, params['w'])\n",
+    ],
+    ids=["in-an-index", "under-an-attribute", "in-a-call-and-a-slice"],
+)
+def test_a_runtime_name_a_walrus_always_binds_in_a_target_is_bound_for_what_follows(recipe):
+    """A ``:=`` in a target runs whenever its statement does, unless it stands
+    where an expression may stop short. The name is then the recipe's own from
+    there on, in a function as alone."""
+    items, root = _one(recipe, w=1.0)
+
+    code = flatten(items, root).code
+
+    (part,) = _built(code).parts
+    assert part.solid.bounding_box().size.X == _width_alone(recipe, {"w": 1.0})
+
+
+def test_a_recipe_binding_many_runtime_names_is_read_in_work_that_grows_with_its_size(monkeypatch):
+    """Each name a recipe binds of the runtime's was looked for across the whole
+    recipe again: for one recipe of 200 KB binding every such name, 24 seconds
+    nothing could interrupt. The recipe is walked a fixed number of times."""
+    import ast
+
+    head = "from build123d import *\nparams = {'w': 1.0}\n"
+    names = [
+        name
+        for name in sorted(flatten_module._runtime_names())
+        if name.isidentifier()
+        and not name.startswith("_")
+        and validate_recipe(f"{head}{name} = 1\nresult = Box({name}, 1, 1)\n").ok
+    ]
+    assert len(names) >= 30
+    recipe = (
+        head
+        + "".join(f"{name} = 1\n" for name in names)
+        + f"use = [{', '.join(names)}]\n"
+        + f"filler = [{', '.join(['0'] * 3000)}]\n"
+        + "result = Box(params['w'], 1, 1)\n"
+    )
+    module = ast.parse(recipe)
+    nodes = sum(1 for _ in ast.walk(module))
+    used = flatten_module._uses(module)
+    visits = [0]
+    real = ast.iter_child_nodes
+
+    def counted(node):
+        visits[0] += 1
+        return real(node)
+
+    monkeypatch.setattr(ast, "iter_child_nodes", counted)
+    refusal = flatten_module._shadows_the_runtime(module.body, used)
+
+    assert refusal is None
+    assert nodes <= visits[0] <= 8 * nodes
 
 
 @pytest.mark.parametrize(

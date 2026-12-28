@@ -347,6 +347,40 @@ def test_a_name_bound_among_many_by_one_statement_is_looked_up_in_it_once():
     assert len(asked) == 1
 
 
+def test_a_helper_of_too_many_scopes_and_names_stays_in_its_recipe_unread(monkeypatch):
+    """Python's symbol table looks every name of a function up in every scope
+    under it: 17 seconds nothing could interrupt, for one definition a recipe's
+    cap lets through. Past a bound on the two together it is not read, and
+    stays where it stands; a helper beside it is shared as ever."""
+    scopes, names = 600, 500
+    assert scopes * names > flatten_module.MOST_SCOPE_WORK
+    heavy = (
+        "def heavy():\n"
+        f"    kept = [{', '.join(['lambda: 0'] * scopes)}]\n"
+        f"    return [{', '.join(f'n{at}' for at in range(names))}]\n\n\n"
+    )
+    first, second = _recipes(
+        heavy + _helper("grow", "x", "x * 2"),
+        "result = Box(grow(params['w']), 1, 1)\n",
+        "result = Box(grow(params['w']), 1, 2)\n",
+    )
+    items, root = _pair(first, second, w=2.0)
+    read = []
+    real = flatten_module._reads_from_outside
+
+    def counted(text):
+        read.append(text)
+        return real(text)
+
+    monkeypatch.setattr(flatten_module, "_reads_from_outside", counted)
+    code = _shared_text(items, root)
+
+    assert [text.split("(")[0] for text in read] == ["def grow", "def grow"]
+    assert code.count("def heavy(") == 2
+    assert code.count("def grow(") == 1
+    assert _widths(code) == [_alone(first, w=2.0), _alone(second, w=2.0)] == [4.0, 4.0]
+
+
 def test_a_helper_reading_a_name_bound_only_after_it_stays_in_its_recipe():
     grow = _helper("grow", "x", "x * SCALE") + "\nSCALE = 2\n"
     first, second = _recipes(
@@ -546,7 +580,28 @@ def test_a_flatten_past_its_clock_is_refused(monkeypatch):
     items, root = _items(documents), documents[0]["key"]
     monkeypatch.setattr(flatten_module, "MOST_FLATTEN_SECONDS", 0.0)
 
-    with pytest.raises(FlattenRefused, match="took more than 0 seconds"):
+    with pytest.raises(FlattenRefused, match="took more than 0 seconds") as refused:
+        flatten(items, root)
+    assert "fewer or smaller recipes" in str(refused.value)
+
+
+def test_gating_the_script_written_is_time_on_the_flatten_s_clock_too(monkeypatch):
+    """The last thing a flatten does is gate the whole script, and the clock is
+    read once more after it: a flatten that went past it there is refused."""
+    documents = kit_documents(10, group=4)
+    items, root = _items(documents), documents[0]["key"]
+    reading = [0.0]
+    real = flatten_module._gated
+
+    def gated(code, what):
+        real(code, what)
+        if what == "the script written":
+            reading[0] = flatten_module.MOST_FLATTEN_SECONDS
+
+    monkeypatch.setattr(flatten_module, "_gated", gated)
+    monkeypatch.setattr(flatten_module.time, "thread_time", lambda: reading[0])
+
+    with pytest.raises(FlattenRefused, match="took more than 60 seconds"):
         flatten(items, root)
 
 

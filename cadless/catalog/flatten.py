@@ -78,7 +78,10 @@ thread's processor time, for every caller: an import, a node edit, a load
 checking that an opened item is still its closure's. The worst case is that
 clock and one recipe more: the clock is looked at between recipes and between
 a recipe's definitions, and reading one recipe at the cap -- keying it, gating
-it, turning it into a function -- is a second or two of processor time. Each
+it, turning it into a function -- is a few seconds of processor time, its
+gate the longest stretch of them. A recipe is walked a fixed number of times
+however many names it binds, a definition is left unshared where its symbol
+table would take long to read (:data:`MOST_SCOPE_WORK`), and each
 statement of a recipe is read once for what it binds, however many
 definitions read a name of it, so no recipe within the cap costs its size
 squared to share.
@@ -360,7 +363,7 @@ class _PastTheClock(Exception):
 def _past_the_clock() -> str:
     return (
         f"it took more than {MOST_FLATTEN_SECONDS:g} seconds to read its recipes, the most "
-        "one script is written in"
+        "one script is written in: it needs fewer or smaller recipes"
     )
 
 
@@ -472,6 +475,8 @@ def _written(leaves: list[FlatLeaf], parts: Sequence[dict], clock: _Clock) -> st
         _bounded(_size(code))
     clock.check()
     _gated(code, "the script written")
+    # Gating the whole script is the last of the work, and counted with the rest.
+    clock.check()
     return code
 
 
@@ -972,6 +977,8 @@ def _sharable(
         if binders.get(statement.name) != [index] or _binds_outside_its_body(statement):
             continue
         clock.check()
+        if _scope_work(statement) > MOST_SCOPE_WORK:
+            continue
         text = ast.unparse(statement)
         reads = _reads_from_outside(text)
         if reads is None:
@@ -1037,6 +1044,48 @@ def _binds_outside_its_body(definition: ast.FunctionDef) -> bool:
         if part is not None
         for node in ast.walk(part)
     )
+
+
+#: The most scopes times names one definition is read for sharing with. Python's
+#: symbol table looks each name of a scope up in every scope under it, in one
+#: stretch nothing interrupts; a definition past this stays where it stands,
+#: which is always what its recipe wrote.
+MOST_SCOPE_WORK = 250_000
+
+_SCOPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _scope_work(definition: ast.FunctionDef) -> int:
+    """A bound on what reading ``definition``'s symbol table takes: the scopes it
+    holds, itself among them, times the names written anywhere in it."""
+    scopes = 0
+    names: set[str] = set()
+    for node in ast.walk(definition):
+        if isinstance(node, _SCOPES):
+            scopes += 1
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.alias):
+            names.update((node.name, node.asname or ""))
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        else:
+            for field in ("name", "rest"):
+                named = getattr(node, field, None)
+                if isinstance(named, str):
+                    names.add(named)
+    return scopes * len(names)
 
 
 def _reads_from_outside(definition: str) -> set[str] | None:
@@ -1154,68 +1203,143 @@ def _shadows_the_runtime(body: list[ast.stmt], used: set[str]) -> str | None:
     helper of its own. Used before the recipe binds it, such a name finds the
     runtime's at the top level and nothing in a function, where binding it
     anywhere makes it the function's own. So a recipe that binds one and uses it
-    is refused unless :func:`_bound_before_use` shows every use comes after it is
-    bound for good.
+    is refused unless :class:`_Bindings` shows every use comes after it is bound
+    for good.
     """
-    for name in sorted(_bound(body) & _runtime_names() & used):
-        if not _bound_before_use(body, name):
+    binds = [_bound([statement]) for statement in body]
+    names = set().union(*binds) & _runtime_names() & used
+    if not names:
+        return None
+    read = _Bindings(body, binds, names)
+    for name in sorted(names):
+        if not read.bound_before_use(name):
             return f"binds {name!r}, which the runtime provides, where a use may come first"
     return None
 
 
-def _bound_before_use(body: list[ast.stmt], name: str) -> bool:
-    """Whether every use of ``name`` in ``body`` comes once it is bound, and it stays so.
+class _Bindings:
+    """Where ``body`` binds and uses each of ``names``, read once for all of them:
+    the recipe is walked a fixed number of times, however many names it binds."""
 
-    It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
-    nothing uses it before the first top-level statement that binds it (a
-    function counts as using what it uses where it is defined), and that
-    statement either binds it whatever happens -- an import, or an assignment
-    whose value does not touch it -- or is a ``for`` binding it whose body holds
-    every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
-    one by ``:=``, an annotation alone -- cannot be told from the text to come
-    first.
-    """
-    module = ast.Module(body=body, type_ignores=[])
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Del)) or (
-            isinstance(node, ast.ExceptHandler) and node.name == name
-        ):
+    def __init__(self, body: list[ast.stmt], binds: Sequence[set[str]], names: set[str]):
+        self.body = body
+        # The first top-level statement binding each name, and the first using it
+        # of those before the last such statement.
+        self.first: dict[str, int] = {}
+        for index, bound in enumerate(binds):
+            for name in bound & names:
+                self.first.setdefault(name, index)
+        self.used_first: dict[str, int] = {}
+        for index, statement in enumerate(body[: max(self.first.values())]):
+            for name in _uses(statement) & names:
+                self.used_first.setdefault(name, index)
+        self.unbound: set[str] = set()
+        self.uses: dict[str, list[ast.AST]] = {name: [] for name in names}
+        for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+            if isinstance(node, ast.Name) and node.id in names:
+                if isinstance(node.ctx, ast.Del):
+                    self.unbound.add(node.id)
+                if isinstance(node.ctx, (ast.Load, ast.Del)):
+                    self.uses[node.id].append(node)
+            elif isinstance(node, ast.ExceptHandler) and node.name in names:
+                self.unbound.add(node.name)
+            elif (
+                isinstance(node, ast.AugAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id in names
+            ):
+                self.uses[node.target.id].append(node)
+        self._assigned: dict[int, tuple[set[str], set[str], frozenset[str]]] = {}
+        self._inside: dict[int, set[int]] = {}
+
+    def bound_before_use(self, name: str) -> bool:
+        """Whether every use of ``name`` comes once it is bound, and it stays so.
+
+        It does when nothing unbinds it -- no ``del``, no ``except ... as`` -- and
+        nothing uses it before the first top-level statement that binds it (a
+        function counts as using what it uses where it is defined), and that
+        statement either binds it whatever happens -- an import, or an assignment
+        whose value does not touch it -- or is a ``for`` binding it whose body holds
+        every use of it. Anything else -- a binding inside an ``if`` or a ``try``,
+        one by a ``:=`` that may not run, an annotation alone -- cannot be told from
+        the text to come first.
+        """
+        if name in self.unbound:
             return False
-    first = next(i for i, statement in enumerate(body) if name in _bound([statement]))
-    if any(name in _uses(statement) for statement in body[:first]):
+        first = self.first[name]
+        if self.used_first.get(name, first) < first:
+            return False
+        statement = self.body[first]
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return True
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            touched, read_in_targets, bound = self._assignment(first)
+            # Assigned to, or bound by a ``:=`` its targets always run: not by
+            # one that runs or not as the expression around it goes.
+            return name not in touched and name not in read_in_targets and name in bound
+        if isinstance(statement, ast.For):
+            # A use in what it loops over is not in its body, so it is refused here too.
+            if first not in self._inside:
+                self._inside[first] = {id(n) for part in statement.body for n in ast.walk(part)}
+            return all(id(n) in self._inside[first] for n in self.uses[name])
         return False
-    statement = body[first]
-    if isinstance(statement, (ast.Import, ast.ImportFrom)):
-        return True
-    if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
-        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-        touched = [n for n in ast.walk(statement.value) if isinstance(n, ast.Name) and n.id == name]
-        read_in_targets = any(
-            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
-            for target in targets
-            for n in ast.walk(target)
-        )
-        # Assigned to, and not only bound by a ``:=`` inside a target's index,
-        # which runs or not as the expression around it goes.
-        return not touched and not read_in_targets and name in _always_bound(statement)
-    if isinstance(statement, ast.For):
-        # A use in what it loops over is not in its body, so it is refused here too.
-        inside = {id(n) for part in statement.body for n in ast.walk(part)}
-        return all(id(n) in inside for n in _use_nodes(module, name))
-    return False
+
+    def _assignment(self, index: int) -> tuple[set[str], set[str], frozenset[str]]:
+        """Of the assignment at ``index``: every name its value holds, every name its
+        targets read, and the names it has bound once it has run."""
+        if index not in self._assigned:
+            statement = self.body[index]
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            touched = {n.id for n in ast.walk(statement.value) if isinstance(n, ast.Name)}
+            read_in_targets = {
+                n.id
+                for target in targets
+                for n in ast.walk(target)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            bound = _always_bound(statement) | _bound_in_passing(targets)
+            self._assigned[index] = touched, read_in_targets, bound
+        return self._assigned[index]
 
 
-def _use_nodes(node: ast.AST, name: str) -> Iterator[ast.AST]:
-    for found in ast.walk(node):
-        if isinstance(found, ast.Name) and found.id == name:
-            if isinstance(found.ctx, (ast.Load, ast.Del)):
-                yield found
-        elif (
-            isinstance(found, ast.AugAssign)
-            and isinstance(found.target, ast.Name)
-            and found.target.id == name
-        ):
-            yield found
+#: The expressions that run every expression written directly under them, each
+#: time they run themselves: no ``and``, ``or``, conditional, chained comparison,
+#: comprehension or ``lambda``, each of which may leave one out.
+_RUNS_ALL_OF_ITSELF = (
+    ast.Subscript,
+    ast.Attribute,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.Starred,
+    ast.Slice,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.NamedExpr,
+    ast.JoinedStr,
+    ast.FormattedValue,
+)
+
+
+def _bound_in_passing(targets: Sequence[ast.expr]) -> frozenset[str]:
+    """The names a ``:=`` inside ``targets`` binds whenever they are assigned to: one
+    in an index or under an attribute, reached only through expressions that
+    run all of themselves."""
+    names = set()
+    ahead: list[ast.AST] = list(targets)
+    while ahead:
+        node = ahead.pop()
+        if not isinstance(node, _RUNS_ALL_OF_ITSELF):
+            continue
+        if isinstance(node, ast.NamedExpr):
+            names.add(node.target.id)
+            ahead.append(node.value)
+        else:
+            ahead.extend(ast.iter_child_nodes(node))
+    return frozenset(names)
 
 
 def _uses(node: ast.AST) -> set[str]:
