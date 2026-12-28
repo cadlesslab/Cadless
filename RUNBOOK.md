@@ -129,8 +129,11 @@ are not recalled, and the operator retires those.
   as its rebuild runs (see the budget below). Keep it reachable only by callers
   you trust.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
-  step whose code is past 256 KiB, or steps whose code comes to more than 1 MiB
-  together, a file counted once for every step that names it. Refused once a
+  step whose code is past 512 KiB, or steps whose code comes to more than 2 MiB
+  together, a file counted once for every step that names it; and a format-2
+  kit with a recipe past 512 KiB or distinct recipes of more than 2 MiB
+  together. (A kit whose script would be past 1.25 MiB with what its recipes
+  repeat written once is refused as one that cannot be opened, a 400.) Refused once a
   step is built: a step kept in part files (a file of every part kind for each
   part) of more than 64 parts, a step kept in solids (a file per distinct solid
   and a placement per part, as a format-2 kit's opened root is) of more than

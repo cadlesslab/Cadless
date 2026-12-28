@@ -54,7 +54,7 @@ Its thumbnail is drawn by the engine from the rebuild, or left out where there
 is nothing it can draw: no mesh, one too large to draw, or one the drawing fails
 on. The package's code and text are kept as they came. An engine with no build
 worker refuses imports that would rebuild, and an import rebuilds at most 32
-steps of at most 256 KiB of code each and 1 MiB together, a file counted once
+steps of at most 512 KiB of code each and 2 MiB together, a file counted once
 for every step that names it, each step on the bake clock or on what is left of
 900 s for the whole import, whichever is less. Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
@@ -359,12 +359,14 @@ a `with` would hold that build context open for every later leaf), returns or aw
 at its top level, imports `*` inside a block, binds a name the runtime provides (a
 builtin) where a use of it may come first, changes, by name, anything it imports
 (every leaf of the script shares those), or uses an imported module other than by
-reading an attribute of it. The script is held to the code a step may hold (256
-KiB), counted before any recipe is read and again before any line of it is written.
+reading an attribute of it. The script is held to a ceiling of its own, 1.25 MiB
+(`rebuild.MOST_SCRIPT_BYTES`), above the 512 KiB one step or one recipe may hold: a
+kit of hundreds of small recipes holds more than any one of them may. It is counted
+before any recipe is read and again before any line of it is written.
 
 A kit's recipes tend to open with the same helper functions, and written each in
-its own function those alone can pass that cap. So where the script would not fit,
-a top-level function that two or more recipes define alike (the same text once
+its own function those alone come to several times what the kit builds. So where
+the script would be past 256 KiB (`flatten.WHOLE_WITHIN_BYTES`), a top-level function that two or more recipes define alike (the same text once
 comments and layout are gone) is written once, as a function that defines it and
 returns it, and each recipe calls that where its definition stood, handing it the
 names of its own the definition reads. Each recipe still gets a function object of
@@ -373,19 +375,29 @@ shared. A definition is shared only where each name of the recipe's it reads is
 bound once, before it, by an import, a definition or a plain assignment; any other
 stays where it stands, as does one holding more scopes and names than
 `flatten.MOST_SCOPE_WORK` allows their product, which Python's symbol table would
-take long to read. A script that fits without this is written without it, byte
-for byte as before. What is read to do this is bounded as an import's code is: each
-recipe by 256 KiB and the distinct recipes together by 1 MiB
+take long to read. A script within 256 KiB without this is written without it,
+byte for byte as before; that line is where the script's cap stood when sharing was
+first written, and it does not move with the ceiling, since which way a script is
+written is a stored format (below). What is read to do this is bounded as an
+import's code is: each recipe by 512 KiB and the distinct recipes together by 2 MiB
 (`flatten.MOST_RECIPE_BYTES`, which is `rebuild.MOST_PACKAGE_CODE_BYTES`), refused
 before any recipe is read, as is a tree whose params and largest recipe are past
-256 KiB by themselves. The script that results is still at most 256 KiB, so what is
-gated, stored and run as the item's one step is what a step always could be. A
-flatten is also held to 60 seconds of its thread's processor time
-(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes and definitions and
-once more after the whole script is gated, and refused past it as needing fewer or
-smaller recipes: reading recipes is what it costs, and an import holds its place
-while one runs. The clock is read between pieces of work and stops none: the longest
-is one recipe's gate, a few seconds for a recipe at its cap.
+the script's ceiling by themselves. The script that results is the item's one step:
+the package the engine opens a closure with is the only one whose step may be past
+512 KiB, and it is marked so in the engine's own process, never by anything a
+package says of itself.
+
+A flatten is also held to seconds of its thread's processor time, given by whoever
+calls it, looked at between recipes and definitions and once more after the whole
+script is gated, and refused past them as needing fewer or smaller recipes. A node
+edit, answered in its request, has 60 (`flatten.MOST_FLATTEN_SECONDS`); an import
+opening a closure, and the load that flattens it again to check its stored script,
+have 180 (`flatten.MOST_OPENING_SECONDS`), enough to read a kit at the ceilings. The
+clock is read between pieces of work and stops none: the longest are one recipe's
+gate and the gate of the script written. So that the second stays seconds long, a
+script past 256 KiB is also refused where it is too dense in formatted strings
+(`flatten.MOST_FIELD_WORK`); what each of these costs at its value is under "What
+the code caps cost" below.
 
 What is shared, and how it is written, is a stored format. An item opened from a
 closure keeps its tree only while flattening that closure again gives its stored
@@ -449,8 +461,8 @@ its recipe, a members item carrying one, a reference whose id is not its item's,
 placed params its item does not declare or that do not fit their types, an
 offer or a joint end the member it goes through does not offer, and a recipe the code gate
 refuses (`verify_steps`, as for steps). Limits count an item's own files: a
-recipe of at most 256 KiB, a document of at most 1 MiB, and each recipe once
-toward the 1 MiB of code a package holds, however often it is placed; the caps
+recipe of at most 512 KiB, a document of at most 1 MiB, and each recipe once
+toward the 2 MiB of code a package holds, however often it is placed; the caps
 are checked off the entries' lengths before any recipe is parsed. Each item is
 then written whole, flushed to disk and moved into
 `$CADLESS_DATA_DIR/imported-items/<key>/` (`item.json`, `steps/recipe.py`). What
@@ -505,6 +517,64 @@ key leaves the catalog item opened from it, which is its own copy.
 digest. A format-2 package carrying `signature` is **refused**, not read as
 unsigned: a signature is defined over a format-1 package's step files, and a
 reader that honours one must never be handed a closure it would vouch for.
+
+### What the code caps cost
+
+The caps are fixed numbers, each costed at its value. Measured on Python 3.12, as
+seconds of one thread's processor time on a machine busy with other work, and as
+memory held while the code is parsed:
+
+| What | Was | Is | Typical code | Heaviest that passes the gate |
+|---|---|---|---|---|
+| One recipe, or one step a package brings (`rebuild.MOST_CODE_BYTES`) | 256 KiB | 512 KiB | gate 5 s, 0.1 GiB | gate 41 s, 0.5 GiB |
+| A kit's script (`rebuild.MOST_SCRIPT_BYTES`) | 256 KiB | 1.25 MiB | gate 13 s, 0.25 GiB | gate 65 s, 1.2 GiB |
+| A package's code together, and what one flatten reads (`rebuild.MOST_PACKAGE_CODE_BYTES`) | 1 MiB | 2 MiB | flatten 69 s, 0.4 GiB | cut off by the clock |
+| A flatten's clock: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 60 s | | |
+| A flatten's clock: an import's opening, and its load (`flatten.MOST_OPENING_SECONDS`) | 60 s | 180 s | | |
+
+The two kits the ceilings were set for hold 151 recipes in 746,354 bytes (a script
+of 383,189) and 291 recipes in 1,294,833 bytes (a script of 771,174); kits
+generated to those shapes flatten in about 30 s and 50 s on the same machine, and
+`tests/test_kit_code_caps.py` opens both. The script's ceiling is 1.7 times the
+larger and the package's 1.58 times.
+
+"Typical" is a kit's own kind of code: helpers and a few lines a piece. The
+heaviest column is code written to be slow that the gate still passes, which is
+what a cap has to be costed against: a statement every four bytes holds about a
+kilobyte of syntax tree each, and that is where the memory goes. At the old caps
+the same code took 14 s and 0.25 GiB for a recipe or a script alike. A kit of
+ordinary code with a formatted string on every line sits between the two: 108 s
+to read 2 MiB of it.
+
+What nothing interrupts: the clock is read between recipes and between a recipe's
+definitions, so one recipe's gate (the first row) and the gate of the script
+written (the second) each run to their end. An opening can so end past its 180 s by
+one recipe's reading and the script's gate, about two minutes more for code made
+for it;
+a kit of ordinary code at the ceilings is done well inside the clock.
+
+The script is parsed whole every time it is gated, keyed or run, and it is gated
+five times on its way in: as the flatten ends; as the package the engine opens it
+with is checked, in the request and again under the import gate; as that package
+is staged; and on the worker before it runs. So an import of a kit at the
+ceilings costs five of the second row's gates besides its flatten, its keys and
+its build, and the first two of them and the flatten are spent in the `POST`
+that starts the import, before the job it answers with. A load of the item
+flattens its closure once more.
+
+Python's parser reads a formatted string, and each field of one, in time that
+grows with the text after it, so a script dense in them would cost its size
+squared: 222 s for one gate of a 1.25 MiB script written for it, where 256 KiB of
+the same took 14 s. So a script past 256 KiB is also held to
+`flatten.MOST_FIELD_WORK`: its opening braces and formatted strings, counted off
+its text, times its bytes, at most 40,000,000,000 (30,517 of them in a script at
+the ceiling), refused before anything parses it. With it the heaviest gate is the
+65 s above. No script within 256 KiB is counted, so none that was written before
+is refused by it. One recipe is not held to it: its cap bounds it, at the 41 s
+above.
+
+A kit whose recipes share nothing is read in full before its script is found past
+the ceiling: nothing short of reading the recipes says what they repeat.
 
 ## The CLI
 
