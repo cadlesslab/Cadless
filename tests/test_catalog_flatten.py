@@ -269,7 +269,7 @@ def test_each_param_name_is_written_once_a_leaf_and_once_for_its_recipe():
 
 
 def test_a_tree_whose_params_would_pass_the_cap_is_refused_before_a_recipe_is_read(monkeypatch):
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 200)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", 200)
 
     # Ungated, so reading it would refuse it for that instead; under the cap
     # itself, and past it by its declared value alone.
@@ -287,7 +287,7 @@ def test_a_tree_whose_params_would_pass_the_cap_is_refused_before_a_recipe_is_re
 
 def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
     # Above what is counted before writing, below what is written.
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4500)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", 4500)
     bar = leaf("bar", recipe=JAW, params=_float_params(w=4.0))
     root = assembly("row", [member("bolt", bar, pattern=[_pose(10 * n, 0, 0) for n in range(40)])])
 
@@ -297,7 +297,7 @@ def test_a_tree_whose_parts_would_pass_the_cap_is_refused(monkeypatch):
 
 def test_the_prefix_on_every_line_is_counted_before_a_line_is_written(monkeypatch):
     # Past the cap only once the prefix each part and call line writes is counted.
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 4000)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", 4000)
 
     def unwritten(*args, **kwargs):
         raise AssertionError("wrote a script already past the cap")
@@ -330,7 +330,7 @@ def test_a_tree_the_cap_holds_exactly_still_flattens(monkeypatch):
     # count past it.
     items, root = _deep_chain()
     written = len(flatten(items, root).code.encode())
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", written)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", written)
 
     assert len(flatten(items, root).code.encode()) == written
 
@@ -341,7 +341,7 @@ def test_what_a_deep_tree_brings_is_counted_in_full_before_a_line_is_written(mon
     # the prefix as often as it is written. Leaving out any of them, or the prefix
     # anywhere, counts it under the cap. The smaller recipe is not counted here:
     # what it holds could be written once with the larger one's.
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 8301 - len(JAW.encode()))
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", 8301 - len(JAW.encode()))
 
     def unwritten(*args, **kwargs):
         raise AssertionError("wrote a script already past the cap")
@@ -386,7 +386,7 @@ def test_a_tree_whose_literal_would_pass_the_cap_is_refused_before_a_line_is_wri
     monkeypatch,
 ):
     # Past the cap by the literal's entries alone: without them the script is half of it.
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", 3000)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", 3000)
 
     def unwritten(*args, **kwargs):
         raise AssertionError("wrote a script already past the cap")

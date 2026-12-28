@@ -228,6 +228,11 @@ class ClsPackage:
     entries: Mapping[str, bytes]
     meta: Mapping[str, Any]
     canonical_digest: str
+    #: Set only on the package this engine writes to open a closure's root
+    #: (``importer.closure_as_item``), never on one read from bytes: its one
+    #: step is the kit's flattened script, held to the script's ceiling where a
+    #: step a sender brings is held to a step's.
+    opening: bool = False
 
     @property
     def format_version(self) -> int:

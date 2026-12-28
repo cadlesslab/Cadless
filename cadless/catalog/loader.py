@@ -20,7 +20,7 @@ from cadless.artifact_kinds import SOLID_KINDS, solid_file
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.domains import get_domain
-from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.flatten import MOST_OPENING_SECONDS, FlattenRefused, flatten
 from cadless.catalog.importer import (
     discard_item_dir,
     imported_catalog_root,
@@ -481,7 +481,9 @@ def _node_of(
             logger.info("%s's closure %s is not held whole", manifest.id, key)
             continue
         try:
-            if flatten(items, key).code == code:
+            # On the clock the import that wrote the script had: a shorter one
+            # would drop the tree of a kit that import took.
+            if flatten(items, key, seconds=MOST_OPENING_SECONDS).code == code:
                 return item_node(items[key], items, size)
         except (FlattenRefused, ValueError):
             logger.warning("%s's closure %s cannot be read", manifest.id, key, exc_info=True)

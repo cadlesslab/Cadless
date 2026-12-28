@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,7 @@ from cadless import binary_stl
 from cadless.assembly_motion import MAX_MOTION_BYTES, MOTION_FILE, MOTION_KIND, read_motion
 from cadless.catalog import rebuild as _rebuild_caps
 from cadless.catalog.domains import get_domain
-from cadless.catalog.flatten import Flattened, FlattenRefused, flatten
+from cadless.catalog.flatten import MOST_OPENING_SECONDS, Flattened, FlattenRefused, flatten
 from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
     MIN_DRAWN_PARTS,
@@ -905,7 +905,9 @@ def _staged(
     try:
         _write_entries(package, (step.code for step in manifest.steps), staging)
         if signed is None:
-            rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
+            rebuilt = _rebuild(
+                manifest, staging, rebuild, config or settings, _most_step_code(package)
+            )
             manifest = _as_rebuilt(manifest, rebuilt, staging)
             if motion is not None:
                 manifest = _authored(manifest, staging, motion)
@@ -1048,7 +1050,7 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
             )
         sizes = {step.index: len(package.entries.get(step.code, b"")) for step in manifest.steps}
         for index, size in sizes.items():
-            refuse_past_code_cap(index, size)
+            refuse_past_code_cap(index, size, _most_step_code(package))
         # Every step that names a file counts it again: each step reads and builds
         # its own copy of the code it names.
         refuse_past_package_code_cap(sum(sizes.values()))
@@ -1285,16 +1287,30 @@ class _StepCodes(Sequence[str]):
         return step_code_path(self._staging, self._steps[index]).read_text(encoding="utf-8")
 
 
+def _most_step_code(package: ClsPackage) -> int:
+    """The most bytes one step of ``package`` may hold: a step's cap, or the
+    script's for the package this engine wrote to open a closure, whose one step
+    is the kit's flattened script. Read off what the engine set in this process
+    (:attr:`ClsPackage.opening`), never off anything a package says of itself."""
+    return _rebuild_caps.MOST_SCRIPT_BYTES if package.opening else _rebuild_caps.MOST_CODE_BYTES
+
+
 def _rebuild(
-    manifest: CatalogManifest, staging: Path, rebuild: Rebuilder | None, config: Settings
+    manifest: CatalogManifest,
+    staging: Path,
+    rebuild: Rebuilder | None,
+    config: Settings,
+    most_code: int,
 ) -> list[RebuiltStep]:
-    """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``."""
+    """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``,
+    each held to ``most_code`` bytes."""
     return rebuild_steps(
         _StepCodes(staging, manifest.steps),
         staging / "artifacts",
         scale=get_domain(manifest.domain).export_scale,
         settings=config,
         rebuild=rebuild,
+        most_code=most_code,
     )
 
 
@@ -1870,7 +1886,11 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
         raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
     root_key = package.root or ""
     try:
-        flat = flatten({key: found.item for key, found in checked.items()}, root_key)
+        flat = flatten(
+            {key: found.item for key, found in checked.items()},
+            root_key,
+            seconds=MOST_OPENING_SECONDS,
+        )
     except FlattenRefused as exc:
         raise CatalogImportError(
             f"this package's root cannot be opened as one script: {exc}"
@@ -1899,7 +1919,7 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
         OPENED_STEP: flat.code.encode("utf-8"),
     }
     try:
-        opened = read_cls(zipped(entries))
+        opened = replace(read_cls(zipped(entries)), opening=True)
     except (ClsError, PackError) as exc:
         raise CatalogImportError(f"this package's root cannot be opened: {exc}") from exc
     sizes = {key: sum(map(len, found.files().values())) for key, found in checked.items()}
@@ -2480,7 +2500,11 @@ def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
 
 def _refuse_past_code_caps(package: ClsPackage, closure: Sequence[ClosureItem]) -> None:
     """Refuse a recipe past :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, or recipes
-    past :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES` together, each once."""
+    past :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES` together, each once.
+
+    Off the entries' lengths, before a recipe is read: what the kit's script
+    would hold is the flatten's to refuse (:data:`~cadless.catalog.rebuild.MOST_SCRIPT_BYTES`),
+    once what its recipes repeat is counted once."""
     total = 0
     for listed in closure:
         size = len(package.entries.get(listed.entry(ITEM_RECIPE), b""))
