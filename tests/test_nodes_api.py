@@ -489,13 +489,26 @@ def test_a_version_built_at_another_scale_is_node_edited_and_stays_at_its_scale(
 def test_a_node_edit_of_a_members_tree_writes_a_script_that_builds_the_edited_tree(
     hosted, monkeypatch
 ):
+    from cadless.catalog import confined  # noqa: PLC0415
+
     client, store, (_pid, vid) = hosted
+    asked = []
+    real = confined._run
+
+    def watched(request, wall, wait):
+        asked.append(request["task"])
+        return real(request, wall, wait)
+
+    monkeypatch.setattr(confined, "_run", watched)
     moved = client.patch(
         f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
     )
     assert moved.status_code == 200, moved.text
     written = asyncio.run(store.get_version(moved.json()["version"]["id"]))
 
+    # Written in a confined process: this one parses none of the tree's recipes.
+    assert [task for task in asked if task != "names"] == ["flatten"]
+    assert moved.json()["script_kept"] is None
     assert written.from_tree is False
     assert written.parameters == extract_params(written.code)
     built = run_script(written.code, "<flattened>")["result"]
@@ -1674,15 +1687,21 @@ def test_a_change_whose_script_was_rewritten_says_nothing_was_kept(hosted):
 
 
 @measures
+def test_the_places_for_changes_and_the_wait_for_one_are_the_ones_decided():
+    """Policy lock: two changes at once, and five seconds' wait for a place. Each
+    change may have a kit's script written again, a minute of one processor: more
+    places let that many changes queue on the one reading there is at a time,
+    each holding a request; a longer wait holds a refused caller for as long."""
+    assert (node_edits.MOST_EDITS_AT_ONCE, node_edits.EDIT_WAIT_SECS) == (2, 5.0)
+
+
 def test_no_more_changes_run_at_once_than_there_are_places_whoever_asks(hosted, monkeypatch):
     """Each change may have a whole kit's script written again, a minute of reading:
     past the places there are, a change is told to ask again, and nothing of it
     is read or built."""
-    from backend.routers import nodes as node_routes
-
     client, _store, (_pid, vid) = hosted
-    monkeypatch.setattr(node_routes, "MOST_EDITS_AT_ONCE", 1)
-    monkeypatch.setattr(node_routes, "EDIT_WAIT_SECS", 0.2)
+    monkeypatch.setattr(node_edits, "MOST_EDITS_AT_ONCE", 1)
+    monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", 0.2)
     writing, go_on = threading.Event(), threading.Event()
     real = node_edits.flatten_closure
 
@@ -1717,3 +1736,55 @@ def test_no_more_changes_run_at_once_than_there_are_places_whoever_asks(hosted, 
         f"/versions/{vid}/nodes/axle", json={"at": [30, 0, 0, 0, 0, 0, 1]}, headers=A
     )
     assert after.status_code == 200, after.text
+
+
+def test_a_chat_turn_s_tree_takes_one_of_the_places_a_change_by_route_takes(monkeypatch):
+    """A turn's tree is built and has its script written as a change by route is:
+    with no place free it is told the machine is busy, and nothing is built."""
+    from backend.routers import chat
+
+    monkeypatch.setattr(node_edits, "MOST_EDITS_AT_ONCE", 0)
+    monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", 0.05)
+
+    async def never(*args, **kwargs):
+        raise AssertionError("wrote a tree with no place to write it in")
+
+    monkeypatch.setattr(node_edits, "write_tree", never)
+
+    class NoProject:
+        async def get_project(self, project_id):
+            return None
+
+    nodes = chat._TurnNodes(
+        lambda work, **kwargs: asyncio.run(work), NoProject(), 1, "a kit", built_as_assembly=False
+    )
+
+    answer, version = nodes.write(LeafNode(None, BOX, {"w": 3.0}), None)
+
+    assert version is None
+    assert answer == {
+        "ok": False,
+        "error": "This machine is already making as many changes as it will at once.",
+    }
+
+
+@measures
+def test_a_member_s_recipe_is_not_gated_while_the_machine_is_busy_reading(hosted, monkeypatch):
+    """The request holds a connection open, so it waits a short while for the one
+    reading at a time and is then told to ask again, with nothing built."""
+    from cadless.catalog import confined
+
+    client, store, (_pid, vid) = hosted
+    counts = _counts(store)
+    _never_built(monkeypatch)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.05)
+
+    with confined._ONE_AT_A_TIME:
+        added = client.post(
+            f"/versions/{vid}/nodes/members", json={"name": "x", "recipe": ROD}, headers=A
+        )
+
+    assert added.status_code == 503, added.text
+    assert added.headers["Retry-After"] == "5"
+    assert "busy reading other code" in added.json()["detail"]
+    assert _counts(store) == counts

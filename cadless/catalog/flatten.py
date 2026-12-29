@@ -127,7 +127,9 @@ import symtable
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
+from cadless.api_subset import ALLOWED_IMPORT_MODULES
 from cadless.assembly_guide import motion_payload
 from cadless.assembly_motion import CHAPTERED, HEADING_EPSILON, require_chapters, require_motion
 from cadless.assembly_tree import NAME_MAX, readable
@@ -1160,9 +1162,56 @@ def _reads_from_outside(definition: str) -> set[str] | None:
     return names
 
 
+#: The runtime's names as :func:`runtime_names` gives them, where this process was
+#: handed them rather than left to load the runtime, which loads the kernel.
+_handed: Mapping[str, Any] | None = None
+
+#: What stands for an export every leaf shares and one that none can change,
+#: where the names were handed over and the exports themselves are not here.
+_SHARED: object = {}
+_FIXED: object = object()
+
+
+def runtime_names() -> dict[str, Any]:
+    """What a flatten reads of the script runtime, as plain values: every name a
+    script is handed (``names``), and for each module one may import, what it
+    exports by name and whether that is an object every leaf would share
+    (``exports``). Loads the runtime, and the kernel with it."""
+    from cadless.script_runtime import script_globals  # noqa: PLC0415 - imports the kernel
+
+    namespace = script_globals()
+    importing = namespace["__builtins__"]["__import__"]
+    exports: dict[str, dict[str, bool]] = {}
+    for module in sorted(ALLOWED_IMPORT_MODULES):
+        view = importing(module)
+        exports[module] = {
+            name: isinstance(getattr(view, name), _MUTABLE) for name in sorted(view.__all__)
+        }
+    return {
+        "names": sorted(set(namespace) | set(namespace["__builtins__"])),
+        "exports": exports,
+    }
+
+
+def hand_runtime_names(names: Mapping[str, Any]) -> None:
+    """Have this process flatten on ``names``, as :func:`runtime_names` gave them
+    in a process that loaded the runtime, in place of loading it here.
+
+    For a process that only writes scripts: the kernel is seconds to load and
+    hundreds of megabytes to hold, and a flatten reads its names, no more.
+    """
+    global _handed  # noqa: PLW0603 - set once, as the process starts
+    _handed = names
+    _exports.cache_clear()
+    _runtime_names.cache_clear()
+
+
 @functools.cache
 def _exports(module: str | None) -> dict[str, object]:
     """What a script importing ``module`` is handed, by name: none for a module it is not."""
+    if _handed is not None:
+        shared = _handed["exports"].get(module or "", {})
+        return {name: _SHARED if mutable else _FIXED for name, mutable in shared.items()}
     # The runtime's own import, so a written-out ``*`` names what the ``*`` would
     # have bound, no more. Imported here: the runtime imports the kernel.
     from cadless.script_runtime import script_globals  # noqa: PLC0415
@@ -1408,6 +1457,8 @@ def _uses(node: ast.AST) -> set[str]:
 @functools.cache
 def _runtime_names() -> frozenset[str]:
     """The names every script is handed: its builtins and the runtime's helpers."""
+    if _handed is not None:
+        return frozenset(_handed["names"])
     from cadless.script_runtime import script_globals  # noqa: PLC0415 - imports the kernel
 
     namespace = script_globals()

@@ -336,9 +336,15 @@ def _readings(monkeypatch) -> list[dict]:
     """Every request this process sends a confined reading, as it sends them."""
     sent = []
     real = confined._run
-    monkeypatch.setattr(
-        confined, "_run", lambda request, wall: sent.append(dict(request)) or real(request, wall)
-    )
+
+    def watched(request, wall, wait):
+        # Not the reading of the runtime's names, made once for a process
+        # whichever reading comes first.
+        if request["task"] != "names":
+            sent.append(dict(request))
+        return real(request, wall, wait)
+
+    monkeypatch.setattr(confined, "_run", watched)
     return sent
 
 

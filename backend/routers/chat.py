@@ -51,7 +51,7 @@ from backend.catalog_state import (
     reject_if_catalog,
 )
 from backend.deps import get_store
-from backend.node_edits import BuildFailed
+from backend.node_edits import BuildFailed, NodeBusy
 from backend.routers.versions import ScaleUnmeasured, scale_to_build
 from backend.run_dir import HeldRun, hand_over
 from backend.solid_tasks import SolidTasks
@@ -850,7 +850,14 @@ class _TurnNodes:
         except TimeoutError:
             self._unsettled = True
             return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
-        except (NodeNotFound, NodeRefused, NodeConflict, ClosureRefused, BuildFailed) as refused:
+        except (
+            NodeNotFound,
+            NodeRefused,
+            NodeConflict,
+            ClosureRefused,
+            BuildFailed,
+            NodeBusy,
+        ) as refused:
             return {"ok": False, "error": str(refused)}, None
         changed = held.get("changed")
         if version_id is None or changed is None:
@@ -861,6 +868,9 @@ class _TurnNodes:
                 "version_id": version_id,
                 "root_key": changed.version.root_key,
                 "assembly_findings": changed.assembly_findings,
+                # Why the version's script does not hold this tree, where it
+                # could not be written as one: for the turn to tell its user.
+                "script_kept": changed.script_kept,
             },
             changed.tree,
         )
@@ -878,16 +888,19 @@ class _TurnNodes:
                 _version, was = await node_edits.read_tree(self._store, parent.id)
             except (NodeNotFound, NodeConflict):
                 was = None
-        changed = await node_edits.write_tree(
-            self._store,
-            self._project_id,
-            tree,
-            parent=parent,
-            was=was,
-            prompt=self._prompt,
-            built_as_assembly=self._assembly,
-            envelopes=envelopes,
-        )
+        # One of the places a change by route takes: a turn's tree is built
+        # and has its script written as theirs is.
+        async with node_edits.edit_place():
+            changed = await node_edits.write_tree(
+                self._store,
+                self._project_id,
+                tree,
+                parent=parent,
+                was=was,
+                prompt=self._prompt,
+                built_as_assembly=self._assembly,
+                envelopes=envelopes,
+            )
         held["changed"] = changed
         return changed.version.id
 

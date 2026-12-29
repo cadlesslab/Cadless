@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+import time
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -28,8 +29,9 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
-from cadless.catalog.confined import flatten_closure, gated
+from cadless.catalog.confined import ReadingBusy, flatten_closure, gated
 from cadless.catalog.flatten import FlattenRefused
+from cadless.catalog.importer import CatalogImportUnavailable
 from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
@@ -61,6 +63,52 @@ from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import ScriptVersion
 
 logger = logging.getLogger(__name__)
+
+
+class NodeBusy(Exception):
+    """The machine is making or reading as much as it will at once; nothing was done."""
+
+
+#: How many trees are changed at once, everybody's, by route or by a chat turn.
+#: A change builds what it touched and then has the tree's script written
+#: again, which for a kit of hundreds of recipes is a process of its own
+#: reading every one of them for up to a minute. Every caller is counted, this
+#: machine's own user with the rest, so it is the bound that holds on a build
+#: that hosts nobody else.
+MOST_EDITS_AT_ONCE = 2
+
+#: How long, in seconds, a change waits for a place before it is refused, which
+#: is also how long a refused one is told to wait before asking again. A wait
+#: costs a connection; a short burst is absorbed rather than refused.
+EDIT_WAIT_SECS = 5.0
+
+#: How often a waiting change looks for a place, in seconds.
+_LOOK_EVERY_SECS = 0.05
+
+#: The changes holding a place now. A plain count, changed only between awaits,
+#: rather than a semaphore: a process can serve more than one event loop, and a
+#: semaphore belongs to the first one that waits on it.
+_holding = 0
+
+
+@asynccontextmanager
+async def edit_place() -> AsyncIterator[None]:
+    """A place at changing a tree, held for the block.
+
+    Raises :class:`NodeBusy` where none came free within
+    :data:`EDIT_WAIT_SECS`: nothing is read, gated or built without one.
+    """
+    global _holding  # noqa: PLW0603 - the one count every change shares
+    give_up = time.monotonic() + EDIT_WAIT_SECS
+    while _holding >= MOST_EDITS_AT_ONCE:
+        if time.monotonic() >= give_up:
+            raise NodeBusy("This machine is already making as many changes as it will at once.")
+        await asyncio.sleep(_LOOK_EVERY_SECS)
+    _holding += 1
+    try:
+        yield
+    finally:
+        _holding -= 1
 
 
 class BuildFailed(Exception):
@@ -519,7 +567,12 @@ async def add_member(
         await read_tree(store, version_id)
         # In a process of its own, and so off the loop: a parse holds the
         # interpreter for as long as it runs, whichever thread it runs in.
-        verdict = await asyncio.to_thread(gated, recipe)
+        try:
+            verdict = await asyncio.to_thread(gated, recipe)
+        except ReadingBusy as busy:
+            raise NodeBusy(str(busy)) from None
+        except CatalogImportUnavailable as unread:
+            raise BuildFailed(str(unread), unavailable=True) from None
         if not verdict.ok:
             raise NodeRefused("the recipe was refused: " + "; ".join(verdict.reasons))
 
@@ -581,6 +634,12 @@ def answered() -> Iterator[None]:
         raise HTTPException(status_code=400, detail=str(refused)) from None
     except NodeConflict as conflict:
         raise HTTPException(status_code=409, detail=str(conflict)) from None
+    except NodeBusy as busy:
+        raise HTTPException(
+            status_code=503,
+            detail=str(busy),
+            headers={"Retry-After": str(max(1, round(EDIT_WAIT_SECS)))},
+        ) from None
     except BuildFailed as failed:
         status = 503 if failed.unavailable else 422
         raise HTTPException(status_code=status, detail=str(failed)) from None
