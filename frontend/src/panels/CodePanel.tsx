@@ -42,7 +42,17 @@ function drawn(line: string): string {
   return `${escaped(line.slice(0, MOST_LINE_CHARS))} … (${more} more characters)`;
 }
 
-export function CodePanel({ code, error }: { code: string; error?: string | null }) {
+export function CodePanel({
+  code,
+  error,
+  fromTree,
+}: {
+  code: string;
+  error?: string | null;
+  /** The version was changed part by part and no one script could be written
+   * to hold the change: `code` is the version's before it. */
+  fromTree?: boolean;
+}) {
   const toast = useToast();
   const [collapsed, setCollapsed] = useState(false);
   const lines = useMemo(() => code.replace(/\n$/, "").split("\n"), [code]);
@@ -91,6 +101,14 @@ export function CodePanel({ code, error }: { code: string; error?: string | null
           </Tooltip>
         </span>
       </div>
+      {fromTree && (
+        // The code below builds something else than what is shown: said here,
+        // where it is read and copied from.
+        <p className="hint codepanel-kept" role="note">
+          This script does not hold the latest change. The model was changed part by part, and the
+          change could not be written as one script, so the code below is from before it.
+        </p>
+      )}
       <pre className="code-rows" aria-label="Generated code">
         {rows.map(({ lineNo, html }) => (
           <Fragment key={lineNo}>

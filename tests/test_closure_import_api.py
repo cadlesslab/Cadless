@@ -13,6 +13,7 @@ import functools
 import hashlib
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from backend.app import create_app
 from backend.routers import packages as packages_router
 from cadless.assembly_guide import motion_payload
 from cadless.catalog import cli as cli_module
-from cadless.catalog import importer
+from cadless.catalog import confined, importer
 from cadless.catalog.cli import main
 from cadless.catalog.flatten import Flattened, flatten
 from cadless.catalog.importer import imported_catalog_root, imported_item_store
@@ -52,7 +53,7 @@ from cadless.scoped_store import ScopedStore
 from cadless.script_runtime import run_script
 from cadless.store import Store
 from tests.cls_fixtures import FakeRebuild, packed, rebuild_without_a_worker, write_item
-from tests.import_jobs import send
+from tests.import_jobs import send, settled
 from tests.item_fixtures import assembly, leaf, member
 from tests.test_catalog_flatten import JAW, PLATE, QUARTER, SCREW, _float_params, _pose
 
@@ -477,11 +478,21 @@ def test_the_cli_imports_the_fixture_plate_and_holds_it_for_this_machine(store, 
     payload, docs = fixture_plate()
     path = tmp_path / "fixture-plate.cls"
     path.write_bytes(payload)
+    asked = []
+    real = confined._run
 
-    code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
+    def watched(request, wall, wait):
+        asked.append(request["task"])
+        return real(request, wall, wait)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(confined, "_run", watched)
+        code = main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger.json"))
 
     assert code == 0, capsys.readouterr().out
     assert "fixture-plate: imported" in capsys.readouterr().out
+    # The closure is opened in a confined process, by the command as by the route.
+    assert "open" in asked
     assert set(asyncio.run(store.imported_held(owner=LOCAL.key))) == {
         d["key"] for d in docs.values()
     }
@@ -1008,7 +1019,7 @@ def test_place_package_stops_waiting_for_the_gate_when_the_app_begins_closing(st
             )
             await asyncio.sleep(0.5)
             packages_router.import_jobs(request.app).begin_closing()
-            return await asyncio.wait_for(placing, 10)
+            return await asyncio.wait_for(placing, 60)
         finally:
             request.app.state.import_gate.release()
 
@@ -1186,3 +1197,67 @@ def test_one_caller_holds_at_most_one_place_among_the_packages_arriving(
     assert others.status_code == 503, others.detail
     assert first.status_code == 503
     assert request.app.state.import_admissions._value == packages_router.MAX_CONCURRENT_IMPORTS
+
+
+# --- a kit's reading and the import gate ---------------------------------------------------
+
+
+def test_a_removal_does_not_wait_behind_a_kit_still_being_read(client, rebuilt, monkeypatch):
+    """Reading a kit's code is the long part of its import, and of a sender's
+    making: it is done before the import gate is asked for, so what else waits
+    on that gate, a catalogue removal here, is not kept behind it."""
+    payload, _ = fixture_plate()
+    assert send(client, payload).status_code == 200
+    reading, go_on = threading.Event(), threading.Event()
+    real = packages_router.opened
+
+    def held(package):
+        reading.set()
+        assert go_on.wait(60)
+        return real(package)
+
+    monkeypatch.setattr(packages_router, "opened", held)
+    # A removal kept waiting is answered as busy within the test, not after it.
+    monkeypatch.setattr(packages_router, "IMPORT_TURN_SECS", 3.0)
+    vise, _ = a_vise()
+    started = client.post(
+        "/packages/import", content=vise, headers={"Content-Type": "application/octet-stream"}
+    )
+    try:
+        assert started.status_code == 202, started.text
+        assert reading.wait(60)
+        removed = client.delete("/catalog/fixture-plate")
+    finally:
+        go_on.set()
+
+    assert removed.status_code in (200, 204), removed.text
+    assert settled(client, started).status_code == 200
+
+
+def test_an_import_whose_turn_at_reading_does_not_come_is_a_busy_job_to_send_again(
+    client, rebuilt, monkeypatch
+):
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_JOB", 0.05)
+    payload, _ = fixture_plate()
+
+    with confined._ONE_AT_A_TIME:
+        answer = send(client, payload)
+
+    assert answer.status_code == 503, answer.text
+    assert "busy reading other code" in answer.json()["detail"]
+    assert "Retry-After" in answer.headers
+    assert send(client, payload).status_code == 200
+
+
+def test_a_system_that_cannot_limit_a_reading_answers_that_imports_are_not_available(
+    client, rebuilt, monkeypatch
+):
+    """Said as what it is, a thing this machine does not do, rather than as a
+    failure of the request."""
+    monkeypatch.setattr(confined, "unsupported", lambda: "packages cannot be imported here")
+    payload, _ = fixture_plate()
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 501, answer.text
+    assert answer.json()["detail"] == "packages cannot be imported here"

@@ -173,6 +173,14 @@ export function ImportPanel() {
               so there is nothing to prove it is the package its author sent.
             </p>
           )}
+          {imported.opened_tree === false && (
+            // Said, not left for the user to find: the model is whole and
+            // builds, but its parts cannot be picked out or changed one by one.
+            <p className="hint import-untreed">
+              It was loaded as one model, without its tree of parts: its script could not be
+              matched to its parts on this machine, so the parts cannot be changed one by one.
+            </p>
+          )}
           {imported.project_id === null && (
             <p className="hint">This item was already here and unchanged, so it was left as it is.</p>
           )}

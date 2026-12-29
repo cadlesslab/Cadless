@@ -15,6 +15,7 @@ import ast
 import base64
 import contextlib
 import json
+import os
 import pickle
 import resource
 import sys
@@ -24,14 +25,22 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
+from cadless.catalog.flatten import (
+    FlattenRefused,
+    flatten,
+    flatten_closure,
+    hand_runtime_names,
+    runtime_names,
+)
 from cadless.catalog.importer import (
     OPENED_STEP,
     CatalogImportError,
     CatalogImportTooLarge,
     opening_parts,
+    refuse_gated,
 )
-from cadless.catalog.pack import ITEM_RECIPE, ClsPackage, verify_steps
+from cadless.catalog.pack import ITEM_RECIPE, ClsPackage, StepRefusal, verify_steps
+from cadless.params import extract_params, unrecordable
 from cadless.validation import validate_code, validate_recipe
 
 #: How close to its limit the most this process ever held must have come for a
@@ -60,6 +69,8 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
     or on one script (``script``), or a closure of leaves written as one script
     (``flatten``); or the refusal it made, with its kind."""
     task = request["task"]
+    if task == "names":
+        return {"ok": True, "names": runtime_names()}
     most = request["parse"]
     try:
         if task == "script":
@@ -73,7 +84,7 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
                 flat = flatten_closure(
                     request["items"], request["root"], request["parts"], seconds=request["seconds"]
                 )
-            _refuse_slow([("the script written", flat.code)], most)
+            _refuse_slow([("the script written", flat.code)], request["parse_script"])
             return {"ok": True, "code": flat.code, "params": flat.params}
         package = ClsPackage(
             entries=request["entries"],
@@ -92,7 +103,14 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
                 most,
             )
             entries, sizes, root, motion = opening_parts(package)
-            _refuse_slow([("its script", entries[OPENED_STEP].decode("utf-8"))], most)
+            script = entries[OPENED_STEP].decode("utf-8")
+            _refuse_slow([("its script", script)], request["parse_script"])
+            # What a check of the opening as a package asks of its one step
+            # beside the gate, which the flatten has run over it: so the
+            # parent may take the opening as gated.
+            unrecorded = unrecordable(extract_params(script))
+            if unrecorded is not None:
+                refuse_gated([StepRefusal(path=OPENED_STEP, reasons=(unrecorded,))])
             return {
                 "ok": True,
                 "entries": {name: _text(blob) for name, blob in entries.items()},
@@ -104,7 +122,7 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
         refused = verify_steps(package)
         return {"ok": True, "refused": [[item.path, list(item.reasons)] for item in refused]}
     except _Slow as slow:
-        return {"ok": False, "kind": "slow", "detail": str(slow)}
+        return {"ok": False, "kind": "slow", "detail": str(slow), "most": slow.most}
     except CatalogImportTooLarge as refused:
         return {"ok": False, "kind": "too_large", "detail": str(refused)}
     except CatalogImportError as refused:
@@ -114,7 +132,12 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class _Slow(Exception):
-    """Code that takes longer to parse once than a reading allows, named."""
+    """Code that takes longer to parse once than a reading allows, named, with
+    the seconds it was allowed."""
+
+    def __init__(self, name: str, most: float) -> None:
+        super().__init__(name)
+        self.most = most
 
 
 def _decoded(package: ClsPackage, name: str) -> str:
@@ -143,7 +166,7 @@ def _refuse_slow(codes: Iterable[tuple[str, str]], most: float) -> None:
             # stack, too: whether memory ran out is told from the limit.
             continue
         if time.thread_time() - started > most:
-            raise _Slow(name)
+            raise _Slow(name, most)
 
 
 def _text(blob: bytes) -> str:
@@ -196,30 +219,56 @@ def _limit(memory: int, cpu: int) -> int | None:
     return most
 
 
+def may_read(most: int | None, unlimited: bool) -> bool:
+    """Whether to read the code: where this process's memory is limited (``most``
+    is the address space it may reach), or where the operator has said code may
+    be read with no limit. Not otherwise: a parse of code made for it takes
+    gigabytes, and the machine with it."""
+    return most is not None or unlimited
+
+
 def main() -> int:
-    request = pickle.loads(sys.stdin.buffer.read())  # noqa: S301 - the parent's own
     # A parse warns of each doubtful escape it meets, on standard error, and
     # code can hold one a line: megabytes of it for each megabyte read.
     warnings.simplefilter("ignore")
-    # Before the limit: what the gate and the flatten load the first time they
-    # are asked, the modelling library with it, is no part of what this
-    # package costs.
+    # Before it is asked, and so before the limit: what the gate loads the
+    # first time it runs is no part of what a package costs, and a child
+    # started ahead of its reading has it done when the reading comes.
     validate_recipe(_WARMING)
+    request = pickle.loads(sys.stdin.buffer.read())  # noqa: S301 - the parent's own
+    if request["task"] == "names":
+        # Nothing of a sender's is read: the runtime is loaded and its names
+        # written out. Held all the same, to an address space and a processor
+        # time the parent names outright: loading the library is the work.
+        with contextlib.suppress(OSError, AttributeError):
+            os.nice(request["nice"])
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_AS, (request["memory"], request["memory"]))
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_CPU, (request["cpu"], request["cpu"] + _GRACE))
+        sys.stdout.write(json.dumps(answer(request)))
+        sys.stdout.flush()
+        return 0
     if request["task"] in _FLATTENING:
-        # Only where a script is written: the modelling library is most of a
-        # second and of four hundred megabytes, and a gate reads none of it.
-        from cadless.script_runtime import script_globals  # noqa: PLC0415
-
-        script_globals()
+        # A script is written on the runtime's names, handed over: loading the
+        # runtime here would load the modelling library, seconds of every
+        # reading and hundreds of megabytes.
+        hand_runtime_names(request["runtime"])
+    with contextlib.suppress(OSError, AttributeError):
+        os.nice(request["nice"])
     most = _limit(request["memory"], request["cpu"])
-    try:
-        found = answer(request)
-    except MemoryError:
-        found = {"ok": False, "kind": "memory"}
+    if not may_read(most, request["unlimited"]):
+        found: dict[str, Any] = {"ok": False, "kind": "unlimited"}
+    else:
+        try:
+            found = answer(request)
+        except MemoryError:
+            found = {"ok": False, "kind": "memory"}
     peak = _peak()
     refused = not found["ok"] or found.get("passed") is False
     if refused and most is not None and peak is not None and peak >= most - _NEAR:
         found = {"ok": False, "kind": "memory"}
+    found["kernel"] = "build123d" in sys.modules
     sys.stdout.write(json.dumps(found))
     sys.stdout.flush()
     return 0

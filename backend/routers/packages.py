@@ -32,7 +32,7 @@ from backend.deps import get_principal, get_store
 from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
-from cadless.catalog.confined import gated_once, opened
+from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
     MOST_HELD_ITEMS_PER_SOURCE,
@@ -146,10 +146,10 @@ IMPORT_JOB_KEEP_SECS = 30 * 60.0
 # its turn, its rebuild runs on the budget `IMPORT_BUDGET_SECS` sets, and
 # stopping it partway is exactly what `_place_read` is built to prevent. Two
 # budgets: the one import admitted alongside it holds the gate for its rebuild,
-# one budget, and before that for the reading of its code, which is killed at
-# `confined.MOST_READ_WALL_SECONDS`; what is left of the second is for what
-# else takes the gate — a catalog removal, an import through `place_package` —
-# and for a rebuild running past its budget by one step's clock. Not a promise
+# one budget; the second is for what else takes the gate — a catalog removal,
+# an import through `place_package` — and for a rebuild running past its budget
+# by one step's clock. Counted from when the package's code has been read, which
+# happens before the gate is asked for and takes its own turn. Not a promise
 # that the wait ends in a turn: a gate busy for longer is answered with a busy
 # refusal, which says when to send it again.
 IMPORT_TURN_SECS = MAX_CONCURRENT_IMPORTS * IMPORT_BUDGET_SECS
@@ -456,10 +456,11 @@ async def _place_closure(
     registered source, so every check after reads them as carried; nothing is
     fetched for an item the caller holds.
 
-    Under the gate, in order: the closure read and gated and its root flattened,
+    First, before the gate: the closure read and gated and its root flattened,
     in a confined process (:func:`cadless.catalog.confined.opened`), so no code
     of the package is parsed here before that process has read it within its
-    limits, and one kit is read at a time; the root's id, which taken is
+    limits; readings take turns of their own. Then under the gate, in order:
+    the root's id, which taken is
     refused (409), or where ``overwrite`` is set must be the caller's to
     replace (:func:`_replaceable`), before any hold is recorded or item kept;
     the caller's quota and the store's caps, so nothing is written past either;
@@ -480,14 +481,23 @@ async def _place_closure(
     ledger = ledger_for(store)
     package = await _answered(fill_thin, package, set(await store.imported_held()))
 
+    # Read before the gate is asked for, not under it: readings take their own
+    # turns (`confined`), and one that queued behind others while holding the
+    # gate would keep a catalogue removal, or another caller's import already
+    # read, waiting on code that has nothing to do with either.
+    verify = gated_once()
+    began = asyncio.get_running_loop().time()
+    opening = await to_completion(_answered(opened, package))
+    turn_deadline = _from_now(turn_deadline, began)
+    # The opening gated both as it read them, so neither is gated again: the
+    # closure's recipes, and the script it wrote, which the flatten held to
+    # the gate and the reading to params a version can record. That is all a
+    # check of the opening's one step asks.
+    verify.gated(package)  # type: ignore[attr-defined]
+    verify.gated(opening.package)  # type: ignore[attr-defined]
+
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
-            verify = gated_once()
-            opening = await _answered(opened, package)
-            # The opening gated both as it read them: the closure's recipes
-            # and the script it wrote.
-            verify.gated(package)  # type: ignore[attr-defined]
-            verify.gated(opening.package)  # type: ignore[attr-defined]
             # What the root's write would refuse for its id, refused before any
             # item is held or kept: a closure written only to be taken back
             # costs the store a write and the caller a wait for nothing.
@@ -626,6 +636,15 @@ async def place_package(
     return await to_completion(placing())
 
 
+def _from_now(deadline: float | None, began: float) -> float | None:
+    """``deadline`` put off by the time gone since ``began``, both on the running
+    loop's clock: what it bounds is the wait for the import gate, and that wait
+    begins once the package's code is read, however long the reading took."""
+    if deadline is None:
+        return None
+    return deadline + (asyncio.get_running_loop().time() - began)
+
+
 def _check_recorded(recorded: Mapping[str, Any] | None) -> None:
     """Refuse a ``recorded`` that is not a mapping keyed by text whose whole is
     plain JSON of at most :data:`MAX_RECORDED_BYTES`, with ``ValueError``.
@@ -710,10 +729,17 @@ async def _place_read(
     # The read happens before this, outside the gate: it must not make other
     # imports queue behind it — overlapping reads are what the admission limit
     # is for.
+    #
+    # So is the gating of the steps' code, once, in a confined process: nothing
+    # of it is parsed here before that, and the checks under the gate go on the
+    # verdict already given.
+    verify = gated_once()
+    began = asyncio.get_running_loop().time()
+    await to_completion(_answered(verify, package))
+    turn_deadline = _from_now(turn_deadline, began)
+
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
-            # The steps' code is gated once, in a confined process, the first
-            # time a check asks: nothing of it is parsed here before that.
             return await _write_in(
                 store,
                 ledger,
@@ -722,7 +748,7 @@ async def _place_read(
                 recorded,
                 overwrite,
                 expected_digest,
-                verify=gated_once(),
+                verify=verify,
             )
 
     return await to_completion(guarded())
@@ -803,7 +829,7 @@ async def _write_in(
     try:
         await _clear_replaced(store, ledger, placed.replaced)
         project_id = await load_house(store, ledger, imported.item_dir)
-    except BaseException:
+    except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to
         # take back. Left in place with no row, nothing lists the item, no
         # removal reaches it and no import may take its id again. A discard
@@ -815,6 +841,17 @@ async def _write_in(
         except Exception:
             logger.exception("could not take back the received files of %s", imported.item_dir.name)
         await _restore(store, ledger, placed.aside)
+        # A load that could not have the item's closure read, to find its
+        # tree: busy, closing, or this machine's failure. Taken back whole
+        # rather than kept without its tree, and answered as a reading is.
+        if isinstance(stopped, ReadingBusy):
+            raise HTTPException(
+                status_code=503, detail=str(stopped), headers=_retry_after()
+            ) from stopped
+        if isinstance(stopped, ReadingUnsupported):
+            raise HTTPException(status_code=501, detail=str(stopped)) from stopped
+        if isinstance(stopped, CatalogImportUnavailable):
+            raise HTTPException(status_code=500, detail=str(stopped)) from stopped
         raise
     for moved, _ in placed.aside:
         await asyncio.to_thread(discard_set_aside, moved)
@@ -918,6 +955,13 @@ async def _answered[T](step: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         ) from exc
     except CatalogImportTooLarge as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ReadingBusy as exc:
+        # Nothing was read: a busy answer, one a client sends again.
+        raise HTTPException(status_code=503, detail=str(exc), headers=_retry_after()) from exc
+    except ReadingUnsupported as exc:
+        # Not something asking again changes, and not a failure of this
+        # request: this machine does not read packages' code at all.
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
     except CatalogImportUnavailable as exc:
         # Not the package's fault and not something its owner can edit their way
         # out of, so it must not be reported in the same breath as one that is.

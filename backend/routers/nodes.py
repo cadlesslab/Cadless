@@ -9,11 +9,10 @@ changed is left as it was.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends
 from pydantic import AfterValidator, BaseModel, Field
 
 from backend import node_edits
@@ -28,41 +27,13 @@ from cadless.scoped_store import ScopedStore
 
 router = APIRouter(tags=["nodes"])
 
-#: How many node edits this app runs at once, everybody's. An edit builds what
-#: it changed and then has the tree's script written again, which for a kit of
-#: hundreds of recipes is a process of its own reading every one of them for up
-#: to a minute: this is how many of those run side by side. Every caller is
-#: counted, this machine's own user with the rest, so it is the bound that
-#: holds on a build that hosts nobody else.
-MOST_EDITS_AT_ONCE = 2
 
-#: How long, in seconds, an edit waits for a place before it is refused, which
-#: is also how long a refused one is told to wait before asking again. A wait
-#: costs a connection; a short burst is absorbed rather than refused.
-EDIT_WAIT_SECS = 5.0
-
-
-async def edit_place(request: Request) -> AsyncIterator[None]:
-    """A place at changing a tree, held until the change is answered, or a 503 that
-    says when to ask again: nothing is read, gated or built without one."""
-    places = getattr(request.app.state, "node_edit_places", None)
-    if places is None:
-        # Made on first use and kept on the app, as the imports' is: no await
-        # between the look and the set.
-        places = asyncio.BoundedSemaphore(MOST_EDITS_AT_ONCE)
-        request.app.state.node_edit_places = places
-    try:
-        await asyncio.wait_for(places.acquire(), EDIT_WAIT_SECS)
-    except TimeoutError:
-        raise HTTPException(
-            status_code=503,
-            detail="This machine is already making as many changes as it will at once.",
-            headers={"Retry-After": str(max(1, round(EDIT_WAIT_SECS)))},
-        ) from None
-    try:
-        yield
-    finally:
-        places.release()
+async def edit_place() -> AsyncIterator[None]:
+    """A place at changing a tree (:func:`backend.node_edits.edit_place`), held
+    until the change is answered, or a 503 that says when to ask again."""
+    with node_edits.answered():
+        async with node_edits.edit_place():
+            yield
 
 
 #: A colour: red, green, blue and alpha, each from 0 to 1.

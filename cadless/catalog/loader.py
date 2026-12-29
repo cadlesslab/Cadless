@@ -23,6 +23,7 @@ from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
+    CatalogImportUnavailable,
     discard_item_dir,
     imported_catalog_root,
     imported_item_dir,
@@ -387,7 +388,7 @@ async def load_house(
 
         if last_vid is not None:
             await store.set_current_version(project.id, last_vid)
-            await _hold_catalog_node(store, project.id, house_dir, manifest)
+            await _hold_catalog_node(store, project.id, house_dir, manifest, loading=True)
         # The baked item thumbnail (#21) rides on the final version so the API can
         # serve it through the ordinary per-version artifact route.
         has_thumbnail = False
@@ -489,6 +490,10 @@ def _node_of(
             if flatten(items, key, seconds=MOST_LOAD_SECONDS).code == code:
                 return item_node(items[key], items, size)
         except (FlattenRefused, ValueError):
+            # What the closure is, not what this machine was doing: a reading
+            # that had no turn or failed is raised (`CatalogImportUnavailable`),
+            # since the node written here is written once and a ladder's would
+            # lose the item its tree for good.
             logger.warning("%s's closure %s cannot be read", manifest.id, key, exc_info=True)
             continue
         logger.info("%s is not the opening of the closure %s", manifest.id, key)
@@ -504,7 +509,12 @@ def _received(house_dir: Path) -> bool:
 
 
 async def _hold_catalog_node(
-    store: BuildStore, project_id: int, house_dir: Path, manifest: CatalogManifest
+    store: BuildStore,
+    project_id: int,
+    house_dir: Path,
+    manifest: CatalogManifest,
+    *,
+    loading: bool = False,
 ) -> None:
     """Have the catalog item's current version hold its node, unless it holds one.
 
@@ -529,6 +539,18 @@ async def _hold_catalog_node(
     except (ValueError, LookupError):
         logger.warning(
             "%s's version %d holds no node a search finds", manifest.id, version.id, exc_info=True
+        )
+    except CatalogImportUnavailable:
+        # The closure could not be read now: busy, closing, or the reading
+        # failed. No node is written, so the next start asks again. A load in
+        # progress is stopped by it, so whoever asked for it is told the
+        # machine could not, rather than handed an item without its tree.
+        if loading:
+            raise
+        logger.warning(
+            "%s's version %d holds no node yet: its closure could not be read now",
+            manifest.id,
+            version.id,
         )
 
 

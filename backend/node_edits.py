@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+import time
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -28,8 +29,9 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
-from cadless.catalog.confined import flatten_closure, gated
+from cadless.catalog.confined import ReadingBusy, flatten_closure, gated
 from cadless.catalog.flatten import FlattenRefused
+from cadless.catalog.importer import CatalogImportUnavailable
 from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
@@ -61,6 +63,66 @@ from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import ScriptVersion
 
 logger = logging.getLogger(__name__)
+
+
+#: What a change is told where the machine had no turn free to write its script.
+_BUSY_READING = (
+    "This machine is busy reading other code, so the change was not made: nothing was "
+    "written. Ask again shortly."
+)
+
+#: The same where the script could not be written for a reason that is this
+#: machine's, not the tree's.
+_NOT_WRITTEN = (
+    "The change's script could not be written on this machine, so the change was not made: "
+    "nothing was written."
+)
+
+
+class NodeBusy(Exception):
+    """The machine is making or reading as much as it will at once; nothing was done."""
+
+
+#: How many trees are changed at once, everybody's, by route or by a chat turn.
+#: A change builds what it touched and then has the tree's script written
+#: again, which for a kit of hundreds of recipes is a process of its own
+#: reading every one of them for up to a minute. Every caller is counted, this
+#: machine's own user with the rest, so it is the bound that holds on a build
+#: that hosts nobody else.
+MOST_EDITS_AT_ONCE = 2
+
+#: How long, in seconds, a change waits for a place before it is refused, which
+#: is also how long a refused one is told to wait before asking again. A wait
+#: costs a connection; a short burst is absorbed rather than refused.
+EDIT_WAIT_SECS = 5.0
+
+#: How often a waiting change looks for a place, in seconds.
+_LOOK_EVERY_SECS = 0.05
+
+#: The changes holding a place now. A plain count, changed only between awaits,
+#: rather than a semaphore: a process can serve more than one event loop, and a
+#: semaphore belongs to the first one that waits on it.
+_holding = 0
+
+
+@asynccontextmanager
+async def edit_place() -> AsyncIterator[None]:
+    """A place at changing a tree, held for the block.
+
+    Raises :class:`NodeBusy` where none came free within
+    :data:`EDIT_WAIT_SECS`: nothing is read, gated or built without one.
+    """
+    global _holding  # noqa: PLW0603 - the one count every change shares
+    give_up = time.monotonic() + EDIT_WAIT_SECS
+    while _holding >= MOST_EDITS_AT_ONCE:
+        if time.monotonic() >= give_up:
+            raise NodeBusy("This machine is already making as many changes as it will at once.")
+        await asyncio.sleep(_LOOK_EVERY_SECS)
+    _holding += 1
+    try:
+        yield
+    finally:
+        _holding -= 1
 
 
 class BuildFailed(Exception):
@@ -254,14 +316,21 @@ async def write_tree(
         else:
             # Off the loop: the script is gated leaf by leaf and whole, which a
             # tree of many leaves takes seconds over.
-            code, parameters, from_tree = await asyncio.to_thread(
-                _script_of,
-                parent,
-                made,
-                was,
-                scale=scale if parent is not None else 1.0,
-                kept=kept,
-            )
+            try:
+                code, parameters, from_tree = await asyncio.to_thread(
+                    _script_of,
+                    parent,
+                    made,
+                    was,
+                    scale=scale if parent is not None else 1.0,
+                    kept=kept,
+                )
+            except ReadingBusy as busy:
+                # No turn at reading the tree's recipes: nothing is written,
+                # least of all a version marked as one no script can hold.
+                raise NodeBusy(_BUSY_READING) from busy
+            except CatalogImportUnavailable as unread:
+                raise BuildFailed(_NOT_WRITTEN, unavailable=True) from unread
         # Filed in millimetres, as every other writer of a version files its size:
         # a build measures in the script's units.
         filed_scale = scale if parent is not None else 1.0
@@ -385,6 +454,12 @@ def _script_of(
     refused by the gate -- keeps the version's script (none, without a version), which then
     does not hold the change, and is marked so it is changed only by node edits.
     Why a tree of members was not written is added to ``kept``, where given.
+
+    Only what the tree is keeps the script. Raises
+    :class:`~cadless.catalog.confined.ReadingBusy` where the script's writing
+    had no turn, and :class:`~cadless.catalog.importer.CatalogImportUnavailable`
+    where it failed: the tree may well be one a script holds, and marking its
+    version otherwise would refuse it every later re-run and edit of its script.
 
     The members' script is written in a confined process
     (:func:`cadless.catalog.confined.flatten_closure`): it reads every recipe of
@@ -519,7 +594,12 @@ async def add_member(
         await read_tree(store, version_id)
         # In a process of its own, and so off the loop: a parse holds the
         # interpreter for as long as it runs, whichever thread it runs in.
-        verdict = await asyncio.to_thread(gated, recipe)
+        try:
+            verdict = await asyncio.to_thread(gated, recipe)
+        except ReadingBusy as busy:
+            raise NodeBusy(str(busy)) from None
+        except CatalogImportUnavailable as unread:
+            raise BuildFailed(str(unread), unavailable=True) from None
         if not verdict.ok:
             raise NodeRefused("the recipe was refused: " + "; ".join(verdict.reasons))
 
@@ -581,6 +661,12 @@ def answered() -> Iterator[None]:
         raise HTTPException(status_code=400, detail=str(refused)) from None
     except NodeConflict as conflict:
         raise HTTPException(status_code=409, detail=str(conflict)) from None
+    except NodeBusy as busy:
+        raise HTTPException(
+            status_code=503,
+            detail=str(busy),
+            headers={"Retry-After": str(max(1, round(EDIT_WAIT_SECS)))},
+        ) from None
     except BuildFailed as failed:
         status = 503 if failed.unavailable else 422
         raise HTTPException(status_code=status, detail=str(failed)) from None

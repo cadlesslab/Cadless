@@ -541,7 +541,9 @@ parses nothing that child has not passed.
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
 | Processor time the child may use for one package, once started (`confined.MOST_READ_CPU_SECONDS`; twice a script's clock for a node edit or a load) | unbounded | 240 s |
 | When the child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`; three times a script's clock and 30 s for a node edit or a load) | never | 720 s |
-| One parse of one recipe, step or script (`confined.MOST_PARSE_SECONDS`) | unbounded | 5 s |
+| One parse of one recipe or step (`confined.MOST_PARSE_SECONDS`) | unbounded | 2 s |
+| One parse of the script a kit is written as (`confined.MOST_SCRIPT_PARSE_SECONDS`) | unbounded | 5 s, and 7.5 s where a load writes it again |
+| A reading's wait for its turn: in a request, and in a job (`confined.MOST_WAIT_IN_A_REQUEST`, `MOST_WAIT_IN_A_JOB`) | none | 10 s, 720 s |
 | Keyword arguments in one call, in a script past 256 KiB (`validation.MOST_KEYWORDS`) | unbounded | 255 |
 
 The kits the ceilings were set for hold 151 recipes and 291 recipes; the larger
@@ -553,30 +555,33 @@ CI), which also holds the larger to at least 1.3 times under each ceiling.
 
 Measured on Python 3.12 through `POST /packages/import`, on a machine busy
 with other work, with no build worker (the rebuild is not counted), and with
-the child given 512 MiB, more than it is now, so that what code made to be
-costly reaches for shows. Processor time is the child's, over its one or two
-runs; the child starts at about 455 MiB, most of it the modelling library, and
-the API at 90 MiB:
+the limits as they are. Processor time is the child's, over its one or two
+runs; the child starts at about 65 MiB and the API at 90 MiB. The child does
+not load the modelling library: it is handed the library's names, which one
+child reads for the process the first time any are needed (about 5 s and
+450 MiB, with nothing of a sender's in it):
 
 | Kit | Answer | Child, processor time | Child, peak | API, processor time | API, peak |
 |---|---|---|---|---|---|
-| The smaller shape: 151 recipes, 0.8 MiB | imported | 53 s | 547 MiB | 26 s | 190 MiB |
-| The larger shape: 291 recipes, 1.3 MiB | imported | 90 s | 654 MiB | 51 s | 295 MiB |
-| Ordinary code near the script's ceiling: 3 recipes of 300 KiB | imported | 117 s | 768 MiB | 58 s | 416 MiB |
-| 2 recipes of 500 KiB of two-byte statements | refused: script past its ceiling | 86 s | 922 MiB | 16 s | 95 MiB |
-| 4 recipes of 250 KiB of the same | refused: script past its ceiling | 83 s | 803 MiB | 14 s | 95 MiB |
-| 4 recipes of 250 KiB of formatted strings | refused: its script takes more than 5 s to parse once | 125 s | 925 MiB | 22 s | 95 MiB |
-| 2 recipes of 500 KiB of formatted strings | refused: needs more memory to read | 145 s | 925 MiB | 26 s | 96 MiB |
+| The smaller shape: 151 recipes, 0.8 MiB | imported | 57 s | 164 MiB | 30 s | 190 MiB |
+| The larger shape: 291 recipes, 1.3 MiB | imported | 81 s | 271 MiB | 54 s | 295 MiB |
+| Ordinary code near the script's ceiling: 3 recipes of 300 KiB | imported | 94 s | 385 MiB | 56 s | 416 MiB |
+| 2 recipes of 500 KiB of two-byte statements | refused: could not be read within the memory allowed | 7 s | 447 MiB | 1 s | 95 MiB |
+| 4 recipes of 250 KiB of the same | refused: could not be read within the memory allowed | 117 s | 419 MiB | 27 s | 96 MiB |
+| 4 recipes of 250 KiB of formatted strings | refused: could not be read within the memory allowed | 147 s | 449 MiB | 29 s | 95 MiB |
+| 2 recipes of 500 KiB of formatted strings | refused: a recipe takes more than 2 s to parse once | 3 s | 211 MiB | 1 s | 96 MiB |
 
 The `POST` itself answered each of these in 0.1 to 0.2 s: it reads no code.
 
+"Could not be read within the memory an import allows" is what is known of
+such a refusal: one made with the child at its limit is told so whatever the
+reader that failed said of it. A recipe or script of formatted strings is
+refused from about 300 KiB, after one parse of it; one of 470 KiB of deeply
+nested operators is refused for memory after 10 s.
+
 What the limits come to for one import, whatever its code:
 
-The first three are read the same with the child at its 384 MiB (the third has
-70 MiB to spare, the larger shape 180 MiB); the last three are then refused
-sooner, as needing more memory to read.
-
-- **The child** holds at most 384 MiB over its start, about 840 MiB, uses at
+- **The child** holds at most 384 MiB over its start, about 450 MiB, uses at
   most 240 s of processor time after it has started, and is killed 720 s after
   it was started. The opening's own clock, 150 s, is read between recipes and
   before the script's last gate, so a kit of ordinary code is refused by it
@@ -584,10 +589,45 @@ sooner, as needing more memory to read.
   interrupt, a gate over code made to be slow or large.
 - **The API process** parses a kit's code only after the child has, to key,
   store and load it, one recipe or one script at a time. Each of those parses
-  holds no more than the child was allowed, and holds the process for no longer
-  than 5 s of processor time in one stretch, since code slower to parse once
-  is refused by the child. What it spends in all grows with the code: the
-  table's 58 s for ordinary code near the ceilings, in a worker thread.
+  holds no more than the child was allowed, and holds the process for about as
+  long as one parse of it takes, since code slower to parse once is refused
+  by the child: at most 2 s of processor time for a recipe, where 2.2 s was
+  the longest a sleeping thread waited while a recipe of formatted strings
+  just inside that bound was imported, and at most 5 s for the kit's whole
+  script, which the API parses about eight times to key its rebuild and read
+  its params. The script's bound is its ceiling's share of a recipe's: a kit
+  of ordinary code with a formatted string every five lines, its script
+  1.11 MiB, parses in 2.3 s and imports, where one bound of 2 s for both
+  refused it; the kits of the two shapes parse in 0.4 s. A load writes the
+  script again to find the item's tree, with half as much again, so a busier
+  machine does not refuse there what the import took. What it
+  spends in all grows with the code, in a worker thread: the table's 58 s for
+  ordinary code near the ceilings, 70 s for that one recipe, and 200 s for a
+  kit of four 300 KiB recipes of deeply nested operators (which the child read
+  in 230 s): the API parses each recipe again for each of
+  its keys and its params, and writes it back out for one of them.
+- **Taking turns.** One child runs at a time, at a lowered priority, started
+  with none of the API's environment and in no directory of its own. Each
+  answers one request and ends; the next is started as it does (about 65 MiB,
+  idle, never beside one that is reading), so a reading does not wait half a
+  second for its readers to load: a change to one node of a three-part
+  assembly has its script written in 0.14 s, 0.03 s of it the writing. A reading
+  asked for inside a request (a member's recipe, a node edit's script) waits
+  10 s for its turn and is then answered as busy (503, `Retry-After`) with
+  nothing written; a job's waits 720 s and is then a busy job. A request's
+  reading goes before any job's that is waiting, so it waits for the one
+  reading that is running and no more; after four requests in a row
+  (`confined.MOST_REQUESTS_AHEAD`) the oldest waiting job goes, so a job
+  waits for at most four requests' readings for each of its own. An import
+  reads before it asks for the import gate, so a removal or another import's
+  write does not wait behind code being read. An API that stops tells every
+  waiting reading so at once and kills the one running: each is answered as
+  busy, and nothing a reading does is written but its answer.
+- **A system that cannot limit a process.** The child sets its memory limit
+  from what the system says it holds (`/proc`). Where there is none, it reads
+  no code and the import says so, unless the operator sets
+  `CADLESS_READ_CODE_UNLIMITED=1`; where there are no process limits at all,
+  imports answer 501.
 - **Before**, the request itself read, gated and flattened a kit in the API
   process, before answering: 75 s for a kit of the larger shape, and for code
   made for it over 130 s and 920 MiB, with gates of 40 to 65 s that nothing
@@ -595,15 +635,19 @@ sooner, as needing more memory to read.
 
 **What a host needs.** Memory: the API container holds two packages in flight
 (255 MiB each while read, for archives that unpack to the ceiling), one reading
-child (840 MiB), and its own parse of code already passed (at most 384 MiB,
-326 MiB measured), which is 1,824 MiB with the 90 it starts at, and whatever
+child (450 MiB), and its own parse of code already passed (at most 384 MiB,
+354 MiB measured), which is 1,434 MiB with the 90 it starts at, and whatever
 else the service is doing at that moment, a build's meshes read for a drawing
-among them. The bundled compose file gives it 2,560 MiB; see the note beside
-`mem_limit` there before changing `packages.MAX_CONCURRENT_IMPORTS`,
-`confined.MOST_READ_MEMORY_BYTES` or the limit. A container of 2,048 MiB holds
-an import's worst case with about 220 MiB to spare and nothing else large
-running; a kit of the larger shape alone needs about 750 MiB at its peak, the
-child's 655 MiB beside the API. Processor: every limit above but the kill is
+among them. Only a package's code is sent to the child, so what else it
+carries is held once, by the package in flight. The bundled compose file gives
+the API 2,560 MiB; see the note beside `mem_limit` there before changing
+`packages.MAX_CONCURRENT_IMPORTS`, `confined.MOST_READ_MEMORY_BYTES` or the
+limit. A container of 2,048 MiB holds an import's worst case with about
+610 MiB for everything else, which is little for a host that serves chat and
+builds beside imports: give the API 4 GiB and a whole processor where it does.
+A kit of the larger shape alone needs about 570 MiB at its peak, the child's
+271 MiB beside the API's 295.
+Processor: every limit above but the kill is
 of processor time, so a host with less of a processor waits longer for the
 same answer. A kit of the larger shape costs about 140 s of processor time
 before its rebuild, the child's and the API's together: nearly five minutes
