@@ -180,16 +180,36 @@ def test_a_taken_id_is_refused_in_the_request_before_any_rebuild(client, tmp_pat
     assert rebuilt == []
 
 
-def test_refused_code_is_refused_in_the_request(client, tmp_path):
-    answer = client.post(
+def test_refused_code_is_a_refused_job_with_the_answer_the_request_gave(client, tmp_path):
+    """The request reads none of a package's code, so it cannot refuse it: the job
+    does, with the status and the sentence the request answered with."""
+    started = client.post(
         "/packages/import",
         content=packaged(tmp_path, step_source="import os\n\nresult = os.getcwd()\n"),
         headers=PACKAGE,
     )
 
+    assert started.status_code == 202, started.text
+    answer = settled(client, started)
     assert answer.status_code == 400, answer.text
-    assert "refused" in answer.json()["detail"]
+    assert "this package's code was refused and was not imported" in answer.json()["detail"]
     assert imported_items() == []
+
+
+def test_no_code_of_a_package_is_gated_in_this_process(client, tmp_path, monkeypatch):
+    """Gating is seconds of parsing for code at the caps, of a sender's making: the
+    request answers before any of it, and the job has it done in a confined
+    process, whose verdict the import goes on."""
+
+    def gated_here(package):
+        raise AssertionError("gated a package's code in the API's own process")
+
+    monkeypatch.setattr(importer, "verify_steps", gated_here)
+
+    started = client.post("/packages/import", content=packaged(tmp_path), headers=PACKAGE)
+
+    assert started.status_code == 202, started.text
+    assert settled(client, started).status_code == 200
 
 
 def test_a_job_that_waits_past_its_deadline_for_a_turn_is_refused_with_nothing_written(
@@ -352,14 +372,14 @@ def test_a_post_cancelled_during_its_check_keeps_its_place_until_the_check_retur
     monkeypatch.setattr(packages_router, "MAX_CONCURRENT_IMPORTS", 1)
     checking = threading.Event()
     release = threading.Event()
-    check = packages_router.check_package
+    check = packages_router.check_unread
 
     def held_check(*args, **kwargs):
         checking.set()
         assert release.wait(ANSWER_WITHIN_SECS), "the held check was never let go"
         return check(*args, **kwargs)
 
-    monkeypatch.setattr(packages_router, "check_package", held_check)
+    monkeypatch.setattr(packages_router, "check_unread", held_check)
     payload = packaged(tmp_path)
     app = client.app
 

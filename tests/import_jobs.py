@@ -56,3 +56,16 @@ def settled(client: TestClient, started: httpx.Response) -> httpx.Response:
             return httpx.Response(job["status"], json={"detail": job["detail"]}, headers=headers)
         assert time.monotonic() < give_up, f"import job {job_id} never settled"
         time.sleep(0.01)
+
+
+def settled_job(client: TestClient, started: httpx.Response) -> dict:
+    """The job a POST answered with, read until it has settled, as the route gives it."""
+    assert started.status_code == 202, started.text
+    job_id = started.json()["id"]
+    give_up = time.monotonic() + SETTLE_WITHIN_SECS
+    while True:
+        job = client.get(f"/packages/import/{job_id}").json()
+        if job["state"] != "pending":
+            return job
+        assert time.monotonic() < give_up, f"import job {job_id} never settled"
+        time.sleep(0.01)

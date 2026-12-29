@@ -32,6 +32,7 @@ from backend.deps import get_principal, get_store
 from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
+from cadless.catalog.confined import gated_once, opened
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
     MOST_HELD_ITEMS_PER_SOURCE,
@@ -44,8 +45,9 @@ from cadless.catalog.importer import (
     ImportResult,
     Occupation,
     StagedImport,
+    Verifier,
     check_package,
-    closure_as_item,
+    check_unread,
     discard_item_dir,
     discard_set_aside,
     discard_staged,
@@ -74,6 +76,7 @@ from cadless.catalog.pack import (
 from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
 from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
+from cadless.store import Store
 
 router = APIRouter(prefix="/packages", tags=["packages"])
 
@@ -105,13 +108,15 @@ MAX_IMPORT_BYTES = MAX_UNCOMPRESSED_BYTES
 # once — the semaphore built from it is kept on the app — so moving it in a test
 # only takes effect before that app has served an import.
 #
-# Two, because this multiplies the largest thing an import does. Reading a
-# package that unpacks to the ceiling was measured to peak around 255 MiB, so
-# this is what decides whether the route can reach the container's memory limit
-# — see the api service in `docker-compose.yml`, which is set against this
-# number. Raising it costs more than it looks: the catalog write is serialised
-# behind `import_gate` anyway, so what more of these buys is overlapping reads,
-# not imports that finish sooner.
+# Two, because this multiplies what an import holds unpacked: a package that
+# unpacks to the ceiling is held for as long as its job runs, so this is one
+# of the numbers the container's memory limit is set against — see the api
+# service in `docker-compose.yml`. It does not multiply what reading a
+# package's code holds: that is done under `import_gate`, one package at a
+# time, in a process of its own (`cadless.catalog.confined`). Raising it costs
+# more than it looks: the catalog write is serialised behind `import_gate`
+# anyway, so what more of these buys is overlapping reads of archives, not
+# imports that finish sooner.
 MAX_CONCURRENT_IMPORTS = 2
 
 # How many imports may be running as jobs at once, across every caller. A
@@ -140,8 +145,10 @@ IMPORT_JOB_KEEP_SECS = 30 * 60.0
 # How long an import job may wait for its turn at `import_gate` before it is
 # refused as busy, with nothing written. Only the wait is cut there: once it has
 # its turn, its rebuild runs on the budget `IMPORT_BUDGET_SECS` sets, and
-# stopping it partway is exactly what `_place_read` is built to prevent. One
-# budget for each other import admitted alongside it, and one more for what
+# stopping it partway is exactly what `_place_read` is built to prevent. Two
+# budgets: the one import admitted alongside it holds the gate for its rebuild,
+# one budget, and before that for the reading of its code, which is killed at
+# `confined.MOST_READ_WALL_SECONDS`; what is left of the second is for what
 # else takes the gate — a catalog removal, an import through `place_package` —
 # and for a rebuild running past its budget by one step's clock. Not a promise
 # that the wait ends in a turn: a gate busy for longer is answered with a busy
@@ -205,13 +212,17 @@ async def import_catalog(
     ``expected_digest`` is what the sender says the package hashes to; it is the
     only thing that notices an edit made after whoever published it let go.
 
-    Answers with a job rather than with the item. Rebuilding every step takes
-    minutes, longer than a proxy in front of this holds a request open, and an
-    answer the edge timed out is a failure reported for an import that went on
-    to land. So everything a package can be refused for without its rebuild is
-    refused here, in this request — its type, its size, its archive and digest,
-    its code, its manifest and a taken id — and the rest runs as a job whose id
-    is the answer: ``GET /packages/import/{id}`` reads it.
+    Answers with a job rather than with the item. Reading a package's code and
+    rebuilding every step take minutes, longer than a proxy in front of this
+    holds a request open, and an answer the edge timed out is a failure reported
+    for an import that went on to land. So this request refuses only what a
+    package can be refused for without a line of its code being read -- its
+    type, its size, its archive and digest, its manifest, a code cap passed, a
+    taken id, an engine with no build worker -- and everything else runs as a
+    job whose id is the answer: ``GET /packages/import/{id}`` reads it. Code the
+    gate refuses, a kit that cannot be opened as one script and a step that no
+    longer builds are all refusals of that job, each with the status and the
+    sentence this request would have answered with had it waited.
     """
     _require_package_type(request.headers.get("content-type", ""))
     jobs = import_jobs(request.app)
@@ -232,43 +243,24 @@ async def import_catalog(
         # Held to its end like the read: the check runs in a worker thread
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
-        if package.format_version == CLOSURE_FORMAT:
-            package, opening = await to_completion(_opened(app, store, package))
-            await to_completion(_check_now(store, opening.package))
+        await to_completion(_check_unread(store, package))
+        place = _place_closure if package.format_version == CLOSURE_FORMAT else _place_read
 
-            async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
-                try:
-                    return await _place_closure(
-                        app,
-                        store,
-                        package,
-                        opening,
-                        origin=origin,
-                        expected_digest=expected_digest or None,
-                        turn_deadline=deadline,
-                        closing=closing,
-                    )
-                finally:
-                    admissions.release()
-
-        else:
-            await to_completion(_check_now(store, package))
-
-            async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
-                try:
-                    return await _place_read(
-                        app,
-                        store,
-                        package,
-                        origin=origin,
-                        recorded=None,
-                        expected_digest=expected_digest or None,
-                        overwrite=False,
-                        turn_deadline=deadline,
-                        closing=closing,
-                    )
-                finally:
-                    admissions.release()
+        async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
+            try:
+                return await place(
+                    app,
+                    store,
+                    package,
+                    origin=origin,
+                    recorded=None,
+                    expected_digest=expected_digest or None,
+                    overwrite=False,
+                    turn_deadline=deadline,
+                    closing=closing,
+                )
+            finally:
+                admissions.release()
 
         try:
             job_id = jobs.start(owner, work)
@@ -399,39 +391,28 @@ def _too_many_jobs() -> HTTPException:
     )
 
 
-async def _check_now(store: ScopedStore, package: ClsPackage) -> None:
-    """Every refusal of ``package`` that does not need its rebuild, made now.
+async def _check_unread(store: ScopedStore, package: ClsPackage) -> None:
+    """Every refusal of ``package`` that needs none of its code read, made now
+    (:func:`~cadless.catalog.importer.check_unread`).
 
     A pass claims nothing: the job checks it all again inside the import gate,
-    where what is loaded cannot change underneath it.
+    where what is loaded cannot change underneath it, and reads the code there.
     """
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
-        await _answered(check_package, package, already_loaded=already_loaded)
+        await _answered(check_unread, package, already_loaded=already_loaded)
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-async def _opened(
-    app: FastAPI, store: ScopedStore, package: ClsPackage
-) -> tuple[ClsPackage, ClosureOpening]:
-    """The format-2 ``package`` with its thin items filled, and the opening of its
-    root, or a refusal made before anything is written.
-
-    A thin package's items are filled first, from the caller's own holds or a
-    registered source, so every check after reads them as carried; nothing is
-    fetched for an item the caller holds. Then the closure is read and gated, its
-    root flattened, and the caller's quota and the store's caps counted. Both
-    entrances take a closure through here, so what one has to satisfy is one
-    answer.
-
-    A pass claims nothing: :func:`_place_closure` checks the quota and the caps
-    again inside the import gate.
-    """
-    package = await _answered(fill_thin, package, set(await store.imported_held()))
-    opening = await _answered(closure_as_item, package)
-    await _refuse_past_room(app, store, opening)
-    return package, opening
+async def _check_now(store: ScopedStore, package: ClsPackage, verify: Verifier) -> None:
+    """Every refusal of ``package`` that does not need its rebuild, its code gated
+    by ``verify``. The caller holds the import gate."""
+    already_loaded = set((await store.catalog_item_ids()).values())
+    try:
+        await _answered(check_package, package, already_loaded=already_loaded, verify=verify)
+    except CatalogImportConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 async def _refuse_past_room(app: FastAPI, store: ScopedStore, opening: ClosureOpening) -> None:
@@ -458,7 +439,6 @@ async def _place_closure(
     app: FastAPI,
     store: ScopedStore,
     package: ClsPackage,
-    opening: ClosureOpening,
     *,
     origin: str,
     expected_digest: str | None,
@@ -473,38 +453,54 @@ async def _place_closure(
     ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
     write of the root as they go to a format-1 package's.
 
-    First under the gate, the root's id: taken, it is refused (409), or where
-    ``overwrite`` is set, what is in the way must be the caller's to replace
-    (:func:`_replaceable`), before any hold is recorded or item kept.
+    A thin package's items are filled first, from the caller's own holds or a
+    registered source, so every check after reads them as carried; nothing is
+    fetched for an item the caller holds.
 
-    Under the gate, in order: the caller's quota and the store's caps, checked
-    again, so nothing is written past either; the caller's holds, recorded before
-    any file is written, so no item is kept that nobody holds; the items kept
-    (:func:`import_closure`); and the root written in as a format-1 package is
-    (:func:`_write_in`). Where either of those last two refuses, the holds this
-    import added are let go and the keys nobody holds then are removed, so a
-    refused import leaves the caller's quota as it was.
+    Under the gate, in order: the closure read and gated and its root flattened,
+    in a confined process (:func:`cadless.catalog.confined.opened`), so no code
+    of the package is parsed here before that process has read it within its
+    limits, and one kit is read at a time; the root's id, which taken is
+    refused (409), or where ``overwrite`` is set must be the caller's to
+    replace (:func:`_replaceable`), before any hold is recorded or item kept;
+    the caller's quota and the store's caps, so nothing is written past either;
+    the caller's holds, recorded before any file is written, so no item is kept
+    that nobody holds; the items kept (:func:`import_closure`); and the root
+    written in as a format-1 package is (:func:`_write_in`). Where either of
+    those last two refuses, the holds this import added are let go and the keys
+    nobody holds then are removed, so a refused import leaves the caller's
+    quota as it was.
 
-    The answer is :func:`_write_in`'s, with the closure's digest, its root key and
-    every key it carries; never which keys the store held before, which would
+    The answer is :func:`_write_in`'s, with the closure's digest, its root key,
+    every key it carries, and ``opened_tree``: whether the item loaded is the
+    closure's root, its members and interface with it. False where the load
+    could not find the stored script to be the closure's, and the item is then
+    its one step alone. Never which keys the store held before, which would
     tell the caller what someone else imported.
     """
     ledger = ledger_for(store)
+    package = await _answered(fill_thin, package, set(await store.imported_held()))
 
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
+            verify = gated_once()
+            opening = await _answered(opened, package)
+            # The opening gated both as it read them: the closure's recipes
+            # and the script it wrote.
+            verify.gated(package)  # type: ignore[attr-defined]
+            verify.gated(opening.package)  # type: ignore[attr-defined]
             # What the root's write would refuse for its id, refused before any
             # item is held or kept: a closure written only to be taken back
             # costs the store a write and the caller a wait for nothing.
             if overwrite:
                 await _replaceable(store, opening.package)
             else:
-                await _check_now(store, opening.package)
+                await _check_now(store, opening.package, verify)
             await _refuse_past_room(app, store, opening)
             totals = await app.state.store.imported_totals()
             added = await store.hold_imported(opening.sizes)
             try:
-                await _answered(import_closure, package, stored=totals)
+                await _answered(import_closure, package, stored=totals, verify=verify)
                 placed = await _write_in(
                     store,
                     ledger,
@@ -514,6 +510,7 @@ async def _place_closure(
                     overwrite,
                     expected_digest,
                     motion=opening.motion,
+                    verify=verify,
                 )
             except BaseException:
                 await _let_go(store, added)
@@ -523,9 +520,19 @@ async def _place_closure(
                 "digest": package.canonical_digest,
                 "root": opening.root,
                 "keys": list(opening.sizes),
+                "opened_tree": await _is_root(app, placed["project_id"], opening.root),
             }
 
     return await to_completion(guarded())
+
+
+async def _is_root(app: FastAPI, project_id: int, root: str) -> bool:
+    """Whether the catalog item loaded as ``project_id`` is the closure's ``root``."""
+    whole: Store = app.state.store
+    project = await whole.get_project(project_id)
+    if project is None or project.current_version_id is None:
+        return False
+    return await whole.catalog_node_of(project.current_version_id) == root
 
 
 async def place_package(
@@ -601,21 +608,8 @@ async def place_package(
     async def placing() -> dict[str, Any]:
         try:
             package = await _read(payload, expected_digest=expected_digest, closing=closing)
-            if package.format_version == CLOSURE_FORMAT:
-                package, opening = await _opened(app, store, package)
-                return await _place_closure(
-                    app,
-                    store,
-                    package,
-                    opening,
-                    origin=origin,
-                    expected_digest=expected_digest,
-                    recorded=recorded,
-                    overwrite=overwrite,
-                    turn_deadline=turn_deadline,
-                    closing=stopping,
-                )
-            return await _place_read(
+            place = _place_closure if package.format_version == CLOSURE_FORMAT else _place_read
+            return await place(
                 app,
                 store,
                 package,
@@ -718,8 +712,17 @@ async def _place_read(
     # is for.
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
+            # The steps' code is gated once, in a confined process, the first
+            # time a check asks: nothing of it is parsed here before that.
             return await _write_in(
-                store, ledger, package, origin, recorded, overwrite, expected_digest
+                store,
+                ledger,
+                package,
+                origin,
+                recorded,
+                overwrite,
+                expected_digest,
+                verify=gated_once(),
             )
 
     return await to_completion(guarded())
@@ -747,8 +750,11 @@ async def _write_in(
     expected_digest: str | None,
     *,
     motion: bytes | None = None,
+    verify: Verifier,
 ) -> dict[str, Any]:
     """Write the package into the catalog and load it. The caller holds the gate.
+
+    ``verify`` gates the package's code wherever a check asks for it.
 
     ``motion`` is a closure's opening's own, kept as the item's motion
     (:func:`~cadless.catalog.importer.import_package`).
@@ -778,6 +784,7 @@ async def _write_in(
             already_loaded=None if overwrite else already_loaded,
             installed_by=store.principal.key,
             motion=motion,
+            verify=verify,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

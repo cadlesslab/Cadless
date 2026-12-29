@@ -49,20 +49,18 @@ MOST_CODE_BYTES = 512 * 1024
 
 #: The most bytes one kit's script may hold: the script a closure's root is opened
 #: as, every distinct recipe of the kit in it once. A ceiling of its own, since a
-#: kit of hundreds of small recipes holds more than any one of them may: the
-#: larger of the two pilot kits that set it flattens to 771,174 bytes, and this
-#: is 1.7 times that. No higher, since the script is parsed whole wherever it
-#: is gated, and a parse holds far more than the text weighs. Only the engine
-#: writes a step this large, as the one step of the package it opens a closure
-#: with; a step a package brings is held to :data:`MOST_CODE_BYTES`.
+#: kit of hundreds of small recipes holds more than any one of them may. No
+#: higher, since the script is parsed whole wherever it is gated, and a parse
+#: holds far more than the text weighs. Only the engine writes a step this
+#: large, as the one step of the package it opens a closure with; a step a
+#: package brings is held to :data:`MOST_CODE_BYTES`.
 MOST_SCRIPT_BYTES = 1280 * 1024
 
-#: The most bytes of code a package's steps, or a closure's distinct recipes, may
-#: hold together, a step's counted again for every step that names it, since
-#: each step reads and builds its own. The cap above bounds what one file of
-#: code costs; this bounds how many times an import pays it, which a package
-#: could otherwise make the cap above times its steps. The larger pilot kit
-#: holds 1,322,897 bytes; this is 1.58 times that.
+#: The most bytes of code a package's steps, or the recipes of a closure's
+#: items, may hold together, a step's counted again for every step that names
+#: it, since each step reads and builds its own. The cap above bounds what one
+#: file of code costs; this bounds how many times an import pays it, which a
+#: package could otherwise make the cap above times its steps.
 MOST_PACKAGE_CODE_BYTES = 2 * 1024 * 1024
 
 #: The most parts one step's rebuild may build where it keeps a file of every

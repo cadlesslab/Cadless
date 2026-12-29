@@ -124,4 +124,5 @@ markers = [
     "anthropic: tests that call the live Anthropic API (require ANTHROPIC_API_KEY)",
     "openai: tests that call the live OpenAI API (require OPENAI_API_KEY)",
     "build123d: tests that execute build123d/OCCT geometry",
+    "slow: tests of a minute or more each, left out of `make test`; CI runs them",
 ]

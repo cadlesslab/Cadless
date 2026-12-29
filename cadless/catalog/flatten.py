@@ -18,8 +18,9 @@ The script:
   Two placements of one recipe that differ only in params are two calls, and
   two solids.
 - **A function several recipes repeat written once**, where the script would
-  hold more than :data:`WHOLE_WITHIN_BYTES` otherwise. A kit's recipes tend to open with the same helper functions,
-  and a script of a hundred of them is mostly those. A top-level function that
+  hold more than :data:`WHOLE_WITHIN_BYTES` otherwise. A kit's recipes tend to
+  open with the same helper functions, and a script of a hundred of them is
+  mostly those. A top-level function that
   two or more recipes define alike -- the same text once comments and layout
   are gone -- is written once, as a function that defines it and returns it,
   taking the names of the recipe's own that it reads; each recipe calls that
@@ -78,9 +79,9 @@ script within its ceiling.
 And how long it takes is bounded, by seconds of its thread's processor time
 that its caller gives: :data:`MOST_FLATTEN_SECONDS` unless told otherwise, which
 is what a node edit, answered in its request, is held to, and
-:data:`MOST_OPENING_SECONDS` for an import opening a closure and a load
-checking that an opened item is still its closure's, which read a whole kit at
-the ceilings. The worst case is that clock and two stretches more: the clock is
+:data:`MOST_OPENING_SECONDS` for an import opening a closure, counted from
+where it starts reading the package, and :data:`MOST_LOAD_SECONDS` for a load
+checking that an opened item is still its closure's. The worst case is that clock and two stretches more: the clock is
 looked at between recipes and between a recipe's definitions, reading one
 recipe at the cap -- keying it, gating it, turning it into a function -- is
 seconds of processor time, and so is gating the script written, the last of
@@ -122,7 +123,6 @@ import functools
 import hashlib
 import json
 import math
-import re
 import symtable
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -173,19 +173,6 @@ MOST_RECIPE_BYTES = MOST_PACKAGE_CODE_BYTES
 #: rewrite every script between the old line and the new.
 WHOLE_WITHIN_BYTES = 256 * 1024
 
-#: The most a script past ``WHOLE_WITHIN_BYTES`` may ask of the parser for its
-#: formatted strings: the fields it could hold times the bytes it holds. Python's
-#: parser reads each f-string, and each field of one, in time that grows with the
-#: text after it, so a script dense in them costs its size squared to parse, in
-#: one stretch nothing interrupts, and the script is parsed whole each time it is
-#: gated, keyed or run. Held here to seconds a parse rather than minutes. Only
-#: past the line no script could cross before, so none that was written is
-#: refused by it.
-MOST_FIELD_WORK = 40_000_000_000
-
-#: How a formatted string opens, whatever else its prefix holds.
-_FORMATTED = re.compile(r"""(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])['"]""")
-
 #: The most seconds of its thread's processor time one flatten may take unless
 #: its caller gives another: what a flatten answered in its request -- a node
 #: edit's -- is held to. Reading recipes is what a flatten costs -- each is
@@ -197,13 +184,16 @@ _FORMATTED = re.compile(r"""(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])['"]""")
 #: script written costs.
 MOST_FLATTEN_SECONDS = 60.0
 
-#: The same for opening a closure: an import flattening a package's root, and a
-#: load flattening it again to check the stored script is still its closure's
-#: (the two must agree, or a kit an import took would lose its tree at its next
-#: load). Sized for recipes at ``MOST_RECIPE_BYTES`` of the heaviest code that
-#: passes the gate, with room for a busy machine; code made to be slow to read
-#: is cut off by it.
-MOST_OPENING_SECONDS = 180.0
+#: The same for opening a closure, counted from where the opening starts reading
+#: the package's recipes rather than from the flatten: one budget for all of it.
+#: Sized for a kit of ordinary code at the code caps, with room for a busy
+#: machine; code made to be slow to read is cut off by it.
+MOST_OPENING_SECONDS = 150.0
+
+#: The same for a load checking that an opened item's stored script is still its
+#: closure's. Twice the opening's: a kit an import took just inside its clock
+#: must not lose its tree to the same clock at its next load.
+MOST_LOAD_SECONDS = 2 * MOST_OPENING_SECONDS
 
 #: What a recipe may not hold at its top level: each is refused outside a
 #: function, and inside the one it is wrapped in would end it or turn it into
@@ -266,15 +256,17 @@ class Flattened:
         return json.dumps(self.motion, ensure_ascii=False).encode("utf-8")
 
 
-def flatten(items: Mapping[str, ItemV2], root: str, *, seconds: float | None = None) -> Flattened:
+def flatten(
+    items: Mapping[str, ItemV2], root: str, *, seconds: float | None = None, spent: float = 0.0
+) -> Flattened:
     """The item ``root`` heads in ``items``, by key, as one script, written in at
     most ``seconds`` of this thread's processor time: :data:`MOST_FLATTEN_SECONDS`
-    unless given.
+    unless given. ``spent`` is how many of them the caller has used already,
+    reading what it hands over: one budget then covers both.
 
     Raises :class:`FlattenRefused` for whatever the closure refuses; for a
     script past ``MOST_SCRIPT_BYTES`` even with what its recipes repeat written
-    once, or that script past :data:`MOST_FIELD_WORK`; for a recipe past
-    ``MOST_CODE_BYTES``, and for recipes past
+    once, for a recipe past ``MOST_CODE_BYTES``, and for recipes past
     :data:`MOST_RECIPE_BYTES` together, each counted
     from the closure before any recipe is read; for a recipe, or the script,
     that does not pass the recipe gate;
@@ -284,7 +276,7 @@ def flatten(items: Mapping[str, ItemV2], root: str, *, seconds: float | None = N
     come first, or changes by name what it imports; and for a tree that takes
     more than ``seconds`` of processor time to write.
     """
-    clock = _Clock(seconds)
+    clock = _Clock(seconds, spent)
     try:
         closure = closure_of(items, root)
         _readable(closure.values())
@@ -416,8 +408,8 @@ class _Clock:
     """The processor time one flatten has taken, from where it was started, against
     the ``seconds`` it is given: :data:`MOST_FLATTEN_SECONDS` unless told."""
 
-    def __init__(self, seconds: float | None = None) -> None:
-        self.started = time.thread_time()
+    def __init__(self, seconds: float | None = None, spent: float = 0.0) -> None:
+        self.started = time.thread_time() - spent
         self.seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
 
     def check(self) -> None:
@@ -474,26 +466,6 @@ def _bounded(size: int) -> None:
         )
 
 
-def _fields_bounded(code: str) -> None:
-    """Refuse a script past ``WHOLE_WITHIN_BYTES`` whose formatted strings would take
-    the parser past :data:`MOST_FIELD_WORK`.
-
-    Counted off the text, before anything parses it: every opening brace and
-    every formatted string's opening, which is at least the fields it holds. A
-    brace that opens a dict, or stands in plain text, counts too: the count is a
-    cap on what the script can ask for, not a reading of it."""
-    size = _size(code)
-    if size <= WHOLE_WITHIN_BYTES:
-        return
-    fields = code.count("{") + len(_FORMATTED.findall(code))
-    if fields * size > MOST_FIELD_WORK:
-        raise FlattenRefused(
-            f"the script would hold {fields} braces and formatted strings in {size} bytes, "
-            f"more than one of its size is read with ({MOST_FIELD_WORK // size} at most): it "
-            "needs fewer f-strings"
-        )
-
-
 def _recipe_bounded(size: int) -> None:
     if size > MOST_CODE_BYTES:
         raise FlattenRefused(
@@ -539,8 +511,7 @@ def _written(leaves: list[FlatLeaf], parts: Sequence[dict], clock: _Clock) -> st
     its largest recipe are past the ceiling: sharing takes neither out. Each
     recipe is read and gated once, whichever way the script is written, and both
     ways where it is written twice. Raises :class:`FlattenRefused` for a script
-    past ``MOST_SCRIPT_BYTES`` with what its recipes repeat written once, and for
-    one past :data:`MOST_FIELD_WORK`, before it is gated."""
+    past ``MOST_SCRIPT_BYTES`` with what its recipes repeat written once."""
     prefix = _prefix({leaf.recipe for leaf in leaves})
     lines = _lines_size(leaves, parts, prefix)
     recipes = [_size(recipe) for recipe in {leaf.recipe for leaf in leaves}]
@@ -551,7 +522,9 @@ def _written(leaves: list[FlatLeaf], parts: Sequence[dict], clock: _Clock) -> st
     if code is None or _size(code) > WHOLE_WITHIN_BYTES:
         code = script.write(parts, share=True)
     _bounded(_size(code))
-    _fields_bounded(code)
+    # Before the script is parsed whole: what each recipe was read into is held
+    # by the writer, and a parse holds far more than the text weighs.
+    del script
     clock.check()
     _gated(code, "the script written")
     # Gating the whole script is the last of the work, and counted with the rest.

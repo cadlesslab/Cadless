@@ -150,6 +150,7 @@ def pool_helper(number: int) -> str:
         f"def part_{number:03d}(width, depth, thick, count={number % 5 + 2}):\n"
         f'    """A slab drilled along its width, the way piece family {number} is."""\n'
         "    body = Pos(0, 0, thick / 2) * Box(width, depth, thick)\n"
+        f'    body.label = f"slab-{number}-{{count}}x{{width:.0f}}"\n'
         f"    pitch = width / (count + {number % 3 + 1})\n"
         "    for index in range(count):\n"
         "        at = (index - (count - 1) / 2) * pitch\n"
@@ -162,7 +163,9 @@ def pool_helper(number: int) -> str:
 def shaped_recipe(number: int, pool: int, each: int, own: int, notes: int = 0) -> str:
     """Recipe ``number`` of a kit whose recipes draw ``each`` helpers from a pool of
     ``pool`` and close with ``own`` statements of their own, under ``notes`` lines
-    of comment."""
+    of comment. Each helper and each recipe names what it builds with an
+    f-string, as a kit's recipes do: a formatted field costs a parse more than
+    its bytes."""
     helpers = sorted({(number * each + slot) % pool for slot in range(each)})
     lines = [f"# Piece {number}: cut from the kit's one design, line {n}." for n in range(notes)]
     lines += ["from build123d import *", "", "params = {'w': 20.0, 'd': 12.0}", ""]
@@ -174,6 +177,7 @@ def shaped_recipe(number: int, pool: int, each: int, own: int, notes: int = 0) -
             f"body = body + Pos({line + 1} * params['w'], {number}.0, 0) * "
             f"part_{helper:03d}(params['w'] / {line + 2}, params['d'] + {number}, 1.{line})"
         )
+    lines.append(f"body.label = f\"piece-{number}-{{params['w']:.0f}}x{{params['d']:.0f}}\"")
     lines.append("result = body")
     return "\n".join(lines) + "\n"
 

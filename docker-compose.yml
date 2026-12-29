@@ -141,13 +141,24 @@ services:
       # - ${HOME}/.aws:/home/appuser/.aws:ro
     networks:
       - frontnet # external egress (reaches the LLM provider) + reachable by proxy
-    # `/packages/import` takes no credentials, and the largest thing it does per
-    # request is unpack an archive: a package inside the reader's expansion ratio
-    # can reach 128 MiB unpacked, which was measured to peak at 255 MiB while it
-    # is being read. Two of those may be in flight at once
-    # (`packages.MAX_CONCURRENT_IMPORTS`), so that route's worst case is about
-    # 510 MiB — a quarter of this, leaving the rest for what this service does
-    # besides importing, which is most of what it does and has not been measured.
+    # `/packages/import` takes no credentials, and what it can make this service
+    # hold is counted here, in MiB:
+    #
+    #   510  two packages in flight (`packages.MAX_CONCURRENT_IMPORTS`), each up
+    #        to 128 unpacked and measured to peak at 255 while it is read
+    #   840  the one process that reads a package's or a tree's code
+    #        (`cadless.catalog.confined`): about 455 once it has loaded the
+    #        modelling library, and at most 384 more
+    #        (`confined.MOST_READ_MEMORY_BYTES`), where it is refused. One at a
+    #        time, whoever asks: imports, loads and node edits share it.
+    #   384  this process parsing code that reading has passed, to key, store
+    #        and load it: never more than the reading was allowed, and measured
+    #        at 326 for a kit of ordinary code at the script's ceiling
+    #
+    # 1,824 with the 90 this service starts at — and the last two only at their
+    # bounds together where one caller's reading overlaps another's keying. The
+    # rest is for what this service does besides importing, which is most of
+    # what it does and has not been measured.
     # An import also draws its rebuilt item's picture here, one import at a time:
     # from a mesh of at most `importer.DRAWN_MOST_BYTES`, about 10 MB, where a
     # 16 MiB mesh was measured to peak at 167 MiB. Every build's part meshes,
@@ -160,8 +171,9 @@ services:
     # The margin is the point. This is one uvicorn process serving chat as well,
     # so being killed for memory takes everything with it, and the route that can
     # provoke it is the one anyone can reach. Raising `MAX_CONCURRENT_IMPORTS`
-    # without raising this walks that margin back down.
-    mem_limit: 2048m
+    # or `confined.MOST_READ_MEMORY_BYTES` without raising this walks that
+    # margin back down.
+    mem_limit: 2560m
     expose:
       - "8000"
     depends_on:

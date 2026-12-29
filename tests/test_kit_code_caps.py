@@ -3,19 +3,22 @@
 One recipe, or one step a package brings, may hold 512 KiB. A kit's script and a
 package's code together have ceilings of their own above that, since a kit of
 hundreds of small recipes holds more than any one of them may: the two pilot
-kits these were set for are generated here by shape, and open.
+kits these were set for are generated here by shape, and open. Those two are
+marked ``slow``: ``make test`` leaves them out and CI runs them.
 """
 
 from __future__ import annotations
 
 import hashlib
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from backend.routers import packages
+from cadless.catalog import confined, importer, loader
 from cadless.catalog import flatten as flatten_module
-from cadless.catalog import importer
 from cadless.catalog import rebuild as caps
 from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.importer import (
@@ -32,7 +35,7 @@ from cadless.config import settings
 from cadless.node_tree import to_closure
 from cadless.store import Store
 from tests.cls_fixtures import FakeRebuild, archive, rebuild_without_a_worker
-from tests.import_jobs import send
+from tests.import_jobs import send, settled, settled_job
 from tests.item_fixtures import RECIPE, assembly, leaf, member
 from tests.kit_fixtures import LARGER_PILOT_SHAPE, SMALLER_PILOT_SHAPE, kit_documents, shaped_kit
 from tests.test_catalog_flatten import _kit_parts, _kit_tree
@@ -92,38 +95,64 @@ def _one_recipe_kit(recipe: str) -> bytes:
 # --- the two pilot kits, by shape ------------------------------------------------------
 
 
+#: How far under each ceiling a kit of the larger pilot's shape must stay: the
+#: room a kit somewhat larger than the ones the ceilings were set for still has.
+HEADROOM = 1.3
+
+
+def test_a_small_kit_of_the_pilots_shape_opens_and_imports():
+    """The pilots' shape at a size read in seconds: recipes that open with helpers
+    drawn from one pool, placed in groups, some twice."""
+    documents = shaped_kit(28, pool=12, each=4, own=6, notes=3, group=6, again=9)
+    recipes = _recipes(documents)
+
+    opening = closure_as_item(read_cls(pack_closure(documents, documents[0]["key"], meta=META)))
+
+    script = opening.package.entries[OPENED_STEP]
+    assert script.count(b"\ndef _flat_recipe_") == len(recipes) == 28
+    assert script.count(b"_flat_part(_flat_solids[") == 28 + 9
+    rebuilt = FakeRebuild()
+    result = import_package(
+        opening.package, origin="a test", rebuild=rebuilt, motion=opening.motion
+    )
+    assert rebuilt.codes == [script.decode()]
+    assert (result.item_dir / OPENED_STEP).read_bytes() == script
+
+
+@pytest.mark.slow
 def test_a_kit_of_the_smaller_pilot_s_shape_opens_as_one_script():
-    """163 items, 151 distinct recipes of 746,354 bytes, 88 functions shared: its
-    script, 383,189 bytes with each written once, was past the 256 KiB one held."""
+    """163 items and 151 distinct recipes, 88 functions shared: with each of those
+    written once its script is past the 256 KiB a script held."""
     documents = shaped_kit(**SMALLER_PILOT_SHAPE)
     recipes = _recipes(documents)
     assert (len(documents), len(recipes)) == (163, 151)
-    assert sum(len(recipe.encode()) for recipe in recipes) >= 746_354
 
     flat = flatten(
         _items(documents), documents[0]["key"], seconds=flatten_module.MOST_OPENING_SECONDS
     )
 
-    size = len(flat.code.encode())
-    assert WAS_MOST_CODE_BYTES < 383_189 <= size <= caps.MOST_SCRIPT_BYTES
+    assert WAS_MOST_CODE_BYTES < len(flat.code.encode()) <= caps.MOST_SCRIPT_BYTES
     assert flat.code.count("\ndef _flat_shared_") == 88
     assert flat.code.count("\ndef _flat_recipe_") == 151
 
 
-def test_a_kit_of_the_larger_pilot_s_shape_imports(monkeypatch):
-    """314 items, 291 distinct recipes of 1,294,833 bytes, 517 parts, 134 functions
-    shared: past the 1 MiB a package's code held together before a recipe was
-    read, and its script, 771,174 bytes, past what one step may hold still."""
+@pytest.mark.slow
+def test_a_kit_of_the_larger_pilot_s_shape_imports_with_room_under_each_ceiling():
+    """315 items, 291 distinct recipes and 517 parts, 134 functions shared: its
+    recipes are past the 1 MiB a package's code held together, and its script
+    past what one step may hold still."""
     documents = shaped_kit(**LARGER_PILOT_SHAPE)
     recipes = _recipes(documents)
     assert (len(documents), len(recipes)) == (315, 291)
     brought = sum(len(recipe.encode()) for recipe in recipes)
-    assert WAS_MOST_PACKAGE_CODE_BYTES < 1_294_833 <= brought <= caps.MOST_PACKAGE_CODE_BYTES
+    assert WAS_MOST_PACKAGE_CODE_BYTES < brought
+    assert brought * HEADROOM <= caps.MOST_PACKAGE_CODE_BYTES
 
     opening = closure_as_item(read_cls(pack_closure(documents, documents[0]["key"], meta=META)))
 
     script = opening.package.entries[OPENED_STEP]
-    assert caps.MOST_CODE_BYTES < 771_174 <= len(script) <= caps.MOST_SCRIPT_BYTES
+    assert caps.MOST_CODE_BYTES < len(script)
+    assert len(script) * HEADROOM <= caps.MOST_SCRIPT_BYTES
     assert script.count(b"\ndef _flat_shared_") == 134
     assert script.count(b"_flat_part(_flat_solids[") == 517
     rebuilt = FakeRebuild()
@@ -137,18 +166,20 @@ def test_a_kit_of_the_larger_pilot_s_shape_imports(monkeypatch):
 # --- one recipe, one step ----------------------------------------------------------------
 
 
-def test_the_code_caps_are_the_ones_costed():
-    """Policy lock: each is a decision about what one import may cost this process
-    and the worker, measured at the value held here (``docs/extending/catalog.md``,
-    "What the code caps cost"). Losing it, a cap moves with nobody having costed
-    the parse, the gate and the flatten at the new one."""
-    assert caps.MOST_CODE_BYTES == 512 * KIB
+def test_a_kits_ceiling_clocks_and_reading_limits_are_the_ones_costed():
+    """Policy lock: each is a decision about what one import, load or node edit may
+    cost this machine, measured at the value held here
+    (``docs/extending/catalog.md``, "What the code caps cost"). Losing it, one
+    moves with nobody having costed the reading at the new value, or the
+    container's memory against it."""
     assert caps.MOST_SCRIPT_BYTES == 1280 * KIB
-    assert caps.MOST_PACKAGE_CODE_BYTES == 2048 * KIB
     assert flatten_module.MOST_RECIPE_BYTES == caps.MOST_PACKAGE_CODE_BYTES
     assert flatten_module.MOST_FLATTEN_SECONDS == 60.0
-    assert flatten_module.MOST_OPENING_SECONDS == 180.0
-    assert flatten_module.MOST_FIELD_WORK == 40_000_000_000
+    assert flatten_module.MOST_OPENING_SECONDS == 150.0
+    assert flatten_module.MOST_LOAD_SECONDS == 300.0
+    assert confined.MOST_READ_MEMORY_BYTES == 384 * KIB * KIB
+    assert confined.MOST_READ_CPU_SECONDS == 240
+    assert confined.MOST_READ_WALL_SECONDS == 720.0
 
 
 def test_a_script_within_256_kib_is_still_written_with_every_recipe_whole():
@@ -227,7 +258,9 @@ def test_a_script_past_its_ceiling_is_refused_naming_the_bound_before_a_recipe_i
     pieces = [leaf(f"piece-{n}", recipe=recipe + f"# {n}\n", params=half) for n in range(2)]
     root = assembly("kit", [member(f"p{n}", piece) for n, piece in enumerate(pieces)])
 
-    with pytest.raises(FlattenRefused, match="more than 1310720 bytes, the most a kit's script"):
+    with pytest.raises(
+        FlattenRefused, match=f"more than {caps.MOST_SCRIPT_BYTES} bytes, the most a kit's script"
+    ):
         flatten(_items([root, *pieces]), root["key"])
 
 
@@ -248,45 +281,6 @@ def test_recipes_past_what_a_package_may_hold_together_are_refused_naming_the_bo
     monkeypatch.setattr(flatten_module, "resolve", unreached)
     with pytest.raises(FlattenRefused, match="recipes hold more than 2097152 bytes together"):
         flatten(_items(documents), root["key"])
-
-
-def _braced_kit(braces: int) -> tuple[dict, str]:
-    """A kit of one leaf whose script holds ``braces`` opening braces, as a text
-    param's value."""
-    recipe = "from build123d import Box\nparams = {'tag': 'p'}\nresult = Box(1, 1, 1)\n"
-    piece = leaf("piece", recipe=recipe, params={"tag": {"type": "str", "value": "{" * braces}})
-    root = assembly("kit", [member("p", piece)])
-    return _items([root, piece]), root["key"]
-
-
-def test_a_script_past_256_kib_too_dense_in_formatted_fields_is_refused_before_it_is_parsed(
-    monkeypatch,
-):
-    """Python's parser reads each formatted field in time that grows with the text
-    after it, so a large script dense in them takes minutes to parse, in one
-    stretch no clock interrupts: it is refused off a count of its text."""
-    gated = []
-    real = flatten_module._gated
-    monkeypatch.setattr(
-        flatten_module, "_gated", lambda code, what: gated.append(what) or real(code, what)
-    )
-    items, root = _braced_kit(400 * KIB)
-
-    with pytest.raises(FlattenRefused, match="braces and formatted strings.*fewer f-strings"):
-        flatten(items, root)
-
-    assert "the script written" not in gated
-
-
-def test_a_script_within_256_kib_is_written_however_dense_in_braces():
-    """No script that could be written before is refused for its fields: 220 KiB of
-    braces in a script of its size is past what a larger script is given."""
-    items, root = _braced_kit(220 * KIB)
-
-    code = flatten(items, root).code
-
-    assert code.count("{") * len(code.encode()) > flatten_module.MOST_FIELD_WORK
-    assert len(code.encode()) <= 256 * KIB
 
 
 # --- the clock -------------------------------------------------------------------------
@@ -318,16 +312,43 @@ def test_an_opening_past_its_clock_is_refused(monkeypatch):
     assert not isinstance(refused.value, CatalogImportTooLarge)
 
 
-def test_a_kit_is_opened_and_loaded_on_the_opening_s_clock_not_a_request_s(monkeypatch, tmp_path):
-    """An import and the load after it read a whole kit, on a clock sized for one;
-    a flatten answered in its request keeps the shorter. With the shorter spent
-    before it starts, the kit still opens, and its load still finds its stored
-    script to be its closure's: the item is the closure's root, by key."""
+def test_what_an_opening_spent_reading_its_recipes_counts_against_its_clock(monkeypatch):
+    """One budget for the whole opening: the recipes are read and gated before the
+    flatten starts, and that is as much of what an opening costs."""
+    documents, root = _small_kit()
+    asked = {}
+    real = importer.flatten
+
+    def watched(items, key, *, seconds, spent):
+        asked.update(seconds=seconds, spent=spent)
+        return real(items, key, seconds=seconds, spent=spent)
+
+    monkeypatch.setattr(importer, "flatten", watched)
+    closure_as_item(read_cls(pack_closure(documents, root, meta=META)))
+    assert asked["seconds"] == flatten_module.MOST_OPENING_SECONDS
+    assert asked["spent"] > 0.0
+
+    with pytest.raises(FlattenRefused, match="took more than 5 seconds"):
+        flatten(_items(documents), root, seconds=5.0, spent=5.0)
+
+
+def _readings(monkeypatch) -> list[dict]:
+    """Every request this process sends a confined reading, as it sends them."""
+    sent = []
+    real = confined._run
+    monkeypatch.setattr(
+        confined, "_run", lambda request, wall: sent.append(dict(request)) or real(request, wall)
+    )
+    return sent
+
+
+def test_a_kit_s_load_checks_its_script_on_twice_the_opening_s_clock(monkeypatch, tmp_path):
+    """A kit an import took just inside its clock must not lose its tree to the same
+    clock at the load that follows: the load's check has twice as long. The
+    import's answer says the item loaded is the closure's root."""
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
-    monkeypatch.setattr(flatten_module, "MOST_FLATTEN_SECONDS", 0.0)
-    with pytest.raises(FlattenRefused):
-        flatten(_items(documents), root)
+    sent = _readings(monkeypatch)
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
 
     with TestClient(create_app(store=store)) as client:
@@ -335,4 +356,107 @@ def test_a_kit_is_opened_and_loaded_on_the_opening_s_clock_not_a_request_s(monke
         found = client.get("/catalog/items", params={"limit": 50})
 
     assert answer.status_code == 200, answer.text
+    assert answer.json()["opened_tree"] is True
     assert [item["key"] for item in found.json()["items"]] == [root]
+    assert [request["task"] for request in sent] == ["open", "flatten"]
+    assert sent[1]["seconds"] == 2 * flatten_module.MOST_OPENING_SECONDS
+
+
+def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_opened(
+    monkeypatch, tmp_path
+):
+    """The item is then its one step alone, with no members or interface: the
+    import still lands, and its answer says which of the two it loaded as."""
+    documents, root = _small_kit()
+    rebuild_without_a_worker(monkeypatch)
+
+    def refused(items, key, *, seconds):
+        raise FlattenRefused(f"it took more than {seconds:g} seconds to read its recipes")
+
+    monkeypatch.setattr(loader, "flatten", refused)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        answer = send(client, pack_closure(documents, root, meta=META))
+
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["root"] == root
+    assert answer.json()["opened_tree"] is False
+
+
+# --- an import reads a kit's code in its job, not in its request ----------------------------
+
+
+def test_a_kit_is_answered_with_a_job_before_any_of_its_code_is_read(monkeypatch, tmp_path):
+    documents, root = _small_kit()
+    rebuild_without_a_worker(monkeypatch)
+    reading, go_on = threading.Event(), threading.Event()
+    real = packages.opened
+
+    def held(package):
+        reading.set()
+        assert go_on.wait(60)
+        return real(package)
+
+    monkeypatch.setattr(packages, "opened", held)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        started = client.post(
+            "/packages/import",
+            content=pack_closure(documents, root, meta=META),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert started.status_code == 202, started.text
+        assert reading.wait(60)
+        pending = client.get(f"/packages/import/{started.json()['id']}").json()
+        go_on.set()
+        answer = settled(client, started)
+
+    assert pending["state"] == "pending"
+    assert answer.status_code == 200, answer.text
+
+
+def test_a_kit_whose_code_the_gate_refuses_is_a_refused_job_with_the_sentence_a_request_gave(
+    monkeypatch, tmp_path
+):
+    plate = leaf("plate", recipe="import os\n" + RECIPE)
+    root = assembly("kit", [member("p", plate)])
+    payload = pack_closure([root, plate], root["key"], meta=META)
+    with pytest.raises(CatalogImportError) as in_process:
+        closure_as_item(read_cls(payload))
+    rebuild_without_a_worker(monkeypatch)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        started = client.post(
+            "/packages/import",
+            content=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        job = settled_job(client, started)
+
+    assert started.status_code == 202, started.text
+    assert (job["state"], job["status"]) == ("refused", 400)
+    assert job["detail"] == str(in_process.value)
+    assert "was refused and was not imported" in job["detail"]
+
+
+def test_a_kit_past_a_code_cap_is_still_refused_by_the_request_itself(monkeypatch, tmp_path):
+    """What the bytes already say costs nothing to refuse, and is refused before a
+    job is made: a recipe past its cap, and recipes past what a package may hold."""
+    rebuild_without_a_worker(monkeypatch)
+    monkeypatch.setattr(
+        packages, "opened", lambda package: pytest.fail("read the code of a package past a cap")
+    )
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        started = client.post(
+            "/packages/import",
+            content=_one_recipe_kit(_padded(RECIPE, caps.MOST_CODE_BYTES + 1)),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+
+    assert started.status_code == 413, started.text
+    assert f"at most {caps.MOST_CODE_BYTES} bytes of code an item" in started.json()["detail"]

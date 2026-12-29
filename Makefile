@@ -19,7 +19,7 @@ PY_DIRS := cadless tests backend worker tools scripts
 help:
 	@echo "make install   - create venv and install package + dev deps"
 	@echo "make lock      - regenerate constraints.txt (needs docker)"
-	@echo "make test      - run unit tests (skips live-model calls, not geometry)"
+	@echo "make test      - run unit tests (skips live-model calls and the slow tests, not geometry)"
 	@echo "make test-all  - run the full suite incl. the live-model tests"
 	@echo "make lint      - ruff check + format check (what CI runs)"
 	@echo "make fmt       - ruff format + autofix"
@@ -77,7 +77,7 @@ lock:
 
 # Default test run excludes live-API calls so it works in CI without creds.
 test:
-	$(PY) -m pytest -m "not bedrock and not anthropic and not openai"
+	$(PY) -m pytest -m "not bedrock and not anthropic and not openai and not slow"
 
 test-all:
 	$(PY) -m pytest
