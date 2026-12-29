@@ -1768,6 +1768,41 @@ def test_a_chat_turn_s_tree_takes_one_of_the_places_a_change_by_route_takes(monk
     }
 
 
+def test_a_chat_turn_is_told_why_its_tree_s_script_was_kept(monkeypatch):
+    """The turn is what tells its user: a tree written with a script that does not
+    hold it says why to the model that asked for it."""
+    from backend.routers import chat
+
+    leaf = LeafNode(None, BOX, {"w": 3.0})
+    kept = "the recipe of 'p0' binds 'abs', which the runtime provides"
+
+    async def written(*args, **kwargs):
+        return node_edits.Changed(
+            SimpleNamespace(id=9, root_key="k"), leaf, [], None, script_kept=kept
+        )
+
+    monkeypatch.setattr(node_edits, "write_tree", written)
+
+    class NoProject:
+        async def get_project(self, project_id):
+            return None
+
+    nodes = chat._TurnNodes(
+        lambda work, **kwargs: asyncio.run(work), NoProject(), 1, "a kit", built_as_assembly=False
+    )
+
+    answer, tree = nodes.write(leaf, None)
+
+    assert tree is leaf
+    assert answer == {
+        "ok": True,
+        "version_id": 9,
+        "root_key": "k",
+        "assembly_findings": None,
+        "script_kept": kept,
+    }
+
+
 @measures
 def test_a_member_s_recipe_is_not_gated_while_the_machine_is_busy_reading(hosted, monkeypatch):
     """The request holds a connection open, so it waits a short while for the one
