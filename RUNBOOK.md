@@ -229,6 +229,11 @@ From backend 3.7.2:
   `GET /versions/{id}` and on a change's answer; `parts` is as it was. A
   client that draws a kit's parts reads `kept_parts` and fetches each by its
   `solid`.
+- A backend release carries a sixth file, `cadless-X.Y.Z-toolchain.json`:
+  anything that pins a release by listing its assets expects it. Compare a
+  host with it by `python -m cadless.catalog toolchain --expect <that file>`
+  ([docs/extending/catalog.md](docs/extending/catalog.md#checking-an-installations-toolchain-against-a-release)).
+
 ### A package import answers with a job
 From the release that runs `POST /packages/import` as a job:
 
@@ -496,7 +501,7 @@ included.
 
 | Release | Attached to the GitHub Release | Pushed to the registry |
 |---|---|---|
-| `backend-vX.Y.Z` | `cadless-X.Y.Z-py3-none-any.whl`; `cadless-X.Y.Z.tar.gz`, the sdist the wheel is built from, carrying `tools/leak_guard.py`; `cadless-X.Y.Z-constraints.txt`, the exact resolution the images install; `cadless-catalog-X.Y.Z.tar.gz`, the bundled catalog; `cadless-X.Y.Z-images.txt`, each image by its digest | `ghcr.io/cadlesslab/cadless-api:X.Y.Z` and `ghcr.io/cadlesslab/cadless-worker:X.Y.Z`, labelled with their version, source and commit — pin them by the digests the release lists |
+| `backend-vX.Y.Z` | `cadless-X.Y.Z-py3-none-any.whl`; `cadless-X.Y.Z.tar.gz`, the sdist the wheel is built from, carrying `tools/leak_guard.py`; `cadless-X.Y.Z-constraints.txt`, the exact resolution the images install; `cadless-catalog-X.Y.Z.tar.gz`, the bundled catalog; `cadless-X.Y.Z-images.txt`, each image by its digest; `cadless-X.Y.Z-toolchain.json`, what the worker image keys a leaf by, printed inside it, for a host to compare its own with | `ghcr.io/cadlesslab/cadless-api:X.Y.Z` and `ghcr.io/cadlesslab/cadless-worker:X.Y.Z`, labelled with their version, source and commit — pin them by the digests the release lists |
 | `frontend-vX.Y.Z` | `cadless-frontend-X.Y.Z.tar.gz`, the `frontend/` source — everything its image is built from, its nginx config included — to be built with whatever panels its builder adds: unpack it and run `docker build -f frontend/Dockerfile --build-arg BASE_PATH=<prefix>/ .` where it was unpacked | — |
 
 A release stays a draft, seen by maintainers alone, until it holds exactly what
@@ -580,5 +585,10 @@ its images:
   in `.env` (default `ANTHROPIC_API_KEY`; for Bedrock, AWS keys / region); the api
   container needs access to the configured provider.
 - **Worker unreachable** → `docker compose logs worker`; ensure it is healthy.
+- **A host builds what another already built, or finds none of a release's
+  solids** → its toolchain is not the release's, most often because it was
+  installed without the release's constraints file. In the worker:
+  `python -m cadless.catalog toolchain --expect cadless-X.Y.Z-toolchain.json`
+  names what differs.
 - **First build is very slow** → the worker image installs OCCT/build123d
   (hundreds of MB); subsequent builds use the cached dependency layer.

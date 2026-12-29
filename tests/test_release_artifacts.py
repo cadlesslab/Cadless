@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import tarfile
 import zipfile
@@ -331,7 +332,8 @@ def test_what_is_packed_is_what_a_release_carries(tmp_path, component, tag):
         _built_backend(outdir)
     packed = {p.name for p in ra.pack(component, outdir, root)}
     if component == "backend":
-        packed.add("cadless-1.2.3-images.txt")  # written when the images are pushed
+        # Written when the images are pushed, the second from inside the worker's.
+        packed |= {"cadless-1.2.3-images.txt", "cadless-1.2.3-toolchain.json"}
     assert packed == ra.carried(tag)
 
 
@@ -344,11 +346,133 @@ def test_the_files_a_release_carries_are_accepted(tmp_path):
     ("tag", "names"),
     [
         ("backend-v1.2.3", ra.carried("backend-v1.2.3") - {"cadless-1.2.3-images.txt"}),
+        ("backend-v1.2.3", ra.carried("backend-v1.2.3") - {"cadless-1.2.3-toolchain.json"}),
         ("backend-v1.2.3", ra.carried("backend-v1.2.4")),
         ("frontend-v4.5.6", {"cadless-frontend-4.5.6.tar.gz", "cadless-4.5.6.tar.gz"}),
     ],
-    ids=["a file missing", "another version's files", "the other component's file too"],
+    ids=[
+        "a file missing",
+        "the toolchain missing",
+        "another version's files",
+        "the other component's file too",
+    ],
 )
 def test_files_that_are_not_exactly_the_releases_are_refused(tmp_path, tag, names):
     with pytest.raises(ValueError, match="carries"):
         ra.verify(tag, _files(tmp_path / "dist", names))
+
+
+# The worker image's toolchain --------------------------------------------------
+
+WORKER = "ghcr.io/o/cadless-worker:1.2.3@sha256:feed"
+REPORT = {
+    "engine": "1.2.3",
+    "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp==7.9.3;python=3.12;"
+    "platform=linux-x86_64;runtime=" + "a" * 64 + ";helpers=-;fonts=" + "c" * 64,
+    "digests": {"requirements": "b" * 64, "files": "a" * 64, "fonts": "c" * 64},
+    "run_and_bake_files": {"params.py": "d" * 64},
+}
+
+
+def _images(tmp_path: Path, *lines: str) -> Path:
+    listed = tmp_path / "cadless-1.2.3-images.txt"
+    listed.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return listed
+
+
+def _answering(report: object, asked: list[str] | None = None):
+    def run(image: str) -> str:
+        if asked is not None:
+            asked.append(image)
+        return json.dumps(report)
+
+    return run
+
+
+def test_the_toolchain_is_read_from_the_worker_image_the_digests_name(tmp_path):
+    """By its digest, not its tag: the report is of the very image the release pins."""
+    asked: list[str] = []
+    images = _images(tmp_path, "ghcr.io/o/cadless-api:1.2.3@sha256:beef", WORKER)
+
+    out = ra.toolchain("backend-v1.2.3", images, tmp_path / "dist", run=_answering(REPORT, asked))
+
+    assert asked == [WORKER]
+    assert out.name == "cadless-1.2.3-toolchain.json"
+    assert out.name in ra.carried("backend-v1.2.3")
+    assert json.loads(out.read_text(encoding="utf-8")) == REPORT
+
+
+def test_the_same_report_is_written_as_the_same_bytes(tmp_path):
+    """An asset already attached is compared by its bytes when a release is run again."""
+    images = _images(tmp_path, WORKER)
+    shuffled = dict(reversed(list(REPORT.items())))
+
+    first = ra.toolchain("backend-v1.2.3", images, tmp_path / "a", run=_answering(REPORT))
+    second = ra.toolchain("backend-v1.2.3", images, tmp_path / "b", run=_answering(shuffled))
+
+    assert first.read_bytes() == second.read_bytes()
+    assert first.read_bytes().endswith(b"}\n")
+
+
+@pytest.mark.parametrize(
+    ("report", "refusal"),
+    [
+        ({**REPORT, "engine": "1.2.4"}, "holds the engine '1.2.4', not 1.2.3"),
+        ({**REPORT, "digests": {**REPORT["digests"], "fonts": "c" * 63}}, "did not answer"),
+        ({**REPORT, "digests": {"files": "a" * 64}}, "did not answer"),
+        ({**REPORT, "toolchain": None}, "did not answer"),
+        (["not", "a", "report"], "did not answer"),
+    ],
+    ids=["another version", "a short digest", "digests missing", "no toolchain", "no report"],
+)
+def test_a_worker_image_that_does_not_report_this_version_s_toolchain_is_refused(
+    tmp_path, report, refusal
+):
+    images = _images(tmp_path, WORKER)
+
+    with pytest.raises(ValueError, match=refusal):
+        ra.toolchain("backend-v1.2.3", images, tmp_path / "dist", run=_answering(report))
+
+    assert not (tmp_path / "dist").exists()
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("ghcr.io/o/cadless-api:1.2.3@sha256:beef",),
+        ("ghcr.io/o/cadless-worker:1.2.4@sha256:feed",),
+        (WORKER, WORKER.replace("ghcr.io/o", "ghcr.io/other")),
+    ],
+    ids=["no worker", "another version's worker", "two workers"],
+)
+def test_the_toolchain_is_not_read_from_an_image_the_digests_do_not_name_once(tmp_path, lines):
+    asked: list[str] = []
+
+    with pytest.raises(ValueError, match="does not name the worker image of 1.2.3 once"):
+        ra.toolchain(
+            "backend-v1.2.3", _images(tmp_path, *lines), tmp_path, run=_answering(REPORT, asked)
+        )
+
+    assert asked == []
+
+
+def test_a_frontend_release_has_no_toolchain(tmp_path):
+    with pytest.raises(ValueError, match="only the backend has a worker image"):
+        ra.toolchain("frontend-v4.5.6", _images(tmp_path, WORKER), tmp_path, run=_answering(REPORT))
+
+
+def test_the_worker_image_is_asked_with_no_network_and_its_own_python(monkeypatch):
+    ran: list[list[str]] = []
+
+    def fake(command, **kwargs):
+        ran.append(command)
+        assert kwargs == {"check": True, "capture_output": True}
+        return subprocess.CompletedProcess(command, 0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(ra.subprocess, "run", fake)
+
+    assert ra._in_image(WORKER) == "{}"
+    assert ran == [
+        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "python", WORKER]
+        + ["-m", "cadless.catalog", "toolchain"]
+    ]

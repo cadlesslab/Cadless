@@ -684,10 +684,12 @@ python -m cadless.catalog <verb> [flags]
 | `load` / `reload` | load items into the running store |
 | `clear` | drop loaded items |
 | `import FILE [--digest D]` | import a `.cls` as the import route does, held by this machine's principal; run it with no import arriving through the app |
+| `toolchain [--expect FILE-OR-URL]` | print what this installation keys a leaf by, as JSON; with `--expect`, compare it with a release's `cadless-X.Y.Z-toolchain.json` |
 
 None of them needs a model or a key, and none writes to the catalog root — they
 read content and write to the live database (`import` also writes the imported
-catalog and the format-2 store under the data directory). Which is why they run inside the
+catalog and the format-2 store under the data directory; `toolchain` reads
+package metadata and the engine's own files, and writes nothing). Which is why they run inside the
 api container while the root stays mounted read-only; see
 [`cadless/catalog/README.md`](../../cadless/catalog/README.md).
 
@@ -698,6 +700,40 @@ all — it works off what is already loaded.)
 
 `--house` and `--part` are aliases selecting the same id; `--part` simply reads
 better for mechanical items. Both are repeatable and may be combined.
+
+### Checking an installation's toolchain against a release
+
+A leaf's key covers the toolchain that builds it ([item-keys.md](./item-keys.md)):
+two installations of one engine version whose packages differ compute different
+keys for the same recipe, and neither finds what the other built. Nothing says
+so until a build misses. `toolchain` prints what an installation computes:
+
+```
+python -m cadless.catalog toolchain
+```
+
+| Field | Is |
+| --- | --- |
+| `engine` | the engine's version |
+| `toolchain` | the text a leaf key covers, for a recipe that calls no helper |
+| `digests.requirements` | the versions of every package build123d runs on |
+| `digests.files` | the engine's run-and-bake files, each listed under `run_and_bake_files` |
+| `digests.fonts` | the fonts shipped with the engine |
+
+Every backend release from 3.7.2 carries `cadless-X.Y.Z-toolchain.json`, the same
+report printed inside its worker image. Run it where leaves are built (the worker)
+with `--expect` and that file, or its `https` address:
+
+```
+python -m cadless.catalog toolchain --expect cadless-X.Y.Z-toolchain.json
+```
+
+It exits 0 where they agree, 1 where they differ, naming each part that does
+and its usual cause on standard error, and 2 where the release's report cannot
+be read. The usual cause of `requirements` differing is an install that did not
+use the release's constraints file (`pip install -c
+cadless-X.Y.Z-constraints.txt`). A platform other than the images'
+(`linux-x86_64`) differs by design: its leaves are keyed apart from theirs.
 
 ## Measuring generation quality
 

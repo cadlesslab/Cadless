@@ -277,6 +277,17 @@ def test_a_matching_tag_names_its_component(tmp_path):
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 
+# What a worker image of 1.2.3 prints of its toolchain.
+_TOOLCHAIN = (
+    '{"engine": "1.2.3", "toolchain": "t", "digests": {"requirements": "'
+    + "b" * 64
+    + '", "files": "'
+    + "a" * 64
+    + '", "fonts": "'
+    + "c" * 64
+    + '"}}'
+)
+
 
 def _registry(
     tmp_path: Path, existing: str, built_from: str = HEAD, refusal: str = "not found"
@@ -309,6 +320,12 @@ def _registry(
         '    *Manifest*) echo \'{"digest": "sha256:feed"}\' ;;\n'
         "  esac\n"
         "  exit 0\n"
+        "fi\n"
+        # The worker image asked for its toolchain: the report of the version
+        # the fake tree carries, or a failure where the test says so.
+        'if [ "$1" = run ]; then\n'
+        f'  [ -e "{tmp_path}/no-toolchain" ] && {{ echo "no module" >&2; exit 1; }}\n'
+        f"  echo '{_TOOLCHAIN}'\n"
         "fi\n",
     )
     # Enough of jq for the two filters the step uses: an image's revision label
@@ -332,6 +349,7 @@ def _registry(
 
 def _push_images(tmp_path: Path) -> subprocess.CompletedProcess[str]:
     script = step_script(IMAGES, "Push the API and worker images")
+    script = script.replace("tools/release_artifacts.py", str(ROOT / "tools/release_artifacts.py"))
     env = {
         "TAG": "backend-v1.2.3",
         "GH_TOKEN": "the-registry-token",
@@ -388,6 +406,41 @@ def test_every_image_is_recorded_by_its_digest(tmp_path):
         "ghcr.io/o/cadless-api:1.2.3@sha256:feed",
         "ghcr.io/o/cadless-worker:1.2.3@sha256:feed",
     ]
+
+
+def test_the_worker_image_s_toolchain_is_recorded_from_the_image_its_digest_names(tmp_path):
+    """Read from inside the worker's image, the one place in a release where the
+    packages a leaf is built with are installed: a host compares its own with it."""
+    log = _registry(tmp_path, existing="cadless-api")
+    result = _push_images(tmp_path)
+    assert result.returncode == 0, result.stderr
+    runs = [c for c in log.read_text(encoding="utf-8").splitlines() if c.startswith("run ")]
+    assert runs == [
+        "run --rm --network none --entrypoint python ghcr.io/o/cadless-worker:1.2.3@sha256:feed "
+        "-m cadless.catalog toolchain"
+    ]
+    written = json.loads((tmp_path / "cadless-1.2.3-toolchain.json").read_text(encoding="utf-8"))
+    assert written == json.loads(_TOOLCHAIN)
+    # While still signed in: an image kept from an earlier run is not here to run.
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines.index(runs[0]) < lines.index("logout ghcr.io")
+
+
+def test_a_worker_image_that_cannot_say_its_toolchain_stops_the_run(tmp_path):
+    """The release is then not attached to or published: one without the report
+    would leave a host nothing to compare its own toolchain with."""
+    _registry(tmp_path, existing="cadless-api")
+    (tmp_path / "no-toolchain").touch()
+    result = _push_images(tmp_path)
+    assert result.returncode != 0
+    assert not (tmp_path / "cadless-1.2.3-toolchain.json").exists()
+
+
+def test_both_files_the_push_wrote_are_handed_to_the_attaching_job():
+    text = wiring(IMAGES)
+    uploaded = text[text.index("actions/upload-artifact") :]
+    assert "cadless-*-images.txt" in uploaded and "cadless-*-toolchain.json" in uploaded
+    assert "if-no-files-found: error" in uploaded
 
 
 def test_the_images_carry_the_release_version(tmp_path):

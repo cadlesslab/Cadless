@@ -1,7 +1,8 @@
 # Release attachments.
 #
 # Attaches what release-artifacts built — and, for the backend, the file of image
-# digests release-images wrote — to the GitHub Release its tag names, which is
+# digests and the worker's toolchain report release-images wrote — to the GitHub
+# Release its tag names, which is
 # still a draft, and then publishes it. With immutable releases on, nothing about
 # the release changes after that, so no release is ever public without what it
 # carries. An asset already attached is left as it is and never replaced, so
