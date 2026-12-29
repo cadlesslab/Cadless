@@ -11,6 +11,7 @@ import pytest
 
 from cadless.catalog.item import ItemV2, item_from_document
 from cadless.catalog.opaque import opaque_document, opaque_item
+from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_SCRIPT_BYTES
 from cadless.catalog.tree import _parts_of, closure_of
 from cadless.closure import ClosureRefused, resolve
 from cadless.item_key import canonical_pose, item_key
@@ -120,14 +121,22 @@ def test_an_item_that_cannot_be_one_solid_in_millimetres_is_refused_saying_why(
 
 
 def test_a_last_script_longer_than_an_items_code_may_be_is_refused_unread(tmp_path, monkeypatch):
-    monkeypatch.setattr("cadless.catalog.opaque.MOST_CODE_BYTES", len(PLATE) - 1)
+    monkeypatch.setattr("cadless.catalog.opaque.MOST_SCRIPT_BYTES", len(PLATE) - 1)
     with pytest.raises(ValueError, match="longer than"):
         opaque_item(_schema_1(tmp_path / "plate"))
 
 
 def test_a_last_script_as_long_as_an_items_code_may_be_is_read(tmp_path, monkeypatch):
-    monkeypatch.setattr("cadless.catalog.opaque.MOST_CODE_BYTES", len(PLATE.encode()))
+    monkeypatch.setattr("cadless.catalog.opaque.MOST_SCRIPT_BYTES", len(PLATE.encode()))
     assert opaque_item(_schema_1(tmp_path / "plate")).body.recipe == PLATE
+
+
+def test_a_last_script_past_a_recipes_cap_is_read_up_to_a_kits_script_ceiling(tmp_path):
+    # A kit's opening is one step of up to the script ceiling: where its tree
+    # is not kept, its ladder's node reads that step as its last script.
+    long = PLATE + "note = '" + "a" * MOST_CODE_BYTES + "'\n"
+    assert MOST_CODE_BYTES < len(long) <= MOST_SCRIPT_BYTES
+    assert opaque_item(_schema_1(tmp_path / "plate", last=long)).body.recipe == long
 
 
 def test_a_last_script_that_is_not_utf_8_is_refused(tmp_path):
