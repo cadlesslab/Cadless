@@ -115,8 +115,13 @@ are not recalled, and the operator retires those.
   "once a step is built" arrives this way. The job has the package's code read
   in a process of its own, one package at a time, held to 384 MiB of memory
   and 240 s of processor time and killed 720 s on: code past either is a
-  `refused` job (413) saying it needs more memory, or takes longer, to read
-  than an import is given. A job is readable only by the
+  `refused` job (413) saying it could not be read within the memory an import
+  allows, or takes longer to read than an import is given. One package's code
+  is read at a time: a job whose turn does not come in 720 s is refused as
+  busy (503). A host that cannot limit a process's memory (no `/proc`) reads
+  no code unless `CADLESS_READ_CODE_UNLIMITED=1` is set, which only a machine
+  that receives trusted code should; one with no process limits at all
+  answers imports with 501. A job is readable only by the
   principal that started it; with no principal resolver every caller is the
   same principal, so the id itself, 256 random bits, is what keeps a job to
   whoever was given it. Unknown, dropped and someone else's ids all answer
@@ -211,8 +216,8 @@ From the release that reads a package's code in a confined process:
   treated a `202` as "the package is sound" reads the job instead. Type, size,
   archive, manifest, code-cap, taken-id and no-worker refusals still arrive
   on the `POST`.
-- The API container needs room for the process that reads the code: about
-  840 MiB while it runs, one at a time. The bundled compose file's limit for
+- The API container needs room for the process that reads the code: at most
+  450 MiB while it runs, one at a time. The bundled compose file's limit for
   `api` went from 2048m to 2560m; a deployment with its own limit sets it
   against the arithmetic in that file and in
   [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost),
@@ -221,8 +226,25 @@ From the release that reads a package's code in a confined process:
   loaded is its one step alone, because the load could not find the stored
   script to be the closure's. Node edits answer `script_kept`, the reason a
   version's script was not rewritten, where it was not.
-- At most two node edits run at once, everybody's; a third waits 5 s and is
-  then answered `503` with a `Retry-After`.
+- At most two node edits run at once, everybody's, a chat turn's tree among
+  them; a third waits 5 s and is then answered `503` with a `Retry-After`.
+- One package's or tree's code is read at a time. A reading asked for inside
+  a request (a member's recipe, a node edit's script) waits 10 s for its turn
+  and is then answered `503` with a `Retry-After`; an import's job waits 720 s
+  and is then a `refused` job with that `503`.
+- The first reading that writes a script after the API starts takes about 5 s
+  longer, once: a process loads the modelling library to read its names. A
+  process is kept started for the next reading (about 65 MiB, idle), so a
+  node edit of an assembly costs about 0.1 s over what it did; one that comes
+  within half a second of the reading before it waits that half second.
+- A host that cannot limit a process's memory (no `/proc`, as on macOS) reads
+  no package code and says so, unless `CADLESS_READ_CODE_UNLIMITED=1` is set
+  in the API's environment; a host with no process limits at all (Windows)
+  answers imports with `501`.
+- Known limits: a recipe or script that takes more than 2 s to parse once is
+  refused, which formatted strings reach from about 300 KiB; a version whose
+  script was kept says so in the code panel, and the reason is in the node
+  edit's answer and the chat turn's reply, not stored with the version.
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:
