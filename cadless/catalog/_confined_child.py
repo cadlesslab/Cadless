@@ -84,7 +84,7 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
                 flat = flatten_closure(
                     request["items"], request["root"], request["parts"], seconds=request["seconds"]
                 )
-            _refuse_slow([("the script written", flat.code)], most)
+            _refuse_slow([("the script written", flat.code)], request["parse_script"])
             return {"ok": True, "code": flat.code, "params": flat.params}
         package = ClsPackage(
             entries=request["entries"],
@@ -104,7 +104,7 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
             )
             entries, sizes, root, motion = opening_parts(package)
             script = entries[OPENED_STEP].decode("utf-8")
-            _refuse_slow([("its script", script)], most)
+            _refuse_slow([("its script", script)], request["parse_script"])
             # What a check of the opening as a package asks of its one step
             # beside the gate, which the flatten has run over it: so the
             # parent may take the opening as gated.
@@ -122,7 +122,7 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
         refused = verify_steps(package)
         return {"ok": True, "refused": [[item.path, list(item.reasons)] for item in refused]}
     except _Slow as slow:
-        return {"ok": False, "kind": "slow", "detail": str(slow)}
+        return {"ok": False, "kind": "slow", "detail": str(slow), "most": slow.most}
     except CatalogImportTooLarge as refused:
         return {"ok": False, "kind": "too_large", "detail": str(refused)}
     except CatalogImportError as refused:
@@ -132,7 +132,12 @@ def answer(request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class _Slow(Exception):
-    """Code that takes longer to parse once than a reading allows, named."""
+    """Code that takes longer to parse once than a reading allows, named, with
+    the seconds it was allowed."""
+
+    def __init__(self, name: str, most: float) -> None:
+        super().__init__(name)
+        self.most = most
 
 
 def _decoded(package: ClsPackage, name: str) -> str:
@@ -161,7 +166,7 @@ def _refuse_slow(codes: Iterable[tuple[str, str]], most: float) -> None:
             # stack, too: whether memory ran out is told from the limit.
             continue
         if time.thread_time() - started > most:
-            raise _Slow(name)
+            raise _Slow(name, most)
 
 
 def _text(blob: bytes) -> str:
@@ -233,7 +238,14 @@ def main() -> int:
     request = pickle.loads(sys.stdin.buffer.read())  # noqa: S301 - the parent's own
     if request["task"] == "names":
         # Nothing of a sender's is read: the runtime is loaded and its names
-        # written out, under no limit but the parent's deadline.
+        # written out. Held all the same, to an address space and a processor
+        # time the parent names outright: loading the library is the work.
+        with contextlib.suppress(OSError, AttributeError):
+            os.nice(request["nice"])
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_AS, (request["memory"], request["memory"]))
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_CPU, (request["cpu"], request["cpu"] + _GRACE))
         sys.stdout.write(json.dumps(answer(request)))
         sys.stdout.flush()
         return 0

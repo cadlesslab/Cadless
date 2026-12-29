@@ -104,6 +104,12 @@ make lint           # ruff check + ruff format --check
 make fmt            # ruff format + autofix
 ```
 
+A package's or a tree's code is read in a process held to a memory limit it
+sets from `/proc`. A system without one (macOS) reads no code unless
+`CADLESS_READ_CODE_UNLIMITED=1` is set: the test suite sets it for itself
+there, and a local server needs it in its environment to import packages or
+change the nodes of an assembly.
+
 `make test` is the bar for a pull request: it excludes tests marked
 `bedrock` / `anthropic` / `openai` (live model APIs), so it runs green with no
 credentials. It does execute real build123d/OCCT geometry, so expect a few

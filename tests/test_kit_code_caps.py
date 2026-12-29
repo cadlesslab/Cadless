@@ -9,6 +9,7 @@ marked ``slow``: ``make test`` leaves them out and CI runs them.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import threading
 
@@ -388,6 +389,104 @@ def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_open
     assert answer.status_code == 200, answer.text
     assert answer.json()["root"] == root
     assert answer.json()["opened_tree"] is False
+
+
+def test_an_import_whose_load_had_no_turn_at_reading_is_taken_back_not_kept_untreed(
+    monkeypatch, tmp_path
+):
+    """The item's node is written once: a load that could not have the closure read
+    writes none, and the import is answered as busy with nothing kept, rather
+    than kept for good as its one step alone."""
+    documents, root = _small_kit()
+    rebuild_without_a_worker(monkeypatch)
+    real = loader.flatten
+    busy = [True]
+
+    def at_load(items, key, *, seconds):
+        if busy[0]:
+            raise confined.ReadingBusy("this machine is busy reading other code")
+        return real(items, key, seconds=seconds)
+
+    monkeypatch.setattr(loader, "flatten", at_load)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        refused = send(client, pack_closure(documents, root, meta=META))
+        listed = client.get("/catalog/items", params={"limit": 50}).json()["items"]
+        busy[0] = False
+        again = send(client, pack_closure(documents, root, meta=META))
+
+    assert refused.status_code == 503, refused.text
+    assert "Retry-After" in refused.headers
+    assert "busy reading other code" in refused.json()["detail"]
+    assert listed == []
+    assert again.status_code == 200, again.text
+    assert again.json()["opened_tree"] is True
+
+
+def test_a_start_that_cannot_read_a_closure_writes_no_node_and_asks_again_next_time(
+    monkeypatch, tmp_path
+):
+    """An item already loaded keeps its place: only its node waits for the next start."""
+    from types import SimpleNamespace
+
+    recorded = []
+
+    class Held:
+        async def get_project(self, project_id):
+            return SimpleNamespace(current_version_id=7)
+
+        async def get_version(self, version_id):
+            return SimpleNamespace(id=7, code="result = 1", bbox=None)
+
+        async def catalog_node_of(self, version_id):
+            return None
+
+        async def record_catalog_node(self, *args):
+            recorded.append(args)
+
+    def unread(*args):
+        raise confined.ReadingBusy("this machine is busy reading other code")
+
+    monkeypatch.setattr(loader, "_node_of", unread)
+    manifest = SimpleNamespace(id="kit")
+
+    asyncio.run(loader._hold_catalog_node(Held(), 1, tmp_path, manifest))
+    with pytest.raises(confined.ReadingBusy):
+        asyncio.run(loader._hold_catalog_node(Held(), 1, tmp_path, manifest, loading=True))
+
+    assert recorded == []
+
+
+def test_an_app_that_stops_does_not_wait_for_an_import_waiting_to_read(monkeypatch, tmp_path):
+    """A job waits twelve minutes for its turn at reading, in a thread nothing
+    cancels: a stopping app tells it so, and it settles refused, nothing kept."""
+    import time
+
+    documents, root = _small_kit()
+    rebuild_without_a_worker(monkeypatch)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    waiting = confined._ONE_AT_A_TIME._waiting[confined.JOB]
+
+    with confined._ONE_AT_A_TIME:
+        with TestClient(create_app(store=store)) as client:
+            started = client.post(
+                "/packages/import",
+                content=pack_closure(documents, root, meta=META),
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert started.status_code == 202, started.text
+            deadline = time.monotonic() + 30
+            while not waiting:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            began = time.monotonic()
+        stopped_in = time.monotonic() - began
+
+    assert stopped_in < 30
+    assert not waiting
+    confined.reopen()
+    assert asyncio.run(store.catalog_item_ids()) == {}
 
 
 # --- an import reads a kit's code in its job, not in its request ----------------------------

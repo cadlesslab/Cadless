@@ -829,7 +829,7 @@ async def _write_in(
     try:
         await _clear_replaced(store, ledger, placed.replaced)
         project_id = await load_house(store, ledger, imported.item_dir)
-    except BaseException:
+    except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to
         # take back. Left in place with no row, nothing lists the item, no
         # removal reaches it and no import may take its id again. A discard
@@ -841,6 +841,17 @@ async def _write_in(
         except Exception:
             logger.exception("could not take back the received files of %s", imported.item_dir.name)
         await _restore(store, ledger, placed.aside)
+        # A load that could not have the item's closure read, to find its
+        # tree: busy, closing, or this machine's failure. Taken back whole
+        # rather than kept without its tree, and answered as a reading is.
+        if isinstance(stopped, ReadingBusy):
+            raise HTTPException(
+                status_code=503, detail=str(stopped), headers=_retry_after()
+            ) from stopped
+        if isinstance(stopped, ReadingUnsupported):
+            raise HTTPException(status_code=501, detail=str(stopped)) from stopped
+        if isinstance(stopped, CatalogImportUnavailable):
+            raise HTTPException(status_code=500, detail=str(stopped)) from stopped
         raise
     for moved, _ in placed.aside:
         await asyncio.to_thread(discard_set_aside, moved)

@@ -65,6 +65,20 @@ from cadless.store import ScriptVersion
 logger = logging.getLogger(__name__)
 
 
+#: What a change is told where the machine had no turn free to write its script.
+_BUSY_READING = (
+    "This machine is busy reading other code, so the change was not made: nothing was "
+    "written. Ask again shortly."
+)
+
+#: The same where the script could not be written for a reason that is this
+#: machine's, not the tree's.
+_NOT_WRITTEN = (
+    "The change's script could not be written on this machine, so the change was not made: "
+    "nothing was written."
+)
+
+
 class NodeBusy(Exception):
     """The machine is making or reading as much as it will at once; nothing was done."""
 
@@ -302,14 +316,21 @@ async def write_tree(
         else:
             # Off the loop: the script is gated leaf by leaf and whole, which a
             # tree of many leaves takes seconds over.
-            code, parameters, from_tree = await asyncio.to_thread(
-                _script_of,
-                parent,
-                made,
-                was,
-                scale=scale if parent is not None else 1.0,
-                kept=kept,
-            )
+            try:
+                code, parameters, from_tree = await asyncio.to_thread(
+                    _script_of,
+                    parent,
+                    made,
+                    was,
+                    scale=scale if parent is not None else 1.0,
+                    kept=kept,
+                )
+            except ReadingBusy as busy:
+                # No turn at reading the tree's recipes: nothing is written,
+                # least of all a version marked as one no script can hold.
+                raise NodeBusy(_BUSY_READING) from busy
+            except CatalogImportUnavailable as unread:
+                raise BuildFailed(_NOT_WRITTEN, unavailable=True) from unread
         # Filed in millimetres, as every other writer of a version files its size:
         # a build measures in the script's units.
         filed_scale = scale if parent is not None else 1.0
@@ -433,6 +454,12 @@ def _script_of(
     refused by the gate -- keeps the version's script (none, without a version), which then
     does not hold the change, and is marked so it is changed only by node edits.
     Why a tree of members was not written is added to ``kept``, where given.
+
+    Only what the tree is keeps the script. Raises
+    :class:`~cadless.catalog.confined.ReadingBusy` where the script's writing
+    had no turn, and :class:`~cadless.catalog.importer.CatalogImportUnavailable`
+    where it failed: the tree may well be one a script holds, and marking its
+    version otherwise would refuse it every later re-run and edit of its script.
 
     The members' script is written in a confined process
     (:func:`cadless.catalog.confined.flatten_closure`): it reads every recipe of

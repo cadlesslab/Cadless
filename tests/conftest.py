@@ -28,7 +28,9 @@ values.
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -42,6 +44,13 @@ __all__ = ["depot_origin"]
 
 pytest.register_assert_rewrite("tests.chat_api_helpers")
 
+# A system with no ``/proc`` cannot limit the memory of the process that reads
+# code, and reads none unless told it may: the tests read their own fixtures,
+# so there they say so. Linux, where the suite is the bar for a change, has
+# one and runs with the limits.
+if not os.path.exists("/proc/self/statm"):
+    os.environ.setdefault("CADLESS_READ_CODE_UNLIMITED", "1")
+
 
 @pytest.fixture(autouse=True)
 def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
@@ -53,6 +62,18 @@ def _a_data_dir_of_its_own(monkeypatch, tmp_path_factory):
     uses too, a test would remove that run's solids.
     """
     monkeypatch.setattr(settings, "data_dir", tmp_path_factory.mktemp("data"))
+
+
+@pytest.fixture(autouse=True)
+def _readings_open():
+    """Read code again where an app a test before this one served has closed.
+
+    An app that stops closes the reading of code for its process, which then
+    ends; a test process goes on to the next test.
+    """
+    confined = sys.modules.get("cadless.catalog.confined")
+    if confined is not None:
+        confined.reopen()
 
 
 @pytest.fixture

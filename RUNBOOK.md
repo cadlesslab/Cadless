@@ -230,8 +230,11 @@ From the release that reads a package's code in a confined process:
   them; a third waits 5 s and is then answered `503` with a `Retry-After`.
 - One package's or tree's code is read at a time. A reading asked for inside
   a request (a member's recipe, a node edit's script) waits 10 s for its turn
-  and is then answered `503` with a `Retry-After`; an import's job waits 720 s
-  and is then a `refused` job with that `503`.
+  and is then answered `503` with a `Retry-After`, with nothing written; an
+  import's job waits 720 s and is then a `refused` job with that `503`. A
+  request's reading goes ahead of waiting jobs'. An API that stops does not
+  wait for readings: an import that was reading or waiting to settles
+  `refused` (503) with nothing kept, and is sent again once the API is back.
 - The first reading that writes a script after the API starts takes about 5 s
   longer, once: a process loads the modelling library to read its names. A
   process is kept started for the next reading (about 65 MiB, idle), so a
@@ -241,8 +244,11 @@ From the release that reads a package's code in a confined process:
   no package code and says so, unless `CADLESS_READ_CODE_UNLIMITED=1` is set
   in the API's environment; a host with no process limits at all (Windows)
   answers imports with `501`.
-- Known limits: a recipe or script that takes more than 2 s to parse once is
-  refused, which formatted strings reach from about 300 KiB; a version whose
+- Known limits: a recipe that takes more than 2 s to parse once is refused,
+  which one made of formatted strings alone reaches from about 300 KiB, and so
+  is a kit whose whole script takes more than 5 s; an accepted kit's script
+  can hold the API's process for up to that long each time it is parsed; a
+  version whose
   script was kept says so in the code panel, and the reason is in the node
   edit's answer and the chat turn's reply, not stored with the version.
 

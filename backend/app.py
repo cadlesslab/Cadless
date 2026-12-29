@@ -449,6 +449,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         app.state.solid_tasks.collect_every(
             settings.solid_store_grace_secs, settings.solid_store_unheld_max_bytes
         )
+        # Here, as the catalog's loader is: reading code is no part of
+        # building an app. A process that served before closed its readings
+        # as it stopped.
+        from cadless.catalog import confined  # noqa: PLC0415
+
+        confined.reopen()
         await _autoload_catalog(store)
         yield
         # First: a slicer is reached by nothing else once the server is going,
@@ -463,6 +469,11 @@ def create_app(store: Store | None = None) -> FastAPI:
         import_jobs = getattr(app.state, "import_jobs", None)
         if import_jobs is not None:
             import_jobs.begin_closing()
+        # With it: a reading of a package's or a tree's code waits up to twelve
+        # minutes for its turn and runs for as long, in a thread nothing here
+        # can cancel. Each is told the machine is closing, the one running is
+        # killed, and its caller answers busy with nothing written.
+        confined.close()
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:
             await import_jobs.close()

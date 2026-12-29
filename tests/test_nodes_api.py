@@ -1768,6 +1768,107 @@ def test_a_chat_turn_s_tree_takes_one_of_the_places_a_change_by_route_takes(monk
     }
 
 
+def _versions(store) -> int:
+    return _rows(store, "script_versions")
+
+
+_CHANGES = {
+    "a move": lambda client, vid: client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+    ),
+    "a member added": lambda client, vid: client.post(
+        f"/versions/{vid}/nodes/members",
+        json={"name": "spare", "copy_of": "axle/hub", "at": [0, 0, 5, 0, 0, 0, 1]},
+        headers=A,
+    ),
+    "a member removed": lambda client, vid: client.delete(f"/versions/{vid}/nodes/body", headers=A),
+}
+
+
+@measures
+@pytest.mark.parametrize("change", sorted(_CHANGES))
+def test_a_change_made_while_the_machine_is_busy_reading_is_not_written(
+    hosted, monkeypatch, change
+):
+    """Its script could not be written for want of a turn, which says nothing of
+    the tree: a version written all the same would be marked as one no script
+    holds, and refuse every re-run and parameter edit after. It is answered as
+    busy, to be asked again, and the version stays as it was."""
+    from cadless.catalog import confined
+
+    client, store, (pid, vid) = hosted
+    versions = _versions(store)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.05)
+
+    with confined._ONE_AT_A_TIME:
+        answer = _CHANGES[change](client, vid)
+
+    assert answer.status_code == 503, answer.text
+    assert answer.headers["Retry-After"] == "5"
+    assert "busy reading other code" in answer.json()["detail"]
+    assert "nothing was written" in answer.json()["detail"]
+    assert _versions(store) == versions
+    assert asyncio.run(store.get_project(pid)).current_version_id == vid
+    # And with the turn free the same change is written, its script with it.
+    done = _CHANGES[change](client, vid)
+    assert done.status_code == 200, done.text
+    assert done.json()["version"]["from_tree"] is False
+    assert done.json()["script_kept"] is None
+
+
+@measures
+def test_a_change_whose_script_s_reading_fails_is_not_written(hosted, monkeypatch):
+    """The process that reads the runtime's names failed: this machine's doing, and
+    not a tree no script can hold."""
+    from cadless.catalog import confined
+
+    client, store, (pid, vid) = hosted
+    versions = _versions(store)
+    asked = []
+
+    def failing(request, wall, wait):
+        asked.append(request["task"])
+        raise confined._unreadable("the names child ended with 1")
+
+    monkeypatch.setattr(confined, "_names", None)
+    monkeypatch.setattr(confined, "_names_failed", None)
+    monkeypatch.setattr(confined, "_run", failing)
+
+    answer = _CHANGES["a move"](client, vid)
+
+    assert asked == ["names"]
+    assert answer.status_code == 503, answer.text
+    assert "could not be written on this machine" in answer.json()["detail"]
+    assert "nothing was written" in answer.json()["detail"]
+    assert _versions(store) == versions
+    assert asyncio.run(store.get_project(pid)).current_version_id == vid
+
+
+@measures
+def test_a_chat_turn_s_tree_is_not_written_while_the_machine_is_busy_reading(hosted, monkeypatch):
+    from backend.routers import chat
+    from cadless.catalog import confined
+    from cadless.node_tree import without_member
+
+    _client, store, (pid, vid) = hosted
+    scoped = ScopedStore(store, Principal("user-a"))
+    _version, tree = asyncio.run(node_edits.read_tree(scoped, vid))
+    versions = _versions(store)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.05)
+    nodes = chat._TurnNodes(
+        lambda work, **kwargs: asyncio.run(work), scoped, pid, "a cart", built_as_assembly=False
+    )
+
+    with confined._ONE_AT_A_TIME:
+        answer, written = nodes.write(without_member(tree, "body"), None)
+
+    assert written is None
+    assert answer["ok"] is False
+    assert "busy reading other code" in answer["error"] and "nothing was written" in answer["error"]
+    assert _versions(store) == versions
+    assert asyncio.run(store.get_project(pid)).current_version_id == vid
+
+
 def test_a_chat_turn_is_told_why_its_tree_s_script_was_kept(monkeypatch):
     """The turn is what tells its user: a tree written with a script that does not
     hold it says why to the model that asked for it."""

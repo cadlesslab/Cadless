@@ -541,7 +541,8 @@ parses nothing that child has not passed.
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
 | Processor time the child may use for one package, once started (`confined.MOST_READ_CPU_SECONDS`; twice a script's clock for a node edit or a load) | unbounded | 240 s |
 | When the child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`; three times a script's clock and 30 s for a node edit or a load) | never | 720 s |
-| One parse of one recipe, step or script (`confined.MOST_PARSE_SECONDS`) | unbounded | 2 s |
+| One parse of one recipe or step (`confined.MOST_PARSE_SECONDS`) | unbounded | 2 s |
+| One parse of the script a kit is written as (`confined.MOST_SCRIPT_PARSE_SECONDS`) | unbounded | 5 s, and 7.5 s where a load writes it again |
 | A reading's wait for its turn: in a request, and in a job (`confined.MOST_WAIT_IN_A_REQUEST`, `MOST_WAIT_IN_A_JOB`) | none | 10 s, 720 s |
 | Keyword arguments in one call, in a script past 256 KiB (`validation.MOST_KEYWORDS`) | unbounded | 255 |
 
@@ -589,10 +590,17 @@ What the limits come to for one import, whatever its code:
 - **The API process** parses a kit's code only after the child has, to key,
   store and load it, one recipe or one script at a time. Each of those parses
   holds no more than the child was allowed, and holds the process for about as
-  long as one parse of it takes, at most 2 s of processor time, since code
-  slower to parse once is refused by the child: 2.2 s was the longest a
-  sleeping thread waited while a recipe of formatted strings just inside that
-  bound was imported, and the kits of the two shapes parse in 0.4 s. What it
+  long as one parse of it takes, since code slower to parse once is refused
+  by the child: at most 2 s of processor time for a recipe, where 2.2 s was
+  the longest a sleeping thread waited while a recipe of formatted strings
+  just inside that bound was imported, and at most 5 s for the kit's whole
+  script, which the API parses about eight times to key its rebuild and read
+  its params. The script's bound is its ceiling's share of a recipe's: a kit
+  of ordinary code with a formatted string every five lines, its script
+  1.11 MiB, parses in 2.3 s and imports, where one bound of 2 s for both
+  refused it; the kits of the two shapes parse in 0.4 s. A load writes the
+  script again to find the item's tree, with half as much again, so a busier
+  machine does not refuse there what the import took. What it
   spends in all grows with the code, in a worker thread: the table's 58 s for
   ordinary code near the ceilings, 70 s for that one recipe, and 200 s for a
   kit of four 300 KiB recipes of deeply nested operators (which the child read
@@ -605,10 +613,16 @@ What the limits come to for one import, whatever its code:
   second for its readers to load: a change to one node of a three-part
   assembly has its script written in 0.14 s, 0.03 s of it the writing. A reading
   asked for inside a request (a member's recipe, a node edit's script) waits
-  10 s for its turn and is then answered as busy (503, `Retry-After`); a job's
-  waits 720 s and is then a busy job. An import reads before it asks for the
-  import gate, so a removal or another import's write does not wait behind
-  code being read.
+  10 s for its turn and is then answered as busy (503, `Retry-After`) with
+  nothing written; a job's waits 720 s and is then a busy job. A request's
+  reading goes before any job's that is waiting, so it waits for the one
+  reading that is running and no more; after four requests in a row
+  (`confined.MOST_REQUESTS_AHEAD`) the oldest waiting job goes, so a job
+  waits for at most four requests' readings for each of its own. An import
+  reads before it asks for the import gate, so a removal or another import's
+  write does not wait behind code being read. An API that stops tells every
+  waiting reading so at once and kills the one running: each is answered as
+  busy, and nothing a reading does is written but its answer.
 - **A system that cannot limit a process.** The child sets its memory limit
   from what the system says it holds (`/proc`). Where there is none, it reads
   no code and the import says so, unless the operator sets
