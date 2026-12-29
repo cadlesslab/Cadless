@@ -898,3 +898,135 @@ def test_a_derived_file_waiting_past_its_turn_is_refused_busy(store, monkeypatch
     busy = asyncio.run(go())
 
     assert busy.status_code == 503 and busy.headers["Retry-After"]
+
+
+# --- a version kept in its solids alone lists its parts ----------------------------------
+
+_HOME = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _kept_parts(count: int, solids: int) -> list[dict]:
+    return [
+        {
+            "index": n,
+            "name": f"piece {n % solids}",
+            "path": ["kit"],
+            "color": [0.5, 0.25, 0.125, 1.0] if n == 0 else None,
+            "solid": n % solids,
+            "location": [*_HOME[:3], float(n), *_HOME[4:]],
+        }
+        for n in range(count)
+    ]
+
+
+def _seed_kept_in_solids_alone(store, parts, *, files=True, **version):
+    """A version recorded as its solids and its whole files, with no file of any part."""
+    solids = sorted({part["solid"] for part in parts})
+
+    async def go():
+        p = await store.create_project("P")
+        v = await store.add_version(p.id, "x", "result=1", ok=True, parts=parts, **version)
+        d = Path(store.version_artifact_dir(v.id))
+        for n in solids if files else ():
+            (d / f"solid_{n}.glb").write_bytes(b"glTF-solid")
+            (d / f"solid_{n}.step").write_text("ISO-10303-21; solid")
+            await store.add_artifact(v.id, "solid_glb", str(d / f"solid_{n}.glb"))
+            await store.add_artifact(v.id, "solid_step", str(d / f"solid_{n}.step"))
+        if files:
+            (d / "assembly.glb").write_bytes(b"glTF-whole")
+            await store.add_artifact(v.id, "assembly_glb", str(d / "assembly.glb"))
+        return p.id, v.id
+
+    return asyncio.run(go())
+
+
+def test_a_version_kept_in_its_solids_alone_lists_its_parts_apart_from_its_part_files(
+    client, store
+):
+    """It keeps no file of any part, so ``parts``, which lists the files a part
+    route serves, stays empty: a client fetching a file for each entry would
+    be answered 404 for every one. Its parts are told beside it."""
+    parts = _kept_parts(3, solids=2)
+    _pid, vid = _seed_kept_in_solids_alone(store, parts)
+
+    sent = client.get(f"/versions/{vid}").json()
+
+    assert sent["parts"] == []
+    assert sent["parts_held"] == 3
+    assert sent["kept_parts"] == parts
+    for part in sent["kept_parts"]:
+        assert client.get(f"/versions/{vid}/artifacts/glb/{part['index']}").status_code == 404
+        assert client.get(f"/versions/{vid}/solids/{part['solid']}/file/step").status_code == 200
+
+
+def test_a_version_that_is_not_kept_in_its_solids_alone_is_sent_as_it_always_was(client, store):
+    one = _seed_with_artifacts(store)
+    several = _seed_with_whole_assembly(
+        store, parts=[{"index": n, "name": f"p{n}", "path": [], "color": None} for n in range(2)]
+    )
+    both, listed = _seed_kept_in_solids(store)
+
+    assert "kept_parts" not in client.get(f"/versions/{one}").json()
+    assert "kept_parts" not in client.get(f"/versions/{several}").json()
+    # Its part files number its parts, so ``parts`` names them, placements and all.
+    sent = client.get(f"/versions/{both}").json()
+    assert sent["parts"] == listed and "kept_parts" not in sent
+
+
+def test_a_version_whose_solids_are_not_all_kept_lists_no_kept_parts(client, store):
+    """No files, no parts: a part placing a solid no file holds could not be drawn."""
+    _pid, none = _seed_kept_in_solids_alone(store, _kept_parts(3, solids=2), files=False)
+    _pid, short = _seed_kept_in_solids_alone(store, _kept_parts(3, solids=2))
+    asyncio.run(_forget_artifact(store, short, "solid_glb", 1))
+
+    for vid in (none, short):
+        sent = client.get(f"/versions/{vid}").json()
+        assert sent["parts"] == [] and "kept_parts" not in sent
+
+
+async def _forget_artifact(store, version_id, kind, part):
+    with sqlite3.connect(store.db_path) as db:
+        db.execute(
+            "DELETE FROM artifacts WHERE version_id = ? AND kind = ? AND part = ?",
+            (version_id, kind, part),
+        )
+
+
+def test_an_unverified_version_kept_in_its_solids_lists_no_kept_parts(client, store):
+    """Its solids are a package's own and are not served, and where its parts are
+    placed is the package's claim as its size is."""
+    _pid, vid = _seed_kept_in_solids_alone(store, _kept_parts(3, solids=2), unverified_copy=True)
+
+    sent = client.get(f"/versions/{vid}").json()
+
+    assert sent["unverified"] is True and "kept_parts" not in sent
+
+
+def test_a_kit_of_517_parts_is_listed_by_its_version_and_not_by_its_project_s_list(client, store):
+    """A project's list sends every version, and a kit's every edit is a version of
+    517 parts: listed there, the parts would be sent once for each of them."""
+    parts = _kept_parts(517, solids=270)
+    pid, vid = _seed_kept_in_solids_alone(store, parts)
+
+    one = client.get(f"/versions/{vid}")
+    listed = client.get(f"/projects/{pid}/versions")
+
+    assert one.json()["kept_parts"] == parts
+    [entry] = listed.json()
+    assert "kept_parts" not in entry
+    assert (entry["parts"], entry["parts_held"]) == ([], 517)
+    # What the list is spared: the parts are most of the version's own answer.
+    assert len(one.content) - len(listed.content) > len(one.content) / 2
+
+
+def test_a_race_s_candidates_are_listed_without_their_kept_parts(client, store):
+    """A list of versions as a project's is: each candidate's parts are its own
+    route's to send."""
+    parts = _kept_parts(3, solids=2)
+    _pid, winner = _seed_kept_in_solids_alone(store, parts)
+    _pid, loser = _seed_kept_in_solids_alone(store, parts, candidate_of_version_id=winner)
+
+    [entry] = client.get(f"/versions/{winner}/candidates").json()
+
+    assert entry["id"] == loser and "kept_parts" not in entry
+    assert client.get(f"/versions/{loser}").json()["kept_parts"] == parts

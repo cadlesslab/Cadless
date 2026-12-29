@@ -1,7 +1,8 @@
 /** What the part list shows for each part of a version. Pure / unit-tested. */
 import * as THREE from "three";
 
-import type { Version } from "../api";
+import { listedParts, type Version } from "../api";
+import { keptInSolids } from "../viewport/placement";
 import { partsOf } from "./exportFormats";
 
 export interface PartRow {
@@ -11,6 +12,11 @@ export interface PartRow {
   name: string;
   /** The swatch colour as CSS, or null where the build gave the part none. */
   color: string | null;
+  /** Of a version kept in solids: the solid the part places, which every part
+   * placing it shares, and what the part is called with no number beside its
+   * name, which is what a row of several parts of one solid reads. */
+  solid?: number;
+  plain?: string;
 }
 
 /** The name a version's build gave part `part`, on one line, or null where it
@@ -20,10 +26,11 @@ export interface PartRow {
  * no name: read as one, a list would call the part by its zero-based number
  * where everything else counts from one. */
 export function givenName(version: Version, part: number): string | null {
-  const name = (version.parts?.find((p) => p.index === part)?.name ?? "")
-    .split(/\s+/)
-    .filter(Boolean)
-    .join(" ");
+  return nameOf(listedParts(version).find((p) => p.index === part)?.name, part);
+}
+
+function nameOf(given: string | undefined, part: number): string | null {
+  const name = (given ?? "").split(/\s+/).filter(Boolean).join(" ");
   return name && name !== `part${part}` ? name : null;
 }
 
@@ -35,7 +42,13 @@ export function givenName(version: Version, part: number): string | null {
  * name, so two parts that share a name, or a name and a number, are told
  * apart. */
 export function partLabels(version: Version, ordinals: readonly number[]): string[] {
-  const given = ordinals.map((part) => givenName(version, part));
+  return labelsOf(
+    ordinals.map((part) => givenName(version, part)),
+    ordinals,
+  );
+}
+
+function labelsOf(given: (string | null)[], ordinals: readonly number[]): string[] {
   const plain = ordinals.map((part, i) => given[i] ?? `part ${part + 1}`);
   const seen = new Map<string, number>();
   for (const label of plain) seen.set(label, (seen.get(label) ?? 0) + 1);
@@ -45,15 +58,48 @@ export function partLabels(version: Version, ordinals: readonly number[]): strin
 }
 
 /** One row per part of a version drawn in parts, in part order; none for a
- * version with one part. */
+ * version with one part.
+ *
+ * The parts are those it holds a GLB for, or, where it is kept in solids and
+ * so holds none, those it says place a solid. */
 export function partRows(version: Version): PartRow[] {
-  const ordinals = partsOf(version, "glb").map((a) => a.part);
+  const kept = keptInSolids(version);
+  const ordinals = kept ? kept.map((p) => p.index) : partsOf(version, "glb").map((a) => a.part);
   if (ordinals.length < 2) return [];
-  const labels = partLabels(version, ordinals);
+  // Read once: looked for part by part, a kit's hundreds would each be sought
+  // among the hundreds.
+  const listed = new Map(listedParts(version).map((p) => [p.index, p]));
+  const given = ordinals.map((part) => nameOf(listed.get(part)?.name, part));
+  const labels = labelsOf(given, ordinals);
   return ordinals.map((part, i) => {
-    const color = version.parts?.find((p) => p.index === part)?.color ?? null;
-    return { part, name: labels[i], color: color ? swatch(color) : null };
+    const color = listed.get(part)?.color ?? null;
+    const row: PartRow = { part, name: labels[i], color: color ? swatch(color) : null };
+    const solid = kept ? listed.get(part)?.solid : undefined;
+    return solid === undefined ? row : { ...row, solid, plain: given[i] ?? `part ${part + 1}` };
   });
+}
+
+/** The rows as a list shows them where nothing groups them: a version kept in
+ * solids has every part placing one solid folded into one row, in the order the
+ * solids are first placed, so a kit placing a screw two hundred times lists the
+ * screw once with its count. Any other version's rows stand as they are. */
+export function rowGroups(rows: PartRow[]): { name: string; parts: number[] }[] {
+  const groups: { name: string; plain: string; parts: number[] }[] = [];
+  const bySolid = new Map<number, (typeof groups)[number]>();
+  for (const row of rows) {
+    const same = row.solid === undefined ? undefined : bySolid.get(row.solid);
+    if (same) {
+      // Several parts of one solid are one thing, counted: the number that told
+      // the first from its namesakes would name one of them.
+      if (same.parts.length === 1) same.name = same.plain;
+      same.parts.push(row.part);
+      continue;
+    }
+    const group = { name: row.name, plain: row.plain ?? row.name, parts: [row.part] };
+    if (row.solid !== undefined) bySolid.set(row.solid, group);
+    groups.push(group);
+  }
+  return groups.map(({ name, parts }) => ({ name, parts }));
 }
 
 /** The colour the build gave a part, as the viewport draws a coloured part, or

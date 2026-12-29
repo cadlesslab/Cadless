@@ -93,7 +93,7 @@ export function useApp() {
     reparametrize: guard((versionId: number, params: Record<string, import("./api").ParamValue>) =>
       actions.reparametrize(store, versionId, params),
     ),
-    showVersion: (id: number) => actions.showVersion(store, id),
+    showVersion: guard((id: number) => actions.showVersion(store, id)),
     recallPrompt: (text: string) => store.set({ recalledPrompt: text }),
     clearRecalled: () => store.set({ recalledPrompt: null }),
     generate: (prompt: string) => actions.generate(store, prompt),

@@ -223,3 +223,68 @@ describe("PartList drawn from a file that groups its parts", () => {
     expect(screen.getAllByRole("checkbox")).toHaveLength(3);
   });
 });
+
+/** A kit kept in solids alone: `count` parts placing `solids` solids in turn,
+ * no part file, its parts sent beside its empty list of them. */
+function kit(count: number, solids: number): Version {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  return {
+    id: 5,
+    parts: [],
+    parts_held: count,
+    artifacts: Array.from({ length: solids }, (_, part) => ({ kind: "solid_glb", bytes: 1, part })),
+    kept_parts: Array.from({ length: count }, (_, index) => ({
+      index, name: `piece ${index % solids}`, path: [], color: null, solid: index % solids, location: at,
+    })),
+  } as unknown as Version;
+}
+
+describe("PartList, of a version kept in solids alone", () => {
+  it("lists its parts, those placing one solid as one row with their count", () => {
+    render(<PartList version={kit(5, 2)} />);
+
+    expect(screen.getByText("Parts · 5")).toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox").map((c) => c.closest("label")!.textContent)).toEqual([
+      "piece 0 × 3",
+      "piece 1 × 2",
+    ]);
+  });
+
+  it("hides and picks out every part a row stands for", () => {
+    render(<PartList version={kit(5, 2)} />);
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "piece 1 × 2" }));
+
+    expect(viewportStore.get().hiddenParts).toEqual([1, 3]);
+  });
+
+  it("holds only the rows in view of a kit of 517 parts, and the rest as it is scrolled", () => {
+    render(<PartList version={kit(517, 270)} />);
+    const list = screen.getByRole("region", { name: "Parts" }).querySelector("ul")!;
+
+    expect(screen.getByText("Parts · 517")).toBeInTheDocument();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(60);
+    expect(screen.queryByRole("checkbox", { name: "piece 200" })).not.toBeInTheDocument();
+
+    Object.defineProperty(list, "scrollTop", { value: 200 * 26, configurable: true });
+    fireEvent.scroll(list);
+
+    expect(screen.getAllByRole("checkbox")).toHaveLength(60);
+    expect(screen.getByRole("checkbox", { name: "piece 200 × 2" })).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "piece 0 × 2" })).not.toBeInTheDocument();
+  });
+
+  it("brings the row of a part picked in the viewport into the rows it holds", () => {
+    render(<PartList version={kit(517, 270)} />);
+
+    act(() => viewportStore.selectPart(240));
+
+    expect(screen.getByRole("checkbox", { name: "piece 240 × 2" }).closest("label")).toHaveClass("selected");
+  });
+
+  it("lists nothing in parts until the parts have been sent", () => {
+    const { container } = render(<PartList version={{ ...kit(5, 2), kept_parts: undefined }} />);
+
+    expect(container).toBeEmptyDOMElement();
+  });
+});

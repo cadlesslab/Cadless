@@ -5,7 +5,7 @@
  * of a turn and a move, in millimetres with Z up, as the build placed it. Its
  * GLB is in glTF's frame instead — metres, Y up — turned on its root, so the
  * placement is turned into that frame before it is put on the drawn copy. */
-import type { PartRef, Version } from "../api";
+import { listedParts, type PartRef, type Version } from "../api";
 
 /** Metres in a millimetre: glTF is in metres and a build in millimetres. */
 const METRES_PER_MM = 0.001;
@@ -46,9 +46,9 @@ export function placementInGltf(location: readonly number[]): number[] {
  * preview is never read this way: its route serves only what a viewer of a
  * package draws, and a package's kept solids are not among them. */
 export function keptInSolids(
-  version: Pick<Version, "parts" | "artifacts" | "unverified">,
+  version: Pick<Version, "parts" | "kept_parts" | "artifacts" | "unverified">,
 ): (PartRef & { solid: number; location: number[] })[] | null {
-  const parts = version.parts ?? [];
+  const parts = listedParts(version);
   if (parts.length === 0 || version.unverified) return null;
   const served = new Set(
     version.artifacts.filter((a) => (a.kind as string) === "solid_glb").map((a) => a.part),

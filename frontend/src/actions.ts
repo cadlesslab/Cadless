@@ -29,11 +29,32 @@ export async function loadVersions(
   const project = store.get().projects.find((p) => p.id === projectId);
   const activeId = keep ?? project?.current_version_id ?? versions.at(-1)?.id ?? null;
   store.set({ versions, activeVersionId: activeId });
+  await loadKeptParts(store, activeId);
 }
 
-export function showVersion(store: Store, versionId: number): void {
+/** Show a version. It is shown at once; what is returned settles when its kept
+ * parts, where the list left them out, have arrived too. */
+export function showVersion(store: Store, versionId: number): Promise<void> {
   viewportStore.clearPreview();
   store.set({ activeVersionId: versionId });
+  return loadKeptParts(store, versionId);
+}
+
+/** Read the parts of the version `versionId` where it is kept in solids alone
+ * and the list it came in left them out, and put them on it.
+ *
+ * A project's list sends no version's kept parts — a kit's hundreds would be
+ * sent once for each of its versions — so the one being shown is read by
+ * itself. A server older than the field sends none either way, and the version
+ * is then left as it is and not asked for again. */
+export async function loadKeptParts(store: Store, versionId: number | null): Promise<void> {
+  const listed = store.get().versions.find((v) => v.id === versionId);
+  if (!listed || !api.lacksKeptParts(listed)) return;
+  const read = await api.getVersion(listed.id);
+  const kept = read.kept_parts ?? [];
+  store.set({
+    versions: store.get().versions.map((v) => (v.id === read.id ? { ...v, kept_parts: kept } : v)),
+  });
 }
 
 export async function loadMessages(store: Store, projectId: number): Promise<void> {
@@ -307,7 +328,7 @@ export async function openShared(
   }
   await selectProject(store, projectId);
   if (versionId != null && store.get().versions.some((v) => v.id === versionId)) {
-    showVersion(store, versionId);
+    await showVersion(store, versionId);
   }
 }
 

@@ -10,7 +10,7 @@
  * different objects. Answers that used to agree by construction have to be
  * decided together, so they are decided here, where they can be tested without
  * a Canvas. */
-import { drawnUrl, hasWholeAssembly, type Version } from "../api";
+import { drawnUrl, hasWholeAssembly, listedParts, type Version } from "../api";
 import { partsOf } from "../panels/exportFormats";
 import { keptInSolids, placementInGltf } from "./placement";
 import type { Preview } from "./viewportStore";
@@ -168,7 +168,7 @@ function modelUrls(
   const ordinals = kept
     ? kept.map((p) => p.index)
     : wholeOnly
-      ? (version.parts ?? []).map((p) => p.index)
+      ? listedParts(version).map((p) => p.index)
       : files.map((a) => a.part);
   if (ordinals.length < MIN_DRAWN_PARTS) {
     if (wholeOnly) {
@@ -197,9 +197,8 @@ function modelUrls(
       placements: [],
     };
   }
-  const names = ordinals.map(
-    (part) => version.parts?.find((p) => p.index === part)?.name ?? null,
-  );
+  const named = new Map(listedParts(version).map((p) => [p.index, p.name]));
+  const names = ordinals.map((part) => named.get(part) ?? null);
   if (!wholeRefused && hasWholeAssembly(version, "assembly_glb")) {
     return {
       urls: [drawnUrl(version, "assembly_glb")],

@@ -95,7 +95,11 @@ async def list_versions(project_id: int, store: ScopedStore = Depends(get_store)
     out = []
     for v in await store.list_versions(project_id):
         unverified = item or is_unverified_copy(v)
-        out.append(VersionOut.of(v, await store.list_artifacts(v.id), unverified=unverified))
+        out.append(
+            VersionOut.of(
+                v, await store.list_artifacts(v.id), unverified=unverified, in_a_list=True
+            )
+        )
     return out
 
 
@@ -124,7 +128,12 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
         raise HTTPException(status_code=404, detail="version not found")
     item = await is_preview(store, winner.project_id)
     return [
-        VersionOut.of(v, await store.list_artifacts(v.id), unverified=item or is_unverified_copy(v))
+        VersionOut.of(
+            v,
+            await store.list_artifacts(v.id),
+            unverified=item or is_unverified_copy(v),
+            in_a_list=True,
+        )
         for v in await store.list_candidate_versions(version_id)
     ]
 

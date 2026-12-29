@@ -7,7 +7,7 @@ from pathlib import PurePath
 
 from pydantic import BaseModel, Field, model_serializer
 
-from cadless.artifact_kinds import parts_held
+from cadless.artifact_kinds import parts_held, placements
 from cadless.assembly_tree import unnamed
 from cadless.exporters import EXPORTERS
 from cadless.llm.types import ContentBlock
@@ -230,6 +230,26 @@ def _parts_of(v: ScriptVersion, artifacts: list[Artifact]) -> list[PartOut]:
     return [PartOut(index=i, name=unnamed(i)) for i in numbers]
 
 
+def _kept_parts_of(
+    v: ScriptVersion, artifacts: list[Artifact], listed: list[PartOut]
+) -> list[PartOut] | None:
+    """The parts of a version kept in solids, where ``listed`` is not them already.
+
+    A version kept in solids keeps a file of each distinct solid and none of any
+    part, so the list of its part files is empty, or short. Its parts are then
+    sent here, each with the solid it places and where: ``None`` for a version
+    that is not kept in solids, for one a solid of whose is not served, and for
+    one whose part files number its parts, which ``listed`` then names.
+    """
+    placed = placements(v.parts)
+    if placed is None or [p.index for p in listed] == [p["index"] for p in v.parts or ()]:
+        return None
+    served = {a.part for a in artifacts if a.kind == "solid_glb"}
+    if any(solid not in served for solid, _ in placed):
+        return None
+    return [PartOut(**p) for p in v.parts or ()]
+
+
 class VersionOut(BaseModel):
     id: int
     project_id: int
@@ -250,6 +270,13 @@ class VersionOut(BaseModel):
     built_as_assembly: bool = False
     artifacts: list[ArtifactOut] = []
     parts: list[PartOut] = []
+    # The parts of a version kept in solids, which keeps a file of each distinct
+    # solid and none of any part: ``parts`` lists files, so it cannot list them.
+    # Each says the ``solid`` it places and its ``location``. Left out of a
+    # version that is not kept in solids, of an unverified one, and of every
+    # version in a project's list, where a kit's hundreds of parts would be
+    # sent once for each of its versions: one version's own route sends them.
+    kept_parts: list[PartOut] | None = None
     # How many parts the model is in, counted from its build's names and every
     # part kind's files. ``parts`` lists only the parts some file is kept for,
     # so it cannot count a part its build named that no file holds.
@@ -264,12 +291,26 @@ class VersionOut(BaseModel):
     # parent's, so it is changed only by node edits, never as a whole script.
     from_tree: bool = False
 
+    @model_serializer(mode="wrap")
+    def _kept_parts_only_where_kept(self, handler):
+        sent = handler(self)
+        if self.kept_parts is None:
+            sent.pop("kept_parts", None)
+        return sent
+
     @classmethod
     def of(
-        cls, v: ScriptVersion, artifacts: list[Artifact] | None = None, *, unverified: bool
+        cls,
+        v: ScriptVersion,
+        artifacts: list[Artifact] | None = None,
+        *,
+        unverified: bool,
+        in_a_list: bool = False,
     ) -> VersionOut:
         """The payload of ``v``. ``unverified`` has no default, so no route that
-        sends a version can leave a preview's sizes in by forgetting to ask."""
+        sends a version can leave a preview's sizes in by forgetting to ask.
+        ``in_a_list`` leaves out the parts of a version kept in solids."""
+        parts = _parts_of(v, artifacts or [])
         return cls(
             id=v.id,
             project_id=v.project_id,
@@ -285,7 +326,10 @@ class VersionOut(BaseModel):
             plan_step=v.plan_step,
             built_as_assembly=v.built_as_assembly,
             artifacts=[ArtifactOut.of(a) for a in (artifacts or [])],
-            parts=_parts_of(v, artifacts or []),
+            parts=parts,
+            kept_parts=(
+                None if unverified or in_a_list else _kept_parts_of(v, artifacts or [], parts)
+            ),
             parts_held=parts_held(v.parts, [a.kind for a in artifacts or []]),
             unverified=unverified,
             from_tree=v.from_tree,

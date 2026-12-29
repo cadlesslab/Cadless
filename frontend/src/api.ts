@@ -73,6 +73,12 @@ export interface Version {
   /** The version's parts by name. Optional because a server older than part
    * names sends none. */
   parts?: PartRef[];
+  /** The parts of a version kept in solids, which keeps a file of each distinct
+   * solid and none of any part: `parts` lists part files, so it cannot list
+   * them. Each says the `solid` it places and its `location`. Sent by one
+   * version's own route, never in a project's list, and not for an unverified
+   * preview; absent on any other version, and from a server older than it. */
+  kept_parts?: PartRef[] | null;
   /** How many parts the model is in, counted from its build's names and every
    * format's files: `parts` lists only the parts some file is kept for, so it
    * cannot count a part its build named that no file holds. Optional because a
@@ -96,6 +102,21 @@ export interface GenerateResponse {
   attempt_count: number;
   version: Version;
 }
+
+/** The parts a version names: those it is kept in, where it is kept in solids
+ * alone, and otherwise those it holds part files for. */
+export const listedParts = (version: Pick<Version, "parts" | "kept_parts">): PartRef[] =>
+  version.kept_parts ?? version.parts ?? [];
+
+/** Whether a version is kept in solids alone and its parts have not been sent
+ * yet: a project's list leaves them out, and the version's own route sends
+ * them. A version this is true of is drawn as one piece until they arrive. */
+export const lacksKeptParts = (version: Version): boolean =>
+  !version.unverified &&
+  version.kept_parts == null &&
+  (version.parts ?? []).length === 0 &&
+  (version.parts_held ?? 0) > 0 &&
+  version.artifacts.some((a) => (a.kind as string) === "solid_glb");
 
 export interface RerunResponse {
   ok: boolean;

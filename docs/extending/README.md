@@ -433,6 +433,22 @@ than `request`: it reads a `202`'s job to its end and returns the route's body,
 or throws the `ApiError` the route would have, or `ChangeLost` where it lost
 track of a change that may still be written.
 
+### The parts of a version kept in solids
+
+`parts` in a version's answer lists the parts it holds a file for, and every
+`index` in it is one `GET /versions/{id}/artifacts/{kind}/{index}` serves. A
+version kept in solids alone (an imported kit, and every node edit of one)
+keeps a file of each distinct solid and none of any part, so its `parts` is
+empty while `parts_held` counts them. `GET /versions/{id}` then also answers
+`kept_parts`: each part with its `index`, `name`, `path`, `color`, the `solid`
+it places and its `location`, twelve numbers in millimetres. Fetch a kept part
+by its solid, never by its index: `GET /versions/{id}/artifacts/solid_glb/{solid}`
+draws it, and `GET /versions/{id}/solids/{solid}/file/{step|stl|3mf}` saves it.
+
+`kept_parts` is absent from any other version, from an unverified preview, and
+from every version in `GET /projects/{id}/versions`, where a kit's hundreds of
+parts would be sent once for each of its versions.
+
 ## Saying who is asking
 
 The engine has no accounts and does not want any. What it has is a way to be

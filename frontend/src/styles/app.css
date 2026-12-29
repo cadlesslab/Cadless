@@ -510,6 +510,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 .part-row:hover { background: var(--accent-weak); }
 .part-row.selected { background: var(--accent-weak); box-shadow: inset 2px 0 0 var(--accent); }
 .part-tree ul { padding-left: var(--space-3); }
+/* A long list holds only the rows in view: its box scrolls, and every row is
+   one height (PART_ROW_PX, EXPORT_ROW_PX), since the rows left out are stood
+   in for by room counted in rows. */
+.part-list ul.windowed, .export-parts.windowed { display: block; max-height: 40vh; overflow-y: auto; }
+.part-list ul.windowed > li { height: 26px; box-sizing: border-box; overflow: hidden; }
+.export-parts.windowed > li { height: 32px; box-sizing: border-box; overflow: hidden; }
 .part-group-name { font-weight: 600; }
 .part-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; border: 1px solid var(--border); }
 .part-swatch.none { background: transparent; border-style: dashed; }

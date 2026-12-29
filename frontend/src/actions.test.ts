@@ -158,3 +158,54 @@ describe("a chat turn refused before it streamed", () => {
     });
   });
 });
+
+describe("a version kept in solids alone has its parts read when it is shown", () => {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const kept = [0, 1].map((index) => ({
+    index, name: "wheel", path: [], color: null, solid: 0, location: at,
+  }));
+  /** As a project's list sends it: no part file, so no parts, and none kept. */
+  const listed = (id: number) =>
+    ({
+      id,
+      parts: [],
+      parts_held: 2,
+      artifacts: [{ kind: "solid_glb", bytes: 1, part: 0 }],
+    }) as unknown as api.Version;
+
+  it("reads the version shown and puts its parts on it", async () => {
+    vi.mocked(api.listVersions).mockResolvedValueOnce([listed(7), listed(8)]);
+    const read = vi
+      .spyOn(api, "getVersion")
+      .mockImplementation(async (id) => ({ ...listed(id), kept_parts: kept }));
+    const store = new Store({ ...initialState, projects: [] });
+
+    await actions.loadVersions(store, 3, 8);
+
+    // Only the one shown: every version of a kit read would be the list's
+    // weight over again.
+    expect(read.mock.calls).toEqual([[8]]);
+    expect(store.get().versions.map((v) => v.kept_parts)).toEqual([undefined, kept]);
+
+    await actions.showVersion(store, 7);
+    expect(store.get().versions.map((v) => v.kept_parts)).toEqual([kept, kept]);
+    // And not again once it has them.
+    await actions.showVersion(store, 7);
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockRestore();
+  });
+
+  it("asks once of a server that sends none, and of no version that needs none", async () => {
+    const plain = { id: 9, parts: [], artifacts: [] } as unknown as api.Version;
+    vi.mocked(api.listVersions).mockResolvedValueOnce([listed(7), plain]);
+    const read = vi.spyOn(api, "getVersion").mockImplementation(async (id) => listed(id));
+    const store = new Store({ ...initialState, projects: [] });
+
+    await actions.loadVersions(store, 3, 7);
+    await actions.showVersion(store, 7);
+    await actions.showVersion(store, 9);
+
+    expect(read.mock.calls).toEqual([[7]]);
+    read.mockRestore();
+  });
+});

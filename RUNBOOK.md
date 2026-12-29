@@ -225,6 +225,10 @@ From backend 3.7.2:
   where it was measured and 54 s on a slower host, against the 60 it had. The
   child that writes it may now use 300 s of processor time and is killed at
   480 s by the wall.
+- A version kept in solids alone lists its parts in `kept_parts`, on
+  `GET /versions/{id}` and on a change's answer; `parts` is as it was. A
+  client that draws a kit's parts reads `kept_parts` and fetches each by its
+  `solid`.
 ### A package import answers with a job
 From the release that runs `POST /packages/import` as a job:
 

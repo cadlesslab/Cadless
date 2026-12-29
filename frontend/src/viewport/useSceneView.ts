@@ -8,7 +8,7 @@
  * so a nested version does not load its whole-assembly file only to drop it. */
 import { useEffect, useState } from "react";
 
-import { getScene, hasAssemblyMotion, type Version } from "../api";
+import { getScene, hasAssemblyMotion, listedParts, type Version } from "../api";
 import type { SceneView } from "./InstancedScene";
 import { leafParts, sceneLeaves } from "./scene";
 
@@ -24,7 +24,7 @@ export function viewerDrawing(
 }
 
 export function useSceneView(version: Version | null, previewing: boolean): { view: SceneView | null; pending: boolean } {
-  const asks = version !== null && !previewing && !version.unverified && !hasAssemblyMotion(version) && (version.parts?.length ?? 0) > 1;
+  const asks = version !== null && !previewing && !version.unverified && !hasAssemblyMotion(version) && listedParts(version).length > 1;
   const id = asks ? version.id : null;
   const [answer, setAnswer] = useState<{ id: number; view: SceneView | null } | null>(null);
 
@@ -35,7 +35,7 @@ export function useSceneView(version: Version | null, previewing: boolean): { vi
       .then((doc) => {
         if (!alive) return;
         const leaves = sceneLeaves(doc);
-        const ordinals = leaves ? leafParts(doc, leaves, version!.parts ?? []) : null;
+        const ordinals = leaves ? leafParts(doc, leaves, listedParts(version!)) : null;
         setAnswer({ id, view: leaves && ordinals ? { doc, leaves, ordinals } : null });
       })
       // No scene -- none stored, one too large, one this cannot read, or none
