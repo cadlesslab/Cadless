@@ -180,7 +180,8 @@ def test_a_kits_ceiling_clocks_and_reading_limits_are_the_ones_costed():
     assert flatten_module.MOST_LOAD_SECONDS == 300.0
     assert confined.MOST_READ_MEMORY_BYTES == 384 * KIB * KIB
     assert confined.MOST_READ_CPU_SECONDS == 240
-    assert confined.MOST_READ_WALL_SECONDS == 720.0
+    assert confined.MOST_READ_WALL_SECONDS == 1800.0
+    assert confined.MOST_REQUEST_READ_WALL_SECONDS == 720.0
 
 
 def test_a_script_within_256_kib_is_still_written_with_every_recipe_whole():
@@ -459,7 +460,7 @@ def test_a_start_that_cannot_read_a_closure_writes_no_node_and_asks_again_next_t
 
 
 def test_an_app_that_stops_does_not_wait_for_an_import_waiting_to_read(monkeypatch, tmp_path):
-    """A job waits twelve minutes for its turn at reading, in a thread nothing
+    """A job waits half an hour for its turn at reading, in a thread nothing
     cancels: a stopping app tells it so, and it settles refused, nothing kept."""
     import time
 

@@ -475,10 +475,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         node_jobs = getattr(app.state, "node_jobs", None)
         if node_jobs is not None:
             node_jobs.begin_closing()
-        # With it: a reading of a package's or a tree's code waits up to twelve
-        # minutes for its turn and runs for as long, in a thread nothing here
-        # can cancel. Each is told the machine is closing, the one running is
-        # killed, and its caller answers busy with nothing written.
+        # With it: a job's reading of a package's or a tree's code waits up to
+        # half an hour for its turn and runs for as long, in a thread nothing
+        # here can cancel. Each is told the machine is closing, the ones
+        # running are killed, and their callers answer busy with nothing written.
         confined.close()
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:

@@ -75,11 +75,23 @@ MOST_READ_MEMORY_BYTES = 384 * 1024 * 1024
 #: stops the piece that clock cannot, a gate over code made to be slow to read.
 MOST_READ_CPU_SECONDS = 240
 
-#: The seconds by the wall after which the child is killed, whatever it has
-#: used: a child that is waiting rather than working is not held by the limit
-#: above. Three times that limit, since a busy machine gives one process a
-#: fraction of a processor.
-MOST_READ_WALL_SECONDS = 720.0
+#: How many times its seconds of processor time a script is given by the wall
+#: before the process writing it is killed, and a reading asked for inside a
+#: request: a busy machine gives one process a fraction of a processor.
+WALL_TO_CPU = 3.0
+
+#: The seconds by the wall after which a child reading for a job is killed,
+#: whatever it has used: a child that is waiting rather than working is not
+#: held by the limit above. Seven and a half times that limit, since a small
+#: host gives one process a fraction of a processor: on one processor beside a
+#: process that never rests, one reading of a kit of 291 recipes took 785 s,
+#: which three times the limit killed. No job's reading is given longer.
+MOST_READ_WALL_SECONDS = 1800.0
+
+#: The same for a reading asked for inside a request, which is one recipe's or
+#: one script's: its caller holds a connection open and every other request's
+#: reading waits in its lane, so it is not given a slow host's half hour.
+MOST_REQUEST_READ_WALL_SECONDS = WALL_TO_CPU * MOST_READ_CPU_SECONDS
 
 #: The most seconds of processor time one parse of one recipe, one step or one
 #: script may take in the child. Everything that later keys, stores, loads or
@@ -102,10 +114,6 @@ MOST_SCRIPT_PARSE_SECONDS = MOST_PARSE_SECONDS * MOST_SCRIPT_BYTES / MOST_CODE_B
 #: to find the item's tree: the load must not refuse, on a busier machine,
 #: the script the import just took, since what it loses is the tree for good.
 LOAD_PARSE_MARGIN = 1.5
-
-#: How many times its seconds of processor time a script is given by the wall
-#: before the process writing it is killed.
-WALL_TO_CPU = 3.0
 
 #: The environment variable an operator sets to ``1`` to have code read where
 #: the process reading it cannot limit its own memory (a system with no
@@ -221,7 +229,7 @@ _ONE_AT_A_TIME = _Turns()
 MOST_WAIT_IN_A_REQUEST = 10.0
 
 #: The same for a reading asked for by a job, which nobody is held open for:
-#: as long as the one reading ahead of it can take.
+#: as long as the one reading ahead of it can take, which is a job's too.
 MOST_WAIT_IN_A_JOB = MOST_READ_WALL_SECONDS
 
 #: How far the child lowers its own scheduling priority: a reading is minutes
@@ -319,7 +327,7 @@ def gated(code: str) -> ValidationResult:
     given is refused as the gate refuses, saying so."""
     found = _run(
         {"task": "script", "code": code, "turn": REQUEST, **_limits(MOST_READ_CPU_SECONDS)},
-        MOST_READ_WALL_SECONDS,
+        MOST_REQUEST_READ_WALL_SECONDS,
         MOST_WAIT_IN_A_REQUEST,
     )
     if found.get("ok") is True:
@@ -357,7 +365,7 @@ def flatten(
     root: str,
     *,
     seconds: float | None = None,
-    wait: float = MOST_WAIT_IN_A_JOB,
+    wait: float | None = None,
 ) -> Written:
     """:func:`cadless.catalog.flatten.flatten` of ``items``, written in a confined
     process: a load's writing of a stored closure again, a job's, with
@@ -365,15 +373,20 @@ def flatten(
 
     Raises :class:`~cadless.catalog.flatten.FlattenRefused` as that does, and
     where writing it needed more memory than :data:`MOST_READ_MEMORY_BYTES`, or
-    was not done :data:`WALL_TO_CPU` times ``seconds`` later by the wall, when
-    the process is killed: the items cannot be written as one script here.
+    was not done by the wall when the process is killed, which is
+    :data:`WALL_TO_CPU` times ``seconds`` later and never sooner than
+    :data:`MOST_READ_WALL_SECONDS`, the wall the import that wrote the script
+    was read under: the items cannot be written as one script here.
     Raises :class:`ReadingBusy` where its turn did not come within ``wait``
-    seconds, and :class:`CatalogImportUnavailable` where the reading itself
-    failed: neither says anything of the items."""
+    seconds, :data:`MOST_WAIT_IN_A_JOB` unless given, and
+    :class:`CatalogImportUnavailable` where the reading itself failed: neither
+    says anything of the items."""
+    seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
     return _written(
         {"kind": "items", "items": dict(items), "root": root},
         seconds,
-        wait,
+        max(WALL_TO_CPU * seconds + _STARTING_SECONDS, MOST_READ_WALL_SECONDS),
+        MOST_WAIT_IN_A_JOB if wait is None else wait,
         JOB,
         LOAD_PARSE_MARGIN * MOST_SCRIPT_PARSE_SECONDS,
     )
@@ -385,28 +398,31 @@ def flatten_closure(
     parts: Mapping[str, Any] | None = None,
     *,
     seconds: float | None = None,
-    wait: float = MOST_WAIT_IN_A_REQUEST,
+    wait: float | None = None,
 ) -> Written:
     """:func:`cadless.catalog.flatten.flatten_closure`, as :func:`flatten` is that
-    module's: asked for inside a request, so its wait is a request's unless
-    given and its turn is a request's, which waits for no job's reading."""
+    module's: asked for inside a request, so its wait is
+    :data:`MOST_WAIT_IN_A_REQUEST` unless given, its turn is a request's, which
+    waits for no job's reading, and it is killed :data:`WALL_TO_CPU` times
+    ``seconds`` later by the wall."""
+    seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
     return _written(
         {"kind": "closure", "items": dict(items), "root": root, "parts": dict(parts or {})},
         seconds,
-        wait,
+        WALL_TO_CPU * seconds + _STARTING_SECONDS,
+        MOST_WAIT_IN_A_REQUEST if wait is None else wait,
         REQUEST,
         MOST_SCRIPT_PARSE_SECONDS,
     )
 
 
 def _written(
-    asked: Mapping[str, Any], seconds: float | None, wait: float, turn: str, parse: float
+    asked: Mapping[str, Any], seconds: float, wall: float, wait: float, turn: str, parse: float
 ) -> Written:
     """The script the child wrote for ``asked``. A refusal is raised as
     :class:`FlattenRefused` only where it is one of what was asked: that the
     reading had no turn, or failed, is raised as what it is, so no caller takes
     a busy machine for a tree no script can hold."""
-    seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
     found = _run(
         {
             "task": "flatten",
@@ -417,7 +433,7 @@ def _written(
             **_limits(FLATTEN_CPU_TO_CLOCK * seconds),
             "parse_script": parse,
         },
-        WALL_TO_CPU * seconds + _STARTING_SECONDS,
+        wall,
         wait,
     )
     if found.get("ok") is True:
@@ -485,7 +501,7 @@ MOST_NAMES_WALL_SECONDS = 180.0
 _ALWAYS_NAMED = frozenset({"__builtins__", "__import__", "print"})
 
 
-def runtime_names(wait: float = MOST_WAIT_IN_A_JOB, turn: str = JOB) -> dict[str, Any]:
+def runtime_names(wait: float | None = None, turn: str = JOB) -> dict[str, Any]:
     """The script runtime's names (:func:`cadless.catalog.flatten.runtime_names`),
     read once for this process by a child that is handed nothing of a sender's,
     and kept: each reading that writes a script is handed them, and so does
@@ -493,6 +509,7 @@ def runtime_names(wait: float = MOST_WAIT_IN_A_JOB, turn: str = JOB) -> dict[str
     any has answered each read them: one after the other where they are of
     one kind, and beside each other where one is a request's.
 
+    Waits ``wait`` seconds for its turn, :data:`MOST_WAIT_IN_A_JOB` unless given.
     Raises :class:`ReadingBusy` or :class:`CatalogImportUnavailable` as a
     reading does, where the first one could not be made; a reading that failed
     is not tried again for :data:`NAMES_RETRY_SECONDS`.
@@ -512,7 +529,7 @@ def runtime_names(wait: float = MOST_WAIT_IN_A_JOB, turn: str = JOB) -> dict[str
                 "nice": NICENESS,
             },
             MOST_NAMES_WALL_SECONDS,
-            wait,
+            MOST_WAIT_IN_A_JOB if wait is None else wait,
         )
         names = found.get("names")
         if not _are_names(names):
@@ -581,7 +598,7 @@ def _answered(task: str, package: ClsPackage) -> Mapping[str, Any]:
         {
             "task": task,
             "entries": _code_of(package),
-            "runtime": runtime_names(MOST_WAIT_IN_A_JOB, JOB) if task == "open" else None,
+            "runtime": runtime_names() if task == "open" else None,
             "turn": JOB,
             "meta": dict(package.meta),
             "digest": package.canonical_digest,
@@ -772,6 +789,10 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
         with _children:
             _reading[kind] = child
         try:
+            if _ONE_AT_A_TIME.closing:
+                # The closing came between the turn and the line above, and
+                # found no child to kill: this one is not left to run on.
+                raise ReadingBusy(_CLOSING)
             out, err = child.communicate(pickle.dumps(dict(request)), timeout=wall)
         except subprocess.TimeoutExpired:
             child.kill()

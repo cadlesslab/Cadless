@@ -53,6 +53,9 @@ def isolate(monkeypatch, tmp_path):
     # The runtime's names as this process reads them, so a test that answers
     # for the child need not answer for the reading of them too.
     monkeypatch.setattr(confined, "_names", flatten_module.runtime_names())
+    # And no failed reading of them left for the tests that follow, here or in
+    # another module: one is not tried again for a minute.
+    monkeypatch.setattr(confined, "_names_failed", None)
     # Each reading starts its own child here, so a test sees the ones it
     # caused; the child kept ready has its own tests below.
     confined.end_spare()
@@ -502,6 +505,7 @@ def test_a_reading_not_done_by_its_deadline_is_killed_and_refused(monkeypatch):
 def test_a_script_not_written_by_its_deadline_is_refused_as_past_its_clock(monkeypatch):
     monkeypatch.setattr(confined, "WALL_TO_CPU", 0.0)
     monkeypatch.setattr(confined, "_STARTING_SECONDS", 0)
+    monkeypatch.setattr(confined, "MOST_READ_WALL_SECONDS", 0.0)
     documents = kit_documents(10, group=4)
     items = {document["key"]: item_from_document(document) for document in documents}
 
@@ -676,7 +680,7 @@ def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read
             confined.opened(read_cls(_kit(RECIPE)))
         # Not as a tree no script can hold: the tree was not read.
         with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
-            confined.flatten(items, documents[0]["key"], wait=0.05)
+            confined.flatten(items, documents[0]["key"])
         with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
             confined.flatten_closure(items, documents[0]["key"])
 
@@ -684,12 +688,104 @@ def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read
     assert confined.gated(RECIPE).ok
 
 
-def test_the_waits_for_a_turn_are_the_ones_decided(monkeypatch):
+def _asked_of_the_child(monkeypatch) -> list[tuple[str, str, float, float]]:
+    """Have every reading answered here, and return each as its task, its kind of
+    turn, the wall it was given and the wait for its turn."""
+    asked: list[tuple[str, str, float, float]] = []
+
+    def answered(request, wall, wait):
+        asked.append((request["task"], request["turn"], wall, wait))
+        if request["task"] == "names":
+            return {"names": flatten_module.runtime_names()}
+        return {"ok": True, "code": "", "params": {}, "passed": True, "reasons": []}
+
+    monkeypatch.setattr(confined, "_run", answered)
+    return asked
+
+
+def test_a_wait_for_a_turn_is_read_when_the_reading_is_asked_for(monkeypatch):
+    """Bound when the module loaded, a wait could not be moved after: a test that
+    set a short one waited the real one, and so would an operator's."""
+    asked = _asked_of_the_child(monkeypatch)
+    monkeypatch.setattr(confined, "_names", None)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.25)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_JOB", 0.5)
+
+    confined.flatten({}, "root")
+    monkeypatch.setattr(confined, "_names", None)
+    confined.flatten_closure({}, "root")
+    monkeypatch.setattr(confined, "_names", None)
+    confined.runtime_names()
+    confined.gated(RECIPE)
+
+    assert [(task, turn, wait) for task, turn, _, wait in asked] == [
+        ("names", "job", 0.5),
+        ("flatten", "job", 0.5),
+        ("names", "request", 0.25),
+        ("flatten", "request", 0.25),
+        ("names", "job", 0.5),
+        ("script", "request", 0.25),
+    ]
+
+
+def test_no_job_s_reading_is_given_longer_by_the_wall_than_a_job_waits_for_its_turn(
+    monkeypatch,
+):
+    """A job waits for its turn "as long as the one reading ahead of it can take":
+    true only while no job's reading may run longer. A load's writing of a
+    kit's script had 930 s where the wait was 720 s; it now has the wall the
+    import that wrote the script was read under, so a slow host does not drop
+    at the load the tree of a kit it just imported."""
+    asked = _asked_of_the_child(monkeypatch)
+    monkeypatch.setattr(confined, "_names", None)
+
+    confined.flatten({}, "root", seconds=flatten_module.MOST_LOAD_SECONDS)
+    # Their answers are not ones to read back: what each was asked on is.
+    with pytest.raises(CatalogImportUnavailable):
+        confined.opened(read_cls(_kit(RECIPE)))
+    with pytest.raises(CatalogImportUnavailable):
+        confined.verified(read_cls(_kit(RECIPE)))
+    confined.flatten_closure({}, "root")
+    confined.gated(RECIPE)
+
+    walls = {(task, turn): wall for task, turn, wall, _ in asked}
+    assert walls == {
+        ("names", "job"): 180.0,
+        ("flatten", "job"): 1800.0,
+        ("open", "job"): 1800.0,
+        ("gate", "job"): 1800.0,
+        # A request's: three times its clock and the start, and a gate's 720 s.
+        ("flatten", "request"): 210.0,
+        ("script", "request"): 720.0,
+    }
+    assert all(
+        wall <= confined.MOST_WAIT_IN_A_JOB for (_, turn), wall in walls.items() if turn == "job"
+    )
+
+
+def test_the_waits_for_a_turn_and_the_walls_are_the_ones_decided(monkeypatch):
     """Policy lock: a request's wait is what a caller holding a connection is kept
-    for; a job's is one whole reading. Losing it, a wait grows with nobody
-    having decided how long a request may hang behind another caller's code."""
+    for; a job's is one whole reading, which is given half an hour by the wall
+    so that a host of a fraction of a processor finishes a kit it can read.
+    Losing it, a wait grows with nobody having decided how long a request may
+    hang behind another caller's code, or a slow host is refused again."""
     assert confined.MOST_WAIT_IN_A_REQUEST == 10.0
-    assert confined.MOST_WAIT_IN_A_JOB == confined.MOST_READ_WALL_SECONDS == 720.0
+    assert confined.MOST_WAIT_IN_A_JOB == confined.MOST_READ_WALL_SECONDS == 1800.0
+    assert confined.MOST_REQUEST_READ_WALL_SECONDS == 720.0
+
+
+def test_holding_the_turns_whole_waits_a_bounded_time_and_then_holds_neither(monkeypatch):
+    """Entered while a reading runs, it waited for ever, which the lock under it
+    refuses with an overflow: it waits a bounded time and says busy."""
+    monkeypatch.setattr(confined, "_WHOLE_WAIT_SECONDS", 0.05)
+    confined._ONE_AT_A_TIME.take(confined.REQUEST, 1.0)
+    try:
+        with pytest.raises(confined.ReadingBusy):
+            with confined._ONE_AT_A_TIME:
+                pytest.fail("held beside a reading")
+        assert not confined._ONE_AT_A_TIME.held(confined.JOB)
+    finally:
+        confined._ONE_AT_A_TIME.give(confined.REQUEST)
 
 
 def test_code_is_read_only_where_the_child_s_memory_is_limited_or_the_operator_allows():
@@ -856,6 +952,9 @@ class _Held:
         self.returncode = 0
 
     def communicate(self, sent=None, timeout=None):
+        if sent is None:
+            # Reaped, once it was killed.
+            return b"", b""
         request = __import__("pickle").loads(sent)
         self._order.append(request["code"])
         assert self._go.wait(30)
@@ -1012,11 +1111,6 @@ def test_the_child_kept_ready_is_a_request_s_and_none_stands_beside_one_reading(
             super().__init__([], go)
             started.append(self)
 
-        def communicate(self, sent=None, timeout=None):
-            if sent is None:
-                return b"", b""
-            return super().communicate(sent, timeout)
-
         def poll(self):
             return None
 
@@ -1092,6 +1186,31 @@ def test_closing_tells_every_waiting_reading_at_once_and_stops_both_that_are_run
     confined.reopen()
     monkeypatch.undo()
     assert confined.gated(RECIPE).ok
+
+
+def test_a_closing_that_comes_as_a_reading_starts_does_not_leave_its_child_running(
+    monkeypatch, reopened
+):
+    """Between a reading's turn and the line that records its child, a closing
+    finds no child to kill: the reading sees the closing once its child is
+    recorded, and stops it, rather than read on in a process that is closing."""
+    go = threading.Event()
+    child = _Held([], go)
+
+    def ready(kind):
+        confined.close()
+        return child
+
+    monkeypatch.setattr(confined, "_ready", ready)
+    began = time.monotonic()
+
+    with pytest.raises(confined.ReadingBusy, match="shutting down"):
+        confined._run({"task": "script", "code": "late", "turn": confined.JOB}, 30.0, 30.0)
+
+    assert time.monotonic() - began < 5
+    # Killed, and asked nothing.
+    assert go.is_set() and child._order == []
+    assert confined._reading[confined.JOB] is None
 
 
 def test_ending_the_ready_child_does_not_wait_for_a_reading(monkeypatch):
