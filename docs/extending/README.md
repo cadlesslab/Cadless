@@ -477,9 +477,11 @@ only for the principal your resolver named when it was started, so that read
 needs no gate of its own for access. It is still a route the engine serves: a
 gate that rules on every route, and refuses to start, or refuses requests,
 while one is unruled, must rule on it. `POST /packages/import` answers `202` with the job's id before
-the item is written, and the item it used to answer `200` with is now the
-job's `result`, so anything that posts a package and expects the item at once
-reads the job until it is `done` or `refused`.
+the item is written and before a line of the package's code is read, and the
+item it used to answer `200` with is now the job's `result`, so anything that
+posts a package and expects the item at once reads the job until it is `done`
+or `refused`. A package whose code the gate refuses is a `refused` job, not a
+refused `POST`.
 [ADR-0006](../adr/0006-identity-seam.md) records the reasoning.
 
 One more thing worth knowing: your resolver's exception text reaches the log.

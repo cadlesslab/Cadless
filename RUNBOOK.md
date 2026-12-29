@@ -100,15 +100,23 @@ are not recalled, and the operator retires those.
   refused. `GET /packages/items` lists the caller's keys and
   `DELETE /packages/items/{key}` lets go of one; files go once nobody holds it.
 - **Answered at once, finished as a job.** The route makes every refusal it can
-  without the rebuild in its request — type (415), size (413), arrival clock
-  (408), archive and digest (400), the code gate, the manifest, a taken id
-  (409) and, for a package no trusted signer signed, an engine with no build
-  worker (503) — and answers `202` with `{"id", "state": "pending"}`.
+  without reading a line of the package's code in its request — type (415),
+  size (413), arrival clock (408), archive and digest (400), the manifest, a
+  code cap (413), a taken id (409) and, for a package no trusted signer signed,
+  an engine with no build worker (503) — and answers `202` with
+  `{"id", "state": "pending"}`. The code gate, and for a format-2 kit the
+  reading and flattening of its recipes, run in the job: code the gate refuses
+  or a kit that cannot be opened as one script is a `refused` job with the
+  `status` (400) and the sentence the request answered with before.
   `GET /packages/import/{id}` reads the job: `pending`, `done` with `result` (the
   item, as the route answered before it ran as a job), or `refused` with the
   `status` and `detail` it would have answered, plus `retry_after` for a busy
   one; never cached (`Cache-Control: no-store`). A refusal listed below as
-  "once a step is built" arrives this way. A job is readable only by the
+  "once a step is built" arrives this way. The job has the package's code read
+  in a process of its own, one package at a time, held to 384 MiB of memory
+  and 240 s of processor time and killed 720 s on: code past either is a
+  `refused` job (413) saying it needs more memory, or takes longer, to read
+  than an import is given. A job is readable only by the
   principal that started it; with no principal resolver every caller is the
   same principal, so the id itself, 256 random bits, is what keeps a job to
   whoever was given it. Unknown, dropped and someone else's ids all answer
@@ -131,8 +139,8 @@ are not recalled, and the operator retires those.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 512 KiB, or steps whose code comes to more than 2 MiB
   together, a file counted once for every step that names it; and a format-2
-  kit with a recipe past 512 KiB or distinct recipes of more than 2 MiB
-  together. (A kit whose script would be past 1.25 MiB with what its recipes
+  kit with a recipe past 512 KiB or items whose recipes come to more than
+  2 MiB together. (A kit whose script would be past 1.25 MiB with what its recipes
   repeat written once is refused as one that cannot be opened, a 400.) Refused once a
   step is built: a step kept in part files (a file of every part kind for each
   part) of more than 64 parts, a step kept in solids (a file per distinct solid
@@ -193,6 +201,28 @@ From the release that runs `POST /packages/import` as a job:
   older API's `200`.
 - A script that posts packages reads the job until it is `done` or `refused`
   (see [Importing packages](#importing-packages)).
+
+### A package's code is read in the import's job
+From the release that reads a package's code in a confined process:
+
+- `POST /packages/import` no longer answers `400` for code the gate refuses or
+  for a kit that cannot be opened as one script: it answers `202`, and the job
+  settles `refused` with that `400` and the same sentence. A script that
+  treated a `202` as "the package is sound" reads the job instead. Type, size,
+  archive, manifest, code-cap, taken-id and no-worker refusals still arrive
+  on the `POST`.
+- The API container needs room for the process that reads the code: about
+  840 MiB while it runs, one at a time. The bundled compose file's limit for
+  `api` went from 2048m to 2560m; a deployment with its own limit sets it
+  against the arithmetic in that file and in
+  [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost),
+  which also says what a host of half a processor waits.
+- A format-2 import's answer carries `opened_tree`: `false` where the item
+  loaded is its one step alone, because the load could not find the stored
+  script to be the closure's. Node edits answer `script_kept`, the reason a
+  version's script was not rewritten, where it was not.
+- At most two node edits run at once, everybody's; a third waits 5 s and is
+  then answered `503` with a `Retry-After`.
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:
