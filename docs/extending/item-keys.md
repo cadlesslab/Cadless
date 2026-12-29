@@ -474,6 +474,7 @@ enforced yet. Keys assume what they will require:
 | `location_pose(location)` | a location's pose, in canonical form |
 | `canonical_recipe(source)` | the canonical recipe text, as UTF-8 bytes |
 | `helpers_called(source)` | the helpers a recipe loads |
+| `read_recipe(source)` | a `Recipe`: the source parsed once, taken wherever a source is by `canonical_recipe`, `helpers_called` and `leaf_key`, which answer as they do for its text |
 | `toolchain_identity(helpers)` | the toolchain text for this machine |
 | `is_toolchain(text)` | whether text is in the form `toolchain_identity` writes |
 | `runtime_digest(digests)` | the `runtime` or `helpers` part, from each file's sha256 |

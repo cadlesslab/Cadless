@@ -576,6 +576,19 @@ child reads for the process the first time any are needed (about 5 s and
 
 The `POST` itself answered each of these in 0.1 to 0.2 s: it reads no code.
 
+Two real kits were then imported the same way, against a build worker, on
+eight processors busy with other work (a load of 14 to 30). A kit of 151
+recipes and 183 placed parts (0.71 MiB of recipes, a script of 383,189 bytes)
+was opened by the child in 17 to 31 s of processor time at a peak of 152 MiB;
+one of 291 recipes and 517 placed parts (1.26 MiB, a script of 771,174 bytes)
+in 34 to 58 s at 244 MiB. The API held 94 to 108 MiB while it did, and keyed
+their items in 3 to 10 s of a worker thread's processor time, no piece of it
+longer than 0.2 s. A load's writing of each script again, to find the item's
+tree, took 26 s and 40 s at 145 and 233 MiB. With the API and its children
+held to half a processor, the larger kit's opening took 83 s by the wall for
+40 s of processor time. Every one of these is under half its limit. What
+such a kit asks of the build worker is under "What a host needs".
+
 "Could not be read within the memory an import allows" is what is known of
 such a refusal: one made with the child at its limit is told so whatever the
 reader that failed said of it. A recipe or script of formatted strings is
@@ -682,6 +695,18 @@ before its rebuild, the child's and the API's together: nearly five minutes
 on half a processor, where the child's 1,800 s by the wall still leaves a kit
 at the opening's 150 s clock room to finish. Below an eighth of a processor,
 that kill comes before the limits do.
+The build worker: a kit is rebuilt as the one step it opens as, whole, on the
+worker's memory and one clock, and that is where the two real kits above
+stopped. On a worker of two processors and 1,024 MiB the smaller was not
+rebuilt within the 300 s of `CADLESS_BAKE_EXEC_TIMEOUT_SECS` and, given
+longer, was killed for memory 440 s in; the larger was killed for memory
+210 s in. On a worker of 4,096 MiB, with an hour for the step and for the
+import, the smaller was imported, its rebuild taking 27 minutes and 1.5 GiB
+at its peak, and the larger was killed for memory 46 minutes in. An import's
+rebuild is held to `rebuild.IMPORT_BUDGET_SECS`, 900 s, in all, which no
+setting raises: as released, neither kit is imported whatever the worker
+is given. Nothing in the
+reading above decides it: size the worker for the kits a host is to take.
 
 The script is parsed whole every time it is gated, keyed or run: by the child
 as the flatten ends and as it is timed, by the API to key it and to record its

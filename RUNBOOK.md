@@ -322,6 +322,48 @@ From the release that reads a package's code in a confined process:
   script was kept says so in the code panel, and the reason is in the node
   edit's answer and the chat turn's reply, not stored with the version.
 
+### A request's reading of code has a process of its own
+From the release that reads for requests beside jobs:
+
+- A node edit's script and a member's recipe are read by a process of their
+  own, beside the one that reads for imports and loads, so a node edit asked
+  for while an import reads is answered instead of waiting out its 10 s and
+  getting a `503`. The API container can hold two reading processes at once,
+  450 MiB each at their limit, where it held one: the worst case it is
+  costed for went from 1,434 to 1,884 MiB. The bundled compose file's
+  `mem_limit` for `api` stays 2560m, which leaves about 680 MiB beside that
+  worst case; a deployment that gives the API 2048m should raise it to 2560m
+  or more.
+- A job's reading is killed 1,800 s after it starts, where it was 720 s, and
+  an import's job waits as long for its turn: a host of a fraction of a
+  processor now finishes a kit it used to be refused. A request's reading
+  keeps its 720 s (a member's recipe) and 210 s (a node edit's script).
+- A kit filed under a catalog domain that an extension registered
+  (`register_domain`, in the API process) is read. Since the release that
+  reads code in a confined process, such a kit was refused with
+  `unregistered catalog domain`: the reading process had the built-in domains
+  alone. Nothing to set.
+- `CADLESS_BAKE_EXEC_TIMEOUT_SECS`, the clock an imported package's step is
+  rebuilt on, now reaches both services of the bundled compose file from the
+  environment or `.env`. It defaults to 300 as before.
+- A replaced item is no longer loaded again when its replacement fails: see
+  "Copies set aside" under [Importing packages](#importing-packages).
+- Known limit, measured with two real kits: a kit opens as one step, and that
+  step is rebuilt whole on the build worker, within its memory and on one
+  clock. On a worker of two processors and 1,024 MiB, as the bundled compose
+  file sizes it, a kit of 151 recipes and 183 placed parts was not rebuilt
+  within the 300 s clock, and with a longer clock was killed for memory after
+  440 s; a kit of 291 recipes and 517 placed parts was killed for memory
+  after 210 s. Given 4,096 MiB, an hour's clock and
+  an hour's budget, the smaller was imported: its rebuild took 27 minutes
+  and 1.5 GiB at its peak. The larger was still killed for memory, 46
+  minutes into its rebuild. Reading and keying such a kit is well inside every
+  limit above (see
+  [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost));
+  it is the rebuild that the worker's size decides. An import's rebuild is
+  also held to 900 s in all (`rebuild.IMPORT_BUDGET_SECS`), whatever the
+  step's clock.
+
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:
 

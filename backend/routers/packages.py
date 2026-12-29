@@ -111,8 +111,8 @@ MAX_IMPORT_BYTES = MAX_UNCOMPRESSED_BYTES
 # unpacks to the ceiling is held for as long as its job runs, so this is one
 # of the numbers the container's memory limit is set against — see the api
 # service in `docker-compose.yml`. It does not multiply what reading a
-# package's code holds: that is done under `import_gate`, one package at a
-# time, in a process of its own (`cadless.catalog.confined`). Raising it costs
+# package's code holds: that is done one package at a time, in a process of
+# its own (`cadless.catalog.confined`). Raising it costs
 # more than it looks: the catalog write is serialised behind `import_gate`
 # anyway, so what more of these buys is overlapping reads of archives, not
 # imports that finish sooner.
