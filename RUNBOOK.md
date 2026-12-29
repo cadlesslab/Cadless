@@ -196,6 +196,35 @@ are not recalled, and the operator retires those.
 
 ## Upgrading
 
+### A node edit may answer 202
+From backend 3.7.2:
+
+- **A node edit may answer `202`.** Each route that changes a version's tree
+  (`POST …/nodes/…/reparametrize`, `…/members`, `…/split`, `PATCH` and `DELETE`
+  of `/versions/{id}/nodes/…`) and `POST /versions/{id}/rerun` of a version
+  that records a tree waits 20 s for its change. Within the wait it answers
+  `200` with the body it always did. Past it, it answers `202` with a job id,
+  read from `GET /versions/jobs/{id}` until `done` (its `result` is that body)
+  or `refused` (its `status` and `detail` are the answer the route would have
+  given). **An API client that ignores `202` will think the edit is done when
+  it is not.** The routes are in
+  [docs/extending/README.md](docs/extending/README.md#changing-a-versions-tree-by-route).
+- Upgrade the frontend with or before the API: frontend 2.4.2 reads the job,
+  and an older one loads the versions again at the `202` and shows nothing new
+  for a re-run still running.
+- A proxy in front of the API may cut a request at 30 s or more without
+  cutting a node edit: a changing route holds a request for the 20 s it waits
+  for its change, the wait for a place among them, and little more.
+- A re-run of a tree now takes one of the two places a node edit takes, and a
+  third change is answered `503` with a `Retry-After`. One caller runs at most
+  four changes at once and the machine sixteen; a settled job is kept 30
+  minutes, sixty-four at most, and none across a restart. An API that stops
+  waits for the changes still running.
+- A node edit's script is written on a clock of 150 s of processor time, where
+  it had 60 (`flatten.MOST_FLATTEN_SECONDS`): a kit of 291 recipes took 31 s
+  where it was measured and 54 s on a slower host, against the 60 it had. The
+  child that writes it may now use 300 s of processor time and is killed at
+  480 s by the wall.
 ### A package import answers with a job
 From the release that runs `POST /packages/import` as a job:
 

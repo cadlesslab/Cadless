@@ -5,35 +5,31 @@ the empty path is the root, which the suffixed routes are also mounted for with
 no path at all. Reads follow the version's read rules. Every change writes a
 new version with a new root key, made current, as a chat edit does; the version
 changed is left as it was.
+
+A change answers with its body where it ends within a short wait, and otherwise
+with a 202 naming a job that goes on to it (:mod:`backend.node_jobs`).
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import AfterValidator, BaseModel, Field
 
 from backend import node_edits
 from backend.assembly import AssemblyFindingsOut
 from backend.catalog_state import is_unverified
-from backend.deps import get_store
+from backend.deps import get_principal, get_store
+from backend.node_jobs import JOB_ANSWER, NOT_STORED, answered_or_job, read_job
 from backend.schemas import VersionOut
 from cadless.assembly_tree import MAX_DEPTH, NAME_MAX
 from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.identity import Principal
 from cadless.node_tree import HERE, described, locate, node_at
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(tags=["nodes"])
-
-
-async def edit_place() -> AsyncIterator[None]:
-    """A place at changing a tree (:func:`backend.node_edits.edit_place`), held
-    until the change is answered, or a 503 that says when to ask again."""
-    with node_edits.answered():
-        async with node_edits.edit_place():
-            yield
 
 
 #: A colour: red, green, blue and alpha, each from 0 to 1.
@@ -142,6 +138,26 @@ async def _answer(store: ScopedStore, changed: node_edits.Changed) -> ChangeResp
     )
 
 
+@router.get("/versions/jobs/{job_id}")
+async def change_job(
+    request: Request,
+    response: Response,
+    job_id: str,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    """What a change that answered 202 has come to.
+
+    ``state`` is ``pending``; ``done``, with ``result`` the body the change's
+    route answers with; or ``refused``, with the ``status`` and ``detail`` that
+    route would have answered, and ``retry_after`` where that answer said when
+    asking again may work. Readable only by the principal that started it, and
+    never stored by a cache.
+    """
+    view = read_job(request, principal.key, job_id)
+    response.headers.update(NOT_STORED)
+    return view
+
+
 @router.get("/versions/{version_id}/nodes", response_model=TreeOut)
 async def get_tree(version_id: int, store: ScopedStore = Depends(get_store)):
     with node_edits.answered():
@@ -152,42 +168,49 @@ async def get_tree(version_id: int, store: ScopedStore = Depends(get_store)):
 @router.post(
     "/versions/{version_id}/nodes/reparametrize",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 @router.post(
     "/versions/{version_id}/nodes/{path:path}/reparametrize",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 async def reparametrize_node(
+    request: Request,
     version_id: int,
     body: ReparametrizeRequest,
     path: str = "",
     store: ScopedStore = Depends(get_store),
 ):
     """Build the leaf ``path`` names with other params: only that leaf is built again."""
-    with node_edits.answered():
-        changed = await node_edits.reparametrize(store, version_id, path, body.params)
-    return await _answer(store, changed)
+
+    async def change() -> ChangeResponse:
+        return await _answer(
+            store, await node_edits.reparametrize(store, version_id, path, body.params)
+        )
+
+    return await answered_or_job(request, store, change)
 
 
 @router.post(
     "/versions/{version_id}/nodes/members",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 @router.post(
     "/versions/{version_id}/nodes/{path:path}/members",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 async def add_member(
+    request: Request,
     version_id: int,
     body: MemberRequest,
     path: str = "",
     store: ScopedStore = Depends(get_store),
 ):
-    with node_edits.answered():
+
+    async def change() -> ChangeResponse:
         changed = await node_edits.add_member(
             store,
             version_id,
@@ -199,27 +222,31 @@ async def add_member(
             recipe=body.recipe,
             params=body.params,
         )
-    return await _answer(store, changed)
+        return await _answer(store, changed)
+
+    return await answered_or_job(request, store, change)
 
 
 @router.post(
     "/versions/{version_id}/nodes/split",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 @router.post(
     "/versions/{version_id}/nodes/{path:path}/split",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 async def split_node(
+    request: Request,
     version_id: int,
     body: SplitRequest,
     path: str = "",
     store: ScopedStore = Depends(get_store),
 ):
     """Cut the leaf ``path`` names at a seam into two members: only the halves are built."""
-    with node_edits.answered():
+
+    async def change() -> ChangeResponse:
         changed = await node_edits.split_leaf(
             store,
             version_id,
@@ -229,7 +256,9 @@ async def split_node(
             insert_along=body.insert_along,
             clearance=body.clearance,
         )
-    return await _answer(store, changed)
+        return await _answer(store, changed)
+
+    return await answered_or_job(request, store, change)
 
 
 @router.get("/versions/{version_id}/nodes/{path:path}")
@@ -247,16 +276,18 @@ async def get_node(version_id: int, path: str, store: ScopedStore = Depends(get_
 @router.patch(
     "/versions/{version_id}/nodes/{path:path}",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
 async def place_node(
+    request: Request,
     version_id: int,
     path: str,
     body: PlacementRequest,
     store: ScopedStore = Depends(get_store),
 ):
     """Move or recolour the member ``path`` names: no leaf is built again."""
-    with node_edits.answered():
+
+    async def change() -> ChangeResponse:
         changed = await node_edits.move(
             store,
             version_id,
@@ -265,15 +296,20 @@ async def place_node(
             color=None if body.color is None else tuple(body.color),
             uncolored=body.uncolored,
         )
-    return await _answer(store, changed)
+        return await _answer(store, changed)
+
+    return await answered_or_job(request, store, change)
 
 
 @router.delete(
     "/versions/{version_id}/nodes/{path:path}",
     response_model=ChangeResponse,
-    dependencies=[Depends(edit_place)],
+    responses=JOB_ANSWER,
 )
-async def remove_node(version_id: int, path: str, store: ScopedStore = Depends(get_store)):
-    with node_edits.answered():
-        changed = await node_edits.remove_member(store, version_id, path)
-    return await _answer(store, changed)
+async def remove_node(
+    request: Request, version_id: int, path: str, store: ScopedStore = Depends(get_store)
+):
+    async def change() -> ChangeResponse:
+        return await _answer(store, await node_edits.remove_member(store, version_id, path))
+
+    return await answered_or_job(request, store, change)

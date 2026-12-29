@@ -787,7 +787,7 @@ def _built_in(staging: Path, thumbnail: object) -> Path | None:
 
 _STILL_WRITING = (
     "the tree is still being written, and becomes the current version if it succeeds: "
-    "write no other tree this turn, and tell the user to look again in a moment"
+    "write no other tree while it is, and tell the user to look again in a moment"
 )
 
 
@@ -802,8 +802,11 @@ class _TurnNodes:
     Each call runs on the turn's loop through its ``bridge``, as a persisted
     version does, and a written tree is recorded as the turn's latest version.
     A write waits as long as its builds may take; one still running when the
-    wait ends goes on and is made current if it succeeds, so it is said as
-    ``pending`` and no other is written this turn.
+    wait ends goes on, holding its place among the changes made at once, and is
+    made current if it succeeds, so it is said as ``pending``. No other tree is
+    written while it runs: a second writer would build on the version the first
+    is about to replace. Once it has ended, either way, the turn may write again,
+    over whatever is then current.
     """
 
     def __init__(
@@ -814,7 +817,8 @@ class _TurnNodes:
         self._project_id = project_id
         self._prompt = prompt
         self._assembly = built_as_assembly
-        self._unsettled = False
+        #: What a write still running when its wait ended holds, until it ends.
+        self._unsettled: dict | None = None
 
     def read(self):
         return self._bridge(self._current_tree())
@@ -838,8 +842,10 @@ class _TurnNodes:
         return tree
 
     def write(self, tree, envelopes):
-        if self._unsettled:
-            return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
+        if self._unsettled is not None:
+            if not self._unsettled.get("ended"):
+                return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
+            self._unsettled = None
         held: dict = {}
         try:
             version_id = self._bridge(
@@ -848,7 +854,7 @@ class _TurnNodes:
                 timeout=_tree_write_wait(),
             )
         except TimeoutError:
-            self._unsettled = True
+            self._unsettled = held
             return {"ok": False, "error": _STILL_WRITING, "pending": True}, None
         except (
             NodeNotFound,
@@ -876,6 +882,12 @@ class _TurnNodes:
         )
 
     async def _written(self, tree, envelopes, held: dict) -> int:
+        try:
+            return await self._write(tree, envelopes, held)
+        finally:
+            held["ended"] = True
+
+    async def _write(self, tree, envelopes, held: dict) -> int:
         project = await self._store.get_project(self._project_id)
         parent = (
             None

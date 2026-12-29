@@ -175,7 +175,7 @@ def test_a_kits_ceiling_clocks_and_reading_limits_are_the_ones_costed():
     container's memory against it."""
     assert caps.MOST_SCRIPT_BYTES == 1280 * KIB
     assert flatten_module.MOST_RECIPE_BYTES == caps.MOST_PACKAGE_CODE_BYTES
-    assert flatten_module.MOST_FLATTEN_SECONDS == 60.0
+    assert flatten_module.MOST_FLATTEN_SECONDS == 150.0
     assert flatten_module.MOST_OPENING_SECONDS == 150.0
     assert flatten_module.MOST_LOAD_SECONDS == 300.0
     assert confined.MOST_READ_MEMORY_BYTES == 384 * KIB * KIB

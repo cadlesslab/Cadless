@@ -469,6 +469,11 @@ def create_app(store: Store | None = None) -> FastAPI:
         import_jobs = getattr(app.state, "import_jobs", None)
         if import_jobs is not None:
             import_jobs.begin_closing()
+        # A change to a tree that outlasted its request is a job as well, made
+        # by the nodes router on first use: none starts from here on.
+        node_jobs = getattr(app.state, "node_jobs", None)
+        if node_jobs is not None:
+            node_jobs.begin_closing()
         # With it: a reading of a package's or a tree's code waits up to twelve
         # minutes for its turn and runs for as long, in a thread nothing here
         # can cancel. Each is told the machine is closing, the one running is
@@ -477,6 +482,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:
             await import_jobs.close()
+        # Each change still running is waited for, so none is cut off between
+        # its build and its version.
+        if node_jobs is not None:
+            await node_jobs.close()
         # After the turns: a turn that ends while they drain can still save a
         # version, and start keeping its solid.
         await app.state.solid_tasks.close()

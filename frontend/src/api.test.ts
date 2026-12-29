@@ -1086,3 +1086,72 @@ describe("contributed request headers", () => {
     expect(fetchFn.mock.calls[0][1].headers.get("x-example")).toBeNull();
   });
 });
+
+describe("a change to a tree that outlasts its request", () => {
+  const DONE = { ok: true, error: null, version: { id: 9 } };
+
+  it("rerunVersion returns the route's body where the re-run was answered at once", async () => {
+    const fetchFn = answerInTurn([200, DONE]);
+    const pending = vi.fn();
+
+    const out = await api.rerunVersion(4, { pollMs: 0, onPending: pending });
+
+    expect(out.version.id).toBe(9);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(pending).not.toHaveBeenCalled();
+  });
+
+  it("rerunVersion reads a 202's job to its end and returns the body it settles on", async () => {
+    // Taken for the answer, the 202 would read as a re-run made: the versions
+    // would be loaded again with nothing new among them.
+    const fetchFn = answerInTurn(
+      [202, { id: "job/1", state: "pending" }],
+      [200, { id: "job/1", state: "pending" }],
+      [200, { id: "job/1", state: "done", result: DONE }],
+    );
+    const pending = vi.fn();
+
+    const out = await api.rerunVersion(4, { pollMs: 0, onPending: pending });
+
+    expect(out).toEqual(DONE);
+    expect(fetchFn).toHaveBeenCalledTimes(3);
+    expect(fetchFn.mock.calls[1][0]).toMatch(/\/versions\/jobs\/job%2F1$/);
+    expect(pending).toHaveBeenCalledTimes(1);
+  });
+
+  it("a job's refusal is thrown as the route's own, with when to ask again", async () => {
+    answerInTurn(
+      [202, { id: "job-1", state: "pending" }],
+      [200, { id: "job-1", state: "refused", status: 503, detail: "busy reading", retry_after: 5 }],
+    );
+
+    const err = await api.rerunVersion(4, { pollMs: 0 }).catch((e) => e);
+
+    expect(err).toMatchObject({ name: "ApiError", status: 503, message: "busy reading", retryAfter: 5 });
+  });
+
+  it("a busy answer to the request itself carries when to ask again", async () => {
+    answerInTurn([503, { detail: "as many changes as it will" }, { "Retry-After": "5" }]);
+
+    const err = await api.rerunVersion(4).catch((e) => e);
+
+    expect(err).toMatchObject({ name: "ApiError", status: 503, retryAfter: 5 });
+  });
+
+  it("a job whose reading ends without an answer is lost, not failed", async () => {
+    answerInTurn([202, { id: "job-1", state: "pending" }], [500, { detail: "broke" }]);
+
+    const err = await api.rerunVersion(4, { pollMs: 0 }).catch((e) => e);
+
+    expect(err).toBeInstanceOf(api.ChangeLost);
+    expect(err.message).toMatch(/may still be written/);
+  });
+
+  it("a job the server no longer has ends the reading as a 404", async () => {
+    answerInTurn([202, { id: "job-1", state: "pending" }], [404, { detail: "no change by that id" }]);
+
+    const err = await api.rerunVersion(4, { pollMs: 0 }).catch((e) => e);
+
+    expect(err).toMatchObject({ name: "ApiError", status: 404 });
+  });
+});

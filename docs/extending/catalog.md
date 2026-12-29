@@ -390,9 +390,11 @@ package says of itself.
 A flatten is also held to seconds of its thread's processor time, given by whoever
 calls it, looked at between recipes and definitions and once more after the whole
 script is gated, and refused past them as needing fewer or smaller recipes. A node
-edit, answered in its request, has 60 (`flatten.MOST_FLATTEN_SECONDS`); an import
-opening a closure, and the load that flattens it again to check its stored script,
-have 180 (`flatten.MOST_OPENING_SECONDS`), enough to read a kit at the ceilings. The
+edit has 150 (`flatten.MOST_FLATTEN_SECONDS`), as an import opening a closure has
+(`flatten.MOST_OPENING_SECONDS`): an edit writes again the script of a kit an import
+opened, so on a shorter clock a kit that was let in could not be changed. The load
+that flattens it again to check its stored script has 300
+(`flatten.MOST_LOAD_SECONDS`). The
 clock is read between pieces of work and stops none: the longest are one recipe's
 gate and the gate of the script written. So that the second stays seconds long, a
 script past 256 KiB is also refused where it is too dense in formatted strings
@@ -535,7 +537,7 @@ parses nothing that child has not passed.
 | One recipe, or one step a package brings (`rebuild.MOST_CODE_BYTES`) | 256 KiB | 512 KiB |
 | A kit's script (`rebuild.MOST_SCRIPT_BYTES`) | 256 KiB | 1.25 MiB |
 | A package's code together, and what one flatten reads (`rebuild.MOST_PACKAGE_CODE_BYTES`) | 1 MiB | 2 MiB |
-| A flatten's clock, of processor time: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 60 s |
+| A flatten's clock, of processor time: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 150 s |
 | The same for an import's opening, from where it starts reading the recipes (`flatten.MOST_OPENING_SECONDS`) | 60 s, from the flatten | 150 s |
 | The same for a load checking an opened item against its closure (`flatten.MOST_LOAD_SECONDS`) | 60 s | 300 s |
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |

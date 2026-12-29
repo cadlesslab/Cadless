@@ -126,8 +126,14 @@ export async function removeCatalogItem(
   await refreshProjects(store);
 }
 
-export async function rerunVersion(store: Store, id: number): Promise<void> {
-  await api.rerunVersion(id);
+/** Re-run a version and load what it wrote. `onPending` is told where the
+ * re-run outlasted its request and is being followed as a job. */
+export async function rerunVersion(
+  store: Store,
+  id: number,
+  onPending?: () => void,
+): Promise<void> {
+  await api.rerunVersion(id, { onPending });
   const pid = store.get().activeProjectId;
   if (pid != null) await loadVersions(store, pid);
 }

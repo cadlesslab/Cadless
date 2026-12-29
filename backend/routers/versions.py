@@ -33,6 +33,7 @@ from backend.catalog_state import (
     scale_unread,
 )
 from backend.deps import get_store
+from backend.node_jobs import JOB_ANSWER, answered_or_job
 from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
@@ -484,8 +485,8 @@ async def _rebuilt_in(
     return res, rebuilt
 
 
-@router.post("/versions/{version_id}/rerun", response_model=RerunResponse)
-async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)):
+@router.post("/versions/{version_id}/rerun", response_model=RerunResponse, responses=JOB_ANSWER)
+async def rerun_version(request: Request, version_id: int, store: ScopedStore = Depends(get_store)):
     version = await store.get_version(version_id)
     if not version:
         raise HTTPException(status_code=404, detail="version not found")
@@ -513,9 +514,13 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         if version.from_tree or (
             project is not None and await built_scale(store, project, version) is not None
         ):
-            with node_edits.answered():
+            # In a place among the changes made at once, and as a job where it
+            # outlasts the wait: it builds and writes a tree as a node edit does.
+            async def rebuilt() -> RerunResponse:
                 changed = await node_edits.rerun(store, version_id)
-            return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+                return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+
+            return await answered_or_job(request, store, rebuilt)
     if version.from_tree:
         raise HTTPException(status_code=409, detail=_from_tree(version))
     if in_pieces:

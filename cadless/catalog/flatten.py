@@ -78,7 +78,7 @@ script within its ceiling.
 
 And how long it takes is bounded, by seconds of its thread's processor time
 that its caller gives: :data:`MOST_FLATTEN_SECONDS` unless told otherwise, which
-is what a node edit, answered in its request, is held to, and
+is what a node edit is held to, and
 :data:`MOST_OPENING_SECONDS` for an import opening a closure, counted from
 where it starts reading the package, and :data:`MOST_LOAD_SECONDS` for a load
 checking that an opened item is still its closure's. The worst case is that clock and two stretches more: the clock is
@@ -176,15 +176,17 @@ MOST_RECIPE_BYTES = MOST_PACKAGE_CODE_BYTES
 WHOLE_WITHIN_BYTES = 256 * 1024
 
 #: The most seconds of its thread's processor time one flatten may take unless
-#: its caller gives another: what a flatten answered in its request -- a node
-#: edit's -- is held to. Reading recipes is what a flatten costs -- each is
-#: parsed to be keyed, gated, and turned into a function -- and whoever asked
-#: waits for it. Processor time rather than the wall's, so a busy machine
+#: its caller gives another: what a node edit's flatten is held to. Reading
+#: recipes is what a flatten costs -- each is parsed to be keyed, gated, and
+#: turned into a function. As long as an opening has, since a node edit writes
+#: again the script of a kit an import opened: on a shorter clock a kit that
+#: was let in could then not be changed, its edits refused as needing fewer
+#: recipes. Processor time rather than the wall's, so a busy machine
 #: refuses nothing it would write when idle. Looked at between recipes and
 #: between a recipe's definitions, so a flatten runs past it by at most what one
 #: recipe within ``MOST_CODE_BYTES`` costs to read once, and what gating the
 #: script written costs.
-MOST_FLATTEN_SECONDS = 60.0
+MOST_FLATTEN_SECONDS = 150.0
 
 #: The same for opening a closure, counted from where the opening starts reading
 #: the package's recipes rather than from the flatten: one budget for all of it.

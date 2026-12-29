@@ -354,7 +354,7 @@ import, its preview, the solid store, a closure built by key) is the ADR's statu
    lone leaf is its version's script, a members tree its flattened one (a
    multi-solid recipe's part taken from the whole by its recorded place; with
    none recorded, or off scale 1, the parent's, `from_tree`); steps are the
-   version's, keying nothing. Chat: `CADLESS_AGENT_NODE_TOOLS`.
+   version's, keying nothing. A change past 20 s answers 202, a job (`node_jobs.py`). Chat: `CADLESS_AGENT_NODE_TOOLS`.
 7. After the checks accept a multi-part build, and only then, the turn describes
    it: named parts, the order the check established, and drawings of the parts
    coming apart. Like the render critique, it runs in the API process rather than

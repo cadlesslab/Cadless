@@ -389,6 +389,50 @@ per project. It replaces rather than merges, keys by your build so two of them
 cannot overwrite each other, and goes away with the project. This engine never
 reads what you put there.
 
+## Changing a version's tree by route
+
+A version that records a tree of nodes is read and changed by route. Every
+change writes a new version and leaves the one changed as it was.
+
+| Route | Does |
+| --- | --- |
+| `GET /versions/{id}/nodes`, `GET /versions/{id}/nodes/{path}` | read the tree, or one node of it |
+| `POST /versions/{id}/nodes/{path}/reparametrize` | build one leaf with other params |
+| `POST /versions/{id}/nodes/{path}/members` | add a member: a copy of a node of the tree, or a recipe |
+| `POST /versions/{id}/nodes/{path}/split` | cut a leaf at a seam into two members |
+| `PATCH /versions/{id}/nodes/{path}` | move or recolour a member |
+| `DELETE /versions/{id}/nodes/{path}` | remove a member |
+| `POST /versions/{id}/rerun` | build the version again; one that records a tree is rebuilt from it |
+
+**A change answers `200` or `202`.** A change builds what it touched and writes
+the tree's script again, which for a kit of hundreds of recipes takes minutes,
+longer than a proxy holds a request. Each of the changing routes above waits
+20 s for its change. One that ends within the wait is answered `200` with the
+body the route has always answered. One that does not is answered `202` with
+`{"id": "...", "state": "pending"}`, and goes on: read
+`GET /versions/jobs/{id}` until its `state` is
+
+- `done`, with `result` the body the route answers with; or
+- `refused`, with the `status` and `detail` the route would have answered, and
+  `retry_after` where that answer said when asking again may work.
+
+**A client that takes `202` for the answer reads a change as made that is not
+made yet.** The job is the caller's own: any other caller, an id never issued
+and one already dropped get the same `404`. A settled job is kept for 30
+minutes, and none across a restart. A change runs to its end whether or not
+its request, or anyone reading its job, is still there, and a re-run of a
+version that records no tree is answered in its request as before.
+
+**`503` with `Retry-After` means busy, nothing written.** Two changes are made
+at once, everybody's, a chat turn's tree and a re-run of a tree among them; a
+third waits 5 s for a place. One caller runs at most four at once and the
+machine sixteen. Send it again after the seconds `Retry-After` names.
+
+A panel calls these routes with `changeRequest` from `src/plugin.ts` rather
+than `request`: it reads a `202`'s job to its end and returns the route's body,
+or throws the `ApiError` the route would have, or `ChangeLost` where it lost
+track of a change that may still be written.
+
 ## Saying who is asking
 
 The engine has no accounts and does not want any. What it has is a way to be

@@ -1036,9 +1036,14 @@ export const sendVersionToPrinter = (versionId: number, plate?: number) =>
 /** An import the server has taken on, as it stands when read. A refused one
  * carries the status and sentence the import would have been answered with had
  * it run in its request. */
-export type ImportJob =
+export type ImportJob = Job<ImportResult>;
+
+/** Work the server has taken on and answers for later, as it stands when read:
+ * an import, or a change to a tree that outlasted its request. A refused one
+ * carries the status and sentence its request would have been answered with. */
+export type Job<T> =
   | { id: string; state: "pending" }
-  | { id: string; state: "done"; result: ImportResult }
+  | { id: string; state: "done"; result: T }
   | { id: string; state: "refused"; status: number; detail: unknown; retry_after?: number };
 
 /** How often a pending import is read again. A rebuild takes seconds to
@@ -1098,6 +1103,48 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** What a job settles on, read until it does: its result, or an `ApiError`
+ * carrying the status and sentence it was refused with.
+ *
+ * `path` is where a job is read by its id. A read that fails on the way there —
+ * no connection, or a proxy's 502, 503 or 504 — is tried again, further apart
+ * each time and no sooner than a busy answer asks, up to half a minute apart,
+ * until those waits add up to `giveUpMs`. A job the server no longer has (a
+ * 404) ends the reading as such; any other end — giving up, or an answer this
+ * cannot read — rejects with what `lost` makes of it, since the work may still
+ * end well. `signal` ends it too. */
+async function settled<T>(
+  started: Job<T>,
+  path: (id: string) => string,
+  options: { pollMs: number; giveUpMs: number; signal?: AbortSignal; lost: (err: unknown) => Error },
+): Promise<T> {
+  const { pollMs, giveUpMs, signal, lost } = options;
+  let job = started;
+  let wait = pollMs;
+  // How long the reads have been failing, as the waits between them add up.
+  let failing: number | undefined;
+  while (job.state === "pending") {
+    await pause(wait, signal);
+    if (failing !== undefined) failing += wait;
+    try {
+      job = await req<Job<T>>(path(job.id), { signal });
+      wait = pollMs;
+      failing = undefined;
+    } catch (err) {
+      if (signal?.aborted || (err instanceof ApiError && err.status === 404)) throw err;
+      if (!passing(err)) throw lost(err);
+      failing ??= 0;
+      if (failing >= giveUpMs) throw lost(err);
+      const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
+      wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
+    }
+  }
+  if (job.state === "refused") {
+    throw new ApiError(job.status, personSentence(job.detail, job.status), job.retry_after);
+  }
+  return job.result;
+}
+
 /** Take a `.cls` already on this machine into the catalog.
  *
  * The file is the request body rather than a form field: there is exactly one,
@@ -1139,33 +1186,67 @@ export const importCatalog = async (
     signal,
   });
   if (!("state" in started)) return started;
-  let job: ImportJob = started;
-  let wait = pollMs;
-  // How long the reads have been failing, as the waits between them add up.
-  let failing: number | undefined;
-  while (job.state === "pending") {
-    await pause(wait, signal);
-    if (failing !== undefined) failing += wait;
-    try {
-      job = await req<ImportJob>(`/packages/import/${encodeURIComponent(job.id)}`, { signal });
-      wait = pollMs;
-      failing = undefined;
-    } catch (err) {
-      if (signal?.aborted || (err instanceof ApiError && err.status === 404)) throw err;
-      if (!passing(err)) throw new ImportLost(err);
-      failing ??= 0;
-      if (failing >= IMPORT_GIVE_UP_MS) throw new ImportLost(err);
-      const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
-      wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
-    }
-  }
-  if (job.state === "refused") {
-    throw new ApiError(job.status, personSentence(job.detail, job.status), job.retry_after);
-  }
-  return job.result;
+  return settled(started, (id) => `/packages/import/${encodeURIComponent(id)}`, {
+    pollMs,
+    giveUpMs: IMPORT_GIVE_UP_MS,
+    signal,
+    lost: (err) => new ImportLost(err),
+  });
 };
-export const rerunVersion = (id: number) =>
-  req<RerunResponse>(`/versions/${id}/rerun`, { method: "POST" });
+
+/** How often a change still being made is read again. */
+const CHANGE_POLL_MS = 1000;
+
+/** How long reads of a change may keep failing before the reading gives up: a
+ * change is made within minutes and kept half an hour once it has ended
+ * (`NODE_JOB_KEEP_SECS`). Counted as an import's are. */
+const CHANGE_GIVE_UP_MS = (15 + 30) * 60_000;
+
+/** The reading of a change stopped before it settled, for a reason that says
+ * nothing about how it ends: it may still be written. */
+export class ChangeLost extends Error {
+  constructor(public reason: unknown) {
+    super(
+      "Lost track of this change while it was being made; it may still be written — look at the versions again in a moment.",
+    );
+    this.name = "ChangeLost";
+  }
+}
+
+/** Ask for a change to a version's tree — a node edit, or a re-run of a tree —
+ * and read it to its end.
+ *
+ * Such a route answers with its body where the change ends within its short
+ * wait, and otherwise with a 202 naming a job the change goes on as: taken for
+ * the answer, a 202 would read as a change made that is not made yet. This
+ * reads the job until it settles, so a caller gets the route's body or an
+ * `ApiError` either way; `onPending` is told once that the change outlasted
+ * its request, for a caller that shows it is still going. Rejects with
+ * {@link ChangeLost} where the reading ended without an answer. */
+export async function changeRequest<T>(
+  path: string,
+  init?: RequestInit,
+  options: { pollMs?: number; signal?: AbortSignal; onPending?: () => void } = {},
+): Promise<T> {
+  const res = await fetch(apiTarget(path).toString(), { ...init, headers: outgoingHeaders(init) });
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res), retryAfterSecs(res));
+  const body = (await res.json()) as T | Job<T>;
+  if (res.status !== 202) return body as T;
+  options.onPending?.();
+  return settled(body as Job<T>, (id) => `/versions/jobs/${encodeURIComponent(id)}`, {
+    pollMs: options.pollMs ?? CHANGE_POLL_MS,
+    giveUpMs: CHANGE_GIVE_UP_MS,
+    signal: options.signal,
+    lost: (err) => new ChangeLost(err),
+  });
+}
+
+/** Re-run a version. One that records a tree is rebuilt from it, which for a
+ * kit may outlast its request: see {@link changeRequest}. */
+export const rerunVersion = (
+  id: number,
+  options: { pollMs?: number; signal?: AbortSignal; onPending?: () => void } = {},
+) => changeRequest<RerunResponse>(`/versions/${id}/rerun`, { method: "POST" }, options);
 export const setCurrent = (projectId: number, versionId: number) =>
   req<{ current_version_id: number }>(`/projects/${projectId}/current`, {
     method: "POST",
