@@ -327,8 +327,11 @@ async def load_house(
     # refused part-way would leave an item with neither. No check a load from a
     # directory runs reads the code, so this one does.
     codes = [await asyncio.to_thread(_read_step_code, item, step) for step in manifest.steps]
-    for step, code in zip(manifest.steps, codes, strict=True):
-        unrecorded = unrecordable(await asyncio.to_thread(extract_params, code))
+    # Read once a step and kept for its version below: a kit's script is parsed
+    # whole each time, in a stretch that holds the process doing it.
+    params = [await asyncio.to_thread(extract_params, code) for code in codes]
+    for step, read in zip(manifest.steps, params, strict=True):
+        unrecorded = unrecordable(read)
         if unrecorded is not None:
             raise ValueError(f"{manifest.id}: {step.code}: {unrecorded}")
     if reload and loaded_as is not None:
@@ -352,7 +355,9 @@ async def load_house(
         session = await store.get_or_create_session(project.id)
         parent: int | None = None
         last_vid: int | None = None
-        for step, code, (volume, bbox) in zip(manifest.steps, codes, filed_geometry, strict=True):
+        for step, code, read, (volume, bbox) in zip(
+            manifest.steps, codes, params, filed_geometry, strict=True
+        ):
             # Surface the script's editable ``params`` block the same way
             # the live generation path does, so catalog items are parametric in the UI.
             version = await store.add_version(
@@ -362,7 +367,7 @@ async def load_house(
                 ok=True,
                 volume=volume,
                 bbox=bbox,
-                parameters=await asyncio.to_thread(extract_params, code),
+                parameters=read,
                 parent_version_id=parent,
                 parts=_part_record(step),
                 # Its files were made at its domain's scale, which an edit of a

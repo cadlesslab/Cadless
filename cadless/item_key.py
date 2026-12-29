@@ -38,6 +38,7 @@ __all__ = [
     "HELPER_SOURCES",
     "PARAM_TYPES",
     "RUN_AND_BAKE_FILES",
+    "Recipe",
     "SHIPPED_FONTS",
     "ItemKeyError",
     "canonical_params",
@@ -51,6 +52,7 @@ __all__ = [
     "leaf_key",
     "location_pose",
     "part_key",
+    "read_recipe",
     "REQUIREMENTS_ENTRY",
     "requirements_digest",
     "runtime_digest",
@@ -355,8 +357,82 @@ HELPER_SOURCES: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 
 
+class Recipe:
+    """A recipe's source read once, for the calls that would each parse it again.
+
+    ``canonical_recipe``, ``helpers_called`` and ``leaf_key`` take one where they
+    take a source, and answer exactly as they do for its text: a parse of a large
+    recipe is seconds in which the process doing it does nothing else, and those
+    three would each make one. Made by ``read_recipe``, and for one caller at a
+    time: it is not safe to hand to two threads at once.
+    """
+
+    __slots__ = ("_canonical", "_helpers", "_text", "_tree", "source")
+
+    def __init__(self, source: str, tree: ast.Module) -> None:
+        self.source = source
+        self._tree: ast.Module | None = tree
+        self._helpers: frozenset[str] | None = None
+        self._text: tuple[str | None] | None = None
+        self._canonical: tuple[bytes, tuple[str, ...]] | ItemKeyError | None = None
+
+    def _as_written(self) -> ast.Module:
+        # The tree as the source wrote it: parsed again where the canonical
+        # text, which changes the tree in place, was written from it first.
+        if self._tree is None:
+            self._tree = _parse_recipe(self.source)
+        return self._tree
+
+    def _helpers_called(self) -> frozenset[str]:
+        if self._helpers is None:
+            self._helpers = _helpers_in(self._as_written())
+        return self._helpers
+
+    def _text_refusal(self) -> str | None:
+        if self._text is None:
+            self._text = (_text_refusal_in(self._as_written()),)
+        return self._text[0]
+
+    def _canonical_recipe(self, whole: bool = False) -> tuple[bytes, tuple[str, ...]]:
+        # Writing the canonical text changes the tree in place and lets it go.
+        # ``whole`` is for a caller that reads the rest too: it is read from the
+        # tree first, rather than from a second parse after. A caller after the
+        # text alone is not made to pay for two walks it does not ask for.
+        if self._canonical is None:
+            if whole:
+                self._helpers_called()
+                self._text_refusal()
+            tree, self._tree = self._as_written(), None
+            try:
+                self._canonical = _canonical_of(tree)
+            except ItemKeyError as error:
+                self._canonical = error
+            except RecursionError as error:
+                # Kept as the refusal a caller is given for it, since the tree
+                # it would be worked out from again is gone.
+                refusal = ItemKeyError(f"called too deep to finish: {error}")
+                refusal.__cause__ = error
+                self._canonical = refusal
+        if isinstance(self._canonical, ItemKeyError):
+            raise self._canonical
+        return self._canonical
+
+
 @_refused_when_too_deep
-def canonical_recipe(source: str) -> bytes:
+def read_recipe(source: str) -> Recipe:
+    """``source`` parsed once, as a ``Recipe`` to pass wherever a source is taken.
+
+    Raises ``ItemKeyError`` unless ``source`` is text that Python can parse.
+    """
+    return Recipe(source, _parse_recipe(source))
+
+
+def _read(source: object) -> Recipe:
+    return source if isinstance(source, Recipe) else Recipe(source, _parse_recipe(source))
+
+
+@_refused_when_too_deep
+def canonical_recipe(source: str | Recipe) -> bytes:
     """``source`` as the text a leaf key covers: what it does, short of its params values.
 
     The module is parsed and written back with ``ast.unparse``, so comments and
@@ -374,12 +450,12 @@ def canonical_recipe(source: str) -> bytes:
     as the same program (``ast.unparse`` writes a few constructs, such as a brace or
     a 0x00 byte in a format spec, so that they read back as others or not at all).
     """
-    text, _names = _canonical_recipe(source)
+    text, _names = _read(source)._canonical_recipe()
     return text
 
 
 @_refused_when_too_deep
-def helpers_called(source: str) -> frozenset[str]:
+def helpers_called(source: str | Recipe) -> frozenset[str]:
     """The engine helpers in ``HELPER_SOURCES`` that ``source`` loads by name.
 
     Every load of a helper's bare name counts, even where the recipe binds that
@@ -388,7 +464,10 @@ def helpers_called(source: str) -> frozenset[str]:
 
     Raises ``ItemKeyError`` for a source that Python cannot parse.
     """
-    tree = _parse_recipe(source)
+    return _read(source)._helpers_called()
+
+
+def _helpers_in(tree: ast.Module) -> frozenset[str]:
     return frozenset(
         node.id
         for node in ast.walk(tree)
@@ -398,9 +477,9 @@ def helpers_called(source: str) -> frozenset[str]:
     )
 
 
-def _canonical_recipe(source: object) -> tuple[bytes, tuple[str, ...]]:
-    # The canonical text, and the names of the params literal in their order.
-    tree = _parse_recipe(source)
+def _canonical_of(tree: ast.Module) -> tuple[bytes, tuple[str, ...]]:
+    # The canonical text of the recipe parsed as ``tree``, which is changed in
+    # place, and the names of the params literal in their order.
     _check_shape(tree)
     _drop_docstrings(tree)
     names = _blank_params_literal(tree)
@@ -832,7 +911,7 @@ def runtime_digest(digests: Mapping[str, str]) -> str:
 
 @_refused_when_too_deep
 def leaf_key(
-    source: str, params: Mapping[str, object], types: Mapping[str, str], toolchain: str
+    source: str | Recipe, params: Mapping[str, object], types: Mapping[str, str], toolchain: str
 ) -> str:
     """The key of a leaf: the solid ``source`` builds with ``params`` under ``toolchain``.
 
@@ -855,9 +934,12 @@ def leaf_key(
     ``font_path`` or ``font_style``, since the font it would be drawn in would be
     in no part of the key.
     """
-    recipe, names = _canonical_recipe(source)
+    # Parsed once for the three that read it: the canonical text, the font rule
+    # and the helpers the toolchain must agree with.
+    read = _read(source)
+    recipe, names = read._canonical_recipe(whole=True)
     canonical = canonical_params(params, types)
-    refused = _text_refusal(source)
+    refused = read._text_refusal()
     if refused is not None:
         raise ItemKeyError(refused)
     undeclared, absent = sorted(set(names) - set(types)), sorted(set(types) - set(names))
@@ -867,11 +949,11 @@ def leaf_key(
             f"undeclared {_shown(undeclared)}, not in the literal {_shown(absent)}"
         )
     return hashlib.sha256(
-        b"\x00".join([recipe, canonical, _toolchain(toolchain, source)])
+        b"\x00".join([recipe, canonical, _toolchain(toolchain, read)])
     ).hexdigest()
 
 
-def _text_refusal(source: str) -> str | None:
+def _text_refusal_in(tree: ast.Module) -> str | None:
     # Why the recipe's text could be drawn in a font no part of the key names, or
     # None. Text is drawn only by a call to Text, by that name or as an attribute
     # (build123d.Text), naming a shipped family as a literal. Any other use of the
@@ -879,7 +961,6 @@ def _text_refusal(source: str) -> str | None:
     # font, and telling a recipe's own name from build123d's is not worth the risk
     # of keying a font-dependent solid.
     shipped = ", ".join(repr(family) for family in SHIPPED_FONTS)
-    tree = _parse_recipe(source)
     called = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _names_text(node.func):
@@ -956,7 +1037,7 @@ def _text_call_refusal(call: ast.Call, shipped: str) -> str | None:
     return None
 
 
-def _toolchain(toolchain: object, source: str) -> bytes:
+def _toolchain(toolchain: object, source: Recipe) -> bytes:
     # ``toolchain`` as UTF-8, once it is checked against what ``source`` calls
     # and against the form toolchain_identity writes.
     if not isinstance(toolchain, str) or "\x00" in toolchain:
@@ -975,7 +1056,7 @@ def _toolchain(toolchain: object, source: str) -> bytes:
         )
     if "helpers" not in parts:
         raise ItemKeyError(f"the toolchain {_shown(toolchain)} has no helpers part")
-    if (parts["helpers"] != "-") != bool(helpers_called(source)):
+    if (parts["helpers"] != "-") != bool(source._helpers_called()):
         raise ItemKeyError(
             "the toolchain's helpers part disagrees with the recipe about whether it "
             "calls a helper; pass toolchain_identity(helpers_called(source))"

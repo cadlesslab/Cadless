@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import enum
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -43,6 +45,7 @@ from cadless.item_key import (
     leaf_key,
     location_pose,
     part_key,
+    read_recipe,
     requirements_digest,
     runtime_digest,
     toolchain_identity,
@@ -1883,6 +1886,76 @@ def test_leaf_vectors(case: dict) -> None:
         pytest.skip(f"a case for Python {case['python']}")
     args = (case["source"], case["params"], case["types"], case["toolchain"])
     _expect(case, "key", lambda: leaf_key(*args))
+
+
+def _answer(asked: Callable[[], object]) -> object:
+    """What ``asked`` returns, or the refusal it raises, as its sentence."""
+    try:
+        return asked()
+    except ItemKeyError as refusal:
+        return f"refused: {refusal}"
+
+
+@pytest.mark.parametrize("case", _vectors("recipe") + _vectors("leaf"))
+def test_a_recipe_read_once_answers_every_call_as_its_source_does(case: dict) -> None:
+    """A ``Recipe`` stands for its source wherever one is taken: the same text,
+    helpers, key or refusal, whichever is asked first and however often. The
+    canonical text is written by changing the parsed tree in place, so what
+    else is read from that tree must not come to depend on the order."""
+    if case.get("python", PYTHON) != PYTHON:
+        pytest.skip(f"a case for Python {case['python']}")
+    source = case["source"]
+    keyed = "toolchain" in case
+
+    def asks(of: object) -> list[Callable[[], object]]:
+        calls: list[Callable[[], object]] = [
+            lambda: canonical_recipe(of),
+            lambda: sorted(helpers_called(of)),
+        ]
+        if keyed:
+            calls.append(lambda: leaf_key(of, case["params"], case["types"], case["toolchain"]))
+        return calls
+
+    wanted = [_answer(ask) for ask in asks(source)]
+    if isinstance(source, str) and not str(wanted[1]).startswith("refused"):
+        for order in itertools.permutations(range(len(wanted))):
+            read = read_recipe(source)
+            calls = asks(read)
+            # Twice over, so an answer kept by the first asking is given again.
+            assert {at: _answer(calls[at]) for at in (*order, *order)} == dict(enumerate(wanted))
+    else:
+        # Not text, or text no parse reads: refused as the source is, when read.
+        assert _answer(lambda: read_recipe(source)) == wanted[1]
+
+
+def test_a_leaf_key_parses_its_source_once_and_shares_that_with_the_helpers(monkeypatch) -> None:
+    """Each parse of a kit's script is seconds in which the process doing it does
+    nothing else. The key parsed its source three times, for the canonical
+    text, the font rule and the helpers, and a caller that asks for the
+    helpers first made a fourth: one parse now serves all four. The canonical
+    text is read back once more, which is a parse of another text."""
+    case = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)
+    args = (case["params"], case["types"], case["toolchain"])
+    parsed: list[str] = []
+    compiling = builtins.compile
+
+    def counted(source, *rest, **named):
+        parsed.append(source)
+        return compiling(source, *rest, **named)
+
+    monkeypatch.setattr(builtins, "compile", counted)
+
+    key = leaf_key(case["source"], *args)
+    alone = list(parsed)
+    parsed.clear()
+    read = read_recipe(case["source"])
+    helpers_called(read)
+    shared = leaf_key(read, *args)
+
+    monkeypatch.setattr(builtins, "compile", compiling)
+    assert key == shared == case["key"]
+    assert alone.count(case["source"]) == 1 and len(alone) == 2
+    assert parsed.count(case["source"]) == 1 and len(parsed) == 2
 
 
 @pytest.mark.parametrize("case", _vectors("item"))

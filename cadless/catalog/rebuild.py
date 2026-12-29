@@ -28,7 +28,7 @@ from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.assembly_tree import MAX_PARTS
 from cadless.catalog.pack import MAX_ENTRIES, MAX_UNCOMPRESSED_BYTES
 from cadless.config import Settings
-from cadless.item_key import ItemKeyError, helpers_called, leaf_key
+from cadless.item_key import ItemKeyError, helpers_called, leaf_key, read_recipe
 from cadless.param_types import literal_types
 from cadless.params import extract_params
 from cadless.worker import ToolchainUnnamed, accepted_toolchain
@@ -409,7 +409,10 @@ def step_key(code: str, toolchain: str | None) -> tuple[str | None, str | None]:
     try:
         params = extract_params(code)
         types = literal_types(params)
-        accepted_toolchain(toolchain, helpers_called(code))
-        return leaf_key(code, params, types, toolchain), None
+        # Read once for both: a kit's script is parsed whole each time, in a
+        # stretch that holds the process doing it.
+        recipe = read_recipe(code)
+        accepted_toolchain(toolchain, helpers_called(recipe))
+        return leaf_key(recipe, params, types, toolchain), None
     except (ItemKeyError, ToolchainUnnamed) as error:
         return None, str(error)
