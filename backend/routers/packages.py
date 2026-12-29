@@ -823,12 +823,15 @@ async def _write_in(
     # The catalog reaches the store once, at startup: there is no watcher and
     # no scan loop. An item that only got as far as disk would not be openable
     # until the next restart. Awaited bare, unlike the two calls above: the
-    # loader hands its own file work to a worker thread. The records of what
-    # it replaces are cleared first, since the loader would otherwise read the
-    # package's id as already loaded.
+    # loader hands its own file work to a worker thread. What it replaces keeps
+    # its records until it has loaded: the loader sets a loaded copy of the
+    # package's own id aside for as long as the load takes and gives it back
+    # if the load stops, and the records of any other id in the way are
+    # cleared only after.
     try:
-        await _clear_replaced(store, ledger, placed.replaced)
-        project_id = await load_house(store, ledger, imported.item_dir)
+        project_id = await load_house(
+            store, ledger, imported.item_dir, reload=bool(placed.replaced)
+        )
     except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to
         # take back. Left in place with no row, nothing lists the item, no
@@ -840,7 +843,7 @@ async def _write_in(
             await asyncio.to_thread(discard_item_dir, imported.item_dir)
         except Exception:
             logger.exception("could not take back the received files of %s", imported.item_dir.name)
-        await _restore(store, ledger, placed.aside)
+        await _restore(store, ledger, placed)
         # A load that could not have the item's closure read, to find its
         # tree: busy, closing, or this machine's failure. Taken back whole
         # rather than kept without its tree, and answered as a reading is.
@@ -853,6 +856,9 @@ async def _write_in(
         if isinstance(stopped, CatalogImportUnavailable):
             raise HTTPException(status_code=500, detail=str(stopped)) from stopped
         raise
+    await _clear_replaced(
+        store, ledger, [seen for seen in placed.replaced if seen.occupant != imported.manifest.id]
+    )
     for moved, _ in placed.aside:
         await asyncio.to_thread(discard_set_aside, moved)
     # The manifest as checked and written, not as it arrived — what the panel is
@@ -1074,39 +1080,43 @@ def _put_back(aside: list[tuple[Path, Path]]) -> list[Path]:
     return returned
 
 
-async def _restore(store: ScopedStore, ledger: Ledger, aside: list[tuple[Path, Path]]) -> None:
-    """Put back what a replacement that did not load was placed over, and load it.
+async def _restore(store: ScopedStore, ledger: Ledger, placed: _Placed) -> None:
+    """Put back what a replacement that did not load was placed over.
 
-    Its records may be cleared by then, and nothing else loads an item before
-    the next start: put back without loading, it would be on disk but listed
-    nowhere until then. One whose records are still there is skipped by the
-    load as already loaded. A load that fails is logged rather than raised, so
-    what stopped the replacement is what the caller is told.
+    Its records were never cleared, so a copy put back is listed as it was, as
+    the project it was, with nothing read or loaded again: the caller holds the
+    import gate, and a load here would wait for a reading's turn under it. A
+    copy that could not be put back has its records cleared instead, since what
+    stands in its place is not it: it is kept aside, to be put back by hand.
+    A clear that fails is logged rather than raised, so what stopped the
+    replacement is what the caller is told.
     """
-    for was in await asyncio.to_thread(_put_back, aside):
+    returned = await asyncio.to_thread(_put_back, placed.aside)
+    for seen in placed.replaced:
+        if seen.where is None or seen.where in returned:
+            continue
         try:
-            await load_house(store, ledger, was)
+            await clear_house(store, ledger, seen.occupant)
         except Exception:
-            logger.exception("put %s back, but could not load it again", was.name)
+            logger.exception("could not clear the record of %s, which is not back", seen.occupant)
 
 
 async def _clear_replaced(store: ScopedStore, ledger: Ledger, in_the_way: list[Occupation]) -> None:
-    """Clear the records of the ids a replacement answered to.
+    """Clear the records of the ids a replacement that has loaded answered to,
+    besides its own, which its load replaced.
 
     The caller holds the import gate. This does not take it — `DELETE /catalog`
-    does, and reusing that path here would deadlock.
+    does, and reusing that path here would deadlock. A record that cannot be
+    cleared is logged, not raised: the replacement is loaded and its files are
+    in place, so refusing it now would say an import failed that did not.
     """
-    try:
-        for seen in in_the_way:
+    for seen in in_the_way:
+        try:
             await clear_house(store, ledger, seen.occupant)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"The record of {seen.occupant!r} could not be cleared to replace it, "
-                "so the package was not loaded."
-            ),
-        ) from exc
+        except OSError:
+            logger.exception(
+                "replaced %r but could not clear its record; a start clears it", seen.occupant
+            )
 
 
 def _require_package_type(header: str) -> None:

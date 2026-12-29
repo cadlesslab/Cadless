@@ -721,10 +721,12 @@ def _failing_on(call: int, real, error: Exception):
     return stand_in
 
 
-def _replacing(tmp_path, monkeypatch, swapped: dict, *, then=None) -> tuple[HTTPException, bool]:
+def _replacing(
+    tmp_path, monkeypatch, swapped: dict, *, then=None, stopped=HTTPException
+) -> tuple[Exception, bool]:
     """Import the kit, run ``then``, and ask to replace the kit with each of the
-    router's names in ``swapped`` stood in for: the refusal, and whether the kit
-    is still loaded."""
+    router's names in ``swapped`` stood in for: the refusal, a ``stopped``, and
+    whether the kit is still loaded."""
     rebuild_without_a_worker(monkeypatch)
 
     async def go():
@@ -741,7 +743,7 @@ def _replacing(tmp_path, monkeypatch, swapped: dict, *, then=None) -> tuple[HTTP
             then()
         for name, stand_in in swapped.items():
             monkeypatch.setattr(packages_router, name, stand_in)
-        with pytest.raises(HTTPException) as refused:
+        with pytest.raises(stopped) as refused:
             await packages_router.place_package(
                 request, origin="again.cls", payload=carried(), overwrite=True, **placing_in
             )
@@ -799,15 +801,26 @@ def test_a_replacement_that_cannot_move_everything_aside_puts_back_what_it_moved
     }
 
 
-def test_a_replacement_whose_old_record_could_not_be_cleared_keeps_the_copy_that_was_there(
+def test_a_replacement_whose_old_record_could_not_be_set_aside_keeps_the_copy_that_was_there(
     tmp_path, monkeypatch
 ):
-    async def cannot_clear(*_args, **_kwargs):
+    """The old copy's record is no longer cleared ahead of the load, which sets
+    it aside itself: where that fails the load has not begun, and the copy that
+    was there goes back as the item it was."""
+    from cadless.catalog import loader
+
+    async def cannot_set_aside(*_args, **_kwargs):
         raise OSError("the disk said no")
 
-    refused, held = _replacing(tmp_path, monkeypatch, {"clear_house": cannot_clear})
+    stopped, held = _replacing(
+        tmp_path,
+        monkeypatch,
+        {},
+        then=lambda: monkeypatch.setattr(loader, "_set_aside", cannot_set_aside),
+        stopped=OSError,
+    )
 
-    assert "could not be cleared" in refused.detail and "not loaded" in refused.detail
+    assert "the disk said no" in str(stopped)
     assert held and not nothing_imported()
 
 

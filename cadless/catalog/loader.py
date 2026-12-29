@@ -13,6 +13,8 @@ import asyncio
 import hashlib
 import logging
 import os
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from cadless import exporters
@@ -334,12 +336,72 @@ async def load_house(
         unrecorded = unrecordable(read)
         if unrecorded is not None:
             raise ValueError(f"{manifest.id}: {step.code}: {unrecorded}")
-    if reload and loaded_as is not None:
-        await clear_house(store, ledger, manifest.id)
+    filed_geometry = _filed_geometry(manifest)
+    # So is the item's node, which for an opened kit is a reading of its whole
+    # closure with a turn to wait for: the one step of a load that a busy
+    # machine refuses, taken before there is a row to take back or a loaded
+    # copy cleared.
+    node = None
+    if codes and codes[-1]:
+        node = await _node_read(house_dir, manifest, codes[-1], filed_geometry[-1][1])
     if content_hash is None:
         content_hash = await asyncio.to_thread(item_content_hash, house_dir, manifest)
-    filed_geometry = _filed_geometry(manifest)
+    # The copy this load replaces is not cleared: its project is set aside
+    # under another mark and its entry remembered, and both go back if the load
+    # stops. Cleared first, a load that then failed left the item with neither
+    # copy, and loading the old one again makes it a new project, which every
+    # copy made from it no longer links back to.
+    aside = None
+    if reload and loaded_as is not None:
+        aside = await _set_aside(store, ledger, manifest.id, loaded_as)
+    try:
+        project_id = await _load(
+            store,
+            ledger,
+            house_dir,
+            item,
+            manifest,
+            codes,
+            params,
+            filed_geometry,
+            node,
+            content_hash,
+        )
+    except BaseException:
+        if aside is not None:
+            # Logged rather than raised, so what stopped the load is what the
+            # caller is told; a start puts back what this could not.
+            try:
+                await _put_back(store, ledger, aside)
+            except Exception:
+                logger.exception("could not put back the loaded copy of %r", manifest.id)
+        raise
+    if aside is not None:
+        try:
+            await store.delete_project(aside.project_id)
+        except Exception:
+            logger.exception(
+                "loaded %r but could not remove project %d, which it replaces",
+                manifest.id,
+                aside.project_id,
+            )
+    return project_id
 
+
+async def _load(
+    store: BuildStore,
+    ledger: Ledger,
+    house_dir: Path,
+    item: Path,
+    manifest: CatalogManifest,
+    codes: list[str],
+    params: list[dict],
+    filed_geometry: list,
+    node: CatalogNode | None,
+    content_hash: str,
+) -> int:
+    """Write the item read by :func:`load_house` into the store and the ledger, and
+    return its project's id. Whatever stops it takes the project back out."""
     # Marked as a catalog item in the same insert that creates it, so there is no
     # moment where it exists on disk as an ordinary, editable project.
     project = await store.create_project(manifest.name, catalog_item_id=manifest.id)
@@ -393,7 +455,8 @@ async def load_house(
 
         if last_vid is not None:
             await store.set_current_version(project.id, last_vid)
-            await _hold_catalog_node(store, project.id, house_dir, manifest, loading=True)
+            if node is not None:
+                await store.record_catalog_node(last_vid, node.key, node.document, node.interface)
         # The baked item thumbnail (#21) rides on the final version so the API can
         # serve it through the ordinary per-version artifact route.
         has_thumbnail = False
@@ -454,6 +517,93 @@ async def load_house(
             logger.exception("could not take back the part-loaded row of %r", manifest.id)
         raise
     return project.id
+
+
+#: What stands before a catalog item's id on the project of a loaded copy while
+#: the load that replaces it runs: the project stays a catalog item, read-only,
+#: and no longer answers to the id. No item's id opens with a control character.
+_SET_ASIDE = "\x1freplaced\x1f"
+
+
+@dataclass(frozen=True)
+class _Aside:
+    """A loaded copy set aside for the load that replaces it: its project, and
+    the ledger entry it had, ``None`` where it had none that could be read."""
+
+    house_id: str
+    project_id: int
+    entry: dict | None
+
+
+async def _set_aside(store: BuildStore, ledger: Ledger, house_id: str, project_id: int) -> _Aside:
+    """Take the id ``house_id`` off the project loaded as it, for the load that
+    replaces it, leaving the project and everything that links to it."""
+    try:
+        entry = await asyncio.to_thread(ledger.get, house_id)
+    except LedgerUnreadable:
+        entry = None
+    mark = _SET_ASIDE + house_id
+    # One a stopped process left under the same mark is older than the copy
+    # being set aside now, and nothing answers to it.
+    stale = await store.project_id_for_catalog_item(mark)
+    if stale is not None:
+        await store.delete_project(stale)
+    await store.set_catalog_item_id(project_id, mark)
+    return _Aside(house_id, project_id, entry)
+
+
+async def _put_back(store: BuildStore, ledger: Ledger, aside: _Aside) -> None:
+    """Give the copy set aside its id and its ledger entry again, as they were."""
+    await store.set_catalog_item_id(aside.project_id, aside.house_id)
+    if aside.entry is not None:
+        try:
+            await asyncio.to_thread(ledger.put_back, aside.house_id, aside.entry)
+        except (LedgerUnreadable, LedgerBusy, OSError):
+            # The project is back and read-only either way; what is missing is
+            # what the catalog panel shows about it, as after any such load.
+            logger.warning(
+                "put back %s but could not record its catalog details again", aside.house_id
+            )
+
+
+async def settle_set_aside(store: AnyStore, ledger: Ledger) -> None:
+    """Settle what a process stopped while replacing a loaded item left set aside.
+
+    For a start, before the catalog is loaded. Where nothing answers to the
+    item's id and its ledger entry still stands, the replacement never loaded:
+    the copy set aside takes its id back, and the load that follows compares it
+    with what is on disk as it does any loaded item. Otherwise it is removed:
+    the replacement is loaded, or the entry it would be compared by is gone and
+    the item is loaded afresh.
+    """
+    store = system_view(store)
+    for project_id, marked in (await store.catalog_item_ids()).items():
+        if not marked.startswith(_SET_ASIDE):
+            continue
+        house_id = marked[len(_SET_ASIDE) :]
+        entry = await asyncio.to_thread(_stored_content_hash, ledger, house_id)
+        if await store.project_id_for_catalog_item(house_id) is None and entry is not None:
+            await store.set_catalog_item_id(project_id, house_id)
+            logger.warning("put back %s, set aside by a replacement that was cut short", house_id)
+        else:
+            await store.delete_project(project_id)
+            logger.warning("removed a copy of %s a replacement cut short left aside", house_id)
+
+
+async def _node_read(
+    house_dir: Path, manifest: CatalogManifest, code: str, size: Sequence[float] | None
+) -> CatalogNode | None:
+    """The node of the item in ``house_dir`` (:func:`_node_of`), or ``None`` where
+    it holds none a search finds, which is logged. Raises
+    :class:`CatalogImportUnavailable` where its closure could not be read now:
+    busy, closing, or the reading failed. That says nothing of the item, so
+    whoever asked for the load is told the machine could not, rather than
+    handed an item without its tree."""
+    try:
+        return await asyncio.to_thread(_node_of, house_dir, manifest, code, size)
+    except (ValueError, LookupError):
+        logger.warning("%s holds no node a search finds", manifest.id, exc_info=True)
+        return None
 
 
 def _node_of(
@@ -518,17 +668,16 @@ async def _hold_catalog_node(
     project_id: int,
     house_dir: Path,
     manifest: CatalogManifest,
-    *,
-    loading: bool = False,
 ) -> None:
     """Have the catalog item's current version hold its node, unless it holds one.
 
-    Asked on every load, a skipped one included, so an item loaded before
-    catalog versions held nodes, or whose load stopped before its node was
-    recorded, is given its own at the next start; and only where it holds none,
-    so the node of a version is written once (:func:`_node_of`). Best effort, as the ledger's details are: the
-    item is loaded and read-only either way, and what a node that is not
-    recorded costs is that a search does not find it, which is logged.
+    Asked on every load that skips an item already loaded, so an item loaded
+    before catalog versions held nodes, or whose node could not be read then,
+    is given its own at the next start; and only where it holds none, so the
+    node of a version is written once (:func:`_node_of`). Best effort, as the
+    ledger's details are: the item is loaded and read-only either way, and what
+    a node that is not recorded costs is that a search does not find it, which
+    is logged.
     """
     project = await store.get_project(project_id)
     if project is None or project.current_version_id is None:
@@ -547,11 +696,7 @@ async def _hold_catalog_node(
         )
     except CatalogImportUnavailable:
         # The closure could not be read now: busy, closing, or the reading
-        # failed. No node is written, so the next start asks again. A load in
-        # progress is stopped by it, so whoever asked for it is told the
-        # machine could not, rather than handed an item without its tree.
-        if loading:
-            raise
+        # failed. No node is written, so the next start asks again.
         logger.warning(
             "%s's version %d holds no node yet: its closure could not be read now",
             manifest.id,

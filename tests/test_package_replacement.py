@@ -19,10 +19,13 @@ import pytest
 from fastapi import HTTPException
 
 from backend.routers import packages as packages_router
+from cadless.catalog import loader
+from cadless.catalog.confined import ReadingBusy
 from cadless.catalog.importer import imported_catalog_root, imported_domain_dir
+from cadless.catalog.ledger import Ledger
 from cadless.config import settings
 from cadless.identity import LOCAL
-from cadless.scoped_store import ScopedStore
+from cadless.scoped_store import ScopedStore, system_view
 from cadless.store import Store
 from tests.cls_fixtures import rebuild_without_a_worker
 
@@ -114,6 +117,11 @@ def _loads_failing(monkeypatch, failing: dict) -> None:
     monkeypatch.setattr(packages_router, "load_house", numbered)
 
 
+def packages_router_gate(place) -> asyncio.Lock:
+    """The import gate the placements made through ``place`` took."""
+    return place.gate
+
+
 def _run(tmp_path, steps):
     async def go():
         store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
@@ -123,6 +131,7 @@ def _run(tmp_path, steps):
         )
 
         async def place(payload: bytes, *, overwrite: bool = False):
+            place.gate = request.app.state.import_gate
             return await packages_router.place_package(
                 request,
                 store=ScopedStore(store, LOCAL),
@@ -137,35 +146,136 @@ def _run(tmp_path, steps):
     return asyncio.run(go())
 
 
-def test_a_clear_that_fails_part_way_puts_both_copies_back(tmp_path, monkeypatch):
-    """The one whose record was cleared is loaded again; the one whose record
-    stayed is skipped as loaded, and keeps its project."""
-    clear = packages_router.clear_house
-    cleared: list[str] = []
+def _entry(store: Store, item_id: str) -> dict | None:
+    return Ledger(Path(store.db_path).parent / "catalog-ledger.json").get(item_id)
 
-    async def the_second_fails(store, ledger, house_id):
-        cleared.append(house_id)
-        if len(cleared) == 2:
-            raise OSError("the disk said no")
-        return await clear(store, ledger, house_id)
+
+def test_a_replacement_whose_load_has_no_turn_at_reading_leaves_what_it_replaced_as_it_was(
+    tmp_path, monkeypatch
+):
+    """A load reads the item's node, which for an opened kit waits for a reading's
+    turn. The replaced copy's records were cleared before that load, so one
+    that got no turn put the copy back with no project and no ledger entry,
+    then loaded it again under the import gate, waiting for another turn; with
+    none, it sat on disk listed nowhere until the next start made it a new
+    project, which a copy made from the old one no longer links back to.
+
+    The records now stay until the replacement has loaded: the copy keeps its
+    project, its entry and its copies' links, and nothing is read to put it back.
+    """
+    reads: list[str] = []
+
+    def no_turn(house_dir, manifest, code, size):
+        reads.append(manifest.id)
+        raise ReadingBusy("this machine is busy reading other code")
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        (project_id,) = await store.catalog_item_ids()
+        copy = await store.clone_project(project_id, owner=LOCAL.key)
+        before = (await store.catalog_item_ids(), _entry(store, "kit"))
+        monkeypatch.setattr(loader, "_node_of", no_turn)
+        with pytest.raises(HTTPException) as refused:
+            await place(_package("kit", code=OTHER), overwrite=True)
+        gate_free = not packages_router_gate(place).locked()
+        after = (await store.catalog_item_ids(), _entry(store, "kit"))
+        source = (await store.get_project(copy.id)).derived_from_project_id
+        return before, after, refused.value, source, project_id, gate_free
+
+    before, after, refused, source, project_id, gate_free = _run(tmp_path, steps)
+
+    assert refused.status_code == 503
+    assert "Retry-After" in refused.headers
+    # One reading asked for, the replacement's: none to put the copy back.
+    assert reads == ["kit"]
+    assert gate_free
+    assert after == before
+    assert list(after[0]) == [project_id] == [source]
+    assert after[1] is not None
+    assert _on_disk() == {_where("mechanical"): ("kit", False)}
+    assert _set_aside() == []
+
+
+def test_a_replacement_that_stops_once_its_project_is_made_gives_the_copy_its_records_back(
+    tmp_path, monkeypatch
+):
+    """Past its reading a load can still stop, on the database or the disk: the
+    copy it replaces is set aside for it, not cleared, and comes back as the
+    project it was, with the ledger entry it had."""
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        before = (await store.catalog_item_ids(), _entry(store, "kit"))
+
+        async def stops(*args, **kwargs):
+            # The replacement's project stands, and the copy's is set aside.
+            marks = sorted((await store.catalog_item_ids()).values())
+            assert marks == ["\x1freplaced\x1fkit", "kit"], marks
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(Store, "add_version", stops)
+        with pytest.raises(OSError, match="No space"):
+            await place(_package("kit", code=OTHER), overwrite=True)
+        return before, (await store.catalog_item_ids(), _entry(store, "kit"))
+
+    before, after = _run(tmp_path, steps)
+
+    assert after == before
+    assert _on_disk() == {_where("mechanical"): ("kit", False)}
+    assert _set_aside() == []
+
+
+def test_a_start_settles_what_a_replacement_cut_short_left_set_aside(tmp_path):
+    """A process killed while it replaces a loaded item leaves that item's project
+    set aside, answering to no id. A start gives it its id back where the
+    replacement never loaded, to be compared with what is on disk like any
+    loaded item, and removes it where the replacement did."""
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        await place(_package("other"))
+        ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+        loaded = {item: project for project, item in (await store.catalog_item_ids()).items()}
+        # Cut short before the replacement of "kit" loaded...
+        await store.set_catalog_item_id(loaded["kit"], "\x1freplaced\x1fkit")
+        # ...and after the replacement of "other" did.
+        await store.set_catalog_item_id(loaded["other"], "\x1freplaced\x1fother")
+        replacement = await system_view(store).create_project("other", catalog_item_id="other")
+
+        await loader.settle_set_aside(store, ledger)
+
+        return loaded, replacement.id, await store.catalog_item_ids()
+
+    loaded, replacement, after = _run(tmp_path, steps)
+
+    assert after == {loaded["kit"]: "kit", replacement: "other"}
+
+
+def test_a_record_that_cannot_be_cleared_once_the_replacement_loaded_does_not_refuse_it(
+    tmp_path, monkeypatch, caplog
+):
+    """Two copies stand in the way, of two ids. The package's own is replaced by
+    its load; the other's record is cleared after, and where that fails the
+    replacement is in all the same: it is said in the log, not as a refusal of
+    an import that landed."""
+    clear = packages_router.clear_house
+
+    async def fails(store, ledger, house_id):
+        await clear(store, ledger, house_id)
+        raise OSError("the disk said no")
 
     async def steps(store, place):
         await place(_package("Kit", domain="house"))
         await place(_package("kit"))
-        before = await store.catalog_item_ids()
-        monkeypatch.setattr(packages_router, "clear_house", the_second_fails)
-        with pytest.raises(HTTPException) as refused:
-            await place(_package("Kit", code=OTHER), overwrite=True)
-        return before, refused.value, await store.catalog_item_ids()
+        monkeypatch.setattr(packages_router, "clear_house", fails)
+        placed = await place(_package("Kit", code=OTHER), overwrite=True)
+        return placed, await store.catalog_item_ids()
 
-    before, refused, after = _run(tmp_path, steps)
+    placed, after = _run(tmp_path, steps)
 
-    assert refused.status_code == 500
-    assert sorted(after.values()) == ["Kit", "kit"]
-    assert [p for p, i in after.items() if i == "kit"] == [
-        p for p, i in before.items() if i == "kit"
-    ]
-    assert _on_disk() == {_where("house"): ("Kit", False), _where("mechanical"): ("kit", False)}
+    assert after == {placed["project_id"]: "Kit"}
+    assert "could not clear its record" in caplog.text
+    assert _on_disk() == {_where("mechanical"): ("Kit", True)}
     assert _set_aside() == []
 
 
@@ -204,13 +314,16 @@ def test_a_replacement_cancelled_while_it_loads_leaves_the_copy_it_replaced(tmp_
 
     async def steps(store, place):
         await place(_package("kit"))
+        before = await store.catalog_item_ids()
         with pytest.raises(asyncio.CancelledError):
             await place(_package("kit", code=OTHER), overwrite=True)
-        return await store.catalog_item_ids()
+        return before, await store.catalog_item_ids()
 
-    after = _run(tmp_path, steps)
+    before, after = _run(tmp_path, steps)
 
     assert list(after.values()) == ["kit"]
+    # As the project it was, not loaded again as a new one.
+    assert after == before
     assert _on_disk() == {_where("mechanical"): ("kit", False)}
     assert _set_aside() == []
 

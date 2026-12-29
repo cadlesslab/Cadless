@@ -453,8 +453,9 @@ def test_a_start_that_cannot_read_a_closure_writes_no_node_and_asks_again_next_t
     manifest = SimpleNamespace(id="kit")
 
     asyncio.run(loader._hold_catalog_node(Held(), 1, tmp_path, manifest))
+    # A load is stopped by it instead, before it has written anything.
     with pytest.raises(confined.ReadingBusy):
-        asyncio.run(loader._hold_catalog_node(Held(), 1, tmp_path, manifest, loading=True))
+        asyncio.run(loader._node_read(tmp_path, manifest, "result = 1", None))
 
     assert recorded == []
 

@@ -290,9 +290,12 @@ async def _autoload_catalog(store: Store) -> None:
     from cadless.catalog.domains import all_domains
     from cadless.catalog.importer import imported_domain_dir
     from cadless.catalog.ledger import LedgerUnreadable
-    from cadless.catalog.loader import backfill_catalog_item_ids, load_all
+    from cadless.catalog.loader import backfill_catalog_item_ids, load_all, settle_set_aside
 
     ledger = ledger_for(store)
+    # First: a process stopped while it replaced a loaded item left that
+    # item's project set aside, and the loads below go on what is loaded.
+    await settle_set_aside(store, ledger)
     # Databases loaded before ``projects.catalog_item_id`` existed keep the mapping
     # only in the ledger, so copy it onto the rows before anything serves a request:
     # until that happens their catalog items read as ordinary editable projects.
