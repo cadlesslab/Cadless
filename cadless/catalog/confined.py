@@ -123,37 +123,40 @@ FLATTEN_CPU_TO_CLOCK = 2
 #: once it has, so they count none of this.
 _STARTING_SECONDS = 30
 
-#: The two kinds of turn a reading takes: one asked for inside a request, whose
-#: caller holds a connection open, and one a job asks for.
+#: The two kinds of turn a reading takes, each a lane of its own: one asked for
+#: inside a request, whose caller holds a connection open, and one a job asks
+#: for. A request's reading runs beside a job's, never behind it: an import
+#: reads for minutes, and a node edit asked meanwhile has ten seconds.
 REQUEST, JOB = "request", "job"
-
-#: How many requests' readings in a row may go ahead of a job's that is
-#: waiting. A request's goes before a job's, so two imports reading one after
-#: the other do not keep every node edit waiting past its ten seconds; past
-#: this many the oldest job's goes, so requests cannot keep an import waiting
-#: for good: it waits for at most this many of their readings, each held to
-#: its own limits, for each reading of its own.
-MOST_REQUESTS_AHEAD = 4
 
 #: What a reading is told where this process is closing.
 _CLOSING = "this machine is shutting down, so the code was not read: ask again once it is back"
 
+#: The seconds :class:`_Turns` waits for each lane where it is entered whole.
+_WHOLE_WAIT_SECONDS = 60.0
+
 
 class _Turns:
-    """One reading at a time, in this process, whoever asks: what a machine holds
-    for code it is reading is then one child's, not one for each caller. A
-    caller waits its turn in the thread it called from, for no longer than the
-    wait it names; among requests, and among jobs, first come first served."""
+    """One reading of each kind at a time, in this process, whoever asks: what a
+    machine holds for code it is reading is then two children's at most, a
+    request's and a job's, not one for each caller. A caller waits its turn in
+    the thread it called from, for no longer than the wait it names; within a
+    kind, first come first served, and neither kind waits for the other.
+
+    Rejected: one lane with requests let ahead of waiting jobs. A request then
+    still waited for the job that was reading, which is minutes: with two
+    imports reading one after the other, a gate asked for every second was
+    answered twice in fifteen.
+    """
 
     def __init__(self) -> None:
         self._changed = threading.Condition()
-        self._held = False
+        self._held = {REQUEST: False, JOB: False}
         self._waiting: dict[str, deque[object]] = {REQUEST: deque(), JOB: deque()}
-        self._ahead = 0
         self.closing = False
 
     def take(self, kind: str, wait: float) -> None:
-        """Take the turn, waiting ``wait`` seconds for it at most.
+        """Take the turn of ``kind``, waiting ``wait`` seconds for it at most.
 
         Raises :class:`ReadingBusy` where it did not come, or this process
         began closing first.
@@ -161,12 +164,13 @@ class _Turns:
         mine = object()
         deadline = time.monotonic() + max(0.0, wait)
         with self._changed:
-            self._waiting[kind].append(mine)
+            waiting = self._waiting[kind]
+            waiting.append(mine)
             try:
                 while True:
                     if self.closing:
                         raise ReadingBusy(_CLOSING)
-                    if not self._held and self._next() is mine:
+                    if not self._held[kind] and waiting[0] is mine:
                         break
                     left = deadline - time.monotonic()
                     if left <= 0:
@@ -175,39 +179,38 @@ class _Turns:
                             "ask again shortly"
                         )
                     self._changed.wait(left)
-                self._held = True
-                behind = bool(self._waiting[JOB]) and kind == REQUEST
-                self._ahead = self._ahead + 1 if behind else 0
+                self._held[kind] = True
             finally:
-                self._waiting[kind].remove(mine)
+                waiting.remove(mine)
                 self._changed.notify_all()
 
-    def _next(self) -> object | None:
-        """Whose turn is next: the oldest request's, unless a job has waited through
-        :data:`MOST_REQUESTS_AHEAD` of them, and otherwise the oldest job's."""
-        requests, jobs = self._waiting[REQUEST], self._waiting[JOB]
-        if requests and (not jobs or self._ahead < MOST_REQUESTS_AHEAD):
-            return requests[0]
-        return jobs[0] if jobs else None
-
-    def give(self) -> None:
+    def give(self, kind: str) -> None:
         with self._changed:
-            self._held = False
+            self._held[kind] = False
             self._changed.notify_all()
+
+    def held(self, kind: str) -> bool:
+        return self._held[kind]
 
     def close(self, closing: bool) -> None:
         with self._changed:
             self.closing = closing
             self._changed.notify_all()
 
-    def locked(self) -> bool:
-        return self._held
-
     def __enter__(self) -> None:
-        self.take(REQUEST, float("inf"))
+        """Hold both lanes, so no reading runs: for whatever must have none beside
+        it, a test above all. Raises :class:`ReadingBusy` where either is not
+        free within :data:`_WHOLE_WAIT_SECONDS`, holding neither."""
+        self.take(JOB, _WHOLE_WAIT_SECONDS)
+        try:
+            self.take(REQUEST, _WHOLE_WAIT_SECONDS)
+        except BaseException:
+            self.give(JOB)
+            raise
 
     def __exit__(self, *exc: object) -> None:
-        self.give()
+        self.give(REQUEST)
+        self.give(JOB)
 
 
 _ONE_AT_A_TIME = _Turns()
@@ -386,7 +389,7 @@ def flatten_closure(
 ) -> Written:
     """:func:`cadless.catalog.flatten.flatten_closure`, as :func:`flatten` is that
     module's: asked for inside a request, so its wait is a request's unless
-    given and its turn comes before a job's."""
+    given and its turn is a request's, which waits for no job's reading."""
     return _written(
         {"kind": "closure", "items": dict(items), "root": root, "parts": dict(parts or {})},
         seconds,
@@ -487,7 +490,8 @@ def runtime_names(wait: float = MOST_WAIT_IN_A_JOB, turn: str = JOB) -> dict[str
     read once for this process by a child that is handed nothing of a sender's,
     and kept: each reading that writes a script is handed them, and so does
     not load the modelling library to learn them. Two that ask at once before
-    any has answered each read them, one after the other.
+    any has answered each read them: one after the other where they are of
+    one kind, and beside each other where one is a request's.
 
     Raises :class:`ReadingBusy` or :class:`CatalogImportUnavailable` as a
     reading does, where the first one could not be made; a reading that failed
@@ -653,15 +657,20 @@ def _started() -> subprocess.Popen[bytes]:
 #: has read nothing: each child still answers one request and ends.
 KEEP_ONE_READY = True
 
-#: The child started for the next reading, if one is. Taken as a reading starts
-#: and set as it ends, so beside a child that is reading there is none.
+#: The child started for the next request's reading, if one is. A request's
+#: alone: it is the caller holding a connection open that the half second is
+#: saved for, and a job's reading, of seconds to minutes, starts its own. Taken
+#: as a request's reading starts and set as a reading ends with no request's
+#: running, so beside a request's child that is reading there is none.
 _spare: subprocess.Popen[bytes] | None = None
 
 
-def _ready() -> subprocess.Popen[bytes]:
-    """The child to ask: the one started when the last reading ended, where it
-    still runs, and otherwise a new one."""
+def _ready(kind: str) -> subprocess.Popen[bytes]:
+    """The child to ask for a reading of ``kind``: for a request's, the one kept
+    started where it still runs; otherwise a new one."""
     global _spare  # noqa: PLW0603 - one for the process
+    if kind != REQUEST:
+        return _started()
     with _children:
         spare, _spare = _spare, None
     if spare is not None:
@@ -671,13 +680,20 @@ def _ready() -> subprocess.Popen[bytes]:
     return _started()
 
 
-def _make_ready() -> None:
-    """Start the child the next reading asks, where one is kept. A machine that
+def _make_ready(ended: str) -> None:
+    """Start the child the next request's reading asks, where one is kept, as a
+    reading of the kind ``ended`` ends. Not as a job's ends beside a request's
+    that is still reading: that one starts the next as it ends. A machine that
     cannot start it now starts one when the reading comes."""
     global _spare  # noqa: PLW0603 - one for the process
     if not KEEP_ONE_READY or _ONE_AT_A_TIME.closing or unsupported() is not None:
         return
     with _children:
+        # Asked under the lock a request's reading takes the spare under, and
+        # after its turn is held: one starting now either finds this child or
+        # is seen here.
+        if ended != REQUEST and _ONE_AT_A_TIME.held(REQUEST):
+            return
         if _spare is None:
             with contextlib.suppress(OSError):
                 _spare = _started()
@@ -691,12 +707,12 @@ def _ended(child: subprocess.Popen[bytes]) -> None:
         child.communicate()
 
 
-#: Held while the child kept ready, or the one reading, is taken, set or ended:
-#: for no longer than that takes, so ending them never waits for a reading.
+#: Held while the child kept ready, or one that is reading, is taken, set or
+#: ended: for no longer than that takes, so ending them never waits for a reading.
 _children = threading.Lock()
 
-#: The child that is reading now, if one is.
-_reading: subprocess.Popen[bytes] | None = None
+#: The child that is reading now for each kind of turn, if one is.
+_reading: dict[str, subprocess.Popen[bytes] | None] = {REQUEST: None, JOB: None}
 
 
 def end_spare() -> None:
@@ -711,19 +727,19 @@ def end_spare() -> None:
 
 @atexit.register
 def close() -> None:
-    """Stop reading, as this process closes: every reading waiting for its turn is
-    told so at once, the one that is running is killed and told so, and the
-    child kept ready is ended. Nothing a reading does is written anywhere but
+    """Stop reading, as this process closes: every reading waiting for its turn, of
+    either kind, is told so at once, each one that is running is killed and
+    told so, and the child kept ready is ended. Nothing a reading does is written anywhere but
     its answer, so a reading stopped partway leaves nothing behind; whoever
     asked for it answers that the machine is shutting down, to be asked again.
     Returns without waiting for any of it. :func:`reopen` undoes it.
     """
     _ONE_AT_A_TIME.close(True)
     with _children:
-        reading = _reading
-    if reading is not None:
+        reading = [child for child in _reading.values() if child is not None]
+    for child in reading:
         with contextlib.suppress(OSError):
-            reading.kill()
+            child.kill()
     end_spare()
 
 
@@ -738,22 +754,23 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
 
     Takes the turn ``request`` names as its ``turn``, a job's unless it says a
     request's. Raises :class:`ReadingUnsupported` where this system cannot
-    limit a child, :class:`ReadingBusy` where another reading was still running
-    ``wait`` seconds on or this process is closing, and :class:`CatalogImportUnavailable` where the child could not
-    be started or ended some other way without an answer.
+    limit a child, :class:`ReadingBusy` where another reading of its kind was
+    still running ``wait`` seconds on or this process is closing, and
+    :class:`CatalogImportUnavailable` where the child could not be started or
+    ended some other way without an answer.
     """
-    global _reading  # noqa: PLW0603 - the one there is at a time
     why = unsupported()
     if why is not None:
         raise ReadingUnsupported(why)
-    _ONE_AT_A_TIME.take(str(request.get("turn", JOB)), wait)
+    kind = REQUEST if request.get("turn") == REQUEST else JOB
+    _ONE_AT_A_TIME.take(kind, wait)
     try:
         try:
-            child = _ready()
+            child = _ready(kind)
         except OSError as exc:
             raise _unreadable(f"the reading could not be started: {exc!r}") from exc
         with _children:
-            _reading = child
+            _reading[kind] = child
         try:
             out, err = child.communicate(pickle.dumps(dict(request)), timeout=wall)
         except subprocess.TimeoutExpired:
@@ -768,12 +785,12 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
             raise
         finally:
             with _children:
-                _reading = None
+                _reading[kind] = None
     finally:
         try:
-            _make_ready()
+            _make_ready(kind)
         finally:
-            _ONE_AT_A_TIME.give()
+            _ONE_AT_A_TIME.give(kind)
     if _ONE_AT_A_TIME.closing:
         # Killed by the closing, or ended as it began: either way its answer
         # is not gone on with.

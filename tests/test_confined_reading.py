@@ -661,8 +661,8 @@ def test_the_child_lowers_its_own_priority(monkeypatch):
 
 
 def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read(monkeypatch):
-    """One reading at a time, and a bounded wait for it: a request waits a short
-    while, a job as long as the one reading ahead of it can take."""
+    """One reading of a kind at a time, and a bounded wait for it: a request waits
+    a short while, a job as long as the one reading ahead of it can take."""
     started = _started(monkeypatch)
     monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.05)
     monkeypatch.setattr(confined, "MOST_WAIT_IN_A_JOB", 0.05)
@@ -894,7 +894,7 @@ def _fake_children(monkeypatch) -> tuple[list, list]:
     order: list = []
     gates: list = []
 
-    def ready():
+    def ready(kind):
         gates.append(threading.Event())
         return _Held(order, gates[-1])
 
@@ -902,65 +902,150 @@ def _fake_children(monkeypatch) -> tuple[list, list]:
     return order, gates
 
 
-def test_a_request_s_reading_goes_before_a_job_s_that_was_waiting_first(monkeypatch):
-    """Two imports reading one after the other would keep every node edit waiting
-    past its ten seconds: a request waits for the one reading that is running,
-    and no job's reading starts before it."""
+def _reading(order: list, count: int) -> None:
+    deadline = time.monotonic() + 10
+    while len(order) != count:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def test_a_request_s_reading_runs_beside_a_job_s_that_is_running(monkeypatch):
+    """Two imports reading one after the other kept every node edit waiting past
+    its ten seconds for as long as they read: a request's reading has a lane of
+    its own, and waits for no job's."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
     threads = [_asked("job-0", confined.JOB, done)]
-    _waiting(confined.JOB, 0)
-    while not order:
-        time.sleep(0.005)
+    _reading(order, 1)
     threads.append(_asked("job-1", confined.JOB, done))
     _waiting(confined.JOB, 1)
-    threads.append(_asked("job-2", confined.JOB, done))
-    _waiting(confined.JOB, 2)
-    threads.append(_asked("request-0", confined.REQUEST, done))
-    _waiting(confined.REQUEST, 1)
-    threads.append(_asked("request-1", confined.REQUEST, done))
-    _waiting(confined.REQUEST, 2)
 
-    for index in range(5):
-        while len(gates) <= index:
-            time.sleep(0.005)
-        gates[index].set()
+    threads.append(_asked("request-0", confined.REQUEST, done))
+    # Read while the first job's reading is still held, and ahead of no one.
+    _reading(order, 2)
+    assert order == ["job-0", "request-0"]
+    assert done == []
+    _waiting(confined.JOB, 1)
+
+    gates[1].set()
+    threads[2].join(30)
+    assert done == ["request-0"]
+    gates[0].set()
+    _reading(order, 3)
+    gates[2].set()
     for thread in threads:
         thread.join(30)
-
-    # One reading at a time; the requests first, each kind in the order it came.
-    assert order == ["job-0", "request-0", "request-1", "job-1", "job-2"]
-    assert done == order
+    assert order == ["job-0", "request-0", "job-1"]
 
 
-def test_requests_do_not_keep_a_job_s_reading_waiting_for_good(monkeypatch):
-    """A job waits for at most ``MOST_REQUESTS_AHEAD`` requests' readings for each
-    of its own, however many requests keep coming."""
-    assert confined.MOST_REQUESTS_AHEAD == 4
+@pytest.mark.parametrize("kind", [confined.REQUEST, confined.JOB])
+def test_two_readings_of_one_kind_run_one_after_the_other_first_come_first(monkeypatch, kind):
+    """What a machine holds for code being read is one child of each kind, not one
+    for each caller: a second request waits for the first, a second job for the
+    first, and each kind is served in the order it came."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
-    threads = [_asked("request-0", confined.REQUEST, done)]
-    while not order:
-        time.sleep(0.005)
-    threads.append(_asked("job-0", confined.JOB, done))
-    _waiting(confined.JOB, 1)
-    for number in range(1, 8):
-        threads.append(_asked(f"request-{number}", confined.REQUEST, done))
-        _waiting(confined.REQUEST, number)
+    threads = [_asked("first", kind, done)]
+    _reading(order, 1)
+    for number, name in enumerate(["second", "third", "fourth"], start=1):
+        threads.append(_asked(name, kind, done))
+        _waiting(kind, number)
+    # Held for longer than a thread takes to start its child, were it let.
+    time.sleep(0.1)
+    assert order == ["first"]
 
-    for index in range(9):
-        while len(gates) <= index:
-            time.sleep(0.005)
+    for index in range(4):
+        _reading(order, index + 1)
+        assert len(gates) == index + 1
         gates[index].set()
     for thread in threads:
         thread.join(30)
 
-    assert order == [
-        "request-0",
-        *(f"request-{n}" for n in range(1, 5)),
-        "job-0",
-        *(f"request-{n}" for n in range(5, 8)),
-    ]
+    assert order == done == ["first", "second", "third", "fourth"]
+
+
+def test_a_reading_that_gave_up_its_wait_leaves_nothing_waiting_and_keeps_no_turn(monkeypatch):
+    """A caller whose wait ran out is gone from its lane: left there, it would be
+    the oldest for good, and nothing of its kind would be read again."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    thread = _asked("running", confined.REQUEST, done)
+    _reading(order, 1)
+
+    with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
+        confined._run({"task": "script", "code": "late", "turn": confined.REQUEST}, 30.0, 0.05)
+
+    assert not confined._ONE_AT_A_TIME._waiting[confined.REQUEST]
+    after = _asked("after", confined.REQUEST, done)
+    _waiting(confined.REQUEST, 1)
+    gates[0].set()
+    _reading(order, 2)
+    gates[1].set()
+    thread.join(30)
+    after.join(30)
+    assert order == done == ["running", "after"]
+    assert not confined._ONE_AT_A_TIME.held(confined.REQUEST)
+
+
+def test_holding_the_turns_whole_holds_both_kinds_and_gives_both_back():
+    """What a test, or anything that must have no reading beside it, holds."""
+    with confined._ONE_AT_A_TIME:
+        for kind in (confined.REQUEST, confined.JOB):
+            assert confined._ONE_AT_A_TIME.held(kind)
+            with pytest.raises(confined.ReadingBusy):
+                confined._ONE_AT_A_TIME.take(kind, 0.01)
+    for kind in (confined.REQUEST, confined.JOB):
+        assert not confined._ONE_AT_A_TIME.held(kind)
+
+
+def test_the_child_kept_ready_is_a_request_s_and_none_stands_beside_one_reading(monkeypatch):
+    """The half second saved is a node edit's, whose caller holds a connection
+    open: a job's reading starts its own child and leaves the one kept, and one
+    is started as a job's reading ends only where no request's is running, so a
+    machine never holds a third child beside two that read."""
+    monkeypatch.setattr(confined, "KEEP_ONE_READY", True)
+    started: list = []
+    go = threading.Event()
+
+    class Child(_Held):
+        def __init__(self) -> None:
+            super().__init__([], go)
+            started.append(self)
+
+        def communicate(self, sent=None, timeout=None):
+            if sent is None:
+                return b"", b""
+            return super().communicate(sent, timeout)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(confined, "_started", Child)
+    spare = Child()
+    monkeypatch.setattr(confined, "_spare", spare)
+    done: list = []
+
+    job = _asked("job", confined.JOB, done)
+    while len(started) != 2:
+        time.sleep(0.005)
+    # The job's reading started its own and left the request's where it was.
+    assert confined._spare is spare
+    request = _asked("request", confined.REQUEST, done)
+    while confined._spare is not None:
+        time.sleep(0.005)
+    while confined._reading[confined.REQUEST] is not spare:
+        time.sleep(0.005)
+    assert len(started) == 2
+
+    # A job's reading that ends beside a request's starts none...
+    confined._make_ready(confined.JOB)
+    assert confined._spare is None and len(started) == 2
+    # ...and a request's that ends starts the next.
+    go.set()
+    job.join(30)
+    request.join(30)
+    assert sorted(done) == ["job", "request"]
+    assert len(started) == 3 and confined._spare is started[2]
 
 
 # --- closing --------------------------------------------------------------------------------
@@ -972,19 +1057,22 @@ def reopened():
     confined.reopen()
 
 
-def test_closing_tells_every_waiting_reading_at_once_and_stops_the_one_running(
+def test_closing_tells_every_waiting_reading_at_once_and_stops_both_that_are_running(
     monkeypatch, reopened
 ):
-    """A job's reading waits twelve minutes for its turn and runs for as long, in
-    a thread nothing can cancel: a process that is closing does not wait for
-    either. Nothing a reading does is written but its answer."""
+    """A job's reading waits half an hour for its turn and runs for as long, in a
+    thread nothing can cancel: a process that is closing does not wait for
+    either, of either kind. Nothing a reading does is written but its answer."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
-    threads = [_asked("running", confined.JOB, done)]
-    while not order:
-        time.sleep(0.005)
-    threads.append(_asked("waiting", confined.JOB, done))
+    threads = [_asked("job running", confined.JOB, done)]
+    _reading(order, 1)
+    threads.append(_asked("request running", confined.REQUEST, done))
+    _reading(order, 2)
+    threads.append(_asked("job waiting", confined.JOB, done))
     _waiting(confined.JOB, 1)
+    threads.append(_asked("request waiting", confined.REQUEST, done))
+    _waiting(confined.REQUEST, 1)
     began = time.monotonic()
 
     confined.close()
@@ -992,8 +1080,12 @@ def test_closing_tells_every_waiting_reading_at_once_and_stops_the_one_running(
         thread.join(30)
 
     assert time.monotonic() - began < 5
-    assert order == ["running"]
-    assert sorted(done) == [("running", confined._CLOSING), ("waiting", confined._CLOSING)]
+    assert order == ["job running", "request running"]
+    assert sorted(done) == [
+        (name, confined._CLOSING)
+        for name in ("job running", "job waiting", "request running", "request waiting")
+    ]
+    assert confined._reading == {confined.REQUEST: None, confined.JOB: None}
     with pytest.raises(confined.ReadingBusy, match="shutting down"):
         confined.gated(RECIPE)
 
