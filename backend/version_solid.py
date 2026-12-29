@@ -103,7 +103,8 @@ async def _keep(
 ) -> str | None:
     """:func:`_stored`, with the solids set apart in ``alone``."""
     try:
-        params = extract_params(code)
+        # Off the loop: a script of a megabyte is seconds of parsing.
+        params = await asyncio.to_thread(extract_params, code)
         if (alone / SOLID_FILE).is_file():
             return await store.keep_version_solid(
                 version_id,

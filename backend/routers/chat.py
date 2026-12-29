@@ -422,7 +422,8 @@ async def _current_model(
         size = version.bbox
     return (
         version.code,
-        version.parameters or extract_params(version.code),
+        # Off the loop: a script of a megabyte is seconds of parsing.
+        version.parameters or await asyncio.to_thread(extract_params, version.code),
         version.built_as_assembly,
         size,
         version,

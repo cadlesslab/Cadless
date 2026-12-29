@@ -9,9 +9,11 @@ changed is left as it was.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AfterValidator, BaseModel, Field
 
 from backend import node_edits
@@ -25,6 +27,43 @@ from cadless.node_tree import HERE, described, locate, node_at
 from cadless.scoped_store import ScopedStore
 
 router = APIRouter(tags=["nodes"])
+
+#: How many node edits this app runs at once, everybody's. An edit builds what
+#: it changed and then has the tree's script written again, which for a kit of
+#: hundreds of recipes is a process of its own reading every one of them for up
+#: to a minute: this is how many of those run side by side. Every caller is
+#: counted, this machine's own user with the rest, so it is the bound that
+#: holds on a build that hosts nobody else.
+MOST_EDITS_AT_ONCE = 2
+
+#: How long, in seconds, an edit waits for a place before it is refused, which
+#: is also how long a refused one is told to wait before asking again. A wait
+#: costs a connection; a short burst is absorbed rather than refused.
+EDIT_WAIT_SECS = 5.0
+
+
+async def edit_place(request: Request) -> AsyncIterator[None]:
+    """A place at changing a tree, held until the change is answered, or a 503 that
+    says when to ask again: nothing is read, gated or built without one."""
+    places = getattr(request.app.state, "node_edit_places", None)
+    if places is None:
+        # Made on first use and kept on the app, as the imports' is: no await
+        # between the look and the set.
+        places = asyncio.BoundedSemaphore(MOST_EDITS_AT_ONCE)
+        request.app.state.node_edit_places = places
+    try:
+        await asyncio.wait_for(places.acquire(), EDIT_WAIT_SECS)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail="This machine is already making as many changes as it will at once.",
+            headers={"Retry-After": str(max(1, round(EDIT_WAIT_SECS)))},
+        ) from None
+    try:
+        yield
+    finally:
+        places.release()
+
 
 #: A colour: red, green, blue and alpha, each from 0 to 1.
 Colour = list[float]
@@ -110,6 +149,10 @@ class ChangeResponse(BaseModel):
     tree: dict[str, Any]
     solids: list[dict[str, Any]]
     assembly_findings: AssemblyFindingsOut | None = None
+    #: Why the version's script was kept as it was rather than rewritten to hold
+    #: the change, or ``None`` where it holds it. The version is then marked
+    #: ``from_tree``: it is changed by node edits, not re-run as a script.
+    script_kept: str | None = None
 
 
 async def _answer(store: ScopedStore, changed: node_edits.Changed) -> ChangeResponse:
@@ -124,6 +167,7 @@ async def _answer(store: ScopedStore, changed: node_edits.Changed) -> ChangeResp
         tree=described(changed.tree),
         solids=changed.solids,
         assembly_findings=changed.assembly_findings,
+        script_kept=changed.script_kept,
     )
 
 
@@ -134,9 +178,15 @@ async def get_tree(version_id: int, store: ScopedStore = Depends(get_store)):
     return TreeOut(root_key=version.root_key, tree=described(tree))
 
 
-@router.post("/versions/{version_id}/nodes/reparametrize", response_model=ChangeResponse)
 @router.post(
-    "/versions/{version_id}/nodes/{path:path}/reparametrize", response_model=ChangeResponse
+    "/versions/{version_id}/nodes/reparametrize",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
+@router.post(
+    "/versions/{version_id}/nodes/{path:path}/reparametrize",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
 )
 async def reparametrize_node(
     version_id: int,
@@ -150,8 +200,16 @@ async def reparametrize_node(
     return await _answer(store, changed)
 
 
-@router.post("/versions/{version_id}/nodes/members", response_model=ChangeResponse)
-@router.post("/versions/{version_id}/nodes/{path:path}/members", response_model=ChangeResponse)
+@router.post(
+    "/versions/{version_id}/nodes/members",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
+@router.post(
+    "/versions/{version_id}/nodes/{path:path}/members",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
 async def add_member(
     version_id: int,
     body: MemberRequest,
@@ -173,8 +231,16 @@ async def add_member(
     return await _answer(store, changed)
 
 
-@router.post("/versions/{version_id}/nodes/split", response_model=ChangeResponse)
-@router.post("/versions/{version_id}/nodes/{path:path}/split", response_model=ChangeResponse)
+@router.post(
+    "/versions/{version_id}/nodes/split",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
+@router.post(
+    "/versions/{version_id}/nodes/{path:path}/split",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
 async def split_node(
     version_id: int,
     body: SplitRequest,
@@ -207,7 +273,11 @@ async def get_node(version_id: int, path: str, store: ScopedStore = Depends(get_
         return described(member.node, name=member.name, member=member)
 
 
-@router.patch("/versions/{version_id}/nodes/{path:path}", response_model=ChangeResponse)
+@router.patch(
+    "/versions/{version_id}/nodes/{path:path}",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
 async def place_node(
     version_id: int,
     path: str,
@@ -227,7 +297,11 @@ async def place_node(
     return await _answer(store, changed)
 
 
-@router.delete("/versions/{version_id}/nodes/{path:path}", response_model=ChangeResponse)
+@router.delete(
+    "/versions/{version_id}/nodes/{path:path}",
+    response_model=ChangeResponse,
+    dependencies=[Depends(edit_place)],
+)
 async def remove_node(version_id: int, path: str, store: ScopedStore = Depends(get_store)):
     with node_edits.answered():
         changed = await node_edits.remove_member(store, version_id, path)

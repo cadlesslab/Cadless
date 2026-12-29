@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -419,6 +420,11 @@ def create_app(store: Store | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         # First, so that what the rest of the start-up says is printed.
         _print_own_lines()
+        # A parse warns of each doubtful escape it meets, a line of standard
+        # error for each, and a caller's code can hold one a line: megabytes of
+        # log for each megabyte of code read. Nothing this process parses is
+        # its own to fix.
+        warnings.filterwarnings("ignore", category=SyntaxWarning)
         # Before anything is done that a slice or a build would then fail on.
         # The build cap is this process's to apply only where it runs builds.
         refuse_file_caps_past_the_limit(

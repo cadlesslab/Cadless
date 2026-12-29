@@ -6,6 +6,7 @@ re-executed (re-run) to refresh its artifacts.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -650,7 +651,8 @@ async def reparametrize_version(
     if not version.parameters:
         raise HTTPException(status_code=400, detail="version has no parameters to override")
     try:
-        new_code = apply_param_overrides(version.code, body.params)
+        # Off the loop: a script of a megabyte is seconds of parsing.
+        new_code = await asyncio.to_thread(apply_param_overrides, version.code, body.params)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
