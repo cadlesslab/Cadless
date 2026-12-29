@@ -603,7 +603,8 @@ def test_gating_the_script_written_is_time_on_the_flatten_s_clock_too(monkeypatc
     monkeypatch.setattr(flatten_module, "_gated", gated)
     monkeypatch.setattr(flatten_module.time, "thread_time", lambda: reading[0])
 
-    with pytest.raises(FlattenRefused, match="took more than 150 seconds"):
+    clock = f"took more than {flatten_module.MOST_FLATTEN_SECONDS:g} seconds"
+    with pytest.raises(FlattenRefused, match=clock):
         flatten(items, root)
 
 
