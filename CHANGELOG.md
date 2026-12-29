@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.7.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.6.0...backend-v3.7.0) (2026-12-29)
+
+
+### Features
+
+* open kits of hundreds of recipes, and let one recipe hold 512 KiB ([#244](https://github.com/cadlesslab/Cadless/issues/244)) ([d43567b](https://github.com/cadlesslab/Cadless/commit/d43567bcf7cebc1d1159f6fe1a7bf7b43c3031c0))
+
 ## [3.6.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.5.0...backend-v3.6.0) (2026-12-28)
 
 
