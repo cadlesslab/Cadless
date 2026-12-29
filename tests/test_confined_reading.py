@@ -68,13 +68,6 @@ def _formatting(size: int) -> str:
     return HEAD + "a = 1\n" + "".join(line.format(n=n) for n in range(count)) + TAIL
 
 
-def _dense(size: int) -> str:
-    """A recipe of ``size`` bytes of two-byte statements: a parse holds a kilobyte
-    for every few bytes of it."""
-    body = "def f():\n    v = 1\n    " + "v;" * ((size - len(HEAD) - len(TAIL) - 40) // 2) + "v\n"
-    return HEAD + body + TAIL
-
-
 def _of_dicts(size: int) -> str:
     """A recipe of ``size`` bytes of dict displays, one a line: as many braces as a
     script dense in formatted fields, and as quick to read as any other code."""
@@ -238,8 +231,9 @@ def test_code_within_the_parse_bound_is_read(monkeypatch):
 def test_code_that_needs_more_memory_to_read_than_a_reading_is_given_is_refused_saying_so(
     monkeypatch,
 ):
-    monkeypatch.setattr(confined, "MOST_READ_MEMORY_BYTES", 64 * KIB * KIB)
-    package = read_cls(_kit(_dense(300 * KIB)))
+    # Code that opens where it is given the memory: only the limit refuses it.
+    monkeypatch.setattr(confined, "MOST_READ_MEMORY_BYTES", 48 * KIB * KIB)
+    package = read_cls(_kit(_of_dicts(300 * KIB)))
 
     with pytest.raises(CatalogImportTooLarge, match="needs more memory to read than an import"):
         confined.opened(package)
