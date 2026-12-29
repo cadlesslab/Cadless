@@ -84,6 +84,11 @@ export interface Version {
    * looking at, and its size is not sent. Optional because a server older than
    * the field sends none. */
   unverified?: boolean;
+  /** Set on a version a change to its tree of parts wrote where no one script
+   * could be written to hold that change: its code is the version's before
+   * it, and it is changed part by part, never re-run or edited as a script.
+   * Optional because a server older than the field sends none. */
+  from_tree?: boolean;
 }
 
 export interface GenerateResponse {
@@ -817,6 +822,11 @@ export interface ImportResult {
   /** The project the item was loaded into, or null when it was already here and
    * unchanged. */
   project_id: number | null;
+  /** Whether a kit was loaded with its tree of parts. False where its script
+   * could not be matched to its parts on loading: it is then here as one
+   * model, built whole. Absent for a package that is not a kit, and from a
+   * server older than the field. */
+  opened_tree?: boolean;
 }
 
 export const getSettings = () => req<SettingsStatus>("/settings");

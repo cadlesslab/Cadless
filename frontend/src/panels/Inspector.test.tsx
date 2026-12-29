@@ -13,6 +13,21 @@ function house(): Version {
 }
 
 describe("Inspector", () => {
+  it("says a version changed part by part has a script that does not hold the change", () => {
+    const kept = { ...house(), code: "result = 1\n", from_tree: true };
+    const { container } = renderWithProviders(<Inspector />, { versions: [kept], activeVersionId: 7 });
+    expect(container.querySelector(".codepanel-kept")?.textContent).toMatch(
+      /does not hold the latest change/,
+    );
+  });
+
+  it("says nothing of the kind of a version whose script is its own", () => {
+    const own = { ...house(), code: "result = 1\n" };
+    const { container } = renderWithProviders(<Inspector />, { versions: [own], activeVersionId: 7 });
+    expect(container.querySelector(".codepanel")).not.toBeNull();
+    expect(container.querySelector(".codepanel-kept")).toBeNull();
+  });
+
   it("writes a house's recorded size and volume in metres", () => {
     const { container } = renderWithProviders(<Inspector />, {
       versions: [house()],

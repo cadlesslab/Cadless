@@ -42,7 +42,9 @@ export function Inspector() {
 
         <PartList version={version} />
 
-        {version.code && <CodePanel code={version.code} error={version.error} />}
+        {version.code && (
+          <CodePanel code={version.code} error={version.error} fromTree={version.from_tree} />
+        )}
       </div>
     </Panel>
   );

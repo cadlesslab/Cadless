@@ -163,6 +163,32 @@ describe("ImportPanel", () => {
     expect(await screen.findByText(/disallowed import: os/)).toBeInTheDocument();
   });
 
+  it("says when a kit was loaded without its tree of parts", async () => {
+    vi.spyOn(api, "importCatalog").mockResolvedValue({ ...IMPORTED, opened_tree: false });
+
+    renderWithProviders(<ImportPanel />);
+    await screen.findByLabelText(/package file/i);
+    choose(clsFile());
+    fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+
+    expect(await screen.findByText(/without its tree of parts/)).toBeInTheDocument();
+  });
+
+  it.each([{ opened_tree: true }, {}])(
+    "says nothing of a tree for a kit loaded with one, or a package that is no kit (%o)",
+    async (answer) => {
+      vi.spyOn(api, "importCatalog").mockResolvedValue({ ...IMPORTED, ...answer });
+
+      renderWithProviders(<ImportPanel />);
+      await screen.findByLabelText(/package file/i);
+      choose(clsFile());
+      fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+
+      await screen.findByText(/Imported L Bracket/);
+      expect(screen.queryByText(/tree of parts/)).toBeNull();
+    },
+  );
+
   it("says when the item was already here rather than claiming a fresh load", async () => {
     vi.spyOn(api, "importCatalog").mockResolvedValue({ ...IMPORTED, project_id: null });
 
