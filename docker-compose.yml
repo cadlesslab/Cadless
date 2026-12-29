@@ -34,6 +34,10 @@ services:
       # worker holds a build to the longest clock it has itself.
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}
       CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
+      # The clock an imported package's step is rebuilt on. Set here and on the
+      # api, or raising it reaches neither: a kit of a few hundred parts is one
+      # step, and takes longer than this on two processors.
+      CADLESS_BAKE_EXEC_TIMEOUT_SECS: ${CADLESS_BAKE_EXEC_TIMEOUT_SECS:-300}
       # Passed through only when set, as on the api, so both hold the same cap.
       CADLESS_WORKER_MEASURE_MAX_BYTES:
       # Passed through only when set; only the worker measures, so only it reads it.
@@ -111,6 +115,7 @@ services:
       # api's number parsing and stop it starting.
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}
       CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
+      CADLESS_BAKE_EXEC_TIMEOUT_SECS: ${CADLESS_BAKE_EXEC_TIMEOUT_SECS:-300}
       # One, as the worker runs one build at a time and there is one worker: a
       # build past it waits here for its turn instead of being turned away. Over
       # the worker's socket the api holds itself to one whatever this says.
@@ -146,23 +151,29 @@ services:
     #
     #   510  two packages in flight (`packages.MAX_CONCURRENT_IMPORTS`), each up
     #        to 128 unpacked and measured to peak at 255 while it is read
-    #   450  the one process that reads a package's or a tree's code
-    #        (`cadless.catalog.confined`): about 65 as it starts, and at most
-    #        384 more (`confined.MOST_READ_MEMORY_BYTES`), where it is refused.
-    #        One at a time, whoever asks: imports, loads and node edits share
-    #        it. It is sent a package's code and none of its other files. The
-    #        same 450, once for this process and for about 5 s, is the child
-    #        that loads the modelling library to read its names. Between
-    #        readings one child waits started, at 65.
+    #   900  the two processes that read a package's or a tree's code
+    #        (`cadless.catalog.confined`), 450 each: about 65 as one starts,
+    #        and at most 384 more (`confined.MOST_READ_MEMORY_BYTES`), where it
+    #        is refused. One reads for jobs (an import, a load) and one for
+    #        requests (a node edit, a member's recipe), so a node edit does not
+    #        wait behind an import that reads for minutes; never two of a kind.
+    #        Each is sent a package's code and none of its other files. The
+    #        child that loads the modelling library to read its names, once
+    #        for this process and for about 5 s, was measured at 464 and runs
+    #        in place of one of the two. Between readings one child waits
+    #        started for the next request, at 65, never beside a request's
+    #        child that is reading.
     #   384  this process parsing code that reading has passed, to key, store
     #        and load it: never more than the reading was allowed, and measured
     #        at 354 for one recipe of formatted strings just inside its bounds
     #
-    # 1,434 with the 90 this service starts at — and the last two only at their
-    # bounds together where one caller's reading overlaps another's keying. The
-    # rest is for what this service does besides importing, which is most of
-    # what it does and has not been measured: a host that serves chat and
-    # builds beside imports is better given 4096m.
+    # 1,884 with the 90 this service starts at, and the last three only at
+    # their bounds together where a job's reading, a request's and another
+    # caller's keying overlap. It was 1,434 while one process read for both.
+    # The limit below still holds it, with about 680 for what this service does
+    # besides importing, which is most of what it does and has not been
+    # measured: a host that serves chat and builds beside imports is better
+    # given 4096m.
     # An import also draws its rebuilt item's picture here, one import at a time:
     # from a mesh of at most `importer.DRAWN_MOST_BYTES`, about 10 MB, where a
     # 16 MiB mesh was measured to peak at 167 MiB. Every build's part meshes,

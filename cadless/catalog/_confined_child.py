@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from cadless.catalog.domains import Domain, register_domain
 from cadless.catalog.flatten import (
     FlattenRefused,
     flatten,
@@ -169,6 +170,14 @@ def _refuse_slow(codes: Iterable[tuple[str, str]], most: float) -> None:
             raise _Slow(name, most)
 
 
+def hand_domains(domains: Iterable[Domain]) -> None:
+    """Register the catalog domains the parent has, in place of this process's
+    own: a domain is registered by whatever extends the parent, in the parent,
+    and an item filed under one is read here."""
+    for domain in domains:
+        register_domain(domain, replace=True)
+
+
 def _text(blob: bytes) -> str:
     return base64.b64encode(blob).decode("ascii")
 
@@ -249,6 +258,7 @@ def main() -> int:
         sys.stdout.write(json.dumps(answer(request)))
         sys.stdout.flush()
         return 0
+    hand_domains(request.get("domains") or ())
     if request["task"] in _FLATTENING:
         # A script is written on the runtime's names, handed over: loading the
         # runtime here would load the modelling library, seconds of every

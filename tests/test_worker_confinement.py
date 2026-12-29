@@ -471,6 +471,24 @@ def test_the_compose_worker_mounts_staging_and_no_store_path():
     assert not staging.startswith(data_dir) and not data_dir.startswith(staging)
 
 
+def test_the_compose_file_gives_the_worker_every_clock_it_gives_the_api():
+    """The worker holds a build to the longest clock it has itself, so a clock
+    raised on the api alone is cut short there. The clock an import's step is
+    rebuilt on reached neither service from the environment: a kit of a few
+    hundred parts, which is one step, could not be given longer than 300 s."""
+    services = _compose()
+    clocks = [
+        "CADLESS_EXEC_TIMEOUT_SECS",
+        "CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS",
+        "CADLESS_BAKE_EXEC_TIMEOUT_SECS",
+    ]
+
+    for name in clocks:
+        given = services["api"]["environment"].get(name)
+        assert given is not None and given.startswith("${" + name + ":-"), name
+        assert services["worker"]["environment"].get(name) == given, name
+
+
 def test_the_compose_worker_is_given_nothing_but_what_is_listed():
     # A key that is not here -- volumes_from, extends, another volume list -- can
     # hand the worker the api's storage without touching its volumes.

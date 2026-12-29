@@ -20,6 +20,7 @@ import pytest
 
 from cadless.catalog import _confined_child, confined
 from cadless.catalog import flatten as flatten_module
+from cadless.catalog.domains import Domain, register_domain, unregister_domain
 from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.importer import (
     OPENED_STEP,
@@ -88,6 +89,25 @@ def _kit(*recipes: str) -> bytes:
     ]
     root = assembly("kit", [member(f"p{n}", piece) for n, piece in enumerate(pieces)])
     return pack_closure([root, *pieces], root["key"], meta=META)
+
+
+def test_an_item_filed_under_a_domain_an_extension_registered_is_read(monkeypatch):
+    """A domain is data registered in the process an extension is loaded into, and
+    the child that reads a package starts with the built-in ones alone: every
+    kit filed under an extension's domain was refused as of no domain known.
+    The child is handed the domains its parent has."""
+    domain = Domain(key="w-jewellery", label="Jewellery", sort_order=900)
+    register_domain(domain)
+    try:
+        piece = leaf("ring", recipe=RECIPE, domain="w-jewellery")
+        root = assembly("set", [member("r", piece)], domain="w-jewellery")
+        package = read_cls(pack_closure([root, piece], root["key"], meta=META))
+
+        opening = confined.opened(package)
+
+        assert opening.root == root["key"]
+    finally:
+        unregister_domain("w-jewellery")
 
 
 def _formatting(size: int) -> str:

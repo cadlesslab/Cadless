@@ -114,11 +114,12 @@ are not recalled, and the operator retires those.
   one; never cached (`Cache-Control: no-store`). A refusal listed below as
   "once a step is built" arrives this way. The job has the package's code read
   in a process of its own, one package at a time, held to 384 MiB of memory
-  and 240 s of processor time and killed 720 s on: code past either is a
+  and 240 s of processor time and killed 1,800 s on: code past either is a
   `refused` job (413) saying it could not be read within the memory an import
-  allows, or takes longer to read than an import is given. One package's code
-  is read at a time: a job whose turn does not come in 720 s is refused as
-  busy (503). A host that cannot limit a process's memory (no `/proc`) reads
+  allows, or takes longer to read than an import is given. One job's reading
+  runs at a time: a job whose turn does not come in 1,800 s is refused as
+  busy (503). A request's reading (a member's recipe, a node edit's script)
+  runs beside it, in a process of its own. A host that cannot limit a process's memory (no `/proc`) reads
   no code unless `CADLESS_READ_CODE_UNLIMITED=1` is set, which only a machine
   that receives trusted code should; one with no process limits at all
   answers imports with 501. A job is readable only by the
@@ -179,15 +180,22 @@ are not recalled, and the operator retires those.
 - **Copies set aside.** A replacement moves the copy it replaces to
   `.importing/replaced-*` until the new one is placed and loaded, then renames
   it `removing-*` and deletes it, so what a failed delete leaves is removed by a
-  later start like any leftover. Where the new one is not placed, the copy is
-  put back as it was; where its old record cannot be cleared or the new one does
-  not load, it is put back and loaded again, as a new project, so copies made
-  from it no longer link back to it. One still under `replaced-*` is from a
-  replacement cut short; one it could not put back is moved to
-  `.importing/unrestored-*`. Either can be the only copy of its item,
-  so no start removes them; each start logs those older than an hour. Move the
-  item directory inside back under its domain's directory in
-  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
+  later start like any leftover. The copy's records stay until the new one has
+  loaded: where the new one is not placed or does not load (a reading that got
+  no turn among them), the copy is put back as it was, the project it was,
+  with its catalog details, and copies made from it still link back to it.
+  Nothing is loaded or read again to put it back. While the new one loads, the
+  old project is marked as set aside rather than deleted; a process killed in
+  that moment leaves it so, and the next start gives it its id back where the
+  new one never loaded and removes it where it did (the log says which). One
+  still under `replaced-*` is from a replacement cut short; one it could not
+  put back is moved to `.importing/unrestored-*`, and its records are cleared,
+  since what stands in its place is not it. Either can be the only copy of its
+  item, so no start removes them; each start logs those older than an hour.
+  Move the item directory inside back under its domain's directory in
+  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it. A record
+  of another id the replacement answered to that cannot be cleared once the
+  new one is loaded is logged (`could not clear its record`), not refused.
 - **A failed load left in place.** A package whose load fails after it is
   placed is taken back out. Where that fails too, the log says `could not take
   back the received files of <name>`, and that directory under
@@ -275,8 +283,9 @@ From the release that reads a package's code in a confined process:
   treated a `202` as "the package is sound" reads the job instead. Type, size,
   archive, manifest, code-cap, taken-id and no-worker refusals still arrive
   on the `POST`.
-- The API container needs room for the process that reads the code: at most
-  450 MiB while it runs, one at a time. The bundled compose file's limit for
+- The API container needs room for the processes that read the code: at most
+  450 MiB each while they run, one for jobs and one for requests. The bundled
+  compose file's limit for
   `api` went from 2048m to 2560m; a deployment with its own limit sets it
   against the arithmetic in that file and in
   [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost),
@@ -287,18 +296,20 @@ From the release that reads a package's code in a confined process:
   version's script was not rewritten, where it was not.
 - At most two node edits run at once, everybody's, a chat turn's tree among
   them; a third waits 5 s and is then answered `503` with a `Retry-After`.
-- One package's or tree's code is read at a time. A reading asked for inside
-  a request (a member's recipe, a node edit's script) waits 10 s for its turn
+- One job's reading of a package's or tree's code runs at a time, and one
+  request's beside it (see the next section). A reading asked for inside a
+  request (a member's recipe, a node edit's script) waits 10 s for its turn
   and is then answered `503` with a `Retry-After`, with nothing written; an
-  import's job waits 720 s and is then a `refused` job with that `503`. A
-  request's reading goes ahead of waiting jobs'. An API that stops does not
-  wait for readings: an import that was reading or waiting to settles
-  `refused` (503) with nothing kept, and is sent again once the API is back.
+  import's job waits 1,800 s and is then a `refused` job with that `503`. An
+  API that stops does not wait for readings: an import that was reading or
+  waiting to settles `refused` (503) with nothing kept, and is sent again
+  once the API is back.
 - The first reading that writes a script after the API starts takes about 5 s
   longer, once: a process loads the modelling library to read its names. A
-  process is kept started for the next reading (about 65 MiB, idle), so a
-  node edit of an assembly costs about 0.1 s over what it did; one that comes
-  within half a second of the reading before it waits that half second.
+  process is kept started for the next request's reading (about 65 MiB, idle),
+  so a node edit of an assembly costs about 0.1 s over what it did; one that
+  comes within half a second of the request's reading before it waits that
+  half second.
 - A host that cannot limit a process's memory (no `/proc`, as on macOS) reads
   no package code and says so, unless `CADLESS_READ_CODE_UNLIMITED=1` is set
   in the API's environment; a host with no process limits at all (Windows)

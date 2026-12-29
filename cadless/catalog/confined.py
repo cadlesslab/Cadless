@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cadless.api_subset import ALLOWED_IMPORT_MODULES
+from cadless.catalog.domains import all_domains
 from cadless.catalog.flatten import MOST_FLATTEN_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
     CatalogImportError,
@@ -429,6 +430,7 @@ def _written(
             **asked,
             "seconds": seconds,
             "runtime": runtime_names(wait, turn),
+            "domains": all_domains(),
             "turn": turn,
             **_limits(FLATTEN_CPU_TO_CLOCK * seconds),
             "parse_script": parse,
@@ -599,6 +601,10 @@ def _answered(task: str, package: ClsPackage) -> Mapping[str, Any]:
             "task": task,
             "entries": _code_of(package),
             "runtime": runtime_names() if task == "open" else None,
+            # This process's own, an extension's among them: the child starts
+            # with the built-in ones alone, and would refuse an item filed
+            # under any other as one of no domain it knows.
+            "domains": all_domains(),
             "turn": JOB,
             "meta": dict(package.meta),
             "digest": package.canonical_digest,
