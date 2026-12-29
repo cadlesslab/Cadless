@@ -138,7 +138,9 @@ def _refuse_slow(codes: Iterable[tuple[str, str]], most: float) -> None:
         started = time.thread_time()
         try:
             ast.parse(code)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # The parser says it is out of memory of code nested past its
+            # stack, too: whether memory ran out is told from the limit.
             continue
         if time.thread_time() - started > most:
             raise _Slow(name)

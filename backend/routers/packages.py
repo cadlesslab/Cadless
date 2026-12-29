@@ -76,7 +76,6 @@ from cadless.catalog.pack import (
 from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
 from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
-from cadless.store import Store
 
 router = APIRouter(prefix="/packages", tags=["packages"])
 
@@ -528,7 +527,8 @@ async def _place_closure(
 
 async def _is_root(app: FastAPI, project_id: int, root: str) -> bool:
     """Whether the catalog item loaded as ``project_id`` is the closure's ``root``."""
-    whole: Store = app.state.store
+    # The installation's store: a catalog item is nobody's own row.
+    whole = app.state.store
     project = await whole.get_project(project_id)
     if project is None or project.current_version_id is None:
         return False
