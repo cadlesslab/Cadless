@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.1](https://github.com/cadlesslab/Cadless/compare/frontend-v2.4.0...frontend-v2.4.1) (2026-12-29)
+
+
+### Fixes
+
+* read code with less of the machine, and write a node edit's script in a tenth of a second ([#247](https://github.com/cadlesslab/Cadless/issues/247)) ([b070068](https://github.com/cadlesslab/Cadless/commit/b070068193dcf9b48e43f66d213283274d11549a))
+
 ## [2.4.0](https://github.com/cadlesslab/Cadless/compare/frontend-v2.3.0...frontend-v2.4.0) (2026-12-29)
 
 
