@@ -40,18 +40,28 @@ logger = logging.getLogger(__name__)
 #: package past it costs no build to refuse.
 MOST_STEPS = 32
 
-#: The most bytes of code one step may hold, far past any recipe a person writes.
-#: A step's code is held in this process while the step builds and is parsed to
-#: key it, and a parse holds far more than the code weighs, so this is what bounds
-#: what one step's code costs to hold and parse.
-MOST_CODE_BYTES = 256 * 1024
+#: The most bytes of code one step, or one item's recipe, may hold, far past any
+#: a person writes. A step's code is held in this process while the step builds
+#: and is parsed to key it, and a parse holds far more than the code weighs, so
+#: this is what bounds what one sender's file of code costs to hold and parse,
+#: and the longest stretch of a flatten that nothing interrupts: one recipe's gate.
+MOST_CODE_BYTES = 512 * 1024
 
-#: The most bytes of code a package's steps may hold together, a step's counted
-#: again for every step that names it, since each step reads and builds its own.
-#: The cap above bounds what one step's code costs; this bounds how many times an
-#: import pays it, which a package could otherwise make the cap above times its
-#: steps.
-MOST_PACKAGE_CODE_BYTES = 1024 * 1024
+#: The most bytes one kit's script may hold: the script a closure's root is opened
+#: as, every distinct recipe of the kit in it once. A ceiling of its own, since a
+#: kit of hundreds of small recipes holds more than any one of them may. No
+#: higher, since the script is parsed whole wherever it is gated, and a parse
+#: holds far more than the text weighs. Only the engine writes a step this
+#: large, as the one step of the package it opens a closure with; a step a
+#: package brings is held to :data:`MOST_CODE_BYTES`.
+MOST_SCRIPT_BYTES = 1280 * 1024
+
+#: The most bytes of code a package's steps, or the recipes of a closure's
+#: items, may hold together, a step's counted again for every step that names
+#: it, since each step reads and builds its own. The cap above bounds what one
+#: file of code costs; this bounds how many times an import pays it, which a
+#: package could otherwise make the cap above times its steps.
+MOST_PACKAGE_CODE_BYTES = 2 * 1024 * 1024
 
 #: The most parts one step's rebuild may build where it keeps a file of every
 #: part kind for each part: there the number of parts is what lets a few lines
@@ -149,13 +159,15 @@ def refuse_past_step_cap(steps: int) -> None:
         )
 
 
-def refuse_past_code_cap(index: int, size: int) -> None:
+def refuse_past_code_cap(index: int, size: int, most: int | None = None) -> None:
     """Raise :class:`RebuildRefused`, as too large, for step ``index``'s code of
-    ``size`` bytes past :data:`MOST_CODE_BYTES`."""
-    if size > MOST_CODE_BYTES:
+    ``size`` bytes past ``most``: :data:`MOST_CODE_BYTES` unless given, and
+    :data:`MOST_SCRIPT_BYTES` for the one step the engine wrote to open a closure."""
+    most = MOST_CODE_BYTES if most is None else most
+    if size > most:
         raise RebuildRefused(
             f"step {index}'s code is {size} bytes, and an import rebuilds at most "
-            f"{MOST_CODE_BYTES} bytes of code a step",
+            f"{most} bytes of code a step",
             too_large=True,
         )
 
@@ -193,6 +205,7 @@ def rebuild_steps(
     settings: Settings,
     rebuild: Rebuilder | None = None,
     clock: Callable[[], float] = time.monotonic,
+    most_code: int | None = None,
 ) -> list[RebuiltStep]:
     """Rebuild each step's code in order into ``out_dir``, or refuse the package.
 
@@ -208,8 +221,11 @@ def rebuild_steps(
     run beside the API it would hold none of the worker's confinement. A caller
     that passes its own answers for where it runs.
 
+    ``most_code`` is the most bytes a step's code may hold: a step's cap unless
+    given, and the script's for the step the engine wrote to open a closure.
+
     Raises :class:`RebuildRefused` past :data:`MOST_STEPS`, for a step's code
-    past :data:`MOST_CODE_BYTES` before it is built, when a step's code does not
+    past ``most_code`` before it is built, when a step's code does not
     build or runs past its clock, when the worker reports that a step built a
     solid that would not be read back to be measured again, for a step of more
     than :data:`MOST_PARTS` parts kept in part files or :data:`MOST_PLACED_PARTS`
@@ -230,7 +246,7 @@ def rebuild_steps(
     kept_bytes = kept_files = 0
     for index, code in enumerate(codes, start=1):
         encoded = code.encode("utf-8")
-        refuse_past_code_cap(index, len(encoded))
+        refuse_past_code_cap(index, len(encoded), most_code)
         left = IMPORT_BUDGET_SECS - (clock() - started)
         if left <= 0:
             raise RebuildRefused(

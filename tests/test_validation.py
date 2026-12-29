@@ -464,3 +464,34 @@ def test_the_gate_loads_with_nothing_from_the_package_but_its_policy():
     }
 
     assert taken == {"cadless.api_subset"}
+
+
+# --- a call's keywords ------------------------------------------------------------------
+
+
+def _calling_with(keywords: int, padding: int) -> str:
+    """A script of one call passing ``keywords`` keyword arguments, under ``padding``
+    characters of a text it never reads."""
+    passed = ", ".join(f"k{n:06d}=a" for n in range(keywords))
+    return f"note = '{'n' * padding}'\na = 1\nx = dict({passed})\nresult = x\n"
+
+
+def test_a_call_of_more_keywords_than_a_large_script_may_pass_is_refused():
+    """Compiling a call checks each keyword against every one before it: one call
+    of tens of thousands holds the build worker for most of a minute."""
+    verdict = validate_code(_calling_with(validation.MOST_KEYWORDS + 1, 256 * 1024))
+
+    assert not verdict.ok
+    assert any("256 keyword arguments" in reason for reason in verdict.reasons)
+
+
+def test_a_call_of_as_many_keywords_as_a_large_script_may_pass_is_taken():
+    assert validate_code(_calling_with(validation.MOST_KEYWORDS, 256 * 1024)).ok
+
+
+def test_a_script_no_longer_than_one_could_be_before_passes_however_many_keywords_it_calls_with():
+    """Nothing the gate passed before a recipe could hold more is refused now."""
+    code = _calling_with(20_000, 0)
+    assert len(code) <= validation.KEYWORDS_UNCOUNTED_WITHIN
+
+    assert validate_code(code).ok

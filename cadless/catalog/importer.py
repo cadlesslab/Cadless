@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,7 @@ from cadless import binary_stl
 from cadless.assembly_motion import MAX_MOTION_BYTES, MOTION_FILE, MOTION_KIND, read_motion
 from cadless.catalog import rebuild as _rebuild_caps
 from cadless.catalog.domains import get_domain
-from cadless.catalog.flatten import Flattened, FlattenRefused, flatten
+from cadless.catalog.flatten import MOST_OPENING_SECONDS, Flattened, FlattenRefused, flatten
 from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
     MIN_DRAWN_PARTS,
@@ -75,6 +75,7 @@ from cadless.catalog.pack import (
     ClsError,
     ClsPackage,
     PackError,
+    StepRefusal,
     document_bytes,
     read_cls,
     read_document,
@@ -199,6 +200,10 @@ def _dir_name(item_id: str) -> str:
 # version is free text and could otherwise offer a digest of its own earlier in
 # the same line.
 NOTE_DIGEST = re.compile(r"digest ([0-9a-f]{64})\s*\Z")
+
+
+#: What gates a package's steps: every step refused, with why, or nothing.
+Verifier = Callable[[ClsPackage], Sequence[StepRefusal]]
 
 
 class CatalogImportError(RuntimeError):
@@ -661,6 +666,7 @@ def import_package(
     config: Settings | None = None,
     installed_by: str | None = None,
     motion: bytes | None = None,
+    verify: Verifier | None = None,
 ) -> ImportResult:
     """Write a package into the catalog, or refuse to: :func:`stage_package`,
     then :func:`place_staged`.
@@ -704,6 +710,10 @@ def import_package(
 
     ``motion`` is the motion a closure's opening authored (:class:`ClosureOpening`),
     kept for its one step in place of the motion the rebuild measured.
+
+    ``verify`` is what gates the steps' code: :func:`~cadless.catalog.pack.verify_steps`,
+    here, unless given. A caller that has the gate run in a process of its own
+    (:mod:`cadless.catalog.confined`) passes what answers with that verdict.
     """
     staged = stage_package(
         package,
@@ -714,6 +724,7 @@ def import_package(
         config=config,
         installed_by=installed_by,
         motion=motion,
+        verify=verify,
     )
     try:
         return place_staged(staged, already_loaded=already_loaded)
@@ -748,6 +759,7 @@ def stage_package(
     config: Settings | None = None,
     installed_by: str | None = None,
     motion: bytes | None = None,
+    verify: Verifier | None = None,
 ) -> StagedImport:
     """Check a package and rebuild it, or take it on a trusted signature, into a
     staging directory, or refuse it and leave nothing behind.
@@ -757,7 +769,9 @@ def stage_package(
     may replace what is there leaves it out and learns of the conflict from
     :func:`place_staged`.
     """
-    manifest, item_dir, signed = _checked(package, recorded, already_loaded, rebuild, config)
+    manifest, item_dir, signed = _checked(
+        package, recorded, already_loaded, rebuild, config, verify or verify_steps
+    )
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
     try:
         manifest = _staged(
@@ -785,6 +799,7 @@ def check_package(
     already_loaded: Collection[str] | None = None,
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
+    verify: Verifier | None = None,
 ) -> None:
     """Make every refusal :func:`stage_package` makes before it builds anything,
     and write nothing. The arguments are :func:`stage_package`'s.
@@ -795,7 +810,57 @@ def check_package(
     job its sender is waiting on. Staging checks it all again, since what is
     loaded can change in between; a pass here is not a claim on the id.
     """
-    _checked(package, recorded, already_loaded, rebuild, config)
+    _checked(package, recorded, already_loaded, rebuild, config, verify or verify_steps)
+
+
+def check_unread(
+    package: ClsPackage,
+    *,
+    recorded: Mapping[str, Any] | None = None,
+    already_loaded: Collection[str] | None = None,
+    rebuild: Rebuilder | None = None,
+    config: Settings | None = None,
+) -> None:
+    """Make every refusal :func:`check_package` makes without reading a line of the
+    package's code, and write nothing.
+
+    For a caller that answers before the code is read: what the manifest, the
+    entries' names and their lengths already say -- a cap passed, a step no
+    manifest names, a taken id, no build worker -- costs the same to refuse
+    however much code the package holds. A format-2 package is held to its code
+    caps, and refused where its root claims the id of an item loaded here:
+    everything else about it is read from its items. A pass says nothing of the
+    code, which :func:`check_package` still gates.
+    """
+    if package.format_version == CLOSURE_FORMAT:
+        _refuse_past_code_caps(package, package.closure())
+        root_id = _claimed_root_id(package)
+        if already_loaded is not None and root_id in already_loaded:
+            raise CatalogImportConflict(_loaded_already(root_id), occupant=root_id)
+        return
+    _checked(package, recorded, already_loaded, rebuild, config, None)
+
+
+def _claimed_root_id(package: ClsPackage) -> str | None:
+    """The id the root's document claims, read as JSON and not as an item, or
+    ``None`` where it claims none that can be read: enough to refuse a kit whose
+    root is loaded here already before its recipes are read, and nothing more.
+    The reading checks the document, and the id, in full."""
+    for listed in package.closure():
+        if listed.key != package.root:
+            continue
+        try:
+            document = json.loads(package.entries.get(listed.entry(ITEM_DOCUMENT), b""))
+        except (ValueError, RecursionError):
+            return None
+        claimed = document.get("id") if isinstance(document, dict) else None
+        return claimed if isinstance(claimed, str) else None
+    return None
+
+
+def _loaded_already(item_id: str) -> str:
+    """What is said of an id a loaded catalog item answers to."""
+    return f"a catalog item called {item_id!r} is already loaded here; importing would replace it"
 
 
 def _checked(
@@ -804,10 +869,12 @@ def _checked(
     already_loaded: Collection[str] | None,
     rebuild: Rebuilder | None,
     config: Settings | None,
+    verify: Verifier | None,
 ) -> tuple[CatalogManifest, Path, Accepted | None]:
     """The refusals made before staging, in their order, and what staging needs
     from them: the manifest, where the item will go and the signature it
-    carries, if one this engine trusts."""
+    carries, if one this engine trusts. ``verify`` gates the steps' code; with
+    ``None`` the code is not read, for :func:`check_unread`."""
     # Checked before anything is unpacked, and before the checks below, since
     # it costs one set intersection. A caller handing over a key this engine
     # writes itself is a build with a bug in it, and finding out after the whole
@@ -830,10 +897,8 @@ def _checked(
     # publisher's gate may have seen the package once, and a package that
     # arrived any other way was never seen at all. Code that fails it must not
     # reach the catalog, where the next load would run it.
-    refused = verify_steps(package)
-    if refused:
-        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
-        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+    if verify is not None:
+        refuse_gated(verify(package))
 
     _serialised(manifest)
     item_id = manifest.id
@@ -905,7 +970,9 @@ def _staged(
     try:
         _write_entries(package, (step.code for step in manifest.steps), staging)
         if signed is None:
-            rebuilt = _rebuild(manifest, staging, rebuild, config or settings)
+            rebuilt = _rebuild(
+                manifest, staging, rebuild, config or settings, _most_step_code(package)
+            )
             manifest = _as_rebuilt(manifest, rebuilt, staging)
             if motion is not None:
                 manifest = _authored(manifest, staging, motion)
@@ -1048,7 +1115,7 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
             )
         sizes = {step.index: len(package.entries.get(step.code, b"")) for step in manifest.steps}
         for index, size in sizes.items():
-            refuse_past_code_cap(index, size)
+            refuse_past_code_cap(index, size, _most_step_code(package))
         # Every step that names a file counts it again: each step reads and builds
         # its own copy of the code it names.
         refuse_past_package_code_cap(sum(sizes.values()))
@@ -1285,16 +1352,37 @@ class _StepCodes(Sequence[str]):
         return step_code_path(self._staging, self._steps[index]).read_text(encoding="utf-8")
 
 
+def refuse_gated(refused: Sequence[StepRefusal]) -> None:
+    """Raise :class:`CatalogImportError` naming what the code gate refused, if anything."""
+    if refused:
+        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
+        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+
+
+def _most_step_code(package: ClsPackage) -> int:
+    """The most bytes one step of ``package`` may hold: a step's cap, or the
+    script's for the package this engine wrote to open a closure, whose one step
+    is the kit's flattened script. Read off what the engine set in this process
+    (:attr:`ClsPackage.opening`), never off anything a package says of itself."""
+    return _rebuild_caps.MOST_SCRIPT_BYTES if package.opening else _rebuild_caps.MOST_CODE_BYTES
+
+
 def _rebuild(
-    manifest: CatalogManifest, staging: Path, rebuild: Rebuilder | None, config: Settings
+    manifest: CatalogManifest,
+    staging: Path,
+    rebuild: Rebuilder | None,
+    config: Settings,
+    most_code: int,
 ) -> list[RebuiltStep]:
-    """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``."""
+    """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``,
+    each held to ``most_code`` bytes."""
     return rebuild_steps(
         _StepCodes(staging, manifest.steps),
         staging / "artifacts",
         scale=get_domain(manifest.domain).export_scale,
         settings=config,
         rebuild=rebuild,
+        most_code=most_code,
     )
 
 
@@ -1601,10 +1689,7 @@ def _occupations(
             # received item can both answer to one, and only one of them is
             # ours to take away.
             where=imported_item_dir(item_id),
-            message=(
-                f"a catalog item called {item_id!r} is already loaded here; "
-                "importing would replace it"
-            ),
+            message=_loaded_already(item_id),
         )
     if item_dir.exists():
         # Named by the fold rather than by the path: the fold is theirs, made
@@ -1753,7 +1838,12 @@ class _Checked:
         return found
 
 
-def import_closure(package: ClsPackage, *, stored: tuple[int, int] | None = None) -> ClosureImport:
+def import_closure(
+    package: ClsPackage,
+    *,
+    stored: tuple[int, int] | None = None,
+    verify: Verifier | None = None,
+) -> ClosureImport:
     """Check a format-2 package whole, then keep each of its items under its key.
 
     Nothing is written until every item is read and checked (:func:`_read_closure`),
@@ -1768,17 +1858,15 @@ def import_closure(package: ClsPackage, *, stored: tuple[int, int] | None = None
     schema-2 item is rebuilt yet.
 
     ``stored`` is how many items, and how many bytes, the store holds, from a
-    caller that keeps that count; left out, the store is measured.
+    caller that keeps that count; left out, the store is measured. ``verify`` is
+    :func:`import_package`'s.
 
     Raises :class:`CatalogImportError` for a package refused for what it carries,
     :class:`CatalogImportTooLarge` past a code cap or the store's caps, and
     :class:`CatalogImportUnavailable` where the store cannot be written.
     """
     checked = _read_closure(package)
-    refused = verify_steps(package)
-    if refused:
-        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
-        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+    refuse_gated((verify or verify_steps)(package))
     store = imported_item_store()
     _ensure_writable(store)
     refuse_past_store_caps(
@@ -1855,7 +1943,7 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
     Every refusal :func:`import_closure` makes for what the package carries is
     made here too, and so is the flatten's, before anything is written. The
     package written is the import's own: its step is the engine's script, never
-    the sender's bytes, and it is gated and rebuilt as any format-1 package is.
+    the sender's bytes, and it is rebuilt as any format-1 package is.
     Its ``cls.json`` records the closure it opens (``closure``: the root's key and
     the format-2 package's digest), inside its own digest.
 
@@ -1863,14 +1951,34 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
     and :class:`CatalogImportTooLarge` past a code cap or where the script would
     be.
     """
+    return opening_of(*opening_parts(package))
+
+
+def opening_parts(
+    package: ClsPackage,
+) -> tuple[dict[str, bytes], dict[str, int], str, bytes | None]:
+    """What opening ``package`` comes to, as plain values: the entries of the
+    format-1 package that opens its root, each item's stored size by key, the
+    root's key and the motion the opening keeps.
+
+    All of what :func:`closure_as_item` costs is here -- every recipe read,
+    gated and flattened -- apart from what it returns, so that a caller can run
+    it in a process of its own and carry the answer back
+    (:mod:`cadless.catalog.confined`). Refuses as :func:`closure_as_item` does.
+    """
+    # One clock for all of it: reading and gating the recipes is as much of
+    # what an opening costs as flattening them.
+    started = time.thread_time()
     checked = _read_closure(package)
-    refused = verify_steps(package)
-    if refused:
-        detail = "; ".join(f"{item.path}: {', '.join(item.reasons)}" for item in refused)
-        raise CatalogImportError(f"this package's code was refused and was not imported — {detail}")
+    refuse_gated(verify_steps(package))
     root_key = package.root or ""
     try:
-        flat = flatten({key: found.item for key, found in checked.items()}, root_key)
+        flat = flatten(
+            {key: found.item for key, found in checked.items()},
+            root_key,
+            seconds=MOST_OPENING_SECONDS,
+            spent=time.thread_time() - started,
+        )
     except FlattenRefused as exc:
         raise CatalogImportError(
             f"this package's root cannot be opened as one script: {exc}"
@@ -1898,12 +2006,23 @@ def closure_as_item(package: ClsPackage) -> ClosureOpening:
         META_NAME: json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8"),
         OPENED_STEP: flat.code.encode("utf-8"),
     }
+    sizes = {key: sum(map(len, found.files().values())) for key, found in checked.items()}
+    return entries, sizes, root_key, _playable(flat)
+
+
+def opening_of(
+    entries: Mapping[str, bytes], sizes: Mapping[str, int], root: str, motion: bytes | None
+) -> ClosureOpening:
+    """The opening :func:`opening_parts` answered with, its package read back and
+    marked as the engine's own. Reads no code: a package is read for its shape.
+
+    Raises :class:`CatalogImportError` where the entries are not a package.
+    """
     try:
-        opened = read_cls(zipped(entries))
+        opened = replace(read_cls(zipped(dict(entries))), opening=True)
     except (ClsError, PackError) as exc:
         raise CatalogImportError(f"this package's root cannot be opened: {exc}") from exc
-    sizes = {key: sum(map(len, found.files().values())) for key, found in checked.items()}
-    return ClosureOpening(package=opened, sizes=sizes, root=root_key, motion=_playable(flat))
+    return ClosureOpening(package=opened, sizes=dict(sizes), root=root, motion=motion)
 
 
 def _playable(flat: Flattened) -> bytes | None:
@@ -2480,7 +2599,11 @@ def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
 
 def _refuse_past_code_caps(package: ClsPackage, closure: Sequence[ClosureItem]) -> None:
     """Refuse a recipe past :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, or recipes
-    past :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES` together, each once."""
+    past :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES` together, each once.
+
+    Off the entries' lengths, before a recipe is read: what the kit's script
+    would hold is the flatten's to refuse (:data:`~cadless.catalog.rebuild.MOST_SCRIPT_BYTES`),
+    once what its recipes repeat is counted once."""
     total = 0
     for listed in closure:
         size = len(package.entries.get(listed.entry(ITEM_RECIPE), b""))

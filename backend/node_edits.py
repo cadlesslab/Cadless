@@ -28,7 +28,8 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
-from cadless.catalog.flatten import FlattenRefused, flatten_closure
+from cadless.catalog.confined import flatten_closure, gated
+from cadless.catalog.flatten import FlattenRefused
 from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
@@ -58,7 +59,6 @@ from cadless.pipeline import judge_rebuilt
 from cadless.scoped_store import ScopedStore
 from cadless.solid_store import SolidRefused, SolidStore
 from cadless.store import ScriptVersion
-from cadless.validation import validate_code
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +79,9 @@ class Changed:
     tree: Node
     solids: list[dict]
     assembly_findings: dict | None = None
+    #: Why the version's script does not hold the change, where it could not be
+    #: written as one script: the version is then changed by node edits alone.
+    script_kept: str | None = None
 
 
 async def read_tree(store: ScopedStore, version_id: int) -> tuple[ScriptVersion, Node]:
@@ -243,6 +246,7 @@ async def write_tree(
         if missed:
             raise BuildFailed("; ".join(missed))
         keyed = rekeyed(made, built)
+        kept: list[str] = []
         # A tree that differs from the one it changes in its steps alone builds
         # what that one did: its script, params and mark hold it as they did.
         if parent is not None and was is not None and same_tree(made, was, steps=False):
@@ -251,7 +255,12 @@ async def write_tree(
             # Off the loop: the script is gated leaf by leaf and whole, which a
             # tree of many leaves takes seconds over.
             code, parameters, from_tree = await asyncio.to_thread(
-                _script_of, parent, made, was, scale=scale if parent is not None else 1.0
+                _script_of,
+                parent,
+                made,
+                was,
+                scale=scale if parent is not None else 1.0,
+                kept=kept,
             )
         # Filed in millimetres, as every other writer of a version files its size:
         # a build measures in the script's units.
@@ -289,6 +298,7 @@ async def write_tree(
         keyed.root,
         list(res.solids or []),
         assembly_findings(verdict),
+        kept[0] if kept else None,
     )
 
 
@@ -349,7 +359,12 @@ def _failed(res) -> BuildFailed:
 
 
 def _script_of(
-    version: ScriptVersion | None, made: Node, was: Node | None, *, scale: float = 1.0
+    version: ScriptVersion | None,
+    made: Node,
+    was: Node | None,
+    *,
+    scale: float = 1.0,
+    kept: list[str] | None = None,
 ) -> tuple[str | None, dict, bool]:
     """The script, parameters and mark of the version that writes ``made`` over ``version``.
 
@@ -369,6 +384,11 @@ def _script_of(
     write a script for at a scale, or one whose script would be past its cap or
     refused by the gate -- keeps the version's script (none, without a version), which then
     does not hold the change, and is marked so it is changed only by node edits.
+    Why a tree of members was not written is added to ``kept``, where given.
+
+    The members' script is written in a confined process
+    (:func:`cadless.catalog.confined.flatten_closure`): it reads every recipe of
+    the tree, which this process then never parses.
     """
     if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
         kept = (
@@ -400,9 +420,10 @@ def _script_of(
                 )
             flat = flatten_closure(sent.items, sent.root, sent.parts)
         except FlattenRefused as refused:
-            logger.info(
-                "a node edit's tree is not written as one script: %s", sent.told(str(refused))
-            )
+            why = sent.told(str(refused))
+            logger.info("a node edit's tree is not written as one script: %s", why)
+            if kept is not None:
+                kept.append(why)
         else:
             return flat.code, dict(flat.params), False
     if version is None:
@@ -484,14 +505,21 @@ async def add_member(
     recipe the tree would then show.
 
     Raises :class:`NodeRefused` where both or neither are given, or where the
-    recipe does not pass the gate, before anything is read or built.
+    recipe does not pass the gate, before anything is built; and
+    :class:`NodeNotFound` for a version this owner cannot read, before the
+    recipe is read at all.
     """
     if (copy_of is None) == (recipe is None):
         raise NodeRefused("a member places a copy of a node of this tree or a recipe: give one")
     if recipe is not None:
         if len(recipe.encode("utf-8", "surrogatepass")) > MOST_CODE_BYTES:
             raise NodeRefused(f"the recipe is past {MOST_CODE_BYTES} bytes")
-        verdict = validate_code(recipe)
+        # What costs nothing is refused first: gating a recipe at the cap
+        # takes seconds, and a caller naming no version of its own is owed none.
+        await read_tree(store, version_id)
+        # In a process of its own, and so off the loop: a parse holds the
+        # interpreter for as long as it runs, whichever thread it runs in.
+        verdict = await asyncio.to_thread(gated, recipe)
         if not verdict.ok:
             raise NodeRefused("the recipe was refused: " + "; ".join(verdict.reasons))
 

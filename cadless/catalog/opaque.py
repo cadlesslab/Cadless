@@ -28,7 +28,7 @@ from pathlib import Path
 from cadless.catalog.domains import get_domain
 from cadless.catalog.item import SCHEMA_VERSION, UNITS, ItemV2, item_from_document
 from cadless.catalog.manifest import CatalogManifest, load_manifest, step_code_path
-from cadless.catalog.rebuild import MOST_CODE_BYTES
+from cadless.catalog.rebuild import MOST_SCRIPT_BYTES
 from cadless.item_key import ItemKeyError, item_key
 from cadless.param_types import literal_types
 from cadless.params import extract_params
@@ -98,7 +98,8 @@ def opaque_document(house_dir: Path) -> dict:
 
 def _script(item_id: str, path: Path) -> str:
     """The script at ``path``, read as text, if it is a plain file of at most
-    ``MOST_CODE_BYTES``.
+    ``MOST_SCRIPT_BYTES``: the most a kit's opening script may hold, which is the
+    longest last script an import keeps.
 
     Bounded before it is read, since it is parsed three times over and a parse
     holds far more than the text weighs; opened without following a link or
@@ -107,14 +108,14 @@ def _script(item_id: str, path: Path) -> str:
     """
     try:
         with open_plain(path) as held:
-            raw = held.read(MOST_CODE_BYTES + 1)
+            raw = held.read(MOST_SCRIPT_BYTES + 1)
     except OSError:
         raise ValueError(f"{item_id!r}'s last script {path.name} cannot be read") from None
     except ValueError as exc:
         raise ValueError(f"{item_id!r}'s last script cannot be read: {exc}") from None
-    if len(raw) > MOST_CODE_BYTES:
+    if len(raw) > MOST_SCRIPT_BYTES:
         raise ValueError(
-            f"{item_id!r}'s last script is longer than {MOST_CODE_BYTES} bytes, the most an "
+            f"{item_id!r}'s last script is longer than {MOST_SCRIPT_BYTES} bytes, the most an "
             "item's code may be"
         )
     try:

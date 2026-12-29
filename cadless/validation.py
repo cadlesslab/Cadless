@@ -63,6 +63,18 @@ class ValidationResult:
         return self.ok
 
 
+#: The most keyword arguments one call may pass, in a script longer than
+#: :data:`KEYWORDS_UNCOUNTED_WITHIN`. Compiling a call checks each keyword
+#: against every one before it, so one call of tens of thousands holds the
+#: build worker for most of a minute before a line of the script has run.
+MOST_KEYWORDS = 255
+
+#: The length, in characters, within which a script's calls are not counted:
+#: what one script could hold before a recipe could hold more, so that nothing
+#: the gate passed then is refused now.
+KEYWORDS_UNCOUNTED_WITHIN = 256 * 1024
+
+
 def _assigns_result(tree: ast.Module) -> bool:
     for node in ast.walk(tree):
         targets = []
@@ -219,6 +231,7 @@ def validate_code(code: str) -> ValidationResult:
         return ValidationResult(ok=False, reasons=[f"syntax error: unreadable source ({exc})"])
 
     reasons: list[str] = []
+    wide = len(code) > KEYWORDS_UNCOUNTED_WITHIN
     bound = _names_bound(tree)
     annotated = _annotation_names(tree)
 
@@ -238,6 +251,11 @@ def validate_code(code: str) -> ValidationResult:
             reasons.append("class definitions are not allowed (write functions instead)")
         elif isinstance(node, ast.Match):
             reasons.append("match statements are not allowed (use if/elif instead)")
+        elif isinstance(node, ast.Call) and wide and len(node.keywords) > MOST_KEYWORDS:
+            reasons.append(
+                f"a call passes {len(node.keywords)} keyword arguments, and one in a script of "
+                f"this size passes at most {MOST_KEYWORDS} (pass a dict instead)"
+            )
         for name in _names_written(node):
             reason = _name_reason(name)
             if reason:

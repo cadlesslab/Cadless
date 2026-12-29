@@ -19,8 +19,9 @@ from cadless import exporters
 from cadless.artifact_kinds import SOLID_KINDS, solid_file
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
 from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
+from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
-from cadless.catalog.flatten import FlattenRefused, flatten
+from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
     discard_item_dir,
     imported_catalog_root,
@@ -326,7 +327,7 @@ async def load_house(
     # directory runs reads the code, so this one does.
     codes = [await asyncio.to_thread(_read_step_code, item, step) for step in manifest.steps]
     for step, code in zip(manifest.steps, codes, strict=True):
-        unrecorded = unrecordable(extract_params(code))
+        unrecorded = unrecordable(await asyncio.to_thread(extract_params, code))
         if unrecorded is not None:
             raise ValueError(f"{manifest.id}: {step.code}: {unrecorded}")
     if reload and loaded_as is not None:
@@ -360,7 +361,7 @@ async def load_house(
                 ok=True,
                 volume=volume,
                 bbox=bbox,
-                parameters=extract_params(code),
+                parameters=await asyncio.to_thread(extract_params, code),
                 parent_version_id=parent,
                 parts=_part_record(step),
                 # Its files were made at its domain's scale, which an edit of a
@@ -481,7 +482,11 @@ def _node_of(
             logger.info("%s's closure %s is not held whole", manifest.id, key)
             continue
         try:
-            if flatten(items, key).code == code:
+            # On a longer clock than the import that wrote the script had: the
+            # same one would drop the tree of a kit that import only just took.
+            # In a process of its own, so the recipes of a whole kit are never
+            # parsed in this one.
+            if flatten(items, key, seconds=MOST_LOAD_SECONDS).code == code:
                 return item_node(items[key], items, size)
         except (FlattenRefused, ValueError):
             logger.warning("%s's closure %s cannot be read", manifest.id, key, exc_info=True)

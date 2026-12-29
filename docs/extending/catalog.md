@@ -54,7 +54,7 @@ Its thumbnail is drawn by the engine from the rebuild, or left out where there
 is nothing it can draw: no mesh, one too large to draw, or one the drawing fails
 on. The package's code and text are kept as they came. An engine with no build
 worker refuses imports that would rebuild, and an import rebuilds at most 32
-steps of at most 256 KiB of code each and 1 MiB together, a file counted once
+steps of at most 512 KiB of code each and 2 MiB together, a file counted once
 for every step that names it, each step on the bake clock or on what is left of
 900 s for the whole import, whichever is less. Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
@@ -359,12 +359,14 @@ a `with` would hold that build context open for every later leaf), returns or aw
 at its top level, imports `*` inside a block, binds a name the runtime provides (a
 builtin) where a use of it may come first, changes, by name, anything it imports
 (every leaf of the script shares those), or uses an imported module other than by
-reading an attribute of it. The script is held to the code a step may hold (256
-KiB), counted before any recipe is read and again before any line of it is written.
+reading an attribute of it. The script is held to a ceiling of its own, 1.25 MiB
+(`rebuild.MOST_SCRIPT_BYTES`), above the 512 KiB one step or one recipe may hold: a
+kit of hundreds of small recipes holds more than any one of them may. It is counted
+before any recipe is read and again before any line of it is written.
 
 A kit's recipes tend to open with the same helper functions, and written each in
-its own function those alone can pass that cap. So where the script would not fit,
-a top-level function that two or more recipes define alike (the same text once
+its own function those alone come to several times what the kit builds. So where
+the script would be past 256 KiB (`flatten.WHOLE_WITHIN_BYTES`), a top-level function that two or more recipes define alike (the same text once
 comments and layout are gone) is written once, as a function that defines it and
 returns it, and each recipe calls that where its definition stood, handing it the
 names of its own the definition reads. Each recipe still gets a function object of
@@ -373,19 +375,29 @@ shared. A definition is shared only where each name of the recipe's it reads is
 bound once, before it, by an import, a definition or a plain assignment; any other
 stays where it stands, as does one holding more scopes and names than
 `flatten.MOST_SCOPE_WORK` allows their product, which Python's symbol table would
-take long to read. A script that fits without this is written without it, byte
-for byte as before. What is read to do this is bounded as an import's code is: each
-recipe by 256 KiB and the distinct recipes together by 1 MiB
+take long to read. A script within 256 KiB without this is written without it,
+byte for byte as before; that line is where the script's cap stood when sharing was
+first written, and it does not move with the ceiling, since which way a script is
+written is a stored format (below). What is read to do this is bounded as an
+import's code is: each recipe by 512 KiB and the distinct recipes together by 2 MiB
 (`flatten.MOST_RECIPE_BYTES`, which is `rebuild.MOST_PACKAGE_CODE_BYTES`), refused
 before any recipe is read, as is a tree whose params and largest recipe are past
-256 KiB by themselves. The script that results is still at most 256 KiB, so what is
-gated, stored and run as the item's one step is what a step always could be. A
-flatten is also held to 60 seconds of its thread's processor time
-(`flatten.MOST_FLATTEN_SECONDS`), looked at between recipes and definitions and
-once more after the whole script is gated, and refused past it as needing fewer or
-smaller recipes: reading recipes is what it costs, and an import holds its place
-while one runs. The clock is read between pieces of work and stops none: the longest
-is one recipe's gate, a few seconds for a recipe at its cap.
+the script's ceiling by themselves. The script that results is the item's one step:
+the package the engine opens a closure with is the only one whose step may be past
+512 KiB, and it is marked so in the engine's own process, never by anything a
+package says of itself.
+
+A flatten is also held to seconds of its thread's processor time, given by whoever
+calls it, looked at between recipes and definitions and once more after the whole
+script is gated, and refused past them as needing fewer or smaller recipes. A node
+edit, answered in its request, has 60 (`flatten.MOST_FLATTEN_SECONDS`); an import
+opening a closure, and the load that flattens it again to check its stored script,
+have 180 (`flatten.MOST_OPENING_SECONDS`), enough to read a kit at the ceilings. The
+clock is read between pieces of work and stops none: the longest are one recipe's
+gate and the gate of the script written. So that the second stays seconds long, a
+script past 256 KiB is also refused where it is too dense in formatted strings
+(`flatten.MOST_FIELD_WORK`); what each of these costs at its value is under "What
+the code caps cost" below.
 
 What is shared, and how it is written, is a stored format. An item opened from a
 closure keeps its tree only while flattening that closure again gives its stored
@@ -449,8 +461,8 @@ its recipe, a members item carrying one, a reference whose id is not its item's,
 placed params its item does not declare or that do not fit their types, an
 offer or a joint end the member it goes through does not offer, and a recipe the code gate
 refuses (`verify_steps`, as for steps). Limits count an item's own files: a
-recipe of at most 256 KiB, a document of at most 1 MiB, and each recipe once
-toward the 1 MiB of code a package holds, however often it is placed; the caps
+recipe of at most 512 KiB, a document of at most 1 MiB, and each recipe once
+toward the 2 MiB of code a package holds, however often it is placed; the caps
 are checked off the entries' lengths before any recipe is parsed. Each item is
 then written whole, flushed to disk and moved into
 `$CADLESS_DATA_DIR/imported-items/<key>/` (`item.json`, `steps/recipe.py`). What
@@ -469,7 +481,11 @@ format-2 package, which is opened through its root instead.
 **Opening one.** `POST /packages/import`, `python -m cadless.catalog import` and
 `place_package` (the seam a build that fetches packages calls,
 [README](./README.md#recording-what-your-build-knows)) take a format-2 package
-whole, through one set of checks. `closure_as_item` reads and gates the closure as
+whole, through one set of checks. The route answers with its job once it has
+refused what the archive's shape and sizes already show; the job, like the
+other two, has the package's code read in a process of its own
+(`cadless.catalog.confined`), held in memory and time and killed at a deadline
+([What the code caps cost](#what-the-code-caps-cost)). There `closure_as_item` reads and gates the closure as
 above, flattens its root (`flatten`) and writes the root as a format-1 package
 of one step, whose code is the flattened script and whose `cls.json` records the
 closure it opens (`closure`: the root key and the format-2 digest). That package
@@ -492,8 +508,8 @@ a closure is charged against that, held already or not, so a refusal says
 nothing of what anyone else imported. Each key it keeps is held by whoever imported it
 (`imported_holds`), and one source (the importing principal) holds at most an
 eighth of the store (1,250 keys, 128 MiB), counted on keys new to it. Both are
-checked before anything is written, in the request and again under the import
-gate, and the holds are recorded before any item is kept. A refused import
+checked before anything is written, under the import gate, and the holds are
+recorded before any item is kept. A refused import
 lets go of the holds it added and removes the keys nobody holds then; a start
 removes any key nobody holds, which only a process stopped in between leaves. `GET /packages/items` lists the caller's own keys and
 `DELETE /packages/items/{key}` lets go of one, removing its files once nobody
@@ -505,6 +521,108 @@ key leaves the catalog item opened from it, which is its own copy.
 digest. A format-2 package carrying `signature` is **refused**, not read as
 unsigned: a signature is defined over a format-1 package's step files, and a
 reader that honours one must never be handed a closure it would vouch for.
+
+### What the code caps cost
+
+The caps are fixed numbers. What reading code costs is bounded apart from them,
+by the process that reads it: every parse of a sender's code that an import, a
+load or a node edit asks for is done by a child process
+(`cadless.catalog.confined`), one at a time on a machine, and the API process
+parses nothing that child has not passed.
+
+| What | Was | Is |
+|---|---|---|
+| One recipe, or one step a package brings (`rebuild.MOST_CODE_BYTES`) | 256 KiB | 512 KiB |
+| A kit's script (`rebuild.MOST_SCRIPT_BYTES`) | 256 KiB | 1.25 MiB |
+| A package's code together, and what one flatten reads (`rebuild.MOST_PACKAGE_CODE_BYTES`) | 1 MiB | 2 MiB |
+| A flatten's clock, of processor time: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 60 s |
+| The same for an import's opening, from where it starts reading the recipes (`flatten.MOST_OPENING_SECONDS`) | 60 s, from the flatten | 150 s |
+| The same for a load checking an opened item against its closure (`flatten.MOST_LOAD_SECONDS`) | 60 s | 300 s |
+| Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
+| Processor time the child may use for one package, once started (`confined.MOST_READ_CPU_SECONDS`; twice a script's clock for a node edit or a load) | unbounded | 240 s |
+| When the child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`; three times a script's clock and 30 s for a node edit or a load) | never | 720 s |
+| One parse of one recipe, step or script (`confined.MOST_PARSE_SECONDS`) | unbounded | 5 s |
+| Keyword arguments in one call, in a script past 256 KiB (`validation.MOST_KEYWORDS`) | unbounded | 255 |
+
+The kits the ceilings were set for hold 151 recipes and 291 recipes; the larger
+flattens to a script of 771,174 bytes from recipes of 1,294,833, so the script's
+ceiling is 1.7 times its script and the package's 1.6 times its recipes. Kits
+generated to those shapes, a little heavier, are opened by
+`tests/test_kit_code_caps.py` (marked `slow`: left out of `make test`, run by
+CI), which also holds the larger to at least 1.3 times under each ceiling.
+
+Measured on Python 3.12 through `POST /packages/import`, on a machine busy
+with other work, with no build worker (the rebuild is not counted), and with
+the child given 512 MiB, more than it is now, so that what code made to be
+costly reaches for shows. Processor time is the child's, over its one or two
+runs; the child starts at about 455 MiB, most of it the modelling library, and
+the API at 90 MiB:
+
+| Kit | Answer | Child, processor time | Child, peak | API, processor time | API, peak |
+|---|---|---|---|---|---|
+| The smaller shape: 151 recipes, 0.8 MiB | imported | 53 s | 547 MiB | 26 s | 190 MiB |
+| The larger shape: 291 recipes, 1.3 MiB | imported | 90 s | 654 MiB | 51 s | 295 MiB |
+| Ordinary code near the script's ceiling: 3 recipes of 300 KiB | imported | 117 s | 768 MiB | 58 s | 416 MiB |
+| 2 recipes of 500 KiB of two-byte statements | refused: script past its ceiling | 86 s | 922 MiB | 16 s | 95 MiB |
+| 4 recipes of 250 KiB of the same | refused: script past its ceiling | 83 s | 803 MiB | 14 s | 95 MiB |
+| 4 recipes of 250 KiB of formatted strings | refused: its script takes more than 5 s to parse once | 125 s | 925 MiB | 22 s | 95 MiB |
+| 2 recipes of 500 KiB of formatted strings | refused: needs more memory to read | 145 s | 925 MiB | 26 s | 96 MiB |
+
+The `POST` itself answered each of these in 0.1 to 0.2 s: it reads no code.
+
+What the limits come to for one import, whatever its code:
+
+The first three are read the same with the child at its 384 MiB (the third has
+70 MiB to spare, the larger shape 180 MiB); the last three are then refused
+sooner, as needing more memory to read.
+
+- **The child** holds at most 384 MiB over its start, about 840 MiB, uses at
+  most 240 s of processor time after it has started, and is killed 720 s after
+  it was started. The opening's own clock, 150 s, is read between recipes and
+  before the script's last gate, so a kit of ordinary code is refused by it
+  with a sentence about its recipes; the other two stop what that clock cannot
+  interrupt, a gate over code made to be slow or large.
+- **The API process** parses a kit's code only after the child has, to key,
+  store and load it, one recipe or one script at a time. Each of those parses
+  holds no more than the child was allowed, and holds the process for no longer
+  than 5 s of processor time in one stretch, since code slower to parse once
+  is refused by the child. What it spends in all grows with the code: the
+  table's 58 s for ordinary code near the ceilings, in a worker thread.
+- **Before**, the request itself read, gated and flattened a kit in the API
+  process, before answering: 75 s for a kit of the larger shape, and for code
+  made for it over 130 s and 920 MiB, with gates of 40 to 65 s that nothing
+  could interrupt. Two of those could run at once.
+
+**What a host needs.** Memory: the API container holds two packages in flight
+(255 MiB each while read, for archives that unpack to the ceiling), one reading
+child (840 MiB), and its own parse of code already passed (at most 384 MiB,
+326 MiB measured), which is 1,824 MiB with the 90 it starts at, and whatever
+else the service is doing at that moment, a build's meshes read for a drawing
+among them. The bundled compose file gives it 2,560 MiB; see the note beside
+`mem_limit` there before changing `packages.MAX_CONCURRENT_IMPORTS`,
+`confined.MOST_READ_MEMORY_BYTES` or the limit. A container of 2,048 MiB holds
+an import's worst case with about 220 MiB to spare and nothing else large
+running; a kit of the larger shape alone needs about 750 MiB at its peak, the
+child's 655 MiB beside the API. Processor: every limit above but the kill is
+of processor time, so a host with less of a processor waits longer for the
+same answer. A kit of the larger shape costs about 140 s of processor time
+before its rebuild, the child's and the API's together: nearly five minutes
+on half a processor, where the child's 720 s by the wall still leaves a kit at
+the opening's 150 s clock room to finish. Below a third of a processor, that
+kill comes before the limits do.
+
+The script is parsed whole every time it is gated, keyed or run: by the child
+as the flatten ends and as it is timed, by the API to key it and to record its
+parameters, by the child again at the load that checks it against its closure,
+and on the worker before it runs. A kit whose recipes share nothing is read in
+full before its script is found past the ceiling: nothing short of reading the
+recipes says what they repeat. A recipe slower to parse than the bound is
+refused before the rest are read.
+
+Not bounded here: a chat turn on an opened kit sends the model the whole script,
+so a script of several hundred kilobytes is past what a model reads in one
+turn and the turn fails with the provider's error; and a listing of a
+project's versions carries every version's whole script.
 
 ## The CLI
 

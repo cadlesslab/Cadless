@@ -138,3 +138,92 @@ def kit_documents(pieces: int, group: int = 12) -> list[dict]:
         [member(f"g{n}", held, at=[0, 60.0 * n, 0, 0, 0, 0, 1]) for n, held in enumerate(groups)],
     )
     return [root, *groups, *leaves]
+
+
+# --- kits of the size of a real one ---------------------------------------------------
+
+
+def pool_helper(number: int) -> str:
+    """Helper ``number`` of a kit's pool: one of the functions several recipes of a
+    kit cut from one design open with, each its own text."""
+    return (
+        f"def part_{number:03d}(width, depth, thick, count={number % 5 + 2}):\n"
+        f'    """A slab drilled along its width, the way piece family {number} is."""\n'
+        "    body = Pos(0, 0, thick / 2) * Box(width, depth, thick)\n"
+        f'    body.label = f"slab-{number}-{{count}}x{{width:.0f}}"\n'
+        f"    pitch = width / (count + {number % 3 + 1})\n"
+        "    for index in range(count):\n"
+        "        at = (index - (count - 1) / 2) * pitch\n"
+        f"        hole = Cylinder(min(depth, thick) / {number % 7 + 4}, thick)\n"
+        "        body = body - Pos(at, 0, thick / 2) * hole\n"
+        f"    return body + Pos(0, 0, thick + {number + 1} / 100) * Box(width / 2, depth / 2, 0.4)\n"
+    )
+
+
+def shaped_recipe(number: int, pool: int, each: int, own: int, notes: int = 0) -> str:
+    """Recipe ``number`` of a kit whose recipes draw ``each`` helpers from a pool of
+    ``pool`` and close with ``own`` statements of their own, under ``notes`` lines
+    of comment. Each helper and each recipe names what it builds with an
+    f-string, as a kit's recipes do: a formatted field costs a parse more than
+    its bytes."""
+    helpers = sorted({(number * each + slot) % pool for slot in range(each)})
+    lines = [f"# Piece {number}: cut from the kit's one design, line {n}." for n in range(notes)]
+    lines += ["from build123d import *", "", "params = {'w': 20.0, 'd': 12.0}", ""]
+    lines += [pool_helper(helper) for helper in helpers]
+    lines.append(f"body = part_{helpers[0]:03d}(params['w'] + {number}, params['d'], 2.0)")
+    for line in range(own):
+        helper = helpers[line % len(helpers)]
+        lines.append(
+            f"body = body + Pos({line + 1} * params['w'], {number}.0, 0) * "
+            f"part_{helper:03d}(params['w'] / {line + 2}, params['d'] + {number}, 1.{line})"
+        )
+    lines.append(f"body.label = f\"piece-{number}-{{params['w']:.0f}}x{{params['d']:.0f}}\"")
+    lines.append("result = body")
+    return "\n".join(lines) + "\n"
+
+
+def shaped_kit(
+    pieces: int,
+    *,
+    pool: int,
+    each: int,
+    own: int,
+    notes: int = 0,
+    group: int = 14,
+    again: int = 0,
+) -> list[dict]:
+    """A kit of ``pieces`` distinct recipes (:func:`shaped_recipe`) as item
+    documents, the root first: ``group`` leaves to a sub-assembly, the first
+    ``again`` leaves placed a second time in theirs."""
+    params = {"w": {"type": "float", "value": 20.0}, "d": {"type": "float", "value": 12.0}}
+    leaves = [
+        leaf(f"piece-{n}", recipe=shaped_recipe(n, pool, each, own, notes), params=params)
+        for n in range(pieces)
+    ]
+    groups = []
+    for start in range(0, pieces, group):
+        members = []
+        for n, piece in enumerate(leaves[start : start + group], start=start):
+            members.append(member(f"p{n}", piece, at=[400.0 * (n - start), 0, 0, 0, 0, 0, 1]))
+            if n < again:
+                members.append(member(f"q{n}", piece, at=[400.0 * (n - start), 90, 0, 0, 0, 0, 1]))
+        groups.append(assembly(f"group-{start // group}", members))
+    root = assembly(
+        "kit",
+        [member(f"g{n}", held, at=[0, 600.0 * n, 0, 0, 0, 0, 1]) for n, held in enumerate(groups)],
+    )
+    return [root, *groups, *leaves]
+
+
+#: The two pilot kits a 256 KiB script and 1 MiB of package code refused, by
+#: shape: distinct recipes, the functions they share, and how much each holds.
+SMALLER_PILOT_SHAPE = {"pieces": 151, "pool": 88, "each": 7, "own": 12, "notes": 8, "group": 14}
+LARGER_PILOT_SHAPE = {
+    "pieces": 291,
+    "pool": 134,
+    "each": 5,
+    "own": 14,
+    "notes": 12,
+    "group": 13,
+    "again": 226,
+}

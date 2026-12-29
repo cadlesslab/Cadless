@@ -650,5 +650,5 @@ def test_the_code_caps_are_the_ones_decided():
     """A step's cap bounds what checking or building its code holds, and the
     package's how much of that an import does: a change to either is a decision
     about what an import may cost this process."""
-    assert rebuilding.MOST_CODE_BYTES == 256 * 1024
-    assert rebuilding.MOST_PACKAGE_CODE_BYTES == 1024 * 1024
+    assert rebuilding.MOST_CODE_BYTES == 512 * 1024
+    assert rebuilding.MOST_PACKAGE_CODE_BYTES == 2 * 1024 * 1024

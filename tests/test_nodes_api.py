@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1592,3 +1593,127 @@ def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_keeps_its_pare
     )
 
     assert node_edits._script_of(parent, made, None) == (BOX, {"w": 3.0}, True)
+
+
+# --- what a member's recipe and a tree's script cost ------------------------------------
+
+
+@measures
+def test_a_member_for_a_version_that_is_not_there_is_refused_before_its_recipe_is_gated(
+    client, monkeypatch
+):
+    """What costs nothing is refused first: gating a recipe at the cap is seconds
+    of work, which a caller naming no version of its own is owed none of."""
+    monkeypatch.setattr(
+        node_edits, "gated", lambda recipe: pytest.fail("gated a recipe for no version")
+    )
+
+    added = client.post(
+        "/versions/987654/nodes/members", json={"name": "x", "recipe": BOX}, headers=A
+    )
+
+    assert added.status_code == 404
+
+
+@measures
+def test_a_member_s_recipe_is_gated_off_the_event_loop(hosted, monkeypatch):
+    client, _store, (_pid, vid) = hosted
+    on_loop = []
+    real = node_edits.gated
+
+    def watched(recipe):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return real(recipe)
+
+    monkeypatch.setattr(node_edits, "gated", watched)
+
+    added = client.post(
+        f"/versions/{vid}/nodes/members", json={"name": "x", "recipe": ROD}, headers=A
+    )
+
+    assert added.status_code == 200, added.text
+    assert on_loop == [False]
+
+
+@measures
+def test_a_change_whose_script_could_not_be_rewritten_says_so_and_why(hosted, monkeypatch):
+    """The change is built and kept either way; what the answer adds is that the
+    version's script does not hold it, so a re-run or a parameter edit of that
+    version is refused, and the reason, which was only logged."""
+    client, _store, (_pid, vid) = hosted
+
+    def refused(items, root, parts=None):
+        raise FlattenRefused("it took more than 60 seconds to read its recipes")
+
+    monkeypatch.setattr(node_edits, "flatten_closure", refused)
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["version"]["from_tree"] is True
+    assert "took more than 60 seconds" in moved.json()["script_kept"]
+
+
+@measures
+def test_a_change_whose_script_was_rewritten_says_nothing_was_kept(hosted):
+    client, _store, (_pid, vid) = hosted
+
+    moved = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["version"]["from_tree"] is False
+    assert moved.json()["script_kept"] is None
+
+
+@measures
+def test_no_more_changes_run_at_once_than_there_are_places_whoever_asks(hosted, monkeypatch):
+    """Each change may have a whole kit's script written again, a minute of reading:
+    past the places there are, a change is told to ask again, and nothing of it
+    is read or built."""
+    from backend.routers import nodes as node_routes
+
+    client, _store, (_pid, vid) = hosted
+    monkeypatch.setattr(node_routes, "MOST_EDITS_AT_ONCE", 1)
+    monkeypatch.setattr(node_routes, "EDIT_WAIT_SECS", 0.2)
+    writing, go_on = threading.Event(), threading.Event()
+    real = node_edits.flatten_closure
+
+    def held(items, root, parts=None):
+        writing.set()
+        assert go_on.wait(60)
+        return real(items, root, parts)
+
+    monkeypatch.setattr(node_edits, "flatten_closure", held)
+    answers = []
+    first = threading.Thread(
+        target=lambda: answers.append(
+            client.patch(
+                f"/versions/{vid}/nodes/axle", json={"at": [20, 0, 0, 0, 0, 0, 1]}, headers=A
+            )
+        )
+    )
+    first.start()
+    try:
+        assert writing.wait(60)
+        second = client.patch(
+            f"/versions/{vid}/nodes/axle", json={"at": [30, 0, 0, 0, 0, 0, 1]}, headers=A
+        )
+    finally:
+        go_on.set()
+        first.join(120)
+
+    assert second.status_code == 503, second.text
+    assert second.headers["Retry-After"] == "1"
+    assert answers[0].status_code == 200, answers[0].text
+    after = client.patch(
+        f"/versions/{vid}/nodes/axle", json={"at": [30, 0, 0, 0, 0, 0, 1]}, headers=A
+    )
+    assert after.status_code == 200, after.text

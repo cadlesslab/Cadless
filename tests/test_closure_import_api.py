@@ -515,17 +515,22 @@ def test_the_stores_cap_says_nothing_of_what_another_caller_imported(
 
     # Two closures of two items each, one sharing alice's plate and one sharing
     # nothing: bob is answered alike, so he learns nothing of what alice holds.
-    # Read as the route first answers, before any job: a 202 for one and a 413
-    # for the other would tell as much as the settled answers would.
-    answers = [
-        client.post(
-            "/packages/import",
-            content=pack_closure(documents, documents[0]["key"], meta=META),
-            headers={"Content-Type": "application/octet-stream", **as_user("bob")},
+    # Alike at both of the route's answers: a job for each, since what the
+    # store holds is counted where the items are read, and the same refusal
+    # of each job.
+    started = []
+    answers = []
+    for documents in ([sharing, plate], [apart, other]):
+        started.append(
+            client.post(
+                "/packages/import",
+                content=pack_closure(documents, documents[0]["key"], meta=META),
+                headers={"Content-Type": "application/octet-stream", **as_user("bob")},
+            )
         )
-        for documents in ([sharing, plate], [apart, other])
-    ]
+        answers.append(settled_as(client, started[-1], "bob"))
 
+    assert [a.status_code for a in started] == [202, 202]
     assert [a.status_code for a in answers] == [413, 413]
     for answer in answers:
         # The package's own size and the caps, and nothing the store holds.

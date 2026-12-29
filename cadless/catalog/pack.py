@@ -228,6 +228,9 @@ class ClsPackage:
     entries: Mapping[str, bytes]
     meta: Mapping[str, Any]
     canonical_digest: str
+    #: Whether this is the package the engine itself wrote to open a closure's
+    #: root. Never true of one read from bytes.
+    opening: bool = False
 
     @property
     def format_version(self) -> int:

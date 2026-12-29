@@ -20,9 +20,9 @@ import asyncio
 import time
 from pathlib import Path
 
+from cadless.catalog.confined import opened
 from cadless.catalog.importer import (
     CatalogImportError,
-    closure_as_item,
     discard_item_dir,
     fill_thin,
     import_closure,
@@ -148,7 +148,8 @@ async def _run_clear(args: argparse.Namespace, store: Store, ledger: Ledger) -> 
 async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) -> int:
     """Import one `.cls`; a format-2 package's items are held by this machine's principal.
 
-    A closure is read, gated and flattened, held to the quota and the store's
+    A closure is read, gated and flattened in a confined process
+    (:func:`cadless.catalog.confined.opened`), held to the quota and the store's
     caps, its holds recorded before any item is kept, its items kept, and its
     root imported as the format-1 package that opens it. Whatever stops it after
     that, a refusal or anything else, takes back what it wrote: the item placed
@@ -165,7 +166,7 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             package = read_cls(fp, expected_digest=args.digest or None)
         if package.format_version == CLOSURE_FORMAT:
             package = fill_thin(package, set(await store.imported_held(owner=LOCAL.key)))
-            opening = closure_as_item(package)
+            opening = opened(package)
             refuse_past_source_quota(await store.imported_held(owner=LOCAL.key), opening.sizes)
             totals = await store.imported_totals()
             refuse_past_store_caps(totals, opening.sizes)

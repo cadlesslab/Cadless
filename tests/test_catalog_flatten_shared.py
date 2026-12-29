@@ -20,7 +20,7 @@ from cadless.catalog import flatten as flatten_module
 from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.item import item_from_document
 from cadless.catalog.pack import pack_closure
-from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
+from cadless.catalog.rebuild import MOST_PACKAGE_CODE_BYTES, MOST_SCRIPT_BYTES
 from cadless.catalog.tree import closure_of
 from cadless.closure import resolve
 from cadless.config import settings
@@ -50,7 +50,7 @@ def _both_ways(items: dict, root: str, monkeypatch) -> tuple:
     its recipes repeat written once."""
     whole = flatten(items, root)
     with monkeypatch.context() as held:
-        held.setattr(flatten_module, "MOST_CODE_BYTES", len(whole.code.encode()) - 1)
+        held.setattr(flatten_module, "WHOLE_WITHIN_BYTES", len(whole.code.encode()) - 1)
         shared = flatten(items, root)
     return whole, shared
 
@@ -126,7 +126,7 @@ def test_a_kit_of_many_recipes_repeating_their_helpers_opens_as_one_script(kit, 
     # Each recipe as its function would hold it is past the cap many times over.
     assert sum(len(recipe.encode()) for recipe in recipes) > 390 * 1024
 
-    assert len(kit_script.encode()) <= MOST_CODE_BYTES
+    assert len(kit_script.encode()) <= MOST_SCRIPT_BYTES
     assert validate_code(kit_script).reasons == []
     assert validate_recipe(kit_script).reasons == []
     # Each of the nine helpers is written once, and no recipe holds one of its own.
@@ -536,15 +536,16 @@ def test_a_definition_whose_sharing_would_write_more_than_it_saves_stays():
 # --- the bounds ---------------------------------------------------------------------
 
 
-def test_the_script_is_held_to_a_step_s_cap_with_its_helpers_shared(monkeypatch):
-    """What is gated, stored and run is one script within the cap a step always
-    had: a byte under what sharing brings it to, and it is refused."""
+def test_the_script_is_held_to_its_ceiling_with_its_helpers_shared(monkeypatch):
+    """What is gated, stored and run is one script within the script's ceiling:
+    a byte under what sharing brings it to, and it is refused."""
     documents = kit_documents(10, group=4)
     items, root = _items(documents), documents[0]["key"]
     whole, shared = _both_ways(items, root, monkeypatch)
     assert len(shared.code) < len(whole.code)
 
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", len(shared.code.encode()) - 1)
+    monkeypatch.setattr(flatten_module, "WHOLE_WITHIN_BYTES", len(shared.code.encode()) - 1)
+    monkeypatch.setattr(flatten_module, "MOST_SCRIPT_BYTES", len(shared.code.encode()) - 1)
 
     with pytest.raises(FlattenRefused, match="the script would hold more than"):
         flatten(items, root)
@@ -626,7 +627,7 @@ def test_each_recipe_is_gated_once_where_the_script_is_written_both_ways(monkeyp
     monkeypatch.setattr(
         flatten_module, "validate_recipe", lambda code: gated.append(code) or real(code)
     )
-    monkeypatch.setattr(flatten_module, "MOST_CODE_BYTES", written - 1)
+    monkeypatch.setattr(flatten_module, "WHOLE_WITHIN_BYTES", written - 1)
 
     shared = flatten(items, root)
 

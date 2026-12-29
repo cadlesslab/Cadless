@@ -17,9 +17,10 @@ The script:
   once for each distinct leaf with a dict of its own holding that leaf's params.
   Two placements of one recipe that differ only in params are two calls, and
   two solids.
-- **A function several recipes repeat written once**, where the script would not
-  fit otherwise. A kit's recipes tend to open with the same helper functions,
-  and a script of a hundred of them is mostly those. A top-level function that
+- **A function several recipes repeat written once**, where the script would
+  hold more than :data:`WHOLE_WITHIN_BYTES` otherwise. A kit's recipes tend to
+  open with the same helper functions, and a script of a hundred of them is
+  mostly those. A top-level function that
   two or more recipes define alike -- the same text once comments and layout
   are gone -- is written once, as a function that defines it and returns it,
   taking the names of the recipe's own that it reads; each recipe calls that
@@ -28,8 +29,8 @@ The script:
   its own names held there: only the text is shared, and nothing a leaf does
   to its helper reaches another leaf. Shared only where every such name is
   bound once, before the definition, by a statement that always binds it; any
-  other definition stays where it stands. A script that fits without this is
-  written without it, byte for byte as it always was.
+  other definition stays where it stands. A script within that line without
+  this is written without it, byte for byte as it always was.
 - **Each recipe's imports in its own function**, a ``*`` written out as the
   names the recipe reads from that module. Hoisted to the top, one recipe's
   ``from math import *`` would put ``math.pow`` in place of the builtin every
@@ -57,12 +58,14 @@ script would read closer to the item, but its placements would be composed a
 second time, by the kernel, apart from the closure's, and could differ from them
 in the last digits.
 
-Bounded by :data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`, the most a step's
-code may hold: the script is a version's code, and one past it could not be
-carried as a step. Every leaf's params are in the script, so a tree of a few
-small documents can ask for a script many times their size; what it must hold
-whatever is shared -- every param, and its largest recipe -- is counted from the
-closure before any recipe is read, and a tree past the cap is refused then.
+Bounded by :data:`~cadless.catalog.rebuild.MOST_SCRIPT_BYTES`, a ceiling of its
+own above what one step's code or one recipe may hold
+(:data:`~cadless.catalog.rebuild.MOST_CODE_BYTES`): a kit of hundreds of small
+recipes holds more than any one of them may. Every leaf's params are in the
+script, so a tree of a few small documents can ask for a script many times
+their size; what it must hold whatever is shared -- every param, and its
+largest recipe -- is counted from the closure before any recipe is read, and a
+tree past the ceiling is refused then.
 
 What is read to write it is bounded too, since recipes that repeat their
 helpers hold more than the script they share them into: each recipe by
@@ -71,15 +74,18 @@ distinct recipes together by :data:`MOST_RECIPE_BYTES`, which is
 :data:`~cadless.catalog.rebuild.MOST_PACKAGE_CODE_BYTES`, the most code an
 import reads from one package already. So sharing lets a tree bring no more
 code than a package could before, and what is gated, stored and run is one
-script within the cap a step always had.
+script within its ceiling.
 
-And how long it takes is bounded, by :data:`MOST_FLATTEN_SECONDS` of its
-thread's processor time, for every caller: an import, a node edit, a load
-checking that an opened item is still its closure's. The worst case is that
-clock and one recipe more: the clock is looked at between recipes and between
-a recipe's definitions, and reading one recipe at the cap -- keying it, gating
-it, turning it into a function -- is a few seconds of processor time, its
-gate the longest stretch of them. A recipe is walked a fixed number of times
+And how long it takes is bounded, by seconds of its thread's processor time
+that its caller gives: :data:`MOST_FLATTEN_SECONDS` unless told otherwise, which
+is what a node edit, answered in its request, is held to, and
+:data:`MOST_OPENING_SECONDS` for an import opening a closure, counted from
+where it starts reading the package, and :data:`MOST_LOAD_SECONDS` for a load
+checking that an opened item is still its closure's. The worst case is that clock and two stretches more: the clock is
+looked at between recipes and between a recipe's definitions, reading one
+recipe at the cap -- keying it, gating it, turning it into a function -- is
+seconds of processor time, and so is gating the script written, the last of
+the work. A recipe is walked a fixed number of times
 however many names it binds, a definition is left unshared where its symbol
 table would take long to read (:data:`MOST_SCOPE_WORK`), and each
 statement of a recipe is read once for what it binds, however many
@@ -126,7 +132,7 @@ from cadless.assembly_guide import motion_payload
 from cadless.assembly_motion import CHAPTERED, HEADING_EPSILON, require_chapters, require_motion
 from cadless.assembly_tree import NAME_MAX, readable
 from cadless.catalog.item import ItemV2, Placement, SolidBody
-from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES
+from cadless.catalog.rebuild import MOST_CODE_BYTES, MOST_PACKAGE_CODE_BYTES, MOST_SCRIPT_BYTES
 from cadless.catalog.tree import closure_of
 from cadless.closure import (
     HERE,
@@ -153,19 +159,41 @@ PATH_SEPARATOR = "/"
 
 #: The most bytes the distinct recipes of one tree may hold together, each as
 #: written: what is read, parsed and compared to write one script. The script
-#: itself is held to ``MOST_CODE_BYTES``; recipes that repeat their helpers hold
+#: itself is held to ``MOST_SCRIPT_BYTES``; recipes that repeat their helpers hold
 #: more than the script that shares them, and this is what bounds that -- by the
 #: most code an import reads from one package, so no more than is read already.
 MOST_RECIPE_BYTES = MOST_PACKAGE_CODE_BYTES
 
-#: The most seconds of its thread's processor time one flatten may take. Reading
-#: recipes is what a flatten costs -- each is parsed to be keyed, gated, and
-#: turned into a function -- and whoever asked waits for it: an import holds one
-#: of the few places imports have. Processor time rather than the wall's, so a
-#: busy machine refuses nothing it would write when idle. Looked at between
-#: recipes and between a recipe's definitions, so a flatten runs past it by at
-#: most what one recipe within ``MOST_CODE_BYTES`` costs to read once.
+#: The most bytes a script is written in with every recipe whole, each holding
+#: its own helpers: past it, what the recipes repeat is written once. It is
+#: where the script's cap stood when sharing was first written, and it stays
+#: there whatever the ceiling becomes: which way a script is written is a
+#: stored format (a load keeps an opened item's tree only where its closure
+#: flattens to its stored script byte for byte), so moving this line would
+#: rewrite every script between the old line and the new.
+WHOLE_WITHIN_BYTES = 256 * 1024
+
+#: The most seconds of its thread's processor time one flatten may take unless
+#: its caller gives another: what a flatten answered in its request -- a node
+#: edit's -- is held to. Reading recipes is what a flatten costs -- each is
+#: parsed to be keyed, gated, and turned into a function -- and whoever asked
+#: waits for it. Processor time rather than the wall's, so a busy machine
+#: refuses nothing it would write when idle. Looked at between recipes and
+#: between a recipe's definitions, so a flatten runs past it by at most what one
+#: recipe within ``MOST_CODE_BYTES`` costs to read once, and what gating the
+#: script written costs.
 MOST_FLATTEN_SECONDS = 60.0
+
+#: The same for opening a closure, counted from where the opening starts reading
+#: the package's recipes rather than from the flatten: one budget for all of it.
+#: Sized for a kit of ordinary code at the code caps, with room for a busy
+#: machine; code made to be slow to read is cut off by it.
+MOST_OPENING_SECONDS = 150.0
+
+#: The same for a load checking that an opened item's stored script is still its
+#: closure's. Twice the opening's: a kit an import took just inside its clock
+#: must not lose its tree to the same clock at its next load.
+MOST_LOAD_SECONDS = 2 * MOST_OPENING_SECONDS
 
 #: What a recipe may not hold at its top level: each is refused outside a
 #: function, and inside the one it is wrapped in would end it or turn it into
@@ -228,21 +256,27 @@ class Flattened:
         return json.dumps(self.motion, ensure_ascii=False).encode("utf-8")
 
 
-def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
-    """The item ``root`` heads in ``items``, by key, as one script.
+def flatten(
+    items: Mapping[str, ItemV2], root: str, *, seconds: float | None = None, spent: float = 0.0
+) -> Flattened:
+    """The item ``root`` heads in ``items``, by key, as one script, written in at
+    most ``seconds`` of this thread's processor time: :data:`MOST_FLATTEN_SECONDS`
+    unless given. ``spent`` is how many of them the caller has used already,
+    reading what it hands over: one budget then covers both.
 
     Raises :class:`FlattenRefused` for whatever the closure refuses; for a
-    script past ``MOST_CODE_BYTES`` even with what its recipes repeat written
-    once, and for recipes past :data:`MOST_RECIPE_BYTES` together, each counted
+    script past ``MOST_SCRIPT_BYTES`` even with what its recipes repeat written
+    once, for a recipe past ``MOST_CODE_BYTES``, and for recipes past
+    :data:`MOST_RECIPE_BYTES` together, each counted
     from the closure before any recipe is read; for a recipe, or the script,
     that does not pass the recipe gate;
     and for a recipe that would build otherwise as the body of a function --
     one that yields anywhere, returns or awaits at its top level, imports ``*``
     inside a block, binds a name the runtime also provides where a use of it may
     come first, or changes by name what it imports; and for a tree that takes
-    more than :data:`MOST_FLATTEN_SECONDS` of processor time to write.
+    more than ``seconds`` of processor time to write.
     """
-    clock = _Clock()
+    clock = _Clock(seconds, spent)
     try:
         closure = closure_of(items, root)
         _readable(closure.values())
@@ -255,7 +289,7 @@ def flatten(items: Mapping[str, ItemV2], root: str) -> Flattened:
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
     except _PastTheClock:
-        raise FlattenRefused(_past_the_clock()) from None
+        raise FlattenRefused(_past_the_clock(clock.seconds)) from None
     return Flattened(
         code=code,
         params=_literal(leaves),
@@ -269,6 +303,8 @@ def flatten_closure(
     items: Mapping[str, Leaf | Members | Stored],
     root: str,
     parts: Mapping[str, PartOf] | None = None,
+    *,
+    seconds: float | None = None,
 ) -> Flattened:
     """The closure ``root`` heads in ``items``, a tree of members already resolved
     to leaves and placements, as one script, with no motion.
@@ -281,8 +317,9 @@ def flatten_closure(
     built: the whole recipe run once for each set of params its parts share,
     and the solid at the part's place taken from it, moved back by where that
     build placed it, so it stands at its own origin as the store keeps it.
-    Refused as :func:`flatten` refuses, its clock included, and for a stored leaf ``parts`` does not
-    name: no recipe builds it alone, so no script can hold it.
+    Refused as :func:`flatten` refuses, its clock of ``seconds`` included, and for
+    a stored leaf ``parts`` does not name: no recipe builds it alone, so no
+    script can hold it.
     """
     parts = parts or {}
     if any(isinstance(item, Stored) and label not in parts for label, item in items.items()):
@@ -291,7 +328,7 @@ def flatten_closure(
         )
     if isinstance(items.get(root), Leaf):
         raise FlattenRefused("a tree that is one leaf is its own recipe, not a flattened script")
-    clock = _Clock()
+    clock = _Clock(seconds)
     try:
         # Each build once, as the script writes it, not once for each part
         # placed from it: a build's params are written once.
@@ -305,7 +342,7 @@ def flatten_closure(
     except ClosureRefused as refused:
         raise FlattenRefused(str(refused)) from None
     except _PastTheClock:
-        raise FlattenRefused(_past_the_clock()) from None
+        raise FlattenRefused(_past_the_clock(clock.seconds)) from None
     return Flattened(
         code=code, params=_literal(leaves), leaves=tuple(leaves), parts=ordinals, motion=None
     )
@@ -356,26 +393,28 @@ def _readable_place(part: PartOf) -> bool:
 
 
 class _PastTheClock(Exception):
-    """A flatten has taken more than :data:`MOST_FLATTEN_SECONDS`. Not a refusal
-    itself, so nothing between here and the flatten takes it for one of its own."""
+    """A flatten has taken more seconds than it was given. Not a refusal itself,
+    so nothing between here and the flatten takes it for one of its own."""
 
 
-def _past_the_clock() -> str:
+def _past_the_clock(seconds: float) -> str:
     return (
-        f"it took more than {MOST_FLATTEN_SECONDS:g} seconds to read its recipes, the most "
-        "one script is written in: it needs fewer or smaller recipes"
+        f"it took more than {seconds:g} seconds to read its recipes, the most "
+        "this script is written in: it needs fewer or smaller recipes"
     )
 
 
 class _Clock:
-    """The processor time one flatten has taken, from where it was started."""
+    """The processor time one flatten has taken, from where it was started, against
+    the ``seconds`` it is given: :data:`MOST_FLATTEN_SECONDS` unless told."""
 
-    def __init__(self) -> None:
-        self.started = time.thread_time()
+    def __init__(self, seconds: float | None = None, spent: float = 0.0) -> None:
+        self.started = time.thread_time() - spent
+        self.seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
 
     def check(self) -> None:
-        """Raise :class:`_PastTheClock` once :data:`MOST_FLATTEN_SECONDS` have gone."""
-        if time.thread_time() - self.started >= MOST_FLATTEN_SECONDS:
+        """Raise :class:`_PastTheClock` once the seconds given have gone."""
+        if time.thread_time() - self.started >= self.seconds:
             raise _PastTheClock
 
 
@@ -407,7 +446,7 @@ def _solid(item: ItemV2) -> Flattened:
     types = item.declared_types()
     params = typed_params({name: p.value for name, p in item.params.items()}, types)
     code = apply_param_overrides(recipe, params) if params else recipe
-    _bounded(_size(code))
+    _recipe_bounded(_size(code))
     _gated(code, f"the recipe of {item.id!r}")
     leaf = FlatLeaf(item.id, recipe, params, types, {name: name for name in params})
     return Flattened(code, dict(params), (leaf,), (0,), None)
@@ -420,9 +459,17 @@ def _gated(code: str, what: str) -> None:
 
 
 def _bounded(size: int) -> None:
+    if size > MOST_SCRIPT_BYTES:
+        raise FlattenRefused(
+            f"the script would hold more than {MOST_SCRIPT_BYTES} bytes, the most a kit's "
+            "script may"
+        )
+
+
+def _recipe_bounded(size: int) -> None:
     if size > MOST_CODE_BYTES:
         raise FlattenRefused(
-            f"the script would hold more than {MOST_CODE_BYTES} bytes, the most a step's code may"
+            f"a recipe would hold more than {MOST_CODE_BYTES} bytes, the most one recipe may"
         )
 
 
@@ -433,11 +480,12 @@ def _size(text: str) -> int:
 def _readable(closure: Iterable[Leaf | Members]) -> None:
     """Refuse ``closure`` for what it brings, before anything is resolved or read.
 
-    What no sharing takes out of a script -- the name and value of each param of
-    each leaf, and the largest recipe -- is held to ``MOST_CODE_BYTES``, and the
-    distinct recipes together to :data:`MOST_RECIPE_BYTES`. Recipes are counted
-    as written, comments and all, so each is a cap on what the recipes bring
-    rather than a bound below the script."""
+    Each recipe is held to ``MOST_CODE_BYTES``, so no one parse costs more than a
+    step's; what no sharing takes out of a script -- the name and value of each
+    param of each leaf, and the largest recipe -- to ``MOST_SCRIPT_BYTES``; and
+    the distinct recipes together to :data:`MOST_RECIPE_BYTES`. Recipes are
+    counted as written, comments and all, so each is a cap on what the recipes
+    bring rather than a bound below the script."""
     recipes = set()
     params = 0
     for item in closure:
@@ -445,6 +493,7 @@ def _readable(closure: Iterable[Leaf | Members]) -> None:
             recipes.add(item.recipe)
             params += sum(_size(name) + _size(str(v)) for name, v in item.params.items())
     sizes = [_size(recipe) for recipe in recipes]
+    _recipe_bounded(max(sizes, default=0))
     _bounded(params + max(sizes, default=0))
     if sum(sizes) > MOST_RECIPE_BYTES:
         raise FlattenRefused(
@@ -455,24 +504,27 @@ def _readable(closure: Iterable[Leaf | Members]) -> None:
 
 def _written(leaves: list[FlatLeaf], parts: Sequence[dict], clock: _Clock) -> str:
     """The script of ``leaves`` placing ``parts``, gated: as it always was where that
-    fits ``MOST_CODE_BYTES``, and otherwise with what its recipes repeat written once.
+    is within :data:`WHOLE_WITHIN_BYTES`, and otherwise with what its recipes
+    repeat written once.
 
     Counted before a line is written, and refused then where even its lines and
-    its largest recipe are past the cap: sharing takes neither out. Each recipe
-    is read and gated once, whichever way the script is written, and both ways
-    where it is written twice. Raises :class:`FlattenRefused` for a script past
-    the cap either way."""
+    its largest recipe are past the ceiling: sharing takes neither out. Each
+    recipe is read and gated once, whichever way the script is written, and both
+    ways where it is written twice. Raises :class:`FlattenRefused` for a script
+    past ``MOST_SCRIPT_BYTES`` with what its recipes repeat written once."""
     prefix = _prefix({leaf.recipe for leaf in leaves})
     lines = _lines_size(leaves, parts, prefix)
     recipes = [_size(recipe) for recipe in {leaf.recipe for leaf in leaves}]
-    fits = lines + sum(recipes) <= MOST_CODE_BYTES
-    if not fits:
-        _bounded(lines + max(recipes, default=0))
+    _bounded(lines + max(recipes, default=0))
+    whole = lines + sum(recipes) <= WHOLE_WITHIN_BYTES
     script = _Script(leaves, prefix, clock=clock)
-    code = script.write(parts) if fits else None
-    if code is None or _size(code) > MOST_CODE_BYTES:
+    code = script.write(parts) if whole else None
+    if code is None or _size(code) > WHOLE_WITHIN_BYTES:
         code = script.write(parts, share=True)
-        _bounded(_size(code))
+    _bounded(_size(code))
+    # Before the script is parsed whole: what each recipe was read into is held
+    # by the writer, and a parse holds far more than the text weighs.
+    del script
     clock.check()
     _gated(code, "the script written")
     # Gating the whole script is the last of the work, and counted with the rest.
