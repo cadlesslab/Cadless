@@ -196,6 +196,58 @@ are not recalled, and the operator retires those.
 
 ## Upgrading
 
+### A node edit may answer 202
+From backend 3.7.2:
+
+- **A node edit may answer `202`.** Each route that changes a version's tree
+  (`POST …/nodes/…/reparametrize`, `…/members`, `…/split`, `PATCH` and `DELETE`
+  of `/versions/{id}/nodes/…`) and `POST /versions/{id}/rerun` of a version
+  that records a tree waits 20 s for its change. Within the wait it answers
+  `200` with the body it always did. Past it, it answers `202` with a job id,
+  read from `GET /versions/jobs/{id}` until `done` (its `result` is that body)
+  or `refused` (its `status` and `detail` are the answer the route would have
+  given). **An API client that ignores `202` will think the edit is done when
+  it is not.** The routes are in
+  [docs/extending/README.md](docs/extending/README.md#changing-a-versions-tree-by-route).
+- Upgrade the frontend with or before the API: frontend 2.4.2 reads the job,
+  and an older one loads the versions again at the `202` and shows nothing new
+  for a re-run still running.
+- A proxy in front of the API may cut a request at 30 s or more without
+  cutting a node edit: a changing route holds a request for the 20 s it waits
+  for its change, the wait for a place among them, and little more.
+- A re-run of a tree now takes one of the two places a node edit takes, and a
+  third change is answered `503` with a `Retry-After`. On a build that tells
+  its callers apart, one caller holds one of the two places at most: its
+  second change at once waits 5 s and is then answered `503`, where it used to
+  run beside the first. A build with one principal for everybody is as it was.
+  The machine runs sixteen changes as jobs at most; a settled job is kept 30
+  minutes, sixty-four at most, and none across a restart.
+- A change that runs for longer than its clocks add up to, 645 s as shipped, is
+  stopped and its job `refused` with `504`.
+- **Stopping the API.** It waits 4 s for the changes still running, after the
+  1 s its requests and the 4 s its chat turns are given, and then cancels
+  them. A change that had written nothing when the stop began writes nothing.
+  One cancelled, or killed with the process, between writing its version's row
+  and its files leaves a version with no files that is not the project's
+  current one; one cut after its files and before it is made current leaves a
+  whole version that is not current. Both are seen in the project's versions,
+  and neither is new: a node edit's request was cancelled 1 s into a stop
+  before, at whichever write it had reached.
+- A node edit's script is written on a clock of 150 s of processor time, where
+  it had 60 (`flatten.MOST_FLATTEN_SECONDS`): a kit of 291 recipes took 31 s
+  where it was measured and 54 s on a slower host, against the 60 it had. The
+  child that writes it may now use 300 s of processor time and is killed at
+  480 s by the wall.
+- A version kept in solids alone lists its parts in `kept_parts`, on
+  `GET /versions/{id}` and on a change's answer; `parts` is as it was. A
+  client that draws a kit's parts reads `kept_parts` and fetches each by its
+  `solid`. One answer lists 256 of them and counts them in `kept_parts_total`;
+  the rest are read from `GET /versions/{id}/kept-parts?start=N`.
+- A backend release carries a sixth file, `cadless-X.Y.Z-toolchain.json`:
+  anything that pins a release by listing its assets expects it. Compare a
+  host with it by `python -m cadless.catalog toolchain --expect <that file>`
+  ([docs/extending/catalog.md](docs/extending/catalog.md#checking-an-installations-toolchain-against-a-release)).
+
 ### A package import answers with a job
 From the release that runs `POST /packages/import` as a job:
 
@@ -463,7 +515,7 @@ included.
 
 | Release | Attached to the GitHub Release | Pushed to the registry |
 |---|---|---|
-| `backend-vX.Y.Z` | `cadless-X.Y.Z-py3-none-any.whl`; `cadless-X.Y.Z.tar.gz`, the sdist the wheel is built from, carrying `tools/leak_guard.py`; `cadless-X.Y.Z-constraints.txt`, the exact resolution the images install; `cadless-catalog-X.Y.Z.tar.gz`, the bundled catalog; `cadless-X.Y.Z-images.txt`, each image by its digest | `ghcr.io/cadlesslab/cadless-api:X.Y.Z` and `ghcr.io/cadlesslab/cadless-worker:X.Y.Z`, labelled with their version, source and commit — pin them by the digests the release lists |
+| `backend-vX.Y.Z` | `cadless-X.Y.Z-py3-none-any.whl`; `cadless-X.Y.Z.tar.gz`, the sdist the wheel is built from, carrying `tools/leak_guard.py`; `cadless-X.Y.Z-constraints.txt`, the exact resolution the images install; `cadless-catalog-X.Y.Z.tar.gz`, the bundled catalog; `cadless-X.Y.Z-images.txt`, each image by its digest; `cadless-X.Y.Z-toolchain.json`, what the worker image keys a leaf by, printed inside it, for a host to compare its own with | `ghcr.io/cadlesslab/cadless-api:X.Y.Z` and `ghcr.io/cadlesslab/cadless-worker:X.Y.Z`, labelled with their version, source and commit — pin them by the digests the release lists |
 | `frontend-vX.Y.Z` | `cadless-frontend-X.Y.Z.tar.gz`, the `frontend/` source — everything its image is built from, its nginx config included — to be built with whatever panels its builder adds: unpack it and run `docker build -f frontend/Dockerfile --build-arg BASE_PATH=<prefix>/ .` where it was unpacked | — |
 
 A release stays a draft, seen by maintainers alone, until it holds exactly what
@@ -547,5 +599,10 @@ its images:
   in `.env` (default `ANTHROPIC_API_KEY`; for Bedrock, AWS keys / region); the api
   container needs access to the configured provider.
 - **Worker unreachable** → `docker compose logs worker`; ensure it is healthy.
+- **A host builds what another already built, or finds none of a release's
+  solids** → its toolchain is not the release's, most often because it was
+  installed without the release's constraints file. In the worker:
+  `python -m cadless.catalog toolchain --expect cadless-X.Y.Z-toolchain.json`
+  names what differs.
 - **First build is very slow** → the worker image installs OCCT/build123d
   (hundreds of MB); subsequent builds use the cached dependency layer.

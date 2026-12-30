@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from backend import artifact_io, node_edits
@@ -33,8 +33,9 @@ from backend.catalog_state import (
     scale_unread,
 )
 from backend.deps import get_store
+from backend.node_jobs import JOB_ANSWER, answered_or_job, answers
 from backend.run_dir import in_thread, made_run
-from backend.schemas import VersionOut
+from backend.schemas import KeptPartsOut, VersionOut
 from backend.version_solid import keep_solid
 from cadless import scene_mesh
 from cadless.artifact_kinds import SOLID_KINDS
@@ -86,6 +87,12 @@ async def _version_out(store: ScopedStore, vid: int) -> VersionOut:
     )
 
 
+@answers("rerun")
+async def _rerun_answer(store: ScopedStore, changed: node_edits.Changed) -> RerunResponse:
+    """What a re-run of a tree answers: the version it wrote."""
+    return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+
+
 @router.get("/projects/{project_id}/versions", response_model=list[VersionOut])
 async def list_versions(project_id: int, store: ScopedStore = Depends(get_store)):
     if not await store.get_project(project_id):
@@ -94,7 +101,11 @@ async def list_versions(project_id: int, store: ScopedStore = Depends(get_store)
     out = []
     for v in await store.list_versions(project_id):
         unverified = item or is_unverified_copy(v)
-        out.append(VersionOut.of(v, await store.list_artifacts(v.id), unverified=unverified))
+        out.append(
+            VersionOut.of(
+                v, await store.list_artifacts(v.id), unverified=unverified, in_a_list=True
+            )
+        )
     return out
 
 
@@ -107,6 +118,26 @@ async def get_version(version_id: int, store: ScopedStore = Depends(get_store)):
         version,
         await store.list_artifacts(version_id),
         unverified=await is_unverified(store, version),
+    )
+
+
+@router.get("/versions/{version_id}/kept-parts", response_model=KeptPartsOut)
+async def list_kept_parts(
+    version_id: int,
+    start: int = Query(0, ge=0, le=1_000_000),
+    store: ScopedStore = Depends(get_store),
+):
+    """The parts of a version kept in solids from the ``start``-th on: as many
+    as one answer lists, and how many there are in all. A version's own answer
+    lists the first of them; this is where the rest are read."""
+    version = await store.get_version(version_id)
+    if not version:
+        raise HTTPException(status_code=404, detail="version not found")
+    return KeptPartsOut.of(
+        version,
+        await store.list_artifacts(version_id),
+        unverified=await is_unverified(store, version),
+        start=start,
     )
 
 
@@ -123,7 +154,12 @@ async def list_candidates(version_id: int, store: ScopedStore = Depends(get_stor
         raise HTTPException(status_code=404, detail="version not found")
     item = await is_preview(store, winner.project_id)
     return [
-        VersionOut.of(v, await store.list_artifacts(v.id), unverified=item or is_unverified_copy(v))
+        VersionOut.of(
+            v,
+            await store.list_artifacts(v.id),
+            unverified=item or is_unverified_copy(v),
+            in_a_list=True,
+        )
         for v in await store.list_candidate_versions(version_id)
     ]
 
@@ -484,8 +520,8 @@ async def _rebuilt_in(
     return res, rebuilt
 
 
-@router.post("/versions/{version_id}/rerun", response_model=RerunResponse)
-async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)):
+@router.post("/versions/{version_id}/rerun", response_model=RerunResponse, responses=JOB_ANSWER)
+async def rerun_version(request: Request, version_id: int, store: ScopedStore = Depends(get_store)):
     version = await store.get_version(version_id)
     if not version:
         raise HTTPException(status_code=404, detail="version not found")
@@ -513,9 +549,12 @@ async def rerun_version(version_id: int, store: ScopedStore = Depends(get_store)
         if version.from_tree or (
             project is not None and await built_scale(store, project, version) is not None
         ):
-            with node_edits.answered():
-                changed = await node_edits.rerun(store, version_id)
-            return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+            # In a place among the changes made at once, and as a job where it
+            # outlasts the wait: it builds and writes a tree as a node edit does.
+            async def rebuilt() -> node_edits.Changed:
+                return await node_edits.rerun(store, version_id)
+
+            return await answered_or_job(request, store, rebuilt, "rerun")
     if version.from_tree:
         raise HTTPException(status_code=409, detail=_from_tree(version))
     if in_pieces:

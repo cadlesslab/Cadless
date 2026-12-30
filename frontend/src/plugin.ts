@@ -149,6 +149,11 @@ export { API_BASE } from "./config";
 // that only looks rooted is refused too. That refusal is a plain `Error` and
 // not an `ApiError` — nothing was sent, so there is no status to carry.
 export { ApiError, request } from "./api";
+
+// For a route that changes a version's tree of nodes: it answers 202 with a job
+// where the change outlasts its request, and `request` would hand that 202 back
+// as if it were the change made. This one reads the job to its end.
+export { ChangeLost, changeRequest } from "./api";
 export { errMessage } from "./errors";
 
 // Adding a header to every request this app makes, rather than only to the ones

@@ -11,12 +11,16 @@ item), held by this machine's own principal. It does not take the app's import
 gate: run it with the app stopped, or with no import arriving through it.
 Authoring — turning source material into catalog items — is not part of this
 tool; it runs in a private pipeline. See ``README.md`` beside this file.
+
+``toolchain`` reads neither: it prints what this installation keys a leaf by,
+and with ``--expect`` says where that is not what a release published.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import time
 from pathlib import Path
 
@@ -42,7 +46,16 @@ from cadless.catalog.manifest import discover_houses, load_manifest, openable
 from cadless.catalog.pack import CLOSURE_FORMAT, ClsError, read_cls
 from cadless.config import settings
 from cadless.identity import LOCAL
+from cadless.item_key import ItemKeyError
 from cadless.store import Store
+from cadless.toolchain_report import (
+    ReportUnreadable,
+    differences,
+    expected,
+    report,
+    shown,
+    written,
+)
 
 # Catalog content lives under settings.catalog_root (outside the repo, bind-mounted
 # into docker). This is the default for the CLI verbs.
@@ -72,6 +85,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ip.add_argument("--digest", default="", help="the digest it was published under")
     lp = sub.add_parser("list")
     lp.add_argument("--catalog-dir", default=DEFAULT_CATALOG_DIR)
+    tp = sub.add_parser("toolchain", help="print what this installation keys a leaf by, as JSON")
+    tp.add_argument(
+        "--expect",
+        default=None,
+        metavar="FILE-OR-URL",
+        help="a release's cadless-<version>-toolchain.json: exit 1 where this differs from it",
+    )
     return parser
 
 
@@ -196,6 +216,37 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
     return 0
 
 
+def _run_toolchain(args: argparse.Namespace) -> int:
+    """Print this installation's toolchain report; with ``--expect``, 1 where it is
+    not the release's, each difference named on standard error, and 2 where the
+    release's report cannot be read."""
+    try:
+        here = report()
+    except (ItemKeyError, OSError) as failed:
+        print(f"error: the toolchain cannot be read here: {failed}", file=sys.stderr)
+        return 2
+    print(written(here), end="")
+    if args.expect is None:
+        return 0
+    try:
+        release = expected(args.expect)
+    except ReportUnreadable as failed:
+        print(f"error: {shown(args.expect)}: {shown(failed)}", file=sys.stderr)
+        return 2
+    found = differences(here, release)
+    for difference in found:
+        print(f"differs: {shown(difference)}", file=sys.stderr)
+    if found:
+        print(
+            "This installation keys leaves apart from the release: it will not find what an "
+            "installation of the release built, nor will one find what this builds.",
+            file=sys.stderr,
+        )
+        return 1
+    print("the toolchain is the release's", file=sys.stderr)
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -203,6 +254,9 @@ def main(
     ledger: Ledger | None = None,
 ) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "toolchain":
+        # Before a store or a ledger is made: it reads neither.
+        return _run_toolchain(args)
     ledger = ledger or default_ledger()
 
     if args.command == "list":

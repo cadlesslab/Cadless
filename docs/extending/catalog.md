@@ -390,9 +390,11 @@ package says of itself.
 A flatten is also held to seconds of its thread's processor time, given by whoever
 calls it, looked at between recipes and definitions and once more after the whole
 script is gated, and refused past them as needing fewer or smaller recipes. A node
-edit, answered in its request, has 60 (`flatten.MOST_FLATTEN_SECONDS`); an import
-opening a closure, and the load that flattens it again to check its stored script,
-have 180 (`flatten.MOST_OPENING_SECONDS`), enough to read a kit at the ceilings. The
+edit has 150 (`flatten.MOST_FLATTEN_SECONDS`), as an import opening a closure has
+(`flatten.MOST_OPENING_SECONDS`): an edit writes again the script of a kit an import
+opened, so on a shorter clock a kit that was let in could not be changed. The load
+that flattens it again to check its stored script has 300
+(`flatten.MOST_LOAD_SECONDS`). The
 clock is read between pieces of work and stops none: the longest are one recipe's
 gate and the gate of the script written. So that the second stays seconds long, a
 script past 256 KiB is also refused where it is too dense in formatted strings
@@ -535,7 +537,7 @@ parses nothing that child has not passed.
 | One recipe, or one step a package brings (`rebuild.MOST_CODE_BYTES`) | 256 KiB | 512 KiB |
 | A kit's script (`rebuild.MOST_SCRIPT_BYTES`) | 256 KiB | 1.25 MiB |
 | A package's code together, and what one flatten reads (`rebuild.MOST_PACKAGE_CODE_BYTES`) | 1 MiB | 2 MiB |
-| A flatten's clock, of processor time: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 60 s |
+| A flatten's clock, of processor time: a node edit (`flatten.MOST_FLATTEN_SECONDS`) | 60 s | 150 s |
 | The same for an import's opening, from where it starts reading the recipes (`flatten.MOST_OPENING_SECONDS`) | 60 s, from the flatten | 150 s |
 | The same for a load checking an opened item against its closure (`flatten.MOST_LOAD_SECONDS`) | 60 s | 300 s |
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
@@ -682,10 +684,12 @@ python -m cadless.catalog <verb> [flags]
 | `load` / `reload` | load items into the running store |
 | `clear` | drop loaded items |
 | `import FILE [--digest D]` | import a `.cls` as the import route does, held by this machine's principal; run it with no import arriving through the app |
+| `toolchain [--expect FILE-OR-URL]` | print what this installation keys a leaf by, as JSON; with `--expect`, compare it with a release's `cadless-X.Y.Z-toolchain.json` |
 
 None of them needs a model or a key, and none writes to the catalog root — they
 read content and write to the live database (`import` also writes the imported
-catalog and the format-2 store under the data directory). Which is why they run inside the
+catalog and the format-2 store under the data directory; `toolchain` reads
+package metadata and the engine's own files, and writes nothing). Which is why they run inside the
 api container while the root stays mounted read-only; see
 [`cadless/catalog/README.md`](../../cadless/catalog/README.md).
 
@@ -696,6 +700,47 @@ all — it works off what is already loaded.)
 
 `--house` and `--part` are aliases selecting the same id; `--part` simply reads
 better for mechanical items. Both are repeatable and may be combined.
+
+### Checking an installation's toolchain against a release
+
+A leaf's key covers the toolchain that builds it ([item-keys.md](./item-keys.md)):
+two installations of one engine version whose packages differ compute different
+keys for the same recipe, and neither finds what the other built. Nothing says
+so until a build misses. `toolchain` prints what an installation computes:
+
+```
+python -m cadless.catalog toolchain
+```
+
+| Field | Is |
+| --- | --- |
+| `engine` | the engine's version |
+| `toolchain` | the text a leaf key covers, for a recipe that calls no helper |
+| `digests.requirements` | the versions of every package build123d runs on |
+| `digests.files` | the engine's run-and-bake files, each listed under `run_and_bake_files` |
+| `digests.fonts` | the fonts shipped with the engine |
+
+Every backend release from 3.7.2 carries `cadless-X.Y.Z-toolchain.json`, the same
+report printed inside its worker image. Run it where leaves are built (the worker)
+with `--expect` and that file, or its `https` address:
+
+```
+python -m cadless.catalog toolchain --expect cadless-X.Y.Z-toolchain.json
+```
+
+It exits 0 where they agree, 1 where they differ, naming each part that does
+and its usual cause on standard error, and 2 where the release's report cannot
+be read. The usual cause of `requirements` differing is an install that did not
+use the release's constraints file (`pip install -c
+cadless-X.Y.Z-constraints.txt`). A platform other than the images'
+(`linux-x86_64`) differs by design: its leaves are keyed apart from theirs.
+
+The report is read from wherever `--expect` points, so it is held to its form
+before any of it is printed: a version, the toolchain's text, three sha256
+digests and each run-and-bake file by a plain name and a sha256, and nothing
+else; what is printed of it has its control characters spelled out. An address
+is fetched over `https` alone, a redirect to anything else is refused, at most
+64 KiB is read, and the whole fetch is given 30 s.
 
 ## Measuring generation quality
 

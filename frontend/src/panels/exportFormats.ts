@@ -121,7 +121,7 @@ export const PART_FILE_KINDS: { kind: PartFileKind; label: string; desc: string 
  * four saves of the same file: a solid's file is at its own origin, so the
  * four would be the same bytes. */
 export function distinctParts(
-  version: Pick<Version, "parts" | "artifacts" | "unverified">,
+  version: Pick<Version, "parts" | "kept_parts" | "artifacts" | "unverified">,
 ): DistinctPart[] | null {
   const placed = keptInSolids(version);
   if (placed === null) return null;

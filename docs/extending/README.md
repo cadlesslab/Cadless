@@ -389,6 +389,86 @@ per project. It replaces rather than merges, keys by your build so two of them
 cannot overwrite each other, and goes away with the project. This engine never
 reads what you put there.
 
+## Changing a version's tree by route
+
+A version that records a tree of nodes is read and changed by route. Every
+change writes a new version and leaves the one changed as it was.
+
+| Route | Does |
+| --- | --- |
+| `GET /versions/{id}/nodes`, `GET /versions/{id}/nodes/{path}` | read the tree, or one node of it |
+| `POST /versions/{id}/nodes/{path}/reparametrize` | build one leaf with other params |
+| `POST /versions/{id}/nodes/{path}/members` | add a member: a copy of a node of the tree, or a recipe |
+| `POST /versions/{id}/nodes/{path}/split` | cut a leaf at a seam into two members |
+| `PATCH /versions/{id}/nodes/{path}` | move or recolour a member |
+| `DELETE /versions/{id}/nodes/{path}` | remove a member |
+| `POST /versions/{id}/rerun` | build the version again; one that records a tree is rebuilt from it |
+
+**A change answers `200` or `202`.** A change builds what it touched and writes
+the tree's script again, which for a kit of hundreds of recipes takes minutes,
+longer than a proxy holds a request. Each of the changing routes above waits
+20 s for its change. One that ends within the wait is answered `200` with the
+body the route has always answered. One that does not is answered `202` with
+`{"id": "...", "state": "pending"}`, and goes on: read
+`GET /versions/jobs/{id}` until its `state` is
+
+- `done`, with `result` the body the route answers with; or
+- `refused`, with the `status` and `detail` the route would have answered, and
+  `retry_after` where that answer said when asking again may work.
+
+**A client that takes `202` for the answer reads a change as made that is not
+made yet.** The job is the caller's own: any other caller, an id never issued
+and one already dropped get the same `404`. A settled job is kept for 30
+minutes, and none across a restart. A job holds the id of the version it wrote,
+not its answer: `result` is made when the job is read, from what its reader may
+read then, so a version deleted since is the `404` its own route gives. A
+change answered by its request leaves no job. A change runs to its end whether
+or not its request, or anyone reading its job, is still there, and a re-run of
+a version that records no tree is answered in its request as before.
+
+A change is stopped, and its job `refused` with `504`, once it has run for
+longer than its clocks add up to (645 s as shipped: the wait for a place, the
+build and its storing, and the writing of the script). Whether its version was
+written is then seen in the project's versions. An API that stops tells each
+running change so: one that has written nothing writes nothing and is refused
+`503`, and one already writing its version is waited for 4 s and then cancelled.
+
+**`503` with `Retry-After` means busy, nothing written.** Two changes are made
+at once, everybody's, a chat turn's tree and a re-run of a tree among them; a
+third waits 5 s for a place, and a free place goes to whichever has waited
+longest. Where the build tells its callers apart
+(`register_principal_resolver`), one caller holds one place at most, so that a
+kit's change, minutes long, never keeps every other caller out; its next
+change waits while another caller's takes the place left. A build with one
+principal for everybody gives that principal both. One caller runs as many
+changes as it may hold places and one more waiting, and the machine sixteen.
+Send it again after the seconds `Retry-After` names.
+
+A panel calls these routes with `changeRequest` from `src/plugin.ts` rather
+than `request`: it reads a `202`'s job to its end and returns the route's body,
+or throws the `ApiError` the route would have, or `ChangeLost` where it lost
+track of a change that may still be written.
+
+### The parts of a version kept in solids
+
+`parts` in a version's answer lists the parts it holds a file for, and every
+`index` in it is one `GET /versions/{id}/artifacts/{kind}/{index}` serves. A
+version kept in solids alone (an imported kit, and every node edit of one)
+keeps a file of each distinct solid and none of any part, so its `parts` is
+empty while `parts_held` counts them. `GET /versions/{id}` then also answers
+`kept_parts`: each part with its `index`, `name`, `path`, `color`, the `solid`
+it places and its `location`, twelve numbers in millimetres. One answer lists
+the first 256 of them (`schemas.MOST_KEPT_PARTS_LISTED`) and says how many
+there are in `kept_parts_total`; read the rest from
+`GET /versions/{id}/kept-parts?start=N`, which answers `total`, `start` and the
+`parts` from the `start`-th on, 256 at a time. Fetch a kept part
+by its solid, never by its index: `GET /versions/{id}/artifacts/solid_glb/{solid}`
+draws it, and `GET /versions/{id}/solids/{solid}/file/{step|stl|3mf}` saves it.
+
+`kept_parts` is absent from any other version, from an unverified preview, and
+from every version in `GET /projects/{id}/versions`, where a kit's hundreds of
+parts would be sent once for each of its versions.
+
 ## Saying who is asking
 
 The engine has no accounts and does not want any. What it has is a way to be

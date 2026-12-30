@@ -1,5 +1,6 @@
 /** Bound app actions with toast-on-error. */
 import * as actions from "./actions";
+import { ApiError, ChangeLost } from "./api";
 import { useToast } from "./components";
 import { useStore } from "./state";
 
@@ -20,6 +21,42 @@ export function useProjectActions(): Pick<
 > {
   const { selectProject, cloneCatalogItem } = useApp();
   return { selectProject, cloneCatalogItem };
+}
+
+/** Re-run a version, saying what a long one and a refused one are.
+ *
+ * A re-run of a kit's tree outlasts its request: it is said to be still going
+ * when that happens, and done when it is, since nothing else on the page moves
+ * for minutes. A busy machine's refusal says when to ask again, and a re-run
+ * this lost track of is not told as a failure: it may still be written. */
+async function rerunVersion(
+  store: ReturnType<typeof useStore>,
+  toast: ReturnType<typeof useToast>,
+  id: number,
+): Promise<void> {
+  let followed = false;
+  try {
+    await actions.rerunVersion(store, id, () => {
+      followed = true;
+      toast.toast({
+        title: `Still re-running v${id}`,
+        description: "This model takes a while to rebuild. It goes on if you leave this page.",
+      });
+    });
+    if (followed) toast.success(`Re-ran v${id}`);
+  } catch (err) {
+    if (err instanceof ChangeLost) toast.error("Lost track of this re-run", err.message);
+    else if (err instanceof ApiError && err.status === 503) {
+      toast.error("This machine is busy", busySentence(err));
+    } else toast.error("Action failed", err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** What a busy answer says, with when to ask again where it said so. */
+export function busySentence(err: ApiError): string {
+  if (!err.retryAfter) return err.message;
+  const secs = Math.ceil(err.retryAfter);
+  return `${err.message} Try again in ${secs} second${secs === 1 ? "" : "s"}.`;
 }
 
 export function useApp() {
@@ -45,7 +82,7 @@ export function useApp() {
     renameProject: guard((id: number, name: string) => actions.renameProject(store, id, name)),
     removeProject: guard((id: number) => actions.removeProject(store, id)),
     selectProject: guard((id: number) => actions.selectProject(store, id)),
-    rerunVersion: guard((id: number) => actions.rerunVersion(store, id)),
+    rerunVersion: (id: number) => rerunVersion(store, toast, id),
     branchFrom: guard((versionId: number) => actions.branchFrom(store, versionId)),
     cloneCatalogItem: guard((projectId: number, name?: string) =>
       actions.cloneCatalogItem(store, projectId, name),
@@ -56,7 +93,7 @@ export function useApp() {
     reparametrize: guard((versionId: number, params: Record<string, import("./api").ParamValue>) =>
       actions.reparametrize(store, versionId, params),
     ),
-    showVersion: (id: number) => actions.showVersion(store, id),
+    showVersion: guard((id: number) => actions.showVersion(store, id)),
     recallPrompt: (text: string) => store.set({ recalledPrompt: text }),
     clearRecalled: () => store.set({ recalledPrompt: null }),
     generate: (prompt: string) => actions.generate(store, prompt),

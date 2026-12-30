@@ -102,7 +102,7 @@ describe("VersionsPanel", () => {
       projects: [project], activeProjectId: 1, versions: [version(1, "first")], activeVersionId: 1,
     });
     fireEvent.click(screen.getByRole("button", { name: "Re-run v1" }));
-    await waitFor(() => expect(api.rerunVersion).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(api.rerunVersion).toHaveBeenCalledWith(1, expect.anything()));
   });
 
   it("hides the re-run action on read-only catalog projects (#31)", () => {

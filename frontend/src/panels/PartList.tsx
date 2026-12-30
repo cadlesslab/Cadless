@@ -5,13 +5,18 @@
  * a group's row hides, shows and picks out every part below it. The choices
  * live in the viewport's store, keyed by part ordinal, because the viewport is
  * what acts on them; this only reads and sets them. */
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import { drawnUrl, type Version } from "../api";
 import { Button } from "../components";
 import type { PartTreeNode, PublishedPartTree } from "../viewport/partTree";
 import { useViewport, viewportStore } from "../viewport/viewportStore";
-import { type PartRow, partRows } from "./partRows";
+import { type PartRow, partRows, rowGroups } from "./partRows";
+import { useRowWindow } from "./rowWindow";
+
+/** How tall a row of a windowed list is, in pixels: `.part-list .windowed > li`
+ * is given the same height, since the rows left out are stood in for by room. */
+export const PART_ROW_PX = 26;
 
 /** The rows of `tree` where it was read from this version's whole-assembly file
  * and lists exactly the parts `rows` does, else null: the file of the version
@@ -46,14 +51,14 @@ function TreeRow({
   selected,
 }: {
   node: PartTreeNode;
-  rows: PartRow[];
+  rows: ReadonlyMap<number, PartRow>;
   hidden: readonly number[];
   previewing: boolean;
   selected: number | null;
 }) {
   const group = node.children.length > 0;
   const shown = node.parts.filter((part) => !hidden.includes(part));
-  const first = rows.find((row) => row.part === node.parts[0]);
+  const first = rows.get(node.parts[0]);
   const name = group
     ? node.name || "group"
     : node.parts.length > 1
@@ -101,15 +106,35 @@ function TreeRow({
 }
 
 export function PartList({ version }: { version: Version }) {
-  const rows = partRows(version);
+  const rows = useMemo(() => partRows(version), [version]);
+  const byPart = useMemo(() => new Map(rows.map((row) => [row.part, row])), [rows]);
   const hidden = useViewport((s) => s.hiddenParts);
   const tree = useViewport((s) => s.partTree);
   const selected = useViewport((s) => s.selectedPart);
   const list = useRef<HTMLElement>(null);
-  // A part picked in the viewport may sit far down a long list.
+  const grouped = treeFor(tree, version, rows);
+  // Ungrouped, the parts of one kept solid are one row: a kit's two hundred
+  // screws are a screw and a count.
+  const nodes: PartTreeNode[] = useMemo(
+    () => grouped ?? rowGroups(rows).map((group) => ({ ...group, children: [] })),
+    [grouped, rows],
+  );
+  // Only a list of plain rows is windowed: a group's row is as tall as what is
+  // open inside it, and the room of rows left out is counted in rows.
+  const flat = nodes.every((node) => node.children.length === 0);
+  const held = useRowWindow(flat ? nodes.length : 0, PART_ROW_PX);
+  const { reveal } = held;
+  // A part picked in the viewport may sit far down a long list, and in a
+  // windowed one may not be among the rows held at all.
   useEffect(() => {
     if (selected === null) return;
+    const at = held.windowed ? nodes.findIndex((node) => node.parts.includes(selected)) : -1;
+    const box = list.current?.querySelector("ul");
+    if (at >= 0 && box && (at < held.start || at >= held.end)) box.scrollTop = reveal(at);
     list.current?.querySelector(".part-row.selected")?.scrollIntoView?.({ block: "nearest" });
+    // Moved when another part is picked, not when the list is scrolled away
+    // from the one picked.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected]);
   // While something else is in the viewport — a catalogue's mesh, or its note
   // that it has none — these parts are not drawn, and a toggle that changes
@@ -127,8 +152,8 @@ export function PartList({ version }: { version: Version }) {
   );
 
   if (rows.length === 0) return null;
-  const grouped = treeFor(tree, version, rows);
-  const nodes = grouped ?? rows.map((row) => ({ name: row.name, parts: [row.part], children: [] }));
+  const shown = held.windowed ? nodes.slice(held.start, held.end) : nodes;
+  const className = [grouped ? "part-tree" : "", held.windowed ? "windowed" : ""].join(" ").trim();
 
   return (
     <section className="part-list" aria-label="Parts" ref={list}>
@@ -145,17 +170,19 @@ export function PartList({ version }: { version: Version }) {
           </Button>
         )}
       </div>
-      <ul className={grouped ? "part-tree" : undefined}>
-        {nodes.map((node, i) => (
+      <ul className={className || undefined} onScroll={held.windowed ? held.onScroll : undefined}>
+        {held.before > 0 && <li aria-hidden="true" style={{ height: held.before }} />}
+        {shown.map((node, i) => (
           <TreeRow
-            key={`${node.parts[0]}-${i}`}
+            key={`${node.parts[0]}-${held.start + i}`}
             node={node}
-            rows={rows}
+            rows={byPart}
             hidden={hidden}
             previewing={previewing}
             selected={selected}
           />
         ))}
+        {held.after > 0 && <li aria-hidden="true" style={{ height: held.after }} />}
       </ul>
     </section>
   );

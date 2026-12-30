@@ -39,6 +39,11 @@ import {
   shareUrl,
   wholeKinds,
 } from "./exportFormats";
+import { rowWindow } from "./rowWindow";
+
+/** How tall a row of the windowed list of distinct parts is, in pixels:
+ * `.export-parts.windowed > li` is given the same height. */
+export const EXPORT_ROW_PX = 32;
 import {
   DEFAULT_CLOSING,
   filamentNote,
@@ -138,6 +143,9 @@ export function ExportShare({ version }: { version: Version }) {
    * disabled button before the next click is handled. */
   const [platesPending, setPlatesPending] = useState<ReadonlySet<number>>(new Set());
   const [sentPlates, setSentPlates] = useState<number[]>([]);
+  // How far the list of a kit's distinct parts is scrolled, where it is long
+  // enough to hold only the rows in view.
+  const [partsTop, setPartsTop] = useState(0);
   // The USB flow keeps its own state: a chooser, a handshake and a stream are a
   // flow rather than a handler, and none of it is about offering formats.
   // `slicedNow` is what it reads to find out whether this dialog is still the
@@ -162,6 +170,7 @@ export function ExportShare({ version }: { version: Version }) {
   // distinct parts, each with its count, and as its whole.
   const distinct = distinctParts(version);
   if (formats.length === 0 && distinct === null) return null;
+  const heldParts = rowWindow(distinct?.length ?? 0, partsTop, EXPORT_ROW_PX);
   const printable = formats.includes("stl") || distinct !== null;
 
   // Whether this browser can talk to a USB device at all. A browser fact rather
@@ -489,8 +498,13 @@ export function ExportShare({ version }: { version: Version }) {
   return (
     <div className="export">
       {distinct && (
-        <ul className="export-parts" aria-label="Parts">
-          {distinct.map((part) => (
+        <ul
+          className={heldParts.windowed ? "export-parts windowed" : "export-parts"}
+          aria-label="Parts"
+          onScroll={heldParts.windowed ? (e) => setPartsTop(e.currentTarget.scrollTop) : undefined}
+        >
+          {heldParts.before > 0 && <li aria-hidden="true" style={{ height: heldParts.before }} />}
+          {distinct.slice(heldParts.start, heldParts.end).map((part) => (
             <li key={part.solid} className="export-part">
               <span className="export-part-name">
                 {part.name}
@@ -510,6 +524,7 @@ export function ExportShare({ version }: { version: Version }) {
               ))}
             </li>
           ))}
+          {heldParts.after > 0 && <li aria-hidden="true" style={{ height: heldParts.after }} />}
           <li className="export-part">
             <span className="export-part-name">Whole model</span>
             {offered(wholeKinds(version)).map(({ kind, label, desc }) => (

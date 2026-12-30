@@ -163,6 +163,13 @@ class Jobs:
             view.update(job.refusal or {})
         return view
 
+    def forget(self, owner: str, job_id: str) -> None:
+        """Drop ``owner``'s settled job ``job_id``, whose answer was given some
+        other way: nothing is held for it. One still running is left to run."""
+        job = self._jobs.get(job_id)
+        if job is not None and job.owner == owner and job.state != "pending":
+            del self._jobs[job_id]
+
     @property
     def deadline_secs(self) -> float:
         """How long after its start each job is told to give up waiting."""

@@ -56,3 +56,24 @@ describe("keptInSolids", () => {
     expect(keptInSolids({ parts: [], artifacts: [solid] })).toBeNull();
   });
 });
+
+describe("keptInSolids, of a version kept in solids alone", () => {
+  const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const kept = [0, 1, 2].map((index) => ({
+    index, name: "wheel", path: [], color: null, solid: index % 2, location: at,
+  }));
+  const solids = [0, 1].map(
+    (part) => ({ kind: "solid_glb", bytes: 1, part }) as unknown as Version["artifacts"][number],
+  );
+
+  it("reads the parts it is kept in, which its list of part files cannot hold", () => {
+    // It keeps no file of any part, so the server sends `parts` empty and the
+    // parts beside it: read from `parts` alone, the version is one piece.
+    expect(keptInSolids({ parts: [], kept_parts: kept, artifacts: solids })).toEqual(kept);
+  });
+
+  it("reads none while the parts have not been sent, or for an unverified preview", () => {
+    expect(keptInSolids({ parts: [], artifacts: solids })).toBeNull();
+    expect(keptInSolids({ parts: [], kept_parts: kept, artifacts: solids, unverified: true })).toBeNull();
+  });
+});

@@ -73,6 +73,15 @@ export interface Version {
   /** The version's parts by name. Optional because a server older than part
    * names sends none. */
   parts?: PartRef[];
+  /** The parts of a version kept in solids, which keeps a file of each distinct
+   * solid and none of any part: `parts` lists part files, so it cannot list
+   * them. Each says the `solid` it places and its `location`. Sent by one
+   * version's own route, never in a project's list, and not for an unverified
+   * preview; absent on any other version, and from a server older than it. */
+  kept_parts?: PartRef[] | null;
+  /** How many kept parts the version has: `kept_parts` holds the first of them
+   * as it arrives, and the rest are read from the version's `kept-parts` route. */
+  kept_parts_total?: number | null;
   /** How many parts the model is in, counted from its build's names and every
    * format's files: `parts` lists only the parts some file is kept for, so it
    * cannot count a part its build named that no file holds. Optional because a
@@ -97,6 +106,24 @@ export interface GenerateResponse {
   version: Version;
 }
 
+/** The parts a version names: those it is kept in, where it is kept in solids
+ * alone, and otherwise those it holds part files for. */
+export const listedParts = (
+  version: Pick<Version, "parts" | "kept_parts">,
+): PartRef[] => version.kept_parts ?? version.parts ?? [];
+
+/** Whether a version is kept in solids alone and its parts have not been sent
+ * yet: a project's list leaves them out, and the version's own route sends
+ * them. A version this is true of is drawn as one piece until they arrive. */
+export const lacksKeptParts = (version: Version): boolean =>
+  version.kept_parts != null
+    ? // One answer lists only so many: the rest are still to be read.
+      version.kept_parts.length < (version.kept_parts_total ?? 0)
+    : !version.unverified &&
+      (version.parts ?? []).length === 0 &&
+      (version.parts_held ?? 0) > 0 &&
+      version.artifacts.some((a) => (a.kind as string) === "solid_glb");
+
 export interface RerunResponse {
   ok: boolean;
   error: string | null;
@@ -104,15 +131,32 @@ export interface RerunResponse {
 }
 
 export type ProgressEvent =
-  | { event: "start"; intent: string; max_tries: number; mode?: "generate" | "refine" }
-  | { event: "attempt"; n: number; stage: string; ok: boolean; error: string | null }
+  | {
+      event: "start";
+      intent: string;
+      max_tries: number;
+      mode?: "generate" | "refine";
+    }
+  | {
+      event: "attempt";
+      n: number;
+      stage: string;
+      ok: boolean;
+      error: string | null;
+    }
   // Granular lifecycle. The current panel ignores these; a future
   // staged-progress UI consumes them. status ∈ begin|ok|error. The phase
   // vocabulary is STAGE_PHASES in cadless/pipeline.py; it is not repeated here,
   // because the copy that used to be had already gone stale — it omitted
   // `assert` — and no test could tell. What panels/progress.ts does with each
   // phase is pinned by tests/test_stage_phase_mirror.py instead.
-  | { event: "stage"; phase: string; status: "begin" | "ok" | "error"; attempt: number; error?: string }
+  | {
+      event: "stage";
+      phase: string;
+      status: "begin" | "ok" | "error";
+      attempt: number;
+      error?: string;
+    }
   | { event: "done"; version_id: number; ok: boolean; attempt_count: number }
   | { event: "error"; detail: string };
 
@@ -217,7 +261,13 @@ export type ChatEvent =
   // concluded. Live like `codegen_delta` rather than nested in `tool_progress`,
   // because that burst only arrives once the tool has settled — by which time
   // the repair round these renders belong to is over.
-  | { event: "critique"; attempt: number; matches: boolean; feedback: string; views: CritiqueView[] }
+  | {
+      event: "critique";
+      attempt: number;
+      matches: boolean;
+      feedback: string;
+      views: CritiqueView[];
+    }
   // An ordered plan emitted before the action card for a non-trivial part.
   | { event: "plan"; steps: string[] }
   // A queued/steer message injected mid-run at an iteration boundary.
@@ -313,7 +363,8 @@ function outgoingHeaders(init?: RequestInit): Headers {
  * a toast — and a caller that got a path wrong is the one most likely to have
  * built it out of something that should not be read aloud.
  */
-const UNROOTED = "refusing to send a request: a path must be rooted at the API base";
+const UNROOTED =
+  "refusing to send a request: a path must be rooted at the API base";
 
 /** `API_BASE` with a trailing slash off it, which is what everything joins to.
  *
@@ -419,8 +470,10 @@ function under(target: string, base: string): boolean {
 function asRead(pathname: string): string {
   try {
     const decoded = decodeURIComponent(pathname);
-    return new URL(decoded.replace(/[?#]/g, (c) => encodeURIComponent(c)), "http://read.invalid")
-      .pathname;
+    return new URL(
+      decoded.replace(/[?#]/g, (c) => encodeURIComponent(c)),
+      "http://read.invalid",
+    ).pathname;
   } catch {
     // Both steps are inside, and the parse is not the formality it looks like:
     // a decode that yields a leading `//` puts the parser into the authority
@@ -437,7 +490,8 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: outgoingHeaders(init),
   });
-  if (!res.ok) throw new ApiError(res.status, await errorDetail(res), retryAfterSecs(res));
+  if (!res.ok)
+    throw new ApiError(res.status, await errorDetail(res), retryAfterSecs(res));
   return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
 }
 
@@ -465,7 +519,11 @@ export async function errorDetail(res: Response): Promise<string> {
 /** `detail` when it is a sentence worth showing, else the reason phrase, else
  * one naming the status: what `errorDetail` answers, for a detail that did not
  * arrive in a response of its own. */
-function personSentence(detail: unknown, status: number, statusText = ""): string {
+function personSentence(
+  detail: unknown,
+  status: number,
+  statusText = "",
+): string {
   if (typeof detail === "string" && detail.trim()) return detail;
   if (statusText) return statusText;
   return `Request failed with status ${status}.`;
@@ -504,15 +562,24 @@ export const createProject = (name: string) =>
   req<Project>("/projects", { method: "POST", body: JSON.stringify({ name }) });
 export const getProject = (id: number) => req<Project>(`/projects/${id}`);
 export const renameProject = (id: number, name: string) =>
-  req<Project>(`/projects/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  req<Project>(`/projects/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name }),
+  });
 export const deleteProject = (id: number) =>
   req<void>(`/projects/${id}`, { method: "DELETE" });
 /** Fork a prior version into a brand-new project/line, returning it. The
  * new line is seeded from the selected version's model; the original is unchanged. */
-export const branchFromVersion = (projectId: number, versionId: number, name?: string) =>
+export const branchFromVersion = (
+  projectId: number,
+  versionId: number,
+  name?: string,
+) =>
   req<Project>(`/projects/${projectId}/branch`, {
     method: "POST",
-    body: JSON.stringify(name ? { version_id: versionId, name } : { version_id: versionId }),
+    body: JSON.stringify(
+      name ? { version_id: versionId, name } : { version_id: versionId },
+    ),
   });
 
 /** Deep-clone a whole project (full chat history + every version's code/artifacts)
@@ -651,7 +718,8 @@ export interface CatalogOrigin {
   label: string;
 }
 
-export const fetchCatalogOrigins = () => req<{ origins: CatalogOrigin[] }>("/catalog/origins");
+export const fetchCatalogOrigins = () =>
+  req<{ origins: CatalogOrigin[] }>("/catalog/origins");
 
 /** Every item already held here that came from one origin, all of them at once.
  *
@@ -692,13 +760,23 @@ export const generate = (projectId: number, prompt: string) =>
     body: JSON.stringify({ prompt }),
   });
 /** Diff-style refinement: edit a prior version with a delta instruction. */
-export const refine = (projectId: number, priorVersionId: number, deltaPrompt: string) =>
+export const refine = (
+  projectId: number,
+  priorVersionId: number,
+  deltaPrompt: string,
+) =>
   req<GenerateResponse>(`/projects/${projectId}/generate`, {
     method: "POST",
-    body: JSON.stringify({ prior_version_id: priorVersionId, delta_prompt: deltaPrompt }),
+    body: JSON.stringify({
+      prior_version_id: priorVersionId,
+      delta_prompt: deltaPrompt,
+    }),
   });
 /** Deterministic re-run with overridden parameters, no LLM call. */
-export const reparametrize = (versionId: number, params: Record<string, ParamValue>) =>
+export const reparametrize = (
+  versionId: number,
+  params: Record<string, ParamValue>,
+) =>
   req<ReparametrizeResponse>(`/versions/${versionId}/reparametrize`, {
     method: "POST",
     body: JSON.stringify({ params }),
@@ -706,6 +784,16 @@ export const reparametrize = (versionId: number, params: Record<string, ParamVal
 export const listVersions = (projectId: number) =>
   req<Version[]>(`/projects/${projectId}/versions`);
 export const getVersion = (id: number) => req<Version>(`/versions/${id}`);
+
+/** Some of the parts of a version kept in solids: those from `start` on, as
+ * many as one answer lists, and how many the version has in all. */
+export interface KeptParts {
+  total: number;
+  start: number;
+  parts: PartRef[];
+}
+export const getKeptParts = (id: number, start: number) =>
+  req<KeptParts>(`/versions/${id}/kept-parts?start=${start}`);
 
 /** Runtime settings. GET returns a masked snapshot — key values are never sent to the
  * client, only whether each key is set and where it came from. */
@@ -831,7 +919,10 @@ export interface ImportResult {
 
 export const getSettings = () => req<SettingsStatus>("/settings");
 export const saveSettings = (patch: SettingsUpdate) =>
-  req<SettingsStatus>("/settings", { method: "POST", body: JSON.stringify(patch) });
+  req<SettingsStatus>("/settings", {
+    method: "POST",
+    body: JSON.stringify(patch),
+  });
 
 /** What this installation can currently do about printing.
  *
@@ -987,12 +1078,17 @@ export const gcodeUrl = (versionId: number, plate?: number) =>
 
 /** The headers a fetch of that URL needs. Exported so the caller does not have
  * to know the header's name to download a file. */
-export const printHeaders = (): Record<string, string> => ({ ...PRINT_HEADERS });
+export const printHeaders = (): Record<string, string> => ({
+  ...PRINT_HEADERS,
+});
 
 /** Forget the saved address. Its own call because saving only ever sets, so an
  * emptied box cannot mean "remove this". */
 export const forgetPrinterAddress = () =>
-  req<{ ok: boolean }>("/printing/address", { method: "DELETE", headers: PRINT_HEADERS });
+  req<{ ok: boolean }>("/printing/address", {
+    method: "DELETE",
+    headers: PRINT_HEADERS,
+  });
 
 /** Forget every saved measurement, returning the profile to its defaults.
  *
@@ -1000,7 +1096,10 @@ export const forgetPrinterAddress = () =>
  * "leave it alone" -- right for a value nobody retyped, and no way back for one
  * they got wrong. */
 export const forgetPrinterProfile = () =>
-  req<{ ok: boolean }>("/printing/profile", { method: "DELETE", headers: PRINT_HEADERS });
+  req<{ ok: boolean }>("/printing/profile", {
+    method: "DELETE",
+    headers: PRINT_HEADERS,
+  });
 
 /** Slice the version's mesh.
  *
@@ -1021,25 +1120,42 @@ export const sliceVersion = (
   if (options?.scaleToFit) query.set("scale_to_fit", "true");
   if (options?.plates) query.set("plates", "true");
   const asked = query.toString();
-  return req<SliceResult>(`/printing/versions/${versionId}/slice${asked ? `?${asked}` : ""}`, {
-    method: "POST",
-    headers: PRINT_HEADERS,
-  });
+  return req<SliceResult>(
+    `/printing/versions/${versionId}/slice${asked ? `?${asked}` : ""}`,
+    {
+      method: "POST",
+      headers: PRINT_HEADERS,
+    },
+  );
 };
 
 /** Of a print on several plates, `plate` says which plate to send. */
 export const sendVersionToPrinter = (versionId: number, plate?: number) =>
-  req<PrintResult>(`/printing/versions/${versionId}/send${plate ? `?plate=${plate}` : ""}`, {
-    method: "POST",
-    headers: PRINT_HEADERS,
-  });
+  req<PrintResult>(
+    `/printing/versions/${versionId}/send${plate ? `?plate=${plate}` : ""}`,
+    {
+      method: "POST",
+      headers: PRINT_HEADERS,
+    },
+  );
 /** An import the server has taken on, as it stands when read. A refused one
  * carries the status and sentence the import would have been answered with had
  * it run in its request. */
-export type ImportJob =
+export type ImportJob = Job<ImportResult>;
+
+/** Work the server has taken on and answers for later, as it stands when read:
+ * an import, or a change to a tree that outlasted its request. A refused one
+ * carries the status and sentence its request would have been answered with. */
+export type Job<T> =
   | { id: string; state: "pending" }
-  | { id: string; state: "done"; result: ImportResult }
-  | { id: string; state: "refused"; status: number; detail: unknown; retry_after?: number };
+  | { id: string; state: "done"; result: T }
+  | {
+      id: string;
+      state: "refused";
+      status: number;
+      detail: unknown;
+      retry_after?: number;
+    };
 
 /** How often a pending import is read again. A rebuild takes seconds to
  * minutes, so a second apart is prompt without keeping a request in flight. */
@@ -1063,7 +1179,9 @@ const IMPORT_GIVE_UP_MS = (30 + 15 + 30) * 60_000;
  * told as one. */
 export class ImportLost extends Error {
   constructor(public reason: unknown) {
-    super("Lost track of this import while it ran; it may still land — look for it in the catalog.");
+    super(
+      "Lost track of this import while it ran; it may still land — look for it in the catalog.",
+    );
     this.name = "ImportLost";
   }
 }
@@ -1098,6 +1216,62 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** What a job settles on, read until it does: its result, or an `ApiError`
+ * carrying the status and sentence it was refused with.
+ *
+ * `path` is where a job is read by its id. A read that fails on the way there —
+ * no connection, or a proxy's 502, 503 or 504 — is tried again, further apart
+ * each time and no sooner than a busy answer asks, up to half a minute apart,
+ * until those waits add up to `giveUpMs`. A job the server no longer has (a
+ * 404) ends the reading as such; any other end — giving up, or an answer this
+ * cannot read — rejects with what `lost` makes of it, since the work may still
+ * end well. `signal` ends it too. */
+async function settled<T>(
+  started: Job<T>,
+  path: (id: string) => string,
+  options: {
+    pollMs: number;
+    giveUpMs: number;
+    signal?: AbortSignal;
+    lost: (err: unknown) => Error;
+  },
+): Promise<T> {
+  const { pollMs, giveUpMs, signal, lost } = options;
+  let job = started;
+  let wait = pollMs;
+  // How long the reads have been failing, as the waits between them add up.
+  let failing: number | undefined;
+  while (job.state === "pending") {
+    await pause(wait, signal);
+    if (failing !== undefined) failing += wait;
+    try {
+      job = await req<Job<T>>(path(job.id), { signal });
+      wait = pollMs;
+      failing = undefined;
+    } catch (err) {
+      if (signal?.aborted || (err instanceof ApiError && err.status === 404))
+        throw err;
+      if (!passing(err)) throw lost(err);
+      failing ??= 0;
+      if (failing >= giveUpMs) throw lost(err);
+      const asked =
+        err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
+      wait = Math.min(
+        IMPORT_RETRY_MOST_MS,
+        Math.max(asked, Math.max(wait, pollMs, 1) * 2),
+      );
+    }
+  }
+  if (job.state === "refused") {
+    throw new ApiError(
+      job.status,
+      personSentence(job.detail, job.status),
+      job.retry_after,
+    );
+  }
+  return job.result;
+}
+
 /** Take a `.cls` already on this machine into the catalog.
  *
  * The file is the request body rather than a form field: there is exactly one,
@@ -1130,42 +1304,104 @@ export const importCatalog = async (
   const pollMs = options.pollMs ?? IMPORT_POLL_MS;
   const query = new URLSearchParams({ filename: file.name });
   if (expectedDigest) query.set("expected_digest", expectedDigest);
-  const started = await req<ImportJob | ImportResult>(`/packages/import?${query}`, {
-    method: "POST",
-    // Required, not decoration: the server refuses every content type a form
-    // could have sent, which is what stops another site posting a package here.
-    headers: { "Content-Type": "application/octet-stream" },
-    body: file,
-    signal,
-  });
+  const started = await req<ImportJob | ImportResult>(
+    `/packages/import?${query}`,
+    {
+      method: "POST",
+      // Required, not decoration: the server refuses every content type a form
+      // could have sent, which is what stops another site posting a package here.
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+      signal,
+    },
+  );
   if (!("state" in started)) return started;
-  let job: ImportJob = started;
-  let wait = pollMs;
-  // How long the reads have been failing, as the waits between them add up.
-  let failing: number | undefined;
-  while (job.state === "pending") {
-    await pause(wait, signal);
-    if (failing !== undefined) failing += wait;
-    try {
-      job = await req<ImportJob>(`/packages/import/${encodeURIComponent(job.id)}`, { signal });
-      wait = pollMs;
-      failing = undefined;
-    } catch (err) {
-      if (signal?.aborted || (err instanceof ApiError && err.status === 404)) throw err;
-      if (!passing(err)) throw new ImportLost(err);
-      failing ??= 0;
-      if (failing >= IMPORT_GIVE_UP_MS) throw new ImportLost(err);
-      const asked = err instanceof ApiError && err.retryAfter ? err.retryAfter * 1000 : 0;
-      wait = Math.min(IMPORT_RETRY_MOST_MS, Math.max(asked, Math.max(wait, pollMs, 1) * 2));
-    }
-  }
-  if (job.state === "refused") {
-    throw new ApiError(job.status, personSentence(job.detail, job.status), job.retry_after);
-  }
-  return job.result;
+  return settled(
+    started,
+    (id) => `/packages/import/${encodeURIComponent(id)}`,
+    {
+      pollMs,
+      giveUpMs: IMPORT_GIVE_UP_MS,
+      signal,
+      lost: (err) => new ImportLost(err),
+    },
+  );
 };
-export const rerunVersion = (id: number) =>
-  req<RerunResponse>(`/versions/${id}/rerun`, { method: "POST" });
+
+/** How often a change still being made is read again. */
+const CHANGE_POLL_MS = 1000;
+
+/** How long reads of a change may keep failing before the reading gives up: a
+ * change is made within minutes and kept half an hour once it has ended
+ * (`NODE_JOB_KEEP_SECS`). Counted as an import's are. */
+const CHANGE_GIVE_UP_MS = (15 + 30) * 60_000;
+
+/** The reading of a change stopped before it settled, for a reason that says
+ * nothing about how it ends: it may still be written. */
+export class ChangeLost extends Error {
+  constructor(public reason: unknown) {
+    super(
+      "Lost track of this change while it was being made; it may still be written — look at the versions again in a moment.",
+    );
+    this.name = "ChangeLost";
+  }
+}
+
+/** Ask for a change to a version's tree — a node edit, or a re-run of a tree —
+ * and read it to its end.
+ *
+ * Such a route answers with its body where the change ends within its short
+ * wait, and otherwise with a 202 naming a job the change goes on as: taken for
+ * the answer, a 202 would read as a change made that is not made yet. This
+ * reads the job until it settles, so a caller gets the route's body or an
+ * `ApiError` either way; `onPending` is told once that the change outlasted
+ * its request, for a caller that shows it is still going. Rejects with
+ * {@link ChangeLost} where the reading ended without an answer. */
+export async function changeRequest<T>(
+  path: string,
+  init?: RequestInit,
+  options: {
+    pollMs?: number;
+    signal?: AbortSignal;
+    onPending?: () => void;
+  } = {},
+): Promise<T> {
+  const res = await fetch(apiTarget(path).toString(), {
+    ...init,
+    headers: outgoingHeaders(init),
+  });
+  if (!res.ok)
+    throw new ApiError(res.status, await errorDetail(res), retryAfterSecs(res));
+  const body = (await res.json()) as T | Job<T>;
+  if (res.status !== 202) return body as T;
+  options.onPending?.();
+  return settled(
+    body as Job<T>,
+    (id) => `/versions/jobs/${encodeURIComponent(id)}`,
+    {
+      pollMs: options.pollMs ?? CHANGE_POLL_MS,
+      giveUpMs: CHANGE_GIVE_UP_MS,
+      signal: options.signal,
+      lost: (err) => new ChangeLost(err),
+    },
+  );
+}
+
+/** Re-run a version. One that records a tree is rebuilt from it, which for a
+ * kit may outlast its request: see {@link changeRequest}. */
+export const rerunVersion = (
+  id: number,
+  options: {
+    pollMs?: number;
+    signal?: AbortSignal;
+    onPending?: () => void;
+  } = {},
+) =>
+  changeRequest<RerunResponse>(
+    `/versions/${id}/rerun`,
+    { method: "POST" },
+    options,
+  );
 export const setCurrent = (projectId: number, versionId: number) =>
   req<{ current_version_id: number }>(`/projects/${projectId}/current`, {
     method: "POST",
@@ -1177,7 +1413,11 @@ export const setCurrent = (projectId: number, versionId: number) =>
  *
  * With no part, the route that has always existed — all a model printed whole
  * ever needs. Naming a part is how the rest are reached. */
-export const artifactUrl = (versionId: number, kind: ArtifactKind, part?: number) =>
+export const artifactUrl = (
+  versionId: number,
+  kind: ArtifactKind,
+  part?: number,
+) =>
   part === undefined
     ? `${BASE}/versions/${versionId}/artifacts/${kind}`
     : `${BASE}/versions/${versionId}/artifacts/${kind}/${part}`;
@@ -1190,8 +1430,11 @@ export type PartFileKind = "step" | "stl" | "3mf";
 
 /** Where a version kept in solids offers its kept solid `solid` as a file of
  * `kind`, at the solid's own origin: the same bytes however often it is placed. */
-export const solidFileUrl = (versionId: number, solid: number, kind: PartFileKind) =>
-  `${BASE}/versions/${versionId}/solids/${solid}/file/${kind}`;
+export const solidFileUrl = (
+  versionId: number,
+  solid: number,
+  kind: PartFileKind,
+) => `${BASE}/versions/${versionId}/solids/${solid}/file/${kind}`;
 
 /** Where the whole of a version is offered as a file of `kind`: its whole
  * assembly STEP, or a mesh of every part written on request. */
@@ -1209,7 +1452,11 @@ export const guideFrameUrl = (versionId: number, frame: number) =>
 /** What the viewport draws a version from. */
 export type DrawnKind = "glb" | "assembly_glb" | "assembly" | "solid_glb";
 
-const drawnPath = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind, part?: number) =>
+const drawnPath = (
+  version: Pick<Version, "id" | "unverified">,
+  kind: DrawnKind,
+  part?: number,
+) =>
   `/versions/${version.id}/${version.unverified ? "preview" : "artifacts"}/${kind}` +
   (part === undefined ? "" : `/${part}`);
 
@@ -1218,8 +1465,11 @@ const drawnPath = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind,
  * An unverified preview's files are served only from a route of their own, and
  * the artifact routes refuse them; every other version's are where they have
  * always been. */
-export const drawnUrl = (version: Pick<Version, "id" | "unverified">, kind: DrawnKind, part?: number) =>
-  `${BASE}${drawnPath(version, kind, part)}`;
+export const drawnUrl = (
+  version: Pick<Version, "id" | "unverified">,
+  kind: DrawnKind,
+  part?: number,
+) => `${BASE}${drawnPath(version, kind, part)}`;
 
 /** How a version's assembly comes apart, as the engine measured it.
  *
@@ -1247,7 +1497,11 @@ export interface AssemblyMotion {
   stretch: number[];
   explode_fraction: number;
   steps?: number[][];
-  subassemblies?: { parts: number[]; splits: number[][]; split_travel: number[] }[];
+  subassemblies?: {
+    parts: number[];
+    splits: number[][];
+    split_travel: number[];
+  }[];
 }
 
 /** The artifact kind the motion is stored and served under. */
@@ -1259,8 +1513,9 @@ const ASSEMBLY_KIND = "assembly";
  * so it has to be checked against the parts actually drawn before anything
  * trusts its shape, and a type that claimed the shape would let a caller skip
  * that. */
-export const getAssemblyMotion = (version: Pick<Version, "id" | "unverified">) =>
-  req<unknown>(drawnPath(version, ASSEMBLY_KIND));
+export const getAssemblyMotion = (
+  version: Pick<Version, "id" | "unverified">,
+) => req<unknown>(drawnPath(version, ASSEMBLY_KIND));
 
 /** Whether a version carries an assembly motion to fetch.
  *
@@ -1320,8 +1575,10 @@ export const meshUrl = (key: string, lod: string): string =>
 export type WholeAssemblyKind = "assembly_glb" | "assembly_step";
 
 /** Whether a version carries the whole-assembly file of a kind. */
-export const hasWholeAssembly = (version: Version, kind: WholeAssemblyKind): boolean =>
-  version.artifacts.some((a) => (a.kind as string) === kind);
+export const hasWholeAssembly = (
+  version: Version,
+  kind: WholeAssemblyKind,
+): boolean => version.artifacts.some((a) => (a.kind as string) === kind);
 
 // ---- SSE generation stream ----
 export interface StreamHandle {
@@ -1379,8 +1636,11 @@ export const getMessages = (projectId: number) =>
  * came in as `[image, text, image]` serves them at 0 and 1. Exported so a
  * renderer asks for a picture by which one it is rather than assembling a path
  * out of three ids. */
-export const attachmentUrl = (projectId: number, messageId: number, index: number) =>
-  `${BASE}/projects/${projectId}/messages/${messageId}/attachments/${index}`;
+export const attachmentUrl = (
+  projectId: number,
+  messageId: number,
+  index: number,
+) => `${BASE}/projects/${projectId}/messages/${messageId}/attachments/${index}`;
 
 /** Drive a `POST /projects/{id}/chat` SSE turn, calling `onEvent` per parsed UI
  * event. Resolves when the stream ends or is aborted via `signal` (Stop). Unlike
@@ -1413,7 +1673,9 @@ export async function streamChat(
       // to the helper's default, so a contributor cannot take it away — the
       // default is overridable by design and there is no `init` here to reassert
       // it from, which is the difference between this call and `importCatalog`.
-      headers: outgoingHeaders({ headers: { "Content-Type": "application/json" } }),
+      headers: outgoingHeaders({
+        headers: { "Content-Type": "application/json" },
+      }),
       // `forge` opts this turn into best-of-N racing, `assembly` into asking for
       // the part split into interlocking pieces that fit the printer's bed. Each
       // only takes effect if the server's matching global kill-switch is also on

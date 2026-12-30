@@ -3,7 +3,8 @@
 # Builds the backend's API and worker images from a release's tagged commit,
 # pushes them under the release's version, and records each image's digest in a
 # file the release then attaches, so that a consumer can pin the image itself
-# rather than a tag. A version already pushed is never pushed again: it is kept,
+# rather than a tag; and, in a second file, the toolchain the worker image keys
+# leaves by. A version already pushed is never pushed again: it is kept,
 # and its digest recorded, only when its revision label names the release's own
 # commit, so running this a second time only finishes what the first left undone.
 name: release-images
@@ -109,11 +110,20 @@ jobs:
             digest="$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest}}' | jq -r .digest)"
             echo "$repo:$version@$digest" >> "$digests"
           done
+          # The worker image is fetched while signed in, since one kept from an
+          # earlier run is not on this machine, and run only once signed out.
+          docker pull "$(grep -E '/cadless-worker:' "$digests")"
           docker logout ghcr.io
+          # What the worker image keys every leaf by, read from inside it, for a
+          # host to compare its own against: a host installed without the
+          # release's constraints computes other keys.
+          python tools/release_artifacts.py toolchain "$TAG" "$digests" .
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-backend-images
-          path: cadless-*-images.txt
+          path: |
+            cadless-*-images.txt
+            cadless-*-toolchain.json
           if-no-files-found: error
           retention-days: 1

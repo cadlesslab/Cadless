@@ -4,7 +4,9 @@
 Each component releases its own files, built from the commit its tag names:
 
 - the backend: the wheel and the sdist (built by hatchling beforehand), the
-  dependency constraints and the bundled catalog;
+  dependency constraints and the bundled catalog; and, written once its images
+  are pushed, each image's digest and the toolchain its worker image keys
+  leaves by;
 - the frontend: its source, which whoever places their own panels in it builds.
 
 Nothing is published from here. The release workflows attach what this builds
@@ -16,14 +18,17 @@ exactly the ones the tag's release carries.
     python tools/release_artifacts.py pack COMPONENT OUTDIR
     python tools/release_artifacts.py scan OUTDIR
     python tools/release_artifacts.py verify TAG OUTDIR
+    python tools/release_artifacts.py toolchain TAG IMAGES OUTDIR
 
 COMPONENT is ``backend`` or ``frontend``. ``check-tag`` prints the tag's
-component and nothing else. Fail-closed: any error is a failure, never a pass.
+component and nothing else. IMAGES is the file of image digests the push wrote;
+``toolchain`` runs the worker image it names, which needs docker. Fail-closed: any error is a failure, never a pass.
 Exit code 0 means done, 1 a refusal or an error, 2 bad usage.
 """
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import shutil
@@ -122,6 +127,7 @@ def carried(tag: str) -> set[str]:
         f"cadless-{v}-constraints.txt",
         f"cadless-catalog-{v}.tar.gz",
         f"cadless-{v}-images.txt",
+        f"cadless-{v}-toolchain.json",
     }
 
 
@@ -138,6 +144,83 @@ def verify(tag: str, outdir: Path) -> None:
     if present != expected:
         missing, extra = sorted(expected - present), sorted(present - expected)
         raise ValueError(f"{tag} carries {sorted(expected)}; missing {missing}, unexpected {extra}")
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+# What is run in the worker image to print its toolchain: with no network, as
+# it needs none, and whatever the image's own command is.
+_TOOLCHAIN_COMMAND = ("-m", "cadless.catalog", "toolchain")
+
+
+# How the worker image is run to say its toolchain: the image as it is here
+# already and never one fetched for the run, with no network, nothing writable,
+# no capability and few processes. It is the release's own image, but it is run
+# on the machine that publishes the release.
+_CONFINED = (
+    "--pull",
+    "never",
+    "--network",
+    "none",
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "64",
+)
+
+
+def _in_image(image: str) -> str:
+    """What the worker image prints of its toolchain. Needs docker, and the image
+    pulled already."""
+    command = ["docker", "run", "--rm", *_CONFINED, "--entrypoint", "python", image]
+    done = subprocess.run([*command, *_TOOLCHAIN_COMMAND], check=True, capture_output=True)
+    return done.stdout.decode("utf-8")
+
+
+def toolchain(tag: str, images: Path, outdir: Path, run=_in_image) -> Path:
+    """Write the toolchain the tag's worker image keys leaves by into outdir.
+
+    Read from inside the image named, by its digest, in the file of digests the
+    push wrote: the worker is what builds every leaf, and the only place in a
+    release where the packages it builds with are installed from the release's
+    constraints. A host that installed another way computes other keys, and
+    this file is what it compares its own against.
+
+    Refused unless the image answers with the report of this very version, and
+    one the command that compares against it will read
+    (``cadless.toolchain_report.checked``) that names each run-and-bake file: a
+    release's files are not replaced, so a report nothing can read would stay
+    one. Written with its keys in order, so the same image gives the same bytes
+    on a second run.
+    """
+    from cadless.toolchain_report import ReportUnreadable, checked  # noqa: PLC0415
+
+    component, v = _parse(tag)
+    if component != "backend":
+        raise ValueError(f"{tag} is not a backend release: only the backend has a worker image")
+    named = re.compile(rf"\S+/cadless-worker:{re.escape(v)}@sha256:[0-9a-f]+", re.ASCII)
+    found = [line for line in images.read_text("utf-8").split() if named.fullmatch(line)]
+    if len(found) != 1:
+        raise ValueError(f"{images.name} does not name the worker image of {v} once: {found}")
+    try:
+        report = checked(json.loads(run(found[0])))
+    except ReportUnreadable:
+        raise ValueError(f"{found[0]} did not answer with a toolchain report") from None
+    if sorted(report) != ["digests", "engine", "run_and_bake_files", "toolchain"] or sorted(
+        report["digests"]
+    ) != ["files", "fonts", "requirements"]:
+        raise ValueError(f"{found[0]} did not answer with a toolchain report")
+    if not report["run_and_bake_files"]:
+        raise ValueError(f"{found[0]} names no run-and-bake file in its toolchain report")
+    if report["engine"] != v:
+        raise ValueError(f"{found[0]} holds the engine {report['engine']!r}, not {v}")
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / f"cadless-{v}-toolchain.json"
+    out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", "utf-8")
+    return out
 
 
 def _git_archive(root: Path, path: str, out: Path) -> None:
@@ -263,6 +346,8 @@ def main(argv: list[str]) -> int:
         elif command == "verify" and len(args) == 2:
             verify(args[0], Path(args[1]))
             print(f"{args[0]}: the files are the ones the release carries")
+        elif command == "toolchain" and len(args) == 3:
+            print(toolchain(args[0], Path(args[1]), Path(args[2])).name)
         elif command == "scan" and len(args) == 1:
             findings = scan(Path(args[0]))
             for finding in findings:

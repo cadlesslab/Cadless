@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 import cadless
 from backend.jobs import UNEXPECTED_FAILURE
+from backend.node_jobs import close as close_node_jobs
 from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
 from cadless import slicing
@@ -469,6 +470,11 @@ def create_app(store: Store | None = None) -> FastAPI:
         import_jobs = getattr(app.state, "import_jobs", None)
         if import_jobs is not None:
             import_jobs.begin_closing()
+        # A change to a tree that outlasted its request is a job as well, made
+        # by the nodes router on first use: none starts from here on.
+        node_jobs = getattr(app.state, "node_jobs", None)
+        if node_jobs is not None:
+            node_jobs.begin_closing()
         # With it: a reading of a package's or a tree's code waits up to twelve
         # minutes for its turn and runs for as long, in a thread nothing here
         # can cancel. Each is told the machine is closing, the one running is
@@ -477,6 +483,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:
             await import_jobs.close()
+        # Each change still running is waited for a while: one that has begun
+        # to write its version is a few writes from done, and one that has not
+        # was told to stop above and writes nothing. What is still running
+        # after the wait is cancelled where it stands.
+        if node_jobs is not None:
+            await close_node_jobs(node_jobs)
         # After the turns: a turn that ends while they drain can still save a
         # version, and start keeping its solid.
         await app.state.solid_tasks.close()

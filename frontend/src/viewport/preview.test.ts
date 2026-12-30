@@ -93,6 +93,29 @@ describe("viewerSubject", () => {
       expect(s.placements).toEqual([]);
     });
 
+    it("is drawn in its parts, by name, where it is kept in solids alone", () => {
+      // No part file, so the server sends its list of them empty and its parts
+      // beside it: read from the list alone it has no parts to name or move.
+      const whole = { kind: "assembly_glb", bytes: 1, part: 0 };
+      const alone = { parts: [], kept_parts: parts };
+      const fromSolids = viewerSubject(
+        version({ artifacts: solids as Version["artifacts"], ...alone }),
+        null,
+        false,
+      );
+      const fromWhole = viewerSubject(
+        version({ artifacts: [...solids, whole] as Version["artifacts"], ...alone }),
+        null,
+        false,
+      );
+
+      expect(fromSolids.urls).toEqual([0, 1, 1].map((n) => drawnUrl({ id: 7 }, "solid_glb", n)));
+      expect(fromSolids.names).toEqual(["body", "wheel", "wheel"]);
+      expect(fromWhole.urls).toEqual([drawnUrl({ id: 7 }, "assembly_glb")]);
+      expect(fromWhole.parts).toEqual([0, 1, 2]);
+      expect(fromWhole.names).toEqual(["body", "wheel", "wheel"]);
+    });
+
     it("is drawn from its part files where a solid it places is not served", () => {
       const s = viewerSubject(
         version({ artifacts: [...files, solids[0]] as Version["artifacts"], parts }),

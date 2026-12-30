@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -29,12 +30,15 @@ from backend import artifact_io
 from backend.assembly import assembly_findings, assembly_spec_for
 from backend.catalog_state import built_scale, reject_if_catalog
 from backend.run_dir import made_run
+from cadless.catalog import confined
 from cadless.catalog.confined import ReadingBusy, flatten_closure, gated
-from cadless.catalog.flatten import FlattenRefused
+from cadless.catalog.flatten import MOST_FLATTEN_SECONDS, FlattenRefused
 from cadless.catalog.importer import CatalogImportUnavailable
 from cadless.catalog.manifest import StepGeometry
 from cadless.catalog.rebuild import MOST_CODE_BYTES
 from cadless.closure import ClosureRefused
+from cadless.config import settings
+from cadless.identity import has_principal_resolver
 from cadless.node_tree import (
     LeafNode,
     Member,
@@ -86,7 +90,7 @@ class NodeBusy(Exception):
 #: How many trees are changed at once, everybody's, by route or by a chat turn.
 #: A change builds what it touched and then has the tree's script written
 #: again, which for a kit of hundreds of recipes is a process of its own
-#: reading every one of them for up to a minute. Every caller is counted, this
+#: reading every one of them for minutes. Every caller is counted, this
 #: machine's own user with the rest, so it is the bound that holds on a build
 #: that hosts nobody else.
 MOST_EDITS_AT_ONCE = 2
@@ -96,33 +100,164 @@ MOST_EDITS_AT_ONCE = 2
 #: costs a connection; a short burst is absorbed rather than refused.
 EDIT_WAIT_SECS = 5.0
 
-#: How often a waiting change looks for a place, in seconds.
-_LOOK_EVERY_SECS = 0.05
+#: What a change that found the machine stopping is refused with.
+_STOPPING = "This machine is stopping, so nothing was changed."
 
-#: The changes holding a place now. A plain count, changed only between awaits,
+#: What a change's work has besides its build and its script's writing: the
+#: start of the process that writes the script, and the version's files and
+#: rows written. A margin, in seconds, over clocks that are each exact.
+_OTHER_WORK_SECS = 120.0
+
+#: The signal that the machine is stopping, for the change being made in this
+#: task: set by what runs a change that a stopping app waits for, so that the
+#: change writes nothing it has not begun to write.
+stopping: ContextVar[asyncio.Event | None] = ContextVar("stopping", default=None)
+
+
+def most_places_of_one_caller() -> int:
+    """How many of the places one caller may hold at once.
+
+    One fewer than there are where callers are told apart, so that no one of
+    them holds every place for the minutes a kit's change takes while the rest
+    are refused. All of them on a build that tells no callers apart: its one
+    principal is everybody, and a place kept back from it would be kept back
+    from the only caller there is.
+    """
+    if has_principal_resolver():
+        return max(1, MOST_EDITS_AT_ONCE - 1)
+    return MOST_EDITS_AT_ONCE
+
+
+def most_change_secs(config=None) -> float:
+    """The longest a change's work can take by the clocks it runs on, in seconds:
+    the wait for a place, the build and the storing of what it built, the wait
+    for a turn at writing the script and that writing's wall clock, and
+    :data:`_OTHER_WORK_SECS`. A change still going past it is one of those
+    clocks failing, not a slow kit."""
+    cfg = config or settings
+    return (
+        EDIT_WAIT_SECS
+        + 2 * cfg.exec_timeout_secs
+        + confined.MOST_WAIT_IN_A_REQUEST
+        + confined.WALL_TO_CPU * MOST_FLATTEN_SECONDS
+        + _OTHER_WORK_SECS
+    )
+
+
+@dataclass(eq=False)
+class _Waiting:
+    """A change waiting for a place: whose it is, and how to wake it."""
+
+    owner: str
+    loop: asyncio.AbstractEventLoop
+    turn: asyncio.Future
+    #: Set, with the place counted as its own, by whoever hands it the place.
+    granted: bool = False
+
+
+#: The changes holding a place now, and how many of them are each caller's.
+#: Plain counts under a lock held for no longer than it takes to change them,
 #: rather than a semaphore: a process can serve more than one event loop, and a
 #: semaphore belongs to the first one that waits on it.
 _holding = 0
+_held_by: dict[str, int] = {}
+#: The changes waiting for a place, the one that has waited longest first.
+_waiting: list[_Waiting] = []
+_places = threading.Lock()
+
+
+def _hand_on() -> None:
+    """Give each free place to the change that has waited longest among those
+    whose caller may hold another. Called with :data:`_places` held."""
+    global _holding  # noqa: PLW0603 - the one count every change shares
+    most = most_places_of_one_caller()
+    for waiter in list(_waiting):
+        if _holding >= MOST_EDITS_AT_ONCE:
+            return
+        if _held_by.get(waiter.owner, 0) >= most:
+            continue
+        _waiting.remove(waiter)
+        try:
+            waiter.loop.call_soon_threadsafe(_woken, waiter.turn)
+        except RuntimeError:
+            # Its loop has closed: nobody is waiting there any more.
+            continue
+        waiter.granted = True
+        _holding += 1
+        _held_by[waiter.owner] = _held_by.get(waiter.owner, 0) + 1
+
+
+def _woken(turn: asyncio.Future) -> None:
+    if not turn.done():
+        turn.set_result(None)
+
+
+def _given_back(owner: str) -> None:
+    global _holding  # noqa: PLW0603 - the one count every change shares
+    with _places:
+        _holding -= 1
+        left = _held_by[owner] - 1
+        if left:
+            _held_by[owner] = left
+        else:
+            del _held_by[owner]
+        _hand_on()
 
 
 @asynccontextmanager
-async def edit_place() -> AsyncIterator[None]:
-    """A place at changing a tree, held for the block.
+async def edit_place(owner: str, *, closing: asyncio.Event | None = None) -> AsyncIterator[None]:
+    """A place at changing a tree, held for the block by the caller ``owner``.
 
-    Raises :class:`NodeBusy` where none came free within
-    :data:`EDIT_WAIT_SECS`: nothing is read, gated or built without one.
+    Places are handed out first come, first served, among the changes whose
+    caller holds fewer than :func:`most_places_of_one_caller`: a caller at that
+    bound waits while a later change of somebody else's takes the free place.
+
+    Raises :class:`NodeBusy` where none came within :data:`EDIT_WAIT_SECS`, or
+    ``closing`` was set first: nothing is read, gated or built without one.
     """
-    global _holding  # noqa: PLW0603 - the one count every change shares
-    give_up = time.monotonic() + EDIT_WAIT_SECS
-    while _holding >= MOST_EDITS_AT_ONCE:
-        if time.monotonic() >= give_up:
+    loop = asyncio.get_running_loop()
+    me = _Waiting(owner, loop, loop.create_future())
+    with _places:
+        _waiting.append(me)
+        _hand_on()
+    if not me.granted:
+        stop = None if closing is None else asyncio.ensure_future(closing.wait())
+        try:
+            await asyncio.wait(
+                [me.turn] if stop is None else [me.turn, stop],
+                timeout=EDIT_WAIT_SECS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            # Cancelled while it waited: a place handed over meanwhile goes back.
+            with _places:
+                took = me.granted
+                if not took:
+                    _waiting.remove(me)
+            if took:
+                _given_back(owner)
+            raise
+        finally:
+            if stop is not None:
+                stop.cancel()
+        with _places:
+            if not me.granted:
+                _waiting.remove(me)
+        if not me.granted:
+            if closing is not None and closing.is_set():
+                raise NodeBusy(_STOPPING)
             raise NodeBusy("This machine is already making as many changes as it will at once.")
-        await asyncio.sleep(_LOOK_EVERY_SECS)
-    _holding += 1
     try:
         yield
     finally:
-        _holding -= 1
+        _given_back(owner)
+
+
+def _unless_stopping() -> None:
+    """Refuse the change being made in this task once its machine is stopping."""
+    signal = stopping.get()
+    if signal is not None and signal.is_set():
+        raise NodeBusy(_STOPPING)
 
 
 class BuildFailed(Exception):
@@ -260,6 +395,7 @@ async def write_tree(
     check refused it, or no worker could build it, and :class:`NodeConflict`
     where the version could not be written; each before anything is written.
     """
+    _unless_stopping()
     project = await store.get_project(project_id)
     sent = to_closure(made)
     spec = await assembly_spec_for(built_as_assembly)
@@ -335,6 +471,9 @@ async def write_tree(
         # a build measures in the script's units.
         filed_scale = scale if parent is not None else 1.0
         measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(filed_scale)
+        # The last point at which nothing is written: from here the version's
+        # row, its files and its being current are written one after another.
+        _unless_stopping()
         try:
             written = await store.add_version(
                 project_id,

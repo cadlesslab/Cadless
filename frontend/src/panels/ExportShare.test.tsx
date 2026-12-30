@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "../api";
@@ -1173,5 +1173,62 @@ describe("a print on several plates", () => {
     fireEvent.click(screen.getByRole("button", { name: "Print plate 2 over USB" }));
     await waitFor(() => expect(usb.streamJob).toHaveBeenCalled());
     expect(String(fetchFn.mock.calls[0][0])).toContain("/printing/versions/5/gcode?plate=2");
+  });
+});
+
+describe("ExportShare kept in solids alone", () => {
+  /** As the server sends such a kit: its list of part files empty, its parts beside it. */
+  function sentKit(solids = 2, count = 5): Version {
+    const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+    const base = version(["assembly_glb", "assembly_step"]);
+    const own = ["solid_glb", "solid_step"].flatMap((kind) =>
+      Array.from({ length: solids }, (_, part) => ({ kind, bytes: 1, part })),
+    );
+    return {
+      ...base,
+      artifacts: [...base.artifacts, ...own] as Version["artifacts"],
+      parts: [],
+      parts_held: count,
+      kept_parts: Array.from({ length: count }, (_, index) => ({
+        index, name: `piece ${index % solids}`, path: [], color: null, solid: index % solids, location: at,
+      })),
+    };
+  }
+
+  it("offers its distinct parts and its whole, from the routes that serve a kept solid", async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) });
+    vi.stubGlobal("fetch", fetchFn);
+    renderShare(sentKit());
+
+    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatch(/^piece 0 × 3/);
+    expect(rows[2]).toMatch(/^Whole model/);
+    // No file of any part is kept, so none is offered by a part's number.
+    expect(screen.queryByRole("button", { name: /pieces|of 5 parts/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "piece 1 STEP" }));
+    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    expect(String(fetchFn.mock.calls[0][0])).toContain("/versions/5/solids/1/file/step");
+  });
+
+  it("holds only the rows in view of a kit of hundreds of distinct parts", () => {
+    renderShare(sentKit(270, 517));
+    const list = screen.getByRole("list", { name: "Parts" });
+
+    // The rows held, and the whole model's, which is always there.
+    expect(within(list).getAllByText(/^piece \d+/)).toHaveLength(60);
+    expect(within(list).getByText("Whole model")).toBeInTheDocument();
+
+    Object.defineProperty(list, "scrollTop", { value: 200 * 32, configurable: true });
+    fireEvent.scroll(list);
+
+    expect(within(list).getAllByText(/^piece \d+/)).toHaveLength(60);
+    expect(within(list).getByRole("button", { name: "piece 200 STL" })).toBeInTheDocument();
+  });
+
+  it("offers nothing where neither a part file nor a kept part is listed", () => {
+    const { container } = renderShare({ ...sentKit(), kept_parts: undefined });
+
+    expect(container.querySelector(".export")).toBeNull();
   });
 });

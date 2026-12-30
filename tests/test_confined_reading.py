@@ -505,7 +505,8 @@ def test_a_script_not_written_by_its_deadline_is_refused_as_past_its_clock(monke
     documents = kit_documents(10, group=4)
     items = {document["key"]: item_from_document(document) for document in documents}
 
-    with pytest.raises(FlattenRefused, match="took more than 60 seconds"):
+    clock = f"took more than {flatten_module.MOST_FLATTEN_SECONDS:g} seconds"
+    with pytest.raises(FlattenRefused, match=clock):
         confined.flatten(items, documents[0]["key"])
 
 

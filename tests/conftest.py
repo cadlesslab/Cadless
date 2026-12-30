@@ -13,7 +13,8 @@ Every test also gets a data directory of its own, so nothing a test starts
 works on a directory a local run of the API uses; and a test serving the app on
 a live server can start it with no catalog to load. A test that builds, and
 does not time the build itself, can give it a clock a busy machine cannot run
-out.
+out. A change to a tree is answered by its request, not as the job a
+slow one becomes, unless the test is of the job.
 
 And a guard for a test of something that must not wait: a pipe with no writer
 is waited on for ever where it is opened to read it, so a reader that waits on
@@ -74,6 +75,21 @@ def _readings_open():
     confined = sys.modules.get("cadless.catalog.confined")
     if confined is not None:
         confined.reopen()
+
+
+@pytest.fixture(autouse=True)
+def _changes_answered_by_their_request(monkeypatch):
+    """Let a change to a tree be answered by its request however long it takes.
+
+    A change that outlasts a short wait is answered as a job, and on a busy
+    machine an ordinary one can: a test of what a change does would then read a
+    job where it asked for the change. A test of the job sets its own wait.
+    Only where the app is loaded, so no test loads it for this.
+    """
+    if "backend.app" in sys.modules:
+        import backend.node_jobs  # noqa: PLC0415
+
+        monkeypatch.setattr(backend.node_jobs, "ANSWER_WITHIN_SECS", 600.0)
 
 
 @pytest.fixture
