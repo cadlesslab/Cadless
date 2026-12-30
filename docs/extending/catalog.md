@@ -543,7 +543,9 @@ machine, and the API process parses nothing a child has not passed.
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
 | Processor time the child may use for one package, once started (`confined.MOST_READ_CPU_SECONDS`; twice a script's clock for a node edit or a load) | unbounded | 240 s |
 | When a job's child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`), a load's writing of a script among them | never | 1,800 s |
-| The same for a request's child (`confined.MOST_REQUEST_READ_WALL_SECONDS` for a member's recipe; three times a script's clock and 30 s for a node edit) | never | 720 s, 210 s |
+| Processor time a request's child may use to gate a member's recipe (`confined.MOST_REQUEST_READ_CPU_SECONDS`) | unbounded | 30 s |
+| When a request's child is killed, by the wall (`confined.MOST_REQUEST_READ_WALL_SECONDS` for a member's recipe; three times a script's clock and 30 s for a node edit) | never | 120 s, 210 s |
+| How long a load waits for its reading with the import gate held (`packages.MOST_WAIT_AT_THE_GATE`) | no wait: the request read it | 120 s |
 | One parse of one recipe or step (`confined.MOST_PARSE_SECONDS`) | unbounded | 2 s |
 | One parse of the script a kit is written as (`confined.MOST_SCRIPT_PARSE_SECONDS`) | unbounded | 5 s, and 7.5 s where a load writes it again |
 | A reading's wait for its turn: in a request, and in a job (`confined.MOST_WAIT_IN_A_REQUEST`, `MOST_WAIT_IN_A_JOB`) | none | 10 s, 1,800 s |
@@ -599,7 +601,8 @@ What the limits come to for one import, whatever its code:
 
 - **A child** holds at most 384 MiB over its start, about 450 MiB, uses at
   most 240 s of processor time after it has started, and is killed 1,800 s
-  after it was started where it reads for a job, 720 s for a request. The
+  after it was started where it reads for a job. A request's child gating a
+  member's recipe has 30 s of processor time and 120 s by the wall. The
   opening's own clock, 150 s, is read between recipes and
   before the script's last gate, so a kit of ordinary code is refused by it
   with a sentence about its recipes; the other two stop what that clock cannot
@@ -649,9 +652,9 @@ What the limits come to for one import, whatever its code:
   | Reading | Kind | Waits for its turn | Processor time | Killed, by the wall |
   |---|---|---|---|---|
   | An import's opening of a kit, or gate of a package's steps | job | 1,800 s | 240 s | 1,800 s |
-  | A load's writing of a kit's script, to find its tree | job | 1,800 s | 600 s (twice its 300 s clock) | 1,800 s |
+  | A load's writing of a kit's script, to find its tree | job | 1,800 s at a start, 120 s in an import, which holds the import gate | 600 s (twice its 300 s clock) | 1,800 s |
   | The runtime's names, once for the process | the asker's | the asker's | 60 s | 180 s |
-  | A member's recipe gated (`POST .../nodes/members`) | request | 10 s | 240 s | 720 s |
+  | A member's recipe gated (`POST .../nodes/members`) | request | 10 s | 30 s | 120 s |
   | A node edit's script written | request | 10 s | 120 s (twice its 60 s clock) | 210 s |
 
   A job's wall is seven and a half times its processor time because a small
@@ -659,7 +662,25 @@ What the limits come to for one import, whatever its code:
   beside a process that never rests, one reading of a kit of 291 recipes took
   785 s, which the 720 s this wall used to be killed. A load's writing has the
   same wall, so the host that just imported a kit does not drop its tree at
-  the load that follows.
+  the load that follows. A reading killed by the wall is answered as busy
+  (503, `Retry-After`), not refused: processor time ends a reading whose code
+  is what takes long, and one still running at three times that and more was
+  given too little of a processor, which says nothing of the package.
+
+  A request's gate reads one recipe of at most 512 KiB, gated in 6 s of
+  processor time at its slowest shape, so it has 30 s where a package's
+  reading has 240. Within the request lane the owners waiting are served in
+  turn, the one served longest ago first, where the caller names the owner
+  (`gated(..., owner=)`, `flatten_closure(..., owner=)`): one account's
+  readings are one place in the lane to another's, and an account with a
+  reading running or waiting is answered as busy for the next while another
+  account waits. A reading that names no owner is served in the order it
+  came.
+
+  An import's load reads the kit's script once more with the import gate
+  held, to find the item's tree, and every other import's write and every
+  removal waits behind that gate: it waits 120 s for its turn there, not a
+  job's 1,800 s, and is then answered as busy with what it placed taken back.
 - **A system that cannot limit a process.** The child sets its memory limit
   from what the system says it holds (`/proc`). Where there is none, it reads
   no code and the import says so, unless the operator sets

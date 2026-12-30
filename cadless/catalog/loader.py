@@ -25,6 +25,7 @@ from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
+    MAX_ITEM_ID_LENGTH,
     CatalogImportUnavailable,
     discard_item_dir,
     imported_catalog_root,
@@ -251,8 +252,13 @@ async def load_house(
     *,
     reload: bool = False,
     adopt_earlier: bool = False,
+    wait: float | None = None,
 ) -> int | None:
     """Insert one house; return the new project id, or ``None`` if skipped.
+
+    ``wait`` is how long the reading of the item's closure may wait for its
+    turn, for a caller that holds something others wait behind; a job's wait
+    where it is not given.
 
     Incremental (#23): an already-loaded item whose recorded ``content_hash``
     still matches is skipped; a changed item is reloaded in place. Entries
@@ -287,6 +293,11 @@ async def load_house(
     # them. Each piece goes to a worker thread on its own, which leaves the
     # order the store and the ledger see exactly as it was.
     manifest = openable(await asyncio.to_thread(load_manifest, house_dir))
+    if manifest.id.startswith(_SET_ASIDE):
+        raise ValueError(
+            f"{house_dir.name}: its id opens as the mark of a loaded copy set aside for its "
+            "replacement does, and is not loaded: give the item another id"
+        )
     item = await asyncio.to_thread(house_dir.resolve)
     # Whether this item is already loaded is the db's answer, not the ledger's. A
     # ledger that cannot be read would otherwise report every item as absent and
@@ -343,7 +354,7 @@ async def load_house(
     # copy cleared.
     node = None
     if codes and codes[-1]:
-        node = await _node_read(house_dir, manifest, codes[-1], filed_geometry[-1][1])
+        node = await _node_read(house_dir, manifest, codes[-1], filed_geometry[-1][1], wait)
     if content_hash is None:
         content_hash = await asyncio.to_thread(item_content_hash, house_dir, manifest)
     # The copy this load replaces is not cleared: its project is set aside
@@ -521,8 +532,11 @@ async def _load(
 
 #: What stands before a catalog item's id on the project of a loaded copy while
 #: the load that replaces it runs: the project stays a catalog item, read-only,
-#: and no longer answers to the id. No item's id opens with a control character.
-_SET_ASIDE = "\x1freplaced\x1f"
+#: and no longer answers to the id. Longer than any id an import has ever
+#: taken, so that no item a store already holds reads as a copy set aside,
+#: whatever its id is made of; an item read from a catalog directory, which is
+#: held to no length, is refused where its id opens with it.
+_SET_ASIDE = "\x1f" * (MAX_ITEM_ID_LENGTH + 1) + "replaced\x1f"
 
 
 @dataclass(frozen=True)
@@ -591,7 +605,11 @@ async def settle_set_aside(store: AnyStore, ledger: Ledger) -> None:
 
 
 async def _node_read(
-    house_dir: Path, manifest: CatalogManifest, code: str, size: Sequence[float] | None
+    house_dir: Path,
+    manifest: CatalogManifest,
+    code: str,
+    size: Sequence[float] | None,
+    wait: float | None = None,
 ) -> CatalogNode | None:
     """The node of the item in ``house_dir`` (:func:`_node_of`), or ``None`` where
     it holds none a search finds, which is logged. Raises
@@ -600,14 +618,18 @@ async def _node_read(
     whoever asked for the load is told the machine could not, rather than
     handed an item without its tree."""
     try:
-        return await asyncio.to_thread(_node_of, house_dir, manifest, code, size)
+        return await asyncio.to_thread(_node_of, house_dir, manifest, code, size, wait)
     except (ValueError, LookupError):
         logger.warning("%s holds no node a search finds", manifest.id, exc_info=True)
         return None
 
 
 def _node_of(
-    house_dir: Path, manifest: CatalogManifest, code: str, size: tuple | None
+    house_dir: Path,
+    manifest: CatalogManifest,
+    code: str,
+    size: tuple | None,
+    wait: float | None = None,
 ) -> CatalogNode:
     """The node of the catalog item in ``house_dir``, whose last script is ``code``.
 
@@ -642,7 +664,7 @@ def _node_of(
             # same one would drop the tree of a kit that import only just took.
             # In a process of its own, so the recipes of a whole kit are never
             # parsed in this one.
-            if flatten(items, key, seconds=MOST_LOAD_SECONDS).code == code:
+            if flatten(items, key, seconds=MOST_LOAD_SECONDS, wait=wait).code == code:
                 return item_node(items[key], items, size)
         except (FlattenRefused, ValueError):
             # What the closure is, not what this machine was doing: a reading

@@ -154,6 +154,13 @@ IMPORT_JOB_KEEP_SECS = 30 * 60.0
 # refusal, which says when to send it again.
 IMPORT_TURN_SECS = MAX_CONCURRENT_IMPORTS * IMPORT_BUDGET_SECS
 
+# How long the load of an imported item waits for its turn at reading the
+# item's closure. It waits with `import_gate` held, so every other import and
+# every removal from the catalog waits with it: short, and then answered as
+# busy with everything it placed taken back, where the opening, which holds
+# nothing, waits as long as a reading ahead of it may take.
+MOST_WAIT_AT_THE_GATE = 120.0
+
 # How long a package waits for its turn before being turned away. A wait here
 # costs a connection and nothing else — the body has not been read yet — so it
 # is worth absorbing a short burst rather than refusing one.
@@ -830,7 +837,11 @@ async def _write_in(
     # cleared only after.
     try:
         project_id = await load_house(
-            store, ledger, imported.item_dir, reload=bool(placed.replaced)
+            store,
+            ledger,
+            imported.item_dir,
+            reload=bool(placed.replaced),
+            wait=MOST_WAIT_AT_THE_GATE,
         )
     except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to

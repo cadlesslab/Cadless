@@ -117,8 +117,8 @@ are not recalled, and the operator retires those.
   and 240 s of processor time and killed 1,800 s on: code past either is a
   `refused` job (413) saying it could not be read within the memory an import
   allows, or takes longer to read than an import is given. One job's reading
-  runs at a time: a job whose turn does not come in 1,800 s is refused as
-  busy (503). A request's reading (a member's recipe, a node edit's script)
+  runs at a time: a job whose turn does not come in 1,800 s, or whose reading
+  is still running when it is killed, is refused as busy (503). A request's reading (a member's recipe, a node edit's script)
   runs beside it, in a process of its own. A host that cannot limit a process's memory (no `/proc`) reads
   no code unless `CADLESS_READ_CODE_UNLIMITED=1` is set, which only a machine
   that receives trusted code should; one with no process limits at all
@@ -336,8 +336,19 @@ From the release that reads for requests beside jobs:
   or more.
 - A job's reading is killed 1,800 s after it starts, where it was 720 s, and
   an import's job waits as long for its turn: a host of a fraction of a
-  processor now finishes a kit it used to be refused. A request's reading
-  keeps its 720 s (a member's recipe) and 210 s (a node edit's script).
+  processor now finishes a kit it used to be refused. A reading killed there
+  is answered as busy (`503`, `Retry-After`), not refused as code that takes
+  too long: it was this host's load. The load that follows an import's write
+  waits 120 s for its reading, not 1,800 s, since it holds the import gate.
+- A member's recipe sent in a request is gated on 30 s of processor time and
+  120 s by the wall, where it had 240 s and 720 s: it is one recipe of at
+  most 512 KiB, gated in 6 s at its slowest shape. A node edit's script keeps
+  its own, from the clock a script is written on.
+- An import refuses an item id that holds a control or format character, a
+  line separator, any space but a plain one, or a plain space at either end,
+  with a sentence naming the character. Items already in a store under such
+  an id stay loaded and are loaded again at a start; they cannot be sent
+  again or replaced under that id.
 - A kit filed under a catalog domain that an extension registered
   (`register_domain`, in the API process) is read. Since the release that
   reads code in a confined process, such a kit was refused with

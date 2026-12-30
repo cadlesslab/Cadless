@@ -89,11 +89,6 @@ WALL_TO_CPU = 3.0
 #: which three times the limit killed. No job's reading is given longer.
 MOST_READ_WALL_SECONDS = 1800.0
 
-#: The same for a reading asked for inside a request, which is one recipe's or
-#: one script's: its caller holds a connection open and every other request's
-#: reading waits in its lane, so it is not given a slow host's half hour.
-MOST_REQUEST_READ_WALL_SECONDS = WALL_TO_CPU * MOST_READ_CPU_SECONDS
-
 #: The most seconds of processor time one parse of one recipe, one step or one
 #: script may take in the child. Everything that later keys, stores, loads or
 #: builds that code parses it again, in one stretch that holds the process it
@@ -132,6 +127,16 @@ FLATTEN_CPU_TO_CLOCK = 2
 #: once it has, so they count none of this.
 _STARTING_SECONDS = 30
 
+#: The processor time the child may use to gate one recipe inside a request,
+#: and the seconds after which it is killed whatever it has used. A request
+#: sends one recipe of a step's size at most, gated in a few seconds at its
+#: slowest shape; its caller holds a connection open and every other request's
+#: reading waits in its lane, so it is given neither a package's four minutes
+#: nor a slow host's half hour. A node edit's script has its own, from the
+#: clock a script is written on.
+MOST_REQUEST_READ_CPU_SECONDS = 30
+MOST_REQUEST_READ_WALL_SECONDS = WALL_TO_CPU * MOST_REQUEST_READ_CPU_SECONDS + _STARTING_SECONDS
+
 #: The two kinds of turn a reading takes, each a lane of its own: one asked for
 #: inside a request, whose caller holds a connection open, and one a job asks
 #: for. A request's reading runs beside a job's, never behind it: an import
@@ -139,6 +144,10 @@ _STARTING_SECONDS = 30
 REQUEST, JOB = "request", "job"
 
 #: What a reading is told where this process is closing.
+_TOO_BUSY = (
+    "this machine was too busy to finish reading this code in the time a reading is given, "
+    "so it was not read: ask again"
+)
 _CLOSING = "this machine is shutting down, so the code was not read: ask again once it is back"
 
 #: The seconds :class:`_Turns` waits for each lane where it is entered whole.
@@ -161,25 +170,45 @@ class _Turns:
     def __init__(self) -> None:
         self._changed = threading.Condition()
         self._held = {REQUEST: False, JOB: False}
-        self._waiting: dict[str, deque[object]] = {REQUEST: deque(), JOB: deque()}
+        self._waiting: dict[str, deque[tuple[object, object]]] = {REQUEST: deque(), JOB: deque()}
+        # The owner each lane's turn is held for, and when each owner that
+        # still matters was last given one: see `_next`.
+        self._holder: dict[str, object] = {REQUEST: None, JOB: None}
+        self._served: dict[str, dict[object, int]] = {REQUEST: {}, JOB: {}}
+        self._turn = 0
         self.closing = False
 
-    def take(self, kind: str, wait: float) -> None:
+    def take(self, kind: str, wait: float, owner: object = None) -> None:
         """Take the turn of ``kind``, waiting ``wait`` seconds for it at most.
 
-        Raises :class:`ReadingBusy` where it did not come, or this process
-        began closing first.
+        ``owner`` is whose reading it is, where the caller says: the owners
+        waiting are served in turn, the one served longest ago first, so that
+        one owner's readings are one place in the lane to another's however
+        many it asks for; and an owner with a reading running or waiting is
+        refused another while a different owner waits. Readings of no owner
+        are served in the order they came.
+
+        Raises :class:`ReadingBusy` where the turn did not come, the owner has
+        a reading in the lane that another waits behind, or this process began
+        closing first.
         """
-        mine = object()
+        mine = (object(), owner)
         deadline = time.monotonic() + max(0.0, wait)
         with self._changed:
             waiting = self._waiting[kind]
+            if owner is not None and self._in_the_lane(kind, owner):
+                if any(other != owner for _, other in waiting):
+                    raise ReadingBusy(
+                        "this machine is busy reading other code, and this account has a "
+                        "reading of its own that others wait behind: nothing was read, so ask "
+                        "again shortly"
+                    )
             waiting.append(mine)
             try:
                 while True:
                     if self.closing:
                         raise ReadingBusy(_CLOSING)
-                    if not self._held[kind] and waiting[0] is mine:
+                    if not self._held[kind] and self._next(kind) is mine:
                         break
                     left = deadline - time.monotonic()
                     if left <= 0:
@@ -189,13 +218,38 @@ class _Turns:
                         )
                     self._changed.wait(left)
                 self._held[kind] = True
+                self._holder[kind] = owner
+                self._turn += 1
+                if owner is not None:
+                    self._served[kind][owner] = self._turn
             finally:
                 waiting.remove(mine)
+                # Kept only for owners it still orders: whoever waits, and
+                # whoever holds the turn they wait for.
+                kept = {other for _, other in waiting} | {self._holder[kind]}
+                served = self._served[kind]
+                for gone in [other for other in served if other not in kept]:
+                    del served[gone]
                 self._changed.notify_all()
+
+    def _in_the_lane(self, kind: str, owner: object) -> bool:
+        running = self._held[kind] and self._holder[kind] == owner
+        return running or any(other == owner for _, other in self._waiting[kind])
+
+    def _next(self, kind: str) -> tuple[object, object]:
+        # Whose turn is next: of the owners waiting, the one served longest
+        # ago, by its first reading waiting. A reading of no owner counts as an
+        # owner never served, so readings of none are served as they came.
+        served = self._served[kind]
+        return min(
+            enumerate(self._waiting[kind]),
+            key=lambda at: (-1 if at[1][1] is None else served.get(at[1][1], -1), at[0]),
+        )[1]
 
     def give(self, kind: str) -> None:
         with self._changed:
             self._held[kind] = False
+            self._holder[kind] = None
             self._changed.notify_all()
 
     def held(self, kind: str) -> bool:
@@ -322,12 +376,22 @@ def gated_once() -> Verifier:
     return verify
 
 
-def gated(code: str) -> ValidationResult:
+def gated(code: str, *, owner: object = None) -> ValidationResult:
     """:func:`~cadless.validation.validate_code` of ``code``, run in a confined
-    process. Code that needs more memory or time to read than an import's is
-    given is refused as the gate refuses, saying so."""
+    process, for a request. Code that needs more memory or time to read than a
+    request's recipe is given is refused as the gate refuses, saying so.
+
+    ``owner`` is whose request it is, where the caller says: an owner's
+    readings are one place in the lane to another owner's, however many it
+    asks for."""
     found = _run(
-        {"task": "script", "code": code, "turn": REQUEST, **_limits(MOST_READ_CPU_SECONDS)},
+        {
+            "task": "script",
+            "code": code,
+            "turn": REQUEST,
+            **_owned(owner),
+            **_limits(MOST_REQUEST_READ_CPU_SECONDS),
+        },
         MOST_REQUEST_READ_WALL_SECONDS,
         MOST_WAIT_IN_A_REQUEST,
     )
@@ -351,6 +415,12 @@ def gated(code: str) -> ValidationResult:
     if found.get("kind") == "slow":
         return ValidationResult(ok=False, reasons=[f"it {_slow(found)}"])
     raise _unreadable(f"an answer of no kind: {sorted(found)}")
+
+
+def _owned(owner: object) -> dict[str, object]:
+    # Named in the request only where there is one: a reading of no owner is
+    # asked for as it always was.
+    return {} if owner is None else {"owner": owner}
 
 
 @dataclass(frozen=True)
@@ -400,12 +470,14 @@ def flatten_closure(
     *,
     seconds: float | None = None,
     wait: float | None = None,
+    owner: object = None,
 ) -> Written:
     """:func:`cadless.catalog.flatten.flatten_closure`, as :func:`flatten` is that
     module's: asked for inside a request, so its wait is
     :data:`MOST_WAIT_IN_A_REQUEST` unless given, its turn is a request's, which
     waits for no job's reading, and it is killed :data:`WALL_TO_CPU` times
-    ``seconds`` later by the wall."""
+    ``seconds`` later by the wall. ``owner`` is whose request it is, as
+    :func:`gated` takes it."""
     seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
     return _written(
         {"kind": "closure", "items": dict(items), "root": root, "parts": dict(parts or {})},
@@ -414,11 +486,18 @@ def flatten_closure(
         MOST_WAIT_IN_A_REQUEST if wait is None else wait,
         REQUEST,
         MOST_SCRIPT_PARSE_SECONDS,
+        owner,
     )
 
 
 def _written(
-    asked: Mapping[str, Any], seconds: float, wall: float, wait: float, turn: str, parse: float
+    asked: Mapping[str, Any],
+    seconds: float,
+    wall: float,
+    wait: float,
+    turn: str,
+    parse: float,
+    owner: object = None,
 ) -> Written:
     """The script the child wrote for ``asked``. A refusal is raised as
     :class:`FlattenRefused` only where it is one of what was asked: that the
@@ -432,6 +511,7 @@ def _written(
             "runtime": runtime_names(wait, turn),
             "domains": all_domains(),
             "turn": turn,
+            **_owned(owner),
             **_limits(FLATTEN_CPU_TO_CLOCK * seconds),
             "parse_script": parse,
         },
@@ -709,9 +789,14 @@ def _make_ready(ended: str) -> None:
     that is still reading: that one starts the next as it ends. A machine that
     cannot start it now starts one when the reading comes."""
     global _spare  # noqa: PLW0603 - one for the process
-    if not KEEP_ONE_READY or _ONE_AT_A_TIME.closing or unsupported() is not None:
+    if not KEEP_ONE_READY or unsupported() is not None:
         return
     with _children:
+        # Under the lock a closing ends the child kept ready under: one that
+        # comes after this look ends what is started here, and one that came
+        # before is seen.
+        if _ONE_AT_A_TIME.closing:
+            return
         # Asked under the lock a request's reading takes the spare under, and
         # after its turn is held: one starting now either finds this child or
         # is seen here.
@@ -773,10 +858,12 @@ def reopen() -> None:
 
 def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, Any]:
     """Start the child on ``request`` and wait for its answer, killing it ``wall``
-    seconds on. An answer of kind ``memory`` or ``time`` where it ended on a limit.
+    seconds on. An answer of kind ``memory`` or ``time`` where it ended on a
+    limit of its own; killed at ``wall`` it is :class:`ReadingBusy`.
 
     Takes the turn ``request`` names as its ``turn``, a job's unless it says a
-    request's. Raises :class:`ReadingUnsupported` where this system cannot
+    request's, for the owner it names as its ``owner`` where it names one.
+    Raises :class:`ReadingUnsupported` where this system cannot
     limit a child, :class:`ReadingBusy` where another reading of its kind was
     still running ``wait`` seconds on or this process is closing, and
     :class:`CatalogImportUnavailable` where the child could not be started or
@@ -786,7 +873,10 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
     if why is not None:
         raise ReadingUnsupported(why)
     kind = REQUEST if request.get("turn") == REQUEST else JOB
-    _ONE_AT_A_TIME.take(kind, wait)
+    # Whose reading it is orders the wait and goes no further: the child is
+    # handed the code and its limits.
+    asked = {name: value for name, value in request.items() if name != "owner"}
+    _ONE_AT_A_TIME.take(kind, wait, request.get("owner"))
     try:
         try:
             child = _ready(kind)
@@ -799,11 +889,15 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
                 # The closing came between the turn and the line above, and
                 # found no child to kill: this one is not left to run on.
                 raise ReadingBusy(_CLOSING)
-            out, err = child.communicate(pickle.dumps(dict(request)), timeout=wall)
-        except subprocess.TimeoutExpired:
+            out, err = child.communicate(pickle.dumps(asked), timeout=wall)
+        except subprocess.TimeoutExpired as late:
             child.kill()
             child.communicate()
-            return {"ok": False, "kind": "time"}
+            # Not an answer of kind ``time``: the processor time a reading may
+            # use ends it first where its code is what takes long, and the wall
+            # is three times that and more. One still running at the wall was
+            # given too little of a processor, which is this machine's load.
+            raise ReadingBusy(_TOO_BUSY) from late
         except BaseException:
             # Whatever stops the wait stops the reading: nobody is left to
             # take its answer.

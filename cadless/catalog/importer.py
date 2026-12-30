@@ -24,6 +24,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -138,6 +139,26 @@ DRAWN_MOST_BYTES = binary_stl.length_of(DRAWN_MOST_TRIANGLES)
 # Long enough for any id a person would write, short enough that the directory
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128
+
+
+def unseen_in_id(item_id: str) -> str | None:
+    """What ``item_id`` holds that cannot be seen where it is shown, or ``None``.
+
+    A control, format, private or unassigned character anywhere, a line or
+    paragraph separator, any space but a plain one, and a plain one at either
+    end. An id is shown in a list, compared by eye and written into a path's
+    name, and two ids that differ only by these read as one. A plain space
+    inside an id is left: ids written before this was asked may hold one.
+    """
+    if item_id != item_id.strip(" "):
+        return "a space at its start or its end"
+    for char in item_id:
+        category = unicodedata.category(char)
+        if category[0] == "C" or (category[0] == "Z" and char != " "):
+            return f"the character U+{ord(char):04X}"
+    return None
+
+
 # What this module names what it makes under the staging root: an import being
 # built, an item being removed, an item set aside while its replacement is
 # placed, and one of those that could not be put back. A start removes leftovers
@@ -1083,6 +1104,11 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
         # than as this machine failing to write a name too long for it.
         raise CatalogImportError(
             f"this package's item id is longer than {MAX_ITEM_ID_LENGTH} characters"
+        )
+    unseen = unseen_in_id(manifest.id)
+    if unseen is not None:
+        raise CatalogImportError(
+            f"this package's item id holds {unseen}, which cannot be seen where an id is shown"
         )
 
     if not manifest.steps:
@@ -2593,6 +2619,11 @@ def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
     if len(item.id) > MAX_ITEM_ID_LENGTH:
         raise CatalogImportError(
             f"item {listed.key}'s id is longer than {MAX_ITEM_ID_LENGTH} characters"
+        )
+    unseen = unseen_in_id(item.id)
+    if unseen is not None:
+        raise CatalogImportError(
+            f"item {listed.key}'s id holds {unseen}, which cannot be seen where an id is shown"
         )
     return _Checked(item=item, document=document)
 

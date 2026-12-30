@@ -181,7 +181,7 @@ def test_a_kits_ceiling_clocks_and_reading_limits_are_the_ones_costed():
     assert confined.MOST_READ_MEMORY_BYTES == 384 * KIB * KIB
     assert confined.MOST_READ_CPU_SECONDS == 240
     assert confined.MOST_READ_WALL_SECONDS == 1800.0
-    assert confined.MOST_REQUEST_READ_WALL_SECONDS == 720.0
+    assert confined.MOST_REQUEST_READ_WALL_SECONDS == 120.0
 
 
 def test_a_script_within_256_kib_is_still_written_with_every_recipe_whole():
@@ -370,6 +370,35 @@ def test_a_kit_s_load_checks_its_script_on_twice_the_opening_s_clock(monkeypatch
     assert sent[1]["seconds"] == 2 * flatten_module.MOST_OPENING_SECONDS
 
 
+def test_a_kit_s_load_waits_a_short_while_for_its_reading_since_it_holds_the_import_gate(
+    monkeypatch, tmp_path
+):
+    """The opening waits for its turn with nothing held, as long as a reading
+    ahead may take. The load's reading is asked for with the import gate held,
+    where every other import and every removal waits behind it: it waits two
+    minutes and is then answered as busy, the gate let go."""
+    from backend.routers import packages
+
+    documents, root = _small_kit()
+    rebuild_without_a_worker(monkeypatch)
+    waits = {}
+    real = confined._run
+
+    def watched(request, wall, wait):
+        waits[request["task"]] = wait
+        return real(request, wall, wait)
+
+    monkeypatch.setattr(confined, "_run", watched)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+
+    with TestClient(create_app(store=store)) as client:
+        answer = send(client, pack_closure(documents, root, meta=META))
+
+    assert answer.status_code == 200, answer.text
+    assert waits["open"] == confined.MOST_WAIT_IN_A_JOB
+    assert waits["flatten"] == packages.MOST_WAIT_AT_THE_GATE == 120.0
+
+
 def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_opened(
     monkeypatch, tmp_path
 ):
@@ -378,7 +407,7 @@ def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_open
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
 
-    def refused(items, key, *, seconds):
+    def refused(items, key, *, seconds, wait=None):
         raise FlattenRefused(f"it took more than {seconds:g} seconds to read its recipes")
 
     monkeypatch.setattr(loader, "flatten", refused)
@@ -403,10 +432,10 @@ def test_an_import_whose_load_had_no_turn_at_reading_is_taken_back_not_kept_untr
     real = loader.flatten
     busy = [True]
 
-    def at_load(items, key, *, seconds):
+    def at_load(items, key, *, seconds, wait=None):
         if busy[0]:
             raise confined.ReadingBusy("this machine is busy reading other code")
-        return real(items, key, seconds=seconds)
+        return real(items, key, seconds=seconds, wait=wait)
 
     monkeypatch.setattr(loader, "flatten", at_load)
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")

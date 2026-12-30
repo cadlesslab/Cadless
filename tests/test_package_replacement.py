@@ -165,7 +165,7 @@ def test_a_replacement_whose_load_has_no_turn_at_reading_leaves_what_it_replaced
     """
     reads: list[str] = []
 
-    def no_turn(house_dir, manifest, code, size):
+    def no_turn(house_dir, manifest, code, size, wait=None):
         reads.append(manifest.id)
         raise ReadingBusy("this machine is busy reading other code")
 
@@ -210,7 +210,7 @@ def test_a_replacement_that_stops_once_its_project_is_made_gives_the_copy_its_re
         async def stops(*args, **kwargs):
             # The replacement's project stands, and the copy's is set aside.
             marks = sorted((await store.catalog_item_ids()).values())
-            assert marks == ["\x1freplaced\x1fkit", "kit"], marks
+            assert marks == sorted([loader._SET_ASIDE + "kit", "kit"]), marks
             raise OSError(28, "No space left on device")
 
         monkeypatch.setattr(Store, "add_version", stops)
@@ -237,9 +237,9 @@ def test_a_start_settles_what_a_replacement_cut_short_left_set_aside(tmp_path):
         ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
         loaded = {item: project for project, item in (await store.catalog_item_ids()).items()}
         # Cut short before the replacement of "kit" loaded...
-        await store.set_catalog_item_id(loaded["kit"], "\x1freplaced\x1fkit")
+        await store.set_catalog_item_id(loaded["kit"], loader._SET_ASIDE + "kit")
         # ...and after the replacement of "other" did.
-        await store.set_catalog_item_id(loaded["other"], "\x1freplaced\x1fother")
+        await store.set_catalog_item_id(loaded["other"], loader._SET_ASIDE + "other")
         replacement = await system_view(store).create_project("other", catalog_item_id="other")
 
         await loader.settle_set_aside(store, ledger)
@@ -249,6 +249,94 @@ def test_a_start_settles_what_a_replacement_cut_short_left_set_aside(tmp_path):
     loaded, replacement, after = _run(tmp_path, steps)
 
     assert after == {loaded["kit"]: "kit", replacement: "other"}
+
+
+#: An id a release before this one took: every import has held an id to 128
+#: characters, and none held it to what those characters are.
+TAKEN_BEFORE = "\x1freplaced\x1fkit"
+
+
+def test_no_id_an_import_ever_took_reads_as_a_copy_set_aside(tmp_path):
+    """A set-aside copy is told from a loaded item by what stands before its id.
+    Were that something an id could open with, an item named for it would be
+    removed by the replacement of the item it names, and given that item's id
+    by a start."""
+    from cadless.catalog.importer import MAX_ITEM_ID_LENGTH
+
+    async def steps(store, place):
+        ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+        old = await system_view(store).create_project("old", catalog_item_id=TAKEN_BEFORE)
+        await place(_package("kit"))
+        await place(_package("kit", code=OTHER), overwrite=True)
+        replaced = await store.catalog_item_ids()
+        # A start that finds the item's entry and nothing answering to its id.
+        (kit,) = [project for project, item in replaced.items() if item == "kit"]
+        await store.set_catalog_item_id(kit, None)
+        await loader.settle_set_aside(store, ledger)
+        return old.id, replaced, await store.catalog_item_ids()
+
+    old, replaced, settled = _run(tmp_path, steps)
+
+    assert replaced[old] == TAKEN_BEFORE and sorted(replaced.values()) == [TAKEN_BEFORE, "kit"]
+    assert settled == {old: TAKEN_BEFORE}
+    assert len(loader._SET_ASIDE) > MAX_ITEM_ID_LENGTH
+
+
+@pytest.mark.parametrize(
+    "item_id",
+    [TAKEN_BEFORE, "kit\n", " kit", "kit\u00a0two", "kit\u200b", "k\tit", "kit\u2028"],
+    ids=repr,
+)
+def test_an_import_refuses_an_id_holding_what_cannot_be_seen(tmp_path, item_id):
+    """An id is shown, compared and written into a path's name: one that holds a
+    control or format character, or space other than a plain one inside it,
+    reads as another id does. Refused as the package's, with nothing placed."""
+
+    async def steps(store, place):
+        with pytest.raises(HTTPException) as refused:
+            await place(_package(item_id))
+        return refused.value, await store.catalog_item_ids()
+
+    refused, loaded = _run(tmp_path, steps)
+
+    assert refused.status_code == 400, refused.detail
+    assert "item id" in refused.detail and "cannot be seen" in refused.detail
+    assert loaded == {} and _on_disk() == {}
+
+
+def test_an_id_with_a_plain_space_inside_it_is_imported(tmp_path):
+    """policy lock: an id's plain spaces are left alone, since ids written
+    before this check may hold one and a kit replaced or sent again is taken by
+    its id. Losing it refuses kits that imported the day before."""
+
+    async def steps(store, place):
+        placed = await place(_package("wall kit"))
+        return placed, await store.catalog_item_ids()
+
+    placed, loaded = _run(tmp_path, steps)
+
+    assert loaded == {placed["project_id"]: "wall kit"}
+
+
+def test_an_item_on_disk_whose_id_reads_as_a_copy_set_aside_is_not_loaded(tmp_path):
+    """A catalog directory is the operator's, and is held to no length: an id
+    there that opens as a set-aside copy's does is refused in a sentence, not
+    loaded to be removed by the next start."""
+
+    async def steps(store, place):
+        placed = await place(_package("kit"))
+        where = imported_domain_dir("mechanical") / "kit"
+        manifest = json.loads((where / "manifest.json").read_text())
+        manifest["id"] = loader._SET_ASIDE + "kit"
+        (where / "manifest.json").write_text(json.dumps(manifest))
+        ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+        with pytest.raises(ValueError, match="set aside"):
+            await loader.load_house(system_view(store), ledger, where)
+        return placed, await store.catalog_item_ids()
+
+    placed, loaded = _run(tmp_path, steps)
+
+    assert loaded == {placed["project_id"]: "kit"}
 
 
 def test_a_record_that_cannot_be_cleared_once_the_replacement_loaded_does_not_refuse_it(
