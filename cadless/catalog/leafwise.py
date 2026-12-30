@@ -115,16 +115,14 @@ class KitPlan:
     them, which is the order a script run numbers its solids in; ``ids`` name,
     place for place, the item each is built from; ``parts`` are the script's
     parts, each saying the leaf it places by that number and where, in the
-    kit's own units. ``toolchains`` are the toolchains the leaves were keyed
-    with, by the helpers each calls. ``scale`` takes the kit's units to
-    millimetres.
+    kit's own units, which are millimetres. ``toolchains`` are the toolchains
+    the leaves were keyed with, by the helpers each calls.
     """
 
     leaves: tuple[ResolvedLeaf, ...]
     ids: tuple[str, ...]
     parts: tuple[dict, ...]
     toolchains: dict[frozenset[str], str]
-    scale: float
 
 
 @dataclass
@@ -201,10 +199,14 @@ def plan_of(
     deadline: float | None = None,
 ) -> KitPlan | None:
     """The kit ``root`` heads in ``items`` as its leaves and parts, each leaf keyed
-    as the solid store keys it; ``None`` where the root is one solid.
+    as the solid store keys it; ``None`` where the root is one solid, or the kit
+    is authored in other units than millimetres (``scale`` is not 1).
 
     A root that is one solid opens as its own recipe, which one process builds
-    as it always has: its script is run. Every other root is a kit, and its
+    as it always has: its script is run. So is a kit in other units: a leaf's
+    files are written by the worker's measurement of one stored solid, which
+    writes one part's files unscaled whatever scale it is asked for, and the
+    code that does is under the leaf keys. Every other root is a kit, and its
     plan is what :func:`cadless.catalog.flatten.flatten` wrote its script from,
     read the same way, so the plan's leaves and parts are the script's.
 
@@ -213,7 +215,7 @@ def plan_of(
     :class:`~cadless.catalog.rebuild.RebuildRefused` for a closure that cannot
     be keyed, which the package's opening would have refused first.
     """
-    if isinstance(items[root].body, SolidBody):
+    if isinstance(items[root].body, SolidBody) or scale != 1.0:
         return None
     toolchains: dict[frozenset[str], str] = {}
 
@@ -227,7 +229,7 @@ def plan_of(
     except (ClosureRefused, ItemKeyError, TimeoutError) as refused:
         raise RebuildRefused(f"the kit's leaves cannot be keyed: {refused}") from None
     ids = tuple(items[leaf.label.partition("+")[0]].id for leaf in resolved.leaves)
-    return KitPlan(resolved.leaves, ids, resolved.parts, toolchains, scale)
+    return KitPlan(resolved.leaves, ids, resolved.parts, toolchains)
 
 
 async def rebuild_kit(
@@ -283,7 +285,7 @@ async def rebuild_kit(
         progress.done = number + 1
     progress.index = progress.id = None
     progress.phase = "putting together"
-    placed = [_in_millimetres(part["location"], plan.scale) for part in plan.parts]
+    placed = [list(part["location"]) for part in plan.parts]
     parts = [
         {"index": at, "name": part["name"], "solid": part["solid"], "location": location}
         for at, (part, location) in enumerate(zip(plan.parts, placed, strict=True))
@@ -355,11 +357,6 @@ def _script_toolchain(plan: KitPlan, settings: Settings) -> str | None:
         return named_toolchain(helpers, settings)
     except ToolchainUnnamed:
         return None
-
-
-def _in_millimetres(location: list[float], scale: float) -> list[float]:
-    """A part's location in the kit's units as one in millimetres: its move scaled."""
-    return [value * scale if at % 4 == 3 else value for at, value in enumerate(location)]
 
 
 def _turn_of(location: list[float]) -> tuple[float, ...]:
@@ -463,7 +460,6 @@ class _Rebuild:
                     else {"key": leaf.key, "recipe": leaf.recipe, "params": leaf.params}
                 ],
                 "parts": [_part(0, _UNTURNED)],
-                "export_scale": plan.scale,
             }
             result = await self._asked(build, out, ("glb", "step"), wall, named)
             if held is None:
@@ -554,7 +550,6 @@ class _Rebuild:
                     for leaf, data in zip(plan.leaves, sent, strict=True)
                 ],
                 "parts": list(plan.parts),
-                "export_scale": plan.scale,
             }
             del sent
             result = await self._asked(build, out, ("step",), wall, "the kit's whole")
@@ -566,7 +561,7 @@ class _Rebuild:
                 return None
             written.rename(self.directory / written.name)
             if len(parts) > 1:
-                await asyncio.to_thread(_write_motion, result, parts, self.directory, plan.scale)
+                await asyncio.to_thread(_write_motion, result, parts, self.directory)
             return result.volume, tuple(result.bbox)
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
@@ -604,7 +599,7 @@ class _Rebuild:
                 )
             )
         low, high = scene_mesh.union(placed)
-        return tuple((h - lo) / self.plan.scale for lo, h in zip(low, high, strict=True))
+        return tuple(h - lo for lo, h in zip(low, high, strict=True))
 
     async def _turned(self, number: int, turn: tuple[float, ...]) -> scene_mesh.Box:
         """The box leaf ``number`` stands in turned by ``turn`` about its origin, in
@@ -626,7 +621,6 @@ class _Rebuild:
                     }
                 ],
                 "parts": [_part(0, turn)],
-                "export_scale": self.plan.scale,
             }
             # A request names a kind at least: the one file written is not kept.
             result = await self._asked(build, out, ("glb",), wall, named)
@@ -667,9 +661,9 @@ def _box_of(result: ExecResult) -> scene_mesh.Box | None:
     return (box[0], box[1], box[2]), (box[3], box[4], box[5])
 
 
-def _write_motion(result: ExecResult, parts: list[dict], directory: Path, scale: float) -> None:
+def _write_motion(result: ExecResult, parts: list[dict], directory: Path) -> None:
     """Write the motion the whole's measurement found beside the kit's files, as a
     run of the kit's script has it written."""
     from cadless.pipeline import write_measured_motion  # noqa: PLC0415 - imports the catalog
 
-    write_measured_motion(result, parts, str(directory), scale)
+    write_measured_motion(result, parts, str(directory))

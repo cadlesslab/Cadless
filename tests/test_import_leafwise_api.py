@@ -216,6 +216,7 @@ def test_a_kit_is_rebuilt_before_the_import_gate_is_asked_for(tmp_path, monkeypa
     # gate was held while it ran. Held, an import of hours would keep every
     # other import and every removal from the catalog waiting on it.
     monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    monkeypatch.setattr(settings, "worker_url", "http://127.0.0.1:9")
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
     monkeypatch.setattr(importer, "kit_plan", lambda package, root: "a plan")

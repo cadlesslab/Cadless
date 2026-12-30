@@ -158,7 +158,7 @@ def built(tmp_path, monkeypatch):
     solids = SolidStore.for_settings(cfg)
     made = iter(range(100))
 
-    def both(items, root, scale=1.0, progress=None):
+    def both(items, root, progress=None):
         out = tmp_path / f"script-{next(made)}"
         out.mkdir()
         # As an import's one step runs it: built, measured and its motion written.
@@ -167,11 +167,11 @@ def built(tmp_path, monkeypatch):
             export_dir=str(out),
             describe=False,
             config=Settings(worker_url="", exec_timeout_secs=120),
-            export_scale=scale,
+            export_scale=1.0,
         ).result
         kit = tmp_path / f"kit-{next(made)}"
         kit.mkdir()
-        plan = plan_of(items, root, solids, scale)
+        plan = plan_of(items, root, solids, 1.0)
         leaves = asyncio.run(
             rebuild_kit(plan, kit, store=store, solids=solids, settings=cfg, progress=progress)
         )
@@ -223,8 +223,15 @@ def _held_to_the_script(script, leaves) -> None:
     # The whole, put together from the solids' meshes, draws what the kernel's
     # whole draws: the same box, a node for each part under its name, in order.
     ours, theirs = ((d / "assembly.glb").read_bytes() for d in (kit_dir, script_dir))
-    np.testing.assert_allclose(scene_mesh.bounds(ours), scene_mesh.bounds(theirs), atol=1e-4)
+    for mine, its in zip(_points_drawn(ours), _points_drawn(theirs), strict=True):
+        np.testing.assert_allclose(mine, its, atol=1e-4)
     assert _names_drawn(ours) == _names_drawn(theirs)
+
+
+def _points_drawn(data: bytes) -> tuple:
+    """The corners of the box every point a whole GLB draws stands in."""
+    points = mesh_files.glb_mesh(data, most_triangles=1 << 20)[0]
+    return points.min(axis=0), points.max(axis=0)
 
 
 def _names_drawn(data: bytes) -> list[str]:
@@ -262,11 +269,9 @@ def test_a_nested_kit_built_leaf_by_leaf_is_its_script_s_build(built):
 
 @measures
 def test_a_kit_of_recipes_sharing_helpers_built_leaf_by_leaf_is_its_script_s_build(built):
-    # Authored in inches: every file and every placement is in millimetres.
-    script, (kit, kit_dir) = built(*helpers_kit(), scale=25.4)
+    script, leaves = built(*helpers_kit())
 
-    _held_to_the_script(script, (kit, kit_dir))
-    assert kit.parts[1]["location"][3] == pytest.approx(40.0 * 25.4)
+    _held_to_the_script(script, leaves)
 
 
 @measures
@@ -283,7 +288,7 @@ def test_a_kit_past_what_one_process_puts_together_is_measured_part_by_part(buil
     monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
     items, root = nested_kit()
 
-    script, (kit, kit_dir) = built(items, root, scale=2.0)
+    script, (kit, kit_dir) = built(items, root)
 
     _held_to_the_script(script, (kit, kit_dir))
     assert kit.said["assembly_step"] is False
@@ -366,7 +371,7 @@ def _plan(leaves: int) -> leafwise.KitPlan:
         }
         for n in range(leaves)
     )
-    return leafwise.KitPlan(keyed, tuple(f"item-{n}" for n in range(leaves)), parts, {}, 1.0)
+    return leafwise.KitPlan(keyed, tuple(f"item-{n}" for n in range(leaves)), parts, {})
 
 
 def _rebuilt(plan, tmp_path, **given):
@@ -384,12 +389,20 @@ def test_a_root_of_one_solid_has_no_plan_its_script_is_run():
     assert plan_of(_items(box), box["key"], solids=None, scale=1.0) is None
 
 
+def test_a_kit_authored_in_other_units_has_no_plan_its_script_is_run():
+    # A leaf's files come from a measurement of one stored solid, which writes
+    # them unscaled: planned, a kit in inches would keep solids 25.4 times small.
+    items, root = helpers_kit()
+
+    assert plan_of(items, root, solids=None, scale=25.4) is None
+
+
 def test_a_kit_of_more_solids_than_an_import_keeps_files_of_is_refused_before_its_first(tmp_path):
     with pytest.raises(RebuildRefused) as refused:
         _rebuilt(_plan(1000), tmp_path)
 
     assert refused.value.too_large
-    assert "1000 distinct solids would be kept in 2004 files" in str(refused.value)
+    assert "1000 distinct solids would be kept in 2003 files" in str(refused.value)
     assert not list(tmp_path.iterdir())
 
 

@@ -1261,3 +1261,14 @@ def test_a_system_that_cannot_limit_a_reading_answers_that_imports_are_not_avail
 
     assert answer.status_code == 501, answer.text
     assert answer.json()["detail"] == "packages cannot be imported here"
+
+
+def test_a_kit_s_opened_step_is_held_to_the_kit_s_own_ceiling_on_what_it_keeps(client, monkeypatch):
+    # Held to a package's ceiling, lowered here to less than the stand-in's
+    # files, the kit would be refused once built: its step has its own.
+    monkeypatch.setattr(importer._rebuild_caps, "MOST_KEPT_BYTES", 10)
+    payload, _ = fixture_plate()
+
+    answer = send(client, payload)
+
+    assert answer.status_code == 200, answer.text
