@@ -27,7 +27,8 @@ export async function loadVersions(
   viewportStore.clearPreview();
   const versions = await api.listVersions(projectId);
   const project = store.get().projects.find((p) => p.id === projectId);
-  const activeId = keep ?? project?.current_version_id ?? versions.at(-1)?.id ?? null;
+  const activeId =
+    keep ?? project?.current_version_id ?? versions.at(-1)?.id ?? null;
   store.set({ versions, activeVersionId: activeId });
   await loadKeptParts(store, activeId);
 }
@@ -47,17 +48,39 @@ export function showVersion(store: Store, versionId: number): Promise<void> {
  * sent once for each of its versions — so the one being shown is read by
  * itself. A server older than the field sends none either way, and the version
  * is then left as it is and not asked for again. */
-export async function loadKeptParts(store: Store, versionId: number | null): Promise<void> {
+export async function loadKeptParts(
+  store: Store,
+  versionId: number | null,
+): Promise<void> {
   const listed = store.get().versions.find((v) => v.id === versionId);
   if (!listed || !api.lacksKeptParts(listed)) return;
   const read = await api.getVersion(listed.id);
-  const kept = read.kept_parts ?? [];
+  const kept = [...(read.kept_parts ?? [])];
+  // A version's own answer lists only so many of them, and says how many
+  // there are: the rest are read as many again at a time. A page that brings
+  // none ends it, so a server that counts more than it sends is not asked for
+  // ever.
+  const total = read.kept_parts_total ?? kept.length;
+  while (kept.length < total) {
+    const more = await api.getKeptParts(listed.id, kept.length);
+    if (more.parts.length === 0) break;
+    kept.push(...more.parts);
+  }
   store.set({
-    versions: store.get().versions.map((v) => (v.id === read.id ? { ...v, kept_parts: kept } : v)),
+    versions: store
+      .get()
+      .versions.map((v) =>
+        v.id === read.id
+          ? { ...v, kept_parts: kept, kept_parts_total: kept.length }
+          : v,
+      ),
   });
 }
 
-export async function loadMessages(store: Store, projectId: number): Promise<void> {
+export async function loadMessages(
+  store: Store,
+  projectId: number,
+): Promise<void> {
   store.set({ messages: await api.getMessages(projectId) });
 }
 
@@ -81,7 +104,11 @@ export async function createProject(store: Store, name: string): Promise<void> {
   await selectProject(store, p.id);
 }
 
-export async function renameProject(store: Store, id: number, name: string): Promise<void> {
+export async function renameProject(
+  store: Store,
+  id: number,
+  name: string,
+): Promise<void> {
   await api.renameProject(id, name);
   await refreshProjects(store);
 }
@@ -93,13 +120,17 @@ export async function removeProject(store: Store, id: number): Promise<void> {
   }
   await refreshProjects(store);
   const next = store.get().projects.at(-1);
-  if (store.get().activeProjectId == null && next) await selectProject(store, next.id);
+  if (store.get().activeProjectId == null && next)
+    await selectProject(store, next.id);
 }
 
 /** Fork a prior version into a new project/line and switch to it. The
  * original project is left untouched; the new line starts from the selected
  * version's model. */
-export async function branchFrom(store: Store, versionId: number): Promise<void> {
+export async function branchFrom(
+  store: Store,
+  versionId: number,
+): Promise<void> {
   const pid = store.get().activeProjectId;
   if (pid == null) return;
   const branched = await api.branchFromVersion(pid, versionId);
@@ -193,14 +224,18 @@ export async function reparametrize(
 }
 
 /** Common SSE wiring for both fresh generation and refinement. */
-function runStream(store: Store, open: (onEvent: (e: api.ProgressEvent) => void) => api.StreamHandle): void {
+function runStream(
+  store: Store,
+  open: (onEvent: (e: api.ProgressEvent) => void) => api.StreamHandle,
+): void {
   store.set({ generating: true, events: [] });
   open((e) => {
     store.set({ events: [...store.get().events, e] });
     if (e.event === "done") {
       store.set({ generating: false });
       const pid = store.get().activeProjectId;
-      if (pid != null) void refreshProjects(store).then(() => loadVersions(store, pid));
+      if (pid != null)
+        void refreshProjects(store).then(() => loadVersions(store, pid));
     } else if (e.event === "error") {
       store.set({ generating: false });
     }
@@ -214,10 +249,16 @@ export function generate(store: Store, prompt: string): void {
 }
 
 /** Refine the given prior version with a delta instruction (/). */
-export function refine(store: Store, priorVersionId: number, deltaPrompt: string): void {
+export function refine(
+  store: Store,
+  priorVersionId: number,
+  deltaPrompt: string,
+): void {
   const pid = store.get().activeProjectId;
   if (pid == null) return;
-  runStream(store, (onEvent) => api.streamRefine(pid, priorVersionId, deltaPrompt, onEvent));
+  runStream(store, (onEvent) =>
+    api.streamRefine(pid, priorVersionId, deltaPrompt, onEvent),
+  );
 }
 
 /** Drive a `POST /chat` SSE turn: stream UI events into the store and
@@ -262,17 +303,40 @@ export function chat(
     if (!errored) store.set({ chatEvents: [] });
   };
 
-  const onEvent = (e: api.ChatEvent) => store.set({ chatEvents: [...store.get().chatEvents, e] });
+  const onEvent = (e: api.ChatEvent) =>
+    store.set({ chatEvents: [...store.get().chatEvents, e] });
   // A turn with no form goes out as it always did, with no argument for one.
   const turn =
     answers.length > 0
-      ? api.streamChat(pid, message, onEvent, controller.signal, forge, images, assembly, answers)
-      : api.streamChat(pid, message, onEvent, controller.signal, forge, images, assembly);
+      ? api.streamChat(
+          pid,
+          message,
+          onEvent,
+          controller.signal,
+          forge,
+          images,
+          assembly,
+          answers,
+        )
+      : api.streamChat(
+          pid,
+          message,
+          onEvent,
+          controller.signal,
+          forge,
+          images,
+          assembly,
+        );
   void turn
     .catch((e: unknown) => {
       const detail = e instanceof Error ? e.message : "chat failed";
       const status = e instanceof api.ApiError ? e.status : undefined;
-      store.set({ chatEvents: [...store.get().chatEvents, { event: "error", detail, status }] });
+      store.set({
+        chatEvents: [
+          ...store.get().chatEvents,
+          { event: "error", detail, status },
+        ],
+      });
     })
     .finally(() => void settle());
 }
@@ -320,14 +384,19 @@ export async function steerChat(store: Store, message: string): Promise<void> {
  * share link also pins a version. Unknown project → normal
  * startup. */
 export async function openShared(
-  store: Store, projectId: number, versionId?: number,
+  store: Store,
+  projectId: number,
+  versionId?: number,
 ): Promise<void> {
   await refreshProjects(store);
   if (!store.get().projects.some((p) => p.id === projectId)) {
     return bootstrap(store); // unknown project — fall back to normal startup
   }
   await selectProject(store, projectId);
-  if (versionId != null && store.get().versions.some((v) => v.id === versionId)) {
+  if (
+    versionId != null &&
+    store.get().versions.some((v) => v.id === versionId)
+  ) {
     await showVersion(store, versionId);
   }
 }

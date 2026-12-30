@@ -953,7 +953,7 @@ def test_a_version_kept_in_its_solids_alone_lists_its_parts_apart_from_its_part_
 
     assert sent["parts"] == []
     assert sent["parts_held"] == 3
-    assert sent["kept_parts"] == parts
+    assert (sent["kept_parts"], sent["kept_parts_total"]) == (parts, 3)
     for part in sent["kept_parts"]:
         assert client.get(f"/versions/{vid}/artifacts/glb/{part['index']}").status_code == 404
         assert client.get(f"/versions/{vid}/solids/{part['solid']}/file/step").status_code == 200
@@ -1011,12 +1011,72 @@ def test_a_kit_of_517_parts_is_listed_by_its_version_and_not_by_its_project_s_li
     one = client.get(f"/versions/{vid}")
     listed = client.get(f"/projects/{pid}/versions")
 
-    assert one.json()["kept_parts"] == parts
+    assert one.json()["kept_parts"] == parts[:256]
     [entry] = listed.json()
-    assert "kept_parts" not in entry
+    assert "kept_parts" not in entry and "kept_parts_total" not in entry
     assert (entry["parts"], entry["parts_held"]) == ([], 517)
     # What the list is spared: the parts are most of the version's own answer.
     assert len(one.content) - len(listed.content) > len(one.content) / 2
+
+
+def test_one_answer_lists_so_many_kept_parts_and_the_rest_are_read_in_as_many_again(client, store):
+    """A kit's parts have no bound on their number or their names, and a version's
+    answer is made in one piece: it lists the first of them and says how many
+    there are, and the rest are read a page at a time."""
+    from backend import schemas
+
+    parts = _kept_parts(517, solids=270)
+    _pid, vid = _seed_kept_in_solids_alone(store, parts)
+
+    sent = client.get(f"/versions/{vid}").json()
+    pages = [client.get(f"/versions/{vid}/kept-parts", params={"start": n}) for n in (0, 256, 512)]
+
+    assert schemas.MOST_KEPT_PARTS_LISTED == 256
+    assert (len(sent["kept_parts"]), sent["kept_parts_total"]) == (256, 517)
+    assert [page.status_code for page in pages] == [200, 200, 200]
+    assert [(p.json()["total"], p.json()["start"], len(p.json()["parts"])) for p in pages] == [
+        (517, 0, 256),
+        (517, 256, 256),
+        (517, 512, 5),
+    ]
+    assert sent["kept_parts"] == pages[0].json()["parts"]
+    assert [part for page in pages for part in page.json()["parts"]] == parts
+    past = client.get(f"/versions/{vid}/kept-parts", params={"start": 517}).json()
+    assert (past["total"], past["parts"]) == (517, [])
+    assert client.get(f"/versions/{vid}/kept-parts", params={"start": -1}).status_code == 422
+
+
+def test_the_longest_answer_about_a_kit_s_parts_is_bounded_whatever_its_parts_number(client, store):
+    """A version keeps a part list of up to 2,304 KiB: 900 parts with the longest
+    names and the deepest paths a list keeps are 2 MB, which one answer listed
+    whole. Whatever a kit holds, one answer carries the same few hundred."""
+    long = "n" * 128
+    parts = [
+        {**part, "name": long, "path": [long] * 16, "color": [0.5, 0.5, 0.5, 1.0]}
+        for part in _kept_parts(900, solids=270)
+    ]
+    assert len(json.dumps(parts)) > 2 * 1024 * 1024
+    _pid, vid = _seed_kept_in_solids_alone(store, parts)
+
+    one = client.get(f"/versions/{vid}")
+    page = client.get(f"/versions/{vid}/kept-parts", params={"start": 768})
+
+    assert one.json()["kept_parts_total"] == 900 and len(one.json()["kept_parts"]) == 256
+    assert len(page.json()["parts"]) == 132
+    assert len(one.content) < 1024 * 1024 and len(page.content) < 1024 * 1024
+
+
+def test_the_kept_parts_route_lists_none_for_a_version_that_lists_none(client, store):
+    """Asked of a version its own answer lists no kept parts for -- one with its
+    part files, an unverified one -- it sends none, not what that answer withheld."""
+    _pid, unverified = _seed_kept_in_solids_alone(
+        store, _kept_parts(3, solids=2), unverified_copy=True
+    )
+
+    sent = client.get(f"/versions/{unverified}/kept-parts")
+
+    assert sent.status_code == 200 and sent.json() == {"total": 0, "start": 0, "parts": []}
+    assert client.get("/versions/999999/kept-parts").status_code == 404
 
 
 def test_a_race_s_candidates_are_listed_without_their_kept_parts(client, store):

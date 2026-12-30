@@ -457,7 +457,11 @@ version kept in solids alone (an imported kit, and every node edit of one)
 keeps a file of each distinct solid and none of any part, so its `parts` is
 empty while `parts_held` counts them. `GET /versions/{id}` then also answers
 `kept_parts`: each part with its `index`, `name`, `path`, `color`, the `solid`
-it places and its `location`, twelve numbers in millimetres. Fetch a kept part
+it places and its `location`, twelve numbers in millimetres. One answer lists
+the first 256 of them (`schemas.MOST_KEPT_PARTS_LISTED`) and says how many
+there are in `kept_parts_total`; read the rest from
+`GET /versions/{id}/kept-parts?start=N`, which answers `total`, `start` and the
+`parts` from the `start`-th on, 256 at a time. Fetch a kept part
 by its solid, never by its index: `GET /versions/{id}/artifacts/solid_glb/{solid}`
 draws it, and `GET /versions/{id}/solids/{solid}/file/{step|stl|3mf}` saves it.
 

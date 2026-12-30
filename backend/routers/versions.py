@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from backend import artifact_io, node_edits
@@ -35,7 +35,7 @@ from backend.catalog_state import (
 from backend.deps import get_store
 from backend.node_jobs import JOB_ANSWER, answered_or_job, answers
 from backend.run_dir import in_thread, made_run
-from backend.schemas import VersionOut
+from backend.schemas import KeptPartsOut, VersionOut
 from backend.version_solid import keep_solid
 from cadless import scene_mesh
 from cadless.artifact_kinds import SOLID_KINDS
@@ -118,6 +118,26 @@ async def get_version(version_id: int, store: ScopedStore = Depends(get_store)):
         version,
         await store.list_artifacts(version_id),
         unverified=await is_unverified(store, version),
+    )
+
+
+@router.get("/versions/{version_id}/kept-parts", response_model=KeptPartsOut)
+async def list_kept_parts(
+    version_id: int,
+    start: int = Query(0, ge=0, le=1_000_000),
+    store: ScopedStore = Depends(get_store),
+):
+    """The parts of a version kept in solids from the ``start``-th on: as many
+    as one answer lists, and how many there are in all. A version's own answer
+    lists the first of them; this is where the rest are read."""
+    version = await store.get_version(version_id)
+    if not version:
+        raise HTTPException(status_code=404, detail="version not found")
+    return KeptPartsOut.of(
+        version,
+        await store.list_artifacts(version_id),
+        unverified=await is_unverified(store, version),
+        start=start,
     )
 
 

@@ -230,10 +230,21 @@ def _parts_of(v: ScriptVersion, artifacts: list[Artifact]) -> list[PartOut]:
     return [PartOut(index=i, name=unnamed(i)) for i in numbers]
 
 
+#: How many of a version's kept parts one answer lists. A kit has hundreds of
+#: parts, and a part's entry is a few hundred bytes, or a few thousand with
+#: names as long and paths as deep as a part list keeps: an answer that listed
+#: every part of the largest list a version keeps would be megabytes, made in
+#: one piece. The rest are read from the version's ``kept-parts`` route, as
+#: many again at a time.
+MOST_KEPT_PARTS_LISTED = 256
+
+
 def _kept_parts_of(
-    v: ScriptVersion, artifacts: list[Artifact], listed: list[PartOut]
-) -> list[PartOut] | None:
-    """The parts of a version kept in solids, where ``listed`` is not them already.
+    v: ScriptVersion, artifacts: list[Artifact], listed: list[PartOut], start: int = 0
+) -> tuple[list[PartOut], int] | None:
+    """The parts of a version kept in solids from the ``start``-th on, at most
+    :data:`MOST_KEPT_PARTS_LISTED` of them, and how many it has in all; where
+    ``listed`` is not them already.
 
     A version kept in solids keeps a file of each distinct solid and none of any
     part, so the list of its part files is empty, or short. Its parts are then
@@ -247,7 +258,26 @@ def _kept_parts_of(
     served = {a.part for a in artifacts if a.kind == "solid_glb"}
     if any(solid not in served for solid, _ in placed):
         return None
-    return [PartOut(**p) for p in v.parts or ()]
+    kept = v.parts or []
+    return [PartOut(**p) for p in kept[start : start + MOST_KEPT_PARTS_LISTED]], len(kept)
+
+
+class KeptPartsOut(BaseModel):
+    """Some of the parts of a version kept in solids: those from ``start`` on, and
+    how many the version has in all. Empty, of none, for a version that lists no
+    kept parts."""
+
+    total: int
+    start: int
+    parts: list[PartOut]
+
+    @classmethod
+    def of(
+        cls, v: ScriptVersion, artifacts: list[Artifact], *, unverified: bool, start: int
+    ) -> KeptPartsOut:
+        found = None if unverified else _kept_parts_of(v, artifacts, _parts_of(v, artifacts), start)
+        parts, total = found or ([], 0)
+        return cls(total=total, start=start, parts=parts)
 
 
 class VersionOut(BaseModel):
@@ -276,7 +306,10 @@ class VersionOut(BaseModel):
     # version that is not kept in solids, of an unverified one, and of every
     # version in a project's list, where a kit's hundreds of parts would be
     # sent once for each of its versions: one version's own route sends them.
+    # The first ``MOST_KEPT_PARTS_LISTED`` of them, with ``kept_parts_total``
+    # how many there are: the rest are read from the ``kept-parts`` route.
     kept_parts: list[PartOut] | None = None
+    kept_parts_total: int | None = None
     # How many parts the model is in, counted from its build's names and every
     # part kind's files. ``parts`` lists only the parts some file is kept for,
     # so it cannot count a part its build named that no file holds.
@@ -296,6 +329,7 @@ class VersionOut(BaseModel):
         sent = handler(self)
         if self.kept_parts is None:
             sent.pop("kept_parts", None)
+            sent.pop("kept_parts_total", None)
         return sent
 
     @classmethod
@@ -311,6 +345,7 @@ class VersionOut(BaseModel):
         sends a version can leave a preview's sizes in by forgetting to ask.
         ``in_a_list`` leaves out the parts of a version kept in solids."""
         parts = _parts_of(v, artifacts or [])
+        kept = None if unverified or in_a_list else _kept_parts_of(v, artifacts or [], parts)
         return cls(
             id=v.id,
             project_id=v.project_id,
@@ -327,9 +362,8 @@ class VersionOut(BaseModel):
             built_as_assembly=v.built_as_assembly,
             artifacts=[ArtifactOut.of(a) for a in (artifacts or [])],
             parts=parts,
-            kept_parts=(
-                None if unverified or in_a_list else _kept_parts_of(v, artifacts or [], parts)
-            ),
+            kept_parts=None if kept is None else kept[0],
+            kept_parts_total=None if kept is None else kept[1],
             parts_held=parts_held(v.parts, [a.kind for a in artifacts or []]),
             unverified=unverified,
             from_tree=v.from_tree,

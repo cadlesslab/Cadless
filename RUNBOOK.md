@@ -241,7 +241,8 @@ From backend 3.7.2:
 - A version kept in solids alone lists its parts in `kept_parts`, on
   `GET /versions/{id}` and on a change's answer; `parts` is as it was. A
   client that draws a kit's parts reads `kept_parts` and fetches each by its
-  `solid`.
+  `solid`. One answer lists 256 of them and counts them in `kept_parts_total`;
+  the rest are read from `GET /versions/{id}/kept-parts?start=N`.
 - A backend release carries a sixth file, `cadless-X.Y.Z-toolchain.json`:
   anything that pins a release by listing its assets expects it. Compare a
   host with it by `python -m cadless.catalog toolchain --expect <that file>`
