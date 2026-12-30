@@ -116,6 +116,10 @@ services:
       CADLESS_EXEC_TIMEOUT_SECS: ${CADLESS_EXEC_TIMEOUT_SECS:-30}
       CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS: ${CADLESS_ASSEMBLY_EXEC_TIMEOUT_SECS:-90}
       CADLESS_BAKE_EXEC_TIMEOUT_SECS: ${CADLESS_BAKE_EXEC_TIMEOUT_SECS:-300}
+      # The seconds one import may spend rebuilding a format-2 kit a leaf at a
+      # time, each leaf on the clock above; 0 builds every kit as its one
+      # script instead. Only the api reads it: the worker sees one leaf.
+      CADLESS_IMPORT_KIT_BUDGET_SECS: ${CADLESS_IMPORT_KIT_BUDGET_SECS:-21600}
       # One, as the worker runs one build at a time and there is one worker: a
       # build past it waits here for its turn instead of being turned away. Over
       # the worker's socket the api holds itself to one whatever this says.

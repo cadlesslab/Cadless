@@ -143,9 +143,27 @@ are not recalled, and the operator retires those.
 - **Trusted callers only.** The route takes no credentials, and an import holds
   the import gate, an admission place and the worker's build slot for as long
   as its rebuild runs (see the budget below). A format-2 kit holds an admission
-  place for up to six hours and the worker for one leaf at a time, and the gate
-  only once its leaves are built: two kits being rebuilt hold both admission
-  places, and every other import is answered 503 until one of them ends. Keep it reachable only by callers you trust.
+  place for up to its budget (`CADLESS_IMPORT_KIT_BUDGET_SECS`, 21,600 s by
+  default) and the worker for one leaf at a time, and the gate only once its
+  leaves are built. One kit is rebuilt at a time, whoever sent it: a second
+  kit, the same one sent again included, is answered 503 with `Retry-After`
+  where it is sent and given no job, so kits hold one of the two admission
+  places between them and the other is left to packages that are no kit. A
+  build sent while a leaf runs is not refused for it: it waits for that leaf
+  to end and goes before the kit's next leaf, so an import slows a build by
+  at most one leaf (the bake clock, 300 s by default, at the worst) and the
+  build's own clock starts once it has the worker. What one caller can still
+  do with kits: hold the one kit place continuously by sending kit after kit,
+  each for up to the budget, so nobody else's kit is taken meanwhile; add up
+  to one leaf's wait to every build for as long; and leave solids no one
+  holds in the store until its own limits collect them. It cannot refuse
+  anyone's builds, nor keep a package that is no kit out. To give kits less,
+  lower the budget; `CADLESS_IMPORT_KIT_BUDGET_SECS=0` rebuilds no kit a leaf
+  at a time, and a kit is then built as its one script within the 900 s
+  below, as before this release. The wait behind a leaf is held per API
+  process: with several API processes on one worker, a build from another
+  process still waits only its own clock. Keep the route reachable only by
+  callers you trust.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 512 KiB, or steps whose code comes to more than 2 MiB
   together, a file counted once for every step that names it; and a format-2
@@ -167,21 +185,37 @@ are not recalled, and the operator retires those.
   and keyed as the item's step but not run: each distinct solid of the kit is
   built in a process of its own on the worker, on the bake clock and within
   `CADLESS_WORKER_LEAF_MEMORY_BYTES`, and stored under its key before the next
-  starts. The whole kit has six hours (`leafwise.KIT_BUDGET_SECS`) and may keep
-  1 GiB of files. The pending job's `progress` says the leaves had, built and
+  starts. The whole kit has `CADLESS_IMPORT_KIT_BUDGET_SECS` (21,600 s, six
+  hours, by default; set on the API) and may keep 1 GiB of files. The pending job's `progress` says the leaves had, built and
   being built, and the seconds gone. A refusal names the leaf (its number and
   its item's id) and, where the kernel killed it, the memory it had reached
   beside what a leaf may take and what the worker has. It comes when that
   leaf's turn comes, which for a kit too heavy for the worker is part of the
-  way through the import (27 minutes in, for the smaller kit measured below
-  on 1,024 MiB), not at its start; whatever was built stays
-  stored, so after raising the worker's memory, or after a restart or a spent
-  budget, send the package again and only the missing leaves are built. A kit
-  of more than 64 parts keeps no whole STEP file and no measured motion. A kit
-  whose domain is authored in other units than millimetres is still rebuilt
-  whole, as its script, within the 900 s above. The
-  worker does one job at a time and gives its slot to whoever has waited
-  longest: another build waits behind one leaf.
+  way through the import (27 minutes in, 1,613 s at leaf 83 of 151, in the
+  one measurement made: the smaller kit below on 1,024 MiB), not at its
+  start. The leaves built are left stored, held by no one: they stay for as
+  long as the store keeps a solid no one holds, which is while it was used
+  within `CADLESS_SOLID_STORE_GRACE_SECS` (3,600 s) and, past that, while the
+  unheld solids together are under `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`
+  (1 GiB). So after raising the worker's memory, or after a restart or a
+  spent budget, send the package again soon and only the missing leaves are
+  built; sent later, some are built again. While an import runs its leaves are
+  kept in use, so the store collects none of them under it. A kit of more
+  than 64 parts keeps no whole STEP file and no measured motion, and the
+  answer's `rebuilt.note` says which limit left it without. A kit
+  whose domain is authored in other units than millimetres, and a kit that
+  places one part, is still rebuilt whole, as its script, within the 900 s
+  above. The worker does one job at a time and gives its slot to whoever has
+  waited longest: another build waits behind one leaf.
+- **Known limits of a kit's rebuild.** Leaves are built one at a time. A leaf
+  whose solid is past `CADLESS_WORKER_MEASURE_MAX_BYTES` (16 MiB) cannot be
+  stored or measured, and one of more than 16,384 faces cannot be placed in
+  the kit's whole mesh: either refuses the import (413) at that leaf's turn,
+  naming it. A part's own STEP from a kit rebuilt by leaf is a one-part
+  assembly, and its STL stands in the leaf's authored frame; the placements
+  carry the difference, so the viewer, the kept parts and the whole exports
+  agree. A repeat import of a kit whose leaves are all stored still spends
+  about 5 s a leaf writing its files.
 - **Refused (400):** a manifest that names no steps, so nothing in it could be
   rebuilt, and a package carrying code under `steps/` that no step of its
   manifest names, both refused before any code is read. A step that no longer
@@ -396,19 +430,25 @@ From the release that reads for requests beside jobs:
 - `CADLESS_BAKE_EXEC_TIMEOUT_SECS`, the clock an imported package's step is
   rebuilt on, now reaches both services of the bundled compose file from the
   environment or `.env`. It defaults to 300 as before.
+- `CADLESS_IMPORT_KIT_BUDGET_SECS`, new, on the API: the seconds one import
+  may spend rebuilding a kit a leaf at a time, 21,600 by default; `0` builds
+  every kit as its one script, as before this release. One kit is rebuilt at
+  a time, and a second is answered 503: see "Trusted callers only" under
+  [Importing packages](#importing-packages).
 - A replaced item is no longer loaded again when its replacement fails: see
   "Copies set aside" under [Importing packages](#importing-packages).
 - A format-2 kit is imported a leaf at a time (see "A kit is rebuilt a leaf
   at a time" under [Importing packages](#importing-packages)): the pending
   job carries `progress`, the answer carries `rebuilt`, a kit of more than 64
   parts has no `assembly.step` and no measured motion, and a kit's import may
-  run for six hours and keep 1 GiB of files where it had 900 s and 128 MiB.
+  run for six hours (`CADLESS_IMPORT_KIT_BUDGET_SECS`) and keep 1 GiB of
+  files where it had 900 s and 128 MiB.
   Nothing to set for a kit whose heaviest solid fits the worker.
 - **Size the worker's memory for the heaviest solid.** Measured with two real
   kits, of 151 solids and 204 parts and of 291 solids and 549 parts: both are
   imported on a worker of two processors and 4,096 MiB with
   `CADLESS_WORKER_LEAF_MEMORY_BYTES` raised to 3,400 MiB (1 GiB by default),
-  in 3,760 s and 6,750 s of the worker's processor time, 1,480 MiB and
+  in 3,136 s and 6,750 s of the worker's processor time, 1,480 MiB and
   3,432 MiB at their peaks. On the bundled worker's 1,024 MiB the
   smaller is refused at its 83rd leaf, with 82 stored; sent again once the
   worker has 4,096 MiB, the import builds the other 69. A worker of 2,048 MiB cannot import the
