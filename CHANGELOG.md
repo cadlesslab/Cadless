@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.7.2](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.1...backend-v3.7.2) (2026-12-30)
+
+
+### Fixes
+
+* an import rebuilds a kit a leaf at a time, a request's reading of code runs beside a job's, and a replaced item is never left unlisted ([#251](https://github.com/cadlesslab/Cadless/issues/251)) ([b968ce8](https://github.com/cadlesslab/Cadless/commit/b968ce89da889012e6406e27685d7a78264711c9))
+* answer long node edits as jobs, list the parts of a version kept in solids, and publish a release's toolchain ([#250](https://github.com/cadlesslab/Cadless/issues/250)) ([6c7333a](https://github.com/cadlesslab/Cadless/commit/6c7333a8fda5d537d30361f9c50603f38906093c))
+* make a burst of node edits on a build with one principal as it did, and stop no change that has begun to write ([#254](https://github.com/cadlesslab/Cadless/issues/254)) ([8d8154c](https://github.com/cadlesslab/Cadless/commit/8d8154c75d94d0828c0a53422568b3785fa5ef61))
+
 ## [3.7.1](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.0...backend-v3.7.1) (2026-12-29)
 
 
