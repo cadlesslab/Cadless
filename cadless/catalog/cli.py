@@ -48,7 +48,14 @@ from cadless.config import settings
 from cadless.identity import LOCAL
 from cadless.item_key import ItemKeyError
 from cadless.store import Store
-from cadless.toolchain_report import ReportUnreadable, differences, expected, report, written
+from cadless.toolchain_report import (
+    ReportUnreadable,
+    differences,
+    expected,
+    report,
+    shown,
+    written,
+)
 
 # Catalog content lives under settings.catalog_root (outside the repo, bind-mounted
 # into docker). This is the default for the CLI verbs.
@@ -224,11 +231,11 @@ def _run_toolchain(args: argparse.Namespace) -> int:
     try:
         release = expected(args.expect)
     except ReportUnreadable as failed:
-        print(f"error: {args.expect}: {failed}", file=sys.stderr)
+        print(f"error: {shown(args.expect)}: {shown(failed)}", file=sys.stderr)
         return 2
     found = differences(here, release)
     for difference in found:
-        print(f"differs: {difference}", file=sys.stderr)
+        print(f"differs: {shown(difference)}", file=sys.stderr)
     if found:
         print(
             "This installation keys leaves apart from the release: it will not find what an "

@@ -735,6 +735,13 @@ use the release's constraints file (`pip install -c
 cadless-X.Y.Z-constraints.txt`). A platform other than the images'
 (`linux-x86_64`) differs by design: its leaves are keyed apart from theirs.
 
+The report is read from wherever `--expect` points, so it is held to its form
+before any of it is printed: a version, the toolchain's text, three sha256
+digests and each run-and-bake file by a plain name and a sha256, and nothing
+else; what is printed of it has its control characters spelled out. An address
+is fetched over `https` alone, a redirect to anything else is refused, at most
+64 KiB is read, and the whole fetch is given 30 s.
+
 ## Measuring generation quality
 
 Whole-pipeline eval measures the generate → validate → execute → repair loop and

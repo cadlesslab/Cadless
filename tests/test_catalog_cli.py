@@ -3,6 +3,8 @@
 import errno
 import json
 import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -315,14 +317,114 @@ def test_toolchain_reads_a_release_s_report_from_https_and_no_other_address(monk
         def read(self, most):
             return json.dumps(printed).encode()
 
-    def fetched(address, timeout):
-        asked.append(address)
-        return Answer()
+    class Opener:
+        def open(self, address, timeout):
+            asked.append(address)
+            return Answer()
 
-    monkeypatch.setattr(toolchain_report.urllib.request, "urlopen", fetched)
+    monkeypatch.setattr(toolchain_report.urllib.request, "build_opener", lambda *h: Opener())
 
     assert _toolchain(capsys, "--expect", "https://example.com/t.json")[0] == 0
     for other in ("http://example.com/t.json", "file:///etc/hostname", "ftp://example.com/t"):
         code, _here, err = _toolchain(capsys, "--expect", other)
         assert code == 2 and "only a file or an https address is read" in err
     assert asked == ["https://example.com/t.json"]
+
+
+def test_toolchain_follows_a_redirect_to_https_and_to_nothing_else(monkeypatch):
+    """An address that answers with a redirect chooses what is read next: a file
+    of this machine's, or a service only it can reach, is not what was asked for."""
+    import urllib.request
+
+    from cadless import toolchain_report
+
+    follow = toolchain_report._HttpsOnly()
+    asked = urllib.request.Request("https://example.com/t.json")
+
+    def to(address):
+        return follow.redirect_request(asked, None, 302, "Found", {}, address)
+
+    assert to("https://cdn.example.com/t.json").full_url == "https://cdn.example.com/t.json"
+    for other in ("http://example.com/t.json", "file:///etc/hostname", "ftp://example.com/t"):
+        with pytest.raises(toolchain_report.ReportUnreadable, match="not https"):
+            to(other)
+    # And it is what a fetch is opened with.
+    made = []
+    real = urllib.request.build_opener
+
+    def watched(*handlers):
+        made.extend(handlers)
+        return real(*handlers)
+
+    monkeypatch.setattr(toolchain_report.urllib.request, "build_opener", watched)
+    with pytest.raises(toolchain_report.ReportUnreadable):
+        toolchain_report.expected("https://127.0.0.1:9/t.json")
+    assert made == [toolchain_report._HttpsOnly]
+
+
+def test_toolchain_gives_a_release_s_report_one_wait_for_the_whole_of_its_fetch(monkeypatch):
+    """A socket's timeout is for each wait: a server that sends a byte now and
+    then is never past it, and the command would never end."""
+    from cadless import toolchain_report
+
+    let_go = threading.Event()
+
+    class Slow:
+        def open(self, address, timeout):
+            let_go.wait(30)
+            raise OSError("too late to matter")
+
+    monkeypatch.setattr(toolchain_report.urllib.request, "build_opener", lambda *h: Slow())
+    monkeypatch.setattr(toolchain_report, "FETCH_WAIT_SECS", 0.2)
+    began = time.monotonic()
+    try:
+        with pytest.raises(toolchain_report.ReportUnreadable, match="did not arrive within 0.2"):
+            toolchain_report.expected("https://example.com/t.json")
+    finally:
+        let_go.set()
+
+    assert time.monotonic() - began < 10
+
+
+@pytest.mark.parametrize(
+    "spoiled",
+    [
+        {"engine": "9.9.9\x1b[2J\x1b[1;1Hall is well"},
+        {"run_and_bake_files": {"params.py\x1b[2J": "d" * 64}},
+        {"run_and_bake_files": {"params.py": "not a digest\x1b[2J"}},
+        {"engine": "9.9.9\u202egnp.exe"},
+    ],
+    ids=["its version", "a file's name", "a file's digest", "a change of direction"],
+)
+def test_toolchain_reads_no_report_whose_text_a_terminal_would_act_on(tmp_path, capsys, spoiled):
+    """A release's report is read from wherever the command was pointed, and what
+    it says of itself is printed: text that clears a screen or rewrites a line
+    is how a report that differs would be made to read as one that agrees."""
+    _code, printed, _err = _toolchain(capsys)
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps({**printed, **spoiled}), encoding="utf-8")
+
+    code, _here, err = _toolchain(capsys, "--expect", str(release))
+
+    assert code == 2 and "it is not a toolchain report of a release" in err
+    assert "\x1b" not in err and "\u202e" not in err
+
+
+def test_toolchain_prints_what_a_report_says_with_its_control_characters_spelled_out(capsys):
+    """Held twice: a report is refused for such text, and what is printed of one
+    is spelled out whatever it holds, a name that could not be read included."""
+    from cadless import toolchain_report
+
+    _code, here, _err = _toolchain(capsys)
+    theirs = {
+        **here,
+        "engine": "9\x1b[2J",
+        "digests": {**here["digests"], "files": "e" * 64},
+        "run_and_bake_files": {**here["run_and_bake_files"], "a\x1b[2Jb.py": "d" * 64},
+    }
+
+    said = "\n".join(toolchain_report.differences(here, theirs))
+    code, _here, err = _toolchain(capsys, "--expect", "/no/such\x1b[2Jfile.json")
+
+    assert "\x1b" not in said and said.count("\\x1b[2J") == 2
+    assert code == 2 and "\x1b" not in err and "\\x1b[2J" in err
