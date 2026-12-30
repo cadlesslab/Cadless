@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 
@@ -537,6 +538,52 @@ def test_a_script_not_written_by_its_deadline_is_answered_as_busy(monkeypatch):
         confined.flatten(items, documents[0]["key"])
 
 
+def test_a_reading_killed_at_its_deadline_having_had_its_clock_s_processor_time_is_refused(
+    monkeypatch,
+):
+    """Killed at the wall, a reading is answered as busy where it was given too
+    little of a processor. One that had all its clock asks for and is still
+    running is code that takes too long: answered as busy too, it was sent
+    again and read as long again, for ever, where its clock would have refused
+    it at its next look."""
+    monkeypatch.setattr(confined, "WALL_TO_CPU", 0.0)
+    monkeypatch.setattr(confined, "_STARTING_SECONDS", 0)
+    monkeypatch.setattr(confined, "MOST_READ_WALL_SECONDS", 0.05)
+    documents = kit_documents(10, group=4)
+    items = {document["key"]: item_from_document(document) for document in documents}
+    clock = flatten_module.MOST_LOAD_SECONDS
+
+    monkeypatch.setattr(confined, "_processor_seconds", lambda child: clock)
+    with pytest.raises(FlattenRefused, match=f"took more than {clock:g} seconds"):
+        confined.flatten(items, documents[0]["key"], seconds=clock)
+    with pytest.raises(CatalogImportTooLarge, match="takes longer to read than an import"):
+        confined.opened(read_cls(_kit(RECIPE)))
+
+    monkeypatch.setattr(confined, "_processor_seconds", lambda child: clock - 0.5)
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
+        confined.flatten(items, documents[0]["key"], seconds=clock)
+    monkeypatch.setattr(
+        confined, "_processor_seconds", lambda child: flatten_module.MOST_OPENING_SECONDS - 0.5
+    )
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
+        confined.opened(read_cls(_kit(RECIPE)))
+
+
+def test_the_processor_time_of_a_running_child_is_read_from_the_system():
+    child = subprocess.Popen(  # noqa: S603 - this interpreter, spinning
+        [sys.executable, "-c", "while True: pass"]
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while (confined._processor_seconds(child) or 0.0) < 0.2:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        child.kill()
+        child.wait()
+    assert confined._processor_seconds(child) is None
+
+
 def test_a_reading_that_answers_nothing_readable_is_this_machines_failure_not_the_packages(
     monkeypatch,
 ):
@@ -778,7 +825,7 @@ def test_no_job_s_reading_is_given_longer_by_the_wall_than_a_job_waits_for_its_t
         ("open", "job"): 1800.0,
         ("gate", "job"): 1800.0,
         # A request's: three times its clock and the start, for a script and a gate.
-        ("flatten", "request"): 210.0,
+        ("flatten", "request"): 3 * flatten_module.MOST_FLATTEN_SECONDS + 30,
         ("script", "request"): 120.0,
     }
     assert all(
@@ -1167,6 +1214,31 @@ def test_readings_asked_for_with_no_owner_are_served_as_they_came_among_owners(m
         thread.join(30)
 
     assert order == done == ["first", "second", "third"]
+
+
+def test_readings_of_no_owner_are_one_owner_s_turn_among_owners(monkeypatch):
+    """Each counted as an owner never served, the readings that name no owner
+    went ahead of every owner that had been: an owner's reading waited its ten
+    seconds out while forty of them were read."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    threads = [_asked_by("a", "a1", done)]
+    _reading(order, 1)
+    threads.append(_asked_by(None, "n1", done))
+    _waiting(confined.REQUEST, 1)
+    gates[0].set()
+    _reading(order, 2)
+    for number, (owner, name) in enumerate([(None, "n2"), (None, "n3"), ("a", "a2")], start=1):
+        threads.append(_asked_by(owner, name, done))
+        _waiting(confined.REQUEST, number)
+
+    for index in range(1, 5):
+        _reading(order, index + 1)
+        gates[index].set()
+    for thread in threads:
+        thread.join(30)
+
+    assert order == done == ["a1", "n1", "a2", "n2", "n3"]
 
 
 def test_the_owner_of_a_reading_is_not_sent_to_the_child(monkeypatch):

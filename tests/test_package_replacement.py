@@ -165,7 +165,7 @@ def test_a_replacement_whose_load_has_no_turn_at_reading_leaves_what_it_replaced
     """
     reads: list[str] = []
 
-    def no_turn(house_dir, manifest, code, size, wait=None):
+    def no_turn(house_dir, manifest, code, size, *told):
         reads.append(manifest.id)
         raise ReadingBusy("this machine is busy reading other code")
 
@@ -251,6 +251,168 @@ def test_a_start_settles_what_a_replacement_cut_short_left_set_aside(tmp_path):
     assert after == {loaded["kit"]: "kit", replacement: "other"}
 
 
+def test_a_process_killed_as_a_stopped_replacement_is_undone_leaves_the_item_its_details(
+    tmp_path, monkeypatch
+):
+    """Taking the replacement's row back out cleared the item's ledger entry
+    with it, to be written again once the old copy had its id back: killed
+    between the two, the old project was listed with no catalog details until
+    someone reloaded it by hand. Only the new row is taken back, so the entry
+    never leaves."""
+
+    class Killed(BaseException):
+        pass
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        before = (await store.catalog_item_ids(), _entry(store, "kit"))
+
+        async def stops(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        def killed(*args, **kwargs):
+            raise Killed
+
+        monkeypatch.setattr(Store, "add_version", stops)
+        monkeypatch.setattr(Ledger, "put_back", killed)
+        with pytest.raises(Killed):
+            await place(_package("kit", code=OTHER), overwrite=True)
+        return before, (await store.catalog_item_ids(), _entry(store, "kit"))
+
+    before, after = _run(tmp_path, steps)
+
+    assert before[1] is not None
+    assert after == before
+
+
+def test_a_start_of_the_app_settles_a_copy_left_set_aside(tmp_path):
+    """Through the app's own start, which is where a killed replacement is met:
+    the settle run by hand in a test says nothing of whether a start runs it."""
+    from fastapi.testclient import TestClient
+
+    from backend.app import create_app
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        (project,) = await store.catalog_item_ids()
+        await store.set_catalog_item_id(project, loader._SET_ASIDE + "kit")
+        return project
+
+    project = _run(tmp_path, steps)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    with TestClient(create_app(store=store)) as client:
+        listed = client.get("/catalog").json()
+        after = asyncio.run(store.catalog_item_ids())
+
+    assert after == {project: "kit"}
+    assert [item["house_id"] for item in listed["items"]] == ["kit"]
+
+
+def test_a_copy_set_aside_is_listed_and_found_nowhere_while_its_replacement_loads(tmp_path):
+    """The old project is kept for what links to it, not shown: the catalog
+    listed it beside the item being loaded, under an id no one can read, a
+    search found it by the id it gave up, and a copy made of it named that."""
+    from fastapi.testclient import TestClient
+
+    from backend.app import create_app
+    from cadless import find_item
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        (old,) = await store.catalog_item_ids()
+        clone = await store.clone_project(old, owner=LOCAL.key)
+        return old, clone.id
+
+    old, clone = _run(tmp_path, steps)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+
+    with TestClient(create_app(store=store)) as client:
+        asyncio.run(store.set_catalog_item_id(old, loader._SET_ASIDE + "kit"))
+        listed = client.get("/catalog").json()
+        copy = client.get(f"/projects/{clone}").json()
+
+    assert listed["items"] == []
+    assert copy["derived_from_catalog_id"] == "kit"
+    source = find_item.ItemSource(
+        project_id=old, project_name="p", catalog_item_id=loader._SET_ASIDE + "kit", version_id=1
+    )
+    assert not find_item.names(source, "kit") and not find_item.names(source, "replaced")
+
+
+def test_a_start_removes_a_copy_set_aside_whose_item_has_no_entry_to_be_compared_by(tmp_path):
+    """Nothing answers to the id and its ledger entry is gone too: given its id
+    back, the copy would be a row that says "loaded" with no hash beside it,
+    which every later load skips for good. It is removed, and the item on
+    disk is loaded afresh by the start."""
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        (project,) = await store.catalog_item_ids()
+        ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+        await store.set_catalog_item_id(project, loader._SET_ASIDE + "kit")
+        ledger.remove("kit")
+
+        await loader.settle_set_aside(store, ledger)
+
+        return await store.catalog_item_ids()
+
+    assert _run(tmp_path, steps) == {}
+
+
+def test_a_copy_set_aside_takes_the_place_of_one_an_earlier_stop_left_under_its_mark(tmp_path):
+    """A process stopped while it replaced the item, and no start has settled it
+    since: the copy it left aside holds the mark this replacement's must take,
+    and one project a catalog id. It is older than the copy being set aside
+    now and answers to nothing, so it goes."""
+
+    async def steps(store, place):
+        await place(_package("kit"))
+        (stale,) = await store.catalog_item_ids()
+        await store.set_catalog_item_id(stale, loader._SET_ASIDE + "kit")
+        current = await system_view(store).create_project("kit", catalog_item_id="kit")
+        ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+
+        aside = await loader._set_aside(system_view(store), ledger, "kit", current.id)
+
+        return stale, current.id, aside, await store.catalog_item_ids()
+
+    stale, current, aside, after = _run(tmp_path, steps)
+
+    assert after == {current: loader._SET_ASIDE + "kit"}
+    assert aside.project_id == current and aside.entry is not None
+
+
+@pytest.mark.parametrize(
+    "item_id",
+    ["kit \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "\U0001f468\u200d\U0001f527 kit"],
+    ids=ascii,
+)
+def test_an_import_takes_an_id_with_a_joiner_inside_a_word(tmp_path, item_id):
+    """Persian is written with U+200C inside its words and an emoji of several
+    with U+200D between them: refused with every format character, an item
+    could not be named in either."""
+
+    async def steps(store, place):
+        await place(_package(item_id))
+        return await store.catalog_item_ids()
+
+    assert list(_run(tmp_path, steps).values()) == [item_id]
+
+
+def test_what_an_id_may_not_hold_is_a_list_written_here_not_the_interpreter_s_tables():
+    """Policy lock: what is refused in an id is decided by the ranges named in
+    ``importer``, so the same id is taken or refused by every interpreter. Read
+    from the interpreter's own table of characters, an id one host stored was
+    refused by the next, built on a later table."""
+    from cadless.catalog import importer
+
+    refused = [char for char in map(chr, range(0x110000)) if importer.unseen_in_id(f"a{char}a")]
+
+    assert len(refused) == 139_847
+    assert "unicodedata" not in importer.unseen_in_id.__code__.co_names
+
+
 #: An id a release before this one took: every import has held an id to 128
 #: characters, and none held it to what those characters are.
 TAKEN_BEFORE = "\x1freplaced\x1fkit"
@@ -284,8 +446,24 @@ def test_no_id_an_import_ever_took_reads_as_a_copy_set_aside(tmp_path):
 
 @pytest.mark.parametrize(
     "item_id",
-    [TAKEN_BEFORE, "kit\n", " kit", "kit\u00a0two", "kit\u200b", "k\tit", "kit\u2028"],
-    ids=repr,
+    [
+        TAKEN_BEFORE,
+        "kit\n",
+        " kit",
+        "kit\u00a0two",
+        "kit\u200b",
+        "k\tit",
+        "kit\u2028",
+        "kit\u202e",
+        "kit\ufeff",
+        "kit\U000e0041",
+        "kit\ue000",
+        # A joiner where no word has one: beside a plain letter, at an end, doubled.
+        "ki\u200dt",
+        "\u0645\u06cc\u200c",
+        "\u0645\u200c\u200c\u06cc",
+    ],
+    ids=ascii,
 )
 def test_an_import_refuses_an_id_holding_what_cannot_be_seen(tmp_path, item_id):
     """An id is shown, compared and written into a path's name: one that holds a

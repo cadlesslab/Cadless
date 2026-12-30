@@ -31,6 +31,7 @@ from cadless.catalog.importer import (
     import_package,
 )
 from cadless.catalog.item import item_from_document
+from cadless.catalog.ledger import Ledger
 from cadless.catalog.pack import pack_closure, read_cls
 from cadless.config import settings
 from cadless.node_tree import to_closure
@@ -350,53 +351,97 @@ def _readings(monkeypatch) -> list[dict]:
     return sent
 
 
-def test_a_kit_s_load_checks_its_script_on_twice_the_opening_s_clock(monkeypatch, tmp_path):
-    """A kit an import took just inside its clock must not lose its tree to the same
-    clock at the load that follows: the load's check has twice as long. The
-    import's answer says the item loaded is the closure's root."""
+def test_an_import_s_load_reads_no_code_again_and_so_cannot_lose_its_rebuild_to_a_busy_lane(
+    monkeypatch, tmp_path
+):
+    """The opening wrote the item's script from its closure moments before, in
+    this import: the load takes the item to be that closure's root on that,
+    and flattens nothing to check it. It flattened the closure again with the
+    import gate held, and where the job lane was busy for the two minutes it
+    waited there, an import whose rebuild had finished was taken back whole."""
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
     sent = _readings(monkeypatch)
+    real = packages._write_in
+    held = []
+
+    async def with_the_job_lane_busy(*args, **kwargs):
+        confined._ONE_AT_A_TIME.take(confined.JOB, 5.0)
+        held.append(True)
+        try:
+            return await real(*args, **kwargs)
+        finally:
+            confined._ONE_AT_A_TIME.give(confined.JOB)
+
+    monkeypatch.setattr(packages, "_write_in", with_the_job_lane_busy)
+    monkeypatch.setattr(packages, "MOST_WAIT_AT_THE_GATE", 0.05)
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
 
     with TestClient(create_app(store=store)) as client:
         answer = send(client, pack_closure(documents, root, meta=META))
         found = client.get("/catalog/items", params={"limit": 50})
 
+    assert held == [True]
     assert answer.status_code == 200, answer.text
     assert answer.json()["opened_tree"] is True
     assert [item["key"] for item in found.json()["items"]] == [root]
-    assert [request["task"] for request in sent] == ["open", "flatten"]
-    assert sent[1]["seconds"] == 2 * flatten_module.MOST_OPENING_SECONDS
+    assert [request["task"] for request in sent] == ["open"]
 
 
-def test_a_kit_s_load_waits_a_short_while_for_its_reading_since_it_holds_the_import_gate(
+def test_a_load_that_holds_something_waits_as_it_is_told_and_is_killed_at_its_own_clock(
     monkeypatch, tmp_path
 ):
-    """The opening waits for its turn with nothing held, as long as a reading
-    ahead may take. The load's reading is asked for with the import gate held,
-    where every other import and every removal waits behind it: it waits two
-    minutes and is then answered as busy, the gate let go."""
-    from backend.routers import packages
-
+    """A load that has no opening to go on reads the closure again: a start's,
+    or an import of an item whose closure was stored before. Told a wait, it
+    holds something others wait behind, so it waits that long for its turn and
+    is killed three times its clock on, not the half hour a job's reading has."""
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
-    waits = {}
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    with TestClient(create_app(store=store)) as client:
+        assert send(client, pack_closure(documents, root, meta=META)).status_code == 200
+    confined.reopen()
+    asked = {}
     real = confined._run
 
     def watched(request, wall, wait):
-        waits[request["task"]] = wait
+        if request["task"] == "flatten":
+            asked[wait] = (request["seconds"], wall)
         return real(request, wall, wait)
 
     monkeypatch.setattr(confined, "_run", watched)
-    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
+    (item_dir,) = [path.parent for path in importer.imported_catalog_root().rglob("manifest.json")]
+    ledger = Ledger(tmp_path / "ledger.json")
 
-    with TestClient(create_app(store=store)) as client:
-        answer = send(client, pack_closure(documents, root, meta=META))
+    async def loaded_again(**told):
+        other = Store(
+            db_path=tmp_path / f"{len(asked)}.sqlite", artifacts_dir=tmp_path / f"arts-{len(asked)}"
+        )
+        await other.init()
+        return await loader.load_house(other, ledger, item_dir, **told)
 
-    assert answer.status_code == 200, answer.text
-    assert waits["open"] == confined.MOST_WAIT_IN_A_JOB
-    assert waits["flatten"] == packages.MOST_WAIT_AT_THE_GATE == 120.0
+    asyncio.run(loaded_again(wait=7.0))
+    asyncio.run(loaded_again())
+
+    # Twice the opening's: a kit an import took just inside its clock must not
+    # lose its tree to the same clock at a load.
+    clock = flatten_module.MOST_LOAD_SECONDS
+    assert clock == 2 * flatten_module.MOST_OPENING_SECONDS
+    assert asked == {
+        7.0: (clock, 3 * clock + 30),
+        confined.MOST_WAIT_IN_A_JOB: (clock, confined.MOST_READ_WALL_SECONDS),
+    }
+
+
+def _with_no_opening_to_go_on(monkeypatch) -> None:
+    """Have an import's load read the item's closure, as it does for an item
+    whose closure an earlier import stored: one this import did not open."""
+    real = packages._write_in
+
+    async def unopened(*args, opened=None, **kwargs):
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(packages, "_write_in", unopened)
 
 
 def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_opened(
@@ -406,6 +451,7 @@ def test_an_import_whose_load_cannot_read_the_closure_says_the_tree_was_not_open
     import still lands, and its answer says which of the two it loaded as."""
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
+    _with_no_opening_to_go_on(monkeypatch)
 
     def refused(items, key, *, seconds, wait=None):
         raise FlattenRefused(f"it took more than {seconds:g} seconds to read its recipes")
@@ -429,6 +475,7 @@ def test_an_import_whose_load_had_no_turn_at_reading_is_taken_back_not_kept_untr
     than kept for good as its one step alone."""
     documents, root = _small_kit()
     rebuild_without_a_worker(monkeypatch)
+    _with_no_opening_to_go_on(monkeypatch)
     real = loader.flatten
     busy = [True]
 

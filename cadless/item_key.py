@@ -420,9 +420,12 @@ class Recipe:
                 # parses again.
                 if isinstance(error.__cause__, RecursionError):
                     raise
-                self._canonical = error
+                # Kept without where it was raised: the frames it was raised
+                # through hold the whole tree, for as long as the recipe lives.
+                self._canonical = error.with_traceback(None)
         if isinstance(self._canonical, ItemKeyError):
-            raise self._canonical
+            # Each raising would add its frames to the one before.
+            raise self._canonical.with_traceback(None)
         return self._canonical
 
 

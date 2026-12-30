@@ -24,7 +24,6 @@ import stat
 import tempfile
 import threading
 import time
-import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -141,21 +140,63 @@ DRAWN_MOST_BYTES = binary_stl.length_of(DRAWN_MOST_TRIANGLES)
 MAX_ITEM_ID_LENGTH = 128
 
 
+#: The characters an item's id may not hold, by code point, both ends in. Named
+#: here rather than read from the interpreter's table of characters, which
+#: grows with each Unicode release: the same id is taken or refused whichever
+#: interpreter reads it. A character no release has assigned yet is not here.
+_UNSEEN_IN_AN_ID = (
+    (0x0000, 0x001F),  # the controls
+    (0x007F, 0x00A0),  # delete, the second controls and the no-break space
+    (0x00AD, 0x00AD),  # the soft hyphen
+    (0x061C, 0x061C),  # the Arabic letter mark
+    (0x1680, 0x1680),  # the Ogham space
+    (0x180E, 0x180E),  # the Mongolian vowel separator
+    (0x2000, 0x200B),  # the spaces of a width, and of none
+    (0x200E, 0x200F),  # the direction marks
+    (0x2028, 0x202F),  # the line and paragraph separators, the direction overrides
+    (0x205F, 0x206F),  # the mathematical space, the invisible operators, the isolates
+    (0x3000, 0x3000),  # the ideographic space
+    (0xD800, 0xF8FF),  # the surrogates and the private use area
+    (0xFDD0, 0xFDEF),  # not characters
+    (0xFEFF, 0xFEFF),  # the byte order mark
+    (0xFFF0, 0xFFFB),  # the interlinear annotation marks and what stands before them
+    (0xFFFE, 0xFFFF),  # not characters
+    (0x1BCA0, 0x1BCA3),  # the shorthand format controls
+    (0x1D173, 0x1D17A),  # the musical format controls
+    (0xE0000, 0xE007F),  # the tags
+    (0xF0000, 0x10FFFF),  # the private use planes
+)
+#: U+200C and U+200D, which join or part the letters either side and show as
+#: nothing themselves: Persian is written with the first inside its words, and
+#: one emoji of several with the second between them.
+_JOINERS = "\u200c\u200d"
+
+
 def unseen_in_id(item_id: str) -> str | None:
     """What ``item_id`` holds that cannot be seen where it is shown, or ``None``.
 
-    A control, format, private or unassigned character anywhere, a line or
-    paragraph separator, any space but a plain one, and a plain one at either
-    end. An id is shown in a list, compared by eye and written into a path's
-    name, and two ids that differ only by these read as one. A plain space
-    inside an id is left: ids written before this was asked may hold one.
+    A plain space at either end; any character in :data:`_UNSEEN_IN_AN_ID`,
+    which are the controls, the spaces other than the plain one, the line and
+    paragraph separators, the marks and overrides of direction, the invisible
+    operators, the tags, the surrogates, private use and what is no character;
+    the last two code points of every plane, which are no characters either;
+    and a joiner (U+200C, U+200D) anywhere but between two characters that are
+    neither ASCII nor joiners. An id is shown in a list, compared by eye and
+    written into a path's name, and two ids that differ only by these read as
+    one. A joiner inside a word of a script that is written with one is left,
+    and so is a plain space inside an id: ids written before this was asked
+    may hold one.
     """
     if item_id != item_id.strip(" "):
         return "a space at its start or its end"
-    for char in item_id:
-        category = unicodedata.category(char)
-        if category[0] == "C" or (category[0] == "Z" and char != " "):
-            return f"the character U+{ord(char):04X}"
+    for at, char in enumerate(item_id):
+        point = ord(char)
+        if point & 0xFFFE == 0xFFFE or any(low <= point <= high for low, high in _UNSEEN_IN_AN_ID):
+            return f"the character U+{point:04X}"
+        if char in _JOINERS:
+            beside = item_id[max(at - 1, 0) : at] + item_id[at + 1 : at + 2]
+            if len(beside) < 2 or any(other.isascii() or other in _JOINERS for other in beside):
+                return f"the character U+{point:04X} where it joins no letters of a word"
     return None
 
 

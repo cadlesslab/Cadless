@@ -337,18 +337,34 @@ From the release that reads for requests beside jobs:
 - A job's reading is killed 1,800 s after it starts, where it was 720 s, and
   an import's job waits as long for its turn: a host of a fraction of a
   processor now finishes a kit it used to be refused. A reading killed there
-  is answered as busy (`503`, `Retry-After`), not refused as code that takes
-  too long: it was this host's load. The load that follows an import's write
-  waits 120 s for its reading, not 1,800 s, since it holds the import gate.
+  having used less processor time than its own clock asks for is answered as
+  busy (`503`, `Retry-After`): it was this host's load. One that had used its
+  clock's worth is refused as code that takes too long, so a kit a host
+  cannot read is not answered as busy for ever. The load that follows an
+  import's write reads nothing again for a kit that import opened; where it
+  must read a closure stored before, it waits 120 s for its reading, not
+  1,800 s, since it holds the import gate.
 - A member's recipe sent in a request is gated on 30 s of processor time and
   120 s by the wall, where it had 240 s and 720 s: it is one recipe of at
   most 512 KiB, gated in 6 s at its slowest shape. A node edit's script keeps
   its own, from the clock a script is written on.
-- An import refuses an item id that holds a control or format character, a
-  line separator, any space but a plain one, or a plain space at either end,
-  with a sentence naming the character. Items already in a store under such
-  an id stay loaded and are loaded again at a start; they cannot be sent
-  again or replaced under that id.
+- No leaf key moves: the library that keys a recipe parses it once where it
+  parsed it several times, and its `DEFINITIONS_VERSION` stays 4. Every
+  solid a store holds is found under the key it had, and nothing is built
+  again for the upgrade.
+- An import refuses an item id that holds a control character, a space other
+  than a plain one, a line or paragraph separator, a mark or override of
+  writing direction, an invisible operator, a tag, a private use character,
+  or a plain space at either end, with a sentence naming the character. The
+  joiners U+200C and U+200D are taken between two characters that are not
+  ASCII, as Persian words and emoji of several parts have them, and refused
+  anywhere else. The list is the engine's own
+  (`cadless/catalog/importer.py`) and does not change with the interpreter.
+  Items already in a store under such an id stay loaded and are loaded again
+  at a start; they cannot be sent again or replaced under that id.
+- While a replacement loads, the copy it replaces is in no catalog listing
+  and no search by id finds it; a project copied from it still names the
+  item.
 - A kit filed under a catalog domain that an extension registered
   (`register_domain`, in the API process) is read. Since the release that
   reads code in a confined process, such a kit was refused with

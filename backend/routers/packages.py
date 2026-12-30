@@ -155,10 +155,11 @@ IMPORT_JOB_KEEP_SECS = 30 * 60.0
 IMPORT_TURN_SECS = MAX_CONCURRENT_IMPORTS * IMPORT_BUDGET_SECS
 
 # How long the load of an imported item waits for its turn at reading the
-# item's closure. It waits with `import_gate` held, so every other import and
-# every removal from the catalog waits with it: short, and then answered as
-# busy with everything it placed taken back, where the opening, which holds
-# nothing, waits as long as a reading ahead of it may take.
+# item's closure, where it has to read it. It waits with `import_gate` held, so
+# every other import and every removal from the catalog waits with it: short,
+# and then answered as busy with everything it placed taken back. A kit this
+# import opened is not read again, so only an item whose closure was stored
+# by an earlier import is: a package's rebuild is never taken back for it.
 MOST_WAIT_AT_THE_GATE = 120.0
 
 # How long a package waits for its turn before being turned away. A wait here
@@ -527,6 +528,7 @@ async def _place_closure(
                     expected_digest,
                     motion=opening.motion,
                     verify=verify,
+                    opened=opening.root,
                 )
             except BaseException:
                 await _let_go(store, added)
@@ -784,8 +786,13 @@ async def _write_in(
     *,
     motion: bytes | None = None,
     verify: Verifier,
+    opened: str | None = None,
 ) -> dict[str, Any]:
     """Write the package into the catalog and load it. The caller holds the gate.
+
+    ``opened`` is the root of the closure the caller opened ``package`` from,
+    where it did: the load then takes the item to be that root without reading
+    the closure again (:func:`~cadless.catalog.loader.load_house`).
 
     ``verify`` gates the package's code wherever a check asks for it.
 
@@ -842,6 +849,7 @@ async def _write_in(
             imported.item_dir,
             reload=bool(placed.replaced),
             wait=MOST_WAIT_AT_THE_GATE,
+            opened=opened,
         )
     except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to

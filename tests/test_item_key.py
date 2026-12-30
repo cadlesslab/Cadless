@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import enum
+import gc
 import hashlib
 import itertools
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import time
 import warnings
+import weakref
 from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
@@ -1944,6 +1946,29 @@ def test_a_recipe_is_read_by_read_recipe_and_made_no_other_way():
         item_key_module.Recipe(source)
 
     assert canonical_recipe(read_recipe(source)) == canonical_recipe(source)
+
+
+def test_a_refusal_kept_on_a_recipe_does_not_keep_the_tree_it_was_raised_over(monkeypatch):
+    """The refusal is kept so the recipe is not written back again to be
+    refused again. Kept as raised, it held the frames it came through, and
+    they the whole tree the recipe had just let go: 159 MiB for a script of
+    1.25 MiB, for as long as the recipe was held."""
+    trees = []
+
+    def refused(tree):
+        trees.append(weakref.ref(tree))
+        raise item_key_module.ItemKeyError("does not read back as the same program")
+
+    monkeypatch.setattr(item_key_module, "_canonical_of", refused)
+    recipe = read_recipe("result = 1\n")
+
+    for _ in range(2):
+        with pytest.raises(item_key_module.ItemKeyError, match="does not read back") as raised:
+            canonical_recipe(recipe)
+        del raised
+    gc.collect()
+
+    assert len(trees) == 1 and trees[0]() is None
 
 
 def test_a_recipe_refused_once_as_too_deep_is_read_again_the_next_time(monkeypatch):

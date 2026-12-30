@@ -30,6 +30,7 @@ import contextlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import pickle
 import signal
@@ -44,7 +45,7 @@ from typing import Any
 
 from cadless.api_subset import ALLOWED_IMPORT_MODULES
 from cadless.catalog.domains import all_domains
-from cadless.catalog.flatten import MOST_FLATTEN_SECONDS, FlattenRefused
+from cadless.catalog.flatten import MOST_FLATTEN_SECONDS, MOST_OPENING_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
     CatalogImportError,
     CatalogImportTooLarge,
@@ -186,7 +187,8 @@ class _Turns:
         one owner's readings are one place in the lane to another's however
         many it asks for; and an owner with a reading running or waiting is
         refused another while a different owner waits. Readings of no owner
-        are served in the order they came.
+        are one owner's in that order, served among themselves as they came,
+        and none of them is refused for another's being there.
 
         Raises :class:`ReadingBusy` where the turn did not come, the owner has
         a reading in the lane that another waits behind, or this process began
@@ -220,13 +222,14 @@ class _Turns:
                 self._held[kind] = True
                 self._holder[kind] = owner
                 self._turn += 1
-                if owner is not None:
-                    self._served[kind][owner] = self._turn
+                self._served[kind][owner] = self._turn
             finally:
                 waiting.remove(mine)
                 # Kept only for owners it still orders: whoever waits, and
                 # whoever holds the turn they wait for.
-                kept = {other for _, other in waiting} | {self._holder[kind]}
+                kept = {other for _, other in waiting}
+                if self._held[kind]:
+                    kept.add(self._holder[kind])
                 served = self._served[kind]
                 for gone in [other for other in served if other not in kept]:
                     del served[gone]
@@ -238,12 +241,13 @@ class _Turns:
 
     def _next(self, kind: str) -> tuple[object, object]:
         # Whose turn is next: of the owners waiting, the one served longest
-        # ago, by its first reading waiting. A reading of no owner counts as an
-        # owner never served, so readings of none are served as they came.
+        # ago, by its first reading waiting. The readings of no owner are one
+        # owner's among them, served as they came: counted as never served
+        # each, they went ahead of every owner that had been.
         served = self._served[kind]
         return min(
             enumerate(self._waiting[kind]),
-            key=lambda at: (-1 if at[1][1] is None else served.get(at[1][1], -1), at[0]),
+            key=lambda at: (served.get(at[1][1], -1), at[0]),
         )[1]
 
     def give(self, kind: str) -> None:
@@ -323,12 +327,15 @@ def opened(package: ClsPackage) -> ClosureOpening:
     reading done in a confined process.
 
     Raises what that raises, and :class:`CatalogImportTooLarge` where the
-    reading needed more memory or time than :data:`MOST_READ_MEMORY_BYTES`,
-    :data:`MOST_READ_CPU_SECONDS` or :data:`MOST_READ_WALL_SECONDS` give it, or
-    one recipe or the script written takes longer than
-    :data:`MOST_PARSE_SECONDS` to parse once; :class:`ReadingBusy` where its
-    turn did not come within :data:`MOST_WAIT_IN_A_JOB`; and
-    :class:`ReadingUnsupported` where this machine cannot limit a reading.
+    reading needed more memory or processor time than
+    :data:`MOST_READ_MEMORY_BYTES` or :data:`MOST_READ_CPU_SECONDS` give it,
+    where it was still running :data:`MOST_READ_WALL_SECONDS` on having used
+    its clock's worth of a processor, or where one recipe or the script
+    written takes longer than :data:`MOST_PARSE_SECONDS` to parse once;
+    :class:`ReadingBusy` where its turn did not come within
+    :data:`MOST_WAIT_IN_A_JOB`, or it was killed at that wall having been
+    given less of a processor than its clock; and :class:`ReadingUnsupported`
+    where this machine cannot limit a reading.
     """
     found = _answered("open", package)
     try:
@@ -444,19 +451,24 @@ def flatten(
 
     Raises :class:`~cadless.catalog.flatten.FlattenRefused` as that does, and
     where writing it needed more memory than :data:`MOST_READ_MEMORY_BYTES`, or
-    was not done by the wall when the process is killed, which is
-    :data:`WALL_TO_CPU` times ``seconds`` later and never sooner than
-    :data:`MOST_READ_WALL_SECONDS`, the wall the import that wrote the script
-    was read under: the items cannot be written as one script here.
+    had used ``seconds`` of a processor and was not done by the wall when the
+    process is killed: the items cannot be written as one script here. The
+    wall is :data:`WALL_TO_CPU` times ``seconds`` later, and for a caller that
+    gives no ``wait`` never sooner than :data:`MOST_READ_WALL_SECONDS`, the
+    wall the import that wrote the script was read under. A caller that gives
+    one holds something others wait behind, and is not given a slow host's
+    half hour to hold it for.
     Raises :class:`ReadingBusy` where its turn did not come within ``wait``
-    seconds, :data:`MOST_WAIT_IN_A_JOB` unless given, and
-    :class:`CatalogImportUnavailable` where the reading itself failed: neither
+    seconds, :data:`MOST_WAIT_IN_A_JOB` unless given, or it was killed at the
+    wall having had less of a processor than ``seconds``, and
+    :class:`CatalogImportUnavailable` where the reading itself failed: none
     says anything of the items."""
     seconds = MOST_FLATTEN_SECONDS if seconds is None else seconds
+    wall = WALL_TO_CPU * seconds + _STARTING_SECONDS
     return _written(
         {"kind": "items", "items": dict(items), "root": root},
         seconds,
-        max(WALL_TO_CPU * seconds + _STARTING_SECONDS, MOST_READ_WALL_SECONDS),
+        max(wall, MOST_READ_WALL_SECONDS) if wait is None else wall,
         MOST_WAIT_IN_A_JOB if wait is None else wait,
         JOB,
         LOAD_PARSE_MARGIN * MOST_SCRIPT_PARSE_SECONDS,
@@ -509,7 +521,6 @@ def _written(
             **asked,
             "seconds": seconds,
             "runtime": runtime_names(wait, turn),
-            "domains": all_domains(),
             "turn": turn,
             **_owned(owner),
             **_limits(FLATTEN_CPU_TO_CLOCK * seconds),
@@ -891,12 +902,18 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
                 raise ReadingBusy(_CLOSING)
             out, err = child.communicate(pickle.dumps(asked), timeout=wall)
         except subprocess.TimeoutExpired as late:
+            used = _processor_seconds(child)
             child.kill()
             child.communicate()
-            # Not an answer of kind ``time``: the processor time a reading may
-            # use ends it first where its code is what takes long, and the wall
-            # is three times that and more. One still running at the wall was
-            # given too little of a processor, which is this machine's load.
+            # Told apart by what the child was given. One that had its clock's
+            # worth of a processor and is still running is refused as code that
+            # takes too long, as its own clock would have refused it at its
+            # next look: answered as busy, it would be sent again and read as
+            # long again, for ever. One that had less was given too little of
+            # a processor, which is this machine's load and says nothing of
+            # the code; so is one whose share cannot be read.
+            if used is not None and used >= _clock_of(request):
+                return {"ok": False, "kind": "time"}
             raise ReadingBusy(_TOO_BUSY) from late
         except BaseException:
             # Whatever stops the wait stops the reading: nobody is left to
@@ -931,6 +948,29 @@ def _run(request: Mapping[str, Any], wall: float, wait: float) -> Mapping[str, A
     if not isinstance(found, dict):
         raise _unreadable("an answer that is not an object")
     return found
+
+
+def _clock_of(request: Mapping[str, Any]) -> float:
+    """The seconds of processor time the reading ``request`` asks for is refused
+    past by its own clock: a script's writing clock, an opening's, or the most
+    the child may use at all."""
+    if "seconds" in request:
+        return float(request["seconds"])
+    if request.get("task") == "open":
+        return float(MOST_OPENING_SECONDS)
+    return float(request.get("cpu", math.inf))
+
+
+def _processor_seconds(child: subprocess.Popen[bytes]) -> float | None:
+    """The processor time ``child`` has used, read while it still runs, or
+    ``None`` where this system does not say."""
+    try:
+        with open(f"/proc/{child.pid}/stat", "rb") as stat:
+            # Past the name, which may hold spaces: the fields after the last ")".
+            fields = stat.read().rsplit(b")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
 
 
 def _blob(text: object) -> bytes:

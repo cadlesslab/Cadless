@@ -20,12 +20,12 @@ from pathlib import Path
 from cadless import exporters
 from cadless.artifact_kinds import SOLID_KINDS, solid_file
 from cadless.assembly_motion import MOTION_FILE, MOTION_KIND
+from cadless.catalog import aside as aside_module
 from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
 from cadless.catalog.importer import (
-    MAX_ITEM_ID_LENGTH,
     CatalogImportUnavailable,
     discard_item_dir,
     imported_catalog_root,
@@ -253,12 +253,15 @@ async def load_house(
     reload: bool = False,
     adopt_earlier: bool = False,
     wait: float | None = None,
+    opened: str | None = None,
 ) -> int | None:
     """Insert one house; return the new project id, or ``None`` if skipped.
 
     ``wait`` is how long the reading of the item's closure may wait for its
     turn, for a caller that holds something others wait behind; a job's wait
-    where it is not given.
+    where it is not given. ``opened`` is the key of the closure's root the
+    caller itself just opened this item's script from: the item is then that
+    root on the caller's word, and nothing is read to check it.
 
     Incremental (#23): an already-loaded item whose recorded ``content_hash``
     still matches is skipped; a changed item is reloaded in place. Entries
@@ -354,7 +357,7 @@ async def load_house(
     # copy cleared.
     node = None
     if codes and codes[-1]:
-        node = await _node_read(house_dir, manifest, codes[-1], filed_geometry[-1][1], wait)
+        node = await _node_read(house_dir, manifest, codes[-1], filed_geometry[-1][1], wait, opened)
     if content_hash is None:
         content_hash = await asyncio.to_thread(item_content_hash, house_dir, manifest)
     # The copy this load replaces is not cleared: its project is set aside
@@ -377,6 +380,7 @@ async def load_house(
             filed_geometry,
             node,
             content_hash,
+            replacing=aside is not None,
         )
     except BaseException:
         if aside is not None:
@@ -410,9 +414,13 @@ async def _load(
     filed_geometry: list,
     node: CatalogNode | None,
     content_hash: str,
+    *,
+    replacing: bool = False,
 ) -> int:
     """Write the item read by :func:`load_house` into the store and the ledger, and
-    return its project's id. Whatever stops it takes the project back out."""
+    return its project's id. Whatever stops it takes the project back out, and
+    the item's ledger entry with it unless it is ``replacing`` a copy set
+    aside, whose entry that is."""
     # Marked as a catalog item in the same insert that creates it, so there is no
     # moment where it exists on disk as an ordinary, editable project.
     project = await store.create_project(manifest.name, catalog_item_id=manifest.id)
@@ -523,7 +531,14 @@ async def _load(
         # A clear that fails too is logged rather than raised, so what stopped
         # the load is what the caller is told.
         try:
-            await clear_house(store, ledger, manifest.id)
+            if replacing:
+                # The entry is the copy's that was set aside, which takes its
+                # id back next: only this load's row goes. Cleared with it, a
+                # process killed before the entry was written again left that
+                # copy listed with no catalog details.
+                await store.delete_project(project.id)
+            else:
+                await clear_house(store, ledger, manifest.id)
         except Exception:
             logger.exception("could not take back the part-loaded row of %r", manifest.id)
         raise
@@ -532,11 +547,10 @@ async def _load(
 
 #: What stands before a catalog item's id on the project of a loaded copy while
 #: the load that replaces it runs: the project stays a catalog item, read-only,
-#: and no longer answers to the id. Longer than any id an import has ever
-#: taken, so that no item a store already holds reads as a copy set aside,
-#: whatever its id is made of; an item read from a catalog directory, which is
-#: held to no length, is refused where its id opens with it.
-_SET_ASIDE = "\x1f" * (MAX_ITEM_ID_LENGTH + 1) + "replaced\x1f"
+#: and no longer answers to the id. No item a store already holds reads as a
+#: copy set aside (:mod:`cadless.catalog.aside`); an item read from a catalog
+#: directory, which is held to no length, is refused where its id opens with it.
+_SET_ASIDE = aside_module.MARK
 
 
 @dataclass(frozen=True)
@@ -610,6 +624,7 @@ async def _node_read(
     code: str,
     size: Sequence[float] | None,
     wait: float | None = None,
+    opened: str | None = None,
 ) -> CatalogNode | None:
     """The node of the item in ``house_dir`` (:func:`_node_of`), or ``None`` where
     it holds none a search finds, which is logged. Raises
@@ -618,7 +633,7 @@ async def _node_read(
     whoever asked for the load is told the machine could not, rather than
     handed an item without its tree."""
     try:
-        return await asyncio.to_thread(_node_of, house_dir, manifest, code, size, wait)
+        return await asyncio.to_thread(_node_of, house_dir, manifest, code, size, wait, opened)
     except (ValueError, LookupError):
         logger.warning("%s holds no node a search finds", manifest.id, exc_info=True)
         return None
@@ -630,6 +645,7 @@ def _node_of(
     code: str,
     size: tuple | None,
     wait: float | None = None,
+    opened: str | None = None,
 ) -> CatalogNode:
     """The node of the catalog item in ``house_dir``, whose last script is ``code``.
 
@@ -641,11 +657,13 @@ def _node_of(
     root's declared interface and offers
     (:func:`~cadless.catalog.catalog_node.item_node`). The check is what makes
     the claim safe to take: any package may name a closure, but only the
-    opening of one is its flattened script. Otherwise its ladder's node.
+    opening of one is its flattened script. It is not made for the root
+    ``opened`` names, which is the caller's own opening and no package's
+    claim. Otherwise its ladder's node.
     """
     source = read_source_json(house_dir) or {}
-    opened = source.get("closure")
-    root = opened.get("root") if isinstance(opened, dict) else None
+    named = source.get("closure")
+    root = named.get("root") if isinstance(named, dict) else None
     if isinstance(root, str):
         roots = [root]
     elif _received(house_dir):
@@ -659,6 +677,11 @@ def _node_of(
         if items is None:
             logger.info("%s's closure %s is not held whole", manifest.id, key)
             continue
+        if key == opened:
+            # The caller wrote ``code`` from this closure itself, in the import
+            # this load ends: writing it again would prove what it was told,
+            # under a gate, at the cost of the import where the lane is busy.
+            return item_node(items[key], items, size)
         try:
             # On a longer clock than the import that wrote the script had: the
             # same one would drop the tree of a kit that import only just took.
