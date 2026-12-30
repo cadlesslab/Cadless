@@ -33,7 +33,7 @@ from backend.catalog_state import (
     scale_unread,
 )
 from backend.deps import get_store
-from backend.node_jobs import JOB_ANSWER, answered_or_job
+from backend.node_jobs import JOB_ANSWER, answered_or_job, answers
 from backend.run_dir import in_thread, made_run
 from backend.schemas import VersionOut
 from backend.version_solid import keep_solid
@@ -85,6 +85,12 @@ async def _version_out(store: ScopedStore, vid: int) -> VersionOut:
         await store.list_artifacts(vid),
         unverified=await is_unverified(store, version),
     )
+
+
+@answers("rerun")
+async def _rerun_answer(store: ScopedStore, changed: node_edits.Changed) -> RerunResponse:
+    """What a re-run of a tree answers: the version it wrote."""
+    return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
 
 
 @router.get("/projects/{project_id}/versions", response_model=list[VersionOut])
@@ -525,11 +531,10 @@ async def rerun_version(request: Request, version_id: int, store: ScopedStore = 
         ):
             # In a place among the changes made at once, and as a job where it
             # outlasts the wait: it builds and writes a tree as a node edit does.
-            async def rebuilt() -> RerunResponse:
-                changed = await node_edits.rerun(store, version_id)
-                return RerunResponse(ok=True, version=await _version_out(store, changed.version.id))
+            async def rebuilt() -> node_edits.Changed:
+                return await node_edits.rerun(store, version_id)
 
-            return await answered_or_job(request, store, rebuilt)
+            return await answered_or_job(request, store, rebuilt, "rerun")
     if version.from_tree:
         raise HTTPException(status_code=409, detail=_from_tree(version))
     if in_pieces:

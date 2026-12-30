@@ -216,10 +216,23 @@ From backend 3.7.2:
   cutting a node edit: a changing route holds a request for the 20 s it waits
   for its change, the wait for a place among them, and little more.
 - A re-run of a tree now takes one of the two places a node edit takes, and a
-  third change is answered `503` with a `Retry-After`. One caller runs at most
-  four changes at once and the machine sixteen; a settled job is kept 30
-  minutes, sixty-four at most, and none across a restart. An API that stops
-  waits for the changes still running.
+  third change is answered `503` with a `Retry-After`. On a build that tells
+  its callers apart, one caller holds one of the two places at most: its
+  second change at once waits 5 s and is then answered `503`, where it used to
+  run beside the first. A build with one principal for everybody is as it was.
+  The machine runs sixteen changes as jobs at most; a settled job is kept 30
+  minutes, sixty-four at most, and none across a restart.
+- A change that runs for longer than its clocks add up to, 645 s as shipped, is
+  stopped and its job `refused` with `504`.
+- **Stopping the API.** It waits 4 s for the changes still running, after the
+  1 s its requests and the 4 s its chat turns are given, and then cancels
+  them. A change that had written nothing when the stop began writes nothing.
+  One cancelled, or killed with the process, between writing its version's row
+  and its files leaves a version with no files that is not the project's
+  current one; one cut after its files and before it is made current leaves a
+  whole version that is not current. Both are seen in the project's versions,
+  and neither is new: a node edit's request was cancelled 1 s into a stop
+  before, at whichever write it had reached.
 - A node edit's script is written on a clock of 150 s of processor time, where
   it had 60 (`flatten.MOST_FLATTEN_SECONDS`): a kit of 291 recipes took 31 s
   where it was measured and 54 s on a slower host, against the 60 it had. The

@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from backend import artifact_io, node_edits
 from backend.app import create_app
+from backend.jobs import STOPPED
 from backend.run_dir import made_run
 from cadless import closure, reaper, worker
 from cadless.catalog.flatten import FlattenRefused
@@ -1753,6 +1754,8 @@ def test_a_chat_turn_s_tree_takes_one_of_the_places_a_change_by_route_takes(monk
     monkeypatch.setattr(node_edits, "write_tree", never)
 
     class NoProject:
+        principal = Principal("user-a")
+
         async def get_project(self, project_id):
             return None
 
@@ -1886,6 +1889,8 @@ def test_a_chat_turn_is_told_why_its_tree_s_script_was_kept(monkeypatch):
     monkeypatch.setattr(node_edits, "write_tree", written)
 
     class NoProject:
+        principal = Principal("user-a")
+
         async def get_project(self, project_id):
             return None
 
@@ -2086,21 +2091,176 @@ def test_a_re_run_of_a_tree_takes_one_of_the_places_a_change_takes(hosted, monke
     """A re-run builds and writes a tree as a node edit does: past the places there
     are it is told to ask again, where it used to run however many were running."""
     client, store, (_pid, vid) = hosted
+    _b_pid, b_vid = asyncio.run(_planted(store, _tree(), owner="user-b"))
+    _c_pid, c_vid = asyncio.run(_planted(store, _tree(), owner="user-c"))
     monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", 0.1)
     versions = _versions(store)
     _begun, go_on = _held_writes(monkeypatch)
 
-    running = [client.post(f"/versions/{vid}/rerun", headers=A) for _ in range(2)]
+    running = [
+        client.post(f"/versions/{vid}/rerun", headers=A),
+        client.post(f"/versions/{b_vid}/rerun", headers=B),
+    ]
     try:
         assert [r.status_code for r in running] == [202, 202]
-        third = client.post(f"/versions/{vid}/rerun", headers=A)
+        third = client.post(f"/versions/{c_vid}/rerun", headers={HEADER: "user-c"})
+        edit = client.patch(
+            f"/versions/{c_vid}/nodes/axle",
+            json={"at": [20, 0, 0, 0, 0, 0, 1]},
+            headers={HEADER: "user-c"},
+        )
     finally:
         go_on.set()
 
-    assert third.status_code == 503, third.text
-    assert third.headers["Retry-After"] == "1"
-    assert [_settled(client, r)["state"] for r in running] == ["done", "done"]
+    for refused in (third, edit):
+        assert refused.status_code == 503, refused.text
+        assert refused.headers["Retry-After"] == "1"
+    assert [_settled(client, r, h)["state"] for r, h in zip(running, (A, B), strict=True)] == [
+        "done",
+        "done",
+    ]
     assert _versions(store) == versions + 2
+
+
+def test_one_caller_s_slow_changes_leave_a_place_for_another_caller(hosted, monkeypatch):
+    """A kit's change holds its place for minutes. One caller's changes held every
+    place, and every other caller was refused for as long: now one of a
+    caller's runs and its next waits, re-run or edit, while another caller's
+    takes the place left."""
+    client, store, (_pid, vid) = hosted
+    _b_pid, b_vid = asyncio.run(_planted(store, _tree(), owner="user-b"))
+    monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", 0.1)
+    _begun, go_on = _held_writes(monkeypatch)
+    move = {"at": [20, 0, 0, 0, 0, 0, 1]}
+
+    first = client.post(f"/versions/{vid}/rerun", headers=A)
+    try:
+        assert first.status_code == 202, first.text
+        own = [client.post(f"/versions/{vid}/rerun", headers=A), _CHANGES["a move"](client, vid)]
+        assert node_edits._holding == 1
+        other = client.patch(f"/versions/{b_vid}/nodes/axle", json=move, headers=B)
+    finally:
+        go_on.set()
+
+    assert [r.status_code for r in own] == [503, 503]
+    assert other.status_code == 202, other.text
+    assert _settled(client, other, B)["state"] == "done"
+    assert _settled(client, first)["state"] == "done"
+
+
+def _places(monkeypatch, *, hosted: bool, most: int = 2, wait: float = 30.0):
+    monkeypatch.setattr(node_edits, "has_principal_resolver", lambda: hosted)
+    monkeypatch.setattr(node_edits, "MOST_EDITS_AT_ONCE", most)
+    monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", wait)
+
+
+async def _holder(owner: str, took: list, let_go: asyncio.Event, **kwargs) -> None:
+    async with node_edits.edit_place(owner, **kwargs):
+        took.append(owner)
+        await let_go.wait()
+
+
+def test_a_build_that_tells_no_callers_apart_gives_its_one_caller_every_place(monkeypatch):
+    """Its one principal is everybody: a place kept back from it would be kept
+    back from the only caller there is."""
+    _places(monkeypatch, hosted=False)
+
+    async def scenario():
+        took, let_go = [], asyncio.Event()
+        both = [asyncio.create_task(_holder("local", took, let_go)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        held = (list(took), node_edits._holding)
+        let_go.set()
+        await asyncio.gather(*both)
+        return held
+
+    assert asyncio.run(scenario()) == (["local", "local"], 2)
+    assert node_edits.most_places_of_one_caller() == 2
+    _places(monkeypatch, hosted=True)
+    assert node_edits.most_places_of_one_caller() == 1
+    assert (node_edits._holding, node_edits._held_by, node_edits._waiting) == (0, {}, [])
+
+
+def test_a_place_goes_to_whoever_has_waited_longest_the_moment_it_is_free(monkeypatch):
+    """Looked for every 50 ms, a place went to whichever change looked first, and
+    one could wait its whole five seconds while later ones took each place."""
+    _places(monkeypatch, hosted=True, most=1)
+
+    async def scenario():
+        took, first_go, rest_go = [], asyncio.Event(), asyncio.Event()
+        holding = asyncio.create_task(_holder("a", took, first_go))
+        await asyncio.sleep(0.01)
+        waiting = []
+        for owner in ("b", "c", "d"):
+            waiting.append(asyncio.create_task(_holder(owner, took, rest_go)))
+            await asyncio.sleep(0.01)
+        first_go.set()
+        await holding
+        # No further wait than the loop's next turns: nobody polls for it.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        order = [list(took)]
+        rest_go.set()
+        await asyncio.gather(*waiting)
+        order.append(list(took))
+        return order
+
+    assert asyncio.run(scenario()) == [["a", "b"], ["a", "b", "c", "d"]]
+    assert (node_edits._holding, node_edits._held_by, node_edits._waiting) == (0, {}, [])
+
+
+def test_a_caller_at_its_bound_waits_while_a_later_caller_takes_the_free_place(monkeypatch):
+    _places(monkeypatch, hosted=True, most=2)
+
+    async def scenario():
+        took, let_go = [], asyncio.Event()
+        tasks = [asyncio.create_task(_holder("a", took, let_go))]
+        await asyncio.sleep(0.01)
+        tasks.append(asyncio.create_task(_holder("a", took, let_go)))
+        await asyncio.sleep(0.01)
+        tasks.append(asyncio.create_task(_holder("b", took, let_go)))
+        await asyncio.sleep(0.01)
+        while_held = (list(took), node_edits._holding, len(node_edits._waiting))
+        let_go.set()
+        await asyncio.gather(*tasks)
+        return while_held, took
+
+    assert asyncio.run(scenario()) == ((["a", "b"], 2, 1), ["a", "b", "a"])
+    assert (node_edits._holding, node_edits._held_by, node_edits._waiting) == (0, {}, [])
+
+
+def test_a_change_that_stops_waiting_for_a_place_leaves_none_taken(monkeypatch):
+    """Refused at the end of its wait, cancelled while it waits, or told the
+    machine is stopping: each leaves the queue, and a place handed to it as it
+    left goes back."""
+    _places(monkeypatch, hosted=True, most=1, wait=0.1)
+
+    async def scenario():
+        took, let_go, closing = [], asyncio.Event(), asyncio.Event()
+        holding = asyncio.create_task(_holder("a", took, let_go))
+        await asyncio.sleep(0.01)
+        with pytest.raises(node_edits.NodeBusy, match="as many changes as it will"):
+            await _holder("b", took, let_go)
+        monkeypatch.setattr(node_edits, "EDIT_WAIT_SECS", 30.0)
+        gone = asyncio.create_task(_holder("c", took, let_go))
+        stopped = asyncio.create_task(_holder("d", took, let_go, closing=closing))
+        await asyncio.sleep(0.01)
+        gone.cancel()
+        closing.set()
+        began = time.monotonic()
+        ended = await asyncio.gather(gone, stopped, return_exceptions=True)
+        # Woken by the stop, not at the end of its wait for a place.
+        assert time.monotonic() - began < 10
+        queued = len(node_edits._waiting)
+        let_go.set()
+        await holding
+        return took, ended, queued
+
+    took, (gone, stopped), queued = asyncio.run(scenario())
+    assert took == ["a"] and queued == 0
+    assert isinstance(gone, asyncio.CancelledError)
+    assert isinstance(stopped, node_edits.NodeBusy) and "is stopping" in str(stopped)
+    assert (node_edits._holding, node_edits._held_by, node_edits._waiting) == (0, {}, [])
 
 
 def test_a_change_s_sender_going_away_does_not_stop_the_change():
@@ -2121,7 +2281,7 @@ def test_a_change_s_sender_going_away_does_not_stop_the_change():
             ended.append("made")
             return answer
 
-        asking = asyncio.create_task(node_jobs.answered_or_job(request, store, change))
+        asking = asyncio.create_task(node_jobs.answered_or_job(request, store, change, "change"))
         await begun.wait()
         asking.cancel()
         await asyncio.gather(asking, return_exceptions=True)
@@ -2130,7 +2290,7 @@ def test_a_change_s_sender_going_away_does_not_stop_the_change():
         await node_jobs.node_jobs(app).close()
         return ended
 
-    answer = SimpleNamespace(model_dump=lambda mode: {"made": True})
+    answer = node_edits.Changed(SimpleNamespace(id=1, root_key="k"), LeafNode(None, BOX, {}), [])
 
     assert asyncio.run(scenario()) == ["made"]
     assert node_edits._holding == 0
@@ -2144,7 +2304,7 @@ def test_one_caller_s_running_changes_are_bounded_and_so_are_everybody_s(hosted,
 
     client, store, (_pid, vid) = hosted
     _b_pid, b_vid = asyncio.run(_planted(store, _tree(), owner="user-b"))
-    monkeypatch.setattr(node_jobs, "MOST_NODE_JOBS_PER_CALLER", 1)
+    monkeypatch.setattr(node_jobs, "most_jobs_of_one_caller", lambda: 1)
     monkeypatch.setattr(node_jobs, "MOST_NODE_JOBS", 2)
     monkeypatch.setattr(node_edits, "MOST_EDITS_AT_ONCE", 8)
     _begun, go_on = _held_writes(monkeypatch)
@@ -2191,6 +2351,8 @@ def test_a_turn_writes_no_second_tree_until_the_one_still_being_written_has_ende
     monkeypatch.setattr(node_edits, "write_tree", written)
 
     class NoProject:
+        principal = Principal("user-a")
+
         async def get_project(self, project_id):
             return None
 
@@ -2221,26 +2383,107 @@ def test_a_turn_writes_no_second_tree_until_the_one_still_being_written_has_ende
     assert calls == [first, second] and at_once == [1, 1]
 
 
-def test_the_wait_for_a_change_and_the_bounds_on_its_jobs_are_the_ones_decided():
+def test_the_wait_for_a_change_and_the_bounds_on_its_jobs_are_the_ones_decided(monkeypatch):
     """Policy lock: a change is waited for twenty seconds before its request
     answers with a job, well under the minute a proxy holds a request even
     were a place waited for besides; a longer wait is cut by the edge,
     and the sender told a change failed that goes on to be written. Sixteen
-    changes may run as jobs at once and four for one caller, and sixty-four are
-    held, each a version and its tree: more is more memory held for answers
-    nobody may read."""
-    import importlib
+    changes may run as jobs at once, and one caller as many as it may have in a
+    place and one more waiting for one: more would be tasks that can only wait
+    to be refused. Sixty-four are held. A stopping app waits four seconds for
+    those running, which with the second its requests and the four its chat
+    turns are given fits the ten a container is commonly given to stop; and a
+    change is given no longer than its clocks add up to."""
+    from backend import node_jobs
+    from cadless.config import settings
 
-    node_jobs = importlib.reload(importlib.import_module("backend.node_jobs"))
+    # The wait every other test is given is taken back: this one reads the real one.
+    monkeypatch.undo()
 
     assert node_jobs.ANSWER_WITHIN_SECS == 20.0
     assert node_jobs.ANSWER_WITHIN_SECS + node_edits.EDIT_WAIT_SECS < 60
     assert (
         node_jobs.MOST_NODE_JOBS,
-        node_jobs.MOST_NODE_JOBS_PER_CALLER,
         node_jobs.MOST_NODE_JOBS_HELD,
         node_jobs.NODE_JOB_KEEP_SECS,
-    ) == (16, 4, 64, 1800.0)
+        node_jobs.CLOSE_WAIT_SECS,
+    ) == (16, 64, 1800.0, 4.0)
+    monkeypatch.setattr(node_edits, "has_principal_resolver", lambda: True)
+    assert (node_edits.most_places_of_one_caller(), node_jobs.most_jobs_of_one_caller()) == (1, 2)
+    monkeypatch.setattr(node_edits, "has_principal_resolver", lambda: False)
+    assert (node_edits.most_places_of_one_caller(), node_jobs.most_jobs_of_one_caller()) == (2, 3)
+    # 5 s for a place, 30 s to build and 30 to store, 10 s for a turn at the
+    # script and 450 s by the wall to write it, and two minutes over.
+    assert settings.exec_timeout_secs == 30.0
+    assert node_edits.most_change_secs() == 5.0 + 60.0 + 10.0 + 450.0 + 120.0
+
+
+def test_a_change_answered_by_its_request_leaves_no_job_and_a_job_holds_no_body(
+    hosted, monkeypatch
+):
+    """Every change is a job from its start, so each one answered by its request
+    left its whole answer -- a version, its script, its parts, its tree -- held
+    for half an hour for nobody. And a job's answer is made when it is read."""
+    client, store, (_pid, vid) = hosted
+    jobs = client.app.state
+
+    assert _CHANGES["a move"](client, vid).status_code == 200
+    assert jobs.node_jobs._jobs == {}
+
+    _begun, go_on = _held_writes(monkeypatch)
+    started = _CHANGES["a move"](client, vid)
+    go_on.set()
+    done = _settled(client, started)
+    [held] = jobs.node_jobs._jobs.values()
+
+    assert sorted(held.result) == [
+        "answer",
+        "assembly_findings",
+        "script_kept",
+        "solids",
+        "version_id",
+    ]
+    assert held.result["version_id"] == done["result"]["version"]["id"]
+    assert len(json.dumps(held.result)) < len(json.dumps(done["result"])) / 2
+
+
+def test_a_job_s_answer_is_made_from_what_its_reader_may_read_when_it_is_read(hosted, monkeypatch):
+    """The body is not kept: it is the version as the store gives it to whoever
+    reads the job, so a version gone since is the 404 its own route gives."""
+    client, store, (pid, vid) = hosted
+    _begun, go_on = _held_writes(monkeypatch)
+    started = _CHANGES["a move"](client, vid)
+    go_on.set()
+    done = _settled(client, started)
+    assert done["state"] == "done"
+
+    assert client.delete(f"/projects/{pid}", headers=A).status_code in (200, 204)
+    gone = client.get(f"/versions/jobs/{started.json()['id']}", headers=A)
+
+    assert gone.status_code == 404, gone.text
+    assert gone.json()["detail"] == client.get(f"/versions/{vid}/nodes", headers=A).json()["detail"]
+
+
+def test_a_change_past_every_clock_it_runs_on_is_stopped_and_gives_its_place_back(
+    hosted, monkeypatch
+):
+    """Nothing bounded a change as a whole: one whose clocks failed held its place
+    for good. It is stopped at their sum, and says what is true of it."""
+    from backend import node_jobs
+
+    client, store, (_pid, vid) = hosted
+    monkeypatch.setattr(node_edits, "most_change_secs", lambda config=None: 0.5)
+    versions = _versions(store)
+    _begun, go_on = _held_writes(monkeypatch)
+
+    started = _CHANGES["a move"](client, vid)
+    try:
+        job = _settled(client, started)
+    finally:
+        go_on.set()
+
+    assert (job["state"], job["status"], job["detail"]) == ("refused", 504, node_jobs.TOOK_TOO_LONG)
+    assert node_edits._holding == 0 and _versions(store) == versions
 
 
 def test_an_app_that_stops_waits_for_a_change_still_being_made(store, monkeypatch):
@@ -2275,3 +2518,69 @@ def test_an_app_that_stops_waits_for_a_change_still_being_made(store, monkeypatc
     assert written.parent_version_id == vid
     assert asyncio.run(store.list_artifacts(written.id)) != []
     assert asyncio.run(store.get_project(_pid)).current_version_id == written.id
+
+
+def test_a_change_that_has_written_nothing_when_its_app_stops_writes_nothing(store, monkeypatch):
+    """Told the machine is stopping, a change still building or writing its
+    script stops there: begun after, its writes would be the ones a stop cuts."""
+    from backend import node_jobs
+
+    pid, vid = asyncio.run(_planted(store, _tree()))
+    versions = _versions(store)
+    began, go_on = _held_writes(monkeypatch)
+    register_principal_resolver(lambda request: Principal(request.headers.get(HEADER, "anon")))
+    jobs = None
+    try:
+        with TestClient(create_app(store=store)) as client:
+            started = _CHANGES["a move"](client, vid)
+            assert started.status_code == 202, started.text
+            assert began.wait(60)
+            jobs = client.app.state.node_jobs
+            threading.Timer(0.5, go_on.set).start()
+    finally:
+        go_on.set()
+        _unregister()
+
+    [job] = jobs._jobs.values()
+    assert (job.state, job.refusal["status"]) == ("refused", 503)
+    assert "is stopping" in job.refusal["detail"]
+    assert _versions(store) == versions
+    assert asyncio.run(store.get_project(pid)).current_version_id == vid
+    assert node_edits._holding == 0
+    assert node_jobs.CLOSE_WAIT_SECS > 0.5
+
+
+def test_an_app_that_stops_does_not_wait_for_ever_for_a_change(store, monkeypatch):
+    """A change's script can be minutes in the writing, and a stopping app that
+    waited for it would be killed where it stood. It waits a few seconds, then
+    cancels what is left, which settles as stopped and gives its place back."""
+    from backend import node_jobs
+
+    _pid, vid = asyncio.run(_planted(store, _tree()))
+    monkeypatch.setattr(node_jobs, "ANSWER_WITHIN_SECS", 0.2)
+    monkeypatch.setattr(node_jobs, "CLOSE_WAIT_SECS", 0.3)
+    filing, go_on = threading.Event(), threading.Event()
+
+    async def held(*args, **kwargs):
+        filing.set()
+        await _released(go_on)
+
+    monkeypatch.setattr(artifact_io, "copy_and_register", held)
+    register_principal_resolver(lambda request: Principal(request.headers.get(HEADER, "anon")))
+    jobs = None
+    try:
+        with TestClient(create_app(store=store)) as client:
+            started = _CHANGES["a move"](client, vid)
+            assert started.status_code == 202, started.text
+            assert filing.wait(60)
+            jobs = client.app.state.node_jobs
+            began = time.monotonic()
+        took = time.monotonic() - began
+    finally:
+        go_on.set()
+        _unregister()
+
+    [job] = jobs._jobs.values()
+    assert took < 30, f"stopped in {took:.1f}s"
+    assert (job.state, job.refusal) == ("refused", {"status": 503, "detail": STOPPED})
+    assert node_edits._holding == 0

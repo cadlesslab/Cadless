@@ -7,13 +7,18 @@ told the change failed, and the server goes on and writes it.
 
 So every change runs as a job (:mod:`backend.jobs`) from its start. Its request
 waits for it a short while, and a change that ends within the wait is answered
-by the request exactly as it always was. One that does not is answered with the
-job's id, read from ``GET /versions/jobs/{id}`` until it settles on the body or
-the refusal the request would have given.
+by the request exactly as it always was, and leaves no job behind. One that
+does not is answered with the job's id, read from ``GET /versions/jobs/{id}``
+until it settles on the body or the refusal the request would have given.
 
 The change is the job's, not the request's: it holds its place among the
 changes made at once from before it reads anything until it ends, whether or not
 its request is still there to be answered.
+
+A job holds what names its answer, not the answer: the version written, and
+what only the change knows of it. The body is made when the job is read, from
+the store as its reader may read it, so a body is never held here and a reader
+who can no longer read the version is told so.
 """
 
 from __future__ import annotations
@@ -40,19 +45,28 @@ ANSWER_WITHIN_SECS = 20.0
 #: seconds a place is waited for.
 MOST_NODE_JOBS = 16
 
-#: How many changes one caller holds at once, running and settled together: at
-#: the bound its own oldest settled one is dropped for a new one, and it is
-#: refused only where every one it holds is still running.
-MOST_NODE_JOBS_PER_CALLER = 4
-
 #: How many changes this app holds at once, everybody's, running and settled. A
-#: settled one holds its answer, a version and its tree: past this the oldest
-#: settled one is dropped, one already read before one that was not.
+#: settled one holds the id of its version and what the change found, not its
+#: answer: past this the oldest settled one is dropped, one already read before
+#: one that was not.
 MOST_NODE_JOBS_HELD = 64
 
 #: How long a settled change stays readable: long enough for a page that lost
 #: its connection while reading it to come back to the answer.
 NODE_JOB_KEEP_SECS = 30 * 60.0
+
+#: How long, in seconds, a stopping app waits for the changes still running
+#: before it cancels them. A change that has begun to write its version is a few
+#: writes from done; one still building or writing its script has been told to
+#: stop and writes nothing. Short, with the wait for chat turns before it, to
+#: fit in the time a container is commonly given to stop.
+CLOSE_WAIT_SECS = 4.0
+
+#: What a change that ran past every clock it contains is refused with.
+TOOK_TOO_LONG = (
+    "This change was stopped: it ran longer than a change can take here. Whether its "
+    "version was written can be seen in the project's versions."
+)
 
 # What every answer about a job carries: it changes from one read to the next,
 # and it is the caller's own.
@@ -73,6 +87,30 @@ JOB_ANSWER: dict[int | str, dict[str, Any]] = {
 }
 
 
+#: What makes a change's answer from what it wrote, by the name its route gave:
+#: the same function for the request that waited and for the job read later.
+Answer = Callable[[ScopedStore, node_edits.Changed], Awaitable[BaseModel]]
+_ANSWERS: dict[str, Answer] = {}
+
+
+def answers(name: str) -> Callable[[Answer], Answer]:
+    """Register the function that makes the answer of the changes named ``name``."""
+
+    def registered(answer: Answer) -> Answer:
+        _ANSWERS[name] = answer
+        return answer
+
+    return registered
+
+
+def most_jobs_of_one_caller() -> int:
+    """How many changes one caller holds at once, running and settled together:
+    as many as it may have in a place, and one more waiting for a place. At the
+    bound its own oldest settled one is dropped for a new one, and it is refused
+    only where every one it holds is still running."""
+    return node_edits.most_places_of_one_caller() + 1
+
+
 def node_jobs(app: FastAPI) -> Jobs:
     """The changes ``app`` runs as jobs, made on first use and kept on it as
     ``app.state.node_jobs``, where whoever shuts the app down finds them to
@@ -81,15 +119,23 @@ def node_jobs(app: FastAPI) -> Jobs:
     if jobs is None:
         jobs = Jobs(
             max_pending=MOST_NODE_JOBS,
-            max_per_owner=MOST_NODE_JOBS_PER_CALLER,
+            max_per_owner=most_jobs_of_one_caller(),
             max_held=MOST_NODE_JOBS_HELD,
             keep_secs=NODE_JOB_KEEP_SECS,
-            # A change is held to its build's and its script's own clocks, and
-            # is told no other deadline.
-            deadline_secs=0.0,
+            deadline_secs=node_edits.most_change_secs(),
         )
         app.state.node_jobs = jobs
     return jobs
+
+
+async def close(jobs: Jobs) -> None:
+    """Stop ``jobs`` for a stopping app: wait :data:`CLOSE_WAIT_SECS` for the
+    changes still running, then cancel what is left, each of which settles as
+    stopped and gives its place back."""
+    try:
+        await asyncio.wait_for(jobs.close(), CLOSE_WAIT_SECS)
+    except TimeoutError:
+        pass
 
 
 def _too_many() -> HTTPException:
@@ -102,17 +148,24 @@ def _too_many() -> HTTPException:
 
 
 async def answered_or_job(
-    request: Request, store: ScopedStore, change: Callable[[], Awaitable[BaseModel]]
+    request: Request,
+    store: ScopedStore,
+    change: Callable[[], Awaitable[node_edits.Changed]],
+    name: str,
 ) -> dict[str, Any] | JSONResponse:
     """Make ``change`` in a place among the changes made at once, and answer for it.
 
-    Returns what ``change`` returned, as the JSON its route answers with, where
-    it ended within :data:`ANSWER_WITHIN_SECS`; and raises what it raised. Past
-    the wait it returns a 202 naming the job, which goes on to the same body or
-    the same refusal.
+    Returns the answer registered as ``name`` for what ``change`` wrote, as the
+    JSON its route answers with, where it ended within
+    :data:`ANSWER_WITHIN_SECS`; and raises what it raised. Past the wait it
+    returns a 202 naming the job, which goes on to the same body or the same
+    refusal.
 
     ``change`` runs in a task of the job's own, so a request cancelled while it
-    waits -- its sender gone -- stops the waiting and nothing else.
+    waits -- its sender gone -- stops the waiting and nothing else. It is
+    stopped at the job's deadline, the longest its clocks allow, and refused
+    with :data:`TOOK_TOO_LONG`; and it writes nothing it has not begun to write
+    once the app is closing.
 
     Raises a 503 that says when to ask again where the caller, or the machine,
     is running as many changes as it may, or no place came free: nothing was
@@ -123,13 +176,26 @@ async def answered_or_job(
     ended = asyncio.Event()
     outcome: dict[str, Any] = {}
 
-    async def work(_deadline: float, _closing: asyncio.Event) -> dict[str, Any]:
+    async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
+        node_edits.stopping.set(closing)
         try:
             with node_edits.answered():
-                async with node_edits.edit_place():
-                    made = await change()
-            outcome["body"] = made.model_dump(mode="json")
-            return outcome["body"]
+                clock = asyncio.timeout_at(deadline)
+                try:
+                    async with clock, node_edits.edit_place(owner, closing=closing):
+                        changed = await change()
+                except TimeoutError:
+                    if not clock.expired():
+                        raise
+                    raise HTTPException(status_code=504, detail=TOOK_TOO_LONG) from None
+            outcome["changed"] = changed
+            return {
+                "answer": name,
+                "version_id": changed.version.id,
+                "solids": changed.solids,
+                "assembly_findings": changed.assembly_findings,
+                "script_kept": changed.script_kept,
+            }
         except Exception as raised:
             outcome["raised"] = raised
             raise
@@ -146,23 +212,27 @@ async def answered_or_job(
         return JSONResponse(
             status_code=202, content={"id": job_id, "state": "pending"}, headers=NOT_STORED
         )
-    # Answered here, so the job's copy of the answer is the first dropped.
-    jobs.read(owner, job_id)
-    if "body" in outcome:
-        return outcome["body"]
+    # Answered here, so nothing of it is left to read.
+    jobs.forget(owner, job_id)
+    if "changed" in outcome:
+        return (await _ANSWERS[name](store, outcome["changed"])).model_dump(mode="json")
     if "raised" in outcome:
         raise outcome["raised"]
     # Ended with neither: its task was cancelled, as a closing app's are.
     raise HTTPException(status_code=503, detail=STOPPED)
 
 
-def read_job(request: Request, owner: str, job_id: str) -> dict[str, Any]:
+async def read_job(request: Request, store: ScopedStore, job_id: str) -> dict[str, Any]:
     """What the change ``job_id`` has come to, for the caller that started it.
+
+    The body of one that is done is made here, from the version it wrote as
+    ``store`` reads it now: a reader who may no longer read that version gets
+    the 404 its own route would give.
 
     Raises the one 404 for an id never issued, one dropped after it settled and
     one somebody else started, so it cannot be used to learn whose changes exist.
     """
-    view = node_jobs(request.app).read(owner, job_id)
+    view = node_jobs(request.app).read(store.principal.key, job_id)
     if view is None:
         raise HTTPException(
             status_code=404,
@@ -173,4 +243,13 @@ def read_job(request: Request, owner: str, job_id: str) -> dict[str, Any]:
             ),
             headers=NOT_STORED,
         )
-    return view
+    if view["state"] != "done":
+        return view
+    held = view["result"]
+    with node_edits.answered():
+        version, tree = await node_edits.read_tree(store, held["version_id"])
+    changed = node_edits.Changed(
+        version, tree, held["solids"], held["assembly_findings"], held["script_kept"]
+    )
+    body = await _ANSWERS[held["answer"]](store, changed)
+    return {**view, "result": body.model_dump(mode="json")}

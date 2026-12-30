@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 import cadless
 from backend.jobs import UNEXPECTED_FAILURE
+from backend.node_jobs import close as close_node_jobs
 from backend.solid_tasks import SolidTasks
 from backend.turns import INTERRUPTED_NOTE, TurnRegistry
 from cadless import slicing
@@ -482,10 +483,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:
             await import_jobs.close()
-        # Each change still running is waited for, so none is cut off between
-        # its build and its version.
+        # Each change still running is waited for a while: one that has begun
+        # to write its version is a few writes from done, and one that has not
+        # was told to stop above and writes nothing. What is still running
+        # after the wait is cancelled where it stands.
         if node_jobs is not None:
-            await node_jobs.close()
+            await close_node_jobs(node_jobs)
         # After the turns: a turn that ends while they drain can still save a
         # version, and start keeping its solid.
         await app.state.solid_tasks.close()

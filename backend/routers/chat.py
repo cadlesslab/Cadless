@@ -902,7 +902,7 @@ class _TurnNodes:
                 was = None
         # One of the places a change by route takes: a turn's tree is built
         # and has its script written as theirs is.
-        async with node_edits.edit_place():
+        async with node_edits.edit_place(self._store.principal.key):
             changed = await node_edits.write_tree(
                 self._store,
                 self._project_id,
