@@ -1239,3 +1239,63 @@ def test_a_scale_past_the_largest_any_unit_has_is_refused_before_anything_is_bui
     reply, _run_dir = _run(staging, [_stored()], export_scale=scale)
 
     assert reply.status_code == 422, reply.text
+
+
+_PLAIN_LEAF = "from build123d import Box\nparams = {'w': 3.0}\nresult = Box(params['w'], 1, 1)\n"
+
+
+def _one_leaf(**given):
+    return worker._build_leaf(
+        _PLAIN_LEAF,
+        {"w": 3.0},
+        deadline=time.monotonic() + 120,
+        room=worker._Room(_GIB),
+        children=worker._Children(None),
+        config=Settings(),
+        budget=_GIB,
+        **given,
+    )
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
+def test_a_leaf_a_signal_ended_is_reported_with_the_memory_it_had_reached(monkeypatch):
+    def killed(args, *, channel, **_):
+        channel.peak, channel.signalled = 900 * _MIB, True
+        return worker.ExecResult(ok=False, error="killed, past its memory limit or from outside")
+
+    monkeypatch.setattr(worker, "_run_child", killed)
+
+    said, timed_out = _one_leaf()
+
+    assert not timed_out
+    assert said.startswith(
+        "killed, past its memory limit or from outside; it had reached 900 MiB of memory, "
+        "where a leaf may take 1024 MiB past the kernel it loads"
+    )
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
+def test_a_leaf_that_failed_of_itself_is_not_said_to_have_run_out_of_memory(monkeypatch):
+    def failed(args, *, channel, **_):
+        channel.peak = 900 * _MIB
+        return worker.ExecResult(ok=False, error="NameError: name 'Bx' is not defined")
+
+    monkeypatch.setattr(worker, "_run_child", failed)
+
+    assert _one_leaf() == ("NameError: name 'Bx' is not defined", False)
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
+def test_a_leaf_s_holder_says_the_most_memory_the_leaf_held(monkeypatch):
+    seen = []
+    close = worker._LeafChannel.close
+    monkeypatch.setattr(
+        worker._LeafChannel, "close", lambda self: seen.append(self.peak) or close(self)
+    )
+
+    made, _ = _one_leaf()
+
+    assert isinstance(made, bytes)
+    # A loaded kernel's worth at the least, and no more than this host holds.
+    [peak] = seen
+    assert 100 * _MIB < peak < 64 * _GIB

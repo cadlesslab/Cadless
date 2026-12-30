@@ -19,9 +19,11 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
@@ -32,6 +34,7 @@ from backend.deps import get_principal, get_store
 from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
+from cadless.catalog import importer, leafwise
 from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
@@ -73,9 +76,11 @@ from cadless.catalog.pack import (
     ClsPackage,
     read_cls,
 )
-from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
+from cadless.catalog.rebuild import IMPORT_BUDGET_SECS, RebuildRefused, RebuildUnavailable
+from cadless.config import settings
 from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
+from cadless.solid_store import SolidStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
 
@@ -251,7 +256,14 @@ async def import_catalog(
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
         await to_completion(_check_unread(store, package))
-        place = _place_closure if package.format_version == CLOSURE_FORMAT else _place_read
+        progress = None
+        if package.format_version == CLOSURE_FORMAT:
+            # A kit is rebuilt a leaf at a time, over minutes or hours: whoever
+            # reads the job is told how far it has come.
+            progress = leafwise.Progress()
+            place = partial(_place_closure, progress=progress)
+        else:
+            place = _place_read
 
         async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
             try:
@@ -270,7 +282,7 @@ async def import_catalog(
                 admissions.release()
 
         try:
-            job_id = jobs.start(owner, work)
+            job_id = jobs.start(owner, work, progress=None if progress is None else progress.view)
         except JobsFull:
             raise _too_many_jobs() from None
         handed_over = True
@@ -453,9 +465,20 @@ async def _place_closure(
     overwrite: bool = False,
     turn_deadline: float | None = None,
     closing: asyncio.Event | None = None,
+    progress: leafwise.Progress | None = None,
 ) -> dict[str, Any]:
     """Keep a format-2 package's items under their keys for the caller, and open its
     root as a catalog item, one import at a time.
+
+    A kit, a root placing others, is rebuilt before the gate is asked for, a
+    leaf at a time (:mod:`cadless.catalog.leafwise`): each leaf goes to the
+    solid store under its key, which needs no turn at the catalog, so a rebuild
+    of hours keeps no other import or removal waiting, and ``progress`` says
+    how far it has come. Its script is not run. What can refuse the package
+    without a build -- a taken id, the caller's quota -- is asked before the
+    first leaf and again under the gate. The answer then carries ``rebuilt``,
+    saying so and what was kept. A root that is one solid has its script run
+    under the gate, as a format-1 package's step is.
 
     ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
     write of the root as they go to a format-1 package's.
@@ -496,13 +519,106 @@ async def _place_closure(
     verify = gated_once()
     began = asyncio.get_running_loop().time()
     opening = await to_completion(_answered(opened, package))
-    turn_deadline = _from_now(turn_deadline, began)
     # The opening gated both as it read them, so neither is gated again: the
     # closure's recipes, and the script it wrote, which the flatten held to
     # the gate and the reading to params a version can record. That is all a
     # check of the opening's one step asks.
     verify.gated(package)  # type: ignore[attr-defined]
     verify.gated(opening.package)  # type: ignore[attr-defined]
+    kit = await to_completion(
+        _kit(app, store, package, opening, overwrite, verify, progress, closing)
+    )
+    try:
+        turn_deadline = _from_now(turn_deadline, began)
+        return await to_completion(
+            _open_closure(
+                app,
+                store,
+                ledger,
+                package,
+                opening,
+                kit,
+                origin=origin,
+                recorded=recorded,
+                overwrite=overwrite,
+                expected_digest=expected_digest,
+                verify=verify,
+                turn_deadline=turn_deadline,
+                closing=closing,
+            )
+        )
+    finally:
+        if kit is not None:
+            await asyncio.to_thread(shutil.rmtree, kit.directory, ignore_errors=True)
+
+
+async def _kit(
+    app: FastAPI,
+    store: ScopedStore,
+    package: ClsPackage,
+    opening: ClosureOpening,
+    overwrite: bool,
+    verify: Verifier,
+    progress: leafwise.Progress | None,
+    closing: asyncio.Event | None,
+) -> leafwise.KitBuilt | None:
+    """The closure's kit rebuilt leaf by leaf into a directory of its own, which the
+    caller removes; ``None`` for a root that is one solid, which has none.
+
+    Answered as a step's rebuild is: a leaf that does not build refuses the
+    import (400, or 413 where the budget ran out), and a worker that gave
+    nothing is a 503.
+    """
+    plan = await _answered(importer.kit_plan, package, opening.root)
+    if plan is None:
+        return None
+    # Asked before hours of building, and again under the gate, where each is
+    # the one that holds.
+    if overwrite:
+        await _replaceable(store, opening.package)
+    else:
+        await _check_now(store, opening.package, verify)
+    await _refuse_past_room(app, store, opening)
+    directory = await _answered(importer.kit_directory)
+    try:
+        return await leafwise.rebuild_kit(
+            plan,
+            directory,
+            store=app.state.store,
+            solids=SolidStore.for_settings(settings),
+            settings=settings,
+            progress=progress,
+            closing=closing,
+        )
+    except BaseException as stopped:
+        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+        if isinstance(stopped, RebuildRefused | RebuildUnavailable):
+            await _answered(_refuse, importer.rebuild_refusal(stopped))
+        raise
+
+
+def _refuse(refusal: Exception) -> None:
+    raise refusal
+
+
+async def _open_closure(
+    app: FastAPI,
+    store: ScopedStore,
+    ledger: Ledger,
+    package: ClsPackage,
+    opening: ClosureOpening,
+    kit: leafwise.KitBuilt | None,
+    *,
+    origin: str,
+    recorded: Mapping[str, Any] | None,
+    overwrite: bool,
+    expected_digest: str | None,
+    verify: Verifier,
+    turn_deadline: float | None,
+    closing: asyncio.Event | None,
+) -> dict[str, Any]:
+    """:func:`_place_closure` from the gate on: the items kept and the root written
+    in, its step's files ``kit``'s where the kit was rebuilt leaf by leaf."""
 
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
@@ -529,19 +645,21 @@ async def _place_closure(
                     motion=opening.motion,
                     verify=verify,
                     opened=opening.root,
+                    rebuild=None if kit is None else kit.rebuild,
                 )
             except BaseException:
                 await _let_go(store, added)
                 raise
             return {
                 **placed,
+                **({} if kit is None else {"rebuilt": kit.said}),
                 "digest": package.canonical_digest,
                 "root": opening.root,
                 "keys": list(opening.sizes),
                 "opened_tree": await _is_root(app, placed["project_id"], opening.root),
             }
 
-    return await to_completion(guarded())
+    return await guarded()
 
 
 async def _is_root(app: FastAPI, project_id: int, root: str) -> bool:
@@ -787,8 +905,13 @@ async def _write_in(
     motion: bytes | None = None,
     verify: Verifier,
     opened: str | None = None,
+    rebuild: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Write the package into the catalog and load it. The caller holds the gate.
+
+    ``rebuild``, given, stands for the build of the package's steps
+    (:func:`~cadless.catalog.importer.stage_package`): a kit rebuilt leaf by
+    leaf hands over what that left.
 
     ``opened`` is the root of the closure the caller opened ``package`` from,
     where it did: the load then takes the item to be that root without reading
@@ -825,6 +948,7 @@ async def _write_in(
             installed_by=store.principal.key,
             motion=motion,
             verify=verify,
+            rebuild=rebuild,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -1033,7 +1033,12 @@ def _staged(
         _write_entries(package, (step.code for step in manifest.steps), staging)
         if signed is None:
             rebuilt = _rebuild(
-                manifest, staging, rebuild, config or settings, _most_step_code(package)
+                manifest,
+                staging,
+                rebuild,
+                config or settings,
+                _most_step_code(package),
+                _rebuild_caps.MOST_KIT_KEPT_BYTES if package.opening else None,
             )
             manifest = _as_rebuilt(manifest, rebuilt, staging)
             if motion is not None:
@@ -1069,13 +1074,8 @@ def _staged(
             # Read where it was staged, so it can name the server's directories.
             said = told_logged(str(exc), logger, "an imported item would not load")
             raise CatalogImportError(f"the imported item would not load: {said}") from exc
-    except RebuildRefused as exc:
-        refusal = CatalogImportTooLarge if exc.too_large else CatalogImportError
-        raise refusal(f"this package was not imported: {exc}") from exc
-    except RebuildUnavailable as exc:
-        raise CatalogImportNoBuilder(
-            f"this package was not imported: {exc}", transient=exc.transient
-        ) from exc
+    except (RebuildRefused, RebuildUnavailable) as exc:
+        raise rebuild_refusal(exc) from exc
     except OSError as exc:
         logger.exception("could not write the imported catalog into %s", staging)
         raise CatalogImportUnavailable("could not write the imported catalog") from exc
@@ -1440,9 +1440,11 @@ def _rebuild(
     rebuild: Rebuilder | None,
     config: Settings,
     most_code: int,
+    most_kept: int | None = None,
 ) -> list[RebuiltStep]:
     """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``,
-    each held to ``most_code`` bytes."""
+    each held to ``most_code`` bytes, and their files together to ``most_kept``
+    where one is given."""
     return rebuild_steps(
         _StepCodes(staging, manifest.steps),
         staging / "artifacts",
@@ -1450,6 +1452,7 @@ def _rebuild(
         settings=config,
         rebuild=rebuild,
         most_code=most_code,
+        most_kept=most_kept,
     )
 
 
@@ -2001,6 +2004,54 @@ class ClosureOpening:
     sizes: Mapping[str, int]
     root: str
     motion: bytes | None = None
+
+
+def closure_items(package: ClsPackage) -> dict[str, ItemV2]:
+    """The items of the closure ``package`` carries, by key, each read and checked
+    as :func:`import_closure` reads it.
+
+    For a caller that builds the closure rather than keeps it. It parses each
+    item's recipe in this process, so it is for a package whose code a confined
+    reading has already read within its limits (:mod:`cadless.catalog.confined`).
+    Raises :class:`CatalogImportError` as :func:`import_closure` does.
+    """
+    return {key: found.item for key, found in _read_closure(package).items()}
+
+
+def kit_plan(package: ClsPackage, root: str):
+    """The plan to rebuild the closure ``package`` carries leaf by leaf
+    (:func:`cadless.catalog.leafwise.plan_of`), or ``None`` where its root is one
+    solid, whose script is run as any step's is.
+
+    Refuses as a rebuild does: :class:`CatalogImportNoBuilder` where this engine
+    has no build worker or the worker names no toolchain to key the leaves
+    with, and :class:`CatalogImportError` where the closure cannot be keyed.
+    """
+    from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
+    from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
+
+    items = closure_items(package)
+    try:
+        require_builder(settings)
+        scale = get_domain(items[root].domain).export_scale
+        return leafwise.plan_of(items, root, SolidStore.for_settings(settings), scale)
+    except (RebuildRefused, RebuildUnavailable) as exc:
+        raise rebuild_refusal(exc) from exc
+
+
+def kit_directory() -> Path:
+    """A new directory a kit's rebuild writes its files into before the item is
+    staged: in staging's own root, under its prefix, so one a crash leaves is
+    removed as any staged import's is."""
+    return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
+
+
+def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:
+    """The refusal of an import that ``exc``, a rebuild's, comes to."""
+    said = f"this package was not imported: {exc}"
+    if isinstance(exc, RebuildUnavailable):
+        return CatalogImportNoBuilder(said, transient=exc.transient)
+    return CatalogImportTooLarge(said) if exc.too_large else CatalogImportError(said)
 
 
 def closure_as_item(package: ClsPackage) -> ClosureOpening:

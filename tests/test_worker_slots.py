@@ -378,3 +378,54 @@ def test_a_build_the_worker_took_and_failed_is_not_unavailable(monkeypatch, repl
     res = run_code("result = Bx(1)", config=Settings(worker_url="http://worker:9000"))
 
     assert not res.ok and not res.unavailable
+
+
+def test_a_freed_slot_goes_to_whoever_has_waited_longest_not_to_whoever_asks_next():
+    # An import sends the worker a job a leaf from one thread, asking again the
+    # moment it gives the slot back; a build that asked meanwhile is next.
+    slots = worker._TurnSlots(1)
+    assert slots.acquire(timeout=1)
+    taken = []
+
+    def build():
+        assert slots.acquire(timeout=5)
+        taken.append("build")
+
+    waiting = threading.Thread(target=build)
+    waiting.start()
+    while not slots._waiting:
+        time.sleep(0.01)
+
+    slots.release()
+    # The import asks again at once, before the build's thread has run.
+    again = slots.acquire(timeout=0.2)
+    waiting.join()
+
+    assert taken == ["build"]
+    assert again is False
+
+
+def test_a_wait_for_a_slot_that_runs_out_leaves_no_place_in_the_queue():
+    slots = worker._TurnSlots(1)
+    assert slots.acquire(timeout=1)
+
+    assert slots.acquire(timeout=0.05) is False
+    slots.release()
+
+    # Handed to nobody: the one who gave up is not waiting for it.
+    assert slots.acquire(timeout=0.05) is True
+
+
+def test_the_report_of_a_leaf_a_signal_ended_says_its_memory(tmp_path):
+    (tmp_path / "memory.max").write_text("1073741824\n")
+    own = tmp_path / "own"
+    own.write_text("0::/\n")
+
+    said = worker._memory_said(900 * 2**20, 1024 * 2**20, root=str(tmp_path), own=str(own))
+
+    assert said == (
+        "; it had reached 900 MiB of memory, where a leaf may take 1024 MiB past the "
+        "kernel it loads and this worker is given 1024 MiB in all"
+    )
+    # A holder that said no peak: nothing is made up.
+    assert worker._memory_said(None, 1024 * 2**20, root=str(tmp_path), own=str(own)) == ""

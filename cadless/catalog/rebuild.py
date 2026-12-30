@@ -87,6 +87,14 @@ MOST_PLACED_PARTS = MAX_PARTS
 MOST_KEPT_BYTES = MAX_UNCOMPRESSED_BYTES
 MOST_KEPT_FILES = MAX_ENTRIES
 
+#: The most bytes an import keeps of the one step the engine wrote to open a
+#: closure: a kit's solids, each as a mesh and as a STEP, and its whole. A
+#: ceiling of its own, as the kit's script has (:data:`MOST_SCRIPT_BYTES`): a
+#: kit of hundreds of solids keeps more than any package of files may bring,
+#: and nothing of it was brought, every byte being what the engine built. No
+#: higher, since it is what one sender's import may leave on the data volume.
+MOST_KIT_KEPT_BYTES = 8 * MAX_UNCOMPRESSED_BYTES
+
 #: Seconds of rebuilding after which an import starts no further step; each
 #: step's clock is also cut to what is left of them. Each step otherwise has the
 #: bake clock, the one items are authored under, so a kit that took minutes to
@@ -206,6 +214,7 @@ def rebuild_steps(
     rebuild: Rebuilder | None = None,
     clock: Callable[[], float] = time.monotonic,
     most_code: int | None = None,
+    most_kept: int | None = None,
 ) -> list[RebuiltStep]:
     """Rebuild each step's code in order into ``out_dir``, or refuse the package.
 
@@ -223,6 +232,8 @@ def rebuild_steps(
 
     ``most_code`` is the most bytes a step's code may hold: a step's cap unless
     given, and the script's for the step the engine wrote to open a closure.
+    ``most_kept`` is the most bytes the steps' rebuilds may leave together:
+    :data:`MOST_KEPT_BYTES` unless given.
 
     Raises :class:`RebuildRefused` past :data:`MOST_STEPS`, for a step's code
     past ``most_code`` before it is built, when a step's code does not
@@ -230,7 +241,7 @@ def rebuild_steps(
     solid that would not be read back to be measured again, for a step of more
     than :data:`MOST_PARTS` parts kept in part files or :data:`MOST_PLACED_PARTS`
     kept in solids, when what the steps rebuilt so far comes to more than
-    :data:`MOST_KEPT_BYTES` or :data:`MOST_KEPT_FILES`, and when the budget runs
+    ``most_kept`` bytes or :data:`MOST_KEPT_FILES`, and when the budget runs
     out; and :class:`RebuildUnavailable` when nothing could run it.
     """
     refuse_past_step_cap(len(codes))
@@ -244,6 +255,7 @@ def rebuild_steps(
     # step's code held to the end.
     keys: dict[tuple[str, str | None], tuple[str | None, str | None]] = {}
     kept_bytes = kept_files = 0
+    most_kept = MOST_KEPT_BYTES if most_kept is None else most_kept
     for index, code in enumerate(codes, start=1):
         encoded = code.encode("utf-8")
         refuse_past_code_cap(index, len(encoded), most_code)
@@ -307,11 +319,11 @@ def rebuild_steps(
             )
         kept_files += len(files)
         kept_bytes += sum(path.stat().st_size for path in files.values())
-        if kept_files > MOST_KEPT_FILES or kept_bytes > MOST_KEPT_BYTES:
+        if kept_files > MOST_KEPT_FILES or kept_bytes > most_kept:
             raise RebuildRefused(
                 f"by step {index} this package's rebuild came to {kept_files} files of "
                 f"{kept_bytes} bytes, and an import keeps at most {MOST_KEPT_FILES} files of "
-                f"{MOST_KEPT_BYTES} bytes",
+                f"{most_kept} bytes",
                 too_large=True,
             )
         # Per toolchain as well: one script built on two toolchains is two leaves.

@@ -67,6 +67,8 @@ class _Job:
     #: dropped to make room, since its answer has already been given.
     read_settled: bool = False
     task: asyncio.Task | None = None
+    #: What says how far the work has come while it runs, where it says.
+    progress: Callable[[], dict[str, Any]] | None = None
 
 
 class Jobs:
@@ -127,18 +129,22 @@ class Jobs:
             return False
         return True
 
-    def start(self, owner: str, work: Work) -> str:
+    def start(
+        self, owner: str, work: Work, *, progress: Callable[[], dict[str, Any]] | None = None
+    ) -> str:
         """Start ``work`` as a job filed under ``owner``, and return its id.
 
         Raises :class:`JobsFull`, calling nothing, when there is no room for it.
         ``work`` is called here, after that check, so a refused job leaves no
-        coroutine behind that was never awaited.
+        coroutine behind that was never awaited. ``progress``, given, is called
+        each time the job is read while it runs, and what it returns is told
+        as the job's ``progress``.
         """
         if not self.has_room(owner):
             raise JobsFull("as many jobs are running here as this machine will run at once")
         self._make_room(owner)
         job_id = secrets.token_urlsafe(32)
-        job = _Job(owner=owner)
+        job = _Job(owner=owner, progress=progress)
         deadline = asyncio.get_running_loop().time() + self._deadline_secs
         self._jobs[job_id] = job
         job.task = asyncio.create_task(self._run(job, work(deadline, self._closing)))
@@ -161,6 +167,8 @@ class Jobs:
             view["result"] = job.result
         elif job.state == "refused":
             view.update(job.refusal or {})
+        elif job.progress is not None:
+            view["progress"] = job.progress()
         return view
 
     def running(self, owner: str) -> int:

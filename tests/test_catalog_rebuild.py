@@ -652,3 +652,24 @@ def test_the_code_caps_are_the_ones_decided():
     about what an import may cost this process."""
     assert rebuilding.MOST_CODE_BYTES == 512 * 1024
     assert rebuilding.MOST_PACKAGE_CODE_BYTES == 2 * 1024 * 1024
+
+
+def test_the_steps_files_are_held_to_the_ceiling_the_caller_names(tmp_path):
+    # A kit's opened step has a ceiling of its own: named, it is the one that holds.
+    with pytest.raises(RebuildRefused) as refused:
+        rebuild_steps(
+            ["result = 1\n"],
+            tmp_path / "held",
+            scale=1.0,
+            settings=Settings(),
+            rebuild=_Builder(),
+            most_kept=0,
+        )
+
+    assert refused.value.too_large
+    assert "keeps at most 2000 files of 0 bytes" in str(refused.value)
+    # Named none, a step is held to what a package may bring, as it always was.
+    kept = rebuild_steps(
+        ["result = 1\n"], tmp_path / "plain", scale=1.0, settings=Settings(), rebuild=_Builder()
+    )
+    assert [step.index for step in kept] == [1]

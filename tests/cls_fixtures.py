@@ -235,6 +235,9 @@ def rebuild_without_a_worker(monkeypatch) -> FakeRebuild:
     fake = FakeRebuild()
     real = importer.rebuild_steps
     builder_stood_in(monkeypatch)
+    # No worker builds a kit's leaves here either: its script goes to the
+    # stand-in, as a root of one solid's does.
+    monkeypatch.setattr(importer, "kit_plan", lambda package, root: None)
     monkeypatch.setattr(
         importer,
         "rebuild_steps",

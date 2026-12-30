@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -270,6 +271,223 @@ def merge(
         np.vstack(normals).astype(np.float32) if with_normals else None,
         np.concatenate(faces).astype(np.uint32),
     )
+
+
+#: The turn the kernel's writer gives a file's root node: the build's Z up to
+#: glTF's Y up, a quarter turn about X. Under it a file's positions are in the
+#: build's own frame, in metres.
+_ROOT_TURN = [-0.7071067811865475, 0.0, 0.0, 0.7071067811865475]
+_METRES = 0.001
+
+
+class InstancedTooLarge(ValueError):
+    """The whole would be a larger file than its caller writes."""
+
+
+def write_instanced(
+    path: str | os.PathLike,
+    solids: Sequence[str | os.PathLike],
+    parts: Sequence[Mapping],
+    *,
+    most_bytes: int,
+) -> int:
+    """Write the binary glTF of a build kept in solids to ``path``; return its size.
+
+    ``solids`` are the build's kept GLBs in the solids' order, each a solid at
+    its own origin as the kernel's writer leaves one; ``parts`` its parts in
+    part order, each ``{"name", "path", "group_ids", "color", "solid",
+    "location"}``, the location twelve numbers in millimetres. The file is laid
+    out as the kernel's writer lays out a whole build: a root turning Z up to Y
+    up, under it a node for each part and for each group, named as the parts
+    name them, and each solid's mesh data held once however many parts place
+    it. A part with a colour draws its solid with a material of that colour.
+
+    No kernel and no mesh decoded: each solid's binary chunk is copied as it
+    is, one file at a time, so the memory held is the largest solid's and the
+    document's. Raises :class:`InstancedTooLarge`, with nothing written, where
+    the file would be past ``most_bytes``, and ``ValueError`` where a solid is
+    no binary glTF this reads or a part places none of them.
+    """
+    document: dict = {
+        "asset": {"version": "2.0", "generator": "cadless instanced assembly"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"children": [], "rotation": list(_ROOT_TURN)}],
+        "meshes": [],
+        "accessors": [],
+        "bufferViews": [],
+        "buffers": [{"byteLength": 0}],
+    }
+    materials: list[dict] = []
+    # For each solid: where its binary chunk lies in its file, and what it draws,
+    # each a mesh of the whole and the matrix placing it under a part's node.
+    chunks: list[tuple[int, int]] = []
+    draws: list[list[tuple[np.ndarray, int]]] = []
+    offset = 0
+    from_root = np.linalg.inv(pose_matrix([0.0, 0.0, 0.0, *_ROOT_TURN]))
+    for solid in solids:
+        with open(solid, "rb") as held:
+            head = held.read(HEAD_BYTES)
+            size = json_length(head)
+            read = head + held.read(size + _CHUNK.size)
+        own, _ = _chunks(read, need_binary=False)
+        at = HEAD_BYTES + size
+        if at + _CHUNK.size > len(read):
+            raise ValueError("a binary glTF holds no binary chunk")
+        length, kind = _CHUNK.unpack_from(read, at)
+        if kind != _BIN or length % 4:
+            raise ValueError("a binary glTF holds no binary chunk a whole can copy")
+        chunks.append((at + _CHUNK.size, length))
+        views, accessors = len(document["bufferViews"]), len(document["accessors"])
+        own_views, own_accessors = len(_list(own, "bufferViews")), len(_list(own, "accessors"))
+        for view in _list(own, "bufferViews"):
+            if not isinstance(view, dict) or view.get("buffer", 0) != 0:
+                raise ValueError("a solid's mesh data is not in its one binary chunk")
+            end = _offset(view.get("byteOffset", 0)) + _offset(view.get("byteLength"))
+            if end > length:
+                raise ValueError("a buffer view runs past its binary chunk")
+            moved = {**view, "buffer": 0, "byteOffset": offset + _offset(view.get("byteOffset", 0))}
+            document["bufferViews"].append(moved)
+        for accessor in _list(own, "accessors"):
+            if not isinstance(accessor, dict) or "sparse" in accessor:
+                raise ValueError("an accessor is not one a whole can copy")
+            moved = dict(accessor)
+            if "bufferView" in moved:
+                moved["bufferView"] = views + _below(moved["bufferView"], own_views)
+            document["accessors"].append(moved)
+        drawn: list[tuple[np.ndarray, int]] = []
+        copied: dict[int, int] = {}
+        for world, mesh in _drawn(own):
+            if id(mesh) not in copied:
+                copied[id(mesh)] = len(document["meshes"])
+                document["meshes"].append(
+                    {
+                        "primitives": [
+                            _moved_primitive(p, accessors, own_accessors)
+                            for p in _list(mesh, "primitives")
+                        ]
+                    }
+                )
+            drawn.append((from_root @ world, copied[id(mesh)]))
+        draws.append(drawn)
+        offset += length
+    document["buffers"][0]["byteLength"] = offset
+
+    def node_of(part: Mapping) -> int:
+        solid = part.get("solid")
+        if type(solid) is not int or not 0 <= solid < len(draws):
+            raise ValueError(f"a part places solid {solid!r}, which is not kept")
+        rows = [float(v) for v in part["location"]]
+        if len(rows) != 12 or not all(math.isfinite(v) for v in rows):
+            raise ValueError("a part's location is not twelve finite numbers")
+        placed = np.array([rows[0:4], rows[4:8], rows[8:12], [0.0, 0.0, 0.0, 1.0]])
+        placed[:3, 3] *= _METRES
+        node: dict = {"name": str(part.get("name", "")), "matrix": column_major(placed)}
+        tint = None
+        if part.get("color") is not None:
+            rgba = [float(c) for c in part["color"]]
+            tint = len(materials)
+            materials.append({"pbrMetallicRoughness": {"baseColorFactor": rgba}})
+        uses = []
+        for local, mesh in draws[solid]:
+            if tint is not None:
+                painted = [
+                    {**primitive, "material": tint}
+                    for primitive in document["meshes"][mesh]["primitives"]
+                ]
+                document["meshes"].append({"primitives": painted})
+                mesh = len(document["meshes"]) - 1
+            uses.append((local, mesh))
+        if len(uses) == 1 and np.allclose(uses[0][0], np.eye(4), atol=1e-12):
+            node["mesh"] = uses[0][1]
+        else:
+            at = len(document["nodes"])
+            node["children"] = list(range(at + 1, at + 1 + len(uses)))
+            document["nodes"].append(node)
+            document["nodes"].extend(
+                {"matrix": column_major(local), "mesh": mesh} for local, mesh in uses
+            )
+            return at
+        document["nodes"].append(node)
+        return len(document["nodes"]) - 1
+
+    def gather(members: list[Mapping], depth: int) -> list[int]:
+        """The nodes of ``members`` under their groups from ``depth`` down, as the
+        kernel's whole groups a build's parts: a group is one run of parts."""
+        children: list[int] = []
+        start = 0
+        while start < len(members):
+            part = members[start]
+            ids = list(part.get("group_ids") or ())
+            if len(ids) <= depth:
+                children.append(node_of(part))
+                start += 1
+                continue
+            end = start
+            while end < len(members):
+                other = list(members[end].get("group_ids") or ())
+                if len(other) <= depth or other[depth] != ids[depth]:
+                    break
+                end += 1
+            inner = gather(list(members[start:end]), depth + 1)
+            names = list(part.get("path") or ())
+            document["nodes"].append(
+                {"name": str(names[depth]) if depth < len(names) else "", "children": inner}
+            )
+            children.append(len(document["nodes"]) - 1)
+            start = end
+        return children
+
+    document["nodes"][0]["children"] = gather(list(parts), 0)
+    if not document["nodes"][0]["children"]:
+        raise ValueError("the parts draw nothing")
+    if materials:
+        document["materials"] = materials
+    text = json.dumps(document, separators=(",", ":"), allow_nan=False).encode()
+    text += b" " * (-len(text) % 4)
+    total = _GLB_HEADER.size + 2 * _CHUNK.size + len(text) + offset
+    if total > most_bytes:
+        raise InstancedTooLarge(f"the whole would be {total} bytes, past {most_bytes}")
+    with open(path, "xb") as out:
+        out.write(_GLB_HEADER.pack(b"glTF", 2, total))
+        out.write(_CHUNK.pack(len(text), _JSON))
+        out.write(text)
+        out.write(_CHUNK.pack(offset, _BIN))
+        for solid, (at, length) in zip(solids, chunks, strict=True):
+            with open(solid, "rb") as held:
+                held.seek(at)
+                left = length
+                while left:
+                    block = held.read(min(left, 1 << 20))
+                    if not block:
+                        raise ValueError("a solid's binary chunk ends before its length")
+                    out.write(block)
+                    left -= len(block)
+    return total
+
+
+def _below(value: object, count: int) -> int:
+    if type(value) is not int or not 0 <= value < count:
+        raise ValueError("a file names something it does not hold")
+    return value
+
+
+def _moved_primitive(primitive: object, accessors: int, held: int) -> dict:
+    """``primitive`` naming its accessors, of the ``held`` its file holds, as the whole
+    numbers them from ``accessors`` on; its material left out."""
+    if not isinstance(primitive, dict) or not isinstance(primitive.get("attributes"), dict):
+        raise ValueError("a primitive is not an object with attributes")
+    if primitive.get("mode", _TRIANGLES) != _TRIANGLES:
+        raise ValueError("a mesh draws something other than triangles")
+    moved: dict = {
+        "attributes": {
+            str(name): accessors + _below(at, held) for name, at in primitive["attributes"].items()
+        },
+        "mode": _TRIANGLES,
+    }
+    if "indices" in primitive:
+        moved["indices"] = accessors + _below(primitive["indices"], held)
+    return moved
 
 
 def drawn_counts(data: bytes, *, most_uses: int) -> tuple[int, int]:

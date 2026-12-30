@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -1302,6 +1303,11 @@ class _LeafChannel:
             raise
         self.holder: int | None = None
         self._read, self._solid, self._result = False, None, None
+        #: The most memory the child held at once, in bytes, as its holder said
+        #: it once the child had ended; ``None`` where it said none.
+        self.peak: int | None = None
+        #: Whether a signal ended the child, set by whoever ran it.
+        self.signalled = False
 
     @property
     def recipe(self) -> str:
@@ -1354,6 +1360,9 @@ class _LeafChannel:
                     child = int(said[6:]) if said[6:].isdigit() else None
                 elif said == b"ended":
                     ended = True
+                elif said.startswith(b"peak ") and said[5:].isdigit() and len(said) < 32:
+                    # In kilobytes, as the system counts a process's memory.
+                    self.peak = int(said[5:]) * 1024
             keep = None
             from_the_child = sender is not None and sender == child and not ended
             if from_the_child and not flags & socket.MSG_TRUNC:
@@ -1487,7 +1496,10 @@ def _built(
                 channel=channel,
             )
         if not ran.ok:
-            return ran.error or "the leaf did not build", ran.timed_out
+            said = ran.error or "the leaf did not build"
+            if channel is not None and channel.signalled and not ran.timed_out:
+                said += _memory_said(channel.peak, budget)
+            return said, ran.timed_out
         try:
             if channel is not None:
                 held = channel.solid()
@@ -1523,6 +1535,42 @@ def _built(
         if channel is not None:
             channel.close()
 
+
+def _memory_said(
+    peak: int | None,
+    budget: int | None,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+) -> str:
+    """What is added to the report of a leaf a signal ended, of its memory: the most
+    it held, what a leaf may take, and what this worker is given in all.
+
+    A leaf past its own limit and one the system killed for the worker's end
+    alike, and neither says which it was. So the numbers are said: whoever
+    sizes the worker reads which of the two the leaf had reached. Nothing where
+    its holder said no peak, as off Linux.
+    """
+    if peak is None:
+        return ""
+    said = f"; it had reached {peak // _MIB} MiB of memory"
+    if budget is not None:
+        said += f", where a leaf may take {budget // _MIB} MiB past the kernel it loads"
+    caps = []
+    at = where = _own_cgroup(root, own)
+    while True:
+        cap = _cgroup_value(os.path.join(at, "memory.max"))
+        if isinstance(cap, int):
+            caps.append(cap)
+        above = os.path.dirname(at)
+        if os.path.normpath(at) == os.path.normpath(root) or above == at or not where:
+            break
+        at = above
+    if caps:
+        said += f" and this worker is given {min(caps) // _MIB} MiB in all"
+    return said
+
+
+_MIB = 1024 * 1024
 
 #: Whether a build's child runs held by :mod:`cadless._held`, which stops all it
 #: starts: Linux's, where a process can hold what its descendants orphan.
@@ -1629,6 +1677,8 @@ def _run_child(
     # A leaf's result is the one on its socket: its stdout is a pipe another
     # process could have opened before the leaf was undumpable.
     payload = channel.result() if channel is not None else _parse_payload(proc.stdout)
+    if channel is not None:
+        channel.signalled = proc.returncode < 0
     ended = (
         ended_on_signal(proc.returncode, memory_limited=memory_limited)
         if proc.returncode < 0
@@ -1830,17 +1880,63 @@ def solids_request_cap(cfg: Settings) -> int:
     return cfg.worker_measure_max_bytes * 4 // 3 + MAX_PARTS * 1024
 
 
+class _TurnSlots:
+    """``size`` slots, each handed to whoever has waited longest.
+
+    In the order they asked, where a plain semaphore hands a freed slot to
+    whichever thread runs first: an import sends the worker a job a leaf, one
+    after another from one thread, and would take the slot back each time
+    ahead of a build that had waited through the job before. In turn, a build
+    waits behind at most the one job running when it asked, and behind those
+    that asked before it.
+    """
+
+    def __init__(self, size: int) -> None:
+        self._free = size
+        self._size = size
+        self._lock = threading.Lock()
+        self._waiting: deque[threading.Event] = deque()
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        """Take a slot, waiting up to ``timeout`` seconds for a turn; whether one was taken."""
+        with self._lock:
+            # None is free while anyone waits: a slot given back goes to them.
+            if self._free > 0:
+                self._free -= 1
+                return True
+            turn = threading.Event()
+            self._waiting.append(turn)
+        if turn.wait(timeout):
+            return True
+        with self._lock:
+            # Handed the slot between the wait ending and the lock: it is taken.
+            if turn.is_set():
+                return True
+            self._waiting.remove(turn)
+            return False
+
+    def release(self) -> None:
+        """Give a slot back: to the one who has waited longest, or to no one yet."""
+        with self._lock:
+            if self._waiting:
+                self._waiting.popleft().set()
+                return
+            if self._free >= self._size:
+                raise ValueError("a slot given back that was not taken")
+            self._free += 1
+
+
 #: One gate per cap, shared by every build in this process, so the cap holds
 #: across threads, turns and requests rather than per settings snapshot.
-_SLOTS: dict[int, threading.BoundedSemaphore] = {}
+_SLOTS: dict[int, _TurnSlots] = {}
 _SLOTS_LOCK = threading.Lock()
 
 
-def _slots(size: int) -> threading.BoundedSemaphore:
+def _slots(size: int) -> _TurnSlots:
     with _SLOTS_LOCK:
         gate = _SLOTS.get(size)
         if gate is None:
-            gate = _SLOTS[size] = threading.BoundedSemaphore(size)
+            gate = _SLOTS[size] = _TurnSlots(size)
         return gate
 
 

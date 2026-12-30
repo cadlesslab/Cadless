@@ -208,7 +208,11 @@ def test_the_holder_sets_the_child_s_limits_and_hands_on_what_it_is_named():
     assert out.splitlines() == ["7 1000", "[]", "handed"]
     # Each under the holder's own credentials, which nothing else can send with.
     child = int(reports[0][0].split()[1])
-    assert reports == [(b"child %d" % child, holder.pid), (b"ended", holder.pid)]
+    assert reports[:2] == [(b"child %d" % child, holder.pid), (b"ended", holder.pid)]
+    # Then the most memory the child held, in kilobytes: an interpreter's, at least.
+    [(peak, sender)] = reports[2:]
+    assert sender == holder.pid
+    assert peak.startswith(b"peak ") and int(peak[5:]) > 1024
     assert child != holder.pid
 
 

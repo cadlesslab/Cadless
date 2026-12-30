@@ -173,6 +173,10 @@ def main(argv: list[str]) -> int:
     # number is free again from here, so whatever comes from it after this
     # is not the child.
     _say(report, b"ended")
+    # The most memory any process the build ran held at once, as the system
+    # counted it for the processes this one waited for: said after the end, so
+    # a caller that reads none of it loses nothing it read before.
+    _say(report, b"peak %d" % resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
     # The stop holds a descriptor for each process it kills, and the build
     # decides how many there are: raised only now, so the child ran under the
     # limit it was given. Not raised, the stop is still made, under the lower one.
