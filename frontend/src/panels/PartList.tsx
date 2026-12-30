@@ -12,10 +12,9 @@ import { Button } from "../components";
 import type { PartTreeNode, PublishedPartTree } from "../viewport/partTree";
 import { useViewport, viewportStore } from "../viewport/viewportStore";
 import { type PartRow, partRows, rowGroups } from "./partRows";
-import { useRowWindow } from "./rowWindow";
+import { rowHeight, useRowWindow } from "./rowWindow";
 
-/** How tall a row of a windowed list is, in pixels: `.part-list .windowed > li`
- * is given the same height, since the rows left out are stood in for by room. */
+/** How tall a row of a windowed list is, in pixels. */
 export const PART_ROW_PX = 26;
 
 /** The rows of `tree` where it was read from this version's whole-assembly file
@@ -151,7 +150,18 @@ export function PartList({ version }: { version: Version }) {
     [],
   );
 
-  if (rows.length === 0) return null;
+  if (rows.length === 0) {
+    // Kept in solids alone, and the read of its parts failed: said, since a
+    // kit drawn as one piece with no list reads as a model of one part.
+    if (!version.kept_parts_unread) return null;
+    return (
+      <section className="part-list" aria-label="Parts">
+        <p className="part-list-title" role="status">
+          This model's parts could not be read. Show it again to try again.
+        </p>
+      </section>
+    );
+  }
   const shown = held.windowed ? nodes.slice(held.start, held.end) : nodes;
   const className = [grouped ? "part-tree" : "", held.windowed ? "windowed" : ""].join(" ").trim();
 
@@ -170,7 +180,11 @@ export function PartList({ version }: { version: Version }) {
           </Button>
         )}
       </div>
-      <ul className={className || undefined} onScroll={held.windowed ? held.onScroll : undefined}>
+      <ul
+        className={className || undefined}
+        style={held.windowed ? rowHeight(PART_ROW_PX) : undefined}
+        onScroll={held.windowed ? held.onScroll : undefined}
+      >
         {held.before > 0 && <li aria-hidden="true" style={{ height: held.before }} />}
         {shown.map((node, i) => (
           <TreeRow

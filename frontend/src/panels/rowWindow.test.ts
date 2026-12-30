@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
 
-import { WINDOW_FROM, WINDOW_ROWS, rowWindow } from "./rowWindow";
+import { WINDOW_FROM, WINDOW_ROWS, rowHeight, rowWindow } from "./rowWindow";
 
 describe("rowWindow", () => {
   it("holds every row of a list no longer than the bound", () => {
     expect(rowWindow(WINDOW_FROM, 5000, 26)).toEqual({
       windowed: false, start: 0, end: WINDOW_FROM, before: 0, after: 0,
     });
+  });
+
+  it("windows a list from one row past a hundred", () => {
+    // Policy lock: a list of a hundred rows renders as it always did, and the
+    // cost of rendering every row is paid from the next one up.
+    expect(WINDOW_FROM).toBe(100);
+    expect(rowWindow(100, 0, 26).windowed).toBe(false);
+    expect(rowWindow(101, 0, 26)).toMatchObject({ windowed: true, start: 0, end: WINDOW_ROWS });
+  });
+
+  it("says a row's height once, for the stylesheet to read", () => {
+    expect(rowHeight(26)).toEqual({ "--row-px": "26px" });
   });
 
   it("holds a fixed number of rows of a longer list, and leaves room for the rest", () => {

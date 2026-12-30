@@ -39,10 +39,9 @@ import {
   shareUrl,
   wholeKinds,
 } from "./exportFormats";
-import { rowWindow } from "./rowWindow";
+import { rowHeight, rowWindow } from "./rowWindow";
 
-/** How tall a row of the windowed list of distinct parts is, in pixels:
- * `.export-parts.windowed > li` is given the same height. */
+/** How tall a row of the windowed list of distinct parts is, in pixels. */
 export const EXPORT_ROW_PX = 32;
 import {
   DEFAULT_CLOSING,
@@ -500,6 +499,7 @@ export function ExportShare({ version }: { version: Version }) {
       {distinct && (
         <ul
           className={heldParts.windowed ? "export-parts windowed" : "export-parts"}
+          style={heldParts.windowed ? rowHeight(EXPORT_ROW_PX) : undefined}
           aria-label="Parts"
           onScroll={heldParts.windowed ? (e) => setPartsTop(e.currentTarget.scrollTop) : undefined}
         >

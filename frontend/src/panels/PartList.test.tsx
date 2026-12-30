@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { drawnUrl, type PartRef, type Version } from "../api";
 import type { PartTreeNode } from "../viewport/partTree";
 import { viewportStore } from "../viewport/viewportStore";
-import { PartList } from "./PartList";
+import { PART_ROW_PX, PartList } from "./PartList";
 
 const NAMES = ["chassis", "shell", "wheel_fl"];
 
@@ -265,6 +265,8 @@ describe("PartList, of a version kept in solids alone", () => {
     expect(screen.getByText("Parts · 517")).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox")).toHaveLength(60);
     expect(screen.queryByRole("checkbox", { name: "piece 200" })).not.toBeInTheDocument();
+    // The height the room above and below is counted in is the rows' own.
+    expect(list.style.getPropertyValue("--row-px")).toBe(`${PART_ROW_PX}px`);
 
     Object.defineProperty(list, "scrollTop", { value: 200 * 26, configurable: true });
     fireEvent.scroll(list);
@@ -280,6 +282,12 @@ describe("PartList, of a version kept in solids alone", () => {
     act(() => viewportStore.selectPart(240));
 
     expect(screen.getByRole("checkbox", { name: "piece 240 × 2" }).closest("label")).toHaveClass("selected");
+  });
+
+  it("says so where the parts could not be read", () => {
+    render(<PartList version={{ ...kit(5, 2), kept_parts: undefined, kept_parts_unread: true }} />);
+
+    expect(screen.getByRole("status")).toHaveTextContent("parts could not be read");
   });
 
   it("lists nothing in parts until the parts have been sent", () => {

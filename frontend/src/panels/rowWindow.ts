@@ -5,7 +5,7 @@
  * `WINDOW_FROM` rows a list is scrolled in a box of its own and holds only the
  * rows in view and a few either side, with the room the rest would take left
  * empty above and below; a shorter list is rendered whole, as it always was. */
-import { useCallback, useState, type UIEvent } from "react";
+import { useCallback, useState, type CSSProperties, type UIEvent } from "react";
 
 /** A list of more rows than this is windowed. */
 export const WINDOW_FROM = 100;
@@ -37,6 +37,11 @@ export function rowWindow(count: number, top: number, rowPx: number): RowWindow 
   const end = start + WINDOW_ROWS;
   return { windowed: true, start, end, before: start * rowPx, after: (count - end) * rowPx };
 }
+
+/** The style that makes each row of a windowed list `rowPx` tall: the one
+ * place the height is said, read by the stylesheet as `--row-px`, so the room
+ * counted for the rows left out and the rows drawn cannot disagree. */
+export const rowHeight = (rowPx: number) => ({ "--row-px": `${rowPx}px` }) as CSSProperties;
 
 /** The window of a list of `count` rows as it is scrolled: what to render, the
  * handler its scrolling box takes, and `reveal`, which brings a row into the
