@@ -906,3 +906,30 @@ def test_the_least_a_part_adds_to_a_whole_is_no_more_than_it_does(tmp_path):
     size = scene_mesh.write_instanced(tmp_path / "a.glb", files, parts, most_bytes=1 << 20)
 
     assert scene_mesh.write_instanced(tmp_path / "b.glb", files, parts, most_bytes=size) == size
+
+
+def test_the_least_a_coloured_part_adds_holds_for_primitives_that_name_nothing(tmp_path):
+    # The shortest primitive a file can hold names no attribute: twenty of them
+    # in one mesh, drawn by coloured parts, in a whole just within its size.
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {}}] * 20}],
+        "buffers": [{"byteLength": 4}],
+    }
+    text = json.dumps(document, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    solid = tmp_path / "bare.glb"
+    solid.write_bytes(
+        scene_mesh._GLB_HEADER.pack(b"glTF", 2, 12 + 8 + len(text) + 8 + 4)
+        + scene_mesh._CHUNK.pack(len(text), scene_mesh._JSON)
+        + text
+        + scene_mesh._CHUNK.pack(4, scene_mesh._BIN)
+        + bytes(4)
+    )
+    parts = [{**_placing(0, [1.0, 0.0, 0.0, 1.0]), "name": ""}] * 50
+    size = scene_mesh.write_instanced(tmp_path / "a.glb", [solid], parts, most_bytes=1 << 20)
+
+    assert scene_mesh.write_instanced(tmp_path / "b.glb", [solid], parts, most_bytes=size) == size
