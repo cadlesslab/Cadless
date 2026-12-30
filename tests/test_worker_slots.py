@@ -429,3 +429,155 @@ def test_the_report_of_a_leaf_a_signal_ended_says_its_memory(tmp_path):
     )
     # A holder that said no peak: nothing is made up.
     assert worker._memory_said(None, 1024 * 2**20, root=str(tmp_path), own=str(own)) == ""
+
+
+def _waiter(slots, taken, name, **given):
+    """A thread that takes a slot as ``name`` and gives it back, started and waiting."""
+    queued = len(slots._waiting)
+
+    def take():
+        if slots.take(5, **given) is not None:
+            taken.append(name)
+            slots.release()
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    while len(slots._waiting) == queued:
+        time.sleep(0.01)
+    return thread
+
+
+def test_three_waiting_for_a_slot_are_served_in_the_order_they_asked():
+    slots = worker._TurnSlots(1)
+    assert slots.acquire(timeout=1)
+    taken = []
+    threads = [_waiter(slots, taken, name) for name in ("first", "second", "third")]
+
+    slots.release()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert taken == ["first", "second", "third"]
+
+
+def _items(cfg, wall, *, kit):
+    build = {"name": "", "solids": [{"key": "a" * 64, "brep": ""}], "parts": []}
+    return worker.run_items(build, export_dir="", kinds=("glb",), config=cfg, wall=wall, kit=kit)
+
+
+def test_builds_sent_while_a_kit_s_leaf_runs_wait_it_out_and_go_before_its_next_leaf(
+    monkeypatch,
+):
+    # A leaf holds the slot for longer than a build's whole clock. Each build
+    # sent meanwhile waits for the leaf to end, however short its own clock,
+    # and is served before the kit's next leaf; none is refused as busy.
+    order, release = [], threading.Event()
+    in_leaf = threading.Event()
+
+    def remote(route, body, export_dir, cfg, wall, *, waits_until):
+        if route == "/items":
+            in_leaf.set()
+            release.wait(timeout=10)
+        order.append((route, waits_until - time.monotonic() > 0))
+        return ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_remote", remote)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=1, exec_timeout_secs=0.3)
+    results = []
+    leaf = threading.Thread(target=lambda: results.append(_items(cfg, 20.0, kit=True)))
+    leaf.start()
+    assert in_leaf.wait(timeout=5)
+    gate = worker._slots(1)
+    builds = []
+    for _ in range(3):
+        queued = len(gate._waiting)
+        builds.append(
+            threading.Thread(target=lambda: results.append(run_code("r = 1", config=cfg)))
+        )
+        builds[-1].start()
+        while len(gate._waiting) == queued:
+            time.sleep(0.01)
+    # The kit's next leaf asks while they wait, as it does the moment one ends.
+    time.sleep(0.6)  # twice the builds' own clock: each would have given up
+    release.set()
+    leaf.join(timeout=5)
+    next_leaf = threading.Thread(target=lambda: results.append(_items(cfg, 20.0, kit=True)))
+    next_leaf.start()
+    for thread in (*builds, next_leaf):
+        thread.join(timeout=10)
+
+    assert len(results) == 5 and all(r.ok for r in results), [r.error for r in results]
+    # Each build still had time to ask a busy worker again once it had the slot.
+    assert order == [
+        ("/items", True),
+        ("/run", True),
+        ("/run", True),
+        ("/run", True),
+        ("/items", True),
+    ]
+
+
+def test_a_build_behind_a_kit_s_leaf_waits_no_longer_than_the_leaf_may_hold_the_slot(
+    monkeypatch,
+):
+    release, in_leaf = threading.Event(), threading.Event()
+
+    def remote(route, body, export_dir, cfg, wall, *, waits_until):
+        in_leaf.set()
+        release.wait(timeout=10)
+        return ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_remote", remote)
+    monkeypatch.setattr(worker, "_kit_holds", lambda wall: 0.4)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=1, exec_timeout_secs=0.2)
+    leaf = threading.Thread(target=_items, args=(cfg, 20.0), kwargs={"kit": True})
+    leaf.start()
+    assert in_leaf.wait(timeout=5)
+    started = time.monotonic()
+    try:
+        res = run_code("r = 1", config=cfg)
+    finally:
+        waited = time.monotonic() - started
+        release.set()
+        leaf.join(timeout=5)
+
+    # Its own clock and what the leaf could still hold, then refused as busy:
+    # a leaf that outstays what it said keeps no build waiting for ever.
+    assert not res.ok and res.busy
+    assert 0.5 <= waited < 2.0
+
+
+def test_a_kit_s_leaf_waits_only_its_own_clock_behind_another_kit_s_leaf():
+    slots = worker._TurnSlots(1)
+    assert slots.take(1, lasting=30.0) == 0.0
+
+    started = time.monotonic()
+    assert slots.take(0.1, lasting=30.0) is None
+    assert time.monotonic() - started < 1.0
+
+
+def test_a_build_s_wait_counts_a_kit_s_leaf_that_waits_ahead_of_it_and_no_leaf_that_ended():
+    slots = worker._TurnSlots(1)
+    assert slots.acquire(timeout=1)  # a build holds the slot
+    taken = []
+    leaf = _waiter(slots, taken, "leaf", lasting=7.0)
+
+    # Behind the leaf that waits: as long again as that leaf may hold the slot.
+    build = _waiter(slots, taken, "build")
+    assert slots._ahead() == 7.0
+    slots.release()
+    leaf.join(timeout=5)
+    build.join(timeout=5)
+
+    assert taken == ["leaf", "build"]
+    # The leaf gave its slot back: nothing of it is waited for any longer.
+    assert slots._ahead() == 0.0
+    assert slots.take(0.05) == 0.0
+
+
+def test_what_a_kit_s_request_may_hold_its_slot_for():
+    # policy lock. Twice its clock, the grace its answer is given and a
+    # moment: lower, a build behind a leaf that polled a busy worker is
+    # refused while the leaf still runs; higher, a build waits longer behind a
+    # leaf that stopped answering before it is told the worker is busy.
+    assert worker._kit_holds(300.0) == 2 * 300.0 + worker._REPLY_GRACE_SECS + worker._SETTLE_SECS

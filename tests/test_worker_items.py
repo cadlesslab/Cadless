@@ -1275,6 +1275,40 @@ def test_a_leaf_a_signal_ended_is_reported_with_the_memory_it_had_reached(monkey
 
 
 @pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
+def test_a_leaf_that_met_its_limit_as_an_error_of_its_own_is_reported_with_the_same_numbers(
+    monkeypatch,
+):
+    # The limit is met by whichever allocation reaches it: the interpreter's
+    # raises where the kernel's is answered with a signal, and whoever sizes
+    # the worker needs the numbers either way.
+    def raised(args, *, channel, **_):
+        channel.peak = 1400 * _MIB
+        return worker.ExecResult(ok=False, error="MemoryError")
+
+    monkeypatch.setattr(worker, "_run_child", raised)
+
+    said, timed_out = _one_leaf()
+
+    assert not timed_out
+    assert said.startswith(
+        "MemoryError; it had reached 1400 MiB of memory, "
+        "where a leaf may take 1024 MiB past the kernel it loads"
+    )
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
+@pytest.mark.parametrize("error", ["killed at its clock", "MemoryError"])
+def test_a_leaf_that_ran_out_of_time_is_not_said_to_have_run_out_of_memory(monkeypatch, error):
+    def late(args, *, channel, **_):
+        channel.peak, channel.signalled = 900 * _MIB, True
+        return worker.ExecResult(ok=False, error=error, timed_out=True)
+
+    monkeypatch.setattr(worker, "_run_child", late)
+
+    assert _one_leaf() == (error, True)
+
+
+@pytest.mark.skipif(not worker._HOLDS, reason="a leaf's holder says its memory where held")
 def test_a_leaf_that_failed_of_itself_is_not_said_to_have_run_out_of_memory(monkeypatch):
     def failed(args, *, channel, **_):
         channel.peak = 900 * _MIB
