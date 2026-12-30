@@ -100,6 +100,9 @@ def nested_kit() -> tuple[dict, str]:
             member("lean", box, at=[0, -40, 0, *ODD]),
             member("sub", middle, at=[100, 0, 0, 0, 0, 0, 1]),
             member("sub2", middle, at=[-100, 5, 0, *QUARTER]),
+            # The kit's far corner is a round solid turned off the axes: the box
+            # it stands in is smaller than its own box turned.
+            member("far", pin, at=[300, 200, 0, *ODD]),
         ],
     )
     return _items(box, moved, pin, inner, middle, root), root["key"]

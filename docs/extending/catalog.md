@@ -56,7 +56,9 @@ on. The package's code and text are kept as they came. An engine with no build
 worker refuses imports that would rebuild, and an import rebuilds at most 32
 steps of at most 512 KiB of code each and 2 MiB together, a file counted once
 for every step that names it, each step on the bake clock or on what is left of
-900 s for the whole import, whichever is less. Those caps are checked off the
+900 s for the whole import, whichever is less (a format-2 kit is not rebuilt as
+a step: see [Schema 2 items and package format 2](#schema-2-items-and-package-format-2)).
+Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
 are a manifest that names no steps and code under `steps/` that no step names,
 either of which refuses the package. A step kept in part files (a file of every
@@ -491,10 +493,61 @@ other two, has the package's code read in a process of its own
 above, flattens its root (`flatten`) and writes the root as a format-1 package
 of one step, whose code is the flattened script and whose `cls.json` records the
 closure it opens (`closure`: the root key and the format-2 digest). That package
-then goes the format-1 way: checked, rebuilt on the build worker, placed and
-loaded, so the item's one version's code is the flattened script, built at its
-domain's scale, and that version holds the root's node (its declared interface,
-offers resolved) for a search to find. Where some part comes off along a
+then goes the format-1 way: checked, rebuilt, placed and loaded, so the item's
+one version's code is the flattened script, at its domain's scale, and that
+version holds the root's node (its declared interface, offers resolved) for a
+search to find.
+
+**A kit's script is not run by the import.** Run whole, it builds every recipe
+in one process and keeps nothing until it ends. The route builds what the
+script would instead (`cadless.catalog.leafwise`): each distinct leaf of the
+closure, under the key the solid store gives it, in a process of its own on the
+build worker, one after another, each stored as soon as it is built and before
+the next is started. A leaf the store already holds is not built, so a package
+sent again after a refusal, a restart or a spent budget goes on from the leaf
+it stopped at. The script is still written, gated, keyed and stored as the
+item's one step, under the same step key as before, and it is what a version
+runs when the item is edited; the answer says so in `rebuilt`:
+`{"by": "leaf", "script_run": false, "leaves", "leaves_built", "parts",
+"assembly_step", "seconds", "note"}`. What says that building the leaves is
+building the script is the suite, which builds each shape of kit both ways and
+holds the two to the same solids, places and measurements; an import does not
+check it again.
+
+What is kept is laid out as a script run lays it out: `solid_<n>.glb` and
+`solid_<n>.step` for each distinct solid, numbered as the script's parts first
+place them, a placement for each part, and the whole as `assembly.glb`. Three
+things differ from a run of the script. Each solid stands in its leaf's own
+frame, as the solid store keeps it, and each part's `location` differs by
+exactly that, so every part stands where the script puts it. A solid's STEP
+holds the solid as the one part of a product, as a stored solid's file does. And
+the whole GLB is put together from the solids' meshes with no kernel, a node
+for each part; the whole STEP and the motion measured between the parts need
+every solid in one process, so they are made only for a kit of at most 64 parts
+(`leafwise.WHOLE_MOST_PARTS`) whose solids one measurement carries
+(`CADLESS_WORKER_MEASURE_MAX_BYTES`). A larger kit has no `assembly.step` and
+keeps the motion it was authored with, or none. The volume is the sum of the
+solids' volumes, a part at a time; the box is the kernel's, of the whole where
+it is put together and otherwise the union of each part's box, measured by the
+kernel for a part turned off the axes.
+
+A leaf has the bake clock (`CADLESS_BAKE_EXEC_TIMEOUT_SECS`) and the memory the
+worker gives one leaf (`CADLESS_WORKER_LEAF_MEMORY_BYTES`); the kit has
+`leafwise.KIT_BUDGET_SECS`, six hours, in place of an import's 900 s, and may
+keep 1 GiB of files (`rebuild.MOST_KIT_KEPT_BYTES`) where a package's steps
+keep 128 MiB. A leaf that does not build refuses the import at that leaf,
+naming its number and its item's id; one the kernel killed is reported with the
+memory it had reached, what a leaf may take and what the worker is given. The
+leaves built before it stay stored. The job reads `progress` while it is
+pending: `phase`, `leaves`, `leaves_done`, `leaves_built`, `elapsed_secs` and
+the `leaf` being built (`index`, `id`). The leaves are built before the import
+gate is asked for, so a kit of hours keeps no other import or removal waiting;
+each is one job of the worker, which serves whoever has waited longest, so
+another build waits behind one leaf, not the kit. A root that is one solid, a
+kit filed under a domain authored in other units than millimetres (the worker
+writes one stored solid's files unscaled), and an import made through
+`import_package` or the CLI rather than the route, run the script as before,
+on one clock and within 900 s. Where some part comes off along a
 release (a part inside a whole-placed member, along that member's own), the
 opened item keeps the flattened motion, chapters included, in place of the one
 its rebuild measured. It is handed to the import by the entrance holding the
@@ -734,18 +787,27 @@ before its rebuild, the child's and the API's together: nearly five minutes
 on half a processor, where the child's 1,800 s by the wall still leaves a kit
 at the opening's 150 s clock room to finish. Below an eighth of a processor,
 that kill comes before the limits do.
-The build worker: a kit is rebuilt as the one step it opens as, whole, on the
-worker's memory and one clock, and that is where the two real kits above
-stopped. On a worker of two processors and 1,024 MiB the smaller was not
-rebuilt within the 300 s of `CADLESS_BAKE_EXEC_TIMEOUT_SECS` and, given
-longer, was killed for memory 440 s in; the larger was killed for memory
-210 s in. On a worker of 4,096 MiB, with an hour for the step and for the
-import, the smaller was imported, its rebuild taking 27 minutes and 1.5 GiB
-at its peak, and the larger was killed for memory 46 minutes in. An import's
-rebuild is held to `rebuild.IMPORT_BUDGET_SECS`, 900 s, in all, which no
-setting raises: as released, neither kit is imported whatever the worker
-is given. Nothing in the
-reading above decides it: size the worker for the kits a host is to take.
+The build worker: a kit is rebuilt a leaf at a time (above), so what a worker
+must hold is the kit's heaviest leaf, and what an import takes is the sum of
+its leaves. Both real kits above were imported on a worker of two processors
+and 4,096 MiB whose `CADLESS_WORKER_LEAF_MEMORY_BYTES` was raised to 3,400 MiB.
+The smaller, of 151 solids and 204 parts: 3,760 s of the worker's processor
+time, 1,480 MiB at its peak, and 151 solid GLBs, as many STEPs and a whole GLB
+of 11 MiB kept, 52 MiB in all. The larger, of 291 solids and 549 parts: 97
+minutes, 6,750 s of processor time, 3,432 MiB at its peak, its slowest leaf
+137 s by the wall against the 300 s it has, and 418 MiB kept in 584 files, the
+whole GLB 86 MiB of that. Sent again with every leaf stored, they took 12 and
+30 minutes and built nothing: each leaf's files are still written by a process
+that loads the kernel. Run as its script on that worker, with an hour allowed,
+the smaller took 27 minutes and 2,180 s of processor time and the larger was
+killed for memory 46 minutes in: a leaf at a time costs about 1.7 times the
+processor time and is what lets the larger in at all. On a worker of 1,024 MiB with
+the default leaf memory the smaller kit was refused at its 83rd leaf, nine
+seconds into it, the refusal naming the leaf and saying it had reached
+1,161 MiB; sent again to a worker of 4,096 MiB on the same store, the import
+read the 82 leaves stored and built the other 69. Size the
+worker's memory, and its leaf memory with it, for the heaviest solid of the
+kits a host is to take: nothing in the reading above decides it.
 
 The script is parsed whole every time it is gated, keyed or run: by the child
 as the flatten ends and as it is timed, by the API to key it and to record its

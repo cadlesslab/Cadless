@@ -83,7 +83,9 @@ containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Importing packages
 `POST /packages/import` runs every step of a package again on the build worker,
-one at a time, and keeps only what that rebuild writes and measures, unless the
+one at a time (a format-2 kit: every distinct solid of it, one at a time, see
+"A kit is rebuilt a leaf at a time" below), and keeps only what that rebuild
+writes and measures, unless the
 package is signed by a signer `CADLESS_TRUSTED_SIGNERS` names
 ([docs/extending/catalog.md](docs/extending/catalog.md)): then it is kept as
 signed, with no rebuild and no worker needed. That setting is a trust root: a
@@ -140,8 +142,10 @@ are not recalled, and the operator retires those.
   turn, the budget below bounds it, and shutting down waits for it.
 - **Trusted callers only.** The route takes no credentials, and an import holds
   the import gate, an admission place and the worker's build slot for as long
-  as its rebuild runs (see the budget below). Keep it reachable only by callers
-  you trust.
+  as its rebuild runs (see the budget below). A format-2 kit holds an admission
+  place for up to six hours and the worker for one leaf at a time, and the gate
+  only once its leaves are built: two kits being rebuilt hold both admission
+  places, and every other import is answered 503 until one of them ends. Keep it reachable only by callers you trust.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 512 KiB, or steps whose code comes to more than 2 MiB
   together, a file counted once for every step that names it; and a format-2
@@ -159,6 +163,22 @@ are not recalled, and the operator retires those.
   checked between steps, and a step's clock bounds its run but not waiting for a
   busy worker or taking its files back, so an import can end past 900 s by about
   one step's clock.
+- **A kit is rebuilt a leaf at a time.** A format-2 kit's script is kept, gated
+  and keyed as the item's step but not run: each distinct solid of the kit is
+  built in a process of its own on the worker, on the bake clock and within
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES`, and stored under its key before the next
+  starts. The whole kit has six hours (`leafwise.KIT_BUDGET_SECS`) and may keep
+  1 GiB of files. The pending job's `progress` says the leaves had, built and
+  being built, and the seconds gone. A refusal names the leaf (its number and
+  its item's id) and, where the kernel killed it, the memory it had reached
+  beside what a leaf may take and what the worker has; whatever was built stays
+  stored, so after raising the worker's memory, or after a restart or a spent
+  budget, send the package again and only the missing leaves are built. A kit
+  of more than 64 parts keeps no whole STEP file and no measured motion. A kit
+  whose domain is authored in other units than millimetres is still rebuilt
+  whole, as its script, within the 900 s above. The
+  worker does one job at a time and gives its slot to whoever has waited
+  longest: another build waits behind one leaf.
 - **Refused (400):** a manifest that names no steps, so nothing in it could be
   rebuilt, and a package carrying code under `steps/` that no step of its
   manifest names, both refused before any code is read. A step that no longer
@@ -375,21 +395,24 @@ From the release that reads for requests beside jobs:
   environment or `.env`. It defaults to 300 as before.
 - A replaced item is no longer loaded again when its replacement fails: see
   "Copies set aside" under [Importing packages](#importing-packages).
-- Known limit, measured with two real kits: a kit opens as one step, and that
-  step is rebuilt whole on the build worker, within its memory and on one
-  clock. On a worker of two processors and 1,024 MiB, as the bundled compose
-  file sizes it, a kit of 151 recipes and 183 placed parts was not rebuilt
-  within the 300 s clock, and with a longer clock was killed for memory after
-  440 s; a kit of 291 recipes and 517 placed parts was killed for memory
-  after 210 s. Given 4,096 MiB, an hour's clock and
-  an hour's budget, the smaller was imported: its rebuild took 27 minutes
-  and 1.5 GiB at its peak. The larger was still killed for memory, 46
-  minutes into its rebuild. Reading and keying such a kit is well inside every
-  limit above (see
-  [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost));
-  it is the rebuild that the worker's size decides. An import's rebuild is
-  also held to 900 s in all (`rebuild.IMPORT_BUDGET_SECS`), whatever the
-  step's clock.
+- A format-2 kit is imported a leaf at a time (see "A kit is rebuilt a leaf
+  at a time" under [Importing packages](#importing-packages)): the pending
+  job carries `progress`, the answer carries `rebuilt`, a kit of more than 64
+  parts has no `assembly.step` and no measured motion, and a kit's import may
+  run for six hours and keep 1 GiB of files where it had 900 s and 128 MiB.
+  Nothing to set for a kit whose heaviest solid fits the worker.
+- **Size the worker's memory for the heaviest solid.** Measured with two real
+  kits, of 151 solids and 204 parts and of 291 solids and 549 parts: both are
+  imported on a worker of two processors and 4,096 MiB with
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES` raised to 3,400 MiB (1 GiB by default),
+  in 3,760 s and 6,750 s of the worker's processor time, 1,480 MiB and
+  3,432 MiB at their peaks. On the bundled worker's 1,024 MiB the
+  smaller is refused at its 83rd leaf, with 82 stored; sent again once the
+  worker has 4,096 MiB, the import builds the other 69. A worker of 2,048 MiB cannot import the
+  larger, and was not tried with the smaller, whose peak leaves it about
+  570 MiB. Raise `mem_limit` of `worker` and the leaf memory together; the
+  refusal says what the leaf had reached. Details:
+  [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost).
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:
