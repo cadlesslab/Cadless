@@ -1928,6 +1928,66 @@ def test_a_recipe_read_once_answers_every_call_as_its_source_does(case: dict) ->
         assert _answer(lambda: read_recipe(source)) == wanted[1]
 
 
+def test_a_recipe_is_read_by_read_recipe_and_made_no_other_way():
+    """What a handle answers for is its source. Made from a source and a tree
+    handed in beside it, it would key the tree, which need not be the code
+    that runs."""
+    import ast
+
+    source = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)[
+        "source"
+    ]
+
+    with pytest.raises(TypeError, match="read_recipe"):
+        item_key_module.Recipe(source, ast.parse("result = 1\n"))
+    with pytest.raises(TypeError):
+        item_key_module.Recipe(source)
+
+    assert canonical_recipe(read_recipe(source)) == canonical_recipe(source)
+
+
+def test_a_recipe_refused_once_as_too_deep_is_read_again_the_next_time(monkeypatch):
+    """How deep the interpreter may still call is the caller's stack at that
+    moment, not the recipe: kept on the handle, one such refusal would be the
+    handle's answer for good, where asking again of the source can work."""
+    source = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)[
+        "source"
+    ]
+    real = item_key_module._canonical_of
+    deep = [True]
+
+    def too_deep_once(tree):
+        if deep.pop() if deep else False:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(tree)
+
+    monkeypatch.setattr(item_key_module, "_canonical_of", too_deep_once)
+    read = read_recipe(source)
+
+    with pytest.raises(ItemKeyError, match="too deep"):
+        canonical_recipe(read)
+
+    assert canonical_recipe(read) == canonical_recipe(source)
+    assert helpers_called(read) == helpers_called(source)
+
+    # And where the writing back is what went too deep, which is refused in
+    # its own words.
+    def unparse_too_deep_once(tree, deep=[True]):  # noqa: B006 - spent once
+        if deep:
+            deep.pop()
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_unparse(tree)
+
+    real_unparse = item_key_module.ast.unparse
+    monkeypatch.setattr(item_key_module, "_canonical_of", real)
+    monkeypatch.setattr(item_key_module.ast, "unparse", unparse_too_deep_once)
+    read = read_recipe(source)
+
+    with pytest.raises(ItemKeyError, match="cannot write the recipe back"):
+        canonical_recipe(read)
+    assert canonical_recipe(read) == canonical_recipe(source)
+
+
 def test_a_leaf_key_parses_its_source_once_and_shares_that_with_the_helpers(monkeypatch) -> None:
     """Each parse of a kit's script is seconds in which the process doing it does
     nothing else. The key parsed its source three times, for the canonical

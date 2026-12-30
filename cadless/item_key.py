@@ -357,19 +357,27 @@ HELPER_SOURCES: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 
 
+# What ``read_recipe`` hands a ``Recipe`` it makes, and nothing outside this
+# module has: a tree handed in beside a source need not be that source's.
+_READ_HERE = object()
+
+
 class Recipe:
     """A recipe's source read once, for the calls that would each parse it again.
 
     ``canonical_recipe``, ``helpers_called`` and ``leaf_key`` take one where they
     take a source, and answer exactly as they do for its text: a parse of a large
     recipe is seconds in which the process doing it does nothing else, and those
-    three would each make one. Made by ``read_recipe``, and for one caller at a
-    time: it is not safe to hand to two threads at once.
+    three would each make one. Made by ``read_recipe`` and no other way, so the
+    tree it answers from is its source's; and for one caller at a time: it is
+    not safe to hand to two threads at once.
     """
 
     __slots__ = ("_canonical", "_helpers", "_text", "_tree", "source")
 
-    def __init__(self, source: str, tree: ast.Module) -> None:
+    def __init__(self, source: str, tree: ast.Module, read: object = None) -> None:
+        if read is not _READ_HERE:
+            raise TypeError("a Recipe is made by read_recipe(source), which parses the source")
         self.source = source
         self._tree: ast.Module | None = tree
         self._helpers: frozenset[str] | None = None
@@ -406,13 +414,13 @@ class Recipe:
             try:
                 self._canonical = _canonical_of(tree)
             except ItemKeyError as error:
+                # A refusal for calling too deep is not kept, here or where the
+                # error itself is raised through: how deep a call may still go
+                # is the caller's stack at this moment, and the next asking
+                # parses again.
+                if isinstance(error.__cause__, RecursionError):
+                    raise
                 self._canonical = error
-            except RecursionError as error:
-                # Kept as the refusal a caller is given for it, since the tree
-                # it would be worked out from again is gone.
-                refusal = ItemKeyError(f"called too deep to finish: {error}")
-                refusal.__cause__ = error
-                self._canonical = refusal
         if isinstance(self._canonical, ItemKeyError):
             raise self._canonical
         return self._canonical
@@ -424,11 +432,13 @@ def read_recipe(source: str) -> Recipe:
 
     Raises ``ItemKeyError`` unless ``source`` is text that Python can parse.
     """
-    return Recipe(source, _parse_recipe(source))
+    return Recipe(source, _parse_recipe(source), _READ_HERE)
 
 
 def _read(source: object) -> Recipe:
-    return source if isinstance(source, Recipe) else Recipe(source, _parse_recipe(source))
+    return (
+        source if isinstance(source, Recipe) else Recipe(source, _parse_recipe(source), _READ_HERE)
+    )
 
 
 @_refused_when_too_deep
