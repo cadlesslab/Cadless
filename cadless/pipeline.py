@@ -1428,6 +1428,23 @@ def rebuild(
     return Rebuild(res, True, None, verdict, guide)
 
 
+def write_measured_motion(
+    res: ExecResult, parts: list[dict], export_dir: str, export_scale: float = 1.0
+) -> None:
+    """Write beside the exports the motion a measurement of several parts found, as
+    :func:`rebuild` has it written for a build it accepts.
+
+    For parts put together and measured with no script run, a kit rebuilt from
+    its stored solids: ``res`` is that measurement, and ``parts`` the build's
+    parts, each saying which kept solid it places and where, since the meshes
+    the motion's travel is read from are those solids'. Writes nothing where
+    the measurement found no order, as :func:`rebuild` writes none.
+    """
+    verdict, _ = judge_rebuilt(res, None, export_scale)
+    names = _part_names(res.parts, len(res.assembly.part_bboxes)) if res.assembly else None
+    _write_guide(None, "", "", verdict, export_dir, 1, names=names, describe=False, parts=parts)
+
+
 def _hint_from(motion: bytes | None) -> CheckRequest | None:
     """The order a stored motion file holds, as a hint to the check; ``None`` where there is none.
 

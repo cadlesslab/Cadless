@@ -138,6 +138,68 @@ DRAWN_MOST_BYTES = binary_stl.length_of(DRAWN_MOST_TRIANGLES)
 # Long enough for any id a person would write, short enough that the directory
 # it names is one every filesystem can hold.
 MAX_ITEM_ID_LENGTH = 128
+
+
+#: The characters an item's id may not hold, by code point, both ends in. Named
+#: here rather than read from the interpreter's table of characters, which
+#: grows with each Unicode release: the same id is taken or refused whichever
+#: interpreter reads it. A character no release has assigned yet is not here.
+_UNSEEN_IN_AN_ID = (
+    (0x0000, 0x001F),  # the controls
+    (0x007F, 0x00A0),  # delete, the second controls and the no-break space
+    (0x00AD, 0x00AD),  # the soft hyphen
+    (0x061C, 0x061C),  # the Arabic letter mark
+    (0x1680, 0x1680),  # the Ogham space
+    (0x180E, 0x180E),  # the Mongolian vowel separator
+    (0x2000, 0x200B),  # the spaces of a width, and of none
+    (0x200E, 0x200F),  # the direction marks
+    (0x2028, 0x202F),  # the line and paragraph separators, the direction overrides
+    (0x205F, 0x206F),  # the mathematical space, the invisible operators, the isolates
+    (0x3000, 0x3000),  # the ideographic space
+    (0xD800, 0xF8FF),  # the surrogates and the private use area
+    (0xFDD0, 0xFDEF),  # not characters
+    (0xFEFF, 0xFEFF),  # the byte order mark
+    (0xFFF0, 0xFFFB),  # the interlinear annotation marks and what stands before them
+    (0xFFFE, 0xFFFF),  # not characters
+    (0x1BCA0, 0x1BCA3),  # the shorthand format controls
+    (0x1D173, 0x1D17A),  # the musical format controls
+    (0xE0000, 0xE007F),  # the tags
+    (0xF0000, 0x10FFFF),  # the private use planes
+)
+#: U+200C and U+200D, which join or part the letters either side and show as
+#: nothing themselves: Persian is written with the first inside its words, and
+#: one emoji of several with the second between them.
+_JOINERS = "\u200c\u200d"
+
+
+def unseen_in_id(item_id: str) -> str | None:
+    """What ``item_id`` holds that cannot be seen where it is shown, or ``None``.
+
+    A plain space at either end; any character in :data:`_UNSEEN_IN_AN_ID`,
+    which are the controls, the spaces other than the plain one, the line and
+    paragraph separators, the marks and overrides of direction, the invisible
+    operators, the tags, the surrogates, private use and what is no character;
+    the last two code points of every plane, which are no characters either;
+    and a joiner (U+200C, U+200D) anywhere but between two characters that are
+    neither ASCII nor joiners. An id is shown in a list, compared by eye and
+    written into a path's name, and two ids that differ only by these read as
+    one. A joiner inside a word of a script that is written with one is left,
+    and so is a plain space inside an id: ids written before this was asked
+    may hold one.
+    """
+    if item_id != item_id.strip(" "):
+        return "a space at its start or its end"
+    for at, char in enumerate(item_id):
+        point = ord(char)
+        if point & 0xFFFE == 0xFFFE or any(low <= point <= high for low, high in _UNSEEN_IN_AN_ID):
+            return f"the character U+{point:04X}"
+        if char in _JOINERS:
+            beside = item_id[max(at - 1, 0) : at] + item_id[at + 1 : at + 2]
+            if len(beside) < 2 or any(other.isascii() or other in _JOINERS for other in beside):
+                return f"the character U+{point:04X} where it joins no letters of a word"
+    return None
+
+
 # What this module names what it makes under the staging root: an import being
 # built, an item being removed, an item set aside while its replacement is
 # placed, and one of those that could not be put back. A start removes leftovers
@@ -148,12 +210,32 @@ REMOVING_PREFIX = "removing-"
 REPLACED_PREFIX = "replaced-"
 UNRESTORED_PREFIX = "unrestored-"
 # How long a leftover under the staging root must have stood before a start
-# removes it. More than one api process can share the data directory, so a start
-# can find another process's import still being built there. A staged import is
-# held for its rebuild, which `IMPORT_BUDGET_SECS` bounds give or take one step,
-# and moments of writing; this is set well past that, and far sooner than a
-# leftover that can hold a whole rebuild is worth keeping.
+# removes it, where it is not a kit's (`leftover_age`). More than one api
+# process can share the data directory, so a start can find another process's
+# import still being built there. A staged import is held for its rebuild, which
+# `IMPORT_BUDGET_SECS` bounds give or take one step, and moments of writing;
+# this is set well past that, and far sooner than a leftover that can hold a
+# whole rebuild is worth keeping.
 LEFTOVER_AGE_SECS = 4 * IMPORT_BUDGET_SECS
+# What the directory a kit is rebuilt into is named by, under the staging root.
+KIT_PREFIX = STAGED_PREFIX + "kit-"
+
+
+def leftover_age(name: str) -> float:
+    """How long the leftover ``name`` under the staging root must have stood before a
+    start removes it.
+
+    A kit's directory stands for the whole of its rebuild, which the kit's
+    budget bounds, and then for the import any staged package has; so it is
+    that much older before it can be no import still running. Not left to its
+    being written to meanwhile: a directory's time moves only when a file is
+    put in it or taken out, and one leaf can take as long as its clock.
+    """
+    if name.startswith(KIT_PREFIX):
+        return settings.import_kit_budget_secs + LEFTOVER_AGE_SECS
+    return LEFTOVER_AGE_SECS
+
+
 _DIR_NAME_SHAPE = re.compile(r"[^a-z0-9]+")
 
 
@@ -971,7 +1053,12 @@ def _staged(
         _write_entries(package, (step.code for step in manifest.steps), staging)
         if signed is None:
             rebuilt = _rebuild(
-                manifest, staging, rebuild, config or settings, _most_step_code(package)
+                manifest,
+                staging,
+                rebuild,
+                config or settings,
+                _most_step_code(package),
+                _rebuild_caps.MOST_KIT_KEPT_BYTES if package.opening else None,
             )
             manifest = _as_rebuilt(manifest, rebuilt, staging)
             if motion is not None:
@@ -1007,13 +1094,8 @@ def _staged(
             # Read where it was staged, so it can name the server's directories.
             said = told_logged(str(exc), logger, "an imported item would not load")
             raise CatalogImportError(f"the imported item would not load: {said}") from exc
-    except RebuildRefused as exc:
-        refusal = CatalogImportTooLarge if exc.too_large else CatalogImportError
-        raise refusal(f"this package was not imported: {exc}") from exc
-    except RebuildUnavailable as exc:
-        raise CatalogImportNoBuilder(
-            f"this package was not imported: {exc}", transient=exc.transient
-        ) from exc
+    except (RebuildRefused, RebuildUnavailable) as exc:
+        raise rebuild_refusal(exc) from exc
     except OSError as exc:
         logger.exception("could not write the imported catalog into %s", staging)
         raise CatalogImportUnavailable("could not write the imported catalog") from exc
@@ -1083,6 +1165,11 @@ def _checked_manifest(package: ClsPackage) -> CatalogManifest:
         # than as this machine failing to write a name too long for it.
         raise CatalogImportError(
             f"this package's item id is longer than {MAX_ITEM_ID_LENGTH} characters"
+        )
+    unseen = unseen_in_id(manifest.id)
+    if unseen is not None:
+        raise CatalogImportError(
+            f"this package's item id holds {unseen}, which cannot be seen where an id is shown"
         )
 
     if not manifest.steps:
@@ -1263,7 +1350,7 @@ def remove_import_leftovers() -> list[Path]:
     Staging sits outside every root anything scans, so nothing else would: an
     import killed partway leaves its rebuild there for good. Only a directory
     named with ``STAGED_PREFIX`` or ``REMOVING_PREFIX``, not a link, and older
-    than :data:`LEFTOVER_AGE_SECS`; and nothing at all under a staging root that
+    than :func:`leftover_age` says of it; and nothing at all under a staging root that
     is itself a link, which would delete wherever it points. A leftover that
     cannot be deleted is logged and the rest are still tried.
 
@@ -1284,7 +1371,7 @@ def remove_import_leftovers() -> list[Path]:
     except OSError:
         logger.exception("could not look for leftover imports under %s", root)
         return []
-    cutoff = time.time() - LEFTOVER_AGE_SECS
+    now = time.time()
     removed: list[Path] = []
     for entry in entries:
         removable = entry.name.startswith((STAGED_PREFIX, REMOVING_PREFIX))
@@ -1292,7 +1379,7 @@ def remove_import_leftovers() -> list[Path]:
             continue
         try:
             found = entry.lstat()
-            if not stat.S_ISDIR(found.st_mode) or found.st_mtime > cutoff:
+            if not stat.S_ISDIR(found.st_mode) or found.st_mtime > now - leftover_age(entry.name):
                 continue
             if not removable:
                 logger.warning(
@@ -1373,9 +1460,11 @@ def _rebuild(
     rebuild: Rebuilder | None,
     config: Settings,
     most_code: int,
+    most_kept: int | None = None,
 ) -> list[RebuiltStep]:
     """Every step rebuilt from its code as written into ``staging``, into ``artifacts/``,
-    each held to ``most_code`` bytes."""
+    each held to ``most_code`` bytes, and their files together to ``most_kept``
+    where one is given."""
     return rebuild_steps(
         _StepCodes(staging, manifest.steps),
         staging / "artifacts",
@@ -1383,6 +1472,7 @@ def _rebuild(
         settings=config,
         rebuild=rebuild,
         most_code=most_code,
+        most_kept=most_kept,
     )
 
 
@@ -1934,6 +2024,61 @@ class ClosureOpening:
     sizes: Mapping[str, int]
     root: str
     motion: bytes | None = None
+
+
+def closure_items(package: ClsPackage) -> dict[str, ItemV2]:
+    """The items of the closure ``package`` carries, by key, each read and checked
+    as :func:`import_closure` reads it.
+
+    For a caller that builds the closure rather than keeps it. It parses each
+    item's recipe in this process, so it is for a package whose code a confined
+    reading has already read within its limits (:mod:`cadless.catalog.confined`).
+    Raises :class:`CatalogImportError` as :func:`import_closure` does.
+    """
+    return {key: found.item for key, found in _read_closure(package).items()}
+
+
+def kit_plan(package: ClsPackage, root: str):
+    """The plan to rebuild the closure ``package`` carries leaf by leaf
+    (:func:`cadless.catalog.leafwise.plan_of`), or ``None`` where its root is one
+    solid, whose script is run as any step's is.
+
+    So too where this engine rebuilds no kit leaf by leaf, its budget for one
+    set to nothing (``settings.import_kit_budget_secs``): the kit's script is
+    then run within an import's budget for its steps.
+
+    Refuses as a rebuild does: :class:`CatalogImportNoBuilder` where this engine
+    has no build worker or the worker names no toolchain to key the leaves
+    with, and :class:`CatalogImportError` where the closure cannot be keyed.
+    """
+    from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
+    from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
+
+    if settings.import_kit_budget_secs <= 0:
+        return None
+    items = closure_items(package)
+    try:
+        require_builder(settings)
+        scale = get_domain(items[root].domain).export_scale
+        return leafwise.plan_of(items, root, SolidStore.for_settings(settings), scale)
+    except (RebuildRefused, RebuildUnavailable) as exc:
+        raise rebuild_refusal(exc) from exc
+
+
+def kit_directory() -> Path:
+    """A new directory a kit's rebuild writes its files into before the item is
+    staged: in staging's own root, under a prefix of a staged import's, so one
+    a crash leaves is removed as any staged import's is, once it is as old as
+    no kit's rebuild can be (:func:`leftover_age`)."""
+    return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=KIT_PREFIX))
+
+
+def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:
+    """The refusal of an import that ``exc``, a rebuild's, comes to."""
+    said = f"this package was not imported: {exc}"
+    if isinstance(exc, RebuildUnavailable):
+        return CatalogImportNoBuilder(said, transient=exc.transient)
+    return CatalogImportTooLarge(said) if exc.too_large else CatalogImportError(said)
 
 
 def closure_as_item(package: ClsPackage) -> ClosureOpening:
@@ -2593,6 +2738,11 @@ def _closure_item(package: ClsPackage, listed: ClosureItem) -> _Checked:
     if len(item.id) > MAX_ITEM_ID_LENGTH:
         raise CatalogImportError(
             f"item {listed.key}'s id is longer than {MAX_ITEM_ID_LENGTH} characters"
+        )
+    unseen = unseen_in_id(item.id)
+    if unseen is not None:
+        raise CatalogImportError(
+            f"item {listed.key}'s id holds {unseen}, which cannot be seen where an id is shown"
         )
     return _Checked(item=item, document=document)
 

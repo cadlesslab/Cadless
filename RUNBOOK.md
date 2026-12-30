@@ -83,7 +83,9 @@ containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Importing packages
 `POST /packages/import` runs every step of a package again on the build worker,
-one at a time, and keeps only what that rebuild writes and measures, unless the
+one at a time (a format-2 kit: every distinct solid of it, one at a time, see
+"A kit is rebuilt a leaf at a time" below), and keeps only what that rebuild
+writes and measures, unless the
 package is signed by a signer `CADLESS_TRUSTED_SIGNERS` names
 ([docs/extending/catalog.md](docs/extending/catalog.md)): then it is kept as
 signed, with no rebuild and no worker needed. That setting is a trust root: a
@@ -114,11 +116,12 @@ are not recalled, and the operator retires those.
   one; never cached (`Cache-Control: no-store`). A refusal listed below as
   "once a step is built" arrives this way. The job has the package's code read
   in a process of its own, one package at a time, held to 384 MiB of memory
-  and 240 s of processor time and killed 720 s on: code past either is a
+  and 240 s of processor time and killed 1,800 s on: code past either is a
   `refused` job (413) saying it could not be read within the memory an import
-  allows, or takes longer to read than an import is given. One package's code
-  is read at a time: a job whose turn does not come in 720 s is refused as
-  busy (503). A host that cannot limit a process's memory (no `/proc`) reads
+  allows, or takes longer to read than an import is given. One job's reading
+  runs at a time: a job whose turn does not come in 1,800 s, or whose reading
+  is still running when it is killed, is refused as busy (503). A request's reading (a member's recipe, a node edit's script)
+  runs beside it, in a process of its own. A host that cannot limit a process's memory (no `/proc`) reads
   no code unless `CADLESS_READ_CODE_UNLIMITED=1` is set, which only a machine
   that receives trusted code should; one with no process limits at all
   answers imports with 501. A job is readable only by the
@@ -139,8 +142,28 @@ are not recalled, and the operator retires those.
   turn, the budget below bounds it, and shutting down waits for it.
 - **Trusted callers only.** The route takes no credentials, and an import holds
   the import gate, an admission place and the worker's build slot for as long
-  as its rebuild runs (see the budget below). Keep it reachable only by callers
-  you trust.
+  as its rebuild runs (see the budget below). A format-2 kit holds an admission
+  place for up to its budget (`CADLESS_IMPORT_KIT_BUDGET_SECS`, 21,600 s by
+  default) and the worker for one leaf at a time, and the gate only once its
+  leaves are built. One kit is rebuilt at a time, whoever sent it: a second
+  kit, the same one sent again included, is answered 503 with `Retry-After`
+  where it is sent and given no job, so kits hold one of the two admission
+  places between them and the other is left to packages that are no kit. A
+  build sent while a leaf runs is not refused for it: it waits for that leaf
+  to end and goes before the kit's next leaf, so an import slows a build by
+  at most one leaf (the bake clock, 300 s by default, at the worst) and the
+  build's own clock starts once it has the worker. What one caller can still
+  do with kits: hold the one kit place continuously by sending kit after kit,
+  each for up to the budget, so nobody else's kit is taken meanwhile; add up
+  to one leaf's wait to every build for as long; and leave solids no one
+  holds in the store until its own limits collect them. It cannot refuse
+  anyone's builds, nor keep a package that is no kit out. To give kits less,
+  lower the budget; `CADLESS_IMPORT_KIT_BUDGET_SECS=0` rebuilds no kit a leaf
+  at a time, and a kit is then built as its one script within the 900 s
+  below, as before this release. The wait behind a leaf is held per API
+  process: with several API processes on one worker, a build from another
+  process still waits only its own clock. Keep the route reachable only by
+  callers you trust.
 - **Too large (413)**, refused before anything is built: more than 32 steps, a
   step whose code is past 512 KiB, or steps whose code comes to more than 2 MiB
   together, a file counted once for every step that names it; and a format-2
@@ -158,6 +181,41 @@ are not recalled, and the operator retires those.
   checked between steps, and a step's clock bounds its run but not waiting for a
   busy worker or taking its files back, so an import can end past 900 s by about
   one step's clock.
+- **A kit is rebuilt a leaf at a time.** A format-2 kit's script is kept, gated
+  and keyed as the item's step but not run: each distinct solid of the kit is
+  built in a process of its own on the worker, on the bake clock and within
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES`, and stored under its key before the next
+  starts. The whole kit has `CADLESS_IMPORT_KIT_BUDGET_SECS` (21,600 s, six
+  hours, by default; set on the API) and may keep 1 GiB of files. The pending job's `progress` says the leaves had, built and
+  being built, and the seconds gone. A refusal names the leaf (its number and
+  its item's id) and, where the kernel killed it, the memory it had reached
+  beside what a leaf may take and what the worker has. It comes when that
+  leaf's turn comes, which for a kit too heavy for the worker is part of the
+  way through the import (27 minutes in, 1,613 s at leaf 83 of 151, in the
+  one measurement made: the smaller kit below on 1,024 MiB), not at its
+  start. The leaves built are left stored, held by no one: they stay for as
+  long as the store keeps a solid no one holds, which is while it was used
+  within `CADLESS_SOLID_STORE_GRACE_SECS` (3,600 s) and, past that, while the
+  unheld solids together are under `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`
+  (1 GiB). So after raising the worker's memory, or after a restart or a
+  spent budget, send the package again soon and only the missing leaves are
+  built; sent later, some are built again. While an import runs its leaves are
+  kept in use, so the store collects none of them under it. A kit of more
+  than 64 parts keeps no whole STEP file and no measured motion, and the
+  answer's `rebuilt.note` says which limit left it without. A kit
+  whose domain is authored in other units than millimetres, and a kit that
+  places one part, is still rebuilt whole, as its script, within the 900 s
+  above. The worker does one job at a time and gives its slot to whoever has
+  waited longest: another build waits behind one leaf.
+- **Known limits of a kit's rebuild.** Leaves are built one at a time. A leaf
+  whose solid is past `CADLESS_WORKER_MEASURE_MAX_BYTES` (16 MiB) cannot be
+  stored or measured, and one of more than 16,384 faces cannot be placed in
+  the kit's whole mesh: either refuses the import (413) at that leaf's turn,
+  naming it. A part's own STEP from a kit rebuilt by leaf is a one-part
+  assembly, and its STL stands in the leaf's authored frame; the placements
+  carry the difference, so the viewer, the kept parts and the whole exports
+  agree. A repeat import of a kit whose leaves are all stored still spends
+  about 5 s a leaf writing its files.
 - **Refused (400):** a manifest that names no steps, so nothing in it could be
   rebuilt, and a package carrying code under `steps/` that no step of its
   manifest names, both refused before any code is read. A step that no longer
@@ -179,15 +237,22 @@ are not recalled, and the operator retires those.
 - **Copies set aside.** A replacement moves the copy it replaces to
   `.importing/replaced-*` until the new one is placed and loaded, then renames
   it `removing-*` and deletes it, so what a failed delete leaves is removed by a
-  later start like any leftover. Where the new one is not placed, the copy is
-  put back as it was; where its old record cannot be cleared or the new one does
-  not load, it is put back and loaded again, as a new project, so copies made
-  from it no longer link back to it. One still under `replaced-*` is from a
-  replacement cut short; one it could not put back is moved to
-  `.importing/unrestored-*`. Either can be the only copy of its item,
-  so no start removes them; each start logs those older than an hour. Move the
-  item directory inside back under its domain's directory in
-  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it.
+  later start like any leftover. The copy's records stay until the new one has
+  loaded: where the new one is not placed or does not load (a reading that got
+  no turn among them), the copy is put back as it was, the project it was,
+  with its catalog details, and copies made from it still link back to it.
+  Nothing is loaded or read again to put it back. While the new one loads, the
+  old project is marked as set aside rather than deleted; a process killed in
+  that moment leaves it so, and the next start gives it its id back where the
+  new one never loaded and removes it where it did (the log says which). One
+  still under `replaced-*` is from a replacement cut short; one it could not
+  put back is moved to `.importing/unrestored-*`, and its records are cleared,
+  since what stands in its place is not it. Either can be the only copy of its
+  item, so no start removes them; each start logs those older than an hour.
+  Move the item directory inside back under its domain's directory in
+  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it. A record
+  of another id the replacement answered to that cannot be cleared once the
+  new one is loaded is logged (`could not clear its record`), not refused.
 - **A failed load left in place.** A package whose load fails after it is
   placed is taken back out. Where that fails too, the log says `could not take
   back the received files of <name>`, and that directory under
@@ -275,8 +340,9 @@ From the release that reads a package's code in a confined process:
   treated a `202` as "the package is sound" reads the job instead. Type, size,
   archive, manifest, code-cap, taken-id and no-worker refusals still arrive
   on the `POST`.
-- The API container needs room for the process that reads the code: at most
-  450 MiB while it runs, one at a time. The bundled compose file's limit for
+- The API container needs room for the processes that read the code: at most
+  450 MiB each while they run, one for jobs and one for requests. The bundled
+  compose file's limit for
   `api` went from 2048m to 2560m; a deployment with its own limit sets it
   against the arithmetic in that file and in
   [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost),
@@ -287,18 +353,20 @@ From the release that reads a package's code in a confined process:
   version's script was not rewritten, where it was not.
 - At most two node edits run at once, everybody's, a chat turn's tree among
   them; a third waits 5 s and is then answered `503` with a `Retry-After`.
-- One package's or tree's code is read at a time. A reading asked for inside
-  a request (a member's recipe, a node edit's script) waits 10 s for its turn
+- One job's reading of a package's or tree's code runs at a time, and one
+  request's beside it (see the next section). A reading asked for inside a
+  request (a member's recipe, a node edit's script) waits 10 s for its turn
   and is then answered `503` with a `Retry-After`, with nothing written; an
-  import's job waits 720 s and is then a `refused` job with that `503`. A
-  request's reading goes ahead of waiting jobs'. An API that stops does not
-  wait for readings: an import that was reading or waiting to settles
-  `refused` (503) with nothing kept, and is sent again once the API is back.
+  import's job waits 1,800 s and is then a `refused` job with that `503`. An
+  API that stops does not wait for readings: an import that was reading or
+  waiting to settles `refused` (503) with nothing kept, and is sent again
+  once the API is back.
 - The first reading that writes a script after the API starts takes about 5 s
   longer, once: a process loads the modelling library to read its names. A
-  process is kept started for the next reading (about 65 MiB, idle), so a
-  node edit of an assembly costs about 0.1 s over what it did; one that comes
-  within half a second of the reading before it waits that half second.
+  process is kept started for the next request's reading (about 65 MiB, idle),
+  so a node edit of an assembly costs about 0.1 s over what it did; one that
+  comes within half a second of the request's reading before it waits that
+  half second.
 - A host that cannot limit a process's memory (no `/proc`, as on macOS) reads
   no package code and says so, unless `CADLESS_READ_CODE_UNLIMITED=1` is set
   in the API's environment; a host with no process limits at all (Windows)
@@ -310,6 +378,84 @@ From the release that reads a package's code in a confined process:
   version whose
   script was kept says so in the code panel, and the reason is in the node
   edit's answer and the chat turn's reply, not stored with the version.
+
+### A request's reading of code has a process of its own
+From the release that reads for requests beside jobs:
+
+- A node edit's script and a member's recipe are read by a process of their
+  own, beside the one that reads for imports and loads, so a node edit asked
+  for while an import reads is answered instead of waiting out its 10 s and
+  getting a `503`. The API container can hold two reading processes at once,
+  450 MiB each at their limit, where it held one: the worst case it is
+  costed for went from 1,434 to 1,884 MiB. The bundled compose file's
+  `mem_limit` for `api` stays 2560m, which leaves about 680 MiB beside that
+  worst case; a deployment that gives the API 2048m should raise it to 2560m
+  or more.
+- A job's reading is killed 1,800 s after it starts, where it was 720 s, and
+  an import's job waits as long for its turn: a host of a fraction of a
+  processor now finishes a kit it used to be refused. A reading killed there
+  having used less processor time than its own clock asks for is answered as
+  busy (`503`, `Retry-After`): it was this host's load. One that had used its
+  clock's worth is refused as code that takes too long, so a kit a host
+  cannot read is not answered as busy for ever. The load that follows an
+  import's write reads nothing again for a kit that import opened; where it
+  must read a closure stored before, it waits 120 s for its reading, not
+  1,800 s, since it holds the import gate.
+- A member's recipe sent in a request is gated on 30 s of processor time and
+  120 s by the wall, where it had 240 s and 720 s: it is one recipe of at
+  most 512 KiB, gated in 6 s at its slowest shape. A node edit's script keeps
+  its own, from the clock a script is written on.
+- No leaf key moves: the library that keys a recipe parses it once where it
+  parsed it several times, and its `DEFINITIONS_VERSION` stays 4. Every
+  solid a store holds is found under the key it had, and nothing is built
+  again for the upgrade.
+- An import refuses an item id that holds a control character, a space other
+  than a plain one, a line or paragraph separator, a mark or override of
+  writing direction, an invisible operator, a tag, a private use character,
+  or a plain space at either end, with a sentence naming the character. The
+  joiners U+200C and U+200D are taken between two characters that are not
+  ASCII, as Persian words and emoji of several parts have them, and refused
+  anywhere else. The list is the engine's own
+  (`cadless/catalog/importer.py`) and does not change with the interpreter.
+  Items already in a store under such an id stay loaded and are loaded again
+  at a start; they cannot be sent again or replaced under that id.
+- While a replacement loads, the copy it replaces is in no catalog listing
+  and no search by id finds it; a project copied from it still names the
+  item.
+- A kit filed under a catalog domain that an extension registered
+  (`register_domain`, in the API process) is read. Since the release that
+  reads code in a confined process, such a kit was refused with
+  `unregistered catalog domain`: the reading process had the built-in domains
+  alone. Nothing to set.
+- `CADLESS_BAKE_EXEC_TIMEOUT_SECS`, the clock an imported package's step is
+  rebuilt on, now reaches both services of the bundled compose file from the
+  environment or `.env`. It defaults to 300 as before.
+- `CADLESS_IMPORT_KIT_BUDGET_SECS`, new, on the API: the seconds one import
+  may spend rebuilding a kit a leaf at a time, 21,600 by default; `0` builds
+  every kit as its one script, as before this release. One kit is rebuilt at
+  a time, and a second is answered 503: see "Trusted callers only" under
+  [Importing packages](#importing-packages).
+- A replaced item is no longer loaded again when its replacement fails: see
+  "Copies set aside" under [Importing packages](#importing-packages).
+- A format-2 kit is imported a leaf at a time (see "A kit is rebuilt a leaf
+  at a time" under [Importing packages](#importing-packages)): the pending
+  job carries `progress`, the answer carries `rebuilt`, a kit of more than 64
+  parts has no `assembly.step` and no measured motion, and a kit's import may
+  run for six hours (`CADLESS_IMPORT_KIT_BUDGET_SECS`) and keep 1 GiB of
+  files where it had 900 s and 128 MiB.
+  Nothing to set for a kit whose heaviest solid fits the worker.
+- **Size the worker's memory for the heaviest solid.** Measured with two real
+  kits, of 151 solids and 204 parts and of 291 solids and 549 parts: both are
+  imported on a worker of two processors and 4,096 MiB with
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES` raised to 3,400 MiB (1 GiB by default),
+  in 3,136 s and 6,750 s of the worker's processor time, 1,480 MiB and
+  3,432 MiB at their peaks. On the bundled worker's 1,024 MiB the
+  smaller is refused at its 83rd leaf, with 82 stored; sent again once the
+  worker has 4,096 MiB, the import builds the other 69. A worker of 2,048 MiB cannot import the
+  larger, and was not tried with the smaller, whose peak leaves it about
+  570 MiB. Raise `mem_limit` of `worker` and the leaf memory together; the
+  refusal says what the leaf had reached. Details:
+  [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost).
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:

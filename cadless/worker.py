@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -819,6 +820,7 @@ def run_items(
     kinds: list[str] | tuple[str, ...] | None = None,
     config: Settings | None = None,
     wall: float | None = None,
+    kit: bool = False,
 ) -> ExecResult:
     """Send a closure's kit to the worker to build, and take back its files and new leaves.
 
@@ -826,7 +828,10 @@ def run_items(
     taken into ``export_dir`` as a build's files are, each leaf it built among
     them under :func:`~cadless.artifact_kinds.leaf_file`. ``wall`` is the clock
     for the whole closure, the plain build clock where it is not given.
-    ``check`` and ``kinds`` are read as :func:`run_code` reads them.
+    ``check`` and ``kinds`` are read as :func:`run_code` reads them. ``kit``
+    says the request is one of many an import sends to rebuild a kit, each of
+    which may hold the worker for the bake clock: a build that finds one ahead
+    of it waits it out (:func:`_delegate`).
 
     Only ever on a worker: with no worker address it answers unavailable, as it
     does where the worker is of a release that builds no closure.
@@ -844,7 +849,8 @@ def run_items(
     check, kinds = asked
     wall = cfg.exec_timeout_secs if wall is None else wall
     return _held_to_its_order(
-        _delegate("/items", _asked_of(build, check, kinds), export_dir, cfg, wall), check
+        _delegate("/items", _asked_of(build, check, kinds), export_dir, cfg, wall, kit=kit),
+        check,
     )
 
 
@@ -1302,6 +1308,11 @@ class _LeafChannel:
             raise
         self.holder: int | None = None
         self._read, self._solid, self._result = False, None, None
+        #: The most memory the child held at once, in bytes, as its holder said
+        #: it once the child had ended; ``None`` where it said none.
+        self.peak: int | None = None
+        #: Whether a signal ended the child, set by whoever ran it.
+        self.signalled = False
 
     @property
     def recipe(self) -> str:
@@ -1354,6 +1365,9 @@ class _LeafChannel:
                     child = int(said[6:]) if said[6:].isdigit() else None
                 elif said == b"ended":
                     ended = True
+                elif said.startswith(b"peak ") and said[5:].isdigit() and len(said) < 32:
+                    # In kilobytes, as the system counts a process's memory.
+                    self.peak = int(said[5:]) * 1024
             keep = None
             from_the_child = sender is not None and sender == child and not ended
             if from_the_child and not flags & socket.MSG_TRUNC:
@@ -1487,7 +1501,14 @@ def _built(
                 channel=channel,
             )
         if not ran.ok:
-            return ran.error or "the leaf did not build", ran.timed_out
+            said = ran.error or "the leaf did not build"
+            # A leaf at its limit ends either way, by which allocation met it:
+            # the kernel's, which the system answers with a signal, or the
+            # interpreter's, which raises. Both are told with the same numbers.
+            out_of_memory = channel is not None and (channel.signalled or _OUT_OF_MEMORY in said)
+            if out_of_memory and not ran.timed_out:
+                said += _memory_said(channel.peak, budget)
+            return said, ran.timed_out
         try:
             if channel is not None:
                 held = channel.solid()
@@ -1523,6 +1544,45 @@ def _built(
         if channel is not None:
             channel.close()
 
+
+def _memory_said(
+    peak: int | None,
+    budget: int | None,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+) -> str:
+    """What is added to the report of a leaf a signal ended, of its memory: the most
+    it held, what a leaf may take, and what this worker is given in all.
+
+    A leaf past its own limit and one the system killed for the worker's end
+    alike, and neither says which it was. So the numbers are said: whoever
+    sizes the worker reads which of the two the leaf had reached. Nothing where
+    its holder said no peak, as off Linux.
+    """
+    if peak is None:
+        return ""
+    said = f"; it had reached {peak // _MIB} MiB of memory"
+    if budget is not None:
+        said += f", where a leaf may take {budget // _MIB} MiB past the kernel it loads"
+    caps = []
+    at = where = _own_cgroup(root, own)
+    while True:
+        cap = _cgroup_value(os.path.join(at, "memory.max"))
+        if isinstance(cap, int):
+            caps.append(cap)
+        above = os.path.dirname(at)
+        if os.path.normpath(at) == os.path.normpath(root) or above == at or not where:
+            break
+        at = above
+    if caps:
+        said += f" and this worker is given {min(caps) // _MIB} MiB in all"
+    return said
+
+
+_MIB = 1024 * 1024
+
+#: What a leaf's report holds where the interpreter could not allocate.
+_OUT_OF_MEMORY = "MemoryError"
 
 #: Whether a build's child runs held by :mod:`cadless._held`, which stops all it
 #: starts: Linux's, where a process can hold what its descendants orphan.
@@ -1629,6 +1689,8 @@ def _run_child(
     # A leaf's result is the one on its socket: its stdout is a pipe another
     # process could have opened before the leaf was undumpable.
     payload = channel.result() if channel is not None else _parse_payload(proc.stdout)
+    if channel is not None:
+        channel.signalled = proc.returncode < 0
     ended = (
         ended_on_signal(proc.returncode, memory_limited=memory_limited)
         if proc.returncode < 0
@@ -1830,17 +1892,107 @@ def solids_request_cap(cfg: Settings) -> int:
     return cfg.worker_measure_max_bytes * 4 // 3 + MAX_PARTS * 1024
 
 
+class _Turn:
+    """One wait for a slot: who waits, and how long it may hold the slot once it has it,
+    where it is one of a kit's requests."""
+
+    def __init__(self, lasting: float | None) -> None:
+        self.given = threading.Event()
+        self.lasting = lasting
+        self.taker = threading.get_ident()
+
+
+class _TurnSlots:
+    """``size`` slots, each handed to whoever has waited longest.
+
+    In the order they asked, where a plain semaphore hands a freed slot to
+    whichever thread runs first: an import sends the worker a job a leaf, one
+    after another from one thread, and would take the slot back each time
+    ahead of a build that had waited through the job before. In turn, a build
+    waits behind at most the one job running when it asked, and behind those
+    that asked before it.
+
+    A kit's request says how long it may hold a slot (``lasting``). Any other
+    build that finds such requests ahead of it, holding or waiting, has its
+    wait lengthened by what they may still hold: its own clock is short, a
+    leaf's is minutes, and without that every build sent while a leaf ran was
+    refused as busy for as long as the import went on. So an import slows a
+    build by the leaves ahead of it, one where one kit is rebuilt at a time,
+    and never has it refused. A slot a kit's request took is given back by
+    the thread that took it.
+    """
+
+    def __init__(self, size: int) -> None:
+        self._free = size
+        self._size = size
+        self._lock = threading.Lock()
+        self._waiting: deque[_Turn] = deque()
+        #: When each kit's request holding a slot must have given it back, by its thread.
+        self._lasting: dict[int, float] = {}
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        """Take a slot, waiting up to ``timeout`` seconds for a turn; whether one was taken."""
+        return self.take(timeout) is not None
+
+    def take(self, timeout: float | None = None, *, lasting: float | None = None) -> float | None:
+        """Take a slot, waiting for a turn up to ``timeout`` seconds and, for any but a
+        kit's request, as long again as the kit's requests ahead may hold one.
+
+        The seconds the wait was lengthened by, 0.0 where by none; ``None``
+        where no slot was taken in time. ``lasting``, given, says this is a
+        kit's request, and the most seconds it holds the slot.
+        """
+        with self._lock:
+            # None is free while anyone waits: a slot given back goes to them.
+            if self._free > 0:
+                self._free -= 1
+                if lasting is not None:
+                    self._lasting[threading.get_ident()] = time.monotonic() + lasting
+                return 0.0
+            turn = _Turn(lasting)
+            behind = 0.0 if lasting is not None else self._ahead()
+            self._waiting.append(turn)
+        if turn.given.wait(None if timeout is None else timeout + behind):
+            return behind
+        with self._lock:
+            # Handed the slot between the wait ending and the lock: it is taken.
+            if turn.given.is_set():
+                return behind
+            self._waiting.remove(turn)
+            return None
+
+    def _ahead(self) -> float:
+        """The seconds the kit's requests holding or awaiting a slot may still hold one."""
+        now = time.monotonic()
+        held = sum(max(until - now, 0.0) for until in self._lasting.values())
+        return held + sum(turn.lasting for turn in self._waiting if turn.lasting is not None)
+
+    def release(self) -> None:
+        """Give a slot back: to the one who has waited longest, or to no one yet."""
+        with self._lock:
+            self._lasting.pop(threading.get_ident(), None)
+            if self._waiting:
+                turn = self._waiting.popleft()
+                if turn.lasting is not None:
+                    self._lasting[turn.taker] = time.monotonic() + turn.lasting
+                turn.given.set()
+                return
+            if self._free >= self._size:
+                raise ValueError("a slot given back that was not taken")
+            self._free += 1
+
+
 #: One gate per cap, shared by every build in this process, so the cap holds
 #: across threads, turns and requests rather than per settings snapshot.
-_SLOTS: dict[int, threading.BoundedSemaphore] = {}
+_SLOTS: dict[int, _TurnSlots] = {}
 _SLOTS_LOCK = threading.Lock()
 
 
-def _slots(size: int) -> threading.BoundedSemaphore:
+def _slots(size: int) -> _TurnSlots:
     with _SLOTS_LOCK:
         gate = _SLOTS.get(size)
         if gate is None:
-            gate = _SLOTS[size] = threading.BoundedSemaphore(size)
+            gate = _SLOTS[size] = _TurnSlots(size)
         return gate
 
 
@@ -1857,7 +2009,13 @@ def _asked_of(body: dict, check: CheckRequest | None, kinds: tuple[str, ...] | N
 
 
 def _delegate(
-    route: str, body: dict, export_dir: str | int | None, cfg: Settings, wall: float
+    route: str,
+    body: dict,
+    export_dir: str | int | None,
+    cfg: Settings,
+    wall: float,
+    *,
+    kit: bool = False,
 ) -> ExecResult:
     """Hand the job at ``route`` to the worker once one of its slots is free, and the worker with it.
 
@@ -1868,6 +2026,13 @@ def _delegate(
     another build is asked again within that same wait, since a worker runs one
     build at a time whatever the cap here says.
 
+    ``kit`` marks one of a kit's requests, which holds its slot for up to
+    :func:`_kit_holds`. A build that is not one, and finds such a request
+    ahead of it, waits that much longer than its own clock: for the leaf to
+    end, and then its turn comes before the kit's next request, which asks
+    after it. So a build sent during an import is slowed by one leaf and not
+    refused for it.
+
     A request to a route in :data:`SOLIDS_ROUTES` already larger than the
     worker reads, before its directory and clock are added, is refused without
     waiting: it would be refused however long it waited, and a wait that ran
@@ -1877,7 +2042,7 @@ def _delegate(
         refused = _too_large(len(_request(body, None, wall)), cfg)
         if refused is not None:
             return refused
-    waits_until = time.monotonic() + wall
+    arrived = time.monotonic()
     # A socket names one worker, which runs one build at a time: a second request
     # sent while one runs could only be answered by something a build left at
     # the socket's path, so over a socket the cap is one whatever is set. For
@@ -1885,19 +2050,32 @@ def _delegate(
     # longer (``_settle``).
     size = 1 if cfg.worker_url.startswith(_SOCKET) else cfg.worker_max_builds
     if size <= 0:
-        return _run_remote(route, body, export_dir, cfg, wall, waits_until=waits_until)
+        return _run_remote(route, body, export_dir, cfg, wall, waits_until=arrived + wall)
     gate = _slots(size)
-    if not gate.acquire(timeout=wall):
+    behind = gate.take(wall, lasting=_kit_holds(wall) if kit else None)
+    if behind is None:
+        waited = time.monotonic() - arrived
         return ExecResult(
             ok=False,
             unavailable=True,
             busy=True,
-            error=f"every build slot stayed busy for {wall:g}s, so this build never started",
+            error=f"every build slot stayed busy for {waited:.3g}s, so this build never started",
         )
     try:
-        return _run_remote(route, body, export_dir, cfg, wall, waits_until=waits_until)
+        return _run_remote(route, body, export_dir, cfg, wall, waits_until=arrived + wall + behind)
     finally:
         gate.release()
+
+
+def _kit_holds(wall: float) -> float:
+    """The most seconds one of a kit's requests on the clock ``wall`` holds its slot.
+
+    Its clock on the worker and the grace its answer is given; before that, as
+    long as its clock again where the worker was busy with a build another
+    process sent, which is asked again until then; and the moment a slot is
+    held after a build that brought nothing back.
+    """
+    return 2 * wall + _REPLY_GRACE_SECS + _SETTLE_SECS
 
 
 #: How long a build waits before asking a busy worker again.

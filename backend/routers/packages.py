@@ -19,9 +19,11 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
@@ -32,6 +34,7 @@ from backend.deps import get_principal, get_store
 from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
+from cadless.catalog import importer, leafwise
 from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
@@ -73,9 +76,11 @@ from cadless.catalog.pack import (
     ClsPackage,
     read_cls,
 )
-from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
+from cadless.catalog.rebuild import IMPORT_BUDGET_SECS, RebuildRefused, RebuildUnavailable
+from cadless.config import settings
 from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
+from cadless.solid_store import SolidStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
 
@@ -111,8 +116,8 @@ MAX_IMPORT_BYTES = MAX_UNCOMPRESSED_BYTES
 # unpacks to the ceiling is held for as long as its job runs, so this is one
 # of the numbers the container's memory limit is set against — see the api
 # service in `docker-compose.yml`. It does not multiply what reading a
-# package's code holds: that is done under `import_gate`, one package at a
-# time, in a process of its own (`cadless.catalog.confined`). Raising it costs
+# package's code holds: that is done one package at a time, in a process of
+# its own (`cadless.catalog.confined`). Raising it costs
 # more than it looks: the catalog write is serialised behind `import_gate`
 # anyway, so what more of these buys is overlapping reads of archives, not
 # imports that finish sooner.
@@ -153,6 +158,14 @@ IMPORT_JOB_KEEP_SECS = 30 * 60.0
 # that the wait ends in a turn: a gate busy for longer is answered with a busy
 # refusal, which says when to send it again.
 IMPORT_TURN_SECS = MAX_CONCURRENT_IMPORTS * IMPORT_BUDGET_SECS
+
+# How long the load of an imported item waits for its turn at reading the
+# item's closure, where it has to read it. It waits with `import_gate` held, so
+# every other import and every removal from the catalog waits with it: short,
+# and then answered as busy with everything it placed taken back. A kit this
+# import opened is not read again, so only an item whose closure was stored
+# by an earlier import is: a package's rebuild is never taken back for it.
+MOST_WAIT_AT_THE_GATE = 120.0
 
 # How long a package waits for its turn before being turned away. A wait here
 # costs a connection and nothing else — the body has not been read yet — so it
@@ -233,6 +246,7 @@ async def import_catalog(
     # a pending import holds its package in memory, so the admission limit is
     # what bounds those, as it bounded the imports a request used to wait on.
     handed_over = False
+    kit_turn = _NO_KIT
     try:
         package = await _read(
             await _received(request), expected_digest=expected_digest or None, closing=True
@@ -243,7 +257,16 @@ async def import_catalog(
         # with the package, and a cancelled request giving its place back then
         # would let another package be read while this one is still held.
         await to_completion(_check_unread(store, package))
-        place = _place_closure if package.format_version == CLOSURE_FORMAT else _place_read
+        progress = None
+        if package.format_version == CLOSURE_FORMAT:
+            # A kit is rebuilt a leaf at a time, over minutes or hours: whoever
+            # reads the job is told how far it has come. One kit at a time, so
+            # a second is refused here, before it has a job.
+            kit_turn = _kit_turn(app, package)
+            progress = leafwise.Progress()
+            place = partial(_place_closure, progress=progress, kit_turn=kit_turn)
+        else:
+            place = _place_read
 
         async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
             try:
@@ -259,17 +282,69 @@ async def import_catalog(
                     closing=closing,
                 )
             finally:
+                kit_turn.release()
                 admissions.release()
 
         try:
-            job_id = jobs.start(owner, work)
+            job_id = jobs.start(owner, work, progress=None if progress is None else progress.view)
         except JobsFull:
             raise _too_many_jobs() from None
         handed_over = True
     finally:
         if not handed_over:
+            kit_turn.release()
             admissions.release()
     return {"id": job_id, "state": "pending"}
+
+
+class _KitTurn:
+    """The one turn at rebuilding a kit this machine gives at a time, or, for a
+    package that is no kit, nothing held."""
+
+    def __init__(self, app: FastAPI | None) -> None:
+        self._app = app
+
+    def release(self) -> None:
+        """Give the turn back, once."""
+        if self._app is not None:
+            self._app.state.kit_rebuilding = False
+            self._app = None
+
+
+_NO_KIT = _KitTurn(None)
+
+
+def _kit_turn(app: FastAPI, package: ClsPackage) -> _KitTurn:
+    """The turn at rebuilding a kit, taken for ``package`` where it is one: a closure
+    of more than its root. Nothing is held for any other package.
+
+    One kit is rebuilt at a time, whoever sent it. A rebuild holds an admission
+    place for as long as the kit's budget and the worker a leaf at a time, so
+    with one turn the kits of every caller together hold one of the places and
+    one leaf's wait of each build, and the other place is left to packages
+    that are no kit. It is also what keeps a kit sent twice at once from being
+    built twice: each would find the store without the leaf the other was
+    building, and build it too.
+
+    A second kit is refused as busy (503) and not kept waiting: waiting, it
+    would hold the other place. The refusal says nothing of whose kit is being
+    rebuilt, or which.
+    """
+    if len(package.closure()) <= 1:
+        return _NO_KIT
+    if getattr(app.state, "kit_rebuilding", False):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "This machine is rebuilding a kit, and rebuilds one at a time; send this "
+                "one again once that import has finished."
+            ),
+            headers=_retry_after(),
+        )
+    # No await between the look and the set, so two kits arriving together
+    # cannot each take it.
+    app.state.kit_rebuilding = True
+    return _KitTurn(app)
 
 
 @router.get("/import/{job_id}")
@@ -445,9 +520,25 @@ async def _place_closure(
     overwrite: bool = False,
     turn_deadline: float | None = None,
     closing: asyncio.Event | None = None,
+    progress: leafwise.Progress | None = None,
+    kit_turn: _KitTurn | None = None,
 ) -> dict[str, Any]:
     """Keep a format-2 package's items under their keys for the caller, and open its
     root as a catalog item, one import at a time.
+
+    ``kit_turn`` is the turn at rebuilding a kit the caller took for the
+    package and gives back (:func:`_kit_turn`); where none is given it is
+    taken here, for as long as this runs.
+
+    A kit, a root placing others, is rebuilt before the gate is asked for, a
+    leaf at a time (:mod:`cadless.catalog.leafwise`): each leaf goes to the
+    solid store under its key, which needs no turn at the catalog, so a rebuild
+    of hours keeps no other import or removal waiting, and ``progress`` says
+    how far it has come. Its script is not run. What can refuse the package
+    without a build -- a taken id, the caller's quota -- is asked before the
+    first leaf and again under the gate. The answer then carries ``rebuilt``,
+    saying so and what was kept. A root that is one solid has its script run
+    under the gate, as a format-1 package's step is.
 
     ``recorded`` and ``overwrite`` are :func:`place_package`'s, and go to the
     write of the root as they go to a format-1 package's.
@@ -478,6 +569,24 @@ async def _place_closure(
     its one step alone. Never which keys the store held before, which would
     tell the caller what someone else imported.
     """
+    if kit_turn is None:
+        kit_turn = _kit_turn(app, package)
+        try:
+            return await _place_closure(
+                app,
+                store,
+                package,
+                origin=origin,
+                expected_digest=expected_digest,
+                recorded=recorded,
+                overwrite=overwrite,
+                turn_deadline=turn_deadline,
+                closing=closing,
+                progress=progress,
+                kit_turn=kit_turn,
+            )
+        finally:
+            kit_turn.release()
     ledger = ledger_for(store)
     package = await _answered(fill_thin, package, set(await store.imported_held()))
 
@@ -488,13 +597,106 @@ async def _place_closure(
     verify = gated_once()
     began = asyncio.get_running_loop().time()
     opening = await to_completion(_answered(opened, package))
-    turn_deadline = _from_now(turn_deadline, began)
     # The opening gated both as it read them, so neither is gated again: the
     # closure's recipes, and the script it wrote, which the flatten held to
     # the gate and the reading to params a version can record. That is all a
     # check of the opening's one step asks.
     verify.gated(package)  # type: ignore[attr-defined]
     verify.gated(opening.package)  # type: ignore[attr-defined]
+    kit = await to_completion(
+        _kit(app, store, package, opening, overwrite, verify, progress, closing)
+    )
+    try:
+        turn_deadline = _from_now(turn_deadline, began)
+        return await to_completion(
+            _open_closure(
+                app,
+                store,
+                ledger,
+                package,
+                opening,
+                kit,
+                origin=origin,
+                recorded=recorded,
+                overwrite=overwrite,
+                expected_digest=expected_digest,
+                verify=verify,
+                turn_deadline=turn_deadline,
+                closing=closing,
+            )
+        )
+    finally:
+        if kit is not None:
+            await asyncio.to_thread(shutil.rmtree, kit.directory, ignore_errors=True)
+
+
+async def _kit(
+    app: FastAPI,
+    store: ScopedStore,
+    package: ClsPackage,
+    opening: ClosureOpening,
+    overwrite: bool,
+    verify: Verifier,
+    progress: leafwise.Progress | None,
+    closing: asyncio.Event | None,
+) -> leafwise.KitBuilt | None:
+    """The closure's kit rebuilt leaf by leaf into a directory of its own, which the
+    caller removes; ``None`` for a root that is one solid, which has none.
+
+    Answered as a step's rebuild is: a leaf that does not build refuses the
+    import (400, or 413 where the budget ran out), and a worker that gave
+    nothing is a 503.
+    """
+    plan = await _answered(importer.kit_plan, package, opening.root)
+    if plan is None:
+        return None
+    # Asked before hours of building, and again under the gate, where each is
+    # the one that holds.
+    if overwrite:
+        await _replaceable(store, opening.package)
+    else:
+        await _check_now(store, opening.package, verify)
+    await _refuse_past_room(app, store, opening)
+    directory = await _answered(importer.kit_directory)
+    try:
+        return await leafwise.rebuild_kit(
+            plan,
+            directory,
+            store=app.state.store,
+            solids=SolidStore.for_settings(settings),
+            settings=settings,
+            progress=progress,
+            closing=closing,
+        )
+    except BaseException as stopped:
+        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+        if isinstance(stopped, RebuildRefused | RebuildUnavailable):
+            await _answered(_refuse, importer.rebuild_refusal(stopped))
+        raise
+
+
+def _refuse(refusal: Exception) -> None:
+    raise refusal
+
+
+async def _open_closure(
+    app: FastAPI,
+    store: ScopedStore,
+    ledger: Ledger,
+    package: ClsPackage,
+    opening: ClosureOpening,
+    kit: leafwise.KitBuilt | None,
+    *,
+    origin: str,
+    recorded: Mapping[str, Any] | None,
+    overwrite: bool,
+    expected_digest: str | None,
+    verify: Verifier,
+    turn_deadline: float | None,
+    closing: asyncio.Event | None,
+) -> dict[str, Any]:
+    """:func:`_place_closure` from the gate on: the items kept and the root written
+    in, its step's files ``kit``'s where the kit was rebuilt leaf by leaf."""
 
     async def guarded() -> dict[str, Any]:
         async with _turn(app.state.import_gate, turn_deadline, closing):
@@ -520,19 +722,22 @@ async def _place_closure(
                     expected_digest,
                     motion=opening.motion,
                     verify=verify,
+                    opened=opening.root,
+                    rebuild=None if kit is None else kit.rebuild,
                 )
             except BaseException:
                 await _let_go(store, added)
                 raise
             return {
                 **placed,
+                **({} if kit is None else {"rebuilt": kit.said}),
                 "digest": package.canonical_digest,
                 "root": opening.root,
                 "keys": list(opening.sizes),
                 "opened_tree": await _is_root(app, placed["project_id"], opening.root),
             }
 
-    return await to_completion(guarded())
+    return await guarded()
 
 
 async def _is_root(app: FastAPI, project_id: int, root: str) -> bool:
@@ -777,8 +982,18 @@ async def _write_in(
     *,
     motion: bytes | None = None,
     verify: Verifier,
+    opened: str | None = None,
+    rebuild: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Write the package into the catalog and load it. The caller holds the gate.
+
+    ``rebuild``, given, stands for the build of the package's steps
+    (:func:`~cadless.catalog.importer.stage_package`): a kit rebuilt leaf by
+    leaf hands over what that left.
+
+    ``opened`` is the root of the closure the caller opened ``package`` from,
+    where it did: the load then takes the item to be that root without reading
+    the closure again (:func:`~cadless.catalog.loader.load_house`).
 
     ``verify`` gates the package's code wherever a check asks for it.
 
@@ -811,6 +1026,7 @@ async def _write_in(
             installed_by=store.principal.key,
             motion=motion,
             verify=verify,
+            rebuild=rebuild,
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -823,12 +1039,20 @@ async def _write_in(
     # The catalog reaches the store once, at startup: there is no watcher and
     # no scan loop. An item that only got as far as disk would not be openable
     # until the next restart. Awaited bare, unlike the two calls above: the
-    # loader hands its own file work to a worker thread. The records of what
-    # it replaces are cleared first, since the loader would otherwise read the
-    # package's id as already loaded.
+    # loader hands its own file work to a worker thread. What it replaces keeps
+    # its records until it has loaded: the loader sets a loaded copy of the
+    # package's own id aside for as long as the load takes and gives it back
+    # if the load stops, and the records of any other id in the way are
+    # cleared only after.
     try:
-        await _clear_replaced(store, ledger, placed.replaced)
-        project_id = await load_house(store, ledger, imported.item_dir)
+        project_id = await load_house(
+            store,
+            ledger,
+            imported.item_dir,
+            reload=bool(placed.replaced),
+            wait=MOST_WAIT_AT_THE_GATE,
+            opened=opened,
+        )
     except BaseException as stopped:
         # The loader takes back the row it made; the files are this import's to
         # take back. Left in place with no row, nothing lists the item, no
@@ -840,7 +1064,7 @@ async def _write_in(
             await asyncio.to_thread(discard_item_dir, imported.item_dir)
         except Exception:
             logger.exception("could not take back the received files of %s", imported.item_dir.name)
-        await _restore(store, ledger, placed.aside)
+        await _restore(store, ledger, placed)
         # A load that could not have the item's closure read, to find its
         # tree: busy, closing, or this machine's failure. Taken back whole
         # rather than kept without its tree, and answered as a reading is.
@@ -853,6 +1077,9 @@ async def _write_in(
         if isinstance(stopped, CatalogImportUnavailable):
             raise HTTPException(status_code=500, detail=str(stopped)) from stopped
         raise
+    await _clear_replaced(
+        store, ledger, [seen for seen in placed.replaced if seen.occupant != imported.manifest.id]
+    )
     for moved, _ in placed.aside:
         await asyncio.to_thread(discard_set_aside, moved)
     # The manifest as checked and written, not as it arrived — what the panel is
@@ -1074,39 +1301,43 @@ def _put_back(aside: list[tuple[Path, Path]]) -> list[Path]:
     return returned
 
 
-async def _restore(store: ScopedStore, ledger: Ledger, aside: list[tuple[Path, Path]]) -> None:
-    """Put back what a replacement that did not load was placed over, and load it.
+async def _restore(store: ScopedStore, ledger: Ledger, placed: _Placed) -> None:
+    """Put back what a replacement that did not load was placed over.
 
-    Its records may be cleared by then, and nothing else loads an item before
-    the next start: put back without loading, it would be on disk but listed
-    nowhere until then. One whose records are still there is skipped by the
-    load as already loaded. A load that fails is logged rather than raised, so
-    what stopped the replacement is what the caller is told.
+    Its records were never cleared, so a copy put back is listed as it was, as
+    the project it was, with nothing read or loaded again: the caller holds the
+    import gate, and a load here would wait for a reading's turn under it. A
+    copy that could not be put back has its records cleared instead, since what
+    stands in its place is not it: it is kept aside, to be put back by hand.
+    A clear that fails is logged rather than raised, so what stopped the
+    replacement is what the caller is told.
     """
-    for was in await asyncio.to_thread(_put_back, aside):
+    returned = await asyncio.to_thread(_put_back, placed.aside)
+    for seen in placed.replaced:
+        if seen.where is None or seen.where in returned:
+            continue
         try:
-            await load_house(store, ledger, was)
+            await clear_house(store, ledger, seen.occupant)
         except Exception:
-            logger.exception("put %s back, but could not load it again", was.name)
+            logger.exception("could not clear the record of %s, which is not back", seen.occupant)
 
 
 async def _clear_replaced(store: ScopedStore, ledger: Ledger, in_the_way: list[Occupation]) -> None:
-    """Clear the records of the ids a replacement answered to.
+    """Clear the records of the ids a replacement that has loaded answered to,
+    besides its own, which its load replaced.
 
     The caller holds the import gate. This does not take it — `DELETE /catalog`
-    does, and reusing that path here would deadlock.
+    does, and reusing that path here would deadlock. A record that cannot be
+    cleared is logged, not raised: the replacement is loaded and its files are
+    in place, so refusing it now would say an import failed that did not.
     """
-    try:
-        for seen in in_the_way:
+    for seen in in_the_way:
+        try:
             await clear_house(store, ledger, seen.occupant)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"The record of {seen.occupant!r} could not be cleared to replace it, "
-                "so the package was not loaded."
-            ),
-        ) from exc
+        except OSError:
+            logger.exception(
+                "replaced %r but could not clear its record; a start clears it", seen.occupant
+            )
 
 
 def _require_package_type(header: str) -> None:

@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, get_args
 
+from cadless.catalog.aside import set_aside
 from cadless.catalog.item import Feature, Interface
 
 if TYPE_CHECKING:
@@ -235,7 +236,10 @@ def names(source: ItemSource, needle: str) -> bool:
     """Whether folded ``needle`` is in ``source``'s project name or catalog id."""
     if needle in source.project_name.casefold():
         return True
-    return bool(source.catalog_item_id) and needle in source.catalog_item_id.casefold()
+    # A copy set aside while its replacement loads answers to no id.
+    if not source.catalog_item_id or set_aside(source.catalog_item_id) is not None:
+        return False
+    return needle in source.catalog_item_id.casefold()
 
 
 def names_a_feature(interface: Interface, needle: str) -> bool:

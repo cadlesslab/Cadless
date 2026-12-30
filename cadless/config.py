@@ -207,6 +207,19 @@ class Settings(BaseSettings):
     # tuned for *live user codegen* and must not gate runs over such step code,
     # which take far longer.
     bake_exec_timeout_secs: float = 300.0
+    # Seconds one import may spend rebuilding a format-2 kit a leaf at a time,
+    # each leaf on the clock above: the most of the build worker one import
+    # takes, a hostile kit's included, since one kit is rebuilt at a time. Six
+    # hours where nothing is set, about 3.7 times the 97 minutes a kit of some
+    # three hundred recipes was measured to take from an empty store on a
+    # worker of two processors: lower, such a kit is refused on its first
+    # import, though sending it again goes on; higher, one sender holds a
+    # worker's turns for longer. Zero
+    # rebuilds no kit a leaf at a time: a kit is then built as its one script,
+    # on the clock above within an import's budget for its steps, which
+    # refuses a kit of a few hundred solids. Operator-only, like the worker's
+    # address: it is in none of the settings endpoint's field maps.
+    import_kit_budget_secs: float = Field(default=6 * 3600.0, ge=0)
 
     # Remote execution worker. When set, the api delegates code execution to the
     # isolated worker service instead of spawning a local subprocess: an http://
@@ -217,7 +230,8 @@ class Settings(BaseSettings):
     # meanwhile is answered as busy and sent again, so past the number of
     # workers behind an http address a higher cap only moves the queue there; a
     # unix: address is held to one whatever this says. A build waits for a slot
-    # and for a busy worker together at most for its own clock, and one that
+    # and for a busy worker together at most for its own clock, and as long
+    # again as an imported kit's leaf ahead of it may hold the slot; one that
     # gets neither in time never starts. Held per process. Operator-only, like
     # the worker's address: it is in none of the settings endpoint's field maps.
     worker_max_builds: int = 1

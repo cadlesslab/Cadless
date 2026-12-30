@@ -290,9 +290,12 @@ async def _autoload_catalog(store: Store) -> None:
     from cadless.catalog.domains import all_domains
     from cadless.catalog.importer import imported_domain_dir
     from cadless.catalog.ledger import LedgerUnreadable
-    from cadless.catalog.loader import backfill_catalog_item_ids, load_all
+    from cadless.catalog.loader import backfill_catalog_item_ids, load_all, settle_set_aside
 
     ledger = ledger_for(store)
+    # First: a process stopped while it replaced a loaded item left that
+    # item's project set aside, and the loads below go on what is loaded.
+    await settle_set_aside(store, ledger)
     # Databases loaded before ``projects.catalog_item_id`` existed keep the mapping
     # only in the ledger, so copy it onto the rows before anything serves a request:
     # until that happens their catalog items read as ordinary editable projects.
@@ -475,10 +478,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         node_jobs = getattr(app.state, "node_jobs", None)
         if node_jobs is not None:
             node_jobs.begin_closing()
-        # With it: a reading of a package's or a tree's code waits up to twelve
-        # minutes for its turn and runs for as long, in a thread nothing here
-        # can cancel. Each is told the machine is closing, the one running is
-        # killed, and its caller answers busy with nothing written.
+        # With it: a job's reading of a package's or a tree's code waits up to
+        # half an hour for its turn and runs for as long, in a thread nothing
+        # here can cancel. Each is told the machine is closing, the ones
+        # running are killed, and their callers answer busy with nothing written.
         confined.close()
         await app.state.turns.drain(settings.chat_shutdown_grace_secs)
         if import_jobs is not None:

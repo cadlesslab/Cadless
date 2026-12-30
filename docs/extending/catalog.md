@@ -56,7 +56,9 @@ on. The package's code and text are kept as they came. An engine with no build
 worker refuses imports that would rebuild, and an import rebuilds at most 32
 steps of at most 512 KiB of code each and 2 MiB together, a file counted once
 for every step that names it, each step on the bake clock or on what is left of
-900 s for the whole import, whichever is less. Those caps are checked off the
+900 s for the whole import, whichever is less (a format-2 kit is not rebuilt as
+a step: see [Schema 2 items and package format 2](#schema-2-items-and-package-format-2)).
+Those caps are checked off the
 manifest and the entries' lengths before any code is checked or built, and so
 are a manifest that names no steps and code under `steps/` that no step names,
 either of which refuses the package. A step kept in part files (a file of every
@@ -491,10 +493,78 @@ other two, has the package's code read in a process of its own
 above, flattens its root (`flatten`) and writes the root as a format-1 package
 of one step, whose code is the flattened script and whose `cls.json` records the
 closure it opens (`closure`: the root key and the format-2 digest). That package
-then goes the format-1 way: checked, rebuilt on the build worker, placed and
-loaded, so the item's one version's code is the flattened script, built at its
-domain's scale, and that version holds the root's node (its declared interface,
-offers resolved) for a search to find. Where some part comes off along a
+then goes the format-1 way: checked, rebuilt, placed and loaded, so the item's
+one version's code is the flattened script, at its domain's scale, and that
+version holds the root's node (its declared interface, offers resolved) for a
+search to find.
+
+**A kit's script is not run by the import.** Run whole, it builds every recipe
+in one process and keeps nothing until it ends. The route builds what the
+script would instead (`cadless.catalog.leafwise`): each distinct leaf of the
+closure, under the key the solid store gives it, in a process of its own on the
+build worker, one after another, each stored as soon as it is built and before
+the next is started. A leaf the store already holds is not built, so a package
+sent again after a refusal, a restart or a spent budget goes on from the leaf
+it stopped at. The script is still written, gated, keyed and stored as the
+item's one step, under the same step key as before, and it is what a version
+runs when the item is edited; the answer says so in `rebuilt`:
+`{"by": "leaf", "script_run": false, "leaves", "leaves_built", "parts",
+"assembly_step", "seconds", "note"}`. What says that building the leaves is
+building the script is the suite, which builds each shape of kit both ways and
+holds the two to the same solids, places and measurements; an import does not
+check it again.
+
+What is kept is laid out as a script run lays it out: `solid_<n>.glb` and
+`solid_<n>.step` for each distinct solid, numbered as the script's parts first
+place them, a placement for each part, and the whole as `assembly.glb`. Three
+things differ from a run of the script. Each solid stands in its leaf's own
+frame, as the solid store keeps it, and each part's `location` differs by
+exactly that, so every part stands where the script puts it. A solid's STEP
+holds the solid as the one part of a product, as a stored solid's file does. And
+the whole GLB is put together from the solids' meshes with no kernel, a node
+for each part; the whole STEP and the motion measured between the parts need
+every solid in one process, so they are made only for a kit of at most 64 parts
+(`leafwise.WHOLE_MOST_PARTS`) whose solids one measurement carries
+(`CADLESS_WORKER_MEASURE_MAX_BYTES`). A larger kit has no `assembly.step` and
+keeps the motion it was authored with, or none. The volume is the sum of the
+solids' volumes, a part at a time; the box is the kernel's, of the whole where
+it is put together and otherwise the union of each part's box, measured by the
+kernel for a part turned off the axes.
+
+A leaf has the bake clock (`CADLESS_BAKE_EXEC_TIMEOUT_SECS`) and the memory the
+worker gives one leaf (`CADLESS_WORKER_LEAF_MEMORY_BYTES`); the kit has
+`CADLESS_IMPORT_KIT_BUDGET_SECS`, six hours by default, in place of an import's
+900 s (set to `0`, no kit is rebuilt a leaf at a time and each is built as its
+script), and may
+keep 1 GiB of files (`rebuild.MOST_KIT_KEPT_BYTES`) where a package's steps
+keep 128 MiB. A leaf that does not build refuses the import at that leaf,
+naming its number and its item's id; one the kernel killed is reported with the
+memory it had reached, what a leaf may take and what the worker is given. That
+refusal comes when the leaf's turn comes, not when the import starts: nothing
+knows what a leaf takes before it is built, so a kit too heavy for the worker
+is refused part of the way through, minutes or hours in. So is a leaf whose
+solid is past `CADLESS_WORKER_MEASURE_MAX_BYTES`, which could be neither stored
+nor measured, and one of more faces than the whole's mesh places (16,384): at
+that leaf's turn, naming it and the limit. The leaves built before it are left
+stored, held by no one: for as long as the store keeps a solid no one holds
+(used within `CADLESS_SOLID_STORE_GRACE_SECS`, or the unheld solids together
+under `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`). While the import runs, every
+leaf of the kit is recorded as used several times within that grace, so none
+is collected under it; one found gone all the same when the whole is put
+together is built again. The job reads `progress` while it is
+pending: `phase`, `leaves`, `leaves_done`, `leaves_built`, `elapsed_secs` and
+the `leaf` being built (`index`, `id`). The leaves are built before the import
+gate is asked for, so a kit of hours keeps no other import or removal waiting;
+each is one job of the worker, which serves whoever has waited longest, so
+another build waits behind one leaf, not the kit: a build that finds a leaf
+ahead of it waits for that leaf however short its own clock, which starts once
+it has the worker. One kit is rebuilt at a time, whoever sent it; a second is
+answered 503 where it is sent. A root that is one solid, a kit that places one
+part (kept as a run keeps one part, its whole STEP included), a
+kit filed under a domain authored in other units than millimetres (the worker
+writes one stored solid's files unscaled), and an import made through
+`import_package` or the CLI rather than the route, run the script as before,
+on one clock and within 900 s. Where some part comes off along a
 release (a part inside a whole-placed member, along that member's own), the
 opened item keeps the flattened motion, chapters included, in place of the one
 its rebuild measured. It is handed to the import by the entrance holding the
@@ -529,8 +599,8 @@ reader that honours one must never be handed a closure it would vouch for.
 The caps are fixed numbers. What reading code costs is bounded apart from them,
 by the process that reads it: every parse of a sender's code that an import, a
 load or a node edit asks for is done by a child process
-(`cadless.catalog.confined`), one at a time on a machine, and the API process
-parses nothing that child has not passed.
+(`cadless.catalog.confined`), one for jobs and one for requests at a time on a
+machine, and the API process parses nothing a child has not passed.
 
 | What | Was | Is |
 |---|---|---|
@@ -542,10 +612,13 @@ parses nothing that child has not passed.
 | The same for a load checking an opened item against its closure (`flatten.MOST_LOAD_SECONDS`) | 60 s | 300 s |
 | Memory the reading child may map, over what it starts with (`confined.MOST_READ_MEMORY_BYTES`) | unbounded, in the API process | 384 MiB |
 | Processor time the child may use for one package, once started (`confined.MOST_READ_CPU_SECONDS`; twice a script's clock for a node edit or a load) | unbounded | 240 s |
-| When the child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`; three times a script's clock and 30 s for a node edit or a load) | never | 720 s |
+| When a job's child is killed, by the wall (`confined.MOST_READ_WALL_SECONDS`), a load's writing of a script among them | never | 1,800 s |
+| Processor time a request's child may use to gate a member's recipe (`confined.MOST_REQUEST_READ_CPU_SECONDS`) | unbounded | 30 s |
+| When a request's child is killed, by the wall (`confined.MOST_REQUEST_READ_WALL_SECONDS` for a member's recipe; for a node edit, three times the clock a script is written on, `flatten.MOST_FLATTEN_SECONDS`, and 30 s) | never | 120 s for a recipe; three times the flatten clock and 30 s for a script |
+| How long a load that has to read a closure waits for its reading with the import gate held (`packages.MOST_WAIT_AT_THE_GATE`); the load of a kit the same import opened reads nothing | no wait: the request read it | 120 s |
 | One parse of one recipe or step (`confined.MOST_PARSE_SECONDS`) | unbounded | 2 s |
 | One parse of the script a kit is written as (`confined.MOST_SCRIPT_PARSE_SECONDS`) | unbounded | 5 s, and 7.5 s where a load writes it again |
-| A reading's wait for its turn: in a request, and in a job (`confined.MOST_WAIT_IN_A_REQUEST`, `MOST_WAIT_IN_A_JOB`) | none | 10 s, 720 s |
+| A reading's wait for its turn: in a request, and in a job (`confined.MOST_WAIT_IN_A_REQUEST`, `MOST_WAIT_IN_A_JOB`) | none | 10 s, 1,800 s |
 | Keyword arguments in one call, in a script past 256 KiB (`validation.MOST_KEYWORDS`) | unbounded | 255 |
 
 The kits the ceilings were set for hold 151 recipes and 291 recipes; the larger
@@ -575,6 +648,19 @@ child reads for the process the first time any are needed (about 5 s and
 
 The `POST` itself answered each of these in 0.1 to 0.2 s: it reads no code.
 
+Two real kits were then imported the same way, against a build worker, on
+eight processors busy with other work (a load of 14 to 30). A kit of 151
+recipes and 204 placed parts (0.71 MiB of recipes, a script of 383,189 bytes)
+was opened by the child in 17 to 31 s of processor time at a peak of 152 MiB;
+one of 291 recipes and 549 placed parts (1.26 MiB, a script of 771,174 bytes)
+in 34 to 58 s at 244 MiB. The API held 94 to 108 MiB while it did, and keyed
+their items in 3 to 10 s of a worker thread's processor time, no piece of it
+longer than 0.2 s. A load's writing of each script again, to find the item's
+tree, took 26 s and 40 s at 145 and 233 MiB. With the API and its children
+held to half a processor, the larger kit's opening took 83 s by the wall for
+40 s of processor time. Every one of these is under half its limit. What
+such a kit asks of the build worker is under "What a host needs".
+
 "Could not be read within the memory an import allows" is what is known of
 such a refusal: one made with the child at its limit is told so whatever the
 reader that failed said of it. A recipe or script of formatted strings is
@@ -583,9 +669,11 @@ nested operators is refused for memory after 10 s.
 
 What the limits come to for one import, whatever its code:
 
-- **The child** holds at most 384 MiB over its start, about 450 MiB, uses at
-  most 240 s of processor time after it has started, and is killed 720 s after
-  it was started. The opening's own clock, 150 s, is read between recipes and
+- **A child** holds at most 384 MiB over its start, about 450 MiB, uses at
+  most 240 s of processor time after it has started, and is killed 1,800 s
+  after it was started where it reads for a job. A request's child gating a
+  member's recipe has 30 s of processor time and 120 s by the wall. The
+  opening's own clock, 150 s, is read between recipes and
   before the script's last gate, so a kit of ordinary code is refused by it
   with a sentence about its recipes; the other two stop what that clock cannot
   interrupt, a gate over code made to be slow or large.
@@ -596,8 +684,9 @@ What the limits come to for one import, whatever its code:
   by the child: at most 2 s of processor time for a recipe, where 2.2 s was
   the longest a sleeping thread waited while a recipe of formatted strings
   just inside that bound was imported, and at most 5 s for the kit's whole
-  script, which the API parses about eight times to key its rebuild and read
-  its params. The script's bound is its ceiling's share of a recipe's: a kit
+  script, which the API parses four times to key its rebuild and read its
+  params (`tests/test_import_parses.py` holds the count; it was eight). The
+  script's bound is its ceiling's share of a recipe's: a kit
   of ordinary code with a formatted string every five lines, its script
   1.11 MiB, parses in 2.3 s and imports, where one bound of 2 s for both
   refused it; the kits of the two shapes parse in 0.4 s. A load writes the
@@ -608,23 +697,78 @@ What the limits come to for one import, whatever its code:
   kit of four 300 KiB recipes of deeply nested operators (which the child read
   in 230 s): the API parses each recipe again for each of
   its keys and its params, and writes it back out for one of them.
-- **Taking turns.** One child runs at a time, at a lowered priority, started
-  with none of the API's environment and in no directory of its own. Each
-  answers one request and ends; the next is started as it does (about 65 MiB,
-  idle, never beside one that is reading), so a reading does not wait half a
-  second for its readers to load: a change to one node of a three-part
-  assembly has its script written in 0.14 s, 0.03 s of it the writing. A reading
-  asked for inside a request (a member's recipe, a node edit's script) waits
-  10 s for its turn and is then answered as busy (503, `Retry-After`) with
-  nothing written; a job's waits 720 s and is then a busy job. A request's
-  reading goes before any job's that is waiting, so it waits for the one
-  reading that is running and no more; after four requests in a row
-  (`confined.MOST_REQUESTS_AHEAD`) the oldest waiting job goes, so a job
-  waits for at most four requests' readings for each of its own. An import
-  reads before it asks for the import gate, so a removal or another import's
-  write does not wait behind code being read. An API that stops tells every
-  waiting reading so at once and kills the one running: each is answered as
-  busy, and nothing a reading does is written but its answer.
+- **Taking turns.** Two children run at most, one reading for a job (an
+  import's opening and gate, a load's writing of a script) and one for a
+  request (a member's recipe, a node edit's script), each at a lowered
+  priority, started with none of the API's environment and in no directory of
+  its own. Never two of a kind: within each kind, first come first served.
+  A request's reading does not wait for a job's, which reads for minutes:
+  with two imports reading one after the other, a gate asked for every second
+  was answered twice in fifteen where the two kinds shared one turn, and is
+  answered every time now. Each child answers one request and ends. One more
+  is kept started for the next request's reading (about 65 MiB, idle, never
+  beside a request's child that is reading), so a node edit does not wait half
+  a second for its readers to load: a change to one node of a three-part
+  assembly has its script written in 0.14 s, 0.03 s of it the writing. A job's
+  reading starts its own child. A request's reading waits 10 s for its turn
+  and is then answered as busy (503, `Retry-After`) with nothing written; a
+  job's waits 1,800 s, as long as the job's reading ahead of it can take, and
+  is then a busy job. An import reads before it asks for the import gate, so a
+  removal or another import's write does not wait behind code being read. An
+  API that stops tells every waiting reading of either kind so at once and
+  kills both that are running: each is answered as busy, and nothing a
+  reading does is written but its answer.
+
+  | Reading | Kind | Waits for its turn | Processor time | Killed, by the wall |
+  |---|---|---|---|---|
+  | An import's opening of a kit, or gate of a package's steps | job | 1,800 s | 240 s | 1,800 s |
+  | A load's writing of a kit's script, to find its tree: at a start, and in an import for a closure an earlier import stored, never for the kit the import itself opened | job | 1,800 s at a start, 120 s in an import, which holds the import gate | 600 s (twice its 300 s clock) | 1,800 s at a start; three times its clock and 30 s, 930 s, in an import |
+  | The runtime's names, once for the process | the asker's | the asker's | 60 s | 180 s |
+  | A member's recipe gated (`POST .../nodes/members`) | request | 10 s | 30 s | 120 s |
+  | A node edit's script written | request | 10 s | twice the flatten clock (`flatten.MOST_FLATTEN_SECONDS`) | three times the flatten clock and 30 s |
+
+  A job's wall is seven and a half times its processor time because a small
+  host gives a niced process a fraction of a processor: on one processor
+  beside a process that never rests, one reading of a kit of 291 recipes took
+  785 s, which the 720 s this wall used to be killed. A load's writing has the
+  same wall, so the host that just imported a kit does not drop its tree at
+  the load that follows. A reading killed by the wall is told apart by the
+  processor time it had used, read from the system as it is killed: one that
+  had less than its own clock asks for was given too little of a processor,
+  which says nothing of the package, and is answered as busy (503,
+  `Retry-After`); one that had its clock's worth and was still running is
+  refused as code that takes too long, as its clock would have refused it,
+  so a kit this host cannot read is not sent again for ever.
+
+  A request's gate reads one recipe of at most 512 KiB, gated in 6 s of
+  processor time at its slowest shape, so it has 30 s where a package's
+  reading has 240. Within the request lane the owners waiting are served in
+  turn, the one served longest ago first, where the caller names the owner
+  (`gated(..., owner=)`, `flatten_closure(..., owner=)`): one account's
+  readings are one place in the lane to another's, and an account with a
+  reading running or waiting is answered as busy for the next while another
+  account waits. A node edit names its caller's account for both of its
+  readings. One node edit's script may hold that lane for twice the flatten
+  clock of processor time, 300 s, and is killed three times the clock and
+  30 s on, 480 s, while another request waits 10 s for its turn there and is
+  then answered as busy: what bounds how often that happens is that one
+  account's readings are one place in the lane, so a second account's is
+  read next whatever the first has queued, and that an account holds only
+  its share of the places at changing a tree (`node_edits.edit_place`), so
+  it cannot have more scripts being written than that. A long script does
+  make the next caller wait it out or be told to ask again; it does not
+  starve it. The readings that name no owner are one owner's among
+  them: served in the order they came, none ahead of an account that has
+  been served, and none refused for another's being there.
+
+  An import's load does not read the kit again: the item is the root of the
+  closure the import itself opened, on the import's word, so a busy lane
+  cannot take back an import whose rebuild has finished. Only a package that
+  names a closure an earlier import stored has it read at its load, with the
+  import gate held and every other import's write and every removal waiting
+  behind it: that reading waits 120 s for its turn, not a job's 1,800 s, is
+  killed three times its clock and 30 s on, and is then answered as busy
+  with what it placed taken back.
 - **A system that cannot limit a process.** The child sets its memory limit
   from what the system says it holds (`/proc`). Where there is none, it reads
   no code and the import says so, unless the operator sets
@@ -636,26 +780,51 @@ What the limits come to for one import, whatever its code:
   could interrupt. Two of those could run at once.
 
 **What a host needs.** Memory: the API container holds two packages in flight
-(255 MiB each while read, for archives that unpack to the ceiling), one reading
-child (450 MiB), and its own parse of code already passed (at most 384 MiB,
-354 MiB measured), which is 1,434 MiB with the 90 it starts at, and whatever
-else the service is doing at that moment, a build's meshes read for a drawing
-among them. Only a package's code is sent to the child, so what else it
+(255 MiB each while read, for archives that unpack to the ceiling), two reading
+children, a job's and a request's (450 MiB each at the limit; the child that
+reads the runtime's names, 464 MiB measured, runs in place of one of them),
+and its own parse of code already passed (at most 384 MiB, 354 MiB measured),
+which is 1,884 MiB with the 90 it starts at, and whatever else the service is
+doing at that moment, a build's meshes read for a drawing among them. Before
+a request's reading had a child of its own this was 1,434 MiB. Only a package's code is sent to the child, so what else it
 carries is held once, by the package in flight. The bundled compose file gives
 the API 2,560 MiB; see the note beside `mem_limit` there before changing
 `packages.MAX_CONCURRENT_IMPORTS`, `confined.MOST_READ_MEMORY_BYTES` or the
-limit. A container of 2,048 MiB holds an import's worst case with about
-610 MiB for everything else, which is little for a host that serves chat and
-builds beside imports: give the API 4 GiB and a whole processor where it does.
+limit. That limit still holds the worst case, with about 680 MiB for
+everything else where there were 1,130; a container of 2,048 MiB is left
+about 160 MiB, which is too little. For a host that serves chat and builds
+beside imports, give the API 4 GiB and a whole processor.
 A kit of the larger shape alone needs about 570 MiB at its peak, the child's
-271 MiB beside the API's 295.
+271 MiB beside the API's 295; a node edit of the same kit asked for while
+another import reads adds a second child of about the same size.
 Processor: every limit above but the kill is
 of processor time, so a host with less of a processor waits longer for the
 same answer. A kit of the larger shape costs about 140 s of processor time
 before its rebuild, the child's and the API's together: nearly five minutes
-on half a processor, where the child's 720 s by the wall still leaves a kit at
-the opening's 150 s clock room to finish. Below a third of a processor, that
-kill comes before the limits do.
+on half a processor, where the child's 1,800 s by the wall still leaves a kit
+at the opening's 150 s clock room to finish. Below an eighth of a processor,
+that kill comes before the limits do.
+The build worker: a kit is rebuilt a leaf at a time (above), so what a worker
+must hold is the kit's heaviest leaf, and what an import takes is the sum of
+its leaves. Both real kits above were imported on a worker of two processors
+and 4,096 MiB whose `CADLESS_WORKER_LEAF_MEMORY_BYTES` was raised to 3,400 MiB.
+The smaller, of 151 solids and 204 parts: 3,136 s of the worker's processor
+time, 1,480 MiB at its peak, and 151 solid GLBs, as many STEPs and a whole GLB
+of 11 MiB kept, 52 MiB in all. The larger, of 291 solids and 549 parts: 97
+minutes, 6,750 s of processor time, 3,432 MiB at its peak, its slowest leaf
+137 s by the wall against the 300 s it has, and 418 MiB kept in 584 files, the
+whole GLB 86 MiB of that. Sent again with every leaf stored, they took 12 and
+30 minutes and built nothing: each leaf's files are still written by a process
+that loads the kernel. Run as its script on that worker, with an hour allowed,
+the smaller took 27 minutes and 2,180 s of processor time and the larger was
+killed for memory 46 minutes in: a leaf at a time costs about 1.4 times the
+processor time and is what lets the larger in at all. On a worker of 1,024 MiB with
+the default leaf memory the smaller kit was refused at its 83rd leaf, nine
+seconds into it, the refusal naming the leaf and saying it had reached
+1,161 MiB; sent again to a worker of 4,096 MiB on the same store, the import
+read the 82 leaves stored and built the other 69. Size the
+worker's memory, and its leaf memory with it, for the heaviest solid of the
+kits a host is to take: nothing in the reading above decides it.
 
 The script is parsed whole every time it is gated, keyed or run: by the child
 as the flatten ends and as it is timed, by the API to key it and to record its

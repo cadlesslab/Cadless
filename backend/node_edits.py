@@ -501,6 +501,7 @@ async def write_tree(
                     was,
                     scale=scale if parent is not None else 1.0,
                     kept=kept,
+                    owner=store.principal.key,
                 )
             except ReadingBusy as busy:
                 # No turn at reading the tree's recipes: nothing is written,
@@ -614,6 +615,7 @@ def _script_of(
     *,
     scale: float = 1.0,
     kept: list[str] | None = None,
+    owner: object = None,
 ) -> tuple[str | None, dict, bool]:
     """The script, parameters and mark of the version that writes ``made`` over ``version``.
 
@@ -643,7 +645,8 @@ def _script_of(
 
     The members' script is written in a confined process
     (:func:`cadless.catalog.confined.flatten_closure`): it reads every recipe of
-    the tree, which this process then never parses.
+    the tree, which this process then never parses. ``owner`` is whose change
+    it is, by which that reading takes its turn among other callers'.
     """
     if isinstance(made, LeafNode) and made.part is None and made.recipe is not None:
         kept = (
@@ -673,7 +676,7 @@ def _script_of(
                     "a member is one solid of a recipe built at another scale than 1, "
                     "which is kept as a tree rather than written as a script"
                 )
-            flat = flatten_closure(sent.items, sent.root, sent.parts)
+            flat = flatten_closure(sent.items, sent.root, sent.parts, owner=owner)
         except FlattenRefused as refused:
             why = sent.told(str(refused))
             logger.info("a node edit's tree is not written as one script: %s", why)
@@ -775,7 +778,7 @@ async def add_member(
         # In a process of its own, and so off the loop: a parse holds the
         # interpreter for as long as it runs, whichever thread it runs in.
         try:
-            verdict = await asyncio.to_thread(gated, recipe)
+            verdict = await asyncio.to_thread(gated, recipe, owner=store.principal.key)
         except ReadingBusy as busy:
             raise NodeBusy(str(busy)) from None
         except CatalogImportUnavailable as unread:

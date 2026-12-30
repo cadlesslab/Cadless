@@ -930,14 +930,19 @@ def test_a_replacement_that_fails_to_load_leaves_the_copy_it_replaced(tmp_path, 
     assert list(loaded.values()) == [first["id"]]
 
 
-def test_a_replaced_copy_that_cannot_be_loaded_again_is_still_put_back(tmp_path, monkeypatch):
-    """What stopped the replacement is what the caller is told."""
+def test_a_replaced_copy_is_put_back_as_the_project_it_was_with_nothing_loaded_again(
+    tmp_path, monkeypatch
+):
+    """Its records stay until the replacement has loaded, so putting it back asks
+    for no load: one that would fail leaves it listed all the same, where it
+    used to leave the copy on disk and listed nowhere. What stopped the
+    replacement is what the caller is told."""
     failing = {2: TypeError("a manifest this loader cannot read"), 3: OSError("no space left")}
 
-    _first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
+    first, loaded = _replacing_and_failing_loads(tmp_path, monkeypatch, failing)
 
     assert _only_the_first_is_on_disk()
-    assert list(loaded.values()) == []
+    assert loaded == {first["project_id"]: first["id"]}
 
 
 def test_overwrite_does_not_reach_past_the_received_root(tmp_path):

@@ -374,6 +374,15 @@ def test_an_item_id_past_its_length_cap_is_refused():
         import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
 
 
+@pytest.mark.parametrize("item_id", ["plate\x1f", "pla\u200bte", " plate", "pla\u00a0te"], ids=repr)
+def test_an_item_id_holding_what_cannot_be_seen_is_refused(item_id):
+    """Any item of a closure, not its root alone: each is stored and shown by its id."""
+    plate = leaf(item_id)
+    root = assembly("kit", [member("p", plate)])
+    with pytest.raises(CatalogImportError, match="cannot be seen where an id is shown"):
+        import_closure(read_cls(pack_closure([root, plate], root["key"], meta=META)))
+
+
 def test_an_item_listed_under_another_id_is_refused():
     entries, meta = opened(packed_kit())
     meta["items"][0]["id"] = "someone-else"

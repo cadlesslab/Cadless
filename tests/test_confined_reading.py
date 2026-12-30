@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 
@@ -20,6 +21,7 @@ import pytest
 
 from cadless.catalog import _confined_child, confined
 from cadless.catalog import flatten as flatten_module
+from cadless.catalog.domains import Domain, register_domain, unregister_domain
 from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
 from cadless.catalog.importer import (
     OPENED_STEP,
@@ -53,6 +55,9 @@ def isolate(monkeypatch, tmp_path):
     # The runtime's names as this process reads them, so a test that answers
     # for the child need not answer for the reading of them too.
     monkeypatch.setattr(confined, "_names", flatten_module.runtime_names())
+    # And no failed reading of them left for the tests that follow, here or in
+    # another module: one is not tried again for a minute.
+    monkeypatch.setattr(confined, "_names_failed", None)
     # Each reading starts its own child here, so a test sees the ones it
     # caused; the child kept ready has its own tests below.
     confined.end_spare()
@@ -85,6 +90,25 @@ def _kit(*recipes: str) -> bytes:
     ]
     root = assembly("kit", [member(f"p{n}", piece) for n, piece in enumerate(pieces)])
     return pack_closure([root, *pieces], root["key"], meta=META)
+
+
+def test_an_item_filed_under_a_domain_an_extension_registered_is_read(monkeypatch):
+    """A domain is data registered in the process an extension is loaded into, and
+    the child that reads a package starts with the built-in ones alone: every
+    kit filed under an extension's domain was refused as of no domain known.
+    The child is handed the domains its parent has."""
+    domain = Domain(key="w-jewellery", label="Jewellery", sort_order=900)
+    register_domain(domain)
+    try:
+        piece = leaf("ring", recipe=RECIPE, domain="w-jewellery")
+        root = assembly("set", [member("r", piece)], domain="w-jewellery")
+        package = read_cls(pack_closure([root, piece], root["key"], meta=META))
+
+        opening = confined.opened(package)
+
+        assert opening.root == root["key"]
+    finally:
+        unregister_domain("w-jewellery")
 
 
 def _formatting(size: int) -> str:
@@ -479,7 +503,11 @@ def test_code_that_needs_more_memory_to_read_than_a_reading_is_given_is_refused_
         confined.opened(package)
 
 
-def test_a_reading_not_done_by_its_deadline_is_killed_and_refused(monkeypatch):
+def test_a_reading_not_done_by_its_deadline_is_killed_and_answered_as_busy(monkeypatch):
+    """The deadline is three times and more the processor time a reading may
+    use, which ends it first where the code is what takes long. One that
+    reaches the deadline had less than a third of a processor: that is this
+    machine's load and says nothing of the package, which is not refused for it."""
     started = []
     real = subprocess.Popen
 
@@ -492,22 +520,73 @@ def test_a_reading_not_done_by_its_deadline_is_killed_and_refused(monkeypatch):
     package = read_cls(_kit(RECIPE))
     began = time.monotonic()
 
-    with pytest.raises(CatalogImportTooLarge, match="takes longer to read than an import"):
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
         confined.opened(package)
 
     assert time.monotonic() - began < 30
     assert [child.returncode for child in started] == [-9]
 
 
-def test_a_script_not_written_by_its_deadline_is_refused_as_past_its_clock(monkeypatch):
+def test_a_script_not_written_by_its_deadline_is_answered_as_busy(monkeypatch):
     monkeypatch.setattr(confined, "WALL_TO_CPU", 0.0)
     monkeypatch.setattr(confined, "_STARTING_SECONDS", 0)
+    monkeypatch.setattr(confined, "MOST_READ_WALL_SECONDS", 0.0)
     documents = kit_documents(10, group=4)
     items = {document["key"]: item_from_document(document) for document in documents}
 
-    clock = f"took more than {flatten_module.MOST_FLATTEN_SECONDS:g} seconds"
-    with pytest.raises(FlattenRefused, match=clock):
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
         confined.flatten(items, documents[0]["key"])
+
+
+def test_a_reading_killed_at_its_deadline_having_had_its_clock_s_processor_time_is_refused(
+    monkeypatch,
+):
+    """Killed at the wall, a reading is answered as busy where it was given too
+    little of a processor. One that had all its clock asks for and is still
+    running is code that takes too long: answered as busy too, it was sent
+    again and read as long again, for ever, where its clock would have refused
+    it at its next look."""
+    monkeypatch.setattr(confined, "WALL_TO_CPU", 0.0)
+    monkeypatch.setattr(confined, "_STARTING_SECONDS", 0)
+    monkeypatch.setattr(confined, "MOST_READ_WALL_SECONDS", 0.05)
+    documents = kit_documents(10, group=4)
+    items = {document["key"]: item_from_document(document) for document in documents}
+    clock = flatten_module.MOST_LOAD_SECONDS
+
+    monkeypatch.setattr(confined, "_processor_seconds", lambda child: clock)
+    with pytest.raises(FlattenRefused, match=f"took more than {clock:g} seconds"):
+        confined.flatten(items, documents[0]["key"], seconds=clock)
+    # An opening's clock is its own, short of all the child may use.
+    assert flatten_module.MOST_OPENING_SECONDS < confined.MOST_READ_CPU_SECONDS
+    monkeypatch.setattr(
+        confined, "_processor_seconds", lambda child: flatten_module.MOST_OPENING_SECONDS
+    )
+    with pytest.raises(CatalogImportTooLarge, match="takes longer to read than an import"):
+        confined.opened(read_cls(_kit(RECIPE)))
+
+    monkeypatch.setattr(confined, "_processor_seconds", lambda child: clock - 0.5)
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
+        confined.flatten(items, documents[0]["key"], seconds=clock)
+    monkeypatch.setattr(
+        confined, "_processor_seconds", lambda child: flatten_module.MOST_OPENING_SECONDS - 0.5
+    )
+    with pytest.raises(confined.ReadingBusy, match="too busy to finish reading"):
+        confined.opened(read_cls(_kit(RECIPE)))
+
+
+def test_the_processor_time_of_a_running_child_is_read_from_the_system():
+    child = subprocess.Popen(  # noqa: S603 - this interpreter, spinning
+        [sys.executable, "-c", "while True: pass"]
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while (confined._processor_seconds(child) or 0.0) < 0.2:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        child.kill()
+        child.wait()
+    assert confined._processor_seconds(child) is None
 
 
 def test_a_reading_that_answers_nothing_readable_is_this_machines_failure_not_the_packages(
@@ -661,8 +740,8 @@ def test_the_child_lowers_its_own_priority(monkeypatch):
 
 
 def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read(monkeypatch):
-    """One reading at a time, and a bounded wait for it: a request waits a short
-    while, a job as long as the one reading ahead of it can take."""
+    """One reading of a kind at a time, and a bounded wait for it: a request waits
+    a short while, a job as long as the one reading ahead of it can take."""
     started = _started(monkeypatch)
     monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.05)
     monkeypatch.setattr(confined, "MOST_WAIT_IN_A_JOB", 0.05)
@@ -676,7 +755,7 @@ def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read
             confined.opened(read_cls(_kit(RECIPE)))
         # Not as a tree no script can hold: the tree was not read.
         with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
-            confined.flatten(items, documents[0]["key"], wait=0.05)
+            confined.flatten(items, documents[0]["key"])
         with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
             confined.flatten_closure(items, documents[0]["key"])
 
@@ -684,12 +763,104 @@ def test_a_reading_whose_turn_does_not_come_is_refused_as_busy_with_nothing_read
     assert confined.gated(RECIPE).ok
 
 
-def test_the_waits_for_a_turn_are_the_ones_decided(monkeypatch):
+def _asked_of_the_child(monkeypatch) -> list[tuple[str, str, float, float]]:
+    """Have every reading answered here, and return each as its task, its kind of
+    turn, the wall it was given and the wait for its turn."""
+    asked: list[tuple[str, str, float, float]] = []
+
+    def answered(request, wall, wait):
+        asked.append((request["task"], request["turn"], wall, wait))
+        if request["task"] == "names":
+            return {"names": flatten_module.runtime_names()}
+        return {"ok": True, "code": "", "params": {}, "passed": True, "reasons": []}
+
+    monkeypatch.setattr(confined, "_run", answered)
+    return asked
+
+
+def test_a_wait_for_a_turn_is_read_when_the_reading_is_asked_for(monkeypatch):
+    """Bound when the module loaded, a wait could not be moved after: a test that
+    set a short one waited the real one, and so would an operator's."""
+    asked = _asked_of_the_child(monkeypatch)
+    monkeypatch.setattr(confined, "_names", None)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_REQUEST", 0.25)
+    monkeypatch.setattr(confined, "MOST_WAIT_IN_A_JOB", 0.5)
+
+    confined.flatten({}, "root")
+    monkeypatch.setattr(confined, "_names", None)
+    confined.flatten_closure({}, "root")
+    monkeypatch.setattr(confined, "_names", None)
+    confined.runtime_names()
+    confined.gated(RECIPE)
+
+    assert [(task, turn, wait) for task, turn, _, wait in asked] == [
+        ("names", "job", 0.5),
+        ("flatten", "job", 0.5),
+        ("names", "request", 0.25),
+        ("flatten", "request", 0.25),
+        ("names", "job", 0.5),
+        ("script", "request", 0.25),
+    ]
+
+
+def test_no_job_s_reading_is_given_longer_by_the_wall_than_a_job_waits_for_its_turn(
+    monkeypatch,
+):
+    """A job waits for its turn "as long as the one reading ahead of it can take":
+    true only while no job's reading may run longer. A load's writing of a
+    kit's script had 930 s where the wait was 720 s; it now has the wall the
+    import that wrote the script was read under, so a slow host does not drop
+    at the load the tree of a kit it just imported."""
+    asked = _asked_of_the_child(monkeypatch)
+    monkeypatch.setattr(confined, "_names", None)
+
+    confined.flatten({}, "root", seconds=flatten_module.MOST_LOAD_SECONDS)
+    # Their answers are not ones to read back: what each was asked on is.
+    with pytest.raises(CatalogImportUnavailable):
+        confined.opened(read_cls(_kit(RECIPE)))
+    with pytest.raises(CatalogImportUnavailable):
+        confined.verified(read_cls(_kit(RECIPE)))
+    confined.flatten_closure({}, "root")
+    confined.gated(RECIPE)
+
+    walls = {(task, turn): wall for task, turn, wall, _ in asked}
+    assert walls == {
+        ("names", "job"): 180.0,
+        ("flatten", "job"): 1800.0,
+        ("open", "job"): 1800.0,
+        ("gate", "job"): 1800.0,
+        # A request's: three times its clock and the start, for a script and a gate.
+        ("flatten", "request"): 3 * flatten_module.MOST_FLATTEN_SECONDS + 30,
+        ("script", "request"): 120.0,
+    }
+    assert all(
+        wall <= confined.MOST_WAIT_IN_A_JOB for (_, turn), wall in walls.items() if turn == "job"
+    )
+
+
+def test_the_waits_for_a_turn_and_the_walls_are_the_ones_decided(monkeypatch):
     """Policy lock: a request's wait is what a caller holding a connection is kept
-    for; a job's is one whole reading. Losing it, a wait grows with nobody
-    having decided how long a request may hang behind another caller's code."""
+    for; a job's is one whole reading, which is given half an hour by the wall
+    so that a host of a fraction of a processor finishes a kit it can read.
+    Losing it, a wait grows with nobody having decided how long a request may
+    hang behind another caller's code, or a slow host is refused again."""
     assert confined.MOST_WAIT_IN_A_REQUEST == 10.0
-    assert confined.MOST_WAIT_IN_A_JOB == confined.MOST_READ_WALL_SECONDS == 720.0
+    assert confined.MOST_WAIT_IN_A_JOB == confined.MOST_READ_WALL_SECONDS == 1800.0
+    assert confined.MOST_REQUEST_READ_WALL_SECONDS == 120.0
+
+
+def test_holding_the_turns_whole_waits_a_bounded_time_and_then_holds_neither(monkeypatch):
+    """Entered while a reading runs, it waited for ever, which the lock under it
+    refuses with an overflow: it waits a bounded time and says busy."""
+    monkeypatch.setattr(confined, "_WHOLE_WAIT_SECONDS", 0.05)
+    confined._ONE_AT_A_TIME.take(confined.REQUEST, 1.0)
+    try:
+        with pytest.raises(confined.ReadingBusy):
+            with confined._ONE_AT_A_TIME:
+                pytest.fail("held beside a reading")
+        assert not confined._ONE_AT_A_TIME.held(confined.JOB)
+    finally:
+        confined._ONE_AT_A_TIME.give(confined.REQUEST)
 
 
 def test_code_is_read_only_where_the_child_s_memory_is_limited_or_the_operator_allows():
@@ -856,6 +1027,9 @@ class _Held:
         self.returncode = 0
 
     def communicate(self, sent=None, timeout=None):
+        if sent is None:
+            # Reaped, once it was killed.
+            return b"", b""
         request = __import__("pickle").loads(sent)
         self._order.append(request["code"])
         assert self._go.wait(30)
@@ -894,7 +1068,7 @@ def _fake_children(monkeypatch) -> tuple[list, list]:
     order: list = []
     gates: list = []
 
-    def ready():
+    def ready(kind):
         gates.append(threading.Event())
         return _Held(order, gates[-1])
 
@@ -902,65 +1076,300 @@ def _fake_children(monkeypatch) -> tuple[list, list]:
     return order, gates
 
 
-def test_a_request_s_reading_goes_before_a_job_s_that_was_waiting_first(monkeypatch):
-    """Two imports reading one after the other would keep every node edit waiting
-    past its ten seconds: a request waits for the one reading that is running,
-    and no job's reading starts before it."""
+def _reading(order: list, count: int) -> None:
+    deadline = time.monotonic() + 10
+    while len(order) != count:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def test_a_request_s_reading_runs_beside_a_job_s_that_is_running(monkeypatch):
+    """Two imports reading one after the other kept every node edit waiting past
+    its ten seconds for as long as they read: a request's reading has a lane of
+    its own, and waits for no job's."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
     threads = [_asked("job-0", confined.JOB, done)]
-    _waiting(confined.JOB, 0)
-    while not order:
-        time.sleep(0.005)
+    _reading(order, 1)
     threads.append(_asked("job-1", confined.JOB, done))
     _waiting(confined.JOB, 1)
-    threads.append(_asked("job-2", confined.JOB, done))
-    _waiting(confined.JOB, 2)
-    threads.append(_asked("request-0", confined.REQUEST, done))
-    _waiting(confined.REQUEST, 1)
-    threads.append(_asked("request-1", confined.REQUEST, done))
-    _waiting(confined.REQUEST, 2)
 
-    for index in range(5):
-        while len(gates) <= index:
-            time.sleep(0.005)
-        gates[index].set()
+    threads.append(_asked("request-0", confined.REQUEST, done))
+    # Read while the first job's reading is still held, and ahead of no one.
+    _reading(order, 2)
+    assert order == ["job-0", "request-0"]
+    assert done == []
+    _waiting(confined.JOB, 1)
+
+    gates[1].set()
+    threads[2].join(30)
+    assert done == ["request-0"]
+    gates[0].set()
+    _reading(order, 3)
+    gates[2].set()
     for thread in threads:
         thread.join(30)
-
-    # One reading at a time; the requests first, each kind in the order it came.
-    assert order == ["job-0", "request-0", "request-1", "job-1", "job-2"]
-    assert done == order
+    assert order == ["job-0", "request-0", "job-1"]
 
 
-def test_requests_do_not_keep_a_job_s_reading_waiting_for_good(monkeypatch):
-    """A job waits for at most ``MOST_REQUESTS_AHEAD`` requests' readings for each
-    of its own, however many requests keep coming."""
-    assert confined.MOST_REQUESTS_AHEAD == 4
+@pytest.mark.parametrize("kind", [confined.REQUEST, confined.JOB])
+def test_two_readings_of_one_kind_run_one_after_the_other_first_come_first(monkeypatch, kind):
+    """What a machine holds for code being read is one child of each kind, not one
+    for each caller: a second request waits for the first, a second job for the
+    first, and each kind is served in the order it came."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
-    threads = [_asked("request-0", confined.REQUEST, done)]
-    while not order:
-        time.sleep(0.005)
-    threads.append(_asked("job-0", confined.JOB, done))
-    _waiting(confined.JOB, 1)
-    for number in range(1, 8):
-        threads.append(_asked(f"request-{number}", confined.REQUEST, done))
-        _waiting(confined.REQUEST, number)
+    threads = [_asked("first", kind, done)]
+    _reading(order, 1)
+    for number, name in enumerate(["second", "third", "fourth"], start=1):
+        threads.append(_asked(name, kind, done))
+        _waiting(kind, number)
+    # Held for longer than a thread takes to start its child, were it let.
+    time.sleep(0.1)
+    assert order == ["first"]
 
-    for index in range(9):
-        while len(gates) <= index:
-            time.sleep(0.005)
+    for index in range(4):
+        _reading(order, index + 1)
+        assert len(gates) == index + 1
         gates[index].set()
     for thread in threads:
         thread.join(30)
 
-    assert order == [
-        "request-0",
-        *(f"request-{n}" for n in range(1, 5)),
-        "job-0",
-        *(f"request-{n}" for n in range(5, 8)),
+    assert order == done == ["first", "second", "third", "fourth"]
+
+
+def _asked_by(owner, code: str, done: list, wait: float = 30.0) -> threading.Thread:
+    def ask():
+        request = {"task": "script", "code": code, "turn": confined.REQUEST, "owner": owner}
+        try:
+            confined._run(request, 30.0, wait)
+            done.append(code)
+        except confined.ReadingBusy as busy:
+            done.append((code, str(busy)))
+
+    thread = threading.Thread(target=ask)
+    thread.start()
+    return thread
+
+
+def test_an_owner_s_readings_queued_first_do_not_run_ahead_of_another_owner_waiting(monkeypatch):
+    """One account's readings, however many it has asked for, are one place in the
+    request lane to another account: served in the order they came, three of
+    one account's heavy gates were read before the one another account waited
+    its ten seconds for."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    threads = [_asked_by("a", "a1", done)]
+    _reading(order, 1)
+    for number, (owner, name) in enumerate([("a", "a2"), ("a", "a3"), ("b", "b1")], start=1):
+        threads.append(_asked_by(owner, name, done))
+        _waiting(confined.REQUEST, number)
+
+    for index in range(4):
+        _reading(order, index + 1)
+        gates[index].set()
+    for thread in threads:
+        thread.join(30)
+
+    assert order == done == ["a1", "b1", "a2", "a3"]
+    # Who was served when is kept for the owners it still orders, not for
+    # every account that ever asked.
+    assert set(confined._ONE_AT_A_TIME._served[confined.REQUEST]) == {"a"}
+
+
+def test_an_owner_with_a_reading_in_the_lane_is_not_queued_again_while_another_waits(monkeypatch):
+    """With another account waiting, an account that has a reading running or
+    waiting is answered as busy at once for the next it asks for: it is not
+    queued behind the other to be read while still others arrive."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    running = _asked_by("a", "a1", done)
+    _reading(order, 1)
+    other = _asked_by("b", "b1", done)
+    _waiting(confined.REQUEST, 1)
+
+    again = _asked_by("a", "a2", done)
+    again.join(10)
+
+    assert done == [("a2", done[0][1])] and "has a reading" in done[0][1]
+    assert len(confined._ONE_AT_A_TIME._waiting[confined.REQUEST]) == 1
+    for index in range(2):
+        _reading(order, index + 1)
+        gates[index].set()
+    for thread in (running, other):
+        thread.join(30)
+    assert order == ["a1", "b1"]
+
+
+def test_readings_asked_for_with_no_owner_are_served_as_they_came_among_owners(monkeypatch):
+    """A caller that names no owner is held to no account's place: each of its
+    readings is served in the order it came, as before owners were named."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    threads = [_asked_by(None, "first", done)]
+    _reading(order, 1)
+    for number, name in enumerate(["second", "third"], start=1):
+        threads.append(_asked_by(None, name, done))
+        _waiting(confined.REQUEST, number)
+
+    for index in range(3):
+        _reading(order, index + 1)
+        gates[index].set()
+    for thread in threads:
+        thread.join(30)
+
+    assert order == done == ["first", "second", "third"]
+
+
+def test_readings_of_no_owner_are_one_owner_s_turn_among_owners(monkeypatch):
+    """Each counted as an owner never served, the readings that name no owner
+    went ahead of every owner that had been: an owner's reading waited its ten
+    seconds out while forty of them were read."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    threads = [_asked_by("a", "a1", done)]
+    _reading(order, 1)
+    threads.append(_asked_by(None, "n1", done))
+    _waiting(confined.REQUEST, 1)
+    gates[0].set()
+    _reading(order, 2)
+    for number, (owner, name) in enumerate([(None, "n2"), (None, "n3"), ("a", "a2")], start=1):
+        threads.append(_asked_by(owner, name, done))
+        _waiting(confined.REQUEST, number)
+
+    for index in range(1, 5):
+        _reading(order, index + 1)
+        gates[index].set()
+    for thread in threads:
+        thread.join(30)
+
+    assert order == done == ["a1", "n1", "a2", "n2", "n3"]
+
+
+def test_the_owner_of_a_reading_is_not_sent_to_the_child(monkeypatch):
+    order, gates = _fake_children(monkeypatch)
+    sent: list = []
+    real = _Held.communicate
+
+    def watched(self, blob=None, timeout=None):
+        if blob is not None:
+            sent.append(__import__("pickle").loads(blob))
+            self._go.set()
+        return real(self, blob, timeout)
+
+    monkeypatch.setattr(_Held, "communicate", watched)
+
+    confined._run({"task": "script", "code": "x", "turn": confined.REQUEST, "owner": "a"}, 30, 30)
+
+    assert sent == [{"task": "script", "code": "x", "turn": confined.REQUEST}]
+
+
+def test_a_request_s_gate_and_flatten_are_asked_for_in_their_owner_s_name(monkeypatch):
+    asked = []
+
+    def run(request, wall, wait):
+        asked.append((request["task"], request.get("owner"), request["cpu"], wall))
+        raise confined.ReadingBusy("busy")
+
+    monkeypatch.setattr(confined, "_run", run)
+    monkeypatch.setattr(confined, "runtime_names", lambda *_: [])
+
+    with pytest.raises(confined.ReadingBusy):
+        confined.gated("result = 1\n", owner="a")
+    with pytest.raises(confined.ReadingBusy):
+        confined.flatten_closure({}, "k", owner="a")
+    with pytest.raises(confined.ReadingBusy):
+        confined.gated("result = 1\n")
+
+    # Policy lock: a request's gate reads one recipe, of at most the 512 KiB a
+    # request may send, which was gated in 6 s of processor time at its
+    # slowest shape. Thirty seconds, and so 120 by the wall: at the 240 s a
+    # job's reading has, one account's gates held the lane for minutes each.
+    assert confined.MOST_REQUEST_READ_CPU_SECONDS == 30
+    assert asked == [
+        ("script", "a", 30, 120.0),
+        ("flatten", "a", asked[1][2], asked[1][3]),
+        ("script", None, 30, 120.0),
     ]
+
+
+def test_a_reading_that_gave_up_its_wait_leaves_nothing_waiting_and_keeps_no_turn(monkeypatch):
+    """A caller whose wait ran out is gone from its lane: left there, it would be
+    the oldest for good, and nothing of its kind would be read again."""
+    order, gates = _fake_children(monkeypatch)
+    done: list = []
+    thread = _asked("running", confined.REQUEST, done)
+    _reading(order, 1)
+
+    with pytest.raises(confined.ReadingBusy, match="busy reading other code"):
+        confined._run({"task": "script", "code": "late", "turn": confined.REQUEST}, 30.0, 0.05)
+
+    assert not confined._ONE_AT_A_TIME._waiting[confined.REQUEST]
+    after = _asked("after", confined.REQUEST, done)
+    _waiting(confined.REQUEST, 1)
+    gates[0].set()
+    _reading(order, 2)
+    gates[1].set()
+    thread.join(30)
+    after.join(30)
+    assert order == done == ["running", "after"]
+    assert not confined._ONE_AT_A_TIME.held(confined.REQUEST)
+
+
+def test_holding_the_turns_whole_holds_both_kinds_and_gives_both_back():
+    """What a test, or anything that must have no reading beside it, holds."""
+    with confined._ONE_AT_A_TIME:
+        for kind in (confined.REQUEST, confined.JOB):
+            assert confined._ONE_AT_A_TIME.held(kind)
+            with pytest.raises(confined.ReadingBusy):
+                confined._ONE_AT_A_TIME.take(kind, 0.01)
+    for kind in (confined.REQUEST, confined.JOB):
+        assert not confined._ONE_AT_A_TIME.held(kind)
+
+
+def test_the_child_kept_ready_is_a_request_s_and_none_stands_beside_one_reading(monkeypatch):
+    """The half second saved is a node edit's, whose caller holds a connection
+    open: a job's reading starts its own child and leaves the one kept, and one
+    is started as a job's reading ends only where no request's is running, so a
+    machine never holds a third child beside two that read."""
+    monkeypatch.setattr(confined, "KEEP_ONE_READY", True)
+    started: list = []
+    go = threading.Event()
+
+    class Child(_Held):
+        def __init__(self) -> None:
+            super().__init__([], go)
+            started.append(self)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(confined, "_started", Child)
+    spare = Child()
+    monkeypatch.setattr(confined, "_spare", spare)
+    done: list = []
+
+    job = _asked("job", confined.JOB, done)
+    while len(started) != 2:
+        time.sleep(0.005)
+    # The job's reading started its own and left the request's where it was.
+    assert confined._spare is spare
+    request = _asked("request", confined.REQUEST, done)
+    while confined._spare is not None:
+        time.sleep(0.005)
+    while confined._reading[confined.REQUEST] is not spare:
+        time.sleep(0.005)
+    assert len(started) == 2
+
+    # A job's reading that ends beside a request's starts none...
+    confined._make_ready(confined.JOB)
+    assert confined._spare is None and len(started) == 2
+    # ...and a request's that ends starts the next.
+    go.set()
+    job.join(30)
+    request.join(30)
+    assert sorted(done) == ["job", "request"]
+    assert len(started) == 3 and confined._spare is started[2]
 
 
 # --- closing --------------------------------------------------------------------------------
@@ -972,19 +1381,50 @@ def reopened():
     confined.reopen()
 
 
-def test_closing_tells_every_waiting_reading_at_once_and_stops_the_one_running(
+def test_a_closing_that_comes_as_the_next_child_is_about_to_be_started_starts_none(
     monkeypatch, reopened
 ):
-    """A job's reading waits twelve minutes for its turn and runs for as long, in
-    a thread nothing can cancel: a process that is closing does not wait for
-    either. Nothing a reading does is written but its answer."""
+    """Closing ends the child kept ready under the lock one is started under. A
+    reading that ended just before looked at the closing ahead of that lock:
+    it then started a child after the closing had ended the last, and that
+    child outlived the process's reading."""
+    monkeypatch.setattr(confined, "KEEP_ONE_READY", True)
+    monkeypatch.setattr(confined, "_spare", None)
+    started: list = []
+    monkeypatch.setattr(confined, "_started", lambda: started.append("child") or "child")
+    real = confined._children
+
+    class ClosedAsItIsTaken:
+        def __enter__(self):
+            confined._ONE_AT_A_TIME.close(True)
+            return real.__enter__()
+
+        def __exit__(self, *exc):
+            return real.__exit__(*exc)
+
+    monkeypatch.setattr(confined, "_children", ClosedAsItIsTaken())
+
+    confined._make_ready(confined.REQUEST)
+
+    assert started == [] and confined._spare is None
+
+
+def test_closing_tells_every_waiting_reading_at_once_and_stops_both_that_are_running(
+    monkeypatch, reopened
+):
+    """A job's reading waits half an hour for its turn and runs for as long, in a
+    thread nothing can cancel: a process that is closing does not wait for
+    either, of either kind. Nothing a reading does is written but its answer."""
     order, gates = _fake_children(monkeypatch)
     done: list = []
-    threads = [_asked("running", confined.JOB, done)]
-    while not order:
-        time.sleep(0.005)
-    threads.append(_asked("waiting", confined.JOB, done))
+    threads = [_asked("job running", confined.JOB, done)]
+    _reading(order, 1)
+    threads.append(_asked("request running", confined.REQUEST, done))
+    _reading(order, 2)
+    threads.append(_asked("job waiting", confined.JOB, done))
     _waiting(confined.JOB, 1)
+    threads.append(_asked("request waiting", confined.REQUEST, done))
+    _waiting(confined.REQUEST, 1)
     began = time.monotonic()
 
     confined.close()
@@ -992,14 +1432,43 @@ def test_closing_tells_every_waiting_reading_at_once_and_stops_the_one_running(
         thread.join(30)
 
     assert time.monotonic() - began < 5
-    assert order == ["running"]
-    assert sorted(done) == [("running", confined._CLOSING), ("waiting", confined._CLOSING)]
+    assert order == ["job running", "request running"]
+    assert sorted(done) == [
+        (name, confined._CLOSING)
+        for name in ("job running", "job waiting", "request running", "request waiting")
+    ]
+    assert confined._reading == {confined.REQUEST: None, confined.JOB: None}
     with pytest.raises(confined.ReadingBusy, match="shutting down"):
         confined.gated(RECIPE)
 
     confined.reopen()
     monkeypatch.undo()
     assert confined.gated(RECIPE).ok
+
+
+def test_a_closing_that_comes_as_a_reading_starts_does_not_leave_its_child_running(
+    monkeypatch, reopened
+):
+    """Between a reading's turn and the line that records its child, a closing
+    finds no child to kill: the reading sees the closing once its child is
+    recorded, and stops it, rather than read on in a process that is closing."""
+    go = threading.Event()
+    child = _Held([], go)
+
+    def ready(kind):
+        confined.close()
+        return child
+
+    monkeypatch.setattr(confined, "_ready", ready)
+    began = time.monotonic()
+
+    with pytest.raises(confined.ReadingBusy, match="shutting down"):
+        confined._run({"task": "script", "code": "late", "turn": confined.JOB}, 30.0, 30.0)
+
+    assert time.monotonic() - began < 5
+    # Killed, and asked nothing.
+    assert go.is_set() and child._order == []
+    assert confined._reading[confined.JOB] is None
 
 
 def test_ending_the_ready_child_does_not_wait_for_a_reading(monkeypatch):

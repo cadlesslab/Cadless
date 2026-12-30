@@ -11,6 +11,7 @@ from backend.catalog_state import reject_if_catalog, reject_if_preview, settle_s
 from backend.deps import get_store
 from backend.schemas import ProjectCreate, ProjectOut, ProjectRename
 from backend.unstoppable import to_completion
+from cadless.catalog.aside import set_aside
 from cadless.scoped_store import ScopedStore
 from cadless.store import PieceMissing, Project
 
@@ -38,7 +39,9 @@ async def _project_out(store: ScopedStore, project: Project) -> ProjectOut:
         source = await store.get_project(project.derived_from_project_id)
         if source is not None:
             name = source.name
-            catalog_id = source.catalog_item_id
+            # The item it was copied from, also while that item's loaded copy
+            # is set aside for a replacement.
+            catalog_id = set_aside(source.catalog_item_id) or source.catalog_item_id
     return ProjectOut.of(
         project,
         is_catalog=project.catalog_item_id is not None,

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import enum
+import gc
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -17,6 +20,7 @@ import subprocess
 import sys
 import time
 import warnings
+import weakref
 from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
@@ -43,6 +47,7 @@ from cadless.item_key import (
     leaf_key,
     location_pose,
     part_key,
+    read_recipe,
     requirements_digest,
     runtime_digest,
     toolchain_identity,
@@ -1883,6 +1888,159 @@ def test_leaf_vectors(case: dict) -> None:
         pytest.skip(f"a case for Python {case['python']}")
     args = (case["source"], case["params"], case["types"], case["toolchain"])
     _expect(case, "key", lambda: leaf_key(*args))
+
+
+def _answer(asked: Callable[[], object]) -> object:
+    """What ``asked`` returns, or the refusal it raises, as its sentence."""
+    try:
+        return asked()
+    except ItemKeyError as refusal:
+        return f"refused: {refusal}"
+
+
+@pytest.mark.parametrize("case", _vectors("recipe") + _vectors("leaf"))
+def test_a_recipe_read_once_answers_every_call_as_its_source_does(case: dict) -> None:
+    """A ``Recipe`` stands for its source wherever one is taken: the same text,
+    helpers, key or refusal, whichever is asked first and however often. The
+    canonical text is written by changing the parsed tree in place, so what
+    else is read from that tree must not come to depend on the order."""
+    if case.get("python", PYTHON) != PYTHON:
+        pytest.skip(f"a case for Python {case['python']}")
+    source = case["source"]
+    keyed = "toolchain" in case
+
+    def asks(of: object) -> list[Callable[[], object]]:
+        calls: list[Callable[[], object]] = [
+            lambda: canonical_recipe(of),
+            lambda: sorted(helpers_called(of)),
+        ]
+        if keyed:
+            calls.append(lambda: leaf_key(of, case["params"], case["types"], case["toolchain"]))
+        return calls
+
+    wanted = [_answer(ask) for ask in asks(source)]
+    if isinstance(source, str) and not str(wanted[1]).startswith("refused"):
+        for order in itertools.permutations(range(len(wanted))):
+            read = read_recipe(source)
+            calls = asks(read)
+            # Twice over, so an answer kept by the first asking is given again.
+            assert {at: _answer(calls[at]) for at in (*order, *order)} == dict(enumerate(wanted))
+    else:
+        # Not text, or text no parse reads: refused as the source is, when read.
+        assert _answer(lambda: read_recipe(source)) == wanted[1]
+
+
+def test_a_recipe_is_read_by_read_recipe_and_made_no_other_way():
+    """What a handle answers for is its source. Made from a source and a tree
+    handed in beside it, it would key the tree, which need not be the code
+    that runs."""
+    import ast
+
+    source = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)[
+        "source"
+    ]
+
+    with pytest.raises(TypeError, match="read_recipe"):
+        item_key_module.Recipe(source, ast.parse("result = 1\n"))
+    with pytest.raises(TypeError):
+        item_key_module.Recipe(source)
+
+    assert canonical_recipe(read_recipe(source)) == canonical_recipe(source)
+
+
+def test_a_refusal_kept_on_a_recipe_does_not_keep_the_tree_it_was_raised_over(monkeypatch):
+    """The refusal is kept so the recipe is not written back again to be
+    refused again. Kept as raised, it held the frames it came through, and
+    they the whole tree the recipe had just let go: 159 MiB for a script of
+    1.25 MiB, for as long as the recipe was held."""
+    trees = []
+
+    def refused(tree):
+        trees.append(weakref.ref(tree))
+        raise item_key_module.ItemKeyError("does not read back as the same program")
+
+    monkeypatch.setattr(item_key_module, "_canonical_of", refused)
+    recipe = read_recipe("result = 1\n")
+
+    for _ in range(2):
+        with pytest.raises(item_key_module.ItemKeyError, match="does not read back") as raised:
+            canonical_recipe(recipe)
+        del raised
+    gc.collect()
+
+    assert len(trees) == 1 and trees[0]() is None
+
+
+def test_a_recipe_refused_once_as_too_deep_is_read_again_the_next_time(monkeypatch):
+    """How deep the interpreter may still call is the caller's stack at that
+    moment, not the recipe: kept on the handle, one such refusal would be the
+    handle's answer for good, where asking again of the source can work."""
+    source = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)[
+        "source"
+    ]
+    real = item_key_module._canonical_of
+    deep = [True]
+
+    def too_deep_once(tree):
+        if deep.pop() if deep else False:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real(tree)
+
+    monkeypatch.setattr(item_key_module, "_canonical_of", too_deep_once)
+    read = read_recipe(source)
+
+    with pytest.raises(ItemKeyError, match="too deep"):
+        canonical_recipe(read)
+
+    assert canonical_recipe(read) == canonical_recipe(source)
+    assert helpers_called(read) == helpers_called(source)
+
+    # And where the writing back is what went too deep, which is refused in
+    # its own words.
+    def unparse_too_deep_once(tree, deep=[True]):  # noqa: B006 - spent once
+        if deep:
+            deep.pop()
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_unparse(tree)
+
+    real_unparse = item_key_module.ast.unparse
+    monkeypatch.setattr(item_key_module, "_canonical_of", real)
+    monkeypatch.setattr(item_key_module.ast, "unparse", unparse_too_deep_once)
+    read = read_recipe(source)
+
+    with pytest.raises(ItemKeyError, match="cannot write the recipe back"):
+        canonical_recipe(read)
+    assert canonical_recipe(read) == canonical_recipe(source)
+
+
+def test_a_leaf_key_parses_its_source_once_and_shares_that_with_the_helpers(monkeypatch) -> None:
+    """Each parse of a kit's script is seconds in which the process doing it does
+    nothing else. The key parsed its source three times, for the canonical
+    text, the font rule and the helpers, and a caller that asks for the
+    helpers first made a fourth: one parse now serves all four. The canonical
+    text is read back once more, which is a parse of another text."""
+    case = next(case for case in VECTORS["leaf"] if case.get("python", PYTHON) == PYTHON)
+    args = (case["params"], case["types"], case["toolchain"])
+    parsed: list[str] = []
+    compiling = builtins.compile
+
+    def counted(source, *rest, **named):
+        parsed.append(source)
+        return compiling(source, *rest, **named)
+
+    monkeypatch.setattr(builtins, "compile", counted)
+
+    key = leaf_key(case["source"], *args)
+    alone = list(parsed)
+    parsed.clear()
+    read = read_recipe(case["source"])
+    helpers_called(read)
+    shared = leaf_key(read, *args)
+
+    monkeypatch.setattr(builtins, "compile", compiling)
+    assert key == shared == case["key"]
+    assert alone.count(case["source"]) == 1 and len(alone) == 2
+    assert parsed.count(case["source"]) == 1 and len(parsed) == 2
 
 
 @pytest.mark.parametrize("case", _vectors("item"))

@@ -307,6 +307,14 @@ class Ledger:
                 data[house_id] = {**data[house_id], "content_hash": content_hash}
                 self._write(data)
 
+    def put_back(self, house_id: str, entry: dict) -> None:
+        """Write ``entry`` as the item's, as :meth:`get` returned it: for a load
+        that replaced the entry and then had to be taken back."""
+        with _FILE_LOCK, _across_processes(self.lock_path, LOCK_WAIT):
+            data = self._read()
+            data[house_id] = dict(entry)
+            self._write(data)
+
     def remove(self, house_id: str) -> None:
         with _FILE_LOCK, _across_processes(self.lock_path, LOCK_WAIT):
             data = self._read()

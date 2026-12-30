@@ -32,6 +32,7 @@ from backend.catalog_state import catalog_metadata, ledger_for
 from backend.deps import get_store
 from backend.gate import RETRY_AFTER_SECS, turn
 from backend.unstoppable import to_completion
+from cadless.catalog.aside import listed
 from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
 from cadless.catalog.importer import (
     RootScan,
@@ -309,7 +310,8 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     still list, under the names their projects carry. It used to cost the whole
     response a 500, along with every other route that read the same file.
     """
-    loaded = await store.catalog_item_ids()  # project_id -> house_id
+    # project_id -> house_id; a copy set aside while its replacement loads is no item.
+    loaded = listed(await store.catalog_item_ids())
     try:
         entries = await catalog_metadata(store)
     except LedgerUnreadable:

@@ -766,7 +766,7 @@ def unflattened(monkeypatch):
     solid of a recipe that builds several is: its version keeps its parent's script,
     marked ``from_tree``."""
 
-    def refused(items, root, parts=None):
+    def refused(items, root, parts=None, **told):
         raise FlattenRefused("a member is one solid of a recipe that builds several")
 
     monkeypatch.setattr(node_edits, "flatten_closure", refused)
@@ -1577,13 +1577,13 @@ def test_a_node_edits_script_is_written_off_the_event_loop(hosted, monkeypatch):
     on_loop = []
     real = node_edits.flatten_closure
 
-    def watched(items, root, parts=None):
+    def watched(items, root, parts=None, **told):
         try:
             asyncio.get_running_loop()
             on_loop.append(True)
         except RuntimeError:
             on_loop.append(False)
-        return real(items, root, parts)
+        return real(items, root, parts, **told)
 
     monkeypatch.setattr(node_edits, "flatten_closure", watched)
 
@@ -1593,6 +1593,40 @@ def test_a_node_edits_script_is_written_off_the_event_loop(hosted, monkeypatch):
 
     assert moved.status_code == 200, moved.text
     assert on_loop == [False]
+
+
+def test_the_readings_of_two_accounts_node_edits_take_their_turns_by_account(
+    store, client, monkeypatch
+):
+    """A member's recipe gated and a changed tree's script written are read in
+    the request lane, where one account's readings are one place to
+    another's: each is asked for as its caller's, or the lane serves them as
+    they came and one account's edits stand ahead of everybody's."""
+    from cadless.catalog import confined  # noqa: PLC0415
+
+    _pa, mine = asyncio.run(_planted(store, _tree()))
+    _pb, theirs = asyncio.run(_planted(store, _tree(), owner="user-b"))
+    owners = []
+    real = confined._ONE_AT_A_TIME.take
+
+    def watched(kind, wait, owner=None):
+        owners.append((kind, owner))
+        return real(kind, wait, owner)
+
+    monkeypatch.setattr(confined._ONE_AT_A_TIME, "take", watched)
+
+    for vid, who in ((mine, A), (theirs, B)):
+        added = client.post(
+            f"/versions/{vid}/nodes/members", json={"name": "x", "recipe": ROD}, headers=who
+        )
+        assert added.status_code == 200, added.text
+
+    asked = [owner for kind, owner in owners if kind == confined.REQUEST]
+    # For each account: the recipe gated, then the tree's script written, and
+    # before the first script of the process the runtime's names, read once.
+    mine, theirs = asked.count("user-a"), asked.count("user-b")
+    assert asked == ["user-a"] * mine + ["user-b"] * theirs
+    assert mine in (2, 3) and theirs == 2
 
 
 def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_keeps_its_parents_script():
@@ -1636,13 +1670,13 @@ def test_a_member_s_recipe_is_gated_off_the_event_loop(hosted, monkeypatch):
     on_loop = []
     real = node_edits.gated
 
-    def watched(recipe):
+    def watched(recipe, **told):
         try:
             asyncio.get_running_loop()
             on_loop.append(True)
         except RuntimeError:
             on_loop.append(False)
-        return real(recipe)
+        return real(recipe, **told)
 
     monkeypatch.setattr(node_edits, "gated", watched)
 
@@ -1661,7 +1695,7 @@ def test_a_change_whose_script_could_not_be_rewritten_says_so_and_why(hosted, mo
     version is refused, and the reason, which was only logged."""
     client, _store, (_pid, vid) = hosted
 
-    def refused(items, root, parts=None):
+    def refused(items, root, parts=None, **told):
         raise FlattenRefused("it took more than 60 seconds to read its recipes")
 
     monkeypatch.setattr(node_edits, "flatten_closure", refused)
@@ -1707,10 +1741,10 @@ def test_no_more_changes_run_at_once_than_there_are_places_whoever_asks(hosted, 
     writing, go_on = threading.Event(), threading.Event()
     real = node_edits.flatten_closure
 
-    def held(items, root, parts=None):
+    def held(items, root, parts=None, **told):
         writing.set()
         assert go_on.wait(60)
-        return real(items, root, parts)
+        return real(items, root, parts, **told)
 
     monkeypatch.setattr(node_edits, "flatten_closure", held)
     answers = []
