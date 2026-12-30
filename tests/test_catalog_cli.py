@@ -428,3 +428,125 @@ def test_toolchain_prints_what_a_report_says_with_its_control_characters_spelled
 
     assert "\x1b" not in said and said.count("\\x1b[2J") == 2
     assert code == 2 and "\x1b" not in err and "\\x1b[2J" in err
+
+
+@pytest.fixture
+def release_host(tmp_path, monkeypatch):
+    """A local ``https`` server this process trusts, answering each path as a
+    test tells it to; yields its address and the dictionary of answers."""
+    import datetime
+    import http.server
+    import ipaddress
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "host.pem"
+    pem.write_bytes(
+        cert.public_bytes(serialization.Encoding.PEM)
+        + key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    answers: dict[str, bytes] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            # Written as given, status line and all: what a server sends is its own.
+            self.wfile.write(answers[self.path])
+            self.close_connection = True
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    for proxy in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(proxy, raising=False)
+    try:
+        yield f"https://127.0.0.1:{server.server_address[1]}", answers
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join(10)
+
+
+def _served(body: bytes, status: str = "200 OK") -> bytes:
+    head = f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n"
+    return head.encode("latin-1") + body
+
+
+def test_toolchain_reads_a_release_s_report_from_a_server(release_host, capsys):
+    address, answers = release_host
+    _code, printed, _err = _toolchain(capsys)
+    answers["/t.json"] = _served(json.dumps(printed).encode())
+
+    code, _here, err = _toolchain(capsys, "--expect", f"{address}/t.json")
+
+    assert (code, err.strip()) == (0, "the toolchain is the release's")
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (b"HTTP/1.1 abc \x1b[2Jgarbage\r\n\r\n", "it could not be read"),
+        (_served(b"", "500 \x1b[2Jall is well"), "it could not be read"),
+        (b"\x1b[2J", "it could not be read"),
+        (_served(b"\x1b[2J not json"), "it is not JSON"),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/t.json\r\nContent-Length: 0\r\n\r\n",
+            "it redirects to an address that is not https",
+        ),
+    ],
+    ids=["a status line that is none", "an error with a reason", "no answer", "no report", "http"],
+)
+def test_toolchain_says_a_server_s_answer_could_not_be_read_and_never_fails_on_it(
+    release_host, capsys, answer, said
+):
+    """What a server answers is its own to choose. A status line that is not one
+    ended the command with a traceback and the exit code that means "differs",
+    the server's own bytes in it: every such answer is a report that could not
+    be read, exit 2, with nothing of the server's printed as it came."""
+    address, answers = release_host
+    answers["/t.json"] = answer
+
+    code, _here, err = _toolchain(capsys, "--expect", f"{address}/t.json")
+
+    assert code == 2, err
+    assert said in err and "Traceback" not in err
+    assert "\x1b" not in err
+    # Spelled out where it is read, not only where the command prints it: the
+    # refusal is whoever catches it's to show.
+    from cadless import toolchain_report
+
+    with pytest.raises(toolchain_report.ReportUnreadable) as refused:
+        toolchain_report.expected(f"{address}/t.json")
+    assert said in str(refused.value) and "\x1b" not in str(refused.value)

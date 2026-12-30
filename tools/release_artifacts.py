@@ -176,7 +176,12 @@ def _in_image(image: str) -> str:
     """What the worker image prints of its toolchain. Needs docker, and the image
     pulled already."""
     command = ["docker", "run", "--rm", *_CONFINED, "--entrypoint", "python", image]
-    done = subprocess.run([*command, *_TOOLCHAIN_COMMAND], check=True, capture_output=True)
+    done = subprocess.run([*command, *_TOOLCHAIN_COMMAND], check=False, capture_output=True)
+    if done.returncode:
+        # Said with what the container wrote: the run's log is all there is to
+        # read of a release that stopped here.
+        said = done.stderr.decode("utf-8", "replace")[-4000:]
+        raise RuntimeError(f"{image} did not print its toolchain (exit {done.returncode}): {said}")
     return done.stdout.decode("utf-8")
 
 

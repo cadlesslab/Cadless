@@ -19,6 +19,7 @@ writes nothing.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import threading
@@ -202,7 +203,12 @@ def expected(source: str) -> dict[str, Any]:
         else:
             with open(source, "rb") as handle:
                 data = handle.read(MOST_REPORT_BYTES + 1)
-    except OSError as failed:
+    except ReportUnreadable:
+        raise
+    except (OSError, http.client.HTTPException, ValueError) as failed:
+        # What a server answers with is its own to choose, a status line that
+        # is not one included: each is a report that could not be read, said in
+        # text spelled out, and never an error of this command's.
         raise ReportUnreadable(f"it could not be read: {shown(failed)}") from failed
     if len(data) > MOST_REPORT_BYTES:
         raise ReportUnreadable(f"it is past {MOST_REPORT_BYTES} bytes")

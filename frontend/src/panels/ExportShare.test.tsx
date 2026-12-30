@@ -1218,6 +1218,7 @@ describe("ExportShare kept in solids alone", () => {
     // The rows held, and the whole model's, which is always there.
     expect(within(list).getAllByText(/^piece \d+/)).toHaveLength(60);
     expect(within(list).getByText("Whole model")).toBeInTheDocument();
+    expect(list.style.getPropertyValue("--row-px")).toBe("32px");
 
     Object.defineProperty(list, "scrollTop", { value: 200 * 32, configurable: true });
     fireEvent.scroll(list);

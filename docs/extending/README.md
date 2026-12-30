@@ -417,7 +417,11 @@ body the route has always answered. One that does not is answered `202` with
   `retry_after` where that answer said when asking again may work.
 
 **A client that takes `202` for the answer reads a change as made that is not
-made yet.** The job is the caller's own: any other caller, an id never issued
+made yet.** It reads `{"id", "state": "pending"}` as a success with no
+`version` in it, while the change goes on and its version becomes the
+project's current one. Sent again because nothing seemed to come of it, the
+change is made twice: a second version, and for an added member a second
+member. The job is the caller's own: any other caller, an id never issued
 and one already dropped get the same `404`. A settled job is kept for 30
 minutes, and none across a restart. A job holds the id of the version it wrote,
 not its answer: `result` is made when the job is read, from what its reader may
@@ -428,8 +432,9 @@ a version that records no tree is answered in its request as before.
 
 A change is stopped, and its job `refused` with `504`, once it has run for
 longer than its clocks add up to (645 s as shipped: the wait for a place, the
-build and its storing, and the writing of the script). Whether its version was
-written is then seen in the project's versions. An API that stops tells each
+build and its storing, and the writing of the script). It has then written
+nothing: the deadline is looked at only until a change begins to write its
+version, and one that has begun is left to finish. An API that stops tells each
 running change so: one that has written nothing writes nothing and is refused
 `503`, and one already writing its version is waited for 4 s and then cancelled.
 
@@ -439,10 +444,13 @@ third waits 5 s for a place, and a free place goes to whichever has waited
 longest. Where the build tells its callers apart
 (`register_principal_resolver`), one caller holds one place at most, so that a
 kit's change, minutes long, never keeps every other caller out; its next
-change waits while another caller's takes the place left. A build with one
-principal for everybody gives that principal both. One caller runs as many
-changes as it may hold places and one more waiting, and the machine sixteen.
-Send it again after the seconds `Retry-After` names.
+change waits while another caller's takes the place left, and is told that it
+is its own change it waits on. Such a caller has one change in a place and one
+waiting; a third at once is refused without a wait. A build with one principal
+for everybody gives that principal both places and bounds it only as the
+machine is bounded: sixteen changes running or waiting at once, the
+seventeenth refused without a wait. Send it again after the seconds
+`Retry-After` names.
 
 A panel calls these routes with `changeRequest` from `src/plugin.ts` rather
 than `request`: it reads a `202`'s job to its end and returns the route's body,

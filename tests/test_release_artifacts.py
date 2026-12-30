@@ -493,12 +493,27 @@ def test_a_report_the_release_writes_is_one_the_comparing_command_reads(tmp_path
     assert differences(REPORT, published) == []
 
 
+def test_a_worker_image_that_fails_says_what_it_wrote(monkeypatch):
+    """A release that stops here leaves its run's log and nothing else: "returned
+    non-zero exit status 1" says nothing of why."""
+
+    def fake(command, **kwargs):
+        return subprocess.CompletedProcess(
+            command, 1, stdout=b"", stderr=b"ModuleNotFoundError: No module named 'cadless'\n"
+        )
+
+    monkeypatch.setattr(ra.subprocess, "run", fake)
+
+    with pytest.raises(RuntimeError, match=r"exit 1\): ModuleNotFoundError: No module named"):
+        ra._in_image(WORKER)
+
+
 def test_the_worker_image_is_asked_with_no_network_and_its_own_python(monkeypatch):
     ran: list[list[str]] = []
 
     def fake(command, **kwargs):
         ran.append(command)
-        assert kwargs == {"check": True, "capture_output": True}
+        assert kwargs == {"check": False, "capture_output": True}
         return subprocess.CompletedProcess(command, 0, stdout=b"{}", stderr=b"")
 
     monkeypatch.setattr(ra.subprocess, "run", fake)

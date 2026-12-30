@@ -33,6 +33,7 @@ from pydantic import BaseModel
 
 from backend import node_edits
 from backend.jobs import STOPPED, Jobs, JobsFull
+from cadless.identity import has_principal_resolver
 from cadless.scoped_store import ScopedStore
 
 #: How long, in seconds, a request waits for its change before it answers with
@@ -64,8 +65,7 @@ CLOSE_WAIT_SECS = 4.0
 
 #: What a change that ran past every clock it contains is refused with.
 TOOK_TOO_LONG = (
-    "This change was stopped: it ran longer than a change can take here. Whether its "
-    "version was written can be seen in the project's versions."
+    "This change was stopped: it ran longer than a change can take here. Nothing was written."
 )
 
 # What every answer about a job carries: it changes from one read to the next,
@@ -104,11 +104,18 @@ def answers(name: str) -> Callable[[Answer], Answer]:
 
 
 def most_jobs_of_one_caller() -> int:
-    """How many changes one caller holds at once, running and settled together:
-    as many as it may have in a place, and one more waiting for a place. At the
-    bound its own oldest settled one is dropped for a new one, and it is refused
-    only where every one it holds is still running."""
-    return node_edits.most_places_of_one_caller() + 1
+    """How many changes one caller holds at once, running and settled together.
+
+    Where callers are told apart: as many as one may have in a place, and one
+    more waiting for a place. At the bound its own oldest settled one is
+    dropped for a new one, and it is refused only where every one it holds is
+    still running. On a build that tells no callers apart its one principal is
+    everybody, and is bounded as everybody is: a burst of changes there waits
+    for places as it always did, and is not refused for being one caller's.
+    """
+    if has_principal_resolver():
+        return node_edits.most_places_of_one_caller() + 1
+    return MOST_NODE_JOBS
 
 
 def node_jobs(app: FastAPI) -> Jobs:
@@ -138,11 +145,17 @@ async def close(jobs: Jobs) -> None:
         pass
 
 
-def _too_many() -> HTTPException:
-    """The busy answer for a caller, or a machine, with no room for another change."""
+def _too_many(own: bool) -> HTTPException:
+    """The busy answer for a caller, where ``own``, or a machine, with no room
+    for another change."""
     return HTTPException(
         status_code=503,
-        detail="This machine is already making as many changes as it will at once.",
+        detail=(
+            "As many changes of yours are being made or waiting as one caller may have at "
+            "once here. Nothing was changed."
+            if own
+            else "This machine is already making as many changes as it will at once."
+        ),
         headers={"Retry-After": str(max(1, round(node_edits.EDIT_WAIT_SECS)))},
     )
 
@@ -162,10 +175,12 @@ async def answered_or_job(
     refusal.
 
     ``change`` runs in a task of the job's own, so a request cancelled while it
-    waits -- its sender gone -- stops the waiting and nothing else. It is
-    stopped at the job's deadline, the longest its clocks allow, and refused
-    with :data:`TOOK_TOO_LONG`; and it writes nothing it has not begun to write
-    once the app is closing.
+    waits -- its sender gone -- stops the waiting and nothing else. At the
+    job's deadline, the longest its clocks allow, a change that has not begun
+    to write its version is stopped and refused with :data:`TOOK_TOO_LONG`,
+    having written nothing; one that has begun is left to finish, which is a
+    few writes. Once the app is closing it stops waiting for a place, and
+    writes nothing it has not begun to write.
 
     Raises a 503 that says when to ask again where the caller, or the machine,
     is running as many changes as it may, or no place came free: nothing was
@@ -177,17 +192,26 @@ async def answered_or_job(
     outcome: dict[str, Any] = {}
 
     async def work(deadline: float, closing: asyncio.Event) -> dict[str, Any]:
-        node_edits.stopping.set(closing)
+        state = node_edits.Making(closing)
+        node_edits.making.set(state)
+
+        async def made() -> node_edits.Changed:
+            async with node_edits.edit_place(owner, closing=closing):
+                return await change()
+
+        # A task of its own, so that its deadline can be looked at from outside
+        # it: stopping it is safe only while it has written nothing.
+        making = asyncio.ensure_future(made())
         try:
             with node_edits.answered():
-                clock = asyncio.timeout_at(deadline)
-                try:
-                    async with clock, node_edits.edit_place(owner, closing=closing):
-                        changed = await change()
-                except TimeoutError:
-                    if not clock.expired():
-                        raise
-                    raise HTTPException(status_code=504, detail=TOOK_TOO_LONG) from None
+                left = max(0.0, deadline - asyncio.get_running_loop().time())
+                await asyncio.wait({making}, timeout=left)
+                if not making.done() and not state.writing:
+                    making.cancel()
+                    await asyncio.wait({making})
+                    if making.cancelled():
+                        raise HTTPException(status_code=504, detail=TOOK_TOO_LONG)
+                changed = await making
             outcome["changed"] = changed
             return {
                 "answer": name,
@@ -196,6 +220,11 @@ async def answered_or_job(
                 "assembly_findings": changed.assembly_findings,
                 "script_kept": changed.script_kept,
             }
+        except asyncio.CancelledError:
+            # The job itself was cancelled, as a closing app's are once it has
+            # waited: the change goes with it, wherever it stands.
+            making.cancel()
+            raise
         except Exception as raised:
             outcome["raised"] = raised
             raise
@@ -205,7 +234,8 @@ async def answered_or_job(
     try:
         job_id = jobs.start(owner, work)
     except JobsFull:
-        raise _too_many() from None
+        own = has_principal_resolver() and jobs.running(owner) >= most_jobs_of_one_caller()
+        raise _too_many(own) from None
     try:
         await asyncio.wait_for(ended.wait(), ANSWER_WITHIN_SECS)
     except TimeoutError:

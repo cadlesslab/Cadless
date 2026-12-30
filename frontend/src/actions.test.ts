@@ -15,10 +15,7 @@ vi.mock("./api", async (orig) => ({
 }));
 
 function previewing() {
-  viewportStore.showPreview({
-    url: "/depot/artifacts/c/v/a",
-    title: "Bracket",
-  });
+  viewportStore.showPreview({ url: "/depot/artifacts/c/v/a", title: "Bracket" });
 }
 
 describe("returning to this machine's own work ends a preview", () => {
@@ -58,15 +55,13 @@ describe("Stop on a running chat turn", () => {
   beforeEach(() => {
     // Like the real read, this one ends when the server ends the turn or when it
     // is aborted, and not before.
-    vi.mocked(api.streamChat).mockImplementation(
-      (_pid, _msg, _onEvent, sig) => {
-        signal = sig;
-        return new Promise<void>((resolve) => {
-          endStream = resolve;
-          sig?.addEventListener("abort", () => resolve());
-        });
-      },
-    );
+    vi.mocked(api.streamChat).mockImplementation((_pid, _msg, _onEvent, sig) => {
+      signal = sig;
+      return new Promise<void>((resolve) => {
+        endStream = resolve;
+        sig?.addEventListener("abort", () => resolve());
+      });
+    });
     vi.mocked(api.stopChat).mockResolvedValue({ stopping: true });
   });
   afterEach(() => vi.clearAllMocks());
@@ -83,14 +78,7 @@ describe("Stop on a running chat turn", () => {
     actions.chat(store, "", false, [], true, answers, "1. mm");
     expect(store.get().chatPending).toBe("1. mm");
     expect(api.streamChat).toHaveBeenCalledWith(
-      1,
-      "",
-      expect.any(Function),
-      expect.any(Object),
-      false,
-      [],
-      true,
-      answers,
+      1, "", expect.any(Function), expect.any(Object), false, [], true, answers,
     );
     // A turn without a form goes out with no argument for one.
     endStream();
@@ -130,9 +118,7 @@ describe("Stop on a running chat turn", () => {
   });
 
   it("stops reading at once when the server cannot take the request, as one from before the stop route", async () => {
-    vi.mocked(api.stopChat).mockRejectedValueOnce(
-      new api.ApiError(404, "Not Found"),
-    );
+    vi.mocked(api.stopChat).mockRejectedValueOnce(new api.ApiError(404, "Not Found"));
     const store = running();
     actions.stopChat(store);
     await answered();
@@ -161,9 +147,7 @@ describe("a chat turn refused before it streamed", () => {
   it("keeps the refusal's status beside its sentence", async () => {
     // The status is what a build's remedy is registered under, so a turn that
     // dropped it could show the sentence and never the way out.
-    vi.mocked(api.streamChat).mockRejectedValueOnce(
-      new api.ApiError(402, "Add a model key."),
-    );
+    vi.mocked(api.streamChat).mockRejectedValueOnce(new api.ApiError(402, "Add a model key."));
     const store = new Store({ ...initialState, activeProjectId: 1 });
     actions.chat(store, "a cube");
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -178,12 +162,7 @@ describe("a chat turn refused before it streamed", () => {
 describe("a version kept in solids alone has its parts read when it is shown", () => {
   const at = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
   const kept = [0, 1].map((index) => ({
-    index,
-    name: "wheel",
-    path: [],
-    color: null,
-    solid: 0,
-    location: at,
+    index, name: "wheel", path: [], color: null, solid: 0, location: at,
   }));
   /** As a project's list sends it: no part file, so no parts, and none kept. */
   const listed = (id: number) =>
@@ -206,10 +185,7 @@ describe("a version kept in solids alone has its parts read when it is shown", (
     // Only the one shown: every version of a kit read would be the list's
     // weight over again.
     expect(read.mock.calls).toEqual([[8]]);
-    expect(store.get().versions.map((v) => v.kept_parts)).toEqual([
-      undefined,
-      kept,
-    ]);
+    expect(store.get().versions.map((v) => v.kept_parts)).toEqual([undefined, kept]);
 
     await actions.showVersion(store, 7);
     expect(store.get().versions.map((v) => v.kept_parts)).toEqual([kept, kept]);
@@ -287,12 +263,31 @@ describe("a version kept in solids alone has its parts read when it is shown", (
     expect(api.lacksKeptParts({ ...short, kept_parts: kept })).toBe(false);
   });
 
+  it("never fails what waits on it, and says the parts could not be read", async () => {
+    vi.mocked(api.listVersions).mockResolvedValue([listed(7)]);
+    const read = vi
+      .spyOn(api, "getVersion")
+      .mockRejectedValueOnce(new api.ApiError(502, "Bad Gateway"))
+      .mockImplementation(async (id) => ({ ...listed(id), kept_parts: kept, kept_parts_total: 2 }));
+    const store = new Store({ ...initialState, projects: [] });
+
+    // A project's load and a re-run wait on this: a failed read of the parts
+    // is not their failure.
+    await expect(actions.loadVersions(store, 3, 7)).resolves.toBeUndefined();
+    expect(store.get().versions[0]).toMatchObject({ id: 7, kept_parts_unread: true });
+    expect(store.get().activeVersionId).toBe(7);
+
+    // Shown again, it is read again.
+    await actions.showVersion(store, 7);
+    expect(store.get().versions[0]).toMatchObject({ kept_parts: kept, kept_parts_unread: false });
+    vi.mocked(api.listVersions).mockReset();
+    read.mockRestore();
+  });
+
   it("asks once of a server that sends none, and of no version that needs none", async () => {
     const plain = { id: 9, parts: [], artifacts: [] } as unknown as api.Version;
     vi.mocked(api.listVersions).mockResolvedValueOnce([listed(7), plain]);
-    const read = vi
-      .spyOn(api, "getVersion")
-      .mockImplementation(async (id) => listed(id));
+    const read = vi.spyOn(api, "getVersion").mockImplementation(async (id) => listed(id));
     const store = new Store({ ...initialState, projects: [] });
 
     await actions.loadVersions(store, 3, 7);
