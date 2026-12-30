@@ -5,7 +5,10 @@
 # missing is built and added, and the release is then published. Dispatched
 # from main with the release's tag. A release whose tagged commit predates
 # these workflows cannot be backfilled: the checks it runs live in that
-# commit's tree.
+# commit's tree. Nor can a backend release tagged before the worker image's
+# toolchain was recorded (3.7.1 and earlier): the pushing job runs the tagged
+# tree's `tools/release_artifacts.py`, which has no `toolchain` command there,
+# and stops at it with the images pushed and nothing attached.
 name: release-backfill
 
 on:
