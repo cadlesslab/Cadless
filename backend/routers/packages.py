@@ -246,6 +246,7 @@ async def import_catalog(
     # a pending import holds its package in memory, so the admission limit is
     # what bounds those, as it bounded the imports a request used to wait on.
     handed_over = False
+    kit_turn = _NO_KIT
     try:
         package = await _read(
             await _received(request), expected_digest=expected_digest or None, closing=True
@@ -259,9 +260,11 @@ async def import_catalog(
         progress = None
         if package.format_version == CLOSURE_FORMAT:
             # A kit is rebuilt a leaf at a time, over minutes or hours: whoever
-            # reads the job is told how far it has come.
+            # reads the job is told how far it has come. One kit at a time, so
+            # a second is refused here, before it has a job.
+            kit_turn = _kit_turn(app, package)
             progress = leafwise.Progress()
-            place = partial(_place_closure, progress=progress)
+            place = partial(_place_closure, progress=progress, kit_turn=kit_turn)
         else:
             place = _place_read
 
@@ -279,6 +282,7 @@ async def import_catalog(
                     closing=closing,
                 )
             finally:
+                kit_turn.release()
                 admissions.release()
 
         try:
@@ -288,8 +292,59 @@ async def import_catalog(
         handed_over = True
     finally:
         if not handed_over:
+            kit_turn.release()
             admissions.release()
     return {"id": job_id, "state": "pending"}
+
+
+class _KitTurn:
+    """The one turn at rebuilding a kit this machine gives at a time, or, for a
+    package that is no kit, nothing held."""
+
+    def __init__(self, app: FastAPI | None) -> None:
+        self._app = app
+
+    def release(self) -> None:
+        """Give the turn back, once."""
+        if self._app is not None:
+            self._app.state.kit_rebuilding = False
+            self._app = None
+
+
+_NO_KIT = _KitTurn(None)
+
+
+def _kit_turn(app: FastAPI, package: ClsPackage) -> _KitTurn:
+    """The turn at rebuilding a kit, taken for ``package`` where it is one: a closure
+    of more than its root. Nothing is held for any other package.
+
+    One kit is rebuilt at a time, whoever sent it. A rebuild holds an admission
+    place for as long as the kit's budget and the worker a leaf at a time, so
+    with one turn the kits of every caller together hold one of the places and
+    one leaf's wait of each build, and the other place is left to packages
+    that are no kit. It is also what keeps a kit sent twice at once from being
+    built twice: each would find the store without the leaf the other was
+    building, and build it too.
+
+    A second kit is refused as busy (503) and not kept waiting: waiting, it
+    would hold the other place. The refusal says nothing of whose kit is being
+    rebuilt, or which.
+    """
+    if len(package.closure()) <= 1:
+        return _NO_KIT
+    if getattr(app.state, "kit_rebuilding", False):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "This machine is rebuilding a kit, and rebuilds one at a time; send this "
+                "one again once that import has finished."
+            ),
+            headers=_retry_after(),
+        )
+    # No await between the look and the set, so two kits arriving together
+    # cannot each take it.
+    app.state.kit_rebuilding = True
+    return _KitTurn(app)
 
 
 @router.get("/import/{job_id}")
@@ -466,9 +521,14 @@ async def _place_closure(
     turn_deadline: float | None = None,
     closing: asyncio.Event | None = None,
     progress: leafwise.Progress | None = None,
+    kit_turn: _KitTurn | None = None,
 ) -> dict[str, Any]:
     """Keep a format-2 package's items under their keys for the caller, and open its
     root as a catalog item, one import at a time.
+
+    ``kit_turn`` is the turn at rebuilding a kit the caller took for the
+    package and gives back (:func:`_kit_turn`); where none is given it is
+    taken here, for as long as this runs.
 
     A kit, a root placing others, is rebuilt before the gate is asked for, a
     leaf at a time (:mod:`cadless.catalog.leafwise`): each leaf goes to the
@@ -509,6 +569,24 @@ async def _place_closure(
     its one step alone. Never which keys the store held before, which would
     tell the caller what someone else imported.
     """
+    if kit_turn is None:
+        kit_turn = _kit_turn(app, package)
+        try:
+            return await _place_closure(
+                app,
+                store,
+                package,
+                origin=origin,
+                expected_digest=expected_digest,
+                recorded=recorded,
+                overwrite=overwrite,
+                turn_deadline=turn_deadline,
+                closing=closing,
+                progress=progress,
+                kit_turn=kit_turn,
+            )
+        finally:
+            kit_turn.release()
     ledger = ledger_for(store)
     package = await _answered(fill_thin, package, set(await store.imported_held()))
 

@@ -11,17 +11,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from cadless import exporters, mesh_files, pipeline, reaper, scene_mesh, worker
-from cadless.catalog import leafwise
+from cadless import exporters, mesh_files, pipeline, reaper, scene_mesh, solid_store, worker
+from cadless.artifact_kinds import ASSEMBLY_FILES, leaf_file
+from cadless.catalog import importer, leafwise
 from cadless.catalog.flatten import flatten
 from cadless.catalog.item import item_from_document
 from cadless.catalog.leafwise import (
-    KIT_BUDGET_SECS,
     WHOLE_MOST_PARTS,
     Progress,
     plan_of,
@@ -37,6 +40,7 @@ from cadless.catalog.rebuild import (
 )
 from cadless.closure import ResolvedLeaf
 from cadless.config import Settings
+from cadless.server_paths import TOLD_MOST
 from cadless.solid_store import SolidStore
 from cadless.store import Store
 from tests.item_fixtures import assembly, leaf, member
@@ -335,11 +339,49 @@ def test_a_kit_sent_again_builds_only_the_leaves_the_store_lacks(built, monkeypa
     assert progress.view()["leaves_done"] == 4
 
 
+@measures
+def test_a_kit_whose_leaves_the_store_collected_while_it_was_rebuilt_is_still_imported(
+    built, monkeypatch
+):
+    # The store's own collection, forced as it would run an hour on with the
+    # unheld solids over their bytes: every leaf built so far is retired before
+    # the whole is put together. Each is built again; the import is not refused
+    # for a solid no one could have held.
+    box = leaf("box", recipe=BOX, params=_floats(w=10.0))
+    pin = leaf("pin", recipe=ROUND, params=_floats(r=2.0))
+    root = assembly("kit", [member("box", box), member("pin", pin, at=[0, 0, 9, 0, 0, 0, 1])])
+    real = leafwise._Rebuild.leaf
+    retired = []
+
+    async def leaf_(self, number):
+        had = await real(self, number)
+        if number == len(self.plan.leaves) - 1:
+            retired.extend(
+                await solid_store.collect(
+                    self.store,
+                    self.solids,
+                    grace=3600.0,
+                    keep_bytes=0,
+                    now=lambda: time.time() + 7200,
+                )
+            )
+        return had
+
+    monkeypatch.setattr(leafwise._Rebuild, "leaf", leaf_)
+
+    script, (kit, kit_dir) = built(_items(box, pin, root), root["key"])
+
+    assert len(retired) == 2
+    _held_to_the_script(script, (kit, kit_dir))
+    assert kit.said["assembly_step"] is True
+    assert (kit.said["leaves"], kit.said["leaves_built"]) == (2, 4)
+
+
 def test_the_budgets_an_import_rebuilds_a_kit_under():
-    # policy lock. A kit's budget is hours, where a step's is minutes: the
-    # larger measured kit takes three hours from an empty store, and the
-    # budget is twice that. Lower, that kit is refused on its first import;
-    # higher, one sender holds a worker's turns for longer.
+    # policy lock. A kit's budget is hours by default, where a step's is
+    # minutes: several times what the larger measured kit takes from an empty
+    # store. Lower, that kit is refused on its first import; higher, one
+    # sender holds a worker's turns for longer.
     assert KIT_BUDGET_SECS == 6 * 3600
     assert KIT_BUDGET_SECS > IMPORT_BUDGET_SECS
     # policy lock. The whole is put together in one process only for as many
@@ -355,6 +397,10 @@ def test_the_budgets_an_import_rebuilds_a_kit_under():
 
 
 # --- with no worker: what refuses a kit before, and between, its leaves ------------------
+
+
+#: What an import has to rebuild a kit where nothing is set.
+KIT_BUDGET_SECS = Settings().import_kit_budget_secs
 
 
 def _plan(leaves: int) -> leafwise.KitPlan:
@@ -438,3 +484,425 @@ def test_a_kit_on_a_machine_that_is_closing_starts_no_further_leaf(tmp_path):
         asyncio.run(closing())
 
     assert stopped.value.transient
+
+
+def test_a_kit_placing_one_part_has_no_plan_its_script_is_run():
+    # One leaf, which one process builds: planned, it was kept as a solid, a
+    # placement and a whole where a run of its script keeps one part's files.
+    tab = leaf("tab", recipe=MOVED, params=_floats(w=3.0))
+    root = assembly("solo", [member("only", tab, at=[1, 2, 3, *ODD])])
+    keyed = SimpleNamespace(key_of=lambda recipe, params, types, toolchains: "a" * 64)
+
+    assert plan_of(_items(tab, root), root["key"], keyed, 1.0) is None
+
+
+def test_a_kit_s_directory_is_a_leftover_only_once_no_rebuild_of_it_can_be_running(
+    tmp_path, monkeypatch
+):
+    # A kit's directory stands for as long as the kit's budget before the
+    # import any staged package has: removed at a staged import's age, a start
+    # of another process would take a rebuild's files from under it.
+    monkeypatch.setattr(importer.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(importer.settings, "import_kit_budget_secs", 5000.0)
+    kit, old_kit = importer.kit_directory(), importer.kit_directory()
+    staged = tmp_path / ".importing" / f"{importer.STAGED_PREFIX}other"
+    staged.mkdir()
+    now = time.time()
+    past_a_package = now - importer.LEFTOVER_AGE_SECS - 60
+    os.utime(kit, (past_a_package, past_a_package))
+    os.utime(staged, (past_a_package, past_a_package))
+    os.utime(old_kit, (past_a_package - 5000, past_a_package - 5000))
+
+    removed = importer.remove_import_leftovers()
+
+    assert sorted(removed) == sorted([old_kit, staged])
+    assert kit.is_dir()
+
+
+# --- with a stand-in for the worker: what each leaf's turn checks ---------------------------
+
+
+def _mesh(triangles: int = 1) -> bytes:
+    """A binary glTF drawing ``triangles`` triangles as one primitive."""
+    points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    return scene_mesh._written(points, None, np.tile(np.arange(3), triangles))
+
+
+class _Kept:
+    """A stand-in for the solid store and its database: what is stored, and each
+    use recorded."""
+
+    def __init__(self) -> None:
+        self.solids: dict[str, bytes] = {}
+        self.touched: list[list[str]] = []
+        self.refused: str | None = None
+
+    def held(self, key, most):
+        found = self.solids.get(key)
+        return None if found is None else (found, None)
+
+    async def touch_nodes(self, keys):
+        self.touched.append(list(keys))
+
+
+class _Worker:
+    """A stand-in for the worker: each request recorded, a leaf's files written as a
+    worker writes them. ``answers`` may change what one leaf's request is answered."""
+
+    def __init__(self, brep: bytes = b"a solid", mesh: bytes | None = None) -> None:
+        self.asked: list[dict] = []
+        self.brep, self.mesh = brep, mesh or _mesh()
+        self.answers: dict[str, object] = {}
+
+    def run_items(self, build, *, export_dir, kinds, check, config, wall, kit):
+        key = build["solids"][0]["key"]
+        built = "recipe" in build["solids"][0]
+        self.asked.append({"key": key, "built": built, "wall": wall, "kinds": kinds, "kit": kit})
+        out = Path(export_dir)
+        if len(build["solids"]) > 1 or kinds == ("step",):
+            (out / ASSEMBLY_FILES["assembly_step"]).write_bytes(b"the whole\n")
+            return worker.ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+        said = {"key": key, "hit": not built, "error": None, "toolchain": None}
+        result = worker.ExecResult(
+            ok=True,
+            volume=1.0,
+            bbox=(1.0, 1.0, 1.0),
+            solids=[said],
+            assembly=SimpleNamespace(placed_boxes=[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]),
+        )
+        changed = self.answers.get(key)
+        if callable(changed):
+            return changed(result, said)
+        (out / "model.glb").write_bytes(self.mesh)
+        (out / "model.step").write_bytes(b"a step\n")
+        if built:
+            (out / leaf_file(0)).write_bytes(self.brep)
+        return result
+
+
+@pytest.fixture
+def stood_in(tmp_path, monkeypatch):
+    """A kit rebuilt against stand-ins for the worker and the store:
+    ``rebuild(plan, **settings) -> KitBuilt``, with the stand-ins on it."""
+    kept, stand_in = _Kept(), _Worker()
+
+    async def stored(store, solids, built, leaf_, built_on, toolchains):
+        if kept.refused is not None:
+            return None, kept.refused
+        kept.solids[leaf_.key] = built.read_bytes()
+        return None, None
+
+    monkeypatch.setattr(leafwise, "run_items", stand_in.run_items)
+    monkeypatch.setattr(leafwise, "_stored", stored)
+    monkeypatch.setattr(leafwise, "_write_motion", lambda result, parts, directory: None)
+    made = iter(range(100))
+
+    def rebuild(plan, clock=time.monotonic, **given):
+        cfg = Settings(worker_url="http://127.0.0.1:9", data_dir=tmp_path, **given)
+        out = tmp_path / f"kit-{next(made)}"
+        out.mkdir()
+        return asyncio.run(
+            rebuild_kit(plan, out, store=kept, solids=kept, settings=cfg, clock=clock)
+        )
+
+    rebuild.kept, rebuild.worker = kept, stand_in
+    return rebuild
+
+
+def test_a_kit_s_requests_say_they_are_a_kit_s_and_a_stored_leaf_s_use_is_recorded(stood_in):
+    plan = _plan(2)
+    stood_in.kept.solids[plan.leaves[0].key] = b"stored before"
+
+    kit = stood_in(plan)
+
+    assert (kit.said["leaves"], kit.said["leaves_built"]) == (2, 1)
+    # The first was read from the store, and said to be used; only the second built.
+    assert [(a["built"], a["kit"]) for a in stood_in.worker.asked[:2]] == [
+        (False, True),
+        (True, True),
+    ]
+    assert [plan.leaves[0].key] in stood_in.kept.touched
+    assert [plan.leaves[1].key] not in stood_in.kept.touched
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda result, said: result.__class__(ok=True, solids=[{**said, "key": "f" * 64}]),
+        lambda result, said: result.__class__(ok=True, solids=[{**said, "hit": True}]),
+        lambda result, said: result.__class__(ok=True, solids=[said, said]),
+    ],
+    ids=["another key", "said to be stored already", "two solids"],
+)
+def test_a_leaf_the_worker_does_not_say_it_built_under_its_key_is_refused(stood_in, answer):
+    plan = _plan(2)
+    stood_in.worker.answers[plan.leaves[1].key] = answer
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(plan)
+
+    assert "leaf 2 of 2 ('item-1') was not built: the worker did not say why" in str(refused.value)
+    assert list(stood_in.kept.solids) == [plan.leaves[0].key]
+
+
+def test_a_recipe_s_own_error_is_told_short_and_with_nothing_a_terminal_acts_on(stood_in):
+    plan = _plan(1)
+    raised = "ValueError: boom\nforged line \x1b[31m " + "Z" * 5000
+    stood_in.worker.answers[plan.leaves[0].key] = lambda result, said: result.__class__(
+        ok=False, solids=[{**said, "error": raised}]
+    )
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(plan)
+
+    told = str(refused.value)
+    assert told.startswith("leaf 1 of 1 ('item-0') was not built: ValueError: boom\\nforged line")
+    assert "\n" not in told and "\x1b" not in told
+    assert len(told) <= len("leaf 1 of 1 ('item-0') was not built: ") + TOLD_MOST
+
+
+def test_a_leaf_that_ran_out_of_a_clock_the_budget_cut_is_the_kit_being_too_large(stood_in):
+    plan = _plan(2)
+    late = lambda result, said: result.__class__(  # noqa: E731
+        ok=False, timed_out=True, solids=[{**said, "error": "timed out"}]
+    )
+    stood_in.worker.answers[plan.leaves[1].key] = late
+    # The budget has 40 s left when the second leaf's turn comes: its clock is
+    # those 40 s, not the bake clock's 300.
+    ticks = iter([0.0, 10.0, KIT_BUDGET_SECS - 40.0])
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(plan, clock=lambda: next(ticks))
+
+    assert [asked["wall"] for asked in stood_in.worker.asked] == [300.0, 40.0]
+    assert "leaf 2 of 2 ('item-1') did not build within 40 s" in str(refused.value)
+    assert refused.value.too_large
+
+    # On its whole clock, running out is the leaf's failure, a 400.
+    stood_in.worker.asked.clear()
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(plan)
+
+    assert "did not build within 300 s" in str(refused.value)
+    assert not refused.value.too_large
+
+
+def test_a_kit_s_budget_is_the_operator_s_setting(stood_in):
+    ticks = iter([0.0, 50.0, 101.0])
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(_plan(2), clock=lambda: next(ticks), import_kit_budget_secs=100.0)
+
+    assert refused.value.too_large
+    assert "longer than the 100 s an import is given, before leaf 2 of 2" in str(refused.value)
+    assert [asked["wall"] for asked in stood_in.worker.asked] == [50.0]
+
+
+def test_a_kit_s_files_are_held_to_their_ceiling_at_each_leaf_not_after_the_last(
+    stood_in, monkeypatch
+):
+    monkeypatch.setattr(leafwise, "MOST_KIT_KEPT_BYTES", 2 * len(_mesh()) + 10)
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(_plan(4))
+
+    assert refused.value.too_large
+    assert "by leaf 2 of 4 ('item-1') this kit's solids came to" in str(refused.value)
+    assert len(stood_in.worker.asked) == 2
+
+
+def test_a_leaf_whose_solid_is_past_what_is_stored_is_refused_at_its_turn_with_the_limit(
+    stood_in,
+):
+    stood_in.worker.brep = b"s" * 2048
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(_plan(3), worker_measure_max_bytes=1024)
+
+    assert refused.value.too_large
+    assert (
+        "leaf 1 of 3 ('item-0') is a solid of 2048 bytes, and no solid past 1024 bytes is "
+        "stored or measured (CADLESS_WORKER_MEASURE_MAX_BYTES"
+    ) in str(refused.value)
+    assert len(stood_in.worker.asked) == 1 and not stood_in.kept.solids
+
+
+def test_a_leaf_of_more_faces_than_the_whole_places_is_refused_at_its_turn(stood_in, monkeypatch):
+    # A face is a primitive in the mesh the kernel writes of a solid.
+    real = scene_mesh._drawn
+    monkeypatch.setattr(scene_mesh, "_drawn", lambda document: real(document, most_uses=0))
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(_plan(3))
+
+    assert refused.value.too_large
+    assert (
+        "the mesh of leaf 1 of 3 ('item-0') cannot be placed in the kit's whole: "
+        "a glTF draws more than 0 primitives"
+    ) in str(refused.value)
+    assert len(stood_in.worker.asked) == 1
+
+
+def test_every_leaf_of_a_kit_is_kept_fresh_for_as_long_as_its_rebuild_runs(stood_in, monkeypatch):
+    # The store retires a solid no one holds once it is unused for its grace,
+    # and a kit's leaves are held by no one: each is recorded as used several
+    # times within the grace, however long one leaf takes, and no longer than
+    # the rebuild runs.
+    monkeypatch.setattr(leafwise, "_FRESH_PER_GRACE", 1200)  # every 0.05 s of a 60 s grace
+    plan = _plan(2)
+    every = [leaf_.key for leaf_ in plan.leaves]
+
+    def slow(result, said):
+        time.sleep(0.5)
+        return worker.ExecResult(ok=False, solids=[{**said, "error": "no"}])
+
+    stood_in.worker.answers[plan.leaves[1].key] = slow
+
+    with pytest.raises(RebuildRefused):
+        stood_in(plan, solid_store_grace_secs=60.0)
+
+    during = stood_in.kept.touched.count(every)
+    assert during >= 4
+    time.sleep(0.2)
+    assert stood_in.kept.touched.count(every) == during
+
+
+def test_a_leaf_the_store_let_go_of_before_the_whole_is_built_again_not_refused(
+    stood_in, monkeypatch
+):
+    plan = _plan(2)
+    kept, asked = stood_in.kept, stood_in.worker.asked
+    first = plan.leaves[0].key
+    real = stood_in.worker.run_items
+
+    def collected_after_the_last_leaf(build, **given):
+        try:
+            return real(build, **given)
+        finally:
+            if len(asked) == 2:
+                del kept.solids[first]
+
+    monkeypatch.setattr(leafwise, "run_items", collected_after_the_last_leaf)
+
+    kit = stood_in(plan)
+
+    assert kit.said["assembly_step"] is True
+    # Both leaves, the first again, then the whole from the two.
+    assert [(a["key"], a["built"]) for a in asked[:3]] == [
+        (first, True),
+        (plan.leaves[1].key, True),
+        (first, True),
+    ]
+    assert kit.said["leaves_built"] == 3
+
+
+@pytest.mark.parametrize(
+    ("parts", "cap", "why"),
+    [
+        (3, 16 * 1024 * 1024, None),
+        (WHOLE_MOST_PARTS + 1, 16 * 1024 * 1024, "It places 65 parts, more than the 64"),
+        (3, 16, "Its solids hold more than the 16 bytes one measurement carries"),
+    ],
+    ids=["small", "too many parts", "too many bytes"],
+)
+def test_the_note_says_why_no_whole_step_is_kept(stood_in, parts, cap, why):
+    stood_in.worker.brep = b"s" * 8
+
+    kit = stood_in(_plan(parts), worker_measure_max_bytes=cap)
+
+    assert kit.said["assembly_step"] is (why is None)
+    if why is None:
+        assert "no STEP of the whole" not in kit.said["note"]
+    else:
+        assert f"{why}" in kit.said["note"]
+        assert "so no STEP of the whole and no measured motion is kept" in kit.said["note"]
+
+
+def test_a_whole_that_did_not_finish_is_said_so_not_said_to_be_too_many_parts(
+    stood_in, monkeypatch
+):
+    plan = _plan(2)
+    real = stood_in.worker.run_items
+
+    def unfinished(build, **given):
+        if given["kinds"] == ("step",):
+            return worker.ExecResult(ok=False, error="killed")
+        return real(build, **given)
+
+    monkeypatch.setattr(leafwise, "run_items", unfinished)
+
+    kit = stood_in(plan)
+
+    assert kit.said["assembly_step"] is False
+    assert "The process putting its whole together did not finish, so no STEP" in kit.said["note"]
+    assert "more than" not in kit.said["note"]
+
+
+# --- the whole put together from the solids' meshes ----------------------------------------
+
+
+def _solid_files(tmp_path, count: int, triangles: int = 1) -> list[Path]:
+    files = []
+    for n in range(count):
+        files.append(tmp_path / f"solid_{n}.glb")
+        files[-1].write_bytes(_mesh(triangles))
+    return files
+
+
+def _placing(solid: int, color=None) -> dict:
+    return {**leafwise._part(solid, leafwise._UNTURNED), "color": color}
+
+
+def test_a_whole_of_solids_is_written_and_read_back(tmp_path):
+    files = _solid_files(tmp_path, 2)
+
+    size = scene_mesh.write_instanced(
+        tmp_path / "whole.glb", files, [_placing(0), _placing(1), _placing(1)], most_bytes=1 << 20
+    )
+
+    data = (tmp_path / "whole.glb").read_bytes()
+    assert len(data) == size
+    assert len(mesh_files.glb_mesh(data, most_triangles=100)[0]) == 9
+
+
+def test_a_whole_whose_solids_mesh_data_is_past_its_size_is_refused_before_any_is_read(
+    tmp_path, monkeypatch
+):
+    files = _solid_files(tmp_path, 3, triangles=400)
+    # Read no further than each file's headers: the document of a whole that
+    # cannot be written is never put together.
+    monkeypatch.setattr(scene_mesh, "_chunks", lambda *a, **k: pytest.fail("a solid was read"))
+
+    with pytest.raises(scene_mesh.InstancedTooLarge) as refused:
+        scene_mesh.write_instanced(
+            tmp_path / "whole.glb", files, [_placing(n) for n in range(3)], most_bytes=10_000
+        )
+
+    assert "bytes or more, past 10000" in str(refused.value)
+    assert not (tmp_path / "whole.glb").exists()
+
+
+def test_a_whole_of_more_coloured_parts_than_its_size_holds_is_refused_before_one_is_made(
+    tmp_path, monkeypatch
+):
+    files = _solid_files(tmp_path, 1)
+    red = [1.0, 0.0, 0.0, 1.0]
+    monkeypatch.setattr(scene_mesh, "column_major", lambda m: pytest.fail("a part was placed"))
+
+    with pytest.raises(scene_mesh.InstancedTooLarge):
+        scene_mesh.write_instanced(
+            tmp_path / "whole.glb", files, [_placing(0, red)] * 2000, most_bytes=100_000
+        )
+
+    assert not (tmp_path / "whole.glb").exists()
+
+
+def test_the_least_a_part_adds_to_a_whole_is_no_more_than_it_does(tmp_path):
+    # The bound refuses before the document is made, so it must never be past
+    # what the document comes to: a whole just within its size is written.
+    files = _solid_files(tmp_path, 1)
+    red = [1.0, 0.0, 0.0, 1.0]
+    parts = [{**_placing(0, red), "name": ""}] * 50
+    size = scene_mesh.write_instanced(tmp_path / "a.glb", files, parts, most_bytes=1 << 20)
+
+    assert scene_mesh.write_instanced(tmp_path / "b.glb", files, parts, most_bytes=size) == size

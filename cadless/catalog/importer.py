@@ -210,12 +210,32 @@ REMOVING_PREFIX = "removing-"
 REPLACED_PREFIX = "replaced-"
 UNRESTORED_PREFIX = "unrestored-"
 # How long a leftover under the staging root must have stood before a start
-# removes it. More than one api process can share the data directory, so a start
-# can find another process's import still being built there. A staged import is
-# held for its rebuild, which `IMPORT_BUDGET_SECS` bounds give or take one step,
-# and moments of writing; this is set well past that, and far sooner than a
-# leftover that can hold a whole rebuild is worth keeping.
+# removes it, where it is not a kit's (`leftover_age`). More than one api
+# process can share the data directory, so a start can find another process's
+# import still being built there. A staged import is held for its rebuild, which
+# `IMPORT_BUDGET_SECS` bounds give or take one step, and moments of writing;
+# this is set well past that, and far sooner than a leftover that can hold a
+# whole rebuild is worth keeping.
 LEFTOVER_AGE_SECS = 4 * IMPORT_BUDGET_SECS
+# What the directory a kit is rebuilt into is named by, under the staging root.
+KIT_PREFIX = STAGED_PREFIX + "kit-"
+
+
+def leftover_age(name: str) -> float:
+    """How long the leftover ``name`` under the staging root must have stood before a
+    start removes it.
+
+    A kit's directory stands for the whole of its rebuild, which the kit's
+    budget bounds, and then for the import any staged package has; so it is
+    that much older before it can be no import still running. Not left to its
+    being written to meanwhile: a directory's time moves only when a file is
+    put in it or taken out, and one leaf can take as long as its clock.
+    """
+    if name.startswith(KIT_PREFIX):
+        return settings.import_kit_budget_secs + LEFTOVER_AGE_SECS
+    return LEFTOVER_AGE_SECS
+
+
 _DIR_NAME_SHAPE = re.compile(r"[^a-z0-9]+")
 
 
@@ -1330,7 +1350,7 @@ def remove_import_leftovers() -> list[Path]:
     Staging sits outside every root anything scans, so nothing else would: an
     import killed partway leaves its rebuild there for good. Only a directory
     named with ``STAGED_PREFIX`` or ``REMOVING_PREFIX``, not a link, and older
-    than :data:`LEFTOVER_AGE_SECS`; and nothing at all under a staging root that
+    than :func:`leftover_age` says of it; and nothing at all under a staging root that
     is itself a link, which would delete wherever it points. A leftover that
     cannot be deleted is logged and the rest are still tried.
 
@@ -1351,7 +1371,7 @@ def remove_import_leftovers() -> list[Path]:
     except OSError:
         logger.exception("could not look for leftover imports under %s", root)
         return []
-    cutoff = time.time() - LEFTOVER_AGE_SECS
+    now = time.time()
     removed: list[Path] = []
     for entry in entries:
         removable = entry.name.startswith((STAGED_PREFIX, REMOVING_PREFIX))
@@ -1359,7 +1379,7 @@ def remove_import_leftovers() -> list[Path]:
             continue
         try:
             found = entry.lstat()
-            if not stat.S_ISDIR(found.st_mode) or found.st_mtime > cutoff:
+            if not stat.S_ISDIR(found.st_mode) or found.st_mtime > now - leftover_age(entry.name):
                 continue
             if not removable:
                 logger.warning(
@@ -2023,6 +2043,10 @@ def kit_plan(package: ClsPackage, root: str):
     (:func:`cadless.catalog.leafwise.plan_of`), or ``None`` where its root is one
     solid, whose script is run as any step's is.
 
+    So too where this engine rebuilds no kit leaf by leaf, its budget for one
+    set to nothing (``settings.import_kit_budget_secs``): the kit's script is
+    then run within an import's budget for its steps.
+
     Refuses as a rebuild does: :class:`CatalogImportNoBuilder` where this engine
     has no build worker or the worker names no toolchain to key the leaves
     with, and :class:`CatalogImportError` where the closure cannot be keyed.
@@ -2030,6 +2054,8 @@ def kit_plan(package: ClsPackage, root: str):
     from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
     from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
 
+    if settings.import_kit_budget_secs <= 0:
+        return None
     items = closure_items(package)
     try:
         require_builder(settings)
@@ -2041,9 +2067,10 @@ def kit_plan(package: ClsPackage, root: str):
 
 def kit_directory() -> Path:
     """A new directory a kit's rebuild writes its files into before the item is
-    staged: in staging's own root, under its prefix, so one a crash leaves is
-    removed as any staged import's is."""
-    return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
+    staged: in staging's own root, under a prefix of a staged import's, so one
+    a crash leaves is removed as any staged import's is, once it is as old as
+    no kit's rebuild can be (:func:`leftover_age`)."""
+    return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=KIT_PREFIX))
 
 
 def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:

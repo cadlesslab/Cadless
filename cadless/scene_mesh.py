@@ -305,9 +305,16 @@ def write_instanced(
     No kernel and no mesh decoded: each solid's binary chunk is copied as it
     is, one file at a time, so the memory held is the largest solid's and the
     document's. Raises :class:`InstancedTooLarge`, with nothing written, where
-    the file would be past ``most_bytes``, and ``ValueError`` where a solid is
-    no binary glTF this reads or a part places none of them.
+    the file would be past ``most_bytes`` -- before the document is put
+    together, where the solids' mesh data and what the parts add at the least
+    already say so -- and ``ValueError`` where a solid is no binary glTF this
+    reads or a part places none of them.
     """
+    # The solids' mesh data is copied whole, so its size is the least the file
+    # can be: read from each file's two headers, before any is read further.
+    least = _GLB_HEADER.size + 2 * _CHUNK.size + sum(_binary_chunk(solid)[1] for solid in solids)
+    if least > most_bytes:
+        raise InstancedTooLarge(f"the whole would be {least} bytes or more, past {most_bytes}")
     document: dict = {
         "asset": {"version": "2.0", "generator": "cadless instanced assembly"},
         "scene": 0,
@@ -324,53 +331,26 @@ def write_instanced(
     chunks: list[tuple[int, int]] = []
     draws: list[list[tuple[np.ndarray, int]]] = []
     offset = 0
-    from_root = np.linalg.inv(pose_matrix([0.0, 0.0, 0.0, *_ROOT_TURN]))
     for solid in solids:
-        with open(solid, "rb") as held:
-            head = held.read(HEAD_BYTES)
-            size = json_length(head)
-            read = head + held.read(size + _CHUNK.size)
-        own, _ = _chunks(read, need_binary=False)
-        at = HEAD_BYTES + size
-        if at + _CHUNK.size > len(read):
-            raise ValueError("a binary glTF holds no binary chunk")
-        length, kind = _CHUNK.unpack_from(read, at)
-        if kind != _BIN or length % 4:
-            raise ValueError("a binary glTF holds no binary chunk a whole can copy")
-        chunks.append((at + _CHUNK.size, length))
-        views, accessors = len(document["bufferViews"]), len(document["accessors"])
-        own_views, own_accessors = len(_list(own, "bufferViews")), len(_list(own, "accessors"))
-        for view in _list(own, "bufferViews"):
-            if not isinstance(view, dict) or view.get("buffer", 0) != 0:
-                raise ValueError("a solid's mesh data is not in its one binary chunk")
-            end = _offset(view.get("byteOffset", 0)) + _offset(view.get("byteLength"))
-            if end > length:
-                raise ValueError("a buffer view runs past its binary chunk")
-            moved = {**view, "buffer": 0, "byteOffset": offset + _offset(view.get("byteOffset", 0))}
-            document["bufferViews"].append(moved)
-        for accessor in _list(own, "accessors"):
-            if not isinstance(accessor, dict) or "sparse" in accessor:
-                raise ValueError("an accessor is not one a whole can copy")
-            moved = dict(accessor)
-            if "bufferView" in moved:
-                moved["bufferView"] = views + _below(moved["bufferView"], own_views)
-            document["accessors"].append(moved)
-        drawn: list[tuple[np.ndarray, int]] = []
-        copied: dict[int, int] = {}
-        for world, mesh in _drawn(own):
-            if id(mesh) not in copied:
-                copied[id(mesh)] = len(document["meshes"])
-                document["meshes"].append(
-                    {
-                        "primitives": [
-                            _moved_primitive(p, accessors, own_accessors)
-                            for p in _list(mesh, "primitives")
-                        ]
-                    }
-                )
-            drawn.append((from_root @ world, copied[id(mesh)]))
+        chunk, drawn = _taken(document, solid, offset)
+        chunks.append(chunk)
         draws.append(drawn)
-        offset += length
+        offset += chunk[1]
+    # What the parts add to the document at the least, before any of it is
+    # made: a part of a colour draws its solid with primitives of its own, so
+    # many coloured parts of a solid of many faces are that many times its
+    # primitives, which held as objects is far more than the file would be.
+    for part in parts:
+        solid = part.get("solid")
+        if type(solid) is not int or not 0 <= solid < len(draws):
+            continue  # refused below, as the part it is
+        least += _NODE_LEAST
+        if part.get("color") is not None:
+            least += _PRIMITIVE_LEAST * sum(
+                len(document["meshes"][mesh]["primitives"]) for _, mesh in draws[solid]
+            )
+        if least > most_bytes:
+            raise InstancedTooLarge(f"the whole would be {least} bytes or more, past {most_bytes}")
     document["buffers"][0]["byteLength"] = offset
 
     def node_of(part: Mapping) -> int:
@@ -464,6 +444,81 @@ def write_instanced(
                     out.write(block)
                     left -= len(block)
     return total
+
+
+#: The fewest bytes a part's node takes in the whole's JSON, its name empty and
+#: each of its matrix's numbers as short as one is written; and a primitive
+#: drawn with a material, naming no attribute.
+_NODE_LEAST = 80
+_PRIMITIVE_LEAST = 38
+
+
+def _binary_chunk(solid: str | os.PathLike) -> tuple[int, int]:
+    """Where the binary chunk of the binary glTF at ``solid`` lies in its file, and its
+    length, read from the file's headers alone."""
+    with open(solid, "rb") as held:
+        size = json_length(held.read(HEAD_BYTES))
+        held.seek(HEAD_BYTES + size)
+        head = held.read(_CHUNK.size)
+    if len(head) < _CHUNK.size:
+        raise ValueError("a binary glTF holds no binary chunk")
+    length, kind = _CHUNK.unpack(head)
+    if kind != _BIN or length % 4:
+        raise ValueError("a binary glTF holds no binary chunk a whole can copy")
+    return HEAD_BYTES + size + _CHUNK.size, length
+
+
+def _taken(
+    document: dict, solid: str | os.PathLike, offset: int
+) -> tuple[tuple[int, int], list[tuple[np.ndarray, int]]]:
+    """Take the solid at ``solid`` into ``document``, its mesh data to lie ``offset``
+    bytes into the whole's: where its binary chunk lies in its own file and
+    that chunk's length, and what it draws, each a mesh of ``document`` and the
+    matrix placing it under a part's node."""
+    at, length = _binary_chunk(solid)
+    with open(solid, "rb") as held:
+        own, _ = _chunks(held.read(at - _CHUNK.size), need_binary=False)
+    views, accessors = len(document["bufferViews"]), len(document["accessors"])
+    own_views, own_accessors = len(_list(own, "bufferViews")), len(_list(own, "accessors"))
+    for view in _list(own, "bufferViews"):
+        if not isinstance(view, dict) or view.get("buffer", 0) != 0:
+            raise ValueError("a solid's mesh data is not in its one binary chunk")
+        end = _offset(view.get("byteOffset", 0)) + _offset(view.get("byteLength"))
+        if end > length:
+            raise ValueError("a buffer view runs past its binary chunk")
+        moved = {**view, "buffer": 0, "byteOffset": offset + _offset(view.get("byteOffset", 0))}
+        document["bufferViews"].append(moved)
+    for accessor in _list(own, "accessors"):
+        if not isinstance(accessor, dict) or "sparse" in accessor:
+            raise ValueError("an accessor is not one a whole can copy")
+        moved = dict(accessor)
+        if "bufferView" in moved:
+            moved["bufferView"] = views + _below(moved["bufferView"], own_views)
+        document["accessors"].append(moved)
+    from_root = np.linalg.inv(pose_matrix([0.0, 0.0, 0.0, *_ROOT_TURN]))
+    drawn: list[tuple[np.ndarray, int]] = []
+    copied: dict[int, int] = {}
+    for world, mesh in _drawn(own):
+        if id(mesh) not in copied:
+            copied[id(mesh)] = len(document["meshes"])
+            document["meshes"].append(
+                {
+                    "primitives": [
+                        _moved_primitive(p, accessors, own_accessors)
+                        for p in _list(mesh, "primitives")
+                    ]
+                }
+            )
+        drawn.append((from_root @ world, copied[id(mesh)]))
+    return (at, length), drawn
+
+
+def check_instanced(solid: str | os.PathLike) -> None:
+    """Raise ``ValueError`` where :func:`write_instanced` could not take the solid at
+    ``solid`` into a whole: no binary glTF it reads, or one drawing more than it
+    places. For a caller that has the solids one at a time, long before the
+    whole is written."""
+    _taken({"bufferViews": [], "accessors": [], "meshes": []}, solid, 0)
 
 
 def _below(value: object, count: int) -> int:
