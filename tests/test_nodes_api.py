@@ -1622,9 +1622,11 @@ def test_the_readings_of_two_accounts_node_edits_take_their_turns_by_account(
         assert added.status_code == 200, added.text
 
     asked = [owner for kind, owner in owners if kind == confined.REQUEST]
-    # For each account: the recipe gated, then the tree's script written, for
-    # the first of which the runtime's names are read, once for the process.
-    assert asked == ["user-a", "user-a", "user-a", "user-b", "user-b"]
+    # For each account: the recipe gated, then the tree's script written, and
+    # before the first script of the process the runtime's names, read once.
+    mine, theirs = asked.count("user-a"), asked.count("user-b")
+    assert asked == ["user-a"] * mine + ["user-b"] * theirs
+    assert mine in (2, 3) and theirs == 2
 
 
 def test_a_tree_placing_one_solid_of_a_recipe_that_builds_several_keeps_its_parents_script():

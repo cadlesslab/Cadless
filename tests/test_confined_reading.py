@@ -556,6 +556,11 @@ def test_a_reading_killed_at_its_deadline_having_had_its_clock_s_processor_time_
     monkeypatch.setattr(confined, "_processor_seconds", lambda child: clock)
     with pytest.raises(FlattenRefused, match=f"took more than {clock:g} seconds"):
         confined.flatten(items, documents[0]["key"], seconds=clock)
+    # An opening's clock is its own, short of all the child may use.
+    assert flatten_module.MOST_OPENING_SECONDS < confined.MOST_READ_CPU_SECONDS
+    monkeypatch.setattr(
+        confined, "_processor_seconds", lambda child: flatten_module.MOST_OPENING_SECONDS
+    )
     with pytest.raises(CatalogImportTooLarge, match="takes longer to read than an import"):
         confined.opened(read_cls(_kit(RECIPE)))
 
