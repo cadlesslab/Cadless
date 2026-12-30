@@ -537,8 +537,11 @@ worker gives one leaf (`CADLESS_WORKER_LEAF_MEMORY_BYTES`); the kit has
 keep 1 GiB of files (`rebuild.MOST_KIT_KEPT_BYTES`) where a package's steps
 keep 128 MiB. A leaf that does not build refuses the import at that leaf,
 naming its number and its item's id; one the kernel killed is reported with the
-memory it had reached, what a leaf may take and what the worker is given. The
-leaves built before it stay stored. The job reads `progress` while it is
+memory it had reached, what a leaf may take and what the worker is given. That
+refusal comes when the leaf's turn comes, not when the import starts: nothing
+knows what a leaf takes before it is built, so a kit too heavy for the worker
+is refused part of the way through, minutes or hours in. The leaves built
+before it stay stored. The job reads `progress` while it is
 pending: `phase`, `leaves`, `leaves_done`, `leaves_built`, `elapsed_secs` and
 the `leaf` being built (`index`, `id`). The leaves are built before the import
 gate is asked for, so a kit of hours keeps no other import or removal waiting;

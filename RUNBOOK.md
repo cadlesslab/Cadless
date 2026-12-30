@@ -171,7 +171,10 @@ are not recalled, and the operator retires those.
   1 GiB of files. The pending job's `progress` says the leaves had, built and
   being built, and the seconds gone. A refusal names the leaf (its number and
   its item's id) and, where the kernel killed it, the memory it had reached
-  beside what a leaf may take and what the worker has; whatever was built stays
+  beside what a leaf may take and what the worker has. It comes when that
+  leaf's turn comes, which for a kit too heavy for the worker is part of the
+  way through the import (27 minutes in, for the smaller kit measured below
+  on 1,024 MiB), not at its start; whatever was built stays
   stored, so after raising the worker's memory, or after a restart or a spent
   budget, send the package again and only the missing leaves are built. A kit
   of more than 64 parts keeps no whole STEP file and no measured motion. A kit
