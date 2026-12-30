@@ -520,7 +520,7 @@ def _written(
             "task": "flatten",
             **asked,
             "seconds": seconds,
-            "runtime": runtime_names(wait, turn),
+            "runtime": runtime_names(wait, turn, owner),
             "turn": turn,
             **_owned(owner),
             **_limits(FLATTEN_CPU_TO_CLOCK * seconds),
@@ -594,7 +594,9 @@ MOST_NAMES_WALL_SECONDS = 180.0
 _ALWAYS_NAMED = frozenset({"__builtins__", "__import__", "print"})
 
 
-def runtime_names(wait: float | None = None, turn: str = JOB) -> dict[str, Any]:
+def runtime_names(
+    wait: float | None = None, turn: str = JOB, owner: object = None
+) -> dict[str, Any]:
     """The script runtime's names (:func:`cadless.catalog.flatten.runtime_names`),
     read once for this process by a child that is handed nothing of a sender's,
     and kept: each reading that writes a script is handed them, and so does
@@ -602,7 +604,9 @@ def runtime_names(wait: float | None = None, turn: str = JOB) -> dict[str, Any]:
     any has answered each read them: one after the other where they are of
     one kind, and beside each other where one is a request's.
 
-    Waits ``wait`` seconds for its turn, :data:`MOST_WAIT_IN_A_JOB` unless given.
+    Waits ``wait`` seconds for its turn, :data:`MOST_WAIT_IN_A_JOB` unless given,
+    as ``owner``'s reading where one is named: it is read for whoever first
+    asks for a script, and stands in the lane as theirs.
     Raises :class:`ReadingBusy` or :class:`CatalogImportUnavailable` as a
     reading does, where the first one could not be made; a reading that failed
     is not tried again for :data:`NAMES_RETRY_SECONDS`.
@@ -617,6 +621,7 @@ def runtime_names(wait: float | None = None, turn: str = JOB) -> dict[str, Any]:
             {
                 "task": "names",
                 "turn": turn,
+                **_owned(owner),
                 "memory": MOST_NAMES_MEMORY_BYTES,
                 "cpu": MOST_NAMES_CPU_SECONDS,
                 "nice": NICENESS,

@@ -677,7 +677,17 @@ What the limits come to for one import, whatever its code:
   (`gated(..., owner=)`, `flatten_closure(..., owner=)`): one account's
   readings are one place in the lane to another's, and an account with a
   reading running or waiting is answered as busy for the next while another
-  account waits. The readings that name no owner are one owner's among
+  account waits. A node edit names its caller's account for both of its
+  readings. One node edit's script may hold that lane for twice the flatten
+  clock of processor time, 300 s, and is killed three times the clock and
+  30 s on, 480 s, while another request waits 10 s for its turn there and is
+  then answered as busy: what bounds how often that happens is that one
+  account's readings are one place in the lane, so a second account's is
+  read next whatever the first has queued, and that an account holds only
+  its share of the places at changing a tree (`node_edits.edit_place`), so
+  it cannot have more scripts being written than that. A long script does
+  make the next caller wait it out or be told to ask again; it does not
+  starve it. The readings that name no owner are one owner's among
   them: served in the order they came, none ahead of an account that has
   been served, and none refused for another's being there.
 
