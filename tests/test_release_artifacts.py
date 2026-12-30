@@ -422,8 +422,28 @@ def test_the_same_report_is_written_as_the_same_bytes(tmp_path):
         ({**REPORT, "digests": {"files": "a" * 64}}, "did not answer"),
         ({**REPORT, "toolchain": None}, "did not answer"),
         (["not", "a", "report"], "did not answer"),
+        ({**REPORT, "toolchain": "built on a good day"}, "did not answer"),
+        ({**REPORT, "run_and_bake_files": {"params.py": "d" * 63}}, "did not answer"),
+        ({**REPORT, "run_and_bake_files": {"a\x1b[2Jb.py": "d" * 64}}, "did not answer"),
+        ({**REPORT, "run_and_bake_files": {}}, "names no run-and-bake file"),
+        ({k: v for k, v in REPORT.items() if k != "run_and_bake_files"}, "did not answer"),
+        ({**REPORT, "more": "than a report holds"}, "did not answer"),
+        ({**REPORT, "engine": "1.2.3\x1b[2J"}, "did not answer"),
     ],
-    ids=["another version", "a short digest", "digests missing", "no toolchain", "no report"],
+    ids=[
+        "another version",
+        "a short digest",
+        "digests missing",
+        "no toolchain",
+        "no report",
+        "a toolchain in no form a key covers",
+        "a file's digest short",
+        "a file named in control characters",
+        "no file named",
+        "the files left out",
+        "a part no reader knows",
+        "a version in control characters",
+    ],
 )
 def test_a_worker_image_that_does_not_report_this_version_s_toolchain_is_refused(
     tmp_path, report, refusal
@@ -461,6 +481,18 @@ def test_a_frontend_release_has_no_toolchain(tmp_path):
         ra.toolchain("frontend-v4.5.6", _images(tmp_path, WORKER), tmp_path, run=_answering(REPORT))
 
 
+def test_a_report_the_release_writes_is_one_the_comparing_command_reads(tmp_path):
+    """What is written is held to what reads it: a release's file is never replaced."""
+    from cadless.toolchain_report import checked, differences
+
+    out = ra.toolchain(
+        "backend-v1.2.3", _images(tmp_path, WORKER), tmp_path, run=_answering(REPORT)
+    )
+
+    published = checked(json.loads(out.read_text(encoding="utf-8")))
+    assert differences(REPORT, published) == []
+
+
 def test_the_worker_image_is_asked_with_no_network_and_its_own_python(monkeypatch):
     ran: list[list[str]] = []
 
@@ -473,6 +505,7 @@ def test_the_worker_image_is_asked_with_no_network_and_its_own_python(monkeypatc
 
     assert ra._in_image(WORKER) == "{}"
     assert ran == [
-        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "python", WORKER]
-        + ["-m", "cadless.catalog", "toolchain"]
+        ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only"]
+        + ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "64"]
+        + ["--entrypoint", "python", WORKER, "-m", "cadless.catalog", "toolchain"]
     ]

@@ -278,14 +278,14 @@ def test_a_matching_tag_names_its_component(tmp_path):
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 
 # What a worker image of 1.2.3 prints of its toolchain.
-_TOOLCHAIN = (
-    '{"engine": "1.2.3", "toolchain": "t", "digests": {"requirements": "'
-    + "b" * 64
-    + '", "files": "'
-    + "a" * 64
-    + '", "fonts": "'
-    + "c" * 64
-    + '"}}'
+_TOOLCHAIN = json.dumps(
+    {
+        "engine": "1.2.3",
+        "toolchain": "build123d=build123d==0.11.1;ocp=cadquery-ocp==7.9.3;python=3.12;"
+        "platform=linux-x86_64;runtime=" + "a" * 64 + ";helpers=-;fonts=" + "c" * 64,
+        "digests": {"requirements": "b" * 64, "files": "a" * 64, "fonts": "c" * 64},
+        "run_and_bake_files": {"params.py": "d" * 64},
+    }
 )
 
 
@@ -415,15 +415,19 @@ def test_the_worker_image_s_toolchain_is_recorded_from_the_image_its_digest_name
     result = _push_images(tmp_path)
     assert result.returncode == 0, result.stderr
     runs = [c for c in log.read_text(encoding="utf-8").splitlines() if c.startswith("run ")]
+    worker = "ghcr.io/o/cadless-worker:1.2.3@sha256:feed"
     assert runs == [
-        "run --rm --network none --entrypoint python ghcr.io/o/cadless-worker:1.2.3@sha256:feed "
-        "-m cadless.catalog toolchain"
+        "run --rm --pull never --network none --read-only --cap-drop ALL "
+        "--security-opt no-new-privileges --pids-limit 64 "
+        f"--entrypoint python {worker} -m cadless.catalog toolchain"
     ]
     written = json.loads((tmp_path / "cadless-1.2.3-toolchain.json").read_text(encoding="utf-8"))
     assert written == json.loads(_TOOLCHAIN)
-    # While still signed in: an image kept from an earlier run is not here to run.
+    # Fetched while still signed in, since an image kept from an earlier run is
+    # not here to run; and run only once signed out, so what runs has no way to
+    # the credential that pushed it.
     lines = log.read_text(encoding="utf-8").splitlines()
-    assert lines.index(runs[0]) < lines.index("logout ghcr.io")
+    assert lines.index(f"pull {worker}") < lines.index("logout ghcr.io") < lines.index(runs[0])
 
 
 def test_a_worker_image_that_cannot_say_its_toolchain_stops_the_run(tmp_path):

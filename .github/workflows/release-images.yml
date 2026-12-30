@@ -110,11 +110,14 @@ jobs:
             digest="$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest}}' | jq -r .digest)"
             echo "$repo:$version@$digest" >> "$digests"
           done
+          # The worker image is fetched while signed in, since one kept from an
+          # earlier run is not on this machine, and run only once signed out.
+          docker pull "$(grep -E '/cadless-worker:' "$digests")"
+          docker logout ghcr.io
           # What the worker image keys every leaf by, read from inside it, for a
           # host to compare its own against: a host installed without the
           # release's constraints computes other keys.
           python tools/release_artifacts.py toolchain "$TAG" "$digests" .
-          docker logout ghcr.io
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
