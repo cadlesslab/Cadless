@@ -108,10 +108,31 @@ _STOPPING = "This machine is stopping, so nothing was changed."
 #: rows written. A margin, in seconds, over clocks that are each exact.
 _OTHER_WORK_SECS = 120.0
 
-#: The signal that the machine is stopping, for the change being made in this
-#: task: set by what runs a change that a stopping app waits for, so that the
-#: change writes nothing it has not begun to write.
-stopping: ContextVar[asyncio.Event | None] = ContextVar("stopping", default=None)
+#: What a caller's every place being taken is refused with, where one caller
+#: may hold fewer than there are: the change waited on is the caller's own.
+_OWN_BUSY = (
+    "As many changes of yours are being made as one caller may make at once here. "
+    "Nothing was changed."
+)
+
+
+@dataclass
+class Making:
+    """A change being made, as whoever runs it and the change itself both see it.
+
+    ``closing`` is the signal that the machine is stopping, so that the change
+    writes nothing it has not begun to write. ``writing`` is set by the change
+    at the moment it begins to write its version -- its row, then its files,
+    then its being current: until then stopping it leaves nothing behind, and
+    from then it is a few writes from done and is left to finish.
+    """
+
+    closing: asyncio.Event | None = None
+    writing: bool = False
+
+
+#: The change being made in this task, where whoever runs it wants to know.
+making: ContextVar[Making | None] = ContextVar("making", default=None)
 
 
 def most_places_of_one_caller() -> int:
@@ -246,6 +267,8 @@ async def edit_place(owner: str, *, closing: asyncio.Event | None = None) -> Asy
         if not me.granted:
             if closing is not None and closing.is_set():
                 raise NodeBusy(_STOPPING)
+            if own_places_taken(owner):
+                raise NodeBusy(_OWN_BUSY)
             raise NodeBusy("This machine is already making as many changes as it will at once.")
     try:
         yield
@@ -253,11 +276,29 @@ async def edit_place(owner: str, *, closing: asyncio.Event | None = None) -> Asy
         _given_back(owner)
 
 
+def own_places_taken(owner: str) -> bool:
+    """Whether ``owner`` is kept waiting by its own changes rather than by the
+    machine's: it holds every place one caller may, and that is fewer than
+    there are."""
+    most = most_places_of_one_caller()
+    return most < MOST_EDITS_AT_ONCE and _held_by.get(owner, 0) >= most
+
+
 def _unless_stopping() -> None:
     """Refuse the change being made in this task once its machine is stopping."""
-    signal = stopping.get()
-    if signal is not None and signal.is_set():
+    change = making.get()
+    if change is not None and change.closing is not None and change.closing.is_set():
         raise NodeBusy(_STOPPING)
+
+
+def _begin_writing() -> None:
+    """Refuse the change once its machine is stopping, and otherwise mark it as
+    writing: in one step, with no await between, so whoever runs it sees either
+    a change that wrote nothing or one to be left to finish."""
+    _unless_stopping()
+    change = making.get()
+    if change is not None:
+        change.writing = True
 
 
 class BuildFailed(Exception):
@@ -473,7 +514,7 @@ async def write_tree(
         measured = StepGeometry(volume=res.volume, bbox=res.bbox).in_millimetres(filed_scale)
         # The last point at which nothing is written: from here the version's
         # row, its files and its being current are written one after another.
-        _unless_stopping()
+        _begin_writing()
         try:
             written = await store.add_version(
                 project_id,

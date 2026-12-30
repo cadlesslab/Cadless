@@ -163,6 +163,10 @@ class Jobs:
             view.update(job.refusal or {})
         return view
 
+    def running(self, owner: str) -> int:
+        """How many of ``owner``'s jobs are still running."""
+        return sum(job.owner == owner and job.state == "pending" for job in self._jobs.values())
+
     def forget(self, owner: str, job_id: str) -> None:
         """Drop ``owner``'s settled job ``job_id``, whose answer was given some
         other way: nothing is held for it. One still running is left to run."""

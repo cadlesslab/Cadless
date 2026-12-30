@@ -207,7 +207,10 @@ From backend 3.7.2:
   read from `GET /versions/jobs/{id}` until `done` (its `result` is that body)
   or `refused` (its `status` and `detail` are the answer the route would have
   given). **An API client that ignores `202` will think the edit is done when
-  it is not.** The routes are in
+  it is not**: it reads `{"id", "state": "pending"}` as a success with no
+  `version` in it, the change goes on and its version becomes current, and a
+  retry makes the change again: a second version, and for an added member a
+  second member. The routes are in
   [docs/extending/README.md](docs/extending/README.md#changing-a-versions-tree-by-route).
 - Upgrade the frontend with or before the API: frontend 2.4.2 reads the job,
   and an older one loads the versions again at the `202` and shows nothing new
@@ -219,11 +222,15 @@ From backend 3.7.2:
   third change is answered `503` with a `Retry-After`. On a build that tells
   its callers apart, one caller holds one of the two places at most: its
   second change at once waits 5 s and is then answered `503`, where it used to
-  run beside the first. A build with one principal for everybody is as it was.
-  The machine runs sixteen changes as jobs at most; a settled job is kept 30
+  run beside the first, and its third is answered `503` without a wait. A
+  build with one principal for everybody keeps both places and makes a burst
+  of changes as it did, two at a time with the rest waiting up to 5 s each for a
+  place, up to sixteen running or waiting; a seventeenth at once is answered
+  `503` without a wait, where it too waited 5 s. A settled job is kept 30
   minutes, sixty-four at most, and none across a restart.
-- A change that runs for longer than its clocks add up to, 645 s as shipped, is
-  stopped and its job `refused` with `504`.
+- A change that has not begun to write its version after its clocks add up,
+  645 s as shipped, is stopped and its job `refused` with `504`: nothing was
+  written. One that has begun to write is left to finish.
 - **Stopping the API.** It waits 4 s for the changes still running, after the
   1 s its requests and the 4 s its chat turns are given, and then cancels
   them. A change that had written nothing when the stop began writes nothing.
