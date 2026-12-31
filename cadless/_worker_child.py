@@ -356,8 +356,24 @@ def _parts_to_export(result, tree, scale: float) -> list:
     one in the same order.
     """
     if len(tree.parts) < 2:
-        return [result if scale == 1.0 else result.scale(scale, about=(0, 0, 0))]
+        return [result if scale == 1.0 else _scaled(result, scale)]
     return [part.solid for part in tree.parts]
+
+
+def _scaled(shape, scale: float):
+    """``shape`` scaled about the world origin, and every shape it holds with it.
+
+    A scaled copy has its own geometry scaled and keeps the shapes under it as
+    they were copied, unscaled; a writer that walks those -- the STEP writer,
+    for a shape that names its parts -- then writes them at no scale beside
+    meshes written at it. So each is scaled the same way and takes its place
+    in the copy.
+    """
+    scaled = shape.scale(scale, about=(0, 0, 0))
+    held = getattr(shape, "children", ())
+    if held:
+        scaled.children = [_scaled(child, scale) for child in held]
+    return scaled
 
 
 def _clear_previous(export_dir: str, kind: str) -> None:

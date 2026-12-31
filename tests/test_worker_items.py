@@ -1333,3 +1333,64 @@ def test_a_leaf_s_holder_says_the_most_memory_the_leaf_held(monkeypatch):
     # A loaded kernel's worth at the least, and no more than this host holds.
     [peak] = seen
     assert 100 * _MIB < peak < 64 * _GIB
+
+
+def _read_back(path: Path):
+    """The box and the volume of what a STEP file holds, read by the kernel."""
+    from build123d import import_step  # noqa: PLC0415 - the kernel, only for these
+
+    shape = import_step(str(path))
+    box = shape.bounding_box()
+    return (tuple(box.min), tuple(box.max)), shape.volume
+
+
+@measures
+def test_one_stored_solid_put_together_at_a_scale_is_written_at_that_scale_in_every_kind(
+    tmp_path,
+):
+    # Two parts placing a solid were always written at the scale; one part was
+    # in its meshes and its measurements, and not in its STEP, whose writer
+    # walks the shapes a scaled copy still holds unscaled.
+    from build123d import Pos  # noqa: PLC0415 - the kernel, only for this
+
+    cfg = Settings(worker_url="", exec_timeout_secs=120)
+    sent = base64.b64encode(encode(bake((Pos(1, 2, 3) * Box(3, 2, 2)).solid(), 1.0))).decode(
+        "ascii"
+    )
+    aside = [1.0, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+    def put_together(name: str, places: list, scale: float) -> Path:
+        out = tmp_path / name
+        out.mkdir()
+        parts = [
+            {"name": f"p{n}", "path": [], "group_ids": [], "color": None, "solid": 0}
+            | {"location": at}
+            for n, at in enumerate(places)
+        ]
+        ran = worker.measure_locally(
+            {"name": "", "solids": [sent], "parts": parts},
+            export_dir=str(out),
+            scale=scale,
+            export_scale=scale,
+            check=None,
+            kinds=("step", "stl"),
+            config=cfg,
+        )
+        assert ran.ok, ran.error
+        return out
+
+    one = put_together("one", [_HERE], 1000.0)
+    two = put_together("two", [_HERE, aside], 1000.0)
+    plain = put_together("plain", [_HERE], 1.0)
+
+    (low, high), volume = _read_back(one / "model.step")
+    assert low == pytest.approx((-500.0, 1000.0, 2000.0), abs=1e-3)
+    assert high == pytest.approx((2500.0, 3000.0, 4000.0), abs=1e-3)
+    assert volume == pytest.approx(12.0e9, rel=1e-9)
+    (their_low, their_high), theirs = _read_back(two / "model_p0.step")
+    assert (low, high) == (pytest.approx(their_low, abs=1e-3), pytest.approx(their_high, abs=1e-3))
+    assert volume == pytest.approx(theirs, rel=1e-9)
+    # Named as it is at no scale: the one part of a product, under its name.
+    assert b"PRODUCT('p0'" in (plain / "model.step").read_bytes()
+    assert b"PRODUCT('p0'" in (one / "model.step").read_bytes()
+    assert (one / "model.stl").stat().st_size == (plain / "model.stl").stat().st_size
