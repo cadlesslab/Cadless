@@ -49,6 +49,7 @@ import base64
 import contextlib
 import logging
 import math
+import os
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -85,7 +86,14 @@ from cadless.solid_store import (
 )
 from cadless.store import Store
 from cadless.toolchain_report import shown
-from cadless.worker import ExecResult, ToolchainUnnamed, named_toolchain, run_items, run_leaves
+from cadless.worker import (
+    ExecResult,
+    ToolchainUnnamed,
+    measure_each,
+    named_toolchain,
+    run_items,
+    run_leaves,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,14 +147,16 @@ class KitPlan:
     them, which is the order a script run numbers its solids in; ``ids`` name,
     place for place, the item each is built from; ``parts`` are the script's
     parts, each saying the leaf it places by that number and where, in the
-    kit's own units, which are millimetres. ``toolchains`` are the toolchains
-    the leaves were keyed with, by the helpers each calls.
+    kit's own units. ``toolchains`` are the toolchains the leaves were keyed
+    with, by the helpers each calls. ``scale`` is the millimetres one of the
+    kit's units is: the files kept of the kit are written at it.
     """
 
     leaves: tuple[ResolvedLeaf, ...]
     ids: tuple[str, ...]
     parts: tuple[dict, ...]
     toolchains: dict[frozenset[str], str]
+    scale: float = 1.0
 
 
 @dataclass
@@ -228,18 +238,15 @@ def plan_of(
     deadline: float | None = None,
 ) -> KitPlan | None:
     """The kit ``root`` heads in ``items`` as its leaves and parts, each leaf keyed
-    as the solid store keys it; ``None`` where the root is one solid, the kit
-    places one part, or the kit is authored in other units than millimetres
-    (``scale`` is not 1).
+    as the solid store keys it; ``None`` where the root is one solid or the kit
+    places one part. ``scale`` is the millimetres one of the kit's units is.
 
     A root that is one solid opens as its own recipe, which one process builds
-    as it always has: its script is run. So is a kit in other units: a leaf's
-    files are written by the worker's measurement of one stored solid, which
-    writes one part's files unscaled whatever scale it is asked for, and the
-    code that does is under the leaf keys. So is a kit of one part: a run of
+    as it always has: its script is run. So is a kit of one part: a run of
     its script keeps one part as a part's own files with no whole beside them,
     and a rebuild here would keep it as a solid, a placement and a whole, so
-    its readers would find other files of it. Every other root is a kit, and its
+    its readers would find other files of it. Every other root is a kit, in
+    whatever units it is authored, and its
     plan is what :func:`cadless.catalog.flatten.flatten` wrote its script from,
     read the same way, so the plan's leaves and parts are the script's.
 
@@ -248,7 +255,7 @@ def plan_of(
     :class:`~cadless.catalog.rebuild.RebuildRefused` for a closure that cannot
     be keyed, which the package's opening would have refused first.
     """
-    if isinstance(items[root].body, SolidBody) or scale != 1.0:
+    if isinstance(items[root].body, SolidBody):
         return None
     toolchains: dict[frozenset[str], str] = {}
 
@@ -264,7 +271,7 @@ def plan_of(
     if len(resolved.parts) == 1:
         return None
     ids = tuple(items[leaf.label.partition("+")[0]].id for leaf in resolved.leaves)
-    return KitPlan(resolved.leaves, ids, resolved.parts, toolchains)
+    return KitPlan(resolved.leaves, ids, resolved.parts, toolchains, scale)
 
 
 async def rebuild_kit(
@@ -370,7 +377,8 @@ async def _rebuilt(
     boxes = [placed.box for placed in had]
     progress.index = progress.id = None
     progress.phase = "putting together"
-    placed = [list(part["location"]) for part in plan.parts]
+    # Where each part stands in the files kept, which are in millimetres.
+    placed = [_in_millimetres(part["location"], plan.scale) for part in plan.parts]
     parts = [
         {"index": at, "name": part["name"], "solid": part["solid"], "location": location}
         for at, (part, location) in enumerate(zip(plan.parts, placed, strict=True))
@@ -380,7 +388,7 @@ async def _rebuilt(
         volume, bbox = whole
     else:
         volume = math.fsum(volumes[part["solid"]] for part in plan.parts)
-        bbox = await rebuild.box(parts, boxes)
+        bbox = tuple(side / plan.scale for side in await rebuild.box(parts, boxes))
     drawn = [
         {**part, "path": kit["path"], "group_ids": kit["group_ids"], "color": kit["color"]}
         for part, kit in zip(parts, plan.parts, strict=True)
@@ -439,6 +447,15 @@ def _script_toolchain(plan: KitPlan, settings: Settings) -> str | None:
         return named_toolchain(helpers, settings)
     except ToolchainUnnamed:
         return None
+
+
+def _in_millimetres(location, scale: float) -> list[float]:
+    """``location``, a placement in a kit's units, as it stands in millimetres: turned
+    as it was, and moved ``scale`` times as far."""
+    moved = list(location)
+    for at in (3, 7, 11):
+        moved[at] = moved[at] * scale
+    return moved
 
 
 def _turn_of(location: list[float]) -> tuple[float, ...]:
@@ -536,6 +553,8 @@ class _Rebuild:
         cannot place.
         """
         had: list[Placed | None] = [None] * len(self.plan.leaves)
+        if self.plan.scale != 1.0:
+            return await self._leaves_at_scale(had)
         waiting: list[int] = []
         for number in range(len(had)):
             self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
@@ -549,6 +568,108 @@ class _Rebuild:
                 waiting.append(number)
             else:
                 self.progress.done += 1
+
+        async def stored(number: int) -> None:
+            had[number] = await self._surely_taken(number)
+            self.progress.done += 1
+
+        await self._rounds(waiting, stored)
+        return had
+
+    async def _leaves_at_scale(self, had: list[Placed | None]) -> list[Placed]:
+        """:meth:`leaves` for a kit in other units than millimetres.
+
+        The store keeps a solid and its files in the solid's own units, since
+        no key names a scale; so a kit's files, which are in millimetres, are
+        written of each stored solid at the kit's scale by the worker, several
+        solids a request, side by side, each in a process of its own that runs
+        no code. Every leaf the store lacks is built and stored first.
+        """
+        waiting: list[int] = []
+        for number in range(len(had)):
+            self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
+            self._wall(self._named(number))
+            if await self._held(number) is None:
+                waiting.append(number)
+            else:
+                await self._used(number)
+
+        async def stored(number: int) -> None:
+            return None
+
+        await self._rounds(waiting, stored)
+        cap = self.settings.worker_measure_max_bytes
+        batch: list[tuple[int, bytes]] = []
+        for number in range(len(had)):
+            solid = await self._kept(number)
+            if batch and (
+                len(batch) == ROUND_MOST or sum(len(data) for _, data in batch) + len(solid) > cap
+            ):
+                await self._written_at_scale(batch, had)
+                batch = []
+            batch.append((number, solid))
+        if batch:
+            await self._written_at_scale(batch, had)
+        return had
+
+    async def _written_at_scale(
+        self, batch: list[tuple[int, bytes]], had: list[Placed | None]
+    ) -> None:
+        """Have the worker write the files of the stored solids in ``batch`` at the kit's
+        scale, in one request, and keep them as the kit's; what places each goes
+        into ``had``."""
+        first = self._named(batch[0][0])
+        wall = self._wall(f"the files of {first} were written")
+        self.progress.index, self.progress.id = batch[0][0] + 1, self.plan.ids[batch[0][0]]
+        outs = [self.directory / f"leaf-{number}" for number, _ in batch]
+        held: list[int] = []
+        try:
+            for out in outs:
+                await asyncio.to_thread(out.mkdir)
+                held.append(os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            results = await asyncio.to_thread(
+                measure_each,
+                [solid for _, solid in batch],
+                _part(0, _UNTURNED),
+                into=held,
+                scale=self.plan.scale,
+                config=self.settings,
+                wall=wall,
+                kit=True,
+            )
+            for (number, _), out, result in zip(batch, outs, results, strict=True):
+                named = self._named(number)
+                if result.unavailable:
+                    logger.warning("the files of %s were not written: %s", named, result.error)
+                    raise RebuildUnavailable(
+                        f"the files of {named} could not be written now: the build worker was "
+                        "busy with other builds"
+                        if result.busy
+                        else f"the files of {named} could not be written: the build worker "
+                        "gave no result for them",
+                        transient=result.busy,
+                    )
+                if not result.ok:
+                    if result.timed_out:
+                        raise self._late(named, wall)
+                    raise RebuildRefused(
+                        f"the files of {named} could not be written: {_said(result.error)}"
+                    )
+                box = _box_of(result)
+                if result.volume is None or box is None:
+                    raise RebuildRefused(f"the worker measured nothing of {named}")
+                await self._keep(number, out)
+                had[number] = Placed(result.volume, box)
+                self.progress.done += 1
+        finally:
+            for descriptor in held:
+                os.close(descriptor)
+            for out in outs:
+                await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+
+    async def _rounds(self, waiting: list[int], stored) -> None:
+        """Build and store the leaves ``waiting``, a round of them a request, and await
+        ``stored`` with each one's number once the store holds it."""
         alone: list[int] = []
         while waiting or alone:
             if alone:
@@ -564,45 +685,51 @@ class _Rebuild:
                 )
             for number in sent:
                 if number not in again:
-                    had[number] = await self._surely_taken(number)
-                    self.progress.done += 1
+                    await stored(number)
                 elif again[number] != "later":
                     alone.append(number)
             waiting[:0] = later
-        return had
 
     async def _taken(self, number: int) -> Placed | None:
         """Copy the files the store keeps of leaf ``number`` into the kit's directory, as
         the files of its solid; ``None`` where the store keeps none."""
-        leaf, named = self.plan.leaves[number], self._named(number)
+        leaf = self.plan.leaves[number]
         out = self.directory / f"leaf-{number}"
         await asyncio.to_thread(out.mkdir)
         try:
             placed = await asyncio.to_thread(self.solids.placed, leaf.key, out)
             if placed is None:
                 return None
-            for kind, written in (("solid_glb", LEVELS[0]), ("solid_step", STEP)):
-                source = out / written
-                self.kept += source.stat().st_size
-                source.rename(self.directory / solid_file(kind, number))
-            if self.kept > MOST_KIT_KEPT_BYTES:
-                raise RebuildRefused(
-                    f"by {named} this kit's solids came to {self.kept} bytes of files, and an "
-                    f"import keeps at most {MOST_KIT_KEPT_BYTES} bytes of a kit",
-                    too_large=True,
-                )
-            try:
-                await asyncio.to_thread(
-                    scene_mesh.check_instanced, self.directory / solid_file("solid_glb", number)
-                )
-            except (OSError, ValueError) as undrawn:
-                raise RebuildRefused(
-                    f"the mesh of {named} cannot be placed in the kit's whole: {undrawn}",
-                    too_large=isinstance(undrawn, scene_mesh.UsesPast),
-                ) from None
+            await self._keep(number, out)
             return placed
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+
+    async def _keep(self, number: int, out: Path) -> None:
+        """Keep the mesh and the STEP in ``out`` as the files of solid ``number`` of the
+        kit, or refuse what the kit could never keep of them."""
+        named = self._named(number)
+        for kind, written in (("solid_glb", LEVELS[0]), ("solid_step", STEP)):
+            source = out / written
+            if not source.is_file() or source.is_symlink():
+                raise RebuildRefused(f"the worker wrote no {written} of {named}")
+            self.kept += source.stat().st_size
+            source.rename(self.directory / solid_file(kind, number))
+        if self.kept > MOST_KIT_KEPT_BYTES:
+            raise RebuildRefused(
+                f"by {named} this kit's solids came to {self.kept} bytes of files, and an "
+                f"import keeps at most {MOST_KIT_KEPT_BYTES} bytes of a kit",
+                too_large=True,
+            )
+        try:
+            await asyncio.to_thread(
+                scene_mesh.check_instanced, self.directory / solid_file("solid_glb", number)
+            )
+        except (OSError, ValueError) as undrawn:
+            raise RebuildRefused(
+                f"the mesh of {named} cannot be placed in the kit's whole: {undrawn}",
+                too_large=isinstance(undrawn, scene_mesh.UsesPast),
+            ) from None
 
     async def _surely_taken(self, number: int) -> Placed:
         placed = await self._taken(number)
@@ -789,6 +916,7 @@ class _Rebuild:
                     for leaf, data in zip(plan.leaves, sent, strict=True)
                 ],
                 "parts": list(plan.parts),
+                "export_scale": plan.scale,
             }
             del sent
             result = await self._asked(build, out, ("step",), wall, "the kit's whole")
@@ -859,6 +987,7 @@ class _Rebuild:
                     }
                 ],
                 "parts": [_part(0, turn)],
+                "export_scale": self.plan.scale,
             }
             # A request names a kind at least: the one file written is not kept.
             result = await self._asked(build, out, ("glb",), wall, named)
