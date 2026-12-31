@@ -555,7 +555,7 @@ def whole(req: WholeRequest, request: Request) -> dict:
 
     Behind every guard a build is, as a measurement is: no build is running
     while the solids of a kit are in this worker's hands, and the child is held
-    to a measurement's memory, the request's clock and the caps on a build's
+    to the memory a whole is given, the request's clock and the caps on a build's
     files.
     """
     return _guarded(

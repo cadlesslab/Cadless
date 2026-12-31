@@ -1011,7 +1011,7 @@ class _Rebuild:
 
         One request to the worker, of each distinct solid once and every part's
         placement: the process there runs no code, holds a solid once however
-        many parts place it, and is held to a measurement's memory and to the
+        many parts place it, and is held to the memory a whole is given and to the
         cap on one file, on the clock a leaf has or what is left of the kit's
         budget. So it is asked only of a kit within the parts and the solid
         bytes the operator set for a whole, and a kit past either is not sent.

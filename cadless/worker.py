@@ -1032,7 +1032,68 @@ def write_whole(
     return _delegate(WHOLE_ROUTE, body, export_dir, cfg, wall, kit=True)
 
 
-def write_whole_locally(kit: dict, *, export_dir: str | None, config: Settings) -> ExecResult:
+def _whole_room(
+    config: Settings, sent: int, root: str, own: str, meminfo: str
+) -> tuple[int, int] | None:
+    """The memory this worker has room for and what a whole's process may take of
+    it, where the first is less; ``None`` where there is room, or none can be
+    told.
+
+    A worker runs one job at a time, so the process that writes a whole has no
+    leaf or measurement beside it: nothing is shared out, and what is asked is
+    only whether the worker's own cap holds one such process. That is the
+    kernel it loads, ``worker_whole_memory_bytes`` past it, the ``sent`` bytes
+    of solids in its temporary files and the largest file a build may write,
+    a worker's files being as a rule held in memory, and its holder. The room
+    is read as a leaf's is (:func:`_memory_room`), with what this worker's
+    own cgroup holds as files it has read counted as room: an import has just
+    read and written hundreds of them, and that memory is given up when asked
+    for. Where no cgroup has a cap the host's available memory is the room;
+    where neither reads, nothing is refused, as nothing is for a measurement.
+    """
+    where = _own_cgroup(root, own)
+    room = _memory_room(where, root)
+    if room == "max":
+        room = _available(meminfo)
+    elif isinstance(room, int):
+        room += _file_cache(where)
+    if not isinstance(room, int):
+        return None
+    processors = _processors(os.path.join(where, "cpu.max"))
+    needed = (
+        _KERNEL_BYTES
+        + _KERNEL_BYTES_PER_PROCESSOR * processors
+        + config.worker_whole_memory_bytes
+        + config.worker_file_max_bytes
+        + _HOLDER_BYTES
+        + sent
+    )
+    return None if room >= needed else (room, needed)
+
+
+def _file_cache(where: str) -> int:
+    """The bytes the cgroup ``where`` holds as files read or written, which it gives up
+    under pressure; none where its statistics do not read."""
+    try:
+        with open(os.path.join(where, "memory.stat"), encoding="ascii") as fh:
+            return sum(
+                int(line.split()[1])
+                for line in fh
+                if line.startswith(("inactive_file ", "active_file "))
+            )
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        return 0
+
+
+def write_whole_locally(
+    kit: dict,
+    *,
+    export_dir: str | None,
+    config: Settings,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+    meminfo: str = "/proc/meminfo",
+) -> ExecResult:
     """Write the whole STEP of the kit a request sent, in a child of this process that
     runs no code (:mod:`cadless._whole_child`).
 
@@ -1040,9 +1101,12 @@ def write_whole_locally(kit: dict, *, export_dir: str | None, config: Settings) 
     "scale"}`` with each solid's bytes in base64. Each solid is written to a
     file of its own in a directory only this job has, so the child reads one at
     a time and never holds the request. The child is held as a measurement's
-    is: to ``worker_measure_memory_bytes`` past its loaded kernel, to the clock
-    ``config`` gives the job, and to the caps on one file and on a run's files
-    while it writes. What it wrote is removed where it did not finish.
+    is, to a memory of its own: to ``worker_whole_memory_bytes`` past its
+    loaded kernel, to the clock ``config`` gives the job, and to the caps on
+    one file and on a run's files while it writes. It is started only where
+    this worker's memory has room for it (:func:`_whole_room`), read from the
+    cgroup under ``root`` that ``own`` names; refused there, nothing is
+    started. What it wrote is removed where it did not finish.
 
     Raises ``RuntimeError`` where ``config`` names a worker: like a
     measurement, a whole is only ever written on one.
@@ -1052,6 +1116,7 @@ def write_whole_locally(kit: dict, *, export_dir: str | None, config: Settings) 
     if not export_dir:
         return ExecResult(ok=False, error="a whole is written into a directory, and none was named")
     with tempfile.TemporaryDirectory() as tmp:
+        sent = 0
         for place, data in enumerate(kit["solids"]):
             try:
                 solid = base64.b64decode(data, validate=True)
@@ -1059,7 +1124,17 @@ def write_whole_locally(kit: dict, *, export_dir: str | None, config: Settings) 
                 return ExecResult(ok=False, error=f"solid {place} is not a solid's bytes in base64")
             with open(os.path.join(tmp, _whole_child.solid_name(place)), "wb") as fh:
                 fh.write(solid)
+            sent += len(solid)
             del solid
+        short = _whole_room(config, sent, root, own, meminfo) if _HOLDS else None
+        if short is not None:
+            return ExecResult(
+                ok=False,
+                error=(
+                    f"the worker has room for {short[0]} bytes and the whole's process may "
+                    f"take {short[1]} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+                ),
+            )
         kit_file = os.path.join(tmp, _whole_child.KIT)
         with open(kit_file, "w", encoding="utf-8") as fh:
             json.dump({**kit, "solids": len(kit["solids"])}, fh)
@@ -1068,7 +1143,7 @@ def write_whole_locally(kit: dict, *, export_dir: str | None, config: Settings) 
         except OSError as unread:
             return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
         ran = _run_child(
-            [kit_file, export_dir, str(config.worker_measure_memory_bytes)],
+            [kit_file, export_dir, str(config.worker_whole_memory_bytes)],
             wall=config.exec_timeout_secs,
             check=None,
             kinds=None,

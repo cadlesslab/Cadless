@@ -225,11 +225,13 @@ are not recalled, and the operator retires those.
   says so; its whole STEP file is written from its stored solids by a worker
   process that runs no code, for a kit of at most
   `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` parts (2,000) whose solids come to at
-  most `CADLESS_WORKER_WHOLE_MAX_BYTES` (64 MiB; set on the API and the worker
-  alike). That process has `CADLESS_WORKER_MEASURE_MEMORY_BYTES` of memory and
-  writes no file past `CADLESS_WORKER_FILE_MAX_BYTES`: a kit whose whole needs
-  more is imported without the file, and the note says which limit it met;
-  raise the limit and send the package again, and only the whole is redone. A kit
+  most `CADLESS_WORKER_WHOLE_MAX_BYTES` (16 MiB; set on the API and the worker
+  alike). That process has `CADLESS_WORKER_WHOLE_MEMORY_BYTES` of memory
+  (512 MiB) and writes no file past `CADLESS_WORKER_FILE_MAX_BYTES`: a kit
+  whose whole needs more is imported without the file, and the note says
+  which limit it met; raise the limit and send the package again, and only
+  the whole is redone. To host a kit of about 550 parts, see "A kit of many
+  parts keeps its whole STEP" under [Upgrading](#upgrading). A kit
   that places one part is still rebuilt whole, as its script, within the 900 s
   above. A kit authored in other units than millimetres is rebuilt leaf by
   leaf as any other; the store keeps its solids in their own units, so its
@@ -310,25 +312,36 @@ From the release that writes a kit's whole STEP from its stored solids:
   leaves are stored, so only the whole is made.
 - The worker answers one more route for it, `POST /whole`; the API and the
   worker must be of one release, as before.
-- Two settings bound it, both new: `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` on the
-  API (2,000; `0` writes no such file) and `CADLESS_WORKER_WHOLE_MAX_BYTES` on
-  the API and the worker alike (64 MiB of solids a request). The process that
-  writes the file has `CADLESS_WORKER_MEASURE_MEMORY_BYTES` and
-  `CADLESS_WORKER_FILE_MAX_BYTES`, as a measurement has; a kit whose whole
-  needs more of either is imported without the file.
+- Three settings bound it, all new: `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` on
+  the API (2,000; `0` writes no such file), `CADLESS_WORKER_WHOLE_MAX_BYTES`
+  on the API and the worker alike (16 MiB of solids a request, as a
+  measurement carries), and `CADLESS_WORKER_WHOLE_MEMORY_BYTES` on the worker
+  (512 MiB, as a measurement has): the memory the process that writes the
+  file may take, a setting of its own so that hosting a large kit gives no
+  measurement a larger budget. That process also writes no file past
+  `CADLESS_WORKER_FILE_MAX_BYTES`. A kit past any of them is imported
+  without the file, its note naming the one it met.
+- The worker runs one job at a time, so nothing runs beside that process. It
+  is started only where the worker's memory cap has room for its kernel, its
+  memory, the solids sent, the largest file a build may write and a holder;
+  otherwise the note says how much room the worker had and how much the
+  process may take.
 - Measured on a worker of two processors and 4,096 MiB, with two real kits.
   The kit of 151 solids and 204 parts keeps its whole STEP at the defaults:
-  a file of 31.7 MB, written in 12 s by a process that reached 724 MiB
-  resident. The kit of 291 solids and 549 parts does not: its whole is a file
-  of 269.2 MB, 0.8 MB past the default cap on one file, and its process needs
-  `CADLESS_WORKER_MEASURE_MEMORY_BYTES` of 2,176 MiB (it reaches 2,571 MiB
-  resident, and takes 73 s). At the defaults that kit is imported without
-  the file after 43 s, its note saying the whole needs more memory than a
-  measurement has. To keep it, set the memory to 2,304 MiB or more and
-  `CADLESS_WORKER_FILE_MAX_BYTES` above the file's size on the API and the
-  worker alike; the memory then holds for every measurement the worker makes.
-  Its request carries 44 MB of solids: while it is sent the API holds about
-  285 MiB more than before, and the worker's service about 160 MiB more.
+  7.9 MB of solids sent, a file of 31.7 MB, written in 12 s by a process that
+  reached 724 MiB resident. The kit of 291 solids and 549 parts does not: its
+  solids come to 44 MB, past the 16 MiB a request carries by default, so it
+  is imported without the file and nothing is sent.
+- **To host a kit of about 550 parts**, set
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES` to 2,304 MiB (`2415919104`) on the
+  worker, and `CADLESS_WORKER_FILE_MAX_BYTES` to 320 MiB (`335544320`) and
+  `CADLESS_WORKER_WHOLE_MAX_BYTES` to 64 MiB (`67108864`) on the API and the
+  worker alike, on a worker of at least 4,096 MiB. Measured so: that kit's
+  whole is a file of 269.2 MB, 0.8 MB past the default cap on one file; its
+  process needs 2,176 MiB of memory (2,112 MiB is not enough), reaches
+  2,571 MiB resident and takes 73 s on two processors; and while its 44 MB
+  of solids are sent the API holds about 285 MiB more than before, and the
+  worker's service about 160 MiB more.
 
 ### A node edit may answer 202
 From backend 3.7.2:

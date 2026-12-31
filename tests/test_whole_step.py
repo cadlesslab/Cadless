@@ -2,7 +2,7 @@
 
 A kit of more parts than one process measures has its whole written here: each
 distinct solid once, placed as often as the kit's parts place it. What holds
-that process is held here too: a measurement's memory, the request's clock, the
+that process is held here too: a memory of its own, the request's clock, the
 cap on one file, and a request of no more solid bytes than the operator set.
 """
 
@@ -28,7 +28,7 @@ from cadless.config import Settings
 from cadless.solid_bytes import encode
 from tests.live_server import LiveServer
 from tests.measuring import measures
-from tests.test_worker_items import _read_back
+from tests.test_worker_items import _cgroup, _read_back
 from worker import service
 
 _HERE = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -116,10 +116,10 @@ def test_a_kit_in_other_units_has_its_whole_written_in_millimetres(tmp_path):
 
 
 @measures
-def test_the_whole_is_written_under_a_measurement_s_memory_and_leaves_nothing_past_it(tmp_path):
+def test_the_whole_is_written_under_a_memory_of_its_own_and_leaves_nothing_past_it(tmp_path):
     # The budget is what the work may take past the loaded kernel: a kit of
-    # hundreds of solids, which is written in full where it has a measurement's
-    # (below), is past a budget of nothing.
+    # hundreds of solids, which is written in full at the default (below), is
+    # past a budget of nothing.
     solids = [_sent(Box(1 + n / 100, 2, 2)) for n in range(300)]
     parts = [_part(f"p{n}", n % 300, _moved(x=4.0 * n)) for n in range(600)]
     kit = {"name": "", "solids": solids, "parts": parts, "scale": 1.0}
@@ -127,17 +127,66 @@ def test_the_whole_is_written_under_a_measurement_s_memory_and_leaves_nothing_pa
     held.mkdir()
 
     result = worker.write_whole_locally(
-        kit, export_dir=str(held), config=_cfg(worker_measure_memory_bytes=1)
+        kit, export_dir=str(held), config=_cfg(worker_whole_memory_bytes=1)
     )
 
     assert not result.ok
-    assert "memory" in result.error.lower()
+    assert "CADLESS_WORKER_WHOLE_MEMORY_BYTES" in result.error
     assert os.listdir(held) == []
-    given = worker.write_whole_locally(kit, export_dir=str(tmp_path), config=_cfg())
+    # Its own memory, and not a measurement's: that one set to nothing leaves
+    # the whole what it is given.
+    given = worker.write_whole_locally(
+        kit, export_dir=str(tmp_path), config=_cfg(worker_measure_memory_bytes=1)
+    )
     assert given.ok, given.error
     text = (tmp_path / "assembly.step").read_text()
     assert text.count("MANIFOLD_SOLID_BREP(") == 300
     assert text.count("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 600
+
+
+def test_a_whole_the_worker_has_no_room_for_is_refused_before_its_process_starts(
+    tmp_path, monkeypatch
+):
+    # One job runs on the worker at a time, so a whole's process has the
+    # worker to itself; what is asked is that the worker's own cap has room
+    # for what the process is given, its kernel, its file and its holder.
+    monkeypatch.setattr(worker, "_HOLDS", True)
+    monkeypatch.setattr(worker, "_processors", lambda quota_file=None: 2)
+
+    def cgroup(name: str, **files) -> dict:
+        made = _cgroup(tmp_path / name, **files)
+        return {key: made[key] for key in ("root", "own", "meminfo")}
+
+    started = []
+    monkeypatch.setattr(
+        worker, "_run_child", lambda *a, **k: started.append(a) or worker.ExecResult(ok=True)
+    )
+    cfg = _cfg(worker_whole_memory_bytes=2304 * _MIB, worker_file_max_bytes=320 * _MIB)
+    kit = {**_kit(), "solids": ["AAAA", "AAAA"]}
+    needed = (352 + 2 * 12 + 2304 + 320 + 64) * _MIB + 6
+    out = tmp_path / "out"
+    out.mkdir()
+
+    short = cgroup("short", memory_max=str(needed + 100 * _MIB - 1), memory_current=100 * _MIB)
+    refused = worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **short)
+    assert not refused.ok and started == []
+    assert (
+        f"the worker has room for {needed - 1} bytes and the whole's process may take "
+        f"{needed} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+    ) in refused.error
+
+    enough = cgroup("enough", memory_max=str(needed + 100 * _MIB), memory_current=100 * _MIB)
+    assert worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **enough).ok
+    # Memory the worker holds as files it has read is given up when asked for.
+    cached = cgroup("cached", memory_max=str(needed), memory_current=900 * _MIB)
+    (tmp_path / "cached" / "cgroup" / "pod" / "worker" / "memory.stat").write_text(
+        f"anon 1\ninactive_file {500 * _MIB}\nactive_file {400 * _MIB}\nshmem 7\n"
+    )
+    assert worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **cached).ok
+    # A cap that cannot be read refuses nothing, as for a measurement.
+    unread = cgroup("unread", memory_max=None, memory_current=None)
+    assert worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **unread).ok
+    assert len(started) == 3
 
 
 @measures

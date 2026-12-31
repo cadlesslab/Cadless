@@ -727,13 +727,15 @@ def test_the_budgets_an_import_rebuilds_a_kit_under():
     # cannot finish.
     assert WHOLE_MOST_PARTS == MOST_PARTS == 64
     # policy lock. A whole STEP is written from stored solids for every part a
-    # kit may place, of no more solid bytes a request than four measurements
-    # carry: the larger measured kit's solids are within it. Lower, that kit
-    # keeps no whole STEP until an operator raises it; higher, one import's
-    # request holds more of the api's memory and the worker's while it is sent.
+    # kit may place, of no more solid bytes a request than a measurement
+    # carries, in a process given a measurement's memory: about what that
+    # memory writes a whole of. Higher bytes alone, a kit past what the memory
+    # writes is sent, holding the api's memory and the worker for a file it
+    # does not get; higher memory, one kit's whole takes more of the worker.
     limits = Settings(_env_file=None)
     assert limits.import_kit_whole_max_parts == MOST_PLACED_PARTS == 2000
-    assert limits.worker_whole_max_bytes == 4 * limits.worker_measure_max_bytes == 64 * 1024**2
+    assert limits.worker_whole_max_bytes == limits.worker_measure_max_bytes == 16 * 1024**2
+    assert limits.worker_whole_memory_bytes == limits.worker_measure_memory_bytes == 512 * 1024**2
     # policy lock. A kit's files are held to a ceiling of their own, eight
     # times what a package may bring: the larger measured kit keeps more than a
     # package's 128 MiB. Lower, that kit is refused once built; higher, one

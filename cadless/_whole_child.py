@@ -179,7 +179,7 @@ def _at_its_memory() -> bool:
 
 
 _PAST_ITS_MEMORY = (
-    "the kit's whole needs more memory than a measurement has (CADLESS_WORKER_MEASURE_MEMORY_BYTES)"
+    "the kit's whole needs more memory than a whole is given (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
 )
 
 

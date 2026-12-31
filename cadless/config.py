@@ -277,10 +277,20 @@ class Settings(BaseSettings):
     # many bytes, a third larger as base64 and again as it is written, and the
     # worker as much while it reads one, so it is what one kit's import may
     # take of each for the moment it is sent. A kit past it keeps no whole
-    # STEP, and its import says so. The process that writes the file is held
-    # to the measurement's memory above and to the cap on one file. Set on the
-    # api and the worker alike.
-    worker_whole_max_bytes: int = Field(64 * 1024 * 1024, gt=0)
+    # STEP, and its import says so. As many as a measurement carries where
+    # nothing is set, which is about what the whole's memory below writes a
+    # file of: raised alone, a kit past that memory is sent all the same, for
+    # a file it does not get. Set on the api and the worker alike.
+    worker_whole_max_bytes: int = Field(16 * 1024 * 1024, gt=0)
+    # The memory the process that writes a kit's whole STEP may take past the
+    # kernel it loads, and that process is held to it. A setting of its own,
+    # a measurement's where nothing is set, so that hosting one large kit
+    # does not give every measurement the worker makes a larger budget. The
+    # worker starts that process only where its memory cap has room for this,
+    # the process's kernel, the solids sent, the largest file a build may
+    # write and a holder, and it runs no other job beside it. Only the worker
+    # reads it.
+    worker_whole_memory_bytes: int = Field(512 * 1024 * 1024, gt=0)
     # The most parts of a kit rebuilt a leaf at a time whose whole STEP is
     # written from its stored solids. The file grows with the distinct solids,
     # not the parts, each of which adds a placement, so the default is every
