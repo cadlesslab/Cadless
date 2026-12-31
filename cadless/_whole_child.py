@@ -156,6 +156,30 @@ def _put_together(directory: str, name: str, count: int, parts: list[dict], scal
     return tree, Prepared(tree, definitions, owner, where, None)
 
 
+def _at_its_memory() -> bool:
+    """Whether the data this process holds is within an eighth of the limit it holds
+    itself to. The kernel's writers do not all raise where an allocation fails:
+    one that ran out of memory can end as a writer that wrote no file, and it is
+    said as the memory it is where the process is found this close to its
+    limit. ``False`` where there is no limit, or what is held cannot be read."""
+    import resource  # noqa: PLC0415 - POSIX, as the limit is
+
+    limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
+    if limit == resource.RLIM_INFINITY:
+        return False
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            held = next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return False
+    return held >= limit - limit // 8
+
+
+_PAST_ITS_MEMORY = (
+    "the kit's whole needs more memory than a measurement has (CADLESS_WORKER_MEASURE_MEMORY_BYTES)"
+)
+
+
 def main(argv: list[str]) -> int:
     from cadless import _worker_child as child  # noqa: PLC0415 - its limits, held the same way
 
@@ -205,10 +229,12 @@ def main(argv: list[str]) -> int:
         except MemoryError:
             raise
         except Exception as failed:  # noqa: BLE001 - the kernel's own exception types
+            if _at_its_memory():
+                return refused(_PAST_ITS_MEMORY)
             said = f"{type(failed).__name__}: {failed}"[:_SAID_MOST]
             return refused(f"the whole's STEP was not written: {said}")
     except MemoryError:
-        return refused("the kit's whole needs more memory than a measurement has")
+        return refused(_PAST_ITS_MEMORY)
     emit({"ok": True, "assembly_step_path": written, "part_count": len(parts), "solids": count})
     return 0
 

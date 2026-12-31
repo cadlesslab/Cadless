@@ -12,7 +12,10 @@ import base64
 import json
 import math
 import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 from build123d import Box, Cylinder
@@ -156,6 +159,41 @@ def test_a_whole_not_written_within_the_request_s_clock_ran_out_of_time(tmp_path
 
     assert not result.ok and result.timed_out
     assert os.listdir(tmp_path) == []
+
+
+# Holds itself to the data it has and a little more, as the whole's process does once
+# its kernel is loaded, and says each time whether it is at its memory.
+_HELD_TO_WHAT_IT_HAS = """
+import resource
+from cadless._whole_child import _at_its_memory
+
+said = [_at_its_memory()]
+with open("/proc/self/status", encoding="ascii") as fh:
+    held = next(int(line.split()[1]) * 1024 for line in fh if line.startswith("VmData:"))
+hard = resource.getrlimit(resource.RLIMIT_DATA)[1]
+resource.setrlimit(resource.RLIMIT_DATA, (held * 16, hard))
+said.append(_at_its_memory())
+resource.setrlimit(resource.RLIMIT_DATA, (held + held // 16, hard))
+said.append(_at_its_memory())
+print(said)
+"""
+
+
+@measures
+def test_a_process_close_to_the_memory_it_holds_itself_to_is_said_to_be_at_it():
+    # The kernel's STEP writer does not raise where an allocation fails: it
+    # ends as a writer that wrote no file. The whole's process tells that from
+    # any other failure of the writer by how close to its limit it is found.
+    ran = subprocess.run(
+        [sys.executable, "-c", _HELD_TO_WHAT_IT_HAS],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=Path(__file__).parent.parent,
+    )
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "[False, False, True]"
 
 
 def _unplaced(kit: dict) -> None:

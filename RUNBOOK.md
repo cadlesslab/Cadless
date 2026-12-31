@@ -316,6 +316,19 @@ From the release that writes a kit's whole STEP from its stored solids:
   writes the file has `CADLESS_WORKER_MEASURE_MEMORY_BYTES` and
   `CADLESS_WORKER_FILE_MAX_BYTES`, as a measurement has; a kit whose whole
   needs more of either is imported without the file.
+- Measured on a worker of two processors and 4,096 MiB, with two real kits.
+  The kit of 151 solids and 204 parts keeps its whole STEP at the defaults:
+  a file of 31.7 MB, written in 12 s by a process that reached 724 MiB
+  resident. The kit of 291 solids and 549 parts does not: its whole is a file
+  of 269.2 MB, 0.8 MB past the default cap on one file, and its process needs
+  `CADLESS_WORKER_MEASURE_MEMORY_BYTES` of 2,176 MiB (it reaches 2,571 MiB
+  resident, and takes 73 s). At the defaults that kit is imported without
+  the file after 43 s, its note saying the whole needs more memory than a
+  measurement has. To keep it, set the memory to 2,304 MiB or more and
+  `CADLESS_WORKER_FILE_MAX_BYTES` above the file's size on the API and the
+  worker alike; the memory then holds for every measurement the worker makes.
+  Its request carries 44 MB of solids: while it is sent the API holds about
+  285 MiB more than before, and the worker's service about 160 MiB more.
 
 ### A node edit may answer 202
 From backend 3.7.2:
