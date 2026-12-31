@@ -517,6 +517,50 @@ def test_builds_sent_while_a_kit_s_leaf_runs_wait_it_out_and_go_before_its_next_
     ]
 
 
+def test_a_build_sent_while_a_kit_s_leaves_are_in_flight_goes_before_its_next_request(
+    monkeypatch,
+):
+    # A kit's request builds several leaves side by side, then one request
+    # measures what they left, then the next leaves are sent. A build sent
+    # while the leaves are in flight waits them out, however short its own
+    # clock, and is served before either.
+    order, release, in_flight = [], threading.Event(), threading.Event()
+
+    def remote(route, body, export_dir, cfg, wall, *, waits_until, **taking):
+        if route == "/leaves" and not order:
+            assert [leaf["key"] for leaf in body["leaves"]] == ["a" * 64, "b" * 64]
+            in_flight.set()
+            release.wait(timeout=10)
+        order.append(route)
+        return ExecResult(ok=True, volume=1.0, bbox=(1.0, 1.0, 1.0))
+
+    monkeypatch.setattr(worker, "_run_remote", remote)
+    cfg = Settings(worker_url="http://worker:9000", worker_max_builds=1, exec_timeout_secs=0.3)
+    leaves = [{"key": key * 64, "recipe": "result = 1", "params": {}} for key in "ab"]
+
+    def kit():
+        worker.run_leaves(leaves, export_dir="", config=cfg, wall=20.0, lasting=5.0)
+        worker.measure_each([b"a", b"b"], {}, into=[0, 0], config=cfg, wall=20.0, kit=True)
+        worker.run_leaves(leaves[:1], export_dir="", config=cfg, wall=20.0, alone=True)
+
+    built = []
+    rebuilding = threading.Thread(target=kit)
+    rebuilding.start()
+    assert in_flight.wait(timeout=5)
+    gate = worker._slots(1)
+    build = threading.Thread(target=lambda: built.append(run_code("r = 1", config=cfg)))
+    build.start()
+    while not gate._waiting:
+        time.sleep(0.01)
+    time.sleep(0.5)  # past the build's own clock
+    release.set()
+    rebuilding.join(timeout=10)
+    build.join(timeout=10)
+
+    assert order == ["/leaves", "/run", "/measures", "/leaves"]
+    assert [(ran.ok, ran.busy) for ran in built] == [(True, False)]
+
+
 def test_a_build_behind_a_kit_s_leaf_waits_no_longer_than_the_leaf_may_hold_the_slot(
     monkeypatch,
 ):

@@ -69,14 +69,23 @@ from cadless.catalog.rebuild import (
     require_builder,
 )
 from cadless.catalog.tree import closure_of
-from cadless.closure import ClosureRefused, ResolvedLeaf, _stored, resolve
+from cadless.closure import ClosureRefused, ResolvedLeaf, _set_apart, resolve
 from cadless.config import Settings
 from cadless.item_key import ItemKeyError
 from cadless.server_paths import told
-from cadless.solid_store import LEVELS, STEP, SolidRefused, SolidStore, complete_solid
+from cadless.solid_store import (
+    LEVELS,
+    STEP,
+    Placed,
+    SolidRefused,
+    SolidStore,
+    Stored,
+    complete_solid,
+    store_solids,
+)
 from cadless.store import Store
 from cadless.toolchain_report import shown
-from cadless.worker import ExecResult, ToolchainUnnamed, named_toolchain, run_items
+from cadless.worker import ExecResult, ToolchainUnnamed, named_toolchain, run_items, run_leaves
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +107,19 @@ _FRESH_PER_GRACE = 4
 #: measurement may carry. A policy, held by a test: raising it has an import
 #: try a process a large kit cannot finish, on every import of it.
 WHOLE_MOST_PARTS = 64
+
+#: The most leaves one request to the worker carries. The worker builds them
+#: side by side, as many as its memory holds, and hands them back together:
+#: so this many, at most, are built and not yet stored when a request is cut.
+ROUND_MOST = 16
+
+#: The seconds of one request past which the worker starts no further leaf of
+#: it. A build that is not the kit's waits out the request that is running
+#: and goes before the next, so this, and the leaves then being built, is what
+#: an import adds to its wait; and what a request cut short loses is the
+#: leaves built in it. Short enough for both, long enough that the worker's
+#: slots are seldom idle at a request's end.
+ROUND_SECS = 30.0
 
 #: The name the one part of a leaf's own kit goes by, in the files written of it.
 PART = "solid"
@@ -136,6 +158,9 @@ class Progress:
     built: int = 0
     index: int | None = None
     id: str | None = None
+    #: The leaves sent to the worker in the request that is running, each by
+    #: its number and its item's id.
+    flight: tuple[tuple[int, str], ...] = ()
     phase: str = "reading"
     started: float = field(default_factory=time.monotonic)
 
@@ -152,6 +177,8 @@ class Progress:
         }
         if self.index is not None:
             said["leaf"] = {"index": self.index, "id": self.id}
+        if self.flight:
+            said["leaves_in_flight"] = [{"index": at, "id": of} for at, of in self.flight]
         return said
 
 
@@ -253,14 +280,23 @@ async def rebuild_kit(
 ) -> KitBuilt:
     """Build each leaf of ``plan`` the store lacks, and leave the kit's files in ``directory``.
 
-    One leaf at a time, each in a process of its own on the build worker, on
-    the bake clock or what is left of the kit's budget
-    (``settings.import_kit_budget_secs``) where that is less; each stored under
-    its key as soon as it is built, before the next is started. A leaf the
-    store holds is not built, and no process is started for it: its files are
-    copied from the ones the store keeps beside the stored solid.
-    Between two leaves the worker is free for any other build, and takes the
-    one that has waited longest.
+    Each in a process of its own on the build worker, up to :data:`ROUND_MOST`
+    of them sent in one request, which the worker builds side by side, as many
+    as its memory holds; the request on the bake clock, or what is left of the
+    kit's budget (``settings.import_kit_budget_secs``) where that is less, and
+    starting no further leaf past :data:`ROUND_SECS`. The leaves a request
+    built are stored under their keys, measured together, before the next
+    request is sent. A leaf the store holds is not built, and no process is
+    started for it: its files are copied from the ones the store keeps beside
+    the stored solid. Between two requests the worker is free for any other
+    build, and takes the one that has waited longest.
+
+    A leaf that did not build beside others for a reason their company could
+    have caused -- its memory, where the worker gave each a share of a leaf's
+    budget or ran others beside it; the clock they shared; the bytes a
+    request's leaves may send together -- is built once more in a request of
+    its own, with a leaf's whole budget and clock, and only what it does there
+    refuses the import. So a kit that builds a leaf at a time builds.
 
     For as long as this runs, every leaf of the kit is recorded as used
     :data:`_FRESH_PER_GRACE` times within the store's grace, so the store's
@@ -329,13 +365,9 @@ async def _rebuilt(
     deadline: float,
 ) -> KitBuilt:
     """:func:`rebuild_kit` once its leaves are being kept fresh."""
-    volumes: list[float] = []
-    boxes: list[scene_mesh.Box] = []
-    for number in range(len(plan.leaves)):
-        volume, box = await rebuild.leaf(number)
-        volumes.append(volume)
-        boxes.append(box)
-        progress.done = number + 1
+    had = await rebuild.leaves()
+    volumes = [placed.volume for placed in had]
+    boxes = [placed.box for placed in had]
     progress.index = progress.id = None
     progress.phase = "putting together"
     placed = [list(part["location"]) for part in plan.parts]
@@ -488,37 +520,67 @@ class _Rebuild:
             )
         return result
 
-    async def leaf(self, number: int) -> tuple[float, scene_mesh.Box]:
-        """Have leaf ``number``: built and stored unless the store holds it, and its
-        solid's files copied from the store. Its volume, in the kit's units,
-        and the box it stands in at its own origin, in millimetres.
+    async def leaves(self) -> list[Placed]:
+        """Have every leaf: built and stored unless the store holds it, and its solid's
+        files copied from the store. What places each, its volume in the kit's
+        units and the box it stands in at its own origin, in millimetres.
 
         The files are the ones the store keeps beside the solid, made when it
         was stored and held to the digests its record states, so a leaf the
         store holds costs a copy and no process. One stored before those files
         were kept has them made once, of its stored solid, and kept from then.
 
-        What this kit could never keep of the leaf is refused here, at its
-        turn, and not once every leaf after it is built: a solid past what the
-        store takes, files past what an import keeps of a kit, and a mesh the
-        whole cannot place.
+        What this kit could never keep of a leaf is refused as the leaf is
+        had, and not once every other is built: a solid past what the store
+        takes, files past what an import keeps of a kit, and a mesh the whole
+        cannot place.
         """
+        had: list[Placed | None] = [None] * len(self.plan.leaves)
+        waiting: list[int] = []
+        for number in range(len(had)):
+            self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
+            self._wall(self._named(number))
+            had[number] = await self._taken(number)
+            if had[number] is not None:
+                await self._used(number)
+            elif await self._filled(number):
+                had[number] = await self._surely_taken(number)
+            if had[number] is None:
+                waiting.append(number)
+            else:
+                self.progress.done += 1
+        alone: list[int] = []
+        while waiting or alone:
+            if alone:
+                sent, by_itself = [alone.pop(0)], True
+            else:
+                sent, by_itself = waiting[:ROUND_MOST], False
+                del waiting[:ROUND_MOST]
+            again = await self._round(sent, by_itself)
+            later = [number for number in sent if again.get(number) == "later"]
+            if len(later) == len(sent):
+                raise RebuildUnavailable(
+                    f"the build worker started none of the {len(sent)} leaves it was sent"
+                )
+            for number in sent:
+                if number not in again:
+                    had[number] = await self._surely_taken(number)
+                    self.progress.done += 1
+                elif again[number] != "later":
+                    alone.append(number)
+            waiting[:0] = later
+        return had
+
+    async def _taken(self, number: int) -> Placed | None:
+        """Copy the files the store keeps of leaf ``number`` into the kit's directory, as
+        the files of its solid; ``None`` where the store keeps none."""
         leaf, named = self.plan.leaves[number], self._named(number)
-        self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
-        wall = self._wall(named)
         out = self.directory / f"leaf-{number}"
         await asyncio.to_thread(out.mkdir)
         try:
             placed = await asyncio.to_thread(self.solids.placed, leaf.key, out)
-            if placed is not None:
-                await self._used(number)
-            else:
-                await self._had(number, out, wall)
-                placed = await asyncio.to_thread(self.solids.placed, leaf.key, out)
-                if placed is None:
-                    raise RebuildRefused(
-                        f"the store keeps no mesh and STEP of {named} to place it by"
-                    )
+            if placed is None:
+                return None
             for kind, written in (("solid_glb", LEVELS[0]), ("solid_step", STEP)):
                 source = out / written
                 self.kept += source.stat().st_size
@@ -538,9 +600,17 @@ class _Rebuild:
                     f"the mesh of {named} cannot be placed in the kit's whole: {undrawn}",
                     too_large=isinstance(undrawn, scene_mesh.UsesPast),
                 ) from None
-            return placed.volume, placed.box
+            return placed
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+
+    async def _surely_taken(self, number: int) -> Placed:
+        placed = await self._taken(number)
+        if placed is None:
+            raise RebuildRefused(
+                f"the store keeps no mesh and STEP of {self._named(number)} to place it by"
+            )
+        return placed
 
     async def _used(self, number: int) -> None:
         try:
@@ -548,76 +618,124 @@ class _Rebuild:
         except Exception:
             logger.warning("could not record the use of a kit's stored leaf", exc_info=True)
 
-    async def _had(self, number: int, out: Path, wall: float) -> None:
-        """Have the store hold leaf ``number`` with the files that place it: those files
-        made of its stored solid where the store holds it without them, the
-        leaf built and stored where it holds none that is sound."""
+    async def _filled(self, number: int) -> bool:
+        """Whether the store holds leaf ``number`` with the files that place it, once
+        they are made of its stored solid where it holds it without them."""
         leaf, named = self.plan.leaves[number], self._named(number)
-        if await self._held(number) is not None:
-            await self._used(number)
-            try:
-                completed = await complete_solid(
-                    self.store,
-                    self.solids,
-                    leaf.key,
-                    recipe=leaf.recipe,
-                    params=leaf.params,
-                    types=leaf.types,
-                )
-            except (SolidRefused, ItemKeyError) as refused:
-                raise RebuildRefused(
-                    f"the files of {named} could not be written: {_said(str(refused))}"
-                ) from None
-            if completed:
-                return
-        built = out / "built"
-        await asyncio.to_thread(built.mkdir)
-        # A request names a kind at least: the one file written is not kept.
-        result = await self._asked(self._one(number), built, ("glb",), wall, named)
-        await self._store(number, result, built, wall)
-        self.progress.built += 1
-
-    def _one(self, number: int) -> dict:
-        """The request for leaf ``number`` alone, to be built from its recipe."""
-        leaf = self.plan.leaves[number]
-        return {
-            "name": "",
-            "solids": [{"key": leaf.key, "recipe": leaf.recipe, "params": leaf.params}],
-            "parts": [_part(0, _UNTURNED)],
-        }
-
-    async def _store(self, number: int, result: ExecResult, out: Path, wall: float) -> None:
-        """Store leaf ``number`` as the worker's ``result`` in ``out`` says it built it,
-        or refuse the import for the leaf."""
-        plan, leaf, named = self.plan, self.plan.leaves[number], self._named(number)
-        said = result.solids[0] if result.solids and len(result.solids) == 1 else None
-        if said is None or said["key"] != leaf.key or said["hit"]:
-            if result.timed_out:
-                raise self._late(named, wall)
-            raise RebuildRefused(f"{named} was not built: {_said(result.error)}")
-        if said["error"] is not None:
-            if result.timed_out:
-                raise self._late(named, wall)
-            raise RebuildRefused(f"{named} was not built: {_said(said['error'])}")
-        built = out / leaf_file(0)
-        most = self.settings.worker_measure_max_bytes
-        size = await asyncio.to_thread(_size_of, built)
-        if size is not None and size > most:
-            # Stored, it could be sent to no measurement, this import's included:
-            # said now, with the limit, and not as a solid the store lost.
-            raise RebuildRefused(
-                f"{named} is a solid of {size} bytes, and no solid past {most} bytes is "
-                "stored or measured (CADLESS_WORKER_MEASURE_MAX_BYTES, set on the API "
-                "and the worker alike)",
-                too_large=True,
+        if await self._held(number) is None:
+            return False
+        await self._used(number)
+        try:
+            return await complete_solid(
+                self.store,
+                self.solids,
+                leaf.key,
+                recipe=leaf.recipe,
+                params=leaf.params,
+                types=leaf.types,
             )
-        # Stored before anything else is asked of it: whatever refuses
-        # the import from here, the leaf is not built again.
-        _, unstored = await _stored(
-            self.store, self.solids, built, leaf, said.get("toolchain"), plan.toolchains
-        )
-        if unstored is not None:
-            raise RebuildRefused(f"{named} was {_said(unstored)}")
+        except (SolidRefused, ItemKeyError) as refused:
+            raise RebuildRefused(
+                f"the files of {named} could not be written: {_said(str(refused))}"
+            ) from None
+
+    async def _round(self, numbers: list[int], alone: bool) -> dict[int, str]:
+        """Send the leaves ``numbers`` to the worker in one request, and store each it built.
+
+        Each leaf not built that is worth another try, by why
+        (:data:`cadless.worker.AGAIN`); a leaf it names in no way is stored.
+        ``alone`` sends them to be built one at a time with a leaf's whole
+        budget: nothing is then tried again, and what the worker says of a
+        leaf refuses the import. The leaves built are stored before anything
+        is refused, so none of them is built again.
+        """
+        plan, first = self.plan, self._named(numbers[0])
+        wall = self._wall(first)
+        self.progress.index, self.progress.id = numbers[0] + 1, plan.ids[numbers[0]]
+        self.progress.flight = tuple((number + 1, plan.ids[number]) for number in numbers)
+        out = self.directory / f"round-{numbers[0]}"
+        await asyncio.to_thread(out.mkdir)
+        try:
+            result = await asyncio.to_thread(
+                run_leaves,
+                [
+                    {
+                        "key": plan.leaves[number].key,
+                        "recipe": plan.leaves[number].recipe,
+                        "params": plan.leaves[number].params,
+                    }
+                    for number in numbers
+                ],
+                export_dir=str(out),
+                config=self.settings,
+                wall=wall,
+                lasting=None if alone else ROUND_SECS,
+                alone=alone,
+            )
+            if result.unavailable:
+                logger.warning("%s could not be sent to the worker: %s", first, result.error)
+                raise RebuildUnavailable(
+                    f"{first} could not be built now: the build worker was busy with other builds"
+                    if result.busy
+                    else f"{first} could not be built: the build worker gave no result for it",
+                    transient=result.busy,
+                )
+            said = result.solids
+            if (
+                said is None
+                or [entry["key"] for entry in said] != [plan.leaves[n].key for n in numbers]
+                or any(entry["hit"] for entry in said)
+            ):
+                if result.timed_out:
+                    raise self._late(first, wall)
+                raise RebuildRefused(f"{first} was not built: {_said(result.error)}")
+            again: dict[int, str] = {}
+            refused: RebuildRefused | None = None
+            built: list[tuple[int, Path, str | None]] = []
+            most = self.settings.worker_measure_max_bytes
+            for place, (number, entry) in enumerate(zip(numbers, said, strict=True)):
+                named = self._named(number)
+                if entry["error"] is None:
+                    size = await asyncio.to_thread(_size_of, out / leaf_file(place))
+                    if size is not None and size > most:
+                        # Stored, it could be sent to no measurement, this import's
+                        # included: said now, with the limit, and not as a solid
+                        # the store lost.
+                        refused = refused or RebuildRefused(
+                            f"{named} is a solid of {size} bytes, and no solid past {most} "
+                            "bytes is stored or measured (CADLESS_WORKER_MEASURE_MAX_BYTES, "
+                            "set on the API and the worker alike)",
+                            too_large=True,
+                        )
+                    else:
+                        built.append((number, out / leaf_file(place), entry.get("toolchain")))
+                elif not alone and entry.get("again") is not None:
+                    again[number] = entry["again"]
+                elif result.timed_out:
+                    refused = refused or self._late(named, wall)
+                else:
+                    refused = refused or RebuildRefused(
+                        f"{named} was not built: {_said(entry['error'])}"
+                    )
+            # Stored before anything is refused: whatever refuses the import
+            # from here, no leaf built is built again.
+            unstored = await _stored_all(
+                self.store,
+                self.solids,
+                [(file, plan.leaves[number], built_on) for number, file, built_on in built],
+                plan.toolchains,
+            )
+            for (number, _file, _built_on), why in zip(built, unstored, strict=True):
+                if why is None:
+                    self.progress.built += 1
+                else:
+                    refused = refused or RebuildRefused(f"{self._named(number)} was {_said(why)}")
+            if refused is not None:
+                raise refused
+            return again
+        finally:
+            self.progress.flight = ()
+            await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
 
     async def _kept(self, number: int) -> bytes:
         """The stored solid of leaf ``number``, which this rebuild had: built and stored
@@ -628,16 +746,7 @@ class _Rebuild:
             return held
         named = self._named(number)
         logger.info("the store let go of %s while its kit was rebuilt: built again", named)
-        wall = self._wall(f"{named} was built again")
-        out = self.directory / f"again-{number}"
-        await asyncio.to_thread(out.mkdir)
-        try:
-            # A request names a kind at least: the one file written is not kept.
-            result = await self._asked(self._one(number), out, ("glb",), wall, named)
-            await self._store(number, result, out, wall)
-            self.progress.built += 1
-        finally:
-            await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+        await self._round([number], alone=True)
         held = await self._held(number)
         if held is None:
             raise RebuildRefused(f"the store did not keep {named}, built a second time")
@@ -762,6 +871,63 @@ class _Rebuild:
             return box
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+
+
+async def _stored_all(
+    store: Store,
+    solids: SolidStore,
+    built: list[tuple[Path, ResolvedLeaf, str | None]],
+    toolchains: dict[frozenset[str], str],
+) -> list[str | None]:
+    """Store the leaves the worker built, each ``(its file, the leaf, the toolchain its
+    report names)``, measured together: for each, ``None`` once it is stored
+    under its key, or why it was not."""
+    answers: list[str | None] = [None] * len(built)
+    apart: dict[int, Path] = {}
+    try:
+        for n, (file, leaf, _built_on) in enumerate(built):
+            try:
+                alone = await asyncio.to_thread(_set_apart, file)
+            except OSError as failed:
+                logger.warning("the leaf %s could not be set apart to store: %s", leaf.key, failed)
+                answers[n] = f"built, but not stored: {failed}"
+                continue
+            if alone is None:
+                answers[n] = "built, but not taken out of staging"
+            else:
+                apart[n] = alone
+        kept = await store_solids(
+            store,
+            solids,
+            [
+                {
+                    "source": apart[n],
+                    "recipe": built[n][1].recipe,
+                    "params": built[n][1].params,
+                    "types": built[n][1].types,
+                    "built_on": built[n][2],
+                }
+                for n in apart
+            ],
+            toolchains=toolchains,
+        )
+        for n, stored in zip(apart, kept, strict=True):
+            leaf = built[n][1]
+            if isinstance(stored, Stored):
+                if stored.key != leaf.key:
+                    # Keyed again in the store, under a toolchain that changed in between.
+                    answers[n] = f"built, but stored under another key: {stored.key}"
+                continue
+            if isinstance(stored, ItemKeyError | SolidRefused):
+                # Quoted: a refusal can repeat what the worker said.
+                logger.info("the leaf %s was built but not stored: %r", leaf.key, str(stored))
+            else:
+                logger.warning("the leaf %s could not be stored: %r", leaf.key, stored)
+            answers[n] = f"built, but not stored: {stored}"
+    finally:
+        for alone in apart.values():
+            await asyncio.to_thread(shutil.rmtree, alone, ignore_errors=True)
+    return answers
 
 
 def _part(solid: int, turn: tuple[float, ...]) -> dict:

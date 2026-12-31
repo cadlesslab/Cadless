@@ -4131,3 +4131,123 @@ def test_files_made_of_one_solid_are_not_put_beside_another(solids, tmp_path):
         lacking.release()
 
     assert _held(solids) == before
+
+
+# ---- several solids stored with one measurement --------------------------------
+
+
+def _each(calls, answer=_with_a_step):
+    """A stand-in that measures several solids in one go, each as ``answer`` measures
+    one, and records the solids of each go."""
+
+    def each(asked):
+        calls.append([solid for solid, _into in asked])
+        return [answer(solid, into) for solid, into in asked]
+
+    return each
+
+
+def _puts(tmp_path, count):
+    return [
+        {
+            "source": _source(tmp_path / f"src-{n}", {"solid.brep": b"brep %d" % n}),
+            "recipe": _leaf(n),
+            "params": PARAMS,
+            "types": TYPES,
+            "built_on": TOOLCHAIN,
+        }
+        for n in range(count)
+    ]
+
+
+def _one_by_one(solid, into):
+    pytest.fail("measured apart")
+
+
+def test_solids_stored_together_are_measured_in_one_go_each_its_own_copy(store, solids, tmp_path):
+    calls = []
+    solids.measure, solids.measure_each = _one_by_one, _each(calls)
+    puts = _puts(tmp_path, 3)
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 1", b"brep 2"]]
+    assert [one.created for one in stored] == [True, True, True]
+    for n, one in enumerate(stored):
+        assert one.key == leaf_key(_leaf(n), PARAMS, TYPES, TOOLCHAIN)
+        held = _held(solids, one.key)
+        assert held["solid.brep"] == b"brep %d" % n
+        assert held["model.step"] == b"a STEP of brep %d" % n
+        assert asyncio.run(store.get_node(one.key)) is not None
+    assert _left_incoming(solids) == []
+
+
+def test_a_solid_already_stored_is_not_measured_with_the_rest(store, solids, tmp_path):
+    calls = []
+    puts = _puts(tmp_path, 3)
+    asyncio.run(store_solid(store, solids, puts[1]["source"], **solid_store._asked(puts[1])))
+    solids.measure, solids.measure_each = _one_by_one, _each(calls)
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 2"]]
+    assert [one.created for one in stored] == [True, False, True]
+
+
+def test_one_solid_refused_is_refused_alone_whenever_it_is_refused(store, solids, tmp_path):
+    calls = []
+
+    def refusing(solid, into):
+        if solid == b"brep 1":
+            return SolidRefused("the solid did not measure: no")
+        return _with_a_step(solid, into)
+
+    solids.measure, solids.measure_each = _one_by_one, _each(calls, refusing)
+    puts = _puts(tmp_path, 4)
+    puts[2]["built_on"] = None
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    # The one built on no toolchain is refused before anything is measured,
+    # and keeps none of the rest waiting for it.
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 1", b"brep 3"]]
+    assert [type(one).__name__ for one in stored] == [
+        "Stored",
+        "SolidRefused",
+        "SolidRefused",
+        "Stored",
+    ]
+    assert "did not measure: no" in str(stored[1])
+    assert _left_incoming(solids) == []
+
+
+@pytest.mark.parametrize(
+    ("each", "said"),
+    [
+        (lambda asked: [], "the solids measured are not the solids sent"),
+        (lambda asked: 1 / 0, "the solids could not be measured: division by zero"),
+    ],
+    ids=["fewer answers than solids", "it raised"],
+)
+def test_a_measurement_of_several_that_answers_for_none_refuses_them_all(
+    store, solids, tmp_path, each, said
+):
+    solids.measure, solids.measure_each = _one_by_one, each
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, _puts(tmp_path, 2)))
+
+    assert [str(one) for one in stored] == [said, said]
+    assert _left_incoming(solids) == []
+    assert solids.keys() == []
+
+
+def test_with_no_way_to_measure_several_each_is_stored_in_turn(store, solids, tmp_path):
+    measured = []
+    solids.measure = lambda solid, into: measured.append(solid) or _with_a_step(solid, into)
+    puts = _puts(tmp_path, 2)
+    puts.append({**puts[0], "built_on": None})
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    assert measured == [b"brep 0", b"brep 1"]
+    assert [type(one).__name__ for one in stored] == ["Stored", "Stored", "SolidRefused"]

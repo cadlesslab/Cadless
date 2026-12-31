@@ -62,6 +62,7 @@ import time
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,7 +84,14 @@ from cadless.item_key import (
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import MERGED_LOD, Blob, NodeInUse, Store
-from cadless.worker import ToolchainUnnamed, accepted_toolchain, measure_solids, named_toolchain
+from cadless.worker import (
+    ExecResult,
+    ToolchainUnnamed,
+    accepted_toolchain,
+    measure_each,
+    measure_solids,
+    named_toolchain,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +338,12 @@ class Placed:
 #: measurement to another solid, and its meshes elsewhere.
 Measure = Callable[[bytes, int], Measurement]
 
+#: Measures several solids in one go, each as :data:`Measure` measures one: the
+#: bytes of the store's own copy of each and the directory, held open, its
+#: files are written into. One answer a solid, in the order asked: what was
+#: measured of it, or the refusal of it, which refuses that solid alone.
+MeasureEach = Callable[[list[tuple[bytes, int]]], list[Measurement | SolidRefused]]
+
 
 @dataclass(frozen=True)
 class Stored:
@@ -460,23 +474,68 @@ def on_the_worker(config: Settings | None = None) -> Measure:
             config=cfg,
             levels=True,
         )
-        if not got.ok:
-            said = (
-                "no worker measured the solid" if got.unavailable else "the solid did not measure"
+        return _measurement(got)
+
+    return measure
+
+
+def _measurement(got: ExecResult) -> Measurement:
+    """What the worker's answer ``got`` says it measured of one stored solid.
+
+    Raises :class:`SolidRefused` where it measured nothing, made no meshes, or
+    says what is no solid's.
+    """
+    if not got.ok:
+        said = "no worker measured the solid" if got.unavailable else "the solid did not measure"
+        # Cut short: what the worker says is the worker's, and the refusal
+        # may be passed on to whoever asked for the solid to be stored.
+        raise SolidRefused(f"{said}: {str(got.error)[:_SAID]}")
+    if got.levels is None:
+        raise SolidRefused("the worker made no meshes of the solid")
+    try:
+        return Measurement(
+            Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold}),
+            tuple(Mesh.read(level) for level in got.levels),
+            _corners(None if got.assembly is None else got.assembly.placed_boxes),
+        )
+    except ValueError as unread:
+        raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
+
+
+def each_on_the_worker(config: Settings | None = None) -> MeasureEach:
+    """A :data:`MeasureEach` that sends the stored solids to the worker in one request,
+    which measures each apart, side by side, as :func:`on_the_worker` has one
+    measured: the same kit of one part, the same files, each into its own
+    directory. A solid past what a measurement may send is refused alone,
+    before the rest are sent; where the request brings nothing back, every
+    solid is refused with what it said.
+    """
+    cfg = config or settings
+
+    def measure(asked: list[tuple[bytes, int]]) -> list[Measurement | SolidRefused]:
+        answers: list[Measurement | SolidRefused | None] = [None] * len(asked)
+        cap = cfg.worker_measure_max_bytes
+        for n, (solid, _into) in enumerate(asked):
+            if len(solid) > cap:
+                answers[n] = SolidRefused(
+                    f"the solid is {len(solid)} bytes, past the {cap} a measurement may send"
+                )
+        sent = [n for n, answer in enumerate(answers) if answer is None]
+        if sent:
+            got = measure_each(
+                [asked[n][0] for n in sent],
+                kit_of(b"")["parts"][0],
+                into=[asked[n][1] for n in sent],
+                levels=True,
+                config=cfg,
+                kit=True,
             )
-            # Cut short: what the worker says is the worker's, and the refusal
-            # may be passed on to whoever asked for the solid to be stored.
-            raise SolidRefused(f"{said}: {str(got.error)[:_SAID]}")
-        if got.levels is None:
-            raise SolidRefused("the worker made no meshes of the solid")
-        try:
-            return Measurement(
-                Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold}),
-                tuple(Mesh.read(level) for level in got.levels),
-                _corners(None if got.assembly is None else got.assembly.placed_boxes),
-            )
-        except ValueError as unread:
-            raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
+            for n, one in zip(sent, got, strict=True):
+                try:
+                    answers[n] = _measurement(one)
+                except SolidRefused as refused:
+                    answers[n] = refused
+        return answers
 
     return measure
 
@@ -531,12 +590,16 @@ class SolidStore:
         measure: Measure,
         solid_cap: int | None = None,
         toolchain: Callable[[frozenset[str]], str] = toolchain_identity,
+        measure_each: MeasureEach | None = None,
     ):
         self._asked, self._staging = Path(root), Path(staging_root)
         self.root = self._outside_staging()
         self.cap = cap
         self.solid_cap = cap if solid_cap is None else min(cap, solid_cap)
         self.measure = measure
+        #: Measures several solids stored together in one go, where there is a
+        #: way to; ``None`` where each is measured apart, by :attr:`measure`.
+        self.measure_each = measure_each
         #: The toolchain a recipe calling a set of helpers is built on, which it
         #: is keyed with: the worker's, asked of it, where one builds, and only
         #: where it is this process's own.
@@ -550,6 +613,7 @@ class SolidStore:
             staging_root=cfg.worker_staging_root,
             cap=cfg.worker_file_max_bytes,
             measure=on_the_worker(cfg),
+            measure_each=each_on_the_worker(cfg),
             solid_cap=cfg.worker_measure_max_bytes,
             toolchain=functools.partial(_worker_toolchain, cfg=cfg)
             if cfg.worker_url
@@ -1024,8 +1088,11 @@ class SolidStore:
         finally:
             prepared.release()
 
-    def _prepare(self, source: Path, key: str, toolchain: str) -> _Prepared:
+    def _prepare(
+        self, source: Path, key: str, toolchain: str, measure: Measure | None = None
+    ) -> _Prepared:
         """``source`` made ready to be put in place under ``key``, with no key's lock held.
+        Measured by ``measure`` where one is given, in place of :attr:`measure`.
 
         Where a sound entry already stands under the key, nothing is copied and
         nothing measured: it is kept whatever this build gave, and only the
@@ -1043,7 +1110,7 @@ class SolidStore:
         incoming, claim = self._claim_incoming()
         try:
             solid = self._take(source, claim)
-            measured, meshes, meshed, box = self._measured(claim, _digest(solid, SOLID))
+            measured, meshes, meshed, box = self._measured(claim, _digest(solid, SOLID), measure)
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
@@ -1152,7 +1219,7 @@ class SolidStore:
             os.close(holder)
 
     def _measured(
-        self, claim: int, copied: str | None
+        self, claim: int, copied: str | None, measure: Measure | None = None
     ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...], tuple[float, ...] | None]:
         """What :attr:`measure` made of the solid in ``claim``: its facts, meshes, their files
         and, where it said the box the solid stands in and wrote its STEP, that
@@ -1193,7 +1260,7 @@ class SolidStore:
             _discard(_MESHES_DIR, dir_fd=claim)
             raise
         try:
-            got = self.measure(solid, made)
+            got = (measure or self.measure)(solid, made)
             if not isinstance(got, Measurement):
                 raise SolidRefused(f"the measurement returned {type(got).__name__}, not facts")
             try:
@@ -2055,6 +2122,23 @@ async def _files_and_rows(
     part: int | None,
     part_at: tuple[int, Sequence[float]] | None = None,
 ) -> Stored:
+    rows = await _rows(recipe, params, types, toolchain, leaf, part, part_at)
+    # A copy made here and then given up by a loop shutting down is left under
+    # its claim until the process ends, and then for the sweep.
+    prepared = await asyncio.to_thread(solids._prepare, source, key, toolchain)
+    return await _put_in_place(store, solids, key, prepared, rows)
+
+
+async def _rows(
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+    toolchain: str,
+    leaf: str,
+    part: int | None = None,
+    part_at: tuple[int, Sequence[float]] | None = None,
+) -> dict[str, object]:
+    """What the node of a solid stored under ``leaf``'s key, or as its ``part``, records."""
     recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, leaf)
     doc: dict[str, object] = {
         "definitions": DEFINITIONS_VERSION,
@@ -2066,14 +2150,18 @@ async def _files_and_rows(
         if part_at is not None:
             doc["place"] = part_at[0]
             doc["location"] = [float(v) for v in part_at[1]]
-    rows = {
+    return {
         "doc": doc,
         "recipe": recorded,
         "params": {"values": dict(params), "types": dict(types)},
     }
-    # A copy made here and then given up by a loop shutting down is left under
-    # its claim until the process ends, and then for the sweep.
-    prepared = await asyncio.to_thread(solids._prepare, source, key, toolchain)
+
+
+async def _put_in_place(
+    store: Store, solids: SolidStore, key: str, prepared: _Prepared, rows: dict[str, object]
+) -> Stored:
+    """Put ``prepared`` in place under ``key`` and write its rows, under the key's lock,
+    and let its copy go whatever comes of it."""
     try:
         async with _locked(solids, key) as lock:
             try:
@@ -2099,6 +2187,166 @@ async def _files_and_rows(
         left = prepared.unclaim()
         if left is not None:
             await _removed(left)
+
+
+class _Together:
+    """One measurement of several solids, asked for by the threads each making one ready.
+
+    Each thread asks for its own solid and waits; once every thread has either
+    asked or said it will not, the solids asked for are measured in one go,
+    and each thread is handed its own answer.
+    """
+
+    def __init__(self, each: MeasureEach, threads: int) -> None:
+        self._each = each
+        self._turn = threading.Condition()
+        self._coming = threads
+        self._asked: list[tuple[bytes, int]] = []
+        self._answers: list[Measurement | SolidRefused] | None = None
+
+    def measure(self, solid: bytes, into: int) -> Measurement:
+        """What was measured of ``solid``, its files written into ``into``, once every
+        other thread's solid is measured with it; raises its refusal."""
+        with self._turn:
+            place = len(self._asked)
+            self._asked.append((solid, into))
+            self._arrived()
+            while self._answers is None:
+                self._turn.wait()
+            answer = self._answers[place]
+        if isinstance(answer, SolidRefused):
+            raise answer
+        return answer
+
+    def none(self) -> None:
+        """This thread asks for nothing: the rest are not kept waiting for it."""
+        with self._turn:
+            self._arrived()
+
+    def _arrived(self) -> None:
+        self._coming -= 1
+        if self._coming > 0 or not self._asked:
+            return
+        try:
+            answers = list(self._each(list(self._asked)))
+            if len(answers) != len(self._asked):
+                raise SolidRefused("the solids measured are not the solids sent")
+        except SolidRefused as refused:
+            answers = [refused] * len(self._asked)
+        except Exception as failed:  # noqa: BLE001 - each waiting put is refused with it
+            answers = [SolidRefused(f"the solids could not be measured: {failed}")] * len(
+                self._asked
+            )
+        self._answers = answers
+        self._turn.notify_all()
+
+
+async def store_solids(
+    store: Store,
+    solids: SolidStore,
+    puts: Sequence[Mapping[str, Any]],
+    *,
+    toolchains: dict[frozenset[str], str] | None = None,
+) -> list[Stored | Exception]:
+    """Store several built solids as :func:`store_solid` stores each, their copies
+    measured together.
+
+    Each of ``puts`` is ``{"source", "recipe", "params", "types", "built_on"}``,
+    as :func:`store_solid` takes them. Each solid is copied, keyed, measured,
+    put in place and recorded exactly as one stored alone is -- the store's
+    own copy of each is what is measured, before it is put in place -- but the
+    copies are measured in one request to the worker, side by side
+    (:attr:`SolidStore.measure_each`), where storing them one after another
+    would have each wait for a measurement of its own. With no such way to
+    measure, or one solid, each is stored by :func:`store_solid` in turn.
+
+    One answer a put, in order: what was stored, or what refused it, which
+    refuses that solid alone. Holds the store's turn among its puts for all of
+    them, waiting for it however long it takes.
+    """
+    if solids.measure_each is None or len(puts) < 2:
+        kept: list[Stored | Exception] = []
+        for put in puts:
+            try:
+                kept.append(
+                    await store_solid(
+                        store,
+                        solids,
+                        put["source"],
+                        **_asked(put),
+                        patient=True,
+                        toolchains=toolchains,
+                    )
+                )
+            except Exception as refused:  # noqa: BLE001 - this solid's answer; the rest go on
+                kept.append(refused)
+        return kept
+    gate = _one_at_a_time()
+    await gate.acquire()
+    try:
+        return await _to_its_end(_stored_together(store, solids, puts, toolchains))
+    finally:
+        gate.release()
+
+
+def _asked(put: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: put[name] for name in ("recipe", "params", "types", "built_on")}
+
+
+async def _stored_together(
+    store: Store,
+    solids: SolidStore,
+    puts: Sequence[Mapping[str, Any]],
+    toolchains: dict[frozenset[str], str] | None,
+) -> list[Stored | Exception]:
+    answers: list[Stored | Exception | None] = [None] * len(puts)
+    ready: dict[int, tuple[str, str, dict[str, object]]] = {}
+    for n, put in enumerate(puts):
+        try:
+            named = _named(put["built_on"])
+            key, toolchain = await asyncio.to_thread(
+                solids.key_of, put["recipe"], put["params"], put["types"], toolchains=toolchains
+            )
+            _keyed_as_built(named, toolchain)
+            rows = await _rows(put["recipe"], put["params"], put["types"], toolchain, key)
+            ready[n] = (key, toolchain, rows)
+        except (ItemKeyError, SolidRefused) as refused:
+            answers[n] = refused
+    together = _Together(solids.measure_each, len(ready))
+
+    def prepare(n: int) -> _Prepared:
+        asked = []
+
+        def measure(solid: bytes, into: int) -> Measurement:
+            asked.append(n)
+            return together.measure(solid, into)
+
+        key, toolchain, _rows_ = ready[n]
+        try:
+            return solids._prepare(puts[n]["source"], key, toolchain, measure)
+        finally:
+            if not asked:
+                together.none()
+
+    loop = asyncio.get_running_loop()
+    # A thread each: every one waits for the rest before any is measured, so
+    # fewer threads than solids would wait for ever.
+    with ThreadPoolExecutor(max_workers=max(1, len(ready))) as pool:
+        made = await asyncio.gather(
+            *(loop.run_in_executor(pool, prepare, n) for n in ready), return_exceptions=True
+        )
+    for n, prepared in zip(ready, made, strict=True):
+        if isinstance(prepared, BaseException):
+            if not isinstance(prepared, Exception):
+                raise prepared
+            answers[n] = prepared
+            continue
+        key, _toolchain, rows = ready[n]
+        try:
+            answers[n] = await _put_in_place(store, solids, key, prepared, rows)
+        except Exception as refused:  # noqa: BLE001 - this solid's answer; the rest go on
+            answers[n] = refused
+    return answers
 
 
 #: The nodes whose body may open with a docstring.

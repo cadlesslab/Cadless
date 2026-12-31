@@ -96,7 +96,7 @@ def imported(
 ) -> tuple[dict, list[dict]]:
     """The job an import of ``payload`` settles as, and each progress it told on the way.
 
-    ``read`` is set once a progress naming a leaf has been read, for a rebuild
+    ``read`` is set once a progress naming the second leaf as in flight has been read, for a rebuild
     that waits on it (:func:`read_at_a_leaf`): what is told is then read while
     the rebuild stands still, not caught as it passes.
     """
@@ -113,7 +113,8 @@ def settled(client: TestClient, job_id: str, read: threading.Event | None = None
             return job, told
         if "progress" in job and job["progress"] not in told:
             told.append(job["progress"])
-            if read is not None and "leaf" in job["progress"]:
+            in_flight = job["progress"].get("leaves_in_flight", [])
+            if read is not None and any(leaf_["index"] == 2 for leaf_ in in_flight):
                 read.set()
         assert time.monotonic() < give_up, "the import never settled"
         time.sleep(0.05)
@@ -121,19 +122,22 @@ def settled(client: TestClient, job_id: str, read: threading.Event | None = None
 
 @pytest.fixture
 def read_at_a_leaf(monkeypatch) -> threading.Event:
-    """Every rebuild waits, at its second leaf's turn, until the event this gives is
-    set: whoever reads the job sets it once it has read that leaf named."""
+    """Every rebuild sends a leaf a request, and waits, as it sends its second, until
+    the event this gives is set: whoever reads the job sets it once it has read
+    that leaf named."""
     read = threading.Event()
-    real = leafwise._Rebuild.leaf
+    real = leafwise._Rebuild._round
+    monkeypatch.setattr(leafwise, "ROUND_MOST", 1)
 
-    async def leaf_(self, number):
-        if number == 1:
-            self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
+    async def round_(self, numbers, alone):
+        if numbers == [1]:
+            self.progress.index, self.progress.id = 2, self.plan.ids[1]
+            self.progress.flight = ((2, self.plan.ids[1]),)
             while not read.is_set():
                 await asyncio.sleep(0.01)
-        return await real(self, number)
+        return await real(self, numbers, alone)
 
-    monkeypatch.setattr(leafwise._Rebuild, "leaf", leaf_)
+    monkeypatch.setattr(leafwise._Rebuild, "_round", round_)
     return read
 
 
@@ -211,7 +215,9 @@ def test_a_kit_imported_leaf_by_leaf_is_kept_as_one_whose_script_was_run(
     assert set(leaves["version"]) == set(script["version"])
     # While it ran, the job said how far it had come: read as it stood at its
     # second leaf, one had and one built.
-    at_second = next(view for view in told if view.get("leaf", {}).get("index") == 2)
+    at_second = next(
+        view for view in told if view.get("leaves_in_flight") == [{"index": 2, "id": "tab"}]
+    )
     assert at_second["leaf"] == {"index": 2, "id": "tab"}
     assert (at_second["phase"], at_second["leaves"]) == ("building", 3)
     assert (at_second["leaves_done"], at_second["leaves_built"]) == (1, 1)
@@ -477,25 +483,39 @@ def test_with_no_budget_for_kits_a_kit_is_built_as_its_script(tmp_path, monkeypa
 
 
 @measures
-def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finishes(
+def test_builds_sent_while_a_kit_s_leaves_are_in_flight_are_all_served_before_its_next_request(
     serving, monkeypatch
 ):
     client, _ = serving("data")
     quick = settings.model_copy(update={"exec_timeout_secs": 20.0})
     gate = worker._slots(settings.worker_max_builds)
     events, leaf_held, waited_out = [], threading.Event(), threading.Event()
-    real = worker._build_leaf
+    real, real_measured = worker._build_leaf, service.measure_each_locally
+    # Two leaves in flight at a time, whatever this machine has room for, and
+    # every leaf in the one request however slowly this machine builds one.
+    monkeypatch.setattr(leafwise, "ROUND_SECS", 600.0)
+    monkeypatch.setattr(
+        worker,
+        "_leaf_shares",
+        lambda config, wanted, *paths, **given: (2, config.worker_leaf_memory_bytes),
+    )
 
     def slow(recipe, *args, **kwargs):
         events.append("leaf")
         if events.count("leaf") == 1:
             # The first leaf holds the worker until each build sent meanwhile
-            # has waited longer than its own clock.
+            # has waited longer than its own clock; the kit's other leaves are
+            # built beside it meanwhile.
             leaf_held.set()
-            assert waited_out.wait(timeout=120)
+            assert waited_out.wait(timeout=180)
         return real(recipe, *args, **kwargs)
 
+    def measured(*args, **kwargs):
+        events.append("measured")
+        return real_measured(*args, **kwargs)
+
     monkeypatch.setattr(worker, "_build_leaf", slow)
+    monkeypatch.setattr(service, "measure_each_locally", measured)
     results = []
 
     def build():
@@ -510,6 +530,10 @@ def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finis
     for thread in builds:
         thread.start()
     _until(lambda: len(gate._waiting) == 3, "the builds never waited for the slot")
+    give_up = time.monotonic() + 180
+    while events.count("leaf") < 3:
+        assert time.monotonic() < give_up, "no leaf was built beside the one held"
+        time.sleep(0.05)
     time.sleep(quick.exec_timeout_secs + 1.0)
     waited_out.set()
     job, _ = settled(client, started.json()["id"])
@@ -519,5 +543,7 @@ def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finis
     assert [(ran.ok, ran.busy, ran.error) for ran in results] == [(True, False, None)] * 3
     assert job["state"] == "done", job
     assert job["result"]["rebuilt"]["leaves_built"] == 3
-    # Each build went before the kit's next leaf: slowed by one leaf, no more.
-    assert events[:5] == ["leaf", "build", "build", "build", "leaf"]
+    # Each build waited out the leaves in flight and went before the kit's
+    # next request, the measuring of what they built: slowed by one request,
+    # no more, and none refused.
+    assert events[:7] == ["leaf", "leaf", "leaf", "build", "build", "build", "measured"]
