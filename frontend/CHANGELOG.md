@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.4.2](https://github.com/cadlesslab/Cadless/compare/frontend-v2.4.1...frontend-v2.4.2) (2026-12-31)
+
+
+### Fixes
+
+* answer long node edits as jobs, list the parts of a version kept in solids, and publish a release's toolchain ([#250](https://github.com/cadlesslab/Cadless/issues/250)) ([6c7333a](https://github.com/cadlesslab/Cadless/commit/6c7333a8fda5d537d30361f9c50603f38906093c))
+* make a burst of node edits on a build with one principal as it did, and stop no change that has begun to write ([#254](https://github.com/cadlesslab/Cadless/issues/254)) ([8d8154c](https://github.com/cadlesslab/Cadless/commit/8d8154c75d94d0828c0a53422568b3785fa5ef61))
+
 ## [2.4.1](https://github.com/cadlesslab/Cadless/compare/frontend-v2.4.0...frontend-v2.4.1) (2026-12-29)
 
 
