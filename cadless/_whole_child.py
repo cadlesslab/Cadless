@@ -44,6 +44,9 @@ KIT = "kit.json"
 #: The most of an error the kernel raised that is said: its text can run long.
 _SAID_MOST = 500
 
+#: The bytes kept back for saying why the work failed.
+_RESERVE_BYTES = 4 * 1024 * 1024
+
 
 def solid_name(place: int) -> str:
     """The name of the file holding the solid at ``place`` among the kit's, beside the kit's file."""
@@ -189,9 +192,23 @@ def main(argv: list[str]) -> int:
         stream.write(f"{SENTINEL} {json.dumps(payload)}\n")
         stream.flush()
 
+    # Held from before the limit and let go at the first failure, so that a
+    # process with no memory left still has what saying why takes.
+    reserve = [bytearray(_RESERVE_BYTES)]
+
     def refused(why: str) -> int:
+        reserve.clear()
         emit({"ok": False, "error": why})
         return 1
+
+    def failed(what: str) -> int:
+        """Refuse for ``what`` failed, said as the memory it is where the process is at
+        its limit: there the kernel's checker fails a sound solid, and its
+        writer writes no file, as readily as either raises."""
+        reserve.clear()
+        if _at_its_memory():
+            return refused(f"{_PAST_ITS_MEMORY}; at its limit, {what[:_SAID_MOST]}")
+        return refused(what)
 
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     if len(argv) < 4 or not argv[2]:
@@ -219,7 +236,7 @@ def main(argv: list[str]) -> int:
             name, count, parts, scale = _read(kit_file)
             tree, prepared = _put_together(os.path.dirname(kit_file), name, count, parts, scale)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as unread:
-            return refused(f"the kit sent cannot be written as a whole: {unread}")
+            return failed(f"the kit sent cannot be written as a whole: {unread}")
         budget = child._Budget()
         try:
             with budget.writing(written):
@@ -228,11 +245,9 @@ def main(argv: list[str]) -> int:
             return refused(f"the whole's STEP was not written: {past}")
         except MemoryError:
             raise
-        except Exception as failed:  # noqa: BLE001 - the kernel's own exception types
-            if _at_its_memory():
-                return refused(_PAST_ITS_MEMORY)
-            said = f"{type(failed).__name__}: {failed}"[:_SAID_MOST]
-            return refused(f"the whole's STEP was not written: {said}")
+        except Exception as unwritten:  # noqa: BLE001 - the kernel's own exception types
+            said = f"{type(unwritten).__name__}: {unwritten}"[:_SAID_MOST]
+            return failed(f"the whole's STEP was not written: {said}")
     except MemoryError:
         return refused(_PAST_ITS_MEMORY)
     emit({"ok": True, "assembly_step_path": written, "part_count": len(parts), "solids": count})
