@@ -174,7 +174,7 @@ def test_a_bundled_solid_read_back_from_the_store_measures_as_the_one_built(step
     assert differences == []
 
 
-def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, levels=False):
+def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, check=None, levels=False):
     """``measure_solids`` as a worker answers it.
 
     With the HTTP, the worker's request model and its one-job guard between them
@@ -186,7 +186,7 @@ def _on_a_local_worker(kit, *, config, export_dir=None, kinds=None, levels=False
             sent,
             export_dir=there,
             scale=1.0,
-            check=None,
+            check=check,
             kinds=kinds,
             config=config,
             levels=levels,
