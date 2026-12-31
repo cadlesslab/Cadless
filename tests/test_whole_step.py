@@ -1,0 +1,377 @@
+"""A kit's whole STEP written from its stored solids, in a process that runs no code.
+
+A kit of more parts than one process measures has its whole written here: each
+distinct solid once, placed as often as the kit's parts place it. What holds
+that process is held here too: a measurement's memory, the request's clock, the
+cap on one file, and a request of no more solid bytes than the operator set.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import threading
+
+import pytest
+from build123d import Box, Cylinder
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from cadless import reaper, worker
+from cadless.assembly_tree import MAX_PARTS, bake
+from cadless.config import Settings
+from cadless.solid_bytes import encode
+from tests.live_server import LiveServer
+from tests.measuring import measures
+from tests.test_worker_items import _read_back
+from worker import service
+
+_HERE = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+_MIB = 1024 * 1024
+
+
+def _sent(shape) -> str:
+    return base64.b64encode(encode(bake(shape.solid(), 1.0))).decode("ascii")
+
+
+def _moved(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> list[float]:
+    return [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z]
+
+
+def _quarter(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> list[float]:
+    """A quarter turn about z, then a move."""
+    return [0.0, -1.0, 0.0, x, 1.0, 0.0, 0.0, y, 0.0, 0.0, 1.0, z]
+
+
+def _part(name: str, solid: int, location: list[float]) -> dict:
+    return {
+        "name": name,
+        "path": [],
+        "group_ids": [],
+        "color": None,
+        "solid": solid,
+        "location": location,
+    }
+
+
+def _kit(scale: float = 1.0) -> dict:
+    """A box three parts place, one of them turned, and a rod one part places."""
+    return {
+        "name": "",
+        "solids": [_sent(Box(3, 2, 2)), _sent(Cylinder(1, 4))],
+        "parts": [
+            _part("a", 0, _HERE),
+            _part("b", 0, _moved(x=10)),
+            _part("c", 0, _quarter(y=20)),
+            _part("rod", 1, _moved(z=30)),
+        ],
+        "scale": scale,
+    }
+
+
+_VOLUME = 3 * 12.0 + math.pi * 4.0
+_LOW, _HIGH = (-1.5, -1.0, -1.0), (11.5, 21.5, 32.0)
+
+
+def _cfg(**given) -> Settings:
+    return Settings(**{"worker_url": "", "exec_timeout_secs": 120, **given})
+
+
+@measures
+def test_the_whole_holds_each_distinct_solid_once_and_places_it_once_a_part(tmp_path):
+    result = worker.write_whole_locally(_kit(), export_dir=str(tmp_path), config=_cfg())
+
+    assert result.ok, result.error
+    assert result.assembly_step_path == str(tmp_path / "assembly.step")
+    assert os.listdir(tmp_path) == ["assembly.step"]
+    text = (tmp_path / "assembly.step").read_text()
+    # Two solids' geometry, however many parts place them, and a placement a part.
+    assert text.count("MANIFOLD_SOLID_BREP(") == 2
+    assert text.count("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 4
+    assert "PRODUCT('rod'" in text
+    # Each part where the kit places it: read back, the parts' box and volume.
+    (low, high), volume = _read_back(tmp_path / "assembly.step")
+    assert low == pytest.approx(_LOW, abs=1e-6)
+    assert high == pytest.approx(_HIGH, abs=1e-6)
+    assert volume == pytest.approx(_VOLUME, rel=1e-9)
+
+
+@measures
+def test_a_kit_in_other_units_has_its_whole_written_in_millimetres(tmp_path):
+    # The solids arrive in the kit's units, as the store keeps them, and the
+    # parts place them in those units: every length of the file is the scale's.
+    result = worker.write_whole_locally(_kit(25.4), export_dir=str(tmp_path), config=_cfg())
+
+    assert result.ok, result.error
+    (low, high), volume = _read_back(tmp_path / "assembly.step")
+    assert low == pytest.approx([25.4 * side for side in _LOW], abs=1e-4)
+    assert high == pytest.approx([25.4 * side for side in _HIGH], abs=1e-4)
+    assert volume == pytest.approx(_VOLUME * 25.4**3, rel=1e-9)
+    assert (tmp_path / "assembly.step").read_text().count("MANIFOLD_SOLID_BREP(") == 2
+
+
+@measures
+def test_the_whole_is_written_under_a_measurement_s_memory_and_leaves_nothing_past_it(tmp_path):
+    # The budget is what the work may take past the loaded kernel: a kit of
+    # hundreds of solids, which is written in full where it has a measurement's
+    # (below), is past a budget of nothing.
+    solids = [_sent(Box(1 + n / 100, 2, 2)) for n in range(300)]
+    parts = [_part(f"p{n}", n % 300, _moved(x=4.0 * n)) for n in range(600)]
+    kit = {"name": "", "solids": solids, "parts": parts, "scale": 1.0}
+    held = tmp_path / "held"
+    held.mkdir()
+
+    result = worker.write_whole_locally(
+        kit, export_dir=str(held), config=_cfg(worker_measure_memory_bytes=1)
+    )
+
+    assert not result.ok
+    assert "memory" in result.error.lower()
+    assert os.listdir(held) == []
+    given = worker.write_whole_locally(kit, export_dir=str(tmp_path), config=_cfg())
+    assert given.ok, given.error
+    text = (tmp_path / "assembly.step").read_text()
+    assert text.count("MANIFOLD_SOLID_BREP(") == 300
+    assert text.count("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 600
+
+
+@measures
+def test_a_whole_past_the_cap_on_one_file_is_refused_and_not_left_cut(tmp_path):
+    cfg = _cfg(worker_file_max_bytes=4096)
+
+    result = worker.write_whole_locally(_kit(), export_dir=str(tmp_path), config=cfg)
+
+    assert not result.ok
+    assert "4096" in result.error
+    assert os.listdir(tmp_path) == []
+
+
+@measures
+def test_a_whole_not_written_within_the_request_s_clock_ran_out_of_time(tmp_path):
+    cfg = _cfg(exec_timeout_secs=0.05)
+
+    result = worker.write_whole_locally(_kit(), export_dir=str(tmp_path), config=cfg)
+
+    assert not result.ok and result.timed_out
+    assert os.listdir(tmp_path) == []
+
+
+def _unplaced(kit: dict) -> None:
+    kit["parts"] = kit["parts"][:3]
+
+
+def _placing_nothing(kit: dict) -> None:
+    kit["parts"][0]["solid"] = 2
+
+
+def _mirrored(kit: dict) -> None:
+    kit["parts"][1]["location"] = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+def _no_solid(kit: dict) -> None:
+    kit["solids"][1] = base64.b64encode(b"not a solid").decode("ascii")
+
+
+def _one_part(kit: dict) -> None:
+    kit["solids"], kit["parts"] = kit["solids"][:1], kit["parts"][:1]
+
+
+def _no_scale(kit: dict) -> None:
+    kit["scale"] = -1.0
+
+
+@measures
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (_unplaced, "solid 1 is placed by no part"),
+        (_placing_nothing, "a: it places no solid that was sent"),
+        (_mirrored, "b: "),
+        (_no_solid, "rod: the bytes are not a solid's"),
+        (_one_part, "a whole is of several parts"),
+        (_no_scale, "the scale"),
+    ],
+    ids=["a solid unplaced", "no such solid", "a mirror", "no solid", "one part", "no scale"],
+)
+def test_a_kit_that_is_no_kit_of_placed_solids_is_refused_with_nothing_written(
+    tmp_path, change, why
+):
+    kit = _kit()
+    change(kit)
+
+    result = worker.write_whole_locally(kit, export_dir=str(tmp_path), config=_cfg())
+
+    assert not result.ok
+    assert why in result.error
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_whole_is_written_only_on_a_worker_and_into_a_directory(tmp_path):
+    with pytest.raises(RuntimeError):
+        worker.write_whole_locally(
+            _kit(), export_dir=str(tmp_path), config=_cfg(worker_url="http://worker:9000")
+        )
+
+    result = worker.write_whole(_kit(), export_dir=str(tmp_path), config=_cfg())
+    assert not result.ok and result.unavailable
+
+    nowhere = worker.write_whole_locally(_kit(), export_dir=None, config=_cfg())
+    assert not nowhere.ok and "directory" in nowhere.error
+
+
+def test_solids_past_what_the_operator_set_for_a_whole_are_refused_unsent(tmp_path):
+    # Nothing listens there: sent, the answer would be that no worker did.
+    cfg = _cfg(worker_url="http://127.0.0.1:9", worker_whole_max_bytes=64, data_dir=tmp_path)
+    kit = {**_kit(), "solids": [b"s" * 40, b"t" * 40]}
+
+    result = worker.write_whole(kit, export_dir=str(tmp_path), config=cfg, wall=5.0)
+
+    assert not result.ok and not result.unavailable
+    assert "80 bytes" in result.error and "64" in result.error
+
+
+def test_the_whole_s_request_is_read_to_the_whole_s_cap_and_a_measurement_s_to_its_own(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(service, "_stopped", None)
+    client = TestClient(service.app)
+    # Past either cap's room for parts, and no request anyone could read.
+    body = json.dumps({"solids": ["A" * (MAX_PARTS * 1024 + 4096)]})
+    sent = {"content": body, "headers": {"Content-Type": "application/json"}}
+
+    monkeypatch.setenv("CADLESS_WORKER_WHOLE_MAX_BYTES", "1024")
+    assert client.post("/whole", **sent).status_code == 413
+    assert client.post("/measure", **sent).status_code == 422
+
+    monkeypatch.delenv("CADLESS_WORKER_WHOLE_MAX_BYTES")
+    monkeypatch.setenv("CADLESS_WORKER_MEASURE_MAX_BYTES", "1024")
+    assert client.post("/whole", **sent).status_code == 422
+    assert client.post("/measure", **sent).status_code == 413
+
+
+def test_the_route_refuses_what_is_no_whole(monkeypatch, tmp_path):
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(service, "_stopped", None)
+    client = TestClient(service.app)
+    part = _part("a", 0, _HERE)
+    whole = {"solids": ["AAAA"], "parts": [part, part], "export_dir": str(tmp_path / "run")}
+
+    assert client.post("/whole", json={**whole, "solids": []}).status_code == 422
+    assert client.post("/whole", json={**whole, "parts": [part]}).status_code == 422
+    assert client.post("/whole", json={**whole, "scale": 0}).status_code == 422
+    assert client.post("/whole", json={**whole, "export_dir": None}).status_code == 422
+
+
+@pytest.fixture
+def on_a_worker(tmp_path, monkeypatch):
+    """The worker service on loopback in this process, and the settings that reach it."""
+    monkeypatch.setattr(reaper, "take_charge", lambda: None)
+    monkeypatch.setattr(reaper, "running", frozenset)
+    monkeypatch.setattr(reaper, "stop_all_since", lambda before: None)
+    monkeypatch.setattr(service, "_stopped", None)
+    data = tmp_path / "data"
+    monkeypatch.setenv("CADLESS_WORKER_STAGING_DIR", str(data / "worker-staging"))
+    live = LiveServer(service.app).start()
+    try:
+        yield Settings(
+            worker_url=f"http://127.0.0.1:{live.port}",
+            data_dir=data,
+            worker_staging_dir=data / "worker-staging",
+        )
+    finally:
+        live.stop()
+
+
+def _solids_as_bytes(kit: dict) -> dict:
+    return {**kit, "solids": [base64.b64decode(data) for data in kit["solids"]]}
+
+
+@measures
+def test_the_api_has_the_worker_write_a_whole_and_takes_the_one_file(on_a_worker, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+
+    result = worker.write_whole(
+        _solids_as_bytes(_kit()), export_dir=str(out), config=on_a_worker, wall=120.0
+    )
+
+    assert result.ok, result.error
+    assert result.assembly_step_path == str(out / "assembly.step")
+    assert os.listdir(out) == ["assembly.step"]
+    assert _read_back(out / "assembly.step")[1] == pytest.approx(_VOLUME, rel=1e-9)
+    # Nothing of the request is left in staging.
+    assert os.listdir(on_a_worker.worker_staging_root) == []
+
+
+def test_a_whole_s_request_is_one_of_a_kit_s_on_the_clock_it_was_given(monkeypatch):
+    # As a kit's leaves are sent: a build that finds it ahead waits it out and
+    # goes before the kit's next request, and the worker is held for its clock.
+    asked = []
+
+    def delegate(route, body, export_dir, cfg, wall, *, kit=False, **_):
+        asked.append((route, wall, kit, sorted(body)))
+        return worker.ExecResult(ok=True)
+
+    monkeypatch.setattr(worker, "_delegate", delegate)
+    cfg = _cfg(worker_url="http://worker:9000", bake_exec_timeout_secs=300.0)
+    kit = _solids_as_bytes(_kit())
+
+    worker.write_whole(kit, export_dir="out", config=cfg, wall=7.0)
+    worker.write_whole(kit, export_dir="out", config=cfg)
+
+    fields = ["name", "parts", "scale", "solids"]
+    assert asked == [("/whole", 7.0, True, fields), ("/whole", 300.0, True, fields)]
+
+
+def test_a_worker_without_the_route_is_one_of_an_earlier_release(tmp_path):
+    live = LiveServer(FastAPI()).start()
+    try:
+        cfg = Settings(worker_url=f"http://127.0.0.1:{live.port}", data_dir=tmp_path / "data")
+        result = worker.write_whole(
+            _solids_as_bytes(_kit()), export_dir=str(tmp_path), config=cfg, wall=5.0
+        )
+    finally:
+        live.stop()
+
+    assert not result.ok and result.unavailable
+    assert worker.of_an_earlier_release(result)
+
+
+@measures
+def test_a_build_sent_while_a_whole_is_written_is_answered_busy_not_run_beside_it(
+    on_a_worker, tmp_path, monkeypatch
+):
+    # One job at a time on the worker, the whole's among them: no build's code
+    # runs while the stored solids of another's kit are in its hands.
+    writing, release, real = threading.Event(), threading.Event(), service.write_whole_locally
+
+    def held(kit, **given):
+        writing.set()
+        release.wait(timeout=30)
+        return real(kit, **given)
+
+    monkeypatch.setattr(service, "write_whole_locally", held)
+    out = tmp_path / "out"
+    out.mkdir()
+    results = []
+    whole = threading.Thread(
+        target=lambda: results.append(
+            worker.write_whole(
+                _solids_as_bytes(_kit()), export_dir=str(out), config=on_a_worker, wall=120.0
+            )
+        )
+    )
+    whole.start()
+    try:
+        assert writing.wait(timeout=30)
+        client = TestClient(service.app)
+        busy = client.post("/run", json={"code": "result = 1"})
+    finally:
+        release.set()
+        whole.join(timeout=120)
+
+    assert busy.status_code == 503 and busy.headers.get("Retry-After") == "1"
+    assert results[0].ok, results[0].error
