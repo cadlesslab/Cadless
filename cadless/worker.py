@@ -438,6 +438,11 @@ _ENDED_FROM_OUTSIDE = {
 }
 
 
+#: How the report of a child that held itself to a memory limit, and ended on a
+#: signal, closes: which of the two it was cannot be told.
+_OR_ITS_MEMORY = "a crash, or past its memory limit"
+
+
 def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[str, bool]:
     """What a child a signal ended, ``-returncode``, is reported as, and whether it ran out of time.
 
@@ -459,7 +464,7 @@ def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[s
     except ValueError:
         name = f"signal {number}"
     if memory_limited:
-        return f"ended on {name}: a crash, or past its memory limit", False
+        return f"ended on {name}: {_OR_ITS_MEMORY}", False
     return f"crashed ({name})", False
 
 
@@ -1128,11 +1133,17 @@ def write_whole_locally(
             del solid
         short = _whole_room(config, sent, root, own, meminfo) if _HOLDS else None
         if short is not None:
+            # How much room this worker has is its operator's to read, here.
+            logger.warning(
+                "a kit's whole was not started: this worker has room for %d bytes and the "
+                "whole's process may take %d (CADLESS_WORKER_WHOLE_MEMORY_BYTES)",
+                *short,
+            )
             return ExecResult(
                 ok=False,
                 error=(
-                    f"the worker has room for {short[0]} bytes and the whole's process may "
-                    f"take {short[1]} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+                    "the worker has no room for the memory a whole's process is given "
+                    "(CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
                 ),
             )
         kit_file = os.path.join(tmp, _whole_child.KIT)
@@ -1154,6 +1165,11 @@ def write_whole_locally(
         )
         if not ran.ok:
             remove_written_since(export_dir, before)
+            if (ran.error or "").endswith(_OR_ITS_MEMORY):
+                # Ended on a signal, as the kernel often does at its limit:
+                # the limit is named, as the child names it where it can.
+                named = f"{ran.error} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+                ran = replace(ran, error=named)
         return ran
 
 

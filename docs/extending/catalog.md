@@ -533,16 +533,19 @@ solids: one request to the worker (`POST /whole`) carries each distinct solid
 once and every part's placement, and a process there that runs no code and
 measures nothing writes the file as an assembly of instances, a solid's
 geometry in it once however many parts place it, in millimetres. That process
-has a memory of its own (`CADLESS_WORKER_WHOLE_MEMORY_BYTES`, a measurement's
-512 MiB where nothing is set, and started only where the worker's memory cap
+has a memory of its own (`CADLESS_WORKER_WHOLE_MEMORY_BYTES`, 512 MiB: a
+default of its own, equal to a measurement's and not following
+`CADLESS_WORKER_MEASURE_MEMORY_BYTES` where that is changed; started only
+where the worker's memory cap
 has room for it; the worker runs no other job beside it), the bake
 clock or what is left of the kit's budget, and the cap on one file
 (`CADLESS_WORKER_FILE_MAX_BYTES`); the request is one of the kit's, so another
 build waits it out and goes before the kit's next. It is sent only for a kit of
 at most `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` parts (2,000, every part a kit may
 place; `0` writes none) whose solids come to at most
-`CADLESS_WORKER_WHOLE_MAX_BYTES` (16 MiB, what a measurement carries and about
-what the default memory writes a whole of; set on the API and the worker
+`CADLESS_WORKER_WHOLE_MAX_BYTES` (16 MiB: a default of its own, equal to
+`CADLESS_WORKER_MEASURE_MAX_BYTES`'s and not following it, and about what the
+default memory writes a whole of; set on the API and the worker
 alike: each holds a request of that size while it is sent and read). A kit past either,
 one whose whole STEP the process did not finish, or one the file would take past
 what an import keeps of a kit, is imported without `assembly.step`, with

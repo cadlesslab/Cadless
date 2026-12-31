@@ -314,9 +314,12 @@ From the release that writes a kit's whole STEP from its stored solids:
   worker must be of one release, as before.
 - Three settings bound it, all new: `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` on
   the API (2,000; `0` writes no such file), `CADLESS_WORKER_WHOLE_MAX_BYTES`
-  on the API and the worker alike (16 MiB of solids a request, as a
-  measurement carries), and `CADLESS_WORKER_WHOLE_MEMORY_BYTES` on the worker
-  (512 MiB, as a measurement has): the memory the process that writes the
+  on the API and the worker alike (16 MiB of solids a request), and
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES` on the worker (512 MiB). Both defaults
+  are fixed numbers, the ones the measurement's settings have; neither
+  follows `CADLESS_WORKER_MEASURE_MAX_BYTES` or
+  `CADLESS_WORKER_MEASURE_MEMORY_BYTES` where those are changed. The second
+  is the memory the process that writes the
   file may take, a setting of its own so that hosting a large kit gives no
   measurement a larger budget. That process also writes no file past
   `CADLESS_WORKER_FILE_MAX_BYTES`. A kit past any of them is imported
@@ -324,8 +327,27 @@ From the release that writes a kit's whole STEP from its stored solids:
 - The worker runs one job at a time, so nothing runs beside that process. It
   is started only where the worker's memory cap has room for its kernel, its
   memory, the solids sent, the largest file a build may write and a holder;
-  otherwise the note says how much room the worker had and how much the
-  process may take.
+  otherwise the kit is imported without the file, the note names the
+  setting, and the worker's log says how much room it had and how much the
+  process may take. The check is what keeps that process from taking the
+  worker down with it: neither it nor a measuring process raises its own
+  `oom_score_adj`, so under a cap the kernel is as likely to end the
+  worker's service as the process past it. Where the worker's cgroup is of
+  version 1, or its cap cannot be read, nothing is checked, and the cap on
+  the worker's container is the only bound.
+- A whole past its memory is usually said as that, naming
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES`, whether its process says so itself or
+  ends on a signal. A kernel with no memory left can also stay inside a call
+  until the request's clock ends it; the note then says the whole STEP was
+  not written within that clock.
+- A worker of the release before this one has no `POST /whole`: an import
+  of a kit of more than 64 parts stops there, once its leaves are built and
+  stored, saying the worker is an earlier release without that route. Update
+  both and send the package again; only the whole is then made.
+- The whole's STEP states no time it was written at, as a stored solid's
+  states none: the same kit imported twice keeps the same bytes. The whole
+  STEP of a kit of at most 64 parts is written by the measuring process as
+  before, and still states the time.
 - Measured on a worker of two processors and 4,096 MiB, with two real kits.
   The kit of 151 solids and 204 parts keeps its whole STEP at the defaults:
   7.9 MB of solids sent, a file of 31.7 MB, written in 12 s by a process that

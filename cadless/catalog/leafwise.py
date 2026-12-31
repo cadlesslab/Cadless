@@ -111,6 +111,7 @@ from cadless.solid_store import (
     Stored,
     complete_solid,
     store_solids,
+    undate_step_file,
 )
 from cadless.store import Store
 from cadless.toolchain_report import shown
@@ -166,11 +167,19 @@ _EARLIER_WORKER = (
     "kit leaf by leaf: update the worker and the API together"
 )
 
+#: The same where it has every route but the whole STEP's: it built the kit's
+#: leaves, and is not said to be unable to.
+_NO_WHOLE_ROUTE = (
+    "the build worker runs an earlier release than this API, one without the route a "
+    "kit's whole STEP is written by: update the worker and the API together"
+)
 
-def _no_result(what: str, done: str, result) -> RebuildUnavailable:
-    """Why ``what`` was not ``done`` (``built``, ``written``), of a request no worker took."""
+
+def _no_result(what: str, done: str, result, earlier: str = _EARLIER_WORKER) -> RebuildUnavailable:
+    """Why ``what`` was not ``done`` (``built``, ``written``), of a request no worker took;
+    ``earlier`` is what is said of a worker that has no route for it."""
     if of_an_earlier_release(result):
-        return RebuildUnavailable(f"{what} could not be {done}: {_EARLIER_WORKER}")
+        return RebuildUnavailable(f"{what} could not be {done}: {earlier}")
     if result.busy:
         return RebuildUnavailable(
             f"{what} could not be {done} now: the build worker was busy with other builds",
@@ -1020,12 +1029,27 @@ class _Rebuild:
         without it.
 
         The kit is imported without the file wherever the worker took the
-        request and did not write it. Raises
-        :class:`~cadless.catalog.rebuild.RebuildUnavailable` where no worker
-        took it, as for any request of the kit's: sent again, the import goes
-        on from its stored leaves.
+        request and did not write it, and where the kit's budget is spent
+        before it is asked: every leaf is built and every other file written
+        by then, and the kit is not refused for a file it can do without.
+        Raises :class:`~cadless.catalog.rebuild.RebuildUnavailable` where no
+        worker took it, as for any request of the kit's: sent again, the
+        import goes on from its stored leaves. So does a worker of an earlier
+        release, which has no route for it: the two are of one release or the
+        import says they are not, and a kit kept without its file there would
+        leave the mismatch standing with nothing said of it.
+
+        The file's header states no time it was written at, as a stored
+        solid's states none, so the same kit imported twice keeps the same
+        bytes.
         """
         plan, settings = self.plan, self.settings
+        spent = (
+            f"The {settings.import_kit_budget_secs:g} s an import is given to rebuild a kit "
+            "(CADLESS_IMPORT_KIT_BUDGET_SECS) were spent before its whole STEP was written"
+        )
+        if self.until - self.clock() <= 0:
+            return spent
         most = settings.import_kit_whole_max_parts
         if len(plan.parts) > most:
             return (
@@ -1042,7 +1066,11 @@ class _Rebuild:
                     "(CADLESS_WORKER_WHOLE_MAX_BYTES, set on the API and the worker alike)"
                 )
         what = "the kit's whole STEP"
-        wall = self._wall("its whole STEP was written")
+        try:
+            wall = self._wall("its whole STEP was written")
+        except RebuildRefused:
+            # Spent while the solids were read: the same answer as before them.
+            return spent
         out = self.directory / "whole"
         await asyncio.to_thread(out.mkdir)
         try:
@@ -1059,7 +1087,7 @@ class _Rebuild:
             del kit
             if result.unavailable:
                 logger.warning("%s could not be sent to the worker: %s", what, result.error)
-                raise _no_result(what, "written", result)
+                raise _no_result(what, "written", result, _NO_WHOLE_ROUTE)
             if result.timed_out:
                 return f"Its whole STEP was not written within {wall:g} s"
             written = out / ASSEMBLY_FILES["assembly_step"]
@@ -1075,6 +1103,7 @@ class _Rebuild:
                     f"Its whole STEP of {size} bytes would take the kit's files past the "
                     f"{MOST_KIT_KEPT_BYTES} bytes an import keeps of a kit"
                 )
+            await asyncio.to_thread(undate_step_file, written)
             written.rename(self.directory / written.name)
             return None
         finally:

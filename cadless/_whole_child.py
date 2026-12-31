@@ -57,10 +57,19 @@ class _Refused(ValueError):
     """The kit sent is not one a whole is written of; why, in a sentence."""
 
 
+#: What is said of a name no build gives a part. The name is not repeated: it
+#: is whatever the caller sent, and is refused for what it holds.
+_NO_NAME = "a name in it is not one a build gives a part"
+
+
 def _read(kit_file: str) -> tuple[str, int, list[dict], float]:
     """The kit ``kit_file`` describes, as its name, how many solids it has, its parts
     and its scale. Raises :class:`_Refused` for one that does not read."""
-    from cadless.assembly_tree import MAX_PARTS, NAME_MAX  # noqa: PLC0415 - lazy: the kernel's
+    from cadless.assembly_tree import (  # noqa: PLC0415 - lazy: the kernel's
+        MAX_PARTS,
+        NAME_MAX,
+        readable,
+    )
 
     with open(kit_file, encoding="utf-8") as fh:  # trusted path from parent
         kit = json.load(fh)
@@ -69,6 +78,8 @@ def _read(kit_file: str) -> tuple[str, int, list[dict], float]:
     name, solids, parts, scale = (kit.get(key) for key in ("name", "solids", "parts", "scale"))
     if not isinstance(name, str) or len(name) > NAME_MAX:
         raise _Refused(f"the kit's name is not text of at most {NAME_MAX} characters")
+    if name and not readable(name):
+        raise _Refused(_NO_NAME)
     if isinstance(scale, bool) or not isinstance(scale, int | float):
         raise _Refused(f"the scale {scale!r} is not a number")
     if not math.isfinite(scale) or not 0 < scale <= MOST_EXPORT_SCALE:
@@ -99,7 +110,7 @@ def _put_together(directory: str, name: str, count: int, parts: list[dict], scal
     from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec  # noqa: PLC0415 - lazy, as above
     from OCP.TopLoc import TopLoc_Location  # noqa: PLC0415 - lazy, as above
 
-    from cadless.assembly_tree import BuildTree, PartNode  # noqa: PLC0415 - lazy, as above
+    from cadless.assembly_tree import BuildTree, PartNode, readable  # noqa: PLC0415 - lazy
     from cadless.exporters import Prepared  # noqa: PLC0415 - lazy, as above
     from cadless.solid_bytes import (  # noqa: PLC0415 - lazy, as above
         _named,
@@ -109,6 +120,11 @@ def _put_together(directory: str, name: str, count: int, parts: list[dict], scal
     )
 
     read = [_part(index, part) for index, part in enumerate(parts)]
+    # Held to what a build's own labels are, as well as to their length: each
+    # is written into the file as a product's name, and the route is not only
+    # a kit's to call.
+    if not all(readable(label) for part_name, path, *_ in read for label in (part_name, *path)):
+        raise _Refused(_NO_NAME)
     placing: dict[int, list[str]] = {}
     for (part_name, *_), part in zip(read, parts, strict=True):
         solid = part.get("solid")

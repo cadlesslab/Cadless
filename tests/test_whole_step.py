@@ -126,12 +126,15 @@ def test_the_whole_is_written_under_a_memory_of_its_own_and_leaves_nothing_past_
     held = tmp_path / "held"
     held.mkdir()
 
-    result = worker.write_whole_locally(
-        kit, export_dir=str(held), config=_cfg(worker_whole_memory_bytes=1)
-    )
+    starved = _cfg(worker_whole_memory_bytes=1, exec_timeout_secs=60)
+
+    result = worker.write_whole_locally(kit, export_dir=str(held), config=starved)
 
     assert not result.ok
-    assert "CADLESS_WORKER_WHOLE_MEMORY_BYTES" in result.error
+    # Named as the setting it is wherever the process ends, by its own word or
+    # on a signal. A kernel with no memory left can also stay inside a call:
+    # seen once in some dozens of runs, and that is what the clock ends.
+    assert result.timed_out or "CADLESS_WORKER_WHOLE_MEMORY_BYTES" in result.error
     assert os.listdir(held) == []
     # Its own memory, and not a measurement's: that one set to nothing leaves
     # the whole what it is given.
@@ -145,7 +148,7 @@ def test_the_whole_is_written_under_a_memory_of_its_own_and_leaves_nothing_past_
 
 
 def test_a_whole_the_worker_has_no_room_for_is_refused_before_its_process_starts(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     # One job runs on the worker at a time, so a whole's process has the
     # worker to itself; what is asked is that the worker's own cap has room
@@ -170,10 +173,12 @@ def test_a_whole_the_worker_has_no_room_for_is_refused_before_its_process_starts
     short = cgroup("short", memory_max=str(needed + 100 * _MIB - 1), memory_current=100 * _MIB)
     refused = worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **short)
     assert not refused.ok and started == []
-    assert (
-        f"the worker has room for {needed - 1} bytes and the whole's process may take "
-        f"{needed} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
-    ) in refused.error
+    # The caller is told the setting; how much room this worker had is its own log's.
+    assert refused.error == (
+        "the worker has no room for the memory a whole's process is given "
+        "(CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+    )
+    assert f"room for {needed - 1} bytes" in caplog.text and f"may take {needed}" in caplog.text
 
     enough = cgroup("enough", memory_max=str(needed + 100 * _MIB), memory_current=100 * _MIB)
     assert worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **enough).ok
@@ -187,6 +192,23 @@ def test_a_whole_the_worker_has_no_room_for_is_refused_before_its_process_starts
     unread = cgroup("unread", memory_max=None, memory_current=None)
     assert worker.write_whole_locally(kit, export_dir=str(out), config=cfg, **unread).ok
     assert len(started) == 3
+
+
+def test_a_whole_s_process_that_ended_on_a_signal_is_said_with_the_memory_setting(
+    tmp_path, monkeypatch
+):
+    # At its limit the kernel ends on the signal of a crash as often as it
+    # raises: which of the two it was cannot be told, and the limit is named.
+    ended = worker.ended_on_signal(-11, memory_limited=True)[0]
+    monkeypatch.setattr(
+        worker, "_run_child", lambda *a, **k: worker.ExecResult(ok=False, error=ended)
+    )
+
+    result = worker.write_whole_locally(_kit(), export_dir=str(tmp_path), config=_cfg())
+
+    assert result.error == (
+        "ended on SIGSEGV: a crash, or past its memory limit (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+    )
 
 
 @measures
@@ -269,6 +291,27 @@ def _no_scale(kit: dict) -> None:
     kit["scale"] = -1.0
 
 
+def _placed_solid(kit: dict) -> None:
+    from build123d import Pos  # noqa: PLC0415 - the kernel, only for this
+
+    kit["solids"][1] = base64.b64encode(encode((Pos(1, 0, 0) * Cylinder(1, 4)).solid())).decode()
+
+
+def _a_bell_in_a_part_s_name(kit: dict) -> None:
+    kit["parts"][0]["name"] = "a\x07" + "z" * 100
+
+
+def _a_blank_group(kit: dict) -> None:
+    kit["parts"][0] |= {"path": ["\u200b"], "group_ids": [0]}
+
+
+def _a_line_in_the_kit_s_name(kit: dict) -> None:
+    kit["name"] = "two\nlines"
+
+
+_NO_NAME = "the kit sent cannot be written as a whole: a name in it is not one a build gives a part"
+
+
 @measures
 @pytest.mark.parametrize(
     ("change", "why"),
@@ -279,8 +322,17 @@ def _no_scale(kit: dict) -> None:
         (_no_solid, "rod: the bytes are not a solid's"),
         (_one_part, "a whole is of several parts"),
         (_no_scale, "the scale"),
+        (_placed_solid, "rod: its solid was sent placed, where only a part places one"),
     ],
-    ids=["a solid unplaced", "no such solid", "a mirror", "no solid", "one part", "no scale"],
+    ids=[
+        "a solid unplaced",
+        "no such solid",
+        "a mirror",
+        "no solid",
+        "one part",
+        "no scale",
+        "a solid sent placed",
+    ],
 )
 def test_a_kit_that_is_no_kit_of_placed_solids_is_refused_with_nothing_written(
     tmp_path, change, why
@@ -292,6 +344,26 @@ def test_a_kit_that_is_no_kit_of_placed_solids_is_refused_with_nothing_written(
 
     assert not result.ok
     assert why in result.error
+    assert os.listdir(tmp_path) == []
+
+
+@measures
+@pytest.mark.parametrize(
+    "change",
+    [_a_bell_in_a_part_s_name, _a_blank_group, _a_line_in_the_kit_s_name],
+    ids=["a part", "a group", "the kit"],
+)
+def test_a_name_no_build_gives_a_part_is_refused_in_words_that_repeat_none_of_it(tmp_path, change):
+    # A kit's own names are held to a few characters long before they are sent;
+    # the worker's route is not only a kit's to call, and what it is sent is
+    # written into the file as a product's name.
+    kit = _kit()
+    change(kit)
+
+    result = worker.write_whole_locally(kit, export_dir=str(tmp_path), config=_cfg())
+
+    assert not result.ok
+    assert result.error == _NO_NAME
     assert os.listdir(tmp_path) == []
 
 

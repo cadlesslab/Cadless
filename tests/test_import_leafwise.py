@@ -380,6 +380,22 @@ def test_a_whole_step_past_the_cap_on_one_file_leaves_the_kit_imported_without_i
 
 
 @measures
+def test_a_kit_imported_twice_keeps_the_same_whole_step_byte_for_byte(built, monkeypatch):
+    # A stored solid's STEP states no time it was written at, so the same solid
+    # is the same file; the whole written of those solids states none either.
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
+    items, root = helpers_kit()
+
+    _script, (_first, first_dir) = built(items, root)
+    time.sleep(1.1)  # the header's time is told to the second
+    _script, (_again, again_dir) = built(items, root)
+
+    first = (first_dir / "assembly.step").read_bytes()
+    assert b"'1970-01-01T00:00:00'" in first[:400]
+    assert (again_dir / "assembly.step").read_bytes() == first
+
+
+@measures
 def test_a_whole_step_that_would_take_the_kit_past_what_an_import_keeps_is_not_kept(
     built, monkeypatch
 ):
@@ -907,8 +923,9 @@ class _Worker:
         #: what the worker says of it, and nothing is written of one with an error.
         self.fate: dict[str, list[dict]] = {}
         self.during = lambda: None
-        #: What a request for the whole's STEP is answered, where it is not written.
-        self.whole: worker.ExecResult | None = None
+        #: What a request for the whole's STEP is answered, where it is not written;
+        #: or what leaves something else in its directory and answers.
+        self.whole = None
 
     def run_leaves(self, leaves, *, export_dir, config, wall, lasting, alone):
         """One request of leaves to build: each written as a worker writes it, unless
@@ -940,6 +957,8 @@ class _Worker:
             {"whole": [len(data) for data in kit["solids"]], "parts": len(kit["parts"])}
             | {"wall": wall, "scale": scale, "built": False, "key": None, "kit": True}
         )
+        if callable(self.whole):
+            return self.whole(Path(export_dir))
         if self.whole is not None:
             return self.whole
         (Path(export_dir) / ASSEMBLY_FILES["assembly_step"]).write_bytes(b"the whole\n")
@@ -1585,16 +1604,74 @@ def test_a_whole_step_the_worker_did_not_write_leaves_the_kit_imported_without_i
     assert len(kit.parts) == WHOLE_MOST_PARTS + 1
 
 
+def test_a_link_left_where_the_whole_step_goes_is_not_kept_as_the_kit_s(stood_in, tmp_path):
+    # What is taken out of staging is a file; held to it here as well, so that
+    # nothing put in its place before it is kept is kept as the kit's.
+    elsewhere = tmp_path / "elsewhere.step"
+    elsewhere.write_bytes(b"another file\n")
+
+    def linked(out: Path) -> worker.ExecResult:
+        (out / "assembly.step").symlink_to(elsewhere)
+        return worker.ExecResult(ok=True)
+
+    stood_in.worker.whole = linked
+
+    kit = stood_in(_plan(WHOLE_MOST_PARTS + 1))
+
+    assert kit.said["assembly_step"] is False
+    assert "Its whole STEP could not be written (the worker left none)" in kit.said["note"]
+    assert not (kit.directory / "assembly.step").exists()
+    assert not (kit.directory / "assembly.step").is_symlink()
+
+
+def test_a_kit_whose_budget_is_spent_before_its_whole_step_is_kept_without_it(stood_in, tmp_path):
+    # Every leaf is built and every other file written by then: refused there,
+    # the kit was lost for a file it can do without, and was said to be too large.
+    def clock() -> float:
+        return 101.0 if any(tmp_path.glob("kit-*/assembly.glb")) else 0.0
+
+    kit = stood_in(_plan(WHOLE_MOST_PARTS + 1), clock=clock, import_kit_budget_secs=100.0)
+
+    assert kit.said["assembly_step"] is False
+    assert len(kit.parts) == WHOLE_MOST_PARTS + 1
+    assert (
+        "The 100 s an import is given to rebuild a kit (CADLESS_IMPORT_KIT_BUDGET_SECS) were "
+        "spent before its whole STEP was written, so no STEP of the whole is kept; each "
+        "solid's STEP is."
+    ) in kit.said["note"]
+    assert not any("whole" in asked for asked in stood_in.worker.asked)
+
+
+_NO_ROUTE = "the worker is of a release that cannot do this: HTTP Error 404: Not Found"
+
+
 @pytest.mark.parametrize(
-    ("answer", "transient"),
+    ("answer", "transient", "why"),
     [
-        (worker.ExecResult(ok=False, unavailable=True, busy=True, error="busy"), True),
-        (worker.ExecResult(ok=False, unavailable=True, error="worker unreachable"), False),
+        (
+            worker.ExecResult(ok=False, unavailable=True, busy=True, error="busy"),
+            True,
+            "could not be written now: the build worker was busy with other builds",
+        ),
+        (
+            worker.ExecResult(ok=False, unavailable=True, error="worker unreachable"),
+            False,
+            "could not be written: the build worker gave no result",
+        ),
+        (
+            # Named as the release it is, and not as one that cannot build a
+            # kit leaf by leaf: it has just built this one's leaves.
+            worker.ExecResult(ok=False, unavailable=True, error=_NO_ROUTE),
+            False,
+            "could not be written: the build worker runs an earlier release than this API, "
+            "one without the route a kit's whole STEP is written by: update the worker and "
+            "the API together",
+        ),
     ],
-    ids=["busy", "away"],
+    ids=["busy", "away", "an earlier release"],
 )
 def test_a_whole_step_no_worker_took_stops_the_import_as_any_request_of_it_does(
-    stood_in, answer, transient
+    stood_in, answer, transient, why
 ):
     # Its leaves are kept, so sending the package again goes on from the whole:
     # answered as imported, the kit would be without the file for good.
@@ -1604,7 +1681,7 @@ def test_a_whole_step_no_worker_took_stops_the_import_as_any_request_of_it_does(
         stood_in(_plan(WHOLE_MOST_PARTS + 1))
 
     assert stopped.value.transient is transient
-    assert "the kit's whole STEP could not be written" in str(stopped.value)
+    assert str(stopped.value) == f"the kit's whole STEP {why}"
 
 
 def test_a_whole_that_did_not_finish_is_said_so_not_said_to_be_too_many_parts(
