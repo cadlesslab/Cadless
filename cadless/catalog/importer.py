@@ -15,6 +15,7 @@ is half-written is a catalog item that is half-there.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -268,9 +269,25 @@ def may_change(caller: str, item_dir: Path) -> bool:
     return installer == caller if installer is not None else caller == LOCAL.key
 
 
+#: What opens the directory name of an id that folds to none, and how many hex
+#: digits of the id's digest follow it.
+_UNFOLDED, _UNFOLDED_HEX = "id-", 16
+
+
 def _dir_name(item_id: str) -> str:
-    """The directory an import of ``item_id`` lands in, empty when the id has none."""
-    return _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+    """The directory an import of ``item_id`` lands in, empty when the id has none.
+
+    The id's ASCII letters and digits, lowered, with every run of anything else
+    a hyphen. An id whose letters and digits are all of another script folds
+    to nothing that way; it is named by a digest of the id instead, which is
+    as fixed for the id as its fold would be. So an id written in one script
+    alone has a directory, and every id that had one keeps the one it had.
+    Empty for an id with no letter or digit of any script.
+    """
+    folded = _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+    if folded or not any(character.isalnum() for character in item_id):
+        return folded
+    return _UNFOLDED + hashlib.sha256(item_id.encode("utf-8")).hexdigest()[:_UNFOLDED_HEX]
 
 
 # How a provenance sentence opens, for an arrival that writes one. The prefix
