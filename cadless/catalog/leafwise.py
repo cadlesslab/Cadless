@@ -73,7 +73,7 @@ from cadless.closure import ClosureRefused, ResolvedLeaf, _stored, resolve
 from cadless.config import Settings
 from cadless.item_key import ItemKeyError
 from cadless.server_paths import told
-from cadless.solid_store import SolidRefused, SolidStore
+from cadless.solid_store import LEVELS, STEP, SolidRefused, SolidStore, complete_solid
 from cadless.store import Store
 from cadless.toolchain_report import shown
 from cadless.worker import ExecResult, ToolchainUnnamed, named_toolchain, run_items
@@ -257,7 +257,8 @@ async def rebuild_kit(
     the bake clock or what is left of the kit's budget
     (``settings.import_kit_budget_secs``) where that is less; each stored under
     its key as soon as it is built, before the next is started. A leaf the
-    store holds is not built: its files are written from the stored solid.
+    store holds is not built, and no process is started for it: its files are
+    copied from the ones the store keeps beside the stored solid.
     Between two leaves the worker is free for any other build, and takes the
     one that has waited longest.
 
@@ -489,43 +490,37 @@ class _Rebuild:
 
     async def leaf(self, number: int) -> tuple[float, scene_mesh.Box]:
         """Have leaf ``number``: built and stored unless the store holds it, and its
-        solid's files written. Its volume, in the kit's units, and the box it
-        stands in at its own origin, in millimetres.
+        solid's files copied from the store. Its volume, in the kit's units,
+        and the box it stands in at its own origin, in millimetres.
+
+        The files are the ones the store keeps beside the solid, made when it
+        was stored and held to the digests its record states, so a leaf the
+        store holds costs a copy and no process. One stored before those files
+        were kept has them made once, of its stored solid, and kept from then.
 
         What this kit could never keep of the leaf is refused here, at its
         turn, and not once every leaf after it is built: a solid past what the
         store takes, files past what an import keeps of a kit, and a mesh the
         whole cannot place.
         """
-        plan, leaf, named = self.plan, self.plan.leaves[number], self._named(number)
-        self.progress.index, self.progress.id = number + 1, plan.ids[number]
+        leaf, named = self.plan.leaves[number], self._named(number)
+        self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
         wall = self._wall(named)
-        held = await self._held(number)
-        if held is not None:
-            try:
-                await self.store.touch_nodes([leaf.key])
-            except Exception:
-                logger.warning("could not record the use of a kit's stored leaf", exc_info=True)
         out = self.directory / f"leaf-{number}"
         await asyncio.to_thread(out.mkdir)
         try:
-            result = await self._asked(self._one(number, held), out, ("glb", "step"), wall, named)
-            if held is None:
-                await self._store(number, result, out, wall)
-                self.progress.built += 1
-            if not result.ok:
-                if result.timed_out:
-                    raise self._late(named, wall)
-                raise RebuildRefused(
-                    f"the files of {named} could not be written: {_said(result.error)}"
-                )
-            box = _box_of(result)
-            if result.volume is None or box is None:
-                raise RebuildRefused(f"the worker measured nothing of {named}")
-            for kind, written in (("solid_glb", "model.glb"), ("solid_step", "model.step")):
+            placed = await asyncio.to_thread(self.solids.placed, leaf.key, out)
+            if placed is not None:
+                await self._used(number)
+            else:
+                await self._had(number, out, wall)
+                placed = await asyncio.to_thread(self.solids.placed, leaf.key, out)
+                if placed is None:
+                    raise RebuildRefused(
+                        f"the store keeps no mesh and STEP of {named} to place it by"
+                    )
+            for kind, written in (("solid_glb", LEVELS[0]), ("solid_step", STEP)):
                 source = out / written
-                if not source.is_file() or source.is_symlink():
-                    raise RebuildRefused(f"the worker wrote no {written} of {named}")
                 self.kept += source.stat().st_size
                 source.rename(self.directory / solid_file(kind, number))
             if self.kept > MOST_KIT_KEPT_BYTES:
@@ -543,21 +538,51 @@ class _Rebuild:
                     f"the mesh of {named} cannot be placed in the kit's whole: {undrawn}",
                     too_large=isinstance(undrawn, scene_mesh.UsesPast),
                 ) from None
-            return result.volume, box
+            return placed.volume, placed.box
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
 
-    def _one(self, number: int, held: bytes | None) -> dict:
-        """The request for leaf ``number`` alone: from its solid ``held`` where the
-        store holds it, to be built from its recipe where not."""
+    async def _used(self, number: int) -> None:
+        try:
+            await self.store.touch_nodes([self.plan.leaves[number].key])
+        except Exception:
+            logger.warning("could not record the use of a kit's stored leaf", exc_info=True)
+
+    async def _had(self, number: int, out: Path, wall: float) -> None:
+        """Have the store hold leaf ``number`` with the files that place it: those files
+        made of its stored solid where the store holds it without them, the
+        leaf built and stored where it holds none that is sound."""
+        leaf, named = self.plan.leaves[number], self._named(number)
+        if await self._held(number) is not None:
+            await self._used(number)
+            try:
+                completed = await complete_solid(
+                    self.store,
+                    self.solids,
+                    leaf.key,
+                    recipe=leaf.recipe,
+                    params=leaf.params,
+                    types=leaf.types,
+                )
+            except (SolidRefused, ItemKeyError) as refused:
+                raise RebuildRefused(
+                    f"the files of {named} could not be written: {_said(str(refused))}"
+                ) from None
+            if completed:
+                return
+        built = out / "built"
+        await asyncio.to_thread(built.mkdir)
+        # A request names a kind at least: the one file written is not kept.
+        result = await self._asked(self._one(number), built, ("glb",), wall, named)
+        await self._store(number, result, built, wall)
+        self.progress.built += 1
+
+    def _one(self, number: int) -> dict:
+        """The request for leaf ``number`` alone, to be built from its recipe."""
         leaf = self.plan.leaves[number]
         return {
             "name": "",
-            "solids": [
-                {"key": leaf.key, "brep": base64.b64encode(held).decode("ascii")}
-                if held is not None
-                else {"key": leaf.key, "recipe": leaf.recipe, "params": leaf.params}
-            ],
+            "solids": [{"key": leaf.key, "recipe": leaf.recipe, "params": leaf.params}],
             "parts": [_part(0, _UNTURNED)],
         }
 
@@ -608,7 +633,7 @@ class _Rebuild:
         await asyncio.to_thread(out.mkdir)
         try:
             # A request names a kind at least: the one file written is not kept.
-            result = await self._asked(self._one(number, None), out, ("glb",), wall, named)
+            result = await self._asked(self._one(number), out, ("glb",), wall, named)
             await self._store(number, result, out, wall)
             self.progress.built += 1
         finally:

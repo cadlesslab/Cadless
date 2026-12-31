@@ -25,6 +25,7 @@ import pytest
 
 import cadless.store
 from cadless import solid_store
+from cadless.assembly_check import CheckRequest
 from cadless.config import Settings, settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import (
@@ -32,9 +33,11 @@ from cadless.solid_store import (
     Measured,
     Measurement,
     Mesh,
+    Placed,
     SolidRefused,
     SolidStore,
     collect,
+    complete_solid,
     on_the_worker,
     retire_solid,
     store_solid,
@@ -3524,7 +3527,14 @@ def test_the_worker_is_asked_to_write_every_level_as_a_glb_where_it_is_told(monk
     got = on_the_worker(_no_worker())(b"b", into)
 
     ((asked),) = [{k: v for k, v in a.items() if k != "config"} for a in sent]
-    assert asked == {"export_dir": into, "kinds": ["glb"], "levels": True}
+    # Its STEP too, and the box it stands in: what places it without loading it.
+    assert asked == {
+        "export_dir": into,
+        "kinds": ["glb", "step"],
+        "check": CheckRequest(order=[0]),
+        "levels": True,
+    }
+    assert got.box is None
     assert got.measured == _FACTS
     assert [mesh.written() for mesh in got.meshes] == _LEVELS_SAID
 
@@ -3966,3 +3976,158 @@ def test_a_node_that_cannot_be_collected_is_logged_and_the_rest_are(
 def test_a_collection_setting_out_of_its_range_is_refused(asked):
     with pytest.raises(ValueError):
         Settings(**asked)
+
+
+# ---- the files that place a stored solid ---------------------------------------
+
+_CORNERS = (0.0, -1.0, 0.0, 1.0, 1.0, 3.0)
+
+
+def _with_a_step(solid, into, box=_CORNERS, step=True):
+    """A measurement that also writes the solid's STEP and says the box it stands in."""
+    if step:
+        _write_in(into, "model.step", b"a STEP of " + solid)
+    return Measurement(_FACTS, _meshes(solid, into), box)
+
+
+def _complete(store, solids, key=KEY):
+    return asyncio.run(complete_solid(store, solids, key, recipe=BOX, params=PARAMS, types=TYPES))
+
+
+def test_an_entry_keeps_the_step_and_box_its_measurement_made_and_places_by_them(solids, tmp_path):
+    solids.measure = _with_a_step
+    stored = _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    placed = solids.placed(KEY, into)
+
+    assert [f.name for f in stored.files] == [*sorted(LEVELS), "model.step", "solid.brep"]
+    assert placed == Placed(6.0, ((0.0, -1.0, 0.0), (1.0, 1.0, 3.0)))
+    assert {p.name: p.read_bytes() for p in into.iterdir()} == {
+        "model.glb": _held(solids)["model.glb"],
+        "model.step": b"a STEP of brep",
+    }
+    assert [blob.kind for blob in solid_store.blobs(KEY, stored.files, stored.meshes)].count(
+        "step"
+    ) == 1
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"box": None}, {"step": False}, {"box": (1.0, 0.0, 0.0, 0.0, 1.0, 1.0)}],
+    ids=["no box", "no step", "a box turned inside out"],
+)
+def test_a_step_and_a_box_are_kept_together_or_not_at_all(solids, tmp_path, given):
+    solids.measure = lambda solid, into: _with_a_step(solid, into, **given)
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert "model.step" not in _held(solids)
+    assert "box" not in json.loads(_held(solids)["meta.json"])
+    assert solids.placed(KEY, into) is None
+    assert list(into.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["model.glb", "model.step"])
+def test_nothing_is_placed_by_a_file_that_is_not_the_one_its_record_names(solids, tmp_path, name):
+    solids.measure = _with_a_step
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    kept = solids.entry(KEY) / name
+    kept.write_bytes(bytes(len(kept.read_bytes())))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert solids.placed(KEY, into) is None
+    assert list(into.iterdir()) == []
+
+
+def test_an_entry_stored_without_them_has_its_step_and_box_made_once(store, solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"brep"})
+    asyncio.run(
+        store_solid(
+            store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+        )
+    )
+    before = _held(solids)
+    measured = []
+    solids.measure = lambda solid, into: measured.append(solid) or _with_a_step(solid, into)
+
+    assert _complete(store, solids) is True
+    assert _complete(store, solids) is True
+
+    # Measured once, of the entry's own solid; what was stored first stands.
+    assert measured == [b"brep"]
+    after = _held(solids)
+    assert {
+        name: data for name, data in after.items() if name not in ("meta.json", "model.step")
+    } == {name: data for name, data in before.items() if name != "meta.json"}
+    assert after["model.step"] == b"a STEP of brep"
+    was, record = json.loads(before["meta.json"]), json.loads(after["meta.json"])
+    assert record.pop("box") == list(_CORNERS)
+    step = record["files"].pop("model.step")
+    assert step == {
+        "bytes": len(after["model.step"]),
+        "sha256": hashlib.sha256(after["model.step"]).hexdigest(),
+    }
+    assert record == was
+    into = tmp_path / "into"
+    into.mkdir()
+    assert solids.placed(KEY, into) == Placed(6.0, ((0.0, -1.0, 0.0), (1.0, 1.0, 3.0)))
+    node = asyncio.run(store.get_node(KEY))
+    assert sorted(blob.kind for blob in node.blobs) == ["brep", "glb", "glb", "glb", "step"]
+    assert _left_incoming(solids) == []
+
+
+def test_a_step_a_fill_cut_short_left_is_not_taken_for_the_solid_s(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    (solids.entry(KEY) / "model.step").write_bytes(b"left half written")
+    solids.measure = _with_a_step
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert solids.placed(KEY, into) is None
+    assert _complete(store, solids) is True
+
+    assert _held(solids)["model.step"] == b"a STEP of brep"
+
+
+def test_an_entry_that_is_damaged_or_gone_is_not_filled_in(store, solids, tmp_path):
+    solids.measure = _with_a_step
+    assert _complete(store, solids) is False
+
+    solids.measure = _measure
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    (solids.entry(KEY) / "lod1.glb").write_bytes(b"not the mesh recorded")
+    solids.measure = _with_a_step
+    before = _held(solids)
+
+    assert _complete(store, solids) is False
+    assert _held(solids) == before
+    assert _left_incoming(solids) == []
+
+
+def test_a_measurement_that_makes_no_step_fills_nothing_in(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    before = _held(solids)
+
+    assert _complete(store, solids) is False
+    assert _held(solids) == before
+    assert _left_incoming(solids) == []
+
+
+def test_files_made_of_one_solid_are_not_put_beside_another(solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    solids.measure = _with_a_step
+    lacking = solids._lacking(KEY)
+    before = _held(solids)
+    lacking.digest = "0" * 64
+    prefix = os.open(solids.entry(KEY).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert solids._filled(prefix, lacking) is None
+    finally:
+        os.close(prefix)
+        lacking.release()
+
+    assert _held(solids) == before

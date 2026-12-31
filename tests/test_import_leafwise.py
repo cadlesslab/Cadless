@@ -10,6 +10,7 @@ same place, and the same measurements.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import time
@@ -377,6 +378,152 @@ def test_a_kit_whose_leaves_the_store_collected_while_it_was_rebuilt_is_still_im
     assert (kit.said["leaves"], kit.said["leaves_built"]) == (2, 4)
 
 
+def _two_leaf_kit() -> tuple[dict, str]:
+    box = leaf("box", recipe=BOX, params=_floats(w=10.0))
+    moved = leaf("moved", recipe=MOVED, params=_floats(w=3.0))
+    root = assembly(
+        "kit",
+        [
+            member("box", box),
+            member("tab", moved, at=[0, 0, 9, *QUARTER]),
+            member("tab2", moved, at=[20, 0, 0, 0, 0, 0, 1]),
+        ],
+    )
+    return _items(box, moved, root), root["key"]
+
+
+def _asked_of_the_worker(monkeypatch) -> dict:
+    """What is asked of the worker from here on: each leaf built, each stored solid
+    measured, and each request a kit's rebuild sends by how many solids it carries."""
+    asked = {"built": [], "measured": [], "sent": []}
+    real_leaf, real_measure, real_items = (
+        worker._build_leaf,
+        solid_store.measure_solids,
+        leafwise.run_items,
+    )
+    monkeypatch.setattr(
+        worker, "_build_leaf", lambda *a, **k: asked["built"].append(a) or real_leaf(*a, **k)
+    )
+    monkeypatch.setattr(
+        solid_store,
+        "measure_solids",
+        lambda *a, **k: asked["measured"].append(a) or real_measure(*a, **k),
+    )
+    monkeypatch.setattr(
+        leafwise,
+        "run_items",
+        lambda build, **k: asked["sent"].append(len(build["solids"])) or real_items(build, **k),
+    )
+    return asked
+
+
+def _kept_files(directory: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in sorted(directory.iterdir())}
+
+
+def _but_for_its_time(step: bytes) -> bytes:
+    """A STEP file less the line its writer stamps with the time it was written."""
+    return b"\n".join(line for line in step.split(b"\n") if not line.startswith(b"FILE_NAME("))
+
+
+@measures
+def test_a_kit_whose_leaves_are_stored_is_kept_again_by_copying_with_no_process_a_leaf(
+    built, monkeypatch
+):
+    items, root = _two_leaf_kit()
+    _, (_, cold) = built(items, root)
+    first = _kept_files(cold)
+    asked = _asked_of_the_worker(monkeypatch)
+
+    _, (kit, warm) = built(items, root)
+
+    # One request, the whole's, which carries both solids: none for a leaf.
+    assert asked == {"built": [], "measured": [], "sent": [2]}
+    assert kit.said["leaves_built"] == 0
+    again = _kept_files(warm)
+    assert sorted(again) == sorted(first)
+    # The whole's STEP is written again by the one process, and carries its time.
+    assert {name for name in first if first[name] != again[name]} == {"assembly.step"}
+
+
+@measures
+def test_what_is_kept_of_a_stored_leaf_is_what_a_process_of_its_own_wrote_of_it(built, tmp_path):
+    # What an import kept of each solid before the store kept its files: the
+    # files one process wrote of the stored solid alone, and what it measured.
+    items, root = _two_leaf_kit()
+    _, (_, kit_dir) = built(items, root)
+    plan = plan_of(items, root, built.solids, 1.0)
+    for number, resolved in enumerate(plan.leaves):
+        held, _ = built.solids.held(resolved.key, 1 << 24)
+        out = tmp_path / f"alone-{number}"
+        out.mkdir()
+        alone = worker.run_items(
+            {
+                "name": "",
+                "solids": [{"key": resolved.key, "brep": base64.b64encode(held).decode()}],
+                "parts": [leafwise._part(0, leafwise._UNTURNED)],
+            },
+            export_dir=str(out),
+            kinds=("glb", "step"),
+            check={"order": [0]},
+            config=built.cfg,
+        )
+        assert alone.ok, alone.error
+        copied = tmp_path / f"copied-{number}"
+        copied.mkdir()
+        placed = built.solids.placed(resolved.key, copied)
+        assert (kit_dir / f"solid_{number}.glb").read_bytes() == (out / "model.glb").read_bytes()
+        kept_step = (kit_dir / f"solid_{number}.step").read_bytes()
+        assert kept_step == (copied / "model.step").read_bytes()
+        assert _but_for_its_time(kept_step) == _but_for_its_time((out / "model.step").read_bytes())
+        assert kept_step != _but_for_its_time(kept_step)
+        assert placed.volume == alone.volume
+        assert [*placed.box[0], *placed.box[1]] == alone.assembly.placed_boxes[0]
+
+
+def _as_stored_before_its_files_were_kept(solids: SolidStore, key: str) -> None:
+    """Make the entry under ``key`` one an earlier release stored: the solid, its
+    meshes and its record, with no STEP and no box."""
+    entry = solids.entry(key)
+    meta = json.loads((entry / "meta.json").read_text())
+    del meta["files"]["model.step"], meta["box"]
+    (entry / "model.step").unlink()
+    (entry / "meta.json").write_text(json.dumps(meta, sort_keys=True))
+
+
+@measures
+def test_a_leaf_stored_before_its_files_were_kept_has_them_made_once_and_kept(built, monkeypatch):
+    items, root = _two_leaf_kit()
+    _, (_, cold) = built(items, root)
+    first = _kept_files(cold)
+    keys = [resolved.key for resolved in plan_of(items, root, built.solids, 1.0).leaves]
+    for key in keys:
+        _as_stored_before_its_files_were_kept(built.solids, key)
+        assert built.solids.placed(key, cold) is None
+    asked = _asked_of_the_worker(monkeypatch)
+
+    _, (kit, filled) = built(items, root)
+
+    # Each stored solid measured once more, none built; then the whole's request.
+    assert (asked["built"], len(asked["measured"]), asked["sent"]) == ([], 2, [2])
+    assert kit.said["leaves_built"] == 0
+    again = _kept_files(filled)
+    assert sorted(again) == sorted(first)
+    for name, data in first.items():
+        if name.endswith(".step"):
+            assert _but_for_its_time(again[name]) == _but_for_its_time(data), name
+        else:
+            assert again[name] == data, name
+    for key in keys:
+        node = asyncio.run(built.store.get_node(key))
+        assert sorted(blob.kind for blob in node.blobs) == ["brep", "glb", "glb", "glb", "step"]
+
+    asked["measured"].clear(), asked["sent"].clear()
+    _, (_, third) = built(items, root)
+    assert (asked["built"], asked["measured"], asked["sent"]) == ([], [], [2])
+    assert {n for n, d in _kept_files(third).items() if d != again[n]} == {"assembly.step"}
+
+
 def test_the_budgets_an_import_rebuilds_a_kit_under():
     # policy lock. A kit's budget is hours by default, where a step's is
     # minutes: several times what the larger measured kit takes from an empty
@@ -536,6 +683,17 @@ class _Kept:
         self.solids: dict[str, bytes] = {}
         self.touched: list[list[str]] = []
         self.refused: str | None = None
+        #: The keys stored as an earlier release stored them: with no files to place by.
+        self.bare: set[str] = set()
+        self.completed: list[str] = []
+        self.mesh = _mesh()
+
+    def placed(self, key, into):
+        if key not in self.solids or key in self.bare:
+            return None
+        (into / "model.glb").write_bytes(self.mesh)
+        (into / "model.step").write_bytes(b"a step\n")
+        return solid_store.Placed(1.0, ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)))
 
     def held(self, key, most):
         found = self.solids.get(key)
@@ -549,9 +707,9 @@ class _Worker:
     """A stand-in for the worker: each request recorded, a leaf's files written as a
     worker writes them. ``answers`` may change what one leaf's request is answered."""
 
-    def __init__(self, brep: bytes = b"a solid", mesh: bytes | None = None) -> None:
+    def __init__(self, brep: bytes = b"a solid") -> None:
         self.asked: list[dict] = []
-        self.brep, self.mesh = brep, mesh or _mesh()
+        self.brep = brep
         self.answers: dict[str, object] = {}
 
     def run_items(self, build, *, export_dir, kinds, check, config, wall, kit):
@@ -573,8 +731,6 @@ class _Worker:
         changed = self.answers.get(key)
         if callable(changed):
             return changed(result, said)
-        (out / "model.glb").write_bytes(self.mesh)
-        (out / "model.step").write_bytes(b"a step\n")
         if built:
             (out / leaf_file(0)).write_bytes(self.brep)
         return result
@@ -592,8 +748,14 @@ def stood_in(tmp_path, monkeypatch):
         kept.solids[leaf_.key] = built.read_bytes()
         return None, None
 
+    async def completed(store, solids, key, **leaf_):
+        kept.completed.append(key)
+        kept.bare.discard(key)
+        return True
+
     monkeypatch.setattr(leafwise, "run_items", stand_in.run_items)
     monkeypatch.setattr(leafwise, "_stored", stored)
+    monkeypatch.setattr(leafwise, "complete_solid", completed)
     monkeypatch.setattr(leafwise, "_write_motion", lambda result, parts, directory: None)
     made = iter(range(100))
 
@@ -616,13 +778,38 @@ def test_a_kit_s_requests_say_they_are_a_kit_s_and_a_stored_leaf_s_use_is_record
     kit = stood_in(plan)
 
     assert (kit.said["leaves"], kit.said["leaves_built"]) == (2, 1)
-    # The first was read from the store, and said to be used; only the second built.
-    assert [(a["built"], a["kit"]) for a in stood_in.worker.asked[:2]] == [
-        (False, True),
-        (True, True),
+    # The first was copied from the store, with nothing asked of the worker, and
+    # said to be used; only the second was built.
+    assert [(a["key"], a["built"], a["kit"]) for a in stood_in.worker.asked[:1]] == [
+        (plan.leaves[1].key, True, True)
     ]
     assert [plan.leaves[0].key] in stood_in.kept.touched
     assert [plan.leaves[1].key] not in stood_in.kept.touched
+
+
+def test_a_leaf_stored_without_the_files_that_place_it_has_them_made_and_is_not_built(stood_in):
+    plan = _plan(2)
+    for resolved in plan.leaves:
+        stood_in.kept.solids[resolved.key] = b"stored before"
+    stood_in.kept.bare.add(plan.leaves[1].key)
+
+    kit = stood_in(plan)
+
+    assert stood_in.kept.completed == [plan.leaves[1].key]
+    assert kit.said["leaves_built"] == 0
+    assert not any(asked["built"] for asked in stood_in.worker.asked)
+    assert [plan.leaves[1].key] in stood_in.kept.touched
+
+
+def test_a_leaf_the_store_keeps_no_files_of_once_it_is_built_is_refused(stood_in):
+    plan = _plan(1)
+    stood_in.kept.bare.add(plan.leaves[0].key)
+
+    with pytest.raises(RebuildRefused) as refused:
+        stood_in(plan)
+
+    assert "the store keeps no mesh and STEP of leaf 1 of 1 ('item-0')" in str(refused.value)
+    assert len(stood_in.worker.asked) == 1
 
 
 @pytest.mark.parametrize(

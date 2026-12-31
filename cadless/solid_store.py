@@ -67,8 +67,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from cadless import scene_mesh, staging
+from cadless import held_files, scene_mesh, staging
 from cadless.artifact_kinds import LEVEL_FILES
+from cadless.assembly_check import CheckRequest
 from cadless.assembly_tree import MAX_PARTS
 from cadless.config import Settings, settings
 from cadless.item_key import (
@@ -88,10 +89,12 @@ logger = logging.getLogger(__name__)
 
 #: The solid itself, which every entry holds.
 SOLID = "solid.brep"
+#: The solid as a STEP, which an entry holds where its measurement wrote one.
+STEP = "model.step"
 #: The files an entry holds beside its record, each with the kind its blob row names.
 _KINDS = {
     SOLID: "brep",
-    "model.step": "step",
+    STEP: "step",
     "model.glb": "glb",
     **dict.fromkeys(LEVEL_FILES, "glb"),
 }
@@ -99,6 +102,10 @@ _KINDS = {
 #: directory of their own, since taking files into one clears a solid there.
 _MESHES_DIR = ".meshes"
 _META = "meta.json"
+#: Where an entry's record keeps the box its solid stands in, as stored: its low
+#: corner and its high. Beside what was measured rather than among it, so a
+#: record with one reads as it always has to whatever reads only the rest.
+_BOX = "box"
 #: The most of an entry's record read. A record a put writes is far smaller; one
 #: past this is none it wrote, and is damage rather than parsed whole.
 _META_MOST_BYTES = 64 * 1024
@@ -301,6 +308,19 @@ class Measurement:
 
     measured: Measured
     meshes: tuple[Mesh, ...]
+    #: The box the solid stands in where it is stored, its low corner and its
+    #: high; ``None`` from a measurement that says none. Kept only with the
+    #: solid's STEP, which the measurement then wrote beside its meshes.
+    box: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
+class Placed:
+    """What an entry keeps for whoever places its solid without loading it: its volume
+    and the corners of the box it stands in, in the stored solid's own units."""
+
+    volume: float
+    box: tuple[tuple[float, float, float], tuple[float, float, float]]
 
 
 #: Measures a solid, the bytes of the store's own copy, writes its meshes into
@@ -348,6 +368,7 @@ class _Prepared:
     files: tuple[StoredFile, ...] = ()
     measured: Measured | None = None
     meshes: tuple[Mesh, ...] = ()
+    box: tuple[float, ...] | None = None
     #: The damaged entry found under the key, as it stood when found; ``None``
     #: where nothing stood there by then.
     damaged: os.stat_result | None = None
@@ -410,8 +431,9 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     rather than measured somewhere else. A solid past what a measurement may
     send is refused before a kit is made of it. The kit is written here rather
     than by the kernel's encoder, so the API never loads the kernel to send it.
-    The worker writes the solid's meshes at every level in the same request,
-    from the solid it measures, and they are taken into the directory the store
+    The worker writes the solid's meshes at every level and its STEP in the
+    same request, from the solid it measures, and says the box it stands in;
+    the files are taken into the directory the store
     holds open and hands over: :func:`measure_solids` is told it as a build's
     export directory.
 
@@ -432,7 +454,9 @@ def on_the_worker(config: Settings | None = None) -> Measure:
         got = measure_solids(
             kit_of(solid),
             export_dir=into,
-            kinds=["glb"],
+            kinds=["glb", "step"],
+            # Asked only for the box the one part stands in.
+            check=CheckRequest(order=[0]),
             config=cfg,
             levels=True,
         )
@@ -449,11 +473,28 @@ def on_the_worker(config: Settings | None = None) -> Measure:
             return Measurement(
                 Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold}),
                 tuple(Mesh.read(level) for level in got.levels),
+                _corners(None if got.assembly is None else got.assembly.placed_boxes),
             )
         except ValueError as unread:
             raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
 
     return measure
+
+
+def _corners(boxes: object) -> tuple[float, ...] | None:
+    """The one box ``boxes`` holds, as six finite numbers, its low corner no higher than
+    its high on any axis; ``None`` for anything else."""
+    if not isinstance(boxes, list | tuple) or len(boxes) != 1:
+        return None
+    box = boxes[0]
+    if not isinstance(box, list | tuple) or len(box) != 6:
+        return None
+    read = [_finite(value) for value in box]
+    if any(value is None for value in read):
+        return None
+    if any(low > high for low, high in zip(read[:3], read[3:], strict=True)):
+        return None
+    return tuple(read)
 
 
 class SolidStore:
@@ -657,6 +698,139 @@ class SolidStore:
             logger.warning("the solid stored under %s is not the one its record names", key)
             return None
         return data, measured
+
+    def placed(self, key: str, into: Path) -> Placed | None:
+        """Copy the fine mesh and the STEP of the solid stored under ``key`` into ``into``,
+        under the names the entry keeps them by, and return what places it.
+
+        Each copy is held to the digest the entry's record states, so what is
+        left in ``into`` is what was measured of the solid when it was stored.
+        ``None``, with nothing left in ``into``, where no entry stands under
+        ``key``, where it keeps no STEP and box -- one stored before they were
+        kept, until :func:`complete_solid` fills them in -- or where it cannot
+        be read as its record states, which is logged.
+        """
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            directory = staging.hold(found)
+        except (StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            try:
+                files, measured, _meshes = _read_meta(directory, key)
+                box = _recorded_box(directory, key)
+            except (SolidRefused, OSError) as unread:
+                logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+                return None
+            wanted = (LEVELS[0], STEP)
+            if box is None or any(_digest(files, name) is None for name in wanted):
+                return None
+            copied: list[str] = []
+            try:
+                for name in wanted:
+                    _size, digest = staging.copy_file(directory, name, into, self.cap)
+                    copied.append(name)
+                    if digest != _digest(files, name):
+                        raise StagingRefused(f"{name} is not the one its record names")
+            except (StagingRefused, OSError) as unread:
+                for name in copied:
+                    with contextlib.suppress(OSError):
+                        (into / name).unlink()
+                logger.warning("the files stored under %s cannot be read: %s", key, unread)
+                return None
+        finally:
+            os.close(directory)
+        return Placed(measured.volume, (box[:3], box[3:]))
+
+    def _lacking(self, key: str) -> _Prepared | bool:
+        """The STEP and box the sound entry under ``key`` lacks, made of its solid under a
+        claim of their own, for :meth:`_filled` to put beside it; ``True`` where
+        it lacks neither, ``False`` where no entry stands there or its
+        measurement made no STEP and box.
+
+        The entry's own solid is measured, a copy of it read through the entry
+        held and found as its record states, with no key's lock held. Raises
+        :class:`EntryDamaged` where the entry is damaged, and
+        :class:`SolidRefused` where its solid does not measure.
+        """
+        found = self.entry(key)
+        if found is None:
+            return False
+        directory = staging.hold(found)
+        try:
+            files, _measured, _meshes = _kept_held(directory, key)
+            if _digest(files, STEP) is not None and _recorded_box(directory, key) is not None:
+                return True
+            solid = staging.read_file(directory, SOLID, self.cap)
+        finally:
+            os.close(directory)
+        self._writable()
+        incoming, claim = self._claim_incoming()
+        try:
+            held_files.write_new(claim, SOLID, solid)
+            digest = hashlib.sha256(solid).hexdigest()
+            _measured, _meshes, taken, box = self._measured(claim, digest)
+            step = tuple(f for f in taken if f.name == STEP)
+        except BaseException:
+            _discard_in_holder(incoming)
+            os.close(claim)
+            raise
+        prepared = _Prepared(key, digest, incoming, claim, step, box=box)
+        if not step:
+            prepared.release()
+            return False
+        return prepared
+
+    def _filled(self, prefix: int, lacking: _Prepared) -> tuple[_Recorded, str] | None:
+        """Put the STEP and box ``lacking`` holds beside the solid they were made of, and
+        return the entry as it then stands and the toolchain it records; ``None``
+        where the entry is gone or holds another solid than the one measured.
+
+        Through ``prefix``, under the key's lock. The STEP is copied in first
+        and the record replaced whole after it, so a reader finds the record
+        as it was or as it is, and never a file its record does not state the
+        digest of. An entry another fill completed meanwhile is left as it is.
+        Raises :class:`EntryDamaged` where the entry is damaged.
+        """
+        key = lacking.key
+        try:
+            entry = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=prefix)
+        except FileNotFoundError:
+            return None
+        try:
+            files, measured, meshes = _kept_held(entry, key)
+            if _digest(files, SOLID) != lacking.digest:
+                return None
+            meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+            if _digest(files, STEP) is None or _recorded_box(entry, key) is None:
+                # A STEP no record states is one a fill cut short left.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(STEP, dir_fd=entry)
+                try:
+                    size, digest = staging.copy_file(lacking.claim, STEP, entry, self.cap)
+                except StagingRefused as refused:
+                    raise SolidRefused(f"the STEP of {key} cannot be stored: {refused}") from None
+                step = StoredFile(STEP, size, digest)
+                held = os.open(STEP, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+                try:
+                    os.fsync(held)
+                finally:
+                    os.close(held)
+                meta["files"][STEP] = {"bytes": step.bytes, "sha256": step.sha256}
+                meta[_BOX] = list(lacking.box)
+                held_files.replace(
+                    entry, _META, json.dumps(meta, sort_keys=True).encode("utf-8"), 0o644
+                )
+                os.fsync(entry)
+                files = tuple(
+                    sorted((*(f for f in files if f.name != STEP), step), key=lambda f: f.name)
+                )
+            return (files, measured, meshes), str(meta["toolchain"])
+        finally:
+            os.close(entry)
 
     def read_mesh(self, key: str, file: str, sha256: str, cap: int | None = None) -> bytes | None:
         """The mesh ``file`` of the entry under ``key``, as its blob row names it by ``sha256``.
@@ -869,16 +1043,18 @@ class SolidStore:
         incoming, claim = self._claim_incoming()
         try:
             solid = self._take(source, claim)
-            measured, meshes, meshed = self._measured(claim, _digest(solid, SOLID))
+            measured, meshes, meshed, box = self._measured(claim, _digest(solid, SOLID))
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
-            _write_meta(claim, key, toolchain, files, measured, meshes)
+            _write_meta(claim, key, toolchain, files, measured, meshes, box)
         except BaseException:
             _discard_in_holder(incoming)
             os.close(claim)
             raise
-        return _Prepared(key, _digest(files, SOLID), incoming, claim, files, measured, meshes)
+        return _Prepared(
+            key, _digest(files, SOLID), incoming, claim, files, measured, meshes, box=box
+        )
 
     def _place(self, prefix: int, prepared: _Prepared) -> Stored:
         """Put ``prepared`` in place, or answer with the sound entry that stands in its place.
@@ -977,8 +1153,11 @@ class SolidStore:
 
     def _measured(
         self, claim: int, copied: str | None
-    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
-        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes and their files.
+    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...], tuple[float, ...] | None]:
+        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes, their files
+        and, where it said the box the solid stands in and wrote its STEP, that
+        box, the STEP then among the files. Both or neither: a version that
+        places the solid from the store needs the two.
 
         Refused unless the facts read as a solid's and the meshes as every one
         of :data:`LEVELS`, finest first, each no larger than the one finer than
@@ -1028,11 +1207,21 @@ class SolidStore:
                     f"not every level of {list(LEVELS)}"
                 )
             taken = self._meshes_taken(made, claim, meshes)
+            box = _corners([got.box]) if got.box is not None else None
+            if box is not None and STEP in os.listdir(made):
+                try:
+                    staging.check_held(made, [STEP], self.cap)
+                    step = StoredFile(STEP, *staging.copy_file(made, STEP, claim, self.cap))
+                except StagingRefused as refused:
+                    raise SolidRefused(f"the solid's STEP cannot be stored: {refused}") from None
+                taken = (*taken, step)
+            else:
+                box = None
             if not _still_named(made, _MESHES_DIR, dir_fd=claim):
                 # Renamed away, the directory would be put in place with the copy
                 # under a name no record states, as removing its name leaves it.
                 raise SolidRefused("the meshes' directory was moved while the solid was measured")
-            return measured, meshes, taken
+            return measured, meshes, taken, box
         finally:
             os.close(made)
             _discard(_MESHES_DIR, dir_fd=claim)
@@ -1676,6 +1865,80 @@ async def store_solid(
         gate.release()
 
 
+async def complete_solid(
+    store: Store,
+    solids: SolidStore,
+    key: str,
+    *,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> bool:
+    """Have the entry under ``key`` keep its solid's STEP and box, and return whether it does.
+
+    An entry stored before the two were kept is measured once more, its own
+    solid on the worker, and they are put beside it, its record replaced whole
+    and its rows made to match, under the key's lock: the solid, its meshes and
+    what was measured of it stay as they were first written. One that keeps
+    them already is left alone. ``False`` where no entry stands under ``key``,
+    where it is damaged -- which a put of the leaf replaces -- or was retired
+    or replaced meanwhile, and where the measurement made no STEP of it.
+
+    Waits its turn among the store's puts however long that takes, as it holds
+    a thread while its solid is measured. Raises :class:`SolidRefused` where
+    the solid does not measure.
+    """
+    gate = _one_at_a_time()
+    await gate.acquire()
+    try:
+        return await _to_its_end(_completed(store, solids, key, recipe, params, types))
+    finally:
+        gate.release()
+
+
+async def _completed(
+    store: Store,
+    solids: SolidStore,
+    key: str,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> bool:
+    try:
+        lacking = await asyncio.to_thread(solids._lacking, key)
+    except EntryDamaged:
+        return False
+    except (StagingRefused, OSError) as unread:
+        logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+        return False
+    if isinstance(lacking, bool):
+        return lacking
+    try:
+        async with _locked(solids, key) as lock:
+            try:
+                filled = await _in_thread(lock, solids._filled, lacking, at_lock=True)
+            except EntryDamaged:
+                return False
+            if filled is None:
+                return False
+            (files, _measured, meshes), toolchain = filled
+            recorded = await asyncio.to_thread(
+                _recorded_recipe, recipe, params, types, toolchain, key
+            )
+            await store.record_solid_node(
+                key,
+                doc={"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+                recipe=recorded,
+                params={"values": dict(params), "types": dict(types)},
+                blobs=blobs(key, files, meshes),
+            )
+            return True
+    finally:
+        left = lacking.unclaim()
+        if left is not None:
+            await _removed(left)
+
+
 async def store_parts(
     store: Store,
     solids: SolidStore,
@@ -2270,9 +2533,10 @@ def _write_meta(
     files: tuple[StoredFile, ...],
     measured: Measured,
     meshes: tuple[Mesh, ...],
+    box: tuple[float, ...] | None = None,
 ) -> None:
     """Write the record of the entry directory ``entry`` is open on, and flush it and its
-    files before it is renamed into place.
+    files before it is renamed into place. ``box``, given, is recorded with it.
 
     Flushed because the rename is what makes the entry the one kept for good: an
     entry renamed with its bytes still unwritten would be kept, short, in place
@@ -2291,6 +2555,8 @@ def _write_meta(
         "measured": measured.written(),
         "meshes": [mesh.written() for mesh in meshes],
     }
+    if box is not None:
+        meta[_BOX] = list(box)
     try:
         written = os.open(
             _META, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=entry
@@ -2359,19 +2625,7 @@ def _read_meta(entry: int, key: str) -> _Recorded:
     does not hold, or a coarser level's file with no mesh for it is damage, since
     no put of this store writes one.
     """
-    try:
-        held = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
-        try:
-            with open(held, "rb", closefd=False) as reader:
-                raw = reader.read(_META_MOST_BYTES + 1)
-        finally:
-            os.close(held)
-    except OSError as error:
-        if error.errno not in _RECORD_DAMAGED:
-            raise
-        raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
-    if len(raw) > _META_MOST_BYTES:
-        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
+    raw = _record_bytes(entry, key)
     try:
         meta = json.loads(raw.decode("utf-8"))
         named = meta["key"]
@@ -2399,6 +2653,39 @@ def _read_meta(entry: int, key: str) -> _Recorded:
             f"not {SOLID} and the files exported from it"
         )
     return files, measured, meshes
+
+
+def _record_bytes(entry: int, key: str) -> bytes:
+    """The record of the entry directory ``entry`` is open on, as it is written.
+
+    Raises :class:`EntryDamaged` where it is gone, a directory, a link or past
+    what a record is read to, and ``OSError`` where reading fails otherwise.
+    """
+    try:
+        held = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+        try:
+            with open(held, "rb", closefd=False) as reader:
+                raw = reader.read(_META_MOST_BYTES + 1)
+        finally:
+            os.close(held)
+    except OSError as error:
+        if error.errno not in _RECORD_DAMAGED:
+            raise
+        raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
+    if len(raw) > _META_MOST_BYTES:
+        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
+    return raw
+
+
+def _recorded_box(entry: int, key: str) -> tuple[float, ...] | None:
+    """The box the record of the entry directory ``entry`` is open on keeps of its solid,
+    or ``None`` where it keeps none that reads as one: an entry stored before
+    one was kept has none, and is none the worse for it."""
+    try:
+        meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return _corners([meta.get(_BOX)]) if isinstance(meta, dict) else None
 
 
 def _as_recorded(entry: int, recorded: StoredFile) -> bool:
