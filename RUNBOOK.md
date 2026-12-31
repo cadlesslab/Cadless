@@ -144,18 +144,22 @@ are not recalled, and the operator retires those.
   the import gate, an admission place and the worker's build slot for as long
   as its rebuild runs (see the budget below). A format-2 kit holds an admission
   place for up to its budget (`CADLESS_IMPORT_KIT_BUDGET_SECS`, 21,600 s by
-  default) and the worker for one leaf at a time, and the gate only once its
-  leaves are built. One kit is rebuilt at a time, whoever sent it: a second
+  default) and the worker for one request of leaves at a time (up to 16
+  leaves, built side by side), and the gate only once its leaves are built.
+  One kit is rebuilt at a time, whoever sent it and by whichever way: a second
   kit, the same one sent again included, is answered 503 with `Retry-After`
-  where it is sent and given no job, so kits hold one of the two admission
-  places between them and the other is left to packages that are no kit. A
-  build sent while a leaf runs is not refused for it: it waits for that leaf
-  to end and goes before the kit's next leaf, so an import slows a build by
-  at most one leaf (the bake clock, 300 s by default, at the worst) and the
-  build's own clock starts once it has the worker. What one caller can still
-  do with kits: hold the one kit place continuously by sending kit after kit,
-  each for up to the budget, so nobody else's kit is taken meanwhile; add up
-  to one leaf's wait to every build for as long; and leave solids no one
+  where it is sent and given no job, and the command line's `import` is
+  refused in the same words while another process rebuilds one (a lock on
+  `kit-rebuild.lock` in the data directory). So kits hold one of the two
+  admission places between them and the other is left to packages that are
+  no kit. A build sent while a request of leaves runs is not refused for it:
+  it waits for that request to end and goes before the kit's next, so an
+  import slows a build by at most one request (no further leaf is started
+  once it is 30 s old; the bake clock, 300 s by default, at the worst) and
+  the build's own clock starts once it has the worker. What one caller can
+  still do with kits: hold the one kit place continuously by sending kit after
+  kit, each for up to the budget, so nobody else's kit is taken meanwhile; add
+  up to one request's wait to every build for as long; and leave solids no one
   holds in the store until its own limits collect them. It cannot refuse
   anyone's builds, nor keep a package that is no kit out. To give kits less,
   lower the budget; `CADLESS_IMPORT_KIT_BUDGET_SECS=0` rebuilds no kit a leaf
@@ -192,10 +196,14 @@ are not recalled, and the operator retires those.
   memory or its clock beside others, or held more than three quarters of a
   share, is built once more alone with a leaf's whole memory and clock, and
   only what it does alone refuses the import: a kit that could be imported one
-  leaf at a time is not refused for being built side by side. A request's
+  leaf at a time is not refused for being built side by side. The same holds
+  where the leaves are measured to be stored: a request's solids share one
+  clock, and one not measured in company is measured once more alone. A request's
   leaves are stored together when it answers, so a restart loses at most the
   leaves in flight. A leaf the store already holds is not built and starts no
-  process: its mesh and STEP are kept beside the stored solid and copied. (A
+  process: its mesh and STEP are kept beside the stored solid and copied (the
+  stored STEP's header states no time of writing, so one solid stored twice is
+  one file). (A
   stored solid that lacks them has them made once, by one measuring process,
   when a kit first uses it.) The whole kit has `CADLESS_IMPORT_KIT_BUDGET_SECS` (21,600 s, six
   hours, by default; set on the API) and may keep 1 GiB of files. The pending job's `progress` says the leaves had, built and
@@ -228,15 +236,18 @@ are not recalled, and the operator retires those.
   kit's next request. One kit is rebuilt at a time.
 - **Known limits of a kit's rebuild.** A leaf that takes one allocation past
   a share of the memory and handles the refusal itself is not seen to have
-  been short of memory, and is kept as it built. A leaf
+  been short of memory, and is kept as it built: a recipe that catches its own
+  out-of-memory error can so build another solid beside other leaves than it
+  builds alone, under the one key. A leaf
   whose solid is past `CADLESS_WORKER_MEASURE_MAX_BYTES` (16 MiB) cannot be
   stored or measured, and one of more than 16,384 faces cannot be placed in
   the kit's whole mesh: either refuses the import (413) at that leaf's turn,
   naming it. A part's own STEP from a kit rebuilt by leaf is a one-part
   assembly, and its STL stands in the leaf's authored frame; the placements
   carry the difference, so the viewer, the kept parts and the whole exports
-  agree. A repeat import of a kit whose leaves are all stored still spends
-  about 5 s a leaf writing its files.
+  agree. A repeat import of a kit whose leaves are all stored builds nothing
+  and starts no process for a leaf: each one's files are copied from the store
+  (39 s and 83 s for the two kits measured below).
 - **Refused (400):** a manifest that names no steps, so nothing in it could be
   rebuilt, and a package carrying code under `steps/` that no step of its
   manifest names, both refused before any code is read. A step that no longer

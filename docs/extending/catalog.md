@@ -562,7 +562,10 @@ under `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`). While the import runs, every
 leaf of the kit is recorded as used several times within that grace, so none
 is collected under it; one found gone all the same when the whole is put
 together is built again. The job reads `progress` while it is
-pending: `phase`, `leaves`, `leaves_done`, `leaves_built`, `elapsed_secs` and
+pending: `phase`, `leaves`, `leaves_done` (the leaves kept so far, built or
+found in the store, for a kit in any units; one in other units than
+millimetres then has each one's files written at its scale, phase
+`writing files`), `leaves_built`, `elapsed_secs` and
 the `leaf` being built (`index`, `id`), with `leaves_in_flight` naming every leaf
 of the request in flight. The leaves are built before the import
 gate is asked for, so a kit of hours keeps no other import or removal waiting;
@@ -570,8 +573,12 @@ each request of leaves is one job of the worker, which serves whoever has
 waited longest, so another build waits behind the leaves in flight, not the
 kit: a request starts no further leaf once it is 30 s old
 (`leafwise.ROUND_SECS`), and a build that finds leaves ahead of it waits for
-them however short its own clock, which starts once it has the worker. One kit is rebuilt at a time, whoever sent it; a second is
-answered 503 where it is sent. A root that is one solid, and a kit that places one
+them however short its own clock, which starts once it has the worker. One kit is rebuilt at a time, whoever sent it and
+whether over the API or at the command line: a second is answered 503 where it
+is sent, and the processes sharing a data directory take the turn by a lock on
+`kit-rebuild.lock` in it. A worker of an earlier release than the API, which
+has no route for a kit's leaves, is named as that in the refusal: the two are
+updated together. A root that is one solid, and a kit that places one
 part (kept as a run keeps one part, its whole STEP included), run the script
 as before, on one clock and within 900 s. A kit filed under a domain authored
 in other units than millimetres is rebuilt leaf by leaf: the store keeps each

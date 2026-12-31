@@ -210,11 +210,11 @@ class Settings(BaseSettings):
     # Seconds one import may spend rebuilding a format-2 kit a leaf at a time,
     # each leaf on the clock above: the most of the build worker one import
     # takes, a hostile kit's included, since one kit is rebuilt at a time. Six
-    # hours where nothing is set, about 3.7 times the 97 minutes a kit of some
-    # three hundred recipes was measured to take from an empty store on a
-    # worker of two processors: lower, such a kit is refused on its first
-    # import, though sending it again goes on; higher, one sender holds a
-    # worker's turns for longer. Zero
+    # hours where nothing is set, several times what a kit of about three
+    # hundred recipes takes from an empty store on a worker of two processors
+    # (RUNBOOK.md has what was measured): lower, such a kit is refused on its
+    # first import, though sending it again goes on; higher, one sender holds
+    # a worker's turns for longer. Zero
     # rebuilds no kit a leaf at a time: a kit is then built as its one script,
     # on the clock above within an import's budget for its steps, which
     # refuses a kit of a few hundred solids. Operator-only, like the worker's
