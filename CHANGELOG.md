@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.7.3](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.2...backend-v3.7.3) (2026-12-31)
+
+
+### Fixes
+
+* build a kit's leaves side by side, copy the leaves a store holds, and take every kit and entrance the same way ([#255](https://github.com/cadlesslab/Cadless/issues/255)) ([23e08d6](https://github.com/cadlesslab/Cadless/commit/23e08d6b71bdcd861865df7c8aff9b348e034eef))
+
 ## [3.7.2](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.1...backend-v3.7.2) (2026-12-30)
 
 
