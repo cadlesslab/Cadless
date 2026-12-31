@@ -7,9 +7,22 @@ and keeps nothing until it ends: a kit of a few hundred recipes then needs more
 time than a step's clock and more memory than a worker has, and a kill loses
 all of it. So an import does not run the script. It builds what the script
 would: each distinct leaf of the kit's closure, keyed as the solid store keys
-it, in a process of its own on the build worker, stored under its key as soon
-as it is built, so an import cut short is taken up where it stopped by sending
-the package again.
+it, in a process of its own on the build worker, stored under its key, so an
+import cut short is taken up where it stopped by sending the package again.
+
+Leaves go to the worker a round at a time (:data:`ROUND_MOST`), and the worker
+builds a round's side by side, as many as its memory has room for. A round's
+leaves are stored together once it answers, before anything it refused is
+raised, so what an interruption loses is at most the round in flight. A leaf
+the worker names as worth building again, because it ended at a limit it
+shared with others, is sent once more alone; only what it does alone refuses
+the import. Alone rather than with a smaller round: a leaf alone has exactly
+what a kit built one leaf at a time gave it, so no kit that could be imported
+that way is refused for being built side by side. A leaf the store already
+holds is not built: the files the store keeps beside it are copied, with no
+process started. A kit in other units than millimetres keeps its leaves in the
+store in their own units, as every leaf is, and has its files written of them
+at its scale by the worker, which no copy can stand in for.
 
 What it leaves is laid out as a script run of the same kit leaves it: a file of
 each solid kind for each distinct solid, numbered in the order the script's

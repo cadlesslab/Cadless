@@ -327,6 +327,13 @@ def test_a_kit_authored_in_metres_built_leaf_by_leaf_is_its_script_s_build(
     _held_to_the_script(script, (kit, kit_dir), scale=1000.0)
     assert kit.said["leaves"] == kit.said["leaves_built"] == 4
     assert kit.said["assembly_step"] is (whole_most == WHOLE_MOST_PARTS)
+    if whole_most == WHOLE_MOST_PARTS:
+        # The whole's STEP is in millimetres too, as the script's is.
+        (low, high), volume = _read_back(kit_dir / "assembly.step")
+        (its_low, its_high), its_volume = _read_back(script[1] / "assembly.step")
+        assert (*low, *high) == pytest.approx((*its_low, *its_high), abs=1e-3)
+        assert volume == pytest.approx(its_volume, rel=1e-9)
+        assert high[0] - low[0] > 10000.0
     # The first solid is the box, ten of the kit's units wide: its STEP, read
     # back, stands ten thousand millimetres wide where its leaf stands.
     (low, high), volume = _read_back(kit_dir / "solid_0.step")

@@ -83,7 +83,7 @@ containers, no gVisor/Firecracker. Do not expose this to untrusted users as-is.
 
 ## Importing packages
 `POST /packages/import` runs every step of a package again on the build worker,
-one at a time (a format-2 kit: every distinct solid of it, one at a time, see
+one at a time (a format-2 kit: every distinct solid of it, several side by side, see
 "A kit is rebuilt a leaf at a time" below), and keeps only what that rebuild
 writes and measures, unless the
 package is signed by a signer `CADLESS_TRUSTED_SIGNERS` names
@@ -184,14 +184,26 @@ are not recalled, and the operator retires those.
 - **A kit is rebuilt a leaf at a time.** A format-2 kit's script is kept, gated
   and keyed as the item's step but not run: each distinct solid of the kit is
   built in a process of its own on the worker, on the bake clock and within
-  `CADLESS_WORKER_LEAF_MEMORY_BYTES`, and stored under its key before the next
-  starts. The whole kit has `CADLESS_IMPORT_KIT_BUDGET_SECS` (21,600 s, six
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES`, and stored under its key. Leaves go to
+  the worker up to 16 a request, and the worker builds them side by side, as
+  many as its memory has room for beside what else it runs: at a leaf's whole
+  memory where two or more fit at it, otherwise at an equal share of the room
+  (never under 512 MiB a leaf, else one at a time). A leaf that ended at its
+  memory or its clock beside others, or held more than three quarters of a
+  share, is built once more alone with a leaf's whole memory and clock, and
+  only what it does alone refuses the import: a kit that could be imported one
+  leaf at a time is not refused for being built side by side. A request's
+  leaves are stored together when it answers, so a restart loses at most the
+  leaves in flight. A leaf the store already holds is not built and starts no
+  process: its mesh and STEP are kept beside the stored solid and copied. (A
+  stored solid that lacks them has them made once, by one measuring process,
+  when a kit first uses it.) The whole kit has `CADLESS_IMPORT_KIT_BUDGET_SECS` (21,600 s, six
   hours, by default; set on the API) and may keep 1 GiB of files. The pending job's `progress` says the leaves had, built and
-  being built, and the seconds gone. A refusal names the leaf (its number and
+  being built (`leaves_in_flight`, each with its number and id), and the seconds gone. A refusal names the leaf (its number and
   its item's id) and, where the kernel killed it, the memory it had reached
   beside what a leaf may take and what the worker has. It comes when that
-  leaf's turn comes, which for a kit too heavy for the worker is part of the
-  way through the import (27 minutes in, 1,613 s at leaf 83 of 151, in the
+  leaf has failed alone, which for a kit too heavy for the worker is part of the
+  way through the import (21 minutes in, 1,260 s at leaf 83 of 151, in the
   one measurement made: the smaller kit below on 1,024 MiB), not at its
   start. The leaves built are left stored, held by no one: they stay for as
   long as the store keeps a solid no one holds, which is while it was used
@@ -203,11 +215,20 @@ are not recalled, and the operator retires those.
   kept in use, so the store collects none of them under it. A kit of more
   than 64 parts keeps no whole STEP file and no measured motion, and the
   answer's `rebuilt.note` says which limit left it without. A kit
-  whose domain is authored in other units than millimetres, and a kit that
-  places one part, is still rebuilt whole, as its script, within the 900 s
-  above. The worker does one job at a time and gives its slot to whoever has
-  waited longest: another build waits behind one leaf.
-- **Known limits of a kit's rebuild.** Leaves are built one at a time. A leaf
+  that places one part is still rebuilt whole, as its script, within the 900 s
+  above. A kit authored in other units than millimetres is rebuilt leaf by
+  leaf as any other; the store keeps its solids in their own units, so its
+  files are written at its scale by a measuring process a leaf, side by side,
+  on every import, stored leaves included. The command line's `import` and a
+  caller of `import_package` that takes its kit through
+  `importer.rebuilt_kit` rebuild a kit the same way, with the same refusals.
+  The worker takes one request at a time and gives its turn to whoever has
+  waited longest: another build waits behind the leaves in flight, which
+  start no further leaf once the request is 30 s old, and goes before the
+  kit's next request. One kit is rebuilt at a time.
+- **Known limits of a kit's rebuild.** A leaf that takes one allocation past
+  a share of the memory and handles the refusal itself is not seen to have
+  been short of memory, and is kept as it built. A leaf
   whose solid is past `CADLESS_WORKER_MEASURE_MAX_BYTES` (16 MiB) cannot be
   stored or measured, and one of more than 16,384 faces cannot be placed in
   the kit's whole mesh: either refuses the import (413) at that leaf's turn,
@@ -405,10 +426,8 @@ From the release that reads for requests beside jobs:
   120 s by the wall, where it had 240 s and 720 s: it is one recipe of at
   most 512 KiB, gated in 6 s at its slowest shape. A node edit's script keeps
   its own, from the clock a script is written on.
-- No leaf key moves: the library that keys a recipe parses it once where it
-  parsed it several times, and its `DEFINITIONS_VERSION` stays 4. Every
-  solid a store holds is found under the key it had, and nothing is built
-  again for the upgrade.
+- The library that keys a recipe parses it once where it parsed it several
+  times, and its `DEFINITIONS_VERSION` stays 4.
 - An import refuses an item id that holds a control character, a space other
   than a plain one, a line or paragraph separator, a mark or override of
   writing direction, an invisible operator, a tag, a private use character,
@@ -448,14 +467,48 @@ From the release that reads for requests beside jobs:
   kits, of 151 solids and 204 parts and of 291 solids and 549 parts: both are
   imported on a worker of two processors and 4,096 MiB with
   `CADLESS_WORKER_LEAF_MEMORY_BYTES` raised to 3,400 MiB (1 GiB by default),
-  in 3,136 s and 6,750 s of the worker's processor time, 1,480 MiB and
-  3,432 MiB at their peaks. On the bundled worker's 1,024 MiB the
-  smaller is refused at its 83rd leaf, with 82 stored; sent again once the
-  worker has 4,096 MiB, the import builds the other 69. A worker of 2,048 MiB cannot import the
+  two leaves side by side: in 1,496 s and 3,072 s by the wall, 2,722 s and
+  5,485 s of the worker's processor time, 1,522 MiB and 3,437 MiB at their
+  peaks, with no process killed. Sent again with their leaves stored, 39 s
+  and 83 s. On the bundled worker's 1,024 MiB the smaller is refused at its
+  83rd leaf, 1,260 s in, with 85 stored; sent again once the worker has
+  4,096 MiB, the import builds the other 66 in 583 s. A worker of 2,048 MiB
+  cannot import the
   larger, and was not tried with the smaller, whose peak leaves it about
-  570 MiB. Raise `mem_limit` of `worker` and the leaf memory together; the
+  520 MiB. Raise `mem_limit` of `worker` and the leaf memory together; the
   refusal says what the leaf had reached. Details:
   [docs/extending/catalog.md](docs/extending/catalog.md#what-the-code-caps-cost).
+
+### A kit's leaves are built side by side
+
+Past backend 3.7.2.
+
+- **Every leaf key moves in this release: stored leaves are rebuilt on first
+  use; operators who keep leaf keys must record them again.** One keyed file
+  changed (`cadless/_worker_child.py`: one part written at a scale now has the
+  shapes it holds scaled with it), so the toolchain every leaf and step key
+  names is another. `DEFINITIONS_VERSION` stays 4, and no item key, package
+  digest or package root moves: a package opens, verifies and imports as it
+  did. Solids stored under the old keys are found by nothing and are collected
+  as any solid no one holds is.
+- A kit's leaves are built several at a time and a stored leaf is copied, not
+  measured again (see "A kit is rebuilt a leaf at a time" under
+  [Importing packages](#importing-packages)). Nothing to set:
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES` means what it meant, the most one leaf
+  may take, and the worker builds side by side only what fits its memory.
+- Measured on a worker of two processors and 4,096 MiB with
+  `CADLESS_WORKER_LEAF_MEMORY_BYTES` at 3,400 MiB, builds of other users sent
+  beside each cold import and all served: the kit of 151 solids is imported
+  in 1,496 s where it took 2,783 s, and again with its leaves stored in 39 s
+  where it took 755 s; the kit of 291 solids in 3,072 s where it took
+  5,828 s, and again in 83 s where it took 1,826 s.
+- A kit authored in other units than millimetres is rebuilt leaf by leaf, and
+  the command line's `import` rebuilds a kit as the API does.
+- An item whose id has no ASCII letter or digit (one written in Persian or
+  Hangul alone) is imported, under a directory named `id-` and sixteen hex
+  digits of the id's SHA-256. Every other id keeps the directory it had.
+- The worker answers two more routes, `POST /leaves` and `POST /measures`;
+  the API and the worker must be of one release, as before.
 
 ### The API and the worker built from one tree
 From the release that holds a worker's toolchain to the API's own:
