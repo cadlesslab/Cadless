@@ -221,8 +221,15 @@ are not recalled, and the operator retires those.
   spent budget, send the package again soon and only the missing leaves are
   built; sent later, some are built again. While an import runs its leaves are
   kept in use, so the store collects none of them under it. A kit of more
-  than 64 parts keeps no whole STEP file and no measured motion, and the
-  answer's `rebuilt.note` says which limit left it without. A kit
+  than 64 parts keeps no measured motion, and the answer's `rebuilt.note`
+  says so; its whole STEP file is written from its stored solids by a worker
+  process that runs no code, for a kit of at most
+  `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` parts (2,000) whose solids come to at
+  most `CADLESS_WORKER_WHOLE_MAX_BYTES` (64 MiB; set on the API and the worker
+  alike). That process has `CADLESS_WORKER_MEASURE_MEMORY_BYTES` of memory and
+  writes no file past `CADLESS_WORKER_FILE_MAX_BYTES`: a kit whose whole needs
+  more is imported without the file, and the note says which limit it met;
+  raise the limit and send the package again, and only the whole is redone. A kit
   that places one part is still rebuilt whole, as its script, within the 900 s
   above. A kit authored in other units than millimetres is rebuilt leaf by
   leaf as any other; the store keeps its solids in their own units, so its
@@ -292,6 +299,23 @@ are not recalled, and the operator retires those.
   the package again.
 
 ## Upgrading
+
+### A kit of many parts keeps its whole STEP
+From the release that writes a kit's whole STEP from its stored solids:
+
+- A kit of more than 64 parts now has its `assembly.step` (see "A kit is
+  rebuilt a leaf at a time" under [Importing packages](#importing-packages));
+  it still has no measured motion, and `rebuilt.note` says so. A kit imported
+  before this release gets the file when its package is sent again: its
+  leaves are stored, so only the whole is made.
+- The worker answers one more route for it, `POST /whole`; the API and the
+  worker must be of one release, as before.
+- Two settings bound it, both new: `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` on the
+  API (2,000; `0` writes no such file) and `CADLESS_WORKER_WHOLE_MAX_BYTES` on
+  the API and the worker alike (64 MiB of solids a request). The process that
+  writes the file has `CADLESS_WORKER_MEASURE_MEMORY_BYTES` and
+  `CADLESS_WORKER_FILE_MAX_BYTES`, as a measurement has; a kit whose whole
+  needs more of either is imported without the file.
 
 ### A node edit may answer 202
 From backend 3.7.2:

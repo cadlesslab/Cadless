@@ -452,7 +452,7 @@ catalog content read-only.
   giving a build the worker's network. A build that takes the socket ends the
   worker after its answer, and compose clears the path before restarting it.
 - The worker also takes `POST /measure`, `/items` and `/toolchain`, sent by
-  `measure_solids` (ADR-0011 rule 3), `cadless/closure.py`, the solid store; `/leaves` and `/measures` by a kit's import (`cadless/catalog/leafwise.py`, leaves side by side).
+  `measure_solids` (ADR-0011 rule 3), `cadless/closure.py`, the solid store; `/leaves`, `/measures` and `/whole` by a kit's import (`cadless/catalog/leafwise.py`: leaves side by side, and the whole STEP of a kit past 64 parts written from its stored solids by `cadless/_whole_child.py`, which runs no code).
   A kit (`cadless.solid_bytes`) is put together, measured and exported by the
   build child running no code, under its own memory limit and `/run`'s guards; a
   body past `CADLESS_WORKER_MEASURE_MAX_BYTES` is refused unparsed. A closure's

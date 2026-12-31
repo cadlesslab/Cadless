@@ -522,11 +522,28 @@ frame, as the solid store keeps it, and each part's `location` differs by
 exactly that, so every part stands where the script puts it. A solid's STEP
 holds the solid as the one part of a product, as a stored solid's file does. And
 the whole GLB is put together from the solids' meshes with no kernel, a node
-for each part; the whole STEP and the motion measured between the parts need
-every solid in one process, so they are made only for a kit of at most 64 parts
+for each part. The motion measured between the parts needs every part in one
+process, which holds a copy of each and writes a file of each on its way to the
+whole STEP, so it is measured only for a kit of at most 64 parts
 (`leafwise.WHOLE_MOST_PARTS`) whose solids one measurement carries
-(`CADLESS_WORKER_MEASURE_MAX_BYTES`). A larger kit has no `assembly.step` and
-keeps the motion it was authored with, or none. The volume is the sum of the
+(`CADLESS_WORKER_MEASURE_MAX_BYTES`). A larger kit keeps the motion it was
+authored with, or none, and `rebuilt.note` says which limit left it without a
+measured one. Its `assembly.step` is written all the same, from its stored
+solids: one request to the worker (`POST /whole`) carries each distinct solid
+once and every part's placement, and a process there that runs no code and
+measures nothing writes the file as an assembly of instances, a solid's
+geometry in it once however many parts place it, in millimetres. That process
+has a measurement's memory (`CADLESS_WORKER_MEASURE_MEMORY_BYTES`), the bake
+clock or what is left of the kit's budget, and the cap on one file
+(`CADLESS_WORKER_FILE_MAX_BYTES`); the request is one of the kit's, so another
+build waits it out and goes before the kit's next. It is sent only for a kit of
+at most `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` parts (2,000, every part a kit may
+place; `0` writes none) whose solids come to at most
+`CADLESS_WORKER_WHOLE_MAX_BYTES` (64 MiB, set on the API and the worker alike:
+each holds a request of that size while it is sent and read). A kit past either,
+one whose whole STEP the process did not finish, or one the file would take past
+what an import keeps of a kit, is imported without `assembly.step`, with
+`rebuilt.assembly_step` false and the reason in `rebuilt.note`. The volume is the sum of the
 solids' volumes, a part at a time; the box is the kernel's, of the whole where
 it is put together and otherwise the union of each part's box, measured by the
 kernel for a part turned off the axes.
