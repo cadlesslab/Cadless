@@ -11,6 +11,7 @@ import asyncio
 import io
 import itertools
 import json
+import re
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend.routers import packages as packages_router
-from cadless.catalog import loader
+from cadless.catalog import importer, loader
 from cadless.catalog.confined import ReadingBusy
 from cadless.catalog.importer import imported_catalog_root, imported_domain_dir
 from cadless.catalog.ledger import Ledger
@@ -494,6 +495,43 @@ def test_an_id_with_a_plain_space_inside_it_is_imported(tmp_path):
     placed, loaded = _run(tmp_path, steps)
 
     assert loaded == {placed["project_id"]: "wall kit"}
+
+
+#: An id written in Persian alone, with the joiner its spelling takes; one in Hangul.
+_PERSIAN, _HANGUL = "\u06a9\u062a\u0627\u0628\u200c\u062e\u0627\u0646\u0647", "\ubc1b\uce68\ub300"
+
+
+@pytest.mark.parametrize("item_id", [_PERSIAN, _HANGUL], ids=["persian", "hangul"])
+def test_an_id_written_in_another_script_alone_is_imported_under_a_name_of_its_own(
+    tmp_path, item_id
+):
+    """An id with no ASCII letter or digit folded to no directory name, and was
+    refused for it."""
+
+    async def steps(store, place):
+        placed = await place(_package(item_id))
+        again = await place(_package(item_id), overwrite=True)
+        return placed, again, await store.catalog_item_ids()
+
+    placed, again, loaded = _run(tmp_path, steps)
+
+    assert loaded == {again["project_id"]: item_id}
+    (where,) = _on_disk()
+    assert re.fullmatch(r"id-[0-9a-f]{16}", Path(where).name), where
+    assert placed["id"] == again["id"] == item_id
+
+
+def test_ids_of_another_script_land_apart_and_every_other_id_where_it_did():
+    """policy lock: the directory an id lands in is where a later import finds
+    the item it replaces. Losing it, an item imported before is no longer
+    found by its id, and a second copy lands beside it."""
+    names = {importer._dir_name(item_id) for item_id in (_PERSIAN, _HANGUL, _PERSIAN + "x")}
+    assert len(names) == 3
+    assert importer._dir_name(_PERSIAN + " M3") == "m3"
+    assert importer._dir_name("My Part") == "my-part"
+    assert importer._dir_name("wall kit") == "wall-kit"
+    # No letter or digit of any script names nothing, as before.
+    assert importer._dir_name("-- \u200c --") == ""
 
 
 def test_an_item_on_disk_whose_id_reads_as_a_copy_set_aside_is_not_loaded(tmp_path):

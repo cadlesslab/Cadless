@@ -41,7 +41,7 @@ PINNED_RUN_AND_BAKE = {
     "api_subset.py": "594ed096cf03c4239c829ee92f4da23a52ef4254c90ce10a0c5f26003386931e",
     "params.py": "dc8b9232dac9814f627d9b85252eda6f3923d4d97c0eb401d9333a8060820cc0",
     "child_launch.py": "44b85ab03d13efaaf662fa36337fd57380ec62c234b3aa3f899b1444a32194b0",
-    "_worker_child.py": "958d6454b4682c0b1720c4fe06827101d4b7c9cc8da5b08bcc35b1c79bb980f5",
+    "_worker_child.py": "8d53e8e96daca177a86ca0b3230c0cab85456b7cd504e0ef2bde2f0c4e086dd4",
     "assembly_tree.py": "03c296d09a398cc4926b650a2c2f5f2ba5a6bd56924ac5f6db60526c7e42486d",
     "exporters.py": "4f5939f3468f2ff3671d4c871ea2d7ca9da39dc580fd0420ccff2ebd9d1d0ea5",
     "solid_bytes.py": "5acb0a071b50de79c20e6bff0b010caa3ecdf80a2256457c48f9c5b26630a5b6",
@@ -58,7 +58,7 @@ PINNED_HELPER_SOURCES = {
 PINNED_FONTS = "fbdcc5a7c8a91226b5e07fb81b00e9aee7e92040955f6f9d9584f93a7bebc7e4"
 
 # ``runtime_digest`` of the run-and-bake pins: the line the docs carry.
-PINNED_RUN_AND_BAKE_DIGEST = "9c603412f03560a8e3597b504352c65ddb5bc70c2b6c0c1d90b0f1f91b1ade50"
+PINNED_RUN_AND_BAKE_DIGEST = "da6506561d7a26bda2298bf439c7203e6fa64b2c83ecc4f15bf4288fb018974c"
 
 _MOVED = (
     "{files} changed, and a leaf key covers every byte of it: this commit moves every "

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shutil
 import sys
 import time
 from pathlib import Path
 
+from cadless.catalog import importer
 from cadless.catalog.confined import opened
 from cadless.catalog.importer import (
     CatalogImportError,
@@ -181,6 +183,7 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
     added: list[str] = []
     placed: Path | None = None
     motion: bytes | None = None
+    kit = None
     try:
         with path.open("rb") as fp:
             package = read_cls(fp, expected_digest=args.digest or None)
@@ -192,6 +195,12 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             refuse_past_store_caps(totals, opening.sizes)
             added = await store.hold_imported(opening.sizes, owner=LOCAL.key)
             import_closure(package, stored=totals)
+            # Leaf by leaf, as an import over the API rebuilds a kit: each leaf
+            # in a process of its own, kept as it is built, so a kit past what
+            # one run of its script can build is imported here too.
+            plan = await asyncio.to_thread(importer.kit_plan, package, opening.root)
+            if plan is not None:
+                kit = await importer.rebuilt_kit(plan, store=store)
             package, motion = opening.package, opening.motion
         already = set((await store.catalog_item_ids()).values())
         result = import_package(
@@ -200,6 +209,7 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             already_loaded=already,
             installed_by=LOCAL.key,
             motion=motion,
+            rebuild=None if kit is None else kit.rebuild,
         )
         placed = result.item_dir
         pid = await load_house(store, ledger, placed)
@@ -212,6 +222,14 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             raise
         print(f"{path.name}: refused: {exc}")
         return 1
+    finally:
+        if kit is not None:
+            await asyncio.to_thread(shutil.rmtree, kit.directory, ignore_errors=True)
+    if kit is not None:
+        print(
+            f"{result.manifest.id}: rebuilt leaf by leaf, {kit.said['leaves_built']} of "
+            f"{kit.said['leaves']} leaves built"
+        )
     print(f"{result.manifest.id}: imported pid={pid}")
     return 0
 

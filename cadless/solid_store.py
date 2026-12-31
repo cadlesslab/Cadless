@@ -62,13 +62,15 @@ import time
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from cadless import scene_mesh, staging
+from cadless import held_files, scene_mesh, staging
 from cadless.artifact_kinds import LEVEL_FILES
+from cadless.assembly_check import CheckRequest
 from cadless.assembly_tree import MAX_PARTS
 from cadless.config import Settings, settings
 from cadless.item_key import (
@@ -82,16 +84,25 @@ from cadless.item_key import (
 from cadless.print_fit import _dimensions, _finite
 from cadless.staging import StagingRefused
 from cadless.store import MERGED_LOD, Blob, NodeInUse, Store
-from cadless.worker import ToolchainUnnamed, accepted_toolchain, measure_solids, named_toolchain
+from cadless.worker import (
+    ExecResult,
+    ToolchainUnnamed,
+    accepted_toolchain,
+    measure_each,
+    measure_solids,
+    named_toolchain,
+)
 
 logger = logging.getLogger(__name__)
 
 #: The solid itself, which every entry holds.
 SOLID = "solid.brep"
+#: The solid as a STEP, which an entry holds where its measurement wrote one.
+STEP = "model.step"
 #: The files an entry holds beside its record, each with the kind its blob row names.
 _KINDS = {
     SOLID: "brep",
-    "model.step": "step",
+    STEP: "step",
     "model.glb": "glb",
     **dict.fromkeys(LEVEL_FILES, "glb"),
 }
@@ -99,6 +110,10 @@ _KINDS = {
 #: directory of their own, since taking files into one clears a solid there.
 _MESHES_DIR = ".meshes"
 _META = "meta.json"
+#: Where an entry's record keeps the box its solid stands in, as stored: its low
+#: corner and its high. Beside what was measured rather than among it, so a
+#: record with one reads as it always has to whatever reads only the rest.
+_BOX = "box"
 #: The most of an entry's record read. A record a put writes is far smaller; one
 #: past this is none it wrote, and is damage rather than parsed whole.
 _META_MOST_BYTES = 64 * 1024
@@ -301,6 +316,19 @@ class Measurement:
 
     measured: Measured
     meshes: tuple[Mesh, ...]
+    #: The box the solid stands in where it is stored, its low corner and its
+    #: high; ``None`` from a measurement that says none. Kept only with the
+    #: solid's STEP, which the measurement then wrote beside its meshes.
+    box: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
+class Placed:
+    """What an entry keeps for whoever places its solid without loading it: its volume
+    and the corners of the box it stands in, in the stored solid's own units."""
+
+    volume: float
+    box: tuple[tuple[float, float, float], tuple[float, float, float]]
 
 
 #: Measures a solid, the bytes of the store's own copy, writes its meshes into
@@ -309,6 +337,12 @@ class Measurement:
 #: a directory above the copy swapped for a link would have a path lead the
 #: measurement to another solid, and its meshes elsewhere.
 Measure = Callable[[bytes, int], Measurement]
+
+#: Measures several solids in one go, each as :data:`Measure` measures one: the
+#: bytes of the store's own copy of each and the directory, held open, its
+#: files are written into. One answer a solid, in the order asked: what was
+#: measured of it, or the refusal of it, which refuses that solid alone.
+MeasureEach = Callable[[list[tuple[bytes, int]]], list[Measurement | SolidRefused]]
 
 
 @dataclass(frozen=True)
@@ -348,6 +382,7 @@ class _Prepared:
     files: tuple[StoredFile, ...] = ()
     measured: Measured | None = None
     meshes: tuple[Mesh, ...] = ()
+    box: tuple[float, ...] | None = None
     #: The damaged entry found under the key, as it stood when found; ``None``
     #: where nothing stood there by then.
     damaged: os.stat_result | None = None
@@ -410,8 +445,9 @@ def on_the_worker(config: Settings | None = None) -> Measure:
     rather than measured somewhere else. A solid past what a measurement may
     send is refused before a kit is made of it. The kit is written here rather
     than by the kernel's encoder, so the API never loads the kernel to send it.
-    The worker writes the solid's meshes at every level in the same request,
-    from the solid it measures, and they are taken into the directory the store
+    The worker writes the solid's meshes at every level and its STEP in the
+    same request, from the solid it measures, and says the box it stands in;
+    the files are taken into the directory the store
     holds open and hands over: :func:`measure_solids` is told it as a build's
     export directory.
 
@@ -432,28 +468,129 @@ def on_the_worker(config: Settings | None = None) -> Measure:
         got = measure_solids(
             kit_of(solid),
             export_dir=into,
-            kinds=["glb"],
+            kinds=["glb", "step"],
+            # Asked only for the box the one part stands in.
+            check=CheckRequest(order=[0]),
             config=cfg,
             levels=True,
         )
-        if not got.ok:
-            said = (
-                "no worker measured the solid" if got.unavailable else "the solid did not measure"
-            )
-            # Cut short: what the worker says is the worker's, and the refusal
-            # may be passed on to whoever asked for the solid to be stored.
-            raise SolidRefused(f"{said}: {str(got.error)[:_SAID]}")
-        if got.levels is None:
-            raise SolidRefused("the worker made no meshes of the solid")
-        try:
-            return Measurement(
-                Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold}),
-                tuple(Mesh.read(level) for level in got.levels),
-            )
-        except ValueError as unread:
-            raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
+        return _measurement(got)
 
     return measure
+
+
+def _measurement(got: ExecResult) -> Measurement:
+    """What the worker's answer ``got`` says it measured of one stored solid.
+
+    Raises :class:`SolidRefused` where it measured nothing, made no meshes, or
+    says what is no solid's.
+    """
+    if not got.ok:
+        said = "no worker measured the solid" if got.unavailable else "the solid did not measure"
+        # Cut short: what the worker says is the worker's, and the refusal
+        # may be passed on to whoever asked for the solid to be stored.
+        raise SolidRefused(f"{said}: {str(got.error)[:_SAID]}")
+    if got.levels is None:
+        raise SolidRefused("the worker made no meshes of the solid")
+    try:
+        return Measurement(
+            Measured.read({"volume": got.volume, "bbox": got.bbox, "manifold": got.manifold}),
+            tuple(Mesh.read(level) for level in got.levels),
+            _corners(None if got.assembly is None else got.assembly.placed_boxes),
+        )
+    except ValueError as unread:
+        raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
+
+
+#: A STEP as the writer here opens one, up to the time its header says it was
+#: written, which is the group. Anchored at the file's first byte and spelt out
+#: to the time, so nothing but that one field of that one header is ever taken
+#: for it. A name is a STEP string: any characters, a quote in it written twice.
+_STEP_WRITTEN_AT = re.compile(
+    rb"\AISO-10303-21;\s*HEADER;\s*"
+    rb"FILE_DESCRIPTION\(\('Open CASCADE Model'\),'2;1'\);\s*"
+    rb"FILE_NAME\('(?:[^']|'')*','(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})',"
+)
+#: The time a stored STEP's header states in place of the one it was written at.
+_STEP_NO_TIME = b"1970-01-01T00:00:00"
+
+
+def _undated(step: bytes) -> bytes:
+    """``step`` with the time its header says it was written at replaced by one that says
+    nothing, byte for byte the same everywhere else.
+
+    A stored solid's STEP is copied into every kit that places the solid, for
+    as long as the store keeps it: with the worker's clock in it, the same
+    solid stored twice is two files, and each tells its reader when this
+    store first measured it. A file that does not open as the writer's does
+    is kept as it is and said in the log: its time is not found by guessing.
+    """
+    found = _STEP_WRITTEN_AT.match(step)
+    if found is None:
+        logger.warning("a stored STEP's header is not the writer's; its time is left in it")
+        return step
+    start, end = found.span(1)
+    return step[:start] + _STEP_NO_TIME + step[end:]
+
+
+def each_on_the_worker(config: Settings | None = None) -> MeasureEach:
+    """A :data:`MeasureEach` that sends the stored solids to the worker in one request,
+    which measures each apart, side by side, as :func:`on_the_worker` has one
+    measured: the same kit of one part, the same files, each into its own
+    directory. A solid past what a measurement may send is refused alone,
+    before the rest are sent; where no worker took the request, every solid
+    is refused with what it said.
+
+    A solid the worker did not measure in company is sent once more alone,
+    and what is said of it then is its answer. The solids of a request share
+    its clock and the worker's processors, so one cut by the clock, or never
+    started on it, says nothing of the solid; alone it has the clock one
+    stored by itself has, and is refused only for what refuses it there.
+    """
+    cfg = config or settings
+
+    def sent_to_the_worker(solids: list[bytes], into: list[int]) -> list[ExecResult]:
+        return measure_each(
+            solids, kit_of(b"")["parts"][0], into=into, levels=True, config=cfg, kit=True
+        )
+
+    def measure(asked: list[tuple[bytes, int]]) -> list[Measurement | SolidRefused]:
+        answers: list[Measurement | SolidRefused | None] = [None] * len(asked)
+        cap = cfg.worker_measure_max_bytes
+        for n, (solid, _into) in enumerate(asked):
+            if len(solid) > cap:
+                answers[n] = SolidRefused(
+                    f"the solid is {len(solid)} bytes, past the {cap} a measurement may send"
+                )
+        sent = [n for n, answer in enumerate(answers) if answer is None]
+        if sent:
+            got = sent_to_the_worker([asked[n][0] for n in sent], [asked[n][1] for n in sent])
+            for n, one in zip(sent, got, strict=True):
+                if not one.ok and not one.unavailable and len(sent) > 1:
+                    [one] = sent_to_the_worker([asked[n][0]], [asked[n][1]])
+                try:
+                    answers[n] = _measurement(one)
+                except SolidRefused as refused:
+                    answers[n] = refused
+        return answers
+
+    return measure
+
+
+def _corners(boxes: object) -> tuple[float, ...] | None:
+    """The one box ``boxes`` holds, as six finite numbers, its low corner no higher than
+    its high on any axis; ``None`` for anything else."""
+    if not isinstance(boxes, list | tuple) or len(boxes) != 1:
+        return None
+    box = boxes[0]
+    if not isinstance(box, list | tuple) or len(box) != 6:
+        return None
+    read = [_finite(value) for value in box]
+    if any(value is None for value in read):
+        return None
+    if any(low > high for low, high in zip(read[:3], read[3:], strict=True)):
+        return None
+    return tuple(read)
 
 
 class SolidStore:
@@ -490,12 +627,16 @@ class SolidStore:
         measure: Measure,
         solid_cap: int | None = None,
         toolchain: Callable[[frozenset[str]], str] = toolchain_identity,
+        measure_each: MeasureEach | None = None,
     ):
         self._asked, self._staging = Path(root), Path(staging_root)
         self.root = self._outside_staging()
         self.cap = cap
         self.solid_cap = cap if solid_cap is None else min(cap, solid_cap)
         self.measure = measure
+        #: Measures several solids stored together in one go, where there is a
+        #: way to; ``None`` where each is measured apart, by :attr:`measure`.
+        self.measure_each = measure_each
         #: The toolchain a recipe calling a set of helpers is built on, which it
         #: is keyed with: the worker's, asked of it, where one builds, and only
         #: where it is this process's own.
@@ -509,6 +650,7 @@ class SolidStore:
             staging_root=cfg.worker_staging_root,
             cap=cfg.worker_file_max_bytes,
             measure=on_the_worker(cfg),
+            measure_each=each_on_the_worker(cfg),
             solid_cap=cfg.worker_measure_max_bytes,
             toolchain=functools.partial(_worker_toolchain, cfg=cfg)
             if cfg.worker_url
@@ -657,6 +799,157 @@ class SolidStore:
             logger.warning("the solid stored under %s is not the one its record names", key)
             return None
         return data, measured
+
+    def placed(self, key: str, into: Path) -> Placed | None:
+        """Copy the fine mesh and the STEP of the solid stored under ``key`` into ``into``,
+        under the names the entry keeps them by, and return what places it.
+
+        Each copy is held to the digest the entry's record states, so what is
+        left in ``into`` is what was measured of the solid when it was stored.
+        ``None``, with nothing left in ``into``, where no entry stands under
+        ``key``, where it keeps no STEP and box -- one stored before they were
+        kept, until :func:`complete_solid` fills them in -- or where it cannot
+        be read as its record states, which is logged.
+        """
+        found = self.entry(key)
+        if found is None:
+            return None
+        try:
+            directory = staging.hold(found)
+        except (StagingRefused, OSError) as unread:
+            logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+            return None
+        try:
+            try:
+                files, measured, _meshes = _read_meta(directory, key)
+                box = _recorded_box(directory, key)
+            except (SolidRefused, OSError) as unread:
+                logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+                return None
+            wanted = (LEVELS[0], STEP)
+            if box is None or any(_digest(files, name) is None for name in wanted):
+                return None
+            copied: list[str] = []
+            try:
+                for name in wanted:
+                    _size, digest = staging.copy_file(directory, name, into, self.cap)
+                    copied.append(name)
+                    if digest != _digest(files, name):
+                        raise StagingRefused(f"{name} is not the one its record names")
+            except (StagingRefused, OSError) as unread:
+                for name in copied:
+                    with contextlib.suppress(OSError):
+                        (into / name).unlink()
+                logger.warning("the files stored under %s cannot be read: %s", key, unread)
+                return None
+        finally:
+            os.close(directory)
+        return Placed(measured.volume, (box[:3], box[3:]))
+
+    def _lacking(self, key: str) -> _Prepared | bool:
+        """The STEP and box the sound entry under ``key`` lacks, made of its solid under a
+        claim of their own, for :meth:`_filled` to put beside it; ``True`` where
+        it lacks neither, ``False`` where no entry stands there or its
+        measurement made no STEP and box.
+
+        The entry's own solid is measured, a copy of it read through the entry
+        held and found as its record states, with no key's lock held. Raises
+        :class:`EntryDamaged` where the entry is damaged, and
+        :class:`SolidRefused` where its solid does not measure.
+        """
+        found = self.entry(key)
+        if found is None:
+            return False
+        directory = staging.hold(found)
+        try:
+            files, _measured, _meshes = _kept_held(directory, key)
+            if _digest(files, STEP) is not None and _recorded_box(directory, key) is not None:
+                return True
+            solid = staging.read_file(directory, SOLID, self.cap)
+        finally:
+            os.close(directory)
+        self._writable()
+        incoming, claim = self._claim_incoming()
+        try:
+            held_files.write_new(claim, SOLID, solid)
+            digest = hashlib.sha256(solid).hexdigest()
+            _measured, _meshes, taken, box = self._measured(claim, digest)
+            step = tuple(f for f in taken if f.name == STEP)
+        except BaseException:
+            _discard_in_holder(incoming)
+            os.close(claim)
+            raise
+        prepared = _Prepared(key, digest, incoming, claim, step, box=box)
+        if not step:
+            prepared.release()
+            return False
+        return prepared
+
+    def _filled(self, prefix: int, lacking: _Prepared) -> tuple[_Recorded, str] | None:
+        """Put the STEP and box ``lacking`` holds beside the solid they were made of, and
+        return the entry as it then stands and the toolchain it records; ``None``
+        where the entry is gone or holds another solid than the one measured.
+
+        Through ``prefix``, under the key's lock. The STEP is copied in first
+        and the record replaced whole after it, so a reader finds the record
+        as it was or as it is, and never a file its record does not state the
+        digest of. An entry another fill completed meanwhile is left as it is.
+        Raises :class:`EntryDamaged` where the entry is damaged.
+        """
+        key = lacking.key
+        try:
+            entry = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=prefix)
+        except FileNotFoundError:
+            return None
+        try:
+            files, measured, meshes = _kept_held(entry, key)
+            if _digest(files, SOLID) != lacking.digest:
+                return None
+            meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+            if _digest(files, STEP) is None or _recorded_box(entry, key) is None:
+                # A STEP no record states is one a fill cut short left.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(STEP, dir_fd=entry)
+                try:
+                    size, digest = staging.copy_file(lacking.claim, STEP, entry, self.cap)
+                except StagingRefused as refused:
+                    raise SolidRefused(f"the STEP of {key} cannot be stored: {refused}") from None
+                step = StoredFile(STEP, size, digest)
+                held = os.open(STEP, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+                try:
+                    os.fsync(held)
+                finally:
+                    os.close(held)
+                meta["files"][STEP] = {"bytes": step.bytes, "sha256": step.sha256}
+                meta[_BOX] = list(lacking.box)
+                held_files.replace(
+                    entry, _META, json.dumps(meta, sort_keys=True).encode("utf-8"), 0o644
+                )
+                os.fsync(entry)
+                files = tuple(
+                    sorted((*(f for f in files if f.name != STEP), step), key=lambda f: f.name)
+                )
+            return (files, measured, meshes), str(meta["toolchain"])
+        finally:
+            os.close(entry)
+
+    def _standing(self, prefix: int, key: str) -> tuple[_Recorded, str] | None:
+        """The entry under ``key`` as it stands, each file found as its record states, and
+        the toolchain it records; ``None`` where it is gone.
+
+        Through ``prefix``, under the key's lock. Raises :class:`EntryDamaged`
+        where the entry is damaged.
+        """
+        try:
+            entry = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=prefix)
+        except FileNotFoundError:
+            return None
+        try:
+            recorded = _kept_held(entry, key)
+            meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+            return recorded, str(meta["toolchain"])
+        finally:
+            os.close(entry)
 
     def read_mesh(self, key: str, file: str, sha256: str, cap: int | None = None) -> bytes | None:
         """The mesh ``file`` of the entry under ``key``, as its blob row names it by ``sha256``.
@@ -850,8 +1143,11 @@ class SolidStore:
         finally:
             prepared.release()
 
-    def _prepare(self, source: Path, key: str, toolchain: str) -> _Prepared:
+    def _prepare(
+        self, source: Path, key: str, toolchain: str, measure: Measure | None = None
+    ) -> _Prepared:
         """``source`` made ready to be put in place under ``key``, with no key's lock held.
+        Measured by ``measure`` where one is given, in place of :attr:`measure`.
 
         Where a sound entry already stands under the key, nothing is copied and
         nothing measured: it is kept whatever this build gave, and only the
@@ -869,16 +1165,18 @@ class SolidStore:
         incoming, claim = self._claim_incoming()
         try:
             solid = self._take(source, claim)
-            measured, meshes, meshed = self._measured(claim, _digest(solid, SOLID))
+            measured, meshes, meshed, box = self._measured(claim, _digest(solid, SOLID), measure)
             # In the order a record is read back in, so every put of a key
             # answers with the same files, whichever wrote them.
             files = tuple(sorted((*solid, *meshed), key=lambda f: f.name))
-            _write_meta(claim, key, toolchain, files, measured, meshes)
+            _write_meta(claim, key, toolchain, files, measured, meshes, box)
         except BaseException:
             _discard_in_holder(incoming)
             os.close(claim)
             raise
-        return _Prepared(key, _digest(files, SOLID), incoming, claim, files, measured, meshes)
+        return _Prepared(
+            key, _digest(files, SOLID), incoming, claim, files, measured, meshes, box=box
+        )
 
     def _place(self, prefix: int, prepared: _Prepared) -> Stored:
         """Put ``prepared`` in place, or answer with the sound entry that stands in its place.
@@ -976,9 +1274,12 @@ class SolidStore:
             os.close(holder)
 
     def _measured(
-        self, claim: int, copied: str | None
-    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...]]:
-        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes and their files.
+        self, claim: int, copied: str | None, measure: Measure | None = None
+    ) -> tuple[Measured, tuple[Mesh, ...], tuple[StoredFile, ...], tuple[float, ...] | None]:
+        """What :attr:`measure` made of the solid in ``claim``: its facts, meshes, their files
+        and, where it said the box the solid stands in and wrote its STEP, that
+        box, the STEP then among the files. Both or neither: a version that
+        places the solid from the store needs the two.
 
         Refused unless the facts read as a solid's and the meshes as every one
         of :data:`LEVELS`, finest first, each no larger than the one finer than
@@ -1014,7 +1315,7 @@ class SolidStore:
             _discard(_MESHES_DIR, dir_fd=claim)
             raise
         try:
-            got = self.measure(solid, made)
+            got = (measure or self.measure)(solid, made)
             if not isinstance(got, Measurement):
                 raise SolidRefused(f"the measurement returned {type(got).__name__}, not facts")
             try:
@@ -1028,11 +1329,23 @@ class SolidStore:
                     f"not every level of {list(LEVELS)}"
                 )
             taken = self._meshes_taken(made, claim, meshes)
+            box = _corners([got.box]) if got.box is not None else None
+            if box is not None and STEP in os.listdir(made):
+                try:
+                    staging.check_held(made, [STEP], self.cap)
+                    written = _undated(staging.read_file(made, STEP, self.cap))
+                    held_files.write_new(claim, STEP, written, 0o644)
+                    step = StoredFile(STEP, len(written), hashlib.sha256(written).hexdigest())
+                except StagingRefused as refused:
+                    raise SolidRefused(f"the solid's STEP cannot be stored: {refused}") from None
+                taken = (*taken, step)
+            else:
+                box = None
             if not _still_named(made, _MESHES_DIR, dir_fd=claim):
                 # Renamed away, the directory would be put in place with the copy
                 # under a name no record states, as removing its name leaves it.
                 raise SolidRefused("the meshes' directory was moved while the solid was measured")
-            return measured, meshes, taken
+            return measured, meshes, taken, box
         finally:
             os.close(made)
             _discard(_MESHES_DIR, dir_fd=claim)
@@ -1676,6 +1989,95 @@ async def store_solid(
         gate.release()
 
 
+async def complete_solid(
+    store: Store,
+    solids: SolidStore,
+    key: str,
+    *,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> bool:
+    """Have the entry under ``key`` keep its solid's STEP and box, and return whether it does.
+
+    An entry stored before the two were kept is measured once more, its own
+    solid on the worker, and they are put beside it, its record replaced whole
+    and its rows made to match, under the key's lock: the solid, its meshes and
+    what was measured of it stay as they were first written. One that keeps
+    them already is left alone, but for its rows, which are made to match its
+    files. ``False`` where no entry stands under ``key``,
+    where it is damaged -- which a put of the leaf replaces -- or was retired
+    or replaced meanwhile, and where the measurement made no STEP of it.
+
+    Waits its turn among the store's puts however long that takes, as it holds
+    a thread while its solid is measured. Raises :class:`SolidRefused` where
+    the solid does not measure.
+    """
+    gate = _one_at_a_time()
+    await gate.acquire()
+    try:
+        return await _to_its_end(_completed(store, solids, key, recipe, params, types))
+    finally:
+        gate.release()
+
+
+async def _completed(
+    store: Store,
+    solids: SolidStore,
+    key: str,
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+) -> bool:
+    try:
+        lacking = await asyncio.to_thread(solids._lacking, key)
+    except EntryDamaged:
+        return False
+    except (StagingRefused, OSError) as unread:
+        logger.warning("the entry stored under %s cannot be read: %s", key, unread)
+        return False
+    if lacking is False:
+        return False
+
+    async def recorded_as(stands: tuple[_Recorded, str] | None) -> bool:
+        if stands is None:
+            return False
+        (files, _measured, meshes), toolchain = stands
+        recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, key)
+        await store.record_solid_node(
+            key,
+            doc={"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+            recipe=recorded,
+            params={"values": dict(params), "types": dict(types)},
+            blobs=blobs(key, files, meshes),
+        )
+        return True
+
+    if lacking is True:
+        # The entry keeps both; its rows may not say so. A completion cut short
+        # once the record was replaced and before the rows were written left
+        # the STEP with no row, and every completion after it found nothing
+        # lacking: so the rows are made to match here, as a put makes them.
+        async with _locked(solids, key) as lock:
+            try:
+                return await recorded_as(
+                    await _in_thread(lock, solids._standing, key, at_lock=True)
+                )
+            except EntryDamaged:
+                return False
+    try:
+        async with _locked(solids, key) as lock:
+            try:
+                filled = await _in_thread(lock, solids._filled, lacking, at_lock=True)
+            except EntryDamaged:
+                return False
+            return await recorded_as(filled)
+    finally:
+        left = lacking.unclaim()
+        if left is not None:
+            await _removed(left)
+
+
 async def store_parts(
     store: Store,
     solids: SolidStore,
@@ -1792,6 +2194,23 @@ async def _files_and_rows(
     part: int | None,
     part_at: tuple[int, Sequence[float]] | None = None,
 ) -> Stored:
+    rows = await _rows(recipe, params, types, toolchain, leaf, part, part_at)
+    # A copy made here and then given up by a loop shutting down is left under
+    # its claim until the process ends, and then for the sweep.
+    prepared = await asyncio.to_thread(solids._prepare, source, key, toolchain)
+    return await _put_in_place(store, solids, key, prepared, rows)
+
+
+async def _rows(
+    recipe: str,
+    params: Mapping[str, object],
+    types: Mapping[str, str],
+    toolchain: str,
+    leaf: str,
+    part: int | None = None,
+    part_at: tuple[int, Sequence[float]] | None = None,
+) -> dict[str, object]:
+    """What the node of a solid stored under ``leaf``'s key, or as its ``part``, records."""
     recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, leaf)
     doc: dict[str, object] = {
         "definitions": DEFINITIONS_VERSION,
@@ -1803,14 +2222,18 @@ async def _files_and_rows(
         if part_at is not None:
             doc["place"] = part_at[0]
             doc["location"] = [float(v) for v in part_at[1]]
-    rows = {
+    return {
         "doc": doc,
         "recipe": recorded,
         "params": {"values": dict(params), "types": dict(types)},
     }
-    # A copy made here and then given up by a loop shutting down is left under
-    # its claim until the process ends, and then for the sweep.
-    prepared = await asyncio.to_thread(solids._prepare, source, key, toolchain)
+
+
+async def _put_in_place(
+    store: Store, solids: SolidStore, key: str, prepared: _Prepared, rows: dict[str, object]
+) -> Stored:
+    """Put ``prepared`` in place under ``key`` and write its rows, under the key's lock,
+    and let its copy go whatever comes of it."""
     try:
         async with _locked(solids, key) as lock:
             try:
@@ -1836,6 +2259,166 @@ async def _files_and_rows(
         left = prepared.unclaim()
         if left is not None:
             await _removed(left)
+
+
+class _Together:
+    """One measurement of several solids, asked for by the threads each making one ready.
+
+    Each thread asks for its own solid and waits; once every thread has either
+    asked or said it will not, the solids asked for are measured in one go,
+    and each thread is handed its own answer.
+    """
+
+    def __init__(self, each: MeasureEach, threads: int) -> None:
+        self._each = each
+        self._turn = threading.Condition()
+        self._coming = threads
+        self._asked: list[tuple[bytes, int]] = []
+        self._answers: list[Measurement | SolidRefused] | None = None
+
+    def measure(self, solid: bytes, into: int) -> Measurement:
+        """What was measured of ``solid``, its files written into ``into``, once every
+        other thread's solid is measured with it; raises its refusal."""
+        with self._turn:
+            place = len(self._asked)
+            self._asked.append((solid, into))
+            self._arrived()
+            while self._answers is None:
+                self._turn.wait()
+            answer = self._answers[place]
+        if isinstance(answer, SolidRefused):
+            raise answer
+        return answer
+
+    def none(self) -> None:
+        """This thread asks for nothing: the rest are not kept waiting for it."""
+        with self._turn:
+            self._arrived()
+
+    def _arrived(self) -> None:
+        self._coming -= 1
+        if self._coming > 0 or not self._asked:
+            return
+        try:
+            answers = list(self._each(list(self._asked)))
+            if len(answers) != len(self._asked):
+                raise SolidRefused("the solids measured are not the solids sent")
+        except SolidRefused as refused:
+            answers = [refused] * len(self._asked)
+        except Exception as failed:  # noqa: BLE001 - each waiting put is refused with it
+            answers = [SolidRefused(f"the solids could not be measured: {failed}")] * len(
+                self._asked
+            )
+        self._answers = answers
+        self._turn.notify_all()
+
+
+async def store_solids(
+    store: Store,
+    solids: SolidStore,
+    puts: Sequence[Mapping[str, Any]],
+    *,
+    toolchains: dict[frozenset[str], str] | None = None,
+) -> list[Stored | Exception]:
+    """Store several built solids as :func:`store_solid` stores each, their copies
+    measured together.
+
+    Each of ``puts`` is ``{"source", "recipe", "params", "types", "built_on"}``,
+    as :func:`store_solid` takes them. Each solid is copied, keyed, measured,
+    put in place and recorded exactly as one stored alone is -- the store's
+    own copy of each is what is measured, before it is put in place -- but the
+    copies are measured in one request to the worker, side by side
+    (:attr:`SolidStore.measure_each`), where storing them one after another
+    would have each wait for a measurement of its own. With no such way to
+    measure, or one solid, each is stored by :func:`store_solid` in turn.
+
+    One answer a put, in order: what was stored, or what refused it, which
+    refuses that solid alone. Stored together, they take no turn among the
+    store's puts: that turn is for a put that holds a thread of the loop's while
+    its solid is measured, and these are measured in threads of their own, in a
+    request that may first wait for the worker. Held for it, the turn would keep
+    every other put at the gate past what one waits there, and a build saved
+    meanwhile would have its solid refused. Each is put in place under its
+    key's lock, as any put's is.
+    """
+    if solids.measure_each is None or len(puts) < 2:
+        kept: list[Stored | Exception] = []
+        for put in puts:
+            try:
+                kept.append(
+                    await store_solid(
+                        store,
+                        solids,
+                        put["source"],
+                        **_asked(put),
+                        patient=True,
+                        toolchains=toolchains,
+                    )
+                )
+            except Exception as refused:  # noqa: BLE001 - this solid's answer; the rest go on
+                kept.append(refused)
+        return kept
+    return await _to_its_end(_stored_together(store, solids, puts, toolchains))
+
+
+def _asked(put: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: put[name] for name in ("recipe", "params", "types", "built_on")}
+
+
+async def _stored_together(
+    store: Store,
+    solids: SolidStore,
+    puts: Sequence[Mapping[str, Any]],
+    toolchains: dict[frozenset[str], str] | None,
+) -> list[Stored | Exception]:
+    answers: list[Stored | Exception | None] = [None] * len(puts)
+    ready: dict[int, tuple[str, str, dict[str, object]]] = {}
+    for n, put in enumerate(puts):
+        try:
+            named = _named(put["built_on"])
+            key, toolchain = await asyncio.to_thread(
+                solids.key_of, put["recipe"], put["params"], put["types"], toolchains=toolchains
+            )
+            _keyed_as_built(named, toolchain)
+            rows = await _rows(put["recipe"], put["params"], put["types"], toolchain, key)
+            ready[n] = (key, toolchain, rows)
+        except (ItemKeyError, SolidRefused) as refused:
+            answers[n] = refused
+    together = _Together(solids.measure_each, len(ready))
+
+    def prepare(n: int) -> _Prepared:
+        asked = []
+
+        def measure(solid: bytes, into: int) -> Measurement:
+            asked.append(n)
+            return together.measure(solid, into)
+
+        key, toolchain, _rows_ = ready[n]
+        try:
+            return solids._prepare(puts[n]["source"], key, toolchain, measure)
+        finally:
+            if not asked:
+                together.none()
+
+    loop = asyncio.get_running_loop()
+    # A thread each: every one waits for the rest before any is measured, so
+    # fewer threads than solids would wait for ever.
+    with ThreadPoolExecutor(max_workers=max(1, len(ready))) as pool:
+        made = await asyncio.gather(
+            *(loop.run_in_executor(pool, prepare, n) for n in ready), return_exceptions=True
+        )
+    for n, prepared in zip(ready, made, strict=True):
+        if isinstance(prepared, BaseException):
+            if not isinstance(prepared, Exception):
+                raise prepared
+            answers[n] = prepared
+            continue
+        key, _toolchain, rows = ready[n]
+        try:
+            answers[n] = await _put_in_place(store, solids, key, prepared, rows)
+        except Exception as refused:  # noqa: BLE001 - this solid's answer; the rest go on
+            answers[n] = refused
+    return answers
 
 
 #: The nodes whose body may open with a docstring.
@@ -2270,9 +2853,10 @@ def _write_meta(
     files: tuple[StoredFile, ...],
     measured: Measured,
     meshes: tuple[Mesh, ...],
+    box: tuple[float, ...] | None = None,
 ) -> None:
     """Write the record of the entry directory ``entry`` is open on, and flush it and its
-    files before it is renamed into place.
+    files before it is renamed into place. ``box``, given, is recorded with it.
 
     Flushed because the rename is what makes the entry the one kept for good: an
     entry renamed with its bytes still unwritten would be kept, short, in place
@@ -2291,6 +2875,8 @@ def _write_meta(
         "measured": measured.written(),
         "meshes": [mesh.written() for mesh in meshes],
     }
+    if box is not None:
+        meta[_BOX] = list(box)
     try:
         written = os.open(
             _META, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=entry
@@ -2359,19 +2945,7 @@ def _read_meta(entry: int, key: str) -> _Recorded:
     does not hold, or a coarser level's file with no mesh for it is damage, since
     no put of this store writes one.
     """
-    try:
-        held = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
-        try:
-            with open(held, "rb", closefd=False) as reader:
-                raw = reader.read(_META_MOST_BYTES + 1)
-        finally:
-            os.close(held)
-    except OSError as error:
-        if error.errno not in _RECORD_DAMAGED:
-            raise
-        raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
-    if len(raw) > _META_MOST_BYTES:
-        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
+    raw = _record_bytes(entry, key)
     try:
         meta = json.loads(raw.decode("utf-8"))
         named = meta["key"]
@@ -2399,6 +2973,39 @@ def _read_meta(entry: int, key: str) -> _Recorded:
             f"not {SOLID} and the files exported from it"
         )
     return files, measured, meshes
+
+
+def _record_bytes(entry: int, key: str) -> bytes:
+    """The record of the entry directory ``entry`` is open on, as it is written.
+
+    Raises :class:`EntryDamaged` where it is gone, a directory, a link or past
+    what a record is read to, and ``OSError`` where reading fails otherwise.
+    """
+    try:
+        held = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry)
+        try:
+            with open(held, "rb", closefd=False) as reader:
+                raw = reader.read(_META_MOST_BYTES + 1)
+        finally:
+            os.close(held)
+    except OSError as error:
+        if error.errno not in _RECORD_DAMAGED:
+            raise
+        raise EntryDamaged(f"the record of the entry under {key} cannot be read: {error}") from None
+    if len(raw) > _META_MOST_BYTES:
+        raise EntryDamaged(f"the record of the entry under {key} is past {_META_MOST_BYTES} bytes")
+    return raw
+
+
+def _recorded_box(entry: int, key: str) -> tuple[float, ...] | None:
+    """The box the record of the entry directory ``entry`` is open on keeps of its solid,
+    or ``None`` where it keeps none that reads as one: an entry stored before
+    one was kept has none, and is none the worse for it."""
+    try:
+        meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return _corners([meta.get(_BOX)]) if isinstance(meta, dict) else None
 
 
 def _as_recorded(entry: int, recorded: StoredFile) -> bool:

@@ -9,7 +9,10 @@ built, held to each other; and an import cut short, sent again.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import subprocess
+import sys
 import threading
 import time
 
@@ -20,8 +23,11 @@ from backend.app import create_app
 from backend.routers import packages
 from cadless import reaper, worker
 from cadless.catalog import importer, leafwise
-from cadless.catalog.importer import imported_catalog_root
+from cadless.catalog.cli import main as cli_main
+from cadless.catalog.importer import CatalogImportNoBuilder, imported_catalog_root
+from cadless.catalog.ledger import Ledger
 from cadless.catalog.pack import pack_closure
+from cadless.catalog.rebuild import RebuildRefused, RebuildUnavailable
 from cadless.config import settings
 from cadless.store import Store
 from tests.item_fixtures import assembly, leaf, member
@@ -96,7 +102,7 @@ def imported(
 ) -> tuple[dict, list[dict]]:
     """The job an import of ``payload`` settles as, and each progress it told on the way.
 
-    ``read`` is set once a progress naming a leaf has been read, for a rebuild
+    ``read`` is set once a progress naming the second leaf as in flight has been read, for a rebuild
     that waits on it (:func:`read_at_a_leaf`): what is told is then read while
     the rebuild stands still, not caught as it passes.
     """
@@ -113,7 +119,8 @@ def settled(client: TestClient, job_id: str, read: threading.Event | None = None
             return job, told
         if "progress" in job and job["progress"] not in told:
             told.append(job["progress"])
-            if read is not None and "leaf" in job["progress"]:
+            in_flight = job["progress"].get("leaves_in_flight", [])
+            if read is not None and any(leaf_["index"] == 2 for leaf_ in in_flight):
                 read.set()
         assert time.monotonic() < give_up, "the import never settled"
         time.sleep(0.05)
@@ -121,19 +128,22 @@ def settled(client: TestClient, job_id: str, read: threading.Event | None = None
 
 @pytest.fixture
 def read_at_a_leaf(monkeypatch) -> threading.Event:
-    """Every rebuild waits, at its second leaf's turn, until the event this gives is
-    set: whoever reads the job sets it once it has read that leaf named."""
+    """Every rebuild sends a leaf a request, and waits, as it sends its second, until
+    the event this gives is set: whoever reads the job sets it once it has read
+    that leaf named."""
     read = threading.Event()
-    real = leafwise._Rebuild.leaf
+    real = leafwise._Rebuild._round
+    monkeypatch.setattr(leafwise, "ROUND_MOST", 1)
 
-    async def leaf_(self, number):
-        if number == 1:
-            self.progress.index, self.progress.id = number + 1, self.plan.ids[number]
+    async def round_(self, numbers, alone):
+        if numbers == [1]:
+            self.progress.index, self.progress.id = 2, self.plan.ids[1]
+            self.progress.flight = ((2, self.plan.ids[1]),)
             while not read.is_set():
                 await asyncio.sleep(0.01)
-        return await real(self, number)
+        return await real(self, numbers, alone)
 
-    monkeypatch.setattr(leafwise._Rebuild, "leaf", leaf_)
+    monkeypatch.setattr(leafwise._Rebuild, "_round", round_)
     return read
 
 
@@ -211,7 +221,9 @@ def test_a_kit_imported_leaf_by_leaf_is_kept_as_one_whose_script_was_run(
     assert set(leaves["version"]) == set(script["version"])
     # While it ran, the job said how far it had come: read as it stood at its
     # second leaf, one had and one built.
-    at_second = next(view for view in told if view.get("leaf", {}).get("index") == 2)
+    at_second = next(
+        view for view in told if view.get("leaves_in_flight") == [{"index": 2, "id": "tab"}]
+    )
     assert at_second["leaf"] == {"index": 2, "id": "tab"}
     assert (at_second["phase"], at_second["leaves"]) == ("building", 3)
     assert (at_second["leaves_done"], at_second["leaves_built"]) == (1, 1)
@@ -477,25 +489,39 @@ def test_with_no_budget_for_kits_a_kit_is_built_as_its_script(tmp_path, monkeypa
 
 
 @measures
-def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finishes(
+def test_builds_sent_while_a_kit_s_leaves_are_in_flight_are_all_served_before_its_next_request(
     serving, monkeypatch
 ):
     client, _ = serving("data")
     quick = settings.model_copy(update={"exec_timeout_secs": 20.0})
     gate = worker._slots(settings.worker_max_builds)
     events, leaf_held, waited_out = [], threading.Event(), threading.Event()
-    real = worker._build_leaf
+    real, real_measured = worker._build_leaf, service.measure_each_locally
+    # Two leaves in flight at a time, whatever this machine has room for, and
+    # every leaf in the one request however slowly this machine builds one.
+    monkeypatch.setattr(leafwise, "ROUND_SECS", 600.0)
+    monkeypatch.setattr(
+        worker,
+        "_leaf_shares",
+        lambda config, wanted, *paths, **given: (2, config.worker_leaf_memory_bytes),
+    )
 
     def slow(recipe, *args, **kwargs):
         events.append("leaf")
         if events.count("leaf") == 1:
             # The first leaf holds the worker until each build sent meanwhile
-            # has waited longer than its own clock.
+            # has waited longer than its own clock; the kit's other leaves are
+            # built beside it meanwhile.
             leaf_held.set()
-            assert waited_out.wait(timeout=120)
+            assert waited_out.wait(timeout=180)
         return real(recipe, *args, **kwargs)
 
+    def measured(*args, **kwargs):
+        events.append("measured")
+        return real_measured(*args, **kwargs)
+
     monkeypatch.setattr(worker, "_build_leaf", slow)
+    monkeypatch.setattr(service, "measure_each_locally", measured)
     results = []
 
     def build():
@@ -510,6 +536,10 @@ def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finis
     for thread in builds:
         thread.start()
     _until(lambda: len(gate._waiting) == 3, "the builds never waited for the slot")
+    give_up = time.monotonic() + 180
+    while events.count("leaf") < 3:
+        assert time.monotonic() < give_up, "no leaf was built beside the one held"
+        time.sleep(0.05)
     time.sleep(quick.exec_timeout_secs + 1.0)
     waited_out.set()
     job, _ = settled(client, started.json()["id"])
@@ -519,5 +549,157 @@ def test_builds_sent_during_a_kit_s_slow_leaves_are_all_served_and_the_kit_finis
     assert [(ran.ok, ran.busy, ran.error) for ran in results] == [(True, False, None)] * 3
     assert job["state"] == "done", job
     assert job["result"]["rebuilt"]["leaves_built"] == 3
-    # Each build went before the kit's next leaf: slowed by one leaf, no more.
-    assert events[:5] == ["leaf", "build", "build", "build", "leaf"]
+    # Each build waited out the leaves in flight and went before the kit's
+    # next request, the measuring of what they built: slowed by one request,
+    # no more, and none refused.
+    assert events[:7] == ["leaf", "leaf", "leaf", "build", "build", "build", "measured"]
+
+
+# ---- the command line ---------------------------------------------------------
+
+
+@pytest.fixture
+def at_the_command_line(tmp_path, monkeypatch):
+    """An engine with no worker and no kernel, whose kit rebuilds are stood in for, and a
+    call that imports a package file at its command line: ``(run, rebuilds)``, each
+    rebuild listed by the directory it was given. ``run.refuses`` set, the rebuild
+    is refused with it."""
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    monkeypatch.setattr(settings, "worker_url", "http://127.0.0.1:9")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(
+        importer, "kit_plan", lambda package, root: "a plan" if len(package.closure()) > 1 else None
+    )
+    rebuilds = []
+
+    async def rebuilt(plan, directory, *, store, solids, progress, closing, **_):
+        rebuilds.append(directory)
+        assert (plan, isinstance(store, Store)) == ("a plan", True)
+        if run.refuses is not None:
+            raise run.refuses
+        for name in ("solid_0.glb", "solid_0.step", "assembly.glb"):
+            (directory / name).write_bytes(b"stood in\n")
+        unturned = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        parts = [
+            {"index": n, "name": name, "solid": 0, "location": unturned}
+            for n, name in enumerate(("base", "top"))
+        ]
+        said = {"by": "leaf", "leaves": 3, "leaves_built": 2}
+        return leafwise.KitBuilt(directory, parts, 2.0, (1.0, 1.0, 1.0), None, said)
+
+    monkeypatch.setattr(leafwise, "rebuild_kit", rebuilt)
+
+    def run(payload: bytes) -> int:
+        path = tmp_path / "stand.cls"
+        path.write_bytes(payload)
+        store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+        return cli_main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger"))
+
+    run.refuses = None
+    return run, rebuilds
+
+
+def test_the_command_line_rebuilds_a_kit_leaf_by_leaf_as_the_api_does(at_the_command_line, capsys):
+    run, rebuilds = at_the_command_line
+
+    code = run(stand())
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "stand: rebuilt leaf by leaf, 2 of 3 leaves built" in out
+    # The kit's files are the step's, its script kept and not run; and the
+    # directory they were built in is gone.
+    item = next(imported_catalog_root().glob("*/stand"))
+    kept_files = sorted(p.name for p in (item / "artifacts").rglob("*") if p.is_file())
+    assert {"solid_0.glb", "solid_0.step", "assembly.glb"} <= set(kept_files)
+    (step,) = json.loads((item / "manifest.json").read_text())["steps"]
+    assert [placed["solid"] for placed in step["placements"]] == [0, 0]
+    assert len(rebuilds) == 1 and not rebuilds[0].exists()
+
+
+@contextlib.contextmanager
+def _another_process_rebuilding_a_kit():
+    """Another process holding the turn at rebuilding a kit in this data directory."""
+    script = (
+        "import fcntl, sys\n"
+        "held = open(sys.argv[1], 'a')\n"
+        "try:\n"
+        "    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    print('held', flush=True)\n"
+        "except BlockingIOError:\n"
+        "    print('taken', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    other = subprocess.Popen(
+        [sys.executable, "-c", script, str(settings.data_dir / importer.KIT_TURN_FILE)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert other.stdout.readline() == b"held\n"
+        yield
+    finally:
+        other.communicate(b"", timeout=30)
+
+
+def test_the_command_line_rebuilds_no_kit_while_another_process_rebuilds_one(
+    at_the_command_line, capsys
+):
+    # The API holds itself to one kit at a time by a flag of its own, which a
+    # second process never saw: each built the leaves the other was building,
+    # two kits' worth of the worker's memory at once.
+    run, rebuilds = at_the_command_line
+
+    with _another_process_rebuilding_a_kit():
+        code = run(stand())
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "another process on this machine is rebuilding a kit" in out
+    assert rebuilds == []
+    assert not list(imported_catalog_root().glob("*/stand"))
+    # Given back with that process's end, and by a rebuild once it is over.
+    assert run(stand()) == 0, capsys.readouterr().out
+    assert len(rebuilds) == 1
+    with _another_process_rebuilding_a_kit():
+        pass
+
+
+def test_a_kit_s_rebuild_holds_the_turn_only_while_it_runs_and_refuses_to_be_tried_again(
+    at_the_command_line,
+):
+    _run, rebuilds = at_the_command_line
+
+    with _another_process_rebuilding_a_kit(), pytest.raises(CatalogImportNoBuilder) as refused:
+        asyncio.run(importer.rebuilt_kit("a plan", store=None))
+
+    assert refused.value.transient and rebuilds == []
+
+
+@pytest.mark.parametrize(
+    ("refusal", "said"),
+    [
+        (
+            RebuildRefused("leaf 2 of 3 ('tab') was not built: no"),
+            "refused: this package was not imported: leaf 2 of 3 ('tab') was not built: no",
+        ),
+        (
+            RebuildUnavailable("leaf 1 of 3 ('box') could not be built now", transient=True),
+            "refused: this package was not imported: leaf 1 of 3 ('box') could not be built now",
+        ),
+    ],
+    ids=["a leaf refused", "no worker answered"],
+)
+def test_the_command_line_refuses_a_kit_in_the_words_the_api_does_and_keeps_nothing(
+    at_the_command_line, capsys, refusal, said
+):
+    run, rebuilds = at_the_command_line
+    run.refuses = refusal
+
+    code = run(stand())
+
+    out = capsys.readouterr().out
+    assert code == 1 and said in out
+    assert not list(imported_catalog_root().glob("*/stand"))
+    assert len(rebuilds) == 1 and not rebuilds[0].exists()

@@ -532,7 +532,17 @@ it is put together and otherwise the union of each part's box, measured by the
 kernel for a part turned off the axes.
 
 A leaf has the bake clock (`CADLESS_BAKE_EXEC_TIMEOUT_SECS`) and the memory the
-worker gives one leaf (`CADLESS_WORKER_LEAF_MEMORY_BYTES`); the kit has
+worker gives one leaf (`CADLESS_WORKER_LEAF_MEMORY_BYTES`). Leaves are sent up
+to 16 a request (`leafwise.ROUND_MOST`) and built side by side, as many as the
+worker's memory has room for: at the whole of a leaf's memory where two or more
+fit at it, otherwise at an equal share of the room, never under 512 MiB a leaf.
+A leaf that ended at its memory or clock in company, or reached three quarters
+of a share, is built once more alone at the whole of both, and only that run
+refuses the import. A request's leaves are stored together, measured side by
+side in processes that run no code, once every leaf's process has ended: a
+file is written to the store only while no leaf's code runs. A leaf the store
+holds is copied from it (`model.glb` and `model.step` beside the solid, each
+checked against the digest recorded for it) and starts no process; the kit has
 `CADLESS_IMPORT_KIT_BUDGET_SECS`, six hours by default, in place of an import's
 900 s (set to `0`, no kit is rebuilt a leaf at a time and each is built as its
 script), and may
@@ -552,19 +562,31 @@ under `CADLESS_SOLID_STORE_UNHELD_MAX_BYTES`). While the import runs, every
 leaf of the kit is recorded as used several times within that grace, so none
 is collected under it; one found gone all the same when the whole is put
 together is built again. The job reads `progress` while it is
-pending: `phase`, `leaves`, `leaves_done`, `leaves_built`, `elapsed_secs` and
-the `leaf` being built (`index`, `id`). The leaves are built before the import
+pending: `phase`, `leaves`, `leaves_done` (the leaves kept so far, built or
+found in the store, for a kit in any units; one in other units than
+millimetres then has each one's files written at its scale, phase
+`writing files`), `leaves_built`, `elapsed_secs` and
+the `leaf` being built (`index`, `id`), with `leaves_in_flight` naming every leaf
+of the request in flight. The leaves are built before the import
 gate is asked for, so a kit of hours keeps no other import or removal waiting;
-each is one job of the worker, which serves whoever has waited longest, so
-another build waits behind one leaf, not the kit: a build that finds a leaf
-ahead of it waits for that leaf however short its own clock, which starts once
-it has the worker. One kit is rebuilt at a time, whoever sent it; a second is
-answered 503 where it is sent. A root that is one solid, a kit that places one
-part (kept as a run keeps one part, its whole STEP included), a
-kit filed under a domain authored in other units than millimetres (the worker
-writes one stored solid's files unscaled), and an import made through
-`import_package` or the CLI rather than the route, run the script as before,
-on one clock and within 900 s. Where some part comes off along a
+each request of leaves is one job of the worker, which serves whoever has
+waited longest, so another build waits behind the leaves in flight, not the
+kit: a request starts no further leaf once it is 30 s old
+(`leafwise.ROUND_SECS`), and a build that finds leaves ahead of it waits for
+them however short its own clock, which starts once it has the worker. One kit is rebuilt at a time, whoever sent it and
+whether over the API or at the command line: a second is answered 503 where it
+is sent, and the processes sharing a data directory take the turn by a lock on
+`kit-rebuild.lock` in it. A worker of an earlier release than the API, which
+has no route for a kit's leaves, is named as that in the refusal: the two are
+updated together. A root that is one solid, and a kit that places one
+part (kept as a run keeps one part, its whole STEP included), run the script
+as before, on one clock and within 900 s. A kit filed under a domain authored
+in other units than millimetres is rebuilt leaf by leaf: the store keeps each
+solid in its own units, since no key names a scale, so the kit's files are
+written of each stored solid at the kit's scale by a measuring process, on
+every import. The CLI's `import` takes the same path through
+`importer.rebuilt_kit`, which a caller of `import_package` uses to hand it
+the kit's rebuild; called without one, `import_package` runs the script. Where some part comes off along a
 release (a part inside a whole-placed member, along that member's own), the
 opened item keeps the flattened motion, chapters included, in place of the one
 its rebuild measured. It is handed to the import by the entrance holding the
@@ -804,25 +826,28 @@ before its rebuild, the child's and the API's together: nearly five minutes
 on half a processor, where the child's 1,800 s by the wall still leaves a kit
 at the opening's 150 s clock room to finish. Below an eighth of a processor,
 that kill comes before the limits do.
-The build worker: a kit is rebuilt a leaf at a time (above), so what a worker
+The build worker: a kit is rebuilt leaf by leaf (above), so what a worker
 must hold is the kit's heaviest leaf, and what an import takes is the sum of
-its leaves. Both real kits above were imported on a worker of two processors
-and 4,096 MiB whose `CADLESS_WORKER_LEAF_MEMORY_BYTES` was raised to 3,400 MiB.
-The smaller, of 151 solids and 204 parts: 3,136 s of the worker's processor
-time, 1,480 MiB at its peak, and 151 solid GLBs, as many STEPs and a whole GLB
-of 11 MiB kept, 52 MiB in all. The larger, of 291 solids and 549 parts: 97
-minutes, 6,750 s of processor time, 3,432 MiB at its peak, its slowest leaf
-137 s by the wall against the 300 s it has, and 418 MiB kept in 584 files, the
-whole GLB 86 MiB of that. Sent again with every leaf stored, they took 12 and
-30 minutes and built nothing: each leaf's files are still written by a process
-that loads the kernel. Run as its script on that worker, with an hour allowed,
-the smaller took 27 minutes and 2,180 s of processor time and the larger was
-killed for memory 46 minutes in: a leaf at a time costs about 1.4 times the
-processor time and is what lets the larger in at all. On a worker of 1,024 MiB with
-the default leaf memory the smaller kit was refused at its 83rd leaf, nine
-seconds into it, the refusal naming the leaf and saying it had reached
-1,161 MiB; sent again to a worker of 4,096 MiB on the same store, the import
-read the 82 leaves stored and built the other 69. Size the
+its leaves over the leaves it builds side by side. Both real kits above were
+imported on a worker of two processors and 4,096 MiB whose
+`CADLESS_WORKER_LEAF_MEMORY_BYTES` was raised to 3,400 MiB, which builds two
+leaves side by side there, each on a share of the memory, with fifteen builds
+of other users sent beside each import and all served (the longest waited
+72 s; alone, one takes 5 s). The smaller, of 151 solids and 204 parts:
+1,496 s by the wall, 2,722 s of the worker's processor time, 1,522 MiB at its
+peak. The larger, of 291 solids and 549 parts: 3,072 s, 5,485 s of processor
+time, 3,437 MiB at its peak. No process was killed in either. One leaf at a
+time, the release before took 2,783 s and 5,828 s. Sent again with every leaf
+stored, they took 39 s and 83 s and built nothing, where each leaf's files
+were written again by a process that loads the kernel and the two took 755 s
+and 1,826 s. Run as its script on that worker, with an hour allowed, the
+smaller took 27 minutes and 2,180 s of processor time and the larger was
+killed for memory 46 minutes in. On a worker of 1,024 MiB with the default
+leaf memory the smaller kit was refused at its 83rd leaf, 1,260 s in, once
+that leaf had failed alone, the refusal naming the leaf and saying it had
+reached 1,159 MiB; the 85 leaves built by then were stored, and sent again to
+a worker of 4,096 MiB on the same store, the import built the other 66 in
+583 s. Size the
 worker's memory, and its leaf memory with it, for the heaviest solid of the
 kits a host is to take: nothing in the reading above decides it.
 

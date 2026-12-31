@@ -76,11 +76,9 @@ from cadless.catalog.pack import (
     ClsPackage,
     read_cls,
 )
-from cadless.catalog.rebuild import IMPORT_BUDGET_SECS, RebuildRefused, RebuildUnavailable
-from cadless.config import settings
+from cadless.catalog.rebuild import IMPORT_BUDGET_SECS
 from cadless.identity import LOCAL, Principal
 from cadless.scoped_store import ScopedStore
-from cadless.solid_store import SolidStore
 
 router = APIRouter(prefix="/packages", tags=["packages"])
 
@@ -657,21 +655,12 @@ async def _kit(
     else:
         await _check_now(store, opening.package, verify)
     await _refuse_past_room(app, store, opening)
-    directory = await _answered(importer.kit_directory)
     try:
-        return await leafwise.rebuild_kit(
-            plan,
-            directory,
-            store=app.state.store,
-            solids=SolidStore.for_settings(settings),
-            settings=settings,
-            progress=progress,
-            closing=closing,
+        return await importer.rebuilt_kit(
+            plan, store=app.state.store, progress=progress, closing=closing
         )
-    except BaseException as stopped:
-        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
-        if isinstance(stopped, RebuildRefused | RebuildUnavailable):
-            await _answered(_refuse, importer.rebuild_refusal(stopped))
+    except CatalogImportError as refusal:
+        await _answered(_refuse, refusal)
         raise
 
 

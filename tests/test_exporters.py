@@ -28,6 +28,25 @@ def test_step_export_and_roundtrip(box, tmp_path):
     assert reimported.volume == pytest.approx(box.volume, rel=1e-3)
 
 
+def test_the_header_a_step_is_written_with_is_the_one_the_store_takes_the_time_out_of(
+    box, tmp_path
+):
+    # The store rewrites one field of a header it knows by its bytes; a kernel
+    # that opens a STEP another way would leave every stored one dated, and
+    # nothing else would say so.
+    from cadless.exporters import export_step
+    from cadless.solid_store import _undated
+
+    written = Path(export_step(box, str(tmp_path))).read_bytes()
+
+    undated = _undated(written)
+
+    assert len(undated) == len(written)
+    differing = [at for at, (a, b) in enumerate(zip(written, undated, strict=True)) if a != b]
+    assert differing and differing[-1] - differing[0] < len("1970-01-01T00:00:00")
+    assert undated[: undated.index(b"ENDSEC;")].count(b"'1970-01-01T00:00:00'") == 1
+
+
 def test_glb_export_is_valid_binary_gltf(box, tmp_path):
     from cadless.exporters import export_glb
 

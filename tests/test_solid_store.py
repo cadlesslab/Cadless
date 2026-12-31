@@ -25,6 +25,7 @@ import pytest
 
 import cadless.store
 from cadless import solid_store
+from cadless.assembly_check import CheckRequest
 from cadless.config import Settings, settings
 from cadless.item_key import ItemKeyError, helpers_called, leaf_key, toolchain_identity
 from cadless.solid_store import (
@@ -32,9 +33,12 @@ from cadless.solid_store import (
     Measured,
     Measurement,
     Mesh,
+    Placed,
     SolidRefused,
     SolidStore,
     collect,
+    complete_solid,
+    each_on_the_worker,
     on_the_worker,
     retire_solid,
     store_solid,
@@ -3524,7 +3528,14 @@ def test_the_worker_is_asked_to_write_every_level_as_a_glb_where_it_is_told(monk
     got = on_the_worker(_no_worker())(b"b", into)
 
     ((asked),) = [{k: v for k, v in a.items() if k != "config"} for a in sent]
-    assert asked == {"export_dir": into, "kinds": ["glb"], "levels": True}
+    # Its STEP too, and the box it stands in: what places it without loading it.
+    assert asked == {
+        "export_dir": into,
+        "kinds": ["glb", "step"],
+        "check": CheckRequest(order=[0]),
+        "levels": True,
+    }
+    assert got.box is None
     assert got.measured == _FACTS
     assert [mesh.written() for mesh in got.meshes] == _LEVELS_SAID
 
@@ -3966,3 +3977,518 @@ def test_a_node_that_cannot_be_collected_is_logged_and_the_rest_are(
 def test_a_collection_setting_out_of_its_range_is_refused(asked):
     with pytest.raises(ValueError):
         Settings(**asked)
+
+
+# ---- the files that place a stored solid ---------------------------------------
+
+_CORNERS = (0.0, -1.0, 0.0, 1.0, 1.0, 3.0)
+
+
+def _with_a_step(solid, into, box=_CORNERS, step=True):
+    """A measurement that also writes the solid's STEP and says the box it stands in."""
+    if step:
+        _write_in(into, "model.step", b"a STEP of " + solid)
+    return Measurement(_FACTS, _meshes(solid, into), box)
+
+
+def _complete(store, solids, key=KEY):
+    return asyncio.run(complete_solid(store, solids, key, recipe=BOX, params=PARAMS, types=TYPES))
+
+
+def test_an_entry_keeps_the_step_and_box_its_measurement_made_and_places_by_them(solids, tmp_path):
+    solids.measure = _with_a_step
+    stored = _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    placed = solids.placed(KEY, into)
+
+    assert [f.name for f in stored.files] == [*sorted(LEVELS), "model.step", "solid.brep"]
+    assert placed == Placed(6.0, ((0.0, -1.0, 0.0), (1.0, 1.0, 3.0)))
+    assert {p.name: p.read_bytes() for p in into.iterdir()} == {
+        "model.glb": _held(solids)["model.glb"],
+        "model.step": b"a STEP of brep",
+    }
+    assert [blob.kind for blob in solid_store.blobs(KEY, stored.files, stored.meshes)].count(
+        "step"
+    ) == 1
+
+
+def _step_written_at(time: bytes) -> bytes:
+    """A STEP opening as the writer's does, its header saying it was written at ``time``."""
+    return (
+        b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Open CASCADE Model'),'2;1');\n"
+        b"FILE_NAME('the lid''s solid','" + time + b"',('Author'),(\n"
+        b"    'Open CASCADE'),'Open CASCADE STEP processor 7.9','Cadless',\n  'Unknown');\n"
+        b"FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n"
+        b"#1 = PRODUCT('made 2026-12-31T03:22:44','',(#2));\nENDSEC;\nEND-ISO-10303-21;\n"
+    )
+
+
+def test_a_stored_step_says_no_time_it_was_written_at_and_is_recorded_as_it_is_stored(
+    solids, tmp_path
+):
+    # The worker's clock at the first storing went into every kit placing the
+    # solid, and made the same solid stored twice two different files.
+    def measure(solid, into):
+        _write_in(into, "model.step", _step_written_at(b"2026-12-31T03:22:44"))
+        return Measurement(_FACTS, _meshes(solid, into), _CORNERS)
+
+    solids.measure = measure
+    stored = _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    # Placed only where the file is the one its record states the digest of.
+    assert solids.placed(KEY, into) is not None
+
+    kept = (into / "model.step").read_bytes()
+    assert kept == _step_written_at(b"1970-01-01T00:00:00")
+    [step] = [f for f in stored.files if f.name == "model.step"]
+    assert (step.bytes, step.sha256) == (len(kept), hashlib.sha256(kept).hexdigest())
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        b"a STEP of another writer, FILE_NAME('x','2026-12-31T03:22:44',",
+        _step_written_at(b"2026-12-31 03:22:44"),
+        b"\n" + _step_written_at(b"2026-12-31T03:22:44"),
+    ],
+    ids=["another header", "a time written another way", "not at the first byte"],
+)
+def test_a_step_that_does_not_open_as_the_writer_s_is_stored_as_it_was_written(
+    solids, tmp_path, written, caplog
+):
+    def measure(solid, into):
+        _write_in(into, "model.step", written)
+        return Measurement(_FACTS, _meshes(solid, into), _CORNERS)
+
+    solids.measure = measure
+    with caplog.at_level(logging.WARNING, logger="cadless.solid_store"):
+        _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+
+    assert _held(solids)["model.step"] == written
+    assert "its time is left in it" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"box": None}, {"step": False}, {"box": (1.0, 0.0, 0.0, 0.0, 1.0, 1.0)}],
+    ids=["no box", "no step", "a box turned inside out"],
+)
+def test_a_step_and_a_box_are_kept_together_or_not_at_all(solids, tmp_path, given):
+    solids.measure = lambda solid, into: _with_a_step(solid, into, **given)
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert "model.step" not in _held(solids)
+    assert "box" not in json.loads(_held(solids)["meta.json"])
+    assert solids.placed(KEY, into) is None
+    assert list(into.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["model.glb", "model.step"])
+def test_nothing_is_placed_by_a_file_that_is_not_the_one_its_record_names(solids, tmp_path, name):
+    solids.measure = _with_a_step
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    kept = solids.entry(KEY) / name
+    kept.write_bytes(bytes(len(kept.read_bytes())))
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert solids.placed(KEY, into) is None
+    assert list(into.iterdir()) == []
+
+
+def test_an_entry_stored_without_them_has_its_step_and_box_made_once(store, solids, tmp_path):
+    source = _source(tmp_path / "src", {"solid.brep": b"brep"})
+    asyncio.run(
+        store_solid(
+            store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+        )
+    )
+    before = _held(solids)
+    measured = []
+    solids.measure = lambda solid, into: measured.append(solid) or _with_a_step(solid, into)
+
+    assert _complete(store, solids) is True
+    assert _complete(store, solids) is True
+
+    # Measured once, of the entry's own solid; what was stored first stands.
+    assert measured == [b"brep"]
+    after = _held(solids)
+    assert {
+        name: data for name, data in after.items() if name not in ("meta.json", "model.step")
+    } == {name: data for name, data in before.items() if name != "meta.json"}
+    assert after["model.step"] == b"a STEP of brep"
+    was, record = json.loads(before["meta.json"]), json.loads(after["meta.json"])
+    assert record.pop("box") == list(_CORNERS)
+    step = record["files"].pop("model.step")
+    assert step == {
+        "bytes": len(after["model.step"]),
+        "sha256": hashlib.sha256(after["model.step"]).hexdigest(),
+    }
+    assert record == was
+    into = tmp_path / "into"
+    into.mkdir()
+    assert solids.placed(KEY, into) == Placed(6.0, ((0.0, -1.0, 0.0), (1.0, 1.0, 3.0)))
+    node = asyncio.run(store.get_node(KEY))
+    assert sorted(blob.kind for blob in node.blobs) == ["brep", "glb", "glb", "glb", "step"]
+    assert _left_incoming(solids) == []
+
+
+def test_a_completion_cut_short_before_its_rows_has_them_written_by_the_next(
+    store, solids, tmp_path, monkeypatch
+):
+    # The record is replaced first and the rows written after: cut between the
+    # two, the entry kept its STEP and its rows never named it, since every
+    # completion after that one found nothing lacking and left at once.
+    source = _source(tmp_path / "src", {"solid.brep": b"brep"})
+    asyncio.run(
+        store_solid(
+            store, solids, source, recipe=BOX, params=PARAMS, types=TYPES, built_on=TOOLCHAIN
+        )
+    )
+    measured = []
+    solids.measure = lambda solid, into: measured.append(solid) or _with_a_step(solid, into)
+    record = store.record_solid_node
+
+    async def cut(*args, **rows):
+        raise OSError("cut short")
+
+    monkeypatch.setattr(store, "record_solid_node", cut)
+    with pytest.raises(OSError, match="cut short"):
+        _complete(store, solids)
+    assert "model.step" in _held(solids)
+    assert "step" not in [blob.kind for blob in asyncio.run(store.get_node(KEY)).blobs]
+    monkeypatch.setattr(store, "record_solid_node", record)
+
+    assert _complete(store, solids) is True
+
+    node = asyncio.run(store.get_node(KEY))
+    assert sorted(blob.kind for blob in node.blobs) == ["brep", "glb", "glb", "glb", "step"]
+    [step] = [blob for blob in node.blobs if blob.kind == "step"]
+    assert step.sha256 == hashlib.sha256(_held(solids)["model.step"]).hexdigest()
+    assert measured == [b"brep"]
+
+
+def test_a_step_a_fill_cut_short_left_is_not_taken_for_the_solid_s(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    (solids.entry(KEY) / "model.step").write_bytes(b"left half written")
+    solids.measure = _with_a_step
+    into = tmp_path / "into"
+    into.mkdir()
+
+    assert solids.placed(KEY, into) is None
+    assert _complete(store, solids) is True
+
+    assert _held(solids)["model.step"] == b"a STEP of brep"
+
+
+def test_an_entry_that_is_damaged_or_gone_is_not_filled_in(store, solids, tmp_path):
+    solids.measure = _with_a_step
+    assert _complete(store, solids) is False
+
+    solids.measure = _measure
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    (solids.entry(KEY) / "lod1.glb").write_bytes(b"not the mesh recorded")
+    solids.measure = _with_a_step
+    before = _held(solids)
+
+    assert _complete(store, solids) is False
+    assert _held(solids) == before
+    assert _left_incoming(solids) == []
+
+
+def test_a_measurement_that_makes_no_step_fills_nothing_in(store, solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    before = _held(solids)
+
+    assert _complete(store, solids) is False
+    assert _held(solids) == before
+    assert _left_incoming(solids) == []
+
+
+def test_files_made_of_one_solid_are_not_put_beside_another(solids, tmp_path):
+    _put(solids, _source(tmp_path / "src", {"solid.brep": b"brep"}))
+    solids.measure = _with_a_step
+    lacking = solids._lacking(KEY)
+    before = _held(solids)
+    lacking.digest = "0" * 64
+    prefix = os.open(solids.entry(KEY).parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert solids._filled(prefix, lacking) is None
+    finally:
+        os.close(prefix)
+        lacking.release()
+
+    assert _held(solids) == before
+
+
+# ---- several solids stored with one measurement --------------------------------
+
+
+def _each(calls, answer=_with_a_step):
+    """A stand-in that measures several solids in one go, each as ``answer`` measures
+    one, and records the solids of each go."""
+
+    def each(asked):
+        calls.append([solid for solid, _into in asked])
+        return [answer(solid, into) for solid, into in asked]
+
+    return each
+
+
+def _puts(tmp_path, count):
+    return [
+        {
+            "source": _source(tmp_path / f"src-{n}", {"solid.brep": b"brep %d" % n}),
+            "recipe": _leaf(n),
+            "params": PARAMS,
+            "types": TYPES,
+            "built_on": TOOLCHAIN,
+        }
+        for n in range(count)
+    ]
+
+
+def _one_by_one(solid, into):
+    pytest.fail("measured apart")
+
+
+def _stored_in_time(monkeypatch, store, solids, puts, secs=20.0):
+    """What storing ``puts`` together answers, or a failure where it has not ended in ``secs``.
+
+    Each solid's thread waits for every other before any is measured, so one
+    that never says it has come keeps them all, and the run, waiting for ever.
+    Past ``secs`` the threads are let go and the test fails for it.
+    """
+    made, ended = [], []
+
+    class Seen(solid_store._Together):
+        def __init__(self, *given):
+            super().__init__(*given)
+            made.append(self)
+
+    monkeypatch.setattr(solid_store, "_Together", Seen)
+
+    def run():
+        try:
+            ended.append(asyncio.run(solid_store.store_solids(store, solids, puts)))
+        except BaseException as raised:  # noqa: BLE001 - handed to the test's thread
+            ended.append(raised)
+
+    storing = threading.Thread(target=run, daemon=True)
+    storing.start()
+    storing.join(secs)
+    if storing.is_alive():
+        for together in made:
+            while together._answers is None and together._asked:
+                together.none()
+        storing.join(secs)
+        pytest.fail(f"solids stored together were still waiting for one another after {secs:g} s")
+    if isinstance(ended[0], BaseException):
+        raise ended[0]
+    return ended[0]
+
+
+def test_solids_stored_together_are_measured_in_one_go_each_its_own_copy(store, solids, tmp_path):
+    calls = []
+    solids.measure, solids.measure_each = _one_by_one, _each(calls)
+    puts = _puts(tmp_path, 3)
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 1", b"brep 2"]]
+    assert [one.created for one in stored] == [True, True, True]
+    for n, one in enumerate(stored):
+        assert one.key == leaf_key(_leaf(n), PARAMS, TYPES, TOOLCHAIN)
+        held = _held(solids, one.key)
+        assert held["solid.brep"] == b"brep %d" % n
+        assert held["model.step"] == b"a STEP of brep %d" % n
+        assert asyncio.run(store.get_node(one.key)) is not None
+    assert _left_incoming(solids) == []
+
+
+def test_a_put_beside_solids_stored_together_does_not_wait_for_their_measurement(
+    store, solids, tmp_path, monkeypatch
+):
+    # A kit's round holds the worker for as long as all its solids take, and
+    # waits for the worker before that; a build saved meanwhile gives way after
+    # a few seconds at the gate, and its version would be left with no solid.
+    monkeypatch.setattr(solid_store, "_GATE_WAIT_SECS", 0.2)
+    measuring, beside_is_stored = threading.Event(), threading.Event()
+
+    def held(solid, into):
+        measuring.set()
+        beside_is_stored.wait(30)
+        return _with_a_step(solid, into)
+
+    solids.measure, solids.measure_each = _with_a_step, _each([], held)
+    puts = _puts(tmp_path, 3)
+
+    async def both():
+        together = asyncio.create_task(solid_store.store_solids(store, solids, puts[:2]))
+        try:
+            assert await asyncio.to_thread(measuring.wait, 30)
+            beside = await store_solid(
+                store, solids, puts[2]["source"], **solid_store._asked(puts[2])
+            )
+            still_measuring = not together.done()
+        finally:
+            beside_is_stored.set()
+        return await together, beside, still_measuring
+
+    together, beside, still_measuring = asyncio.run(both())
+
+    assert beside.created and still_measuring
+    assert [one.created for one in together] == [True, True]
+    assert sorted(key for key, _at in solids.keys()) == sorted(
+        one.key for one in (*together, beside)
+    )
+
+
+def test_a_solid_already_stored_is_not_measured_with_the_rest(store, solids, tmp_path, monkeypatch):
+    calls = []
+    puts = _puts(tmp_path, 3)
+    asyncio.run(store_solid(store, solids, puts[1]["source"], **solid_store._asked(puts[1])))
+    solids.measure, solids.measure_each = _one_by_one, _each(calls)
+
+    # In time: the one already stored asks for no measurement, and the rest
+    # wait for it to say so.
+    stored = _stored_in_time(monkeypatch, store, solids, puts)
+
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 2"]]
+    assert [one.created for one in stored] == [True, False, True]
+
+
+def test_one_solid_refused_is_refused_alone_whenever_it_is_refused(store, solids, tmp_path):
+    calls = []
+
+    def refusing(solid, into):
+        if solid == b"brep 1":
+            return SolidRefused("the solid did not measure: no")
+        return _with_a_step(solid, into)
+
+    solids.measure, solids.measure_each = _one_by_one, _each(calls, refusing)
+    puts = _puts(tmp_path, 4)
+    puts[2]["built_on"] = None
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    # The one built on no toolchain is refused before anything is measured,
+    # and keeps none of the rest waiting for it.
+    assert [sorted(call) for call in calls] == [[b"brep 0", b"brep 1", b"brep 3"]]
+    assert [type(one).__name__ for one in stored] == [
+        "Stored",
+        "SolidRefused",
+        "SolidRefused",
+        "Stored",
+    ]
+    assert "did not measure: no" in str(stored[1])
+    assert _left_incoming(solids) == []
+
+
+@pytest.mark.parametrize(
+    ("each", "said"),
+    [
+        (lambda asked: [], "the solids measured are not the solids sent"),
+        (lambda asked: 1 / 0, "the solids could not be measured: division by zero"),
+    ],
+    ids=["fewer answers than solids", "it raised"],
+)
+def test_a_measurement_of_several_that_answers_for_none_refuses_them_all(
+    store, solids, tmp_path, each, said
+):
+    solids.measure, solids.measure_each = _one_by_one, each
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, _puts(tmp_path, 2)))
+
+    assert [str(one) for one in stored] == [said, said]
+    assert _left_incoming(solids) == []
+    assert solids.keys() == []
+
+
+def _said_of_each(monkeypatch, said):
+    """Stand in for the worker: each request is answered by ``said`` of its solids,
+    and the requests made are returned as they come."""
+    requests = []
+
+    def measure_each(sent, part, *, into, levels, config, kit):
+        requests.append((list(sent), list(into), kit))
+        return [said(solid, len(sent)) for solid in sent]
+
+    monkeypatch.setattr(solid_store, "measure_each", measure_each)
+    return requests
+
+
+_MEASURED = ExecResult(True, volume=6.0, bbox=(1.0, 2.0, 3.0), manifold=True, levels=_LEVELS_SAID)
+
+
+def test_a_solid_not_measured_in_company_is_measured_once_more_alone(monkeypatch):
+    # The solids of a request share one clock and the worker's processors: a
+    # solid cut by it, or never started on it, measures by itself, and was
+    # refused, and its kit's import with it.
+    cut = ExecResult(False, "the clock ran out before this solid was measured", timed_out=True)
+    requests = _said_of_each(
+        monkeypatch, lambda solid, company: cut if solid == b"slow" and company > 1 else _MEASURED
+    )
+
+    answers = each_on_the_worker(_no_worker())([(b"a", 7), (b"slow", 8), (b"b", 9)])
+
+    assert [type(answer).__name__ for answer in answers] == ["Measurement"] * 3
+    assert requests == [([b"a", b"slow", b"b"], [7, 8, 9], True), ([b"slow"], [8], True)]
+
+
+def test_a_solid_that_does_not_measure_alone_either_is_refused_with_what_was_said_then(
+    monkeypatch,
+):
+    requests = _said_of_each(
+        monkeypatch,
+        lambda solid, company: (
+            ExecResult(False, f"said among {company}") if solid == b"bad" else _MEASURED
+        ),
+    )
+
+    answers = each_on_the_worker(_no_worker())([(b"a", 7), (b"bad", 8)])
+
+    assert type(answers[0]).__name__ == "Measurement"
+    assert str(answers[1]) == "the solid did not measure: said among 1"
+    assert [sent for sent, _into, _kit in requests] == [[b"a", b"bad"], [b"bad"]]
+
+
+def test_a_solid_sent_alone_is_not_sent_again(monkeypatch):
+    requests = _said_of_each(monkeypatch, lambda solid, company: ExecResult(False, "no"))
+
+    [answer] = each_on_the_worker(_no_worker())([(b"bad", 7)])
+
+    assert str(answer) == "the solid did not measure: no"
+    assert len(requests) == 1
+
+
+def test_solids_no_worker_took_are_not_sent_again(monkeypatch):
+    # Nothing was measured, in company or otherwise: asking once more for each
+    # would hold a kit's import a request a solid on a worker that is not there.
+    away = ExecResult(False, "worker unreachable", unavailable=True)
+    requests = _said_of_each(monkeypatch, lambda solid, company: away)
+
+    answers = each_on_the_worker(_no_worker())([(b"a", 7), (b"b", 8)])
+
+    assert [str(answer) for answer in answers] == [
+        "no worker measured the solid: worker unreachable"
+    ] * 2
+    assert len(requests) == 1
+
+
+def test_with_no_way_to_measure_several_each_is_stored_in_turn(store, solids, tmp_path):
+    measured = []
+    solids.measure = lambda solid, into: measured.append(solid) or _with_a_step(solid, into)
+    puts = _puts(tmp_path, 2)
+    puts.append({**puts[0], "built_on": None})
+
+    stored = asyncio.run(solid_store.store_solids(store, solids, puts))
+
+    assert measured == [b"brep 0", b"brep 1"]
+    assert [type(one).__name__ for one in stored] == ["Stored", "Stored", "SolidRefused"]

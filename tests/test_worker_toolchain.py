@@ -247,3 +247,19 @@ def test_a_toolchain_other_than_this_api_s_is_refused_naming_only_its_own_parts(
     # Only this process's part names are told, so nothing the worker chose is repeated.
     with pytest.raises(ToolchainUnnamed, match=f"this API's: {told}$"):
         accepted_toolchain(named, frozenset())
+
+
+@pytest.mark.parametrize(
+    ("said", "read"),
+    [("memory", "memory"), ("later", "later"), ("because", None), (7, None), (None, None)],
+)
+def test_why_a_leaf_built_beside_others_is_worth_sending_again_is_read_only_where_it_is_one(
+    said, read
+):
+    entry = {"key": _KEY, "hit": False, "error": "no", "again": said, "peak": 4096}
+
+    (reported,) = worker._leaves_reported([entry], worker.engine_release(), again=True)
+    (plain,) = worker._leaves_reported([entry], worker.engine_release())
+
+    assert (reported["again"], reported["peak"]) == (read, 4096)
+    assert "again" not in plain

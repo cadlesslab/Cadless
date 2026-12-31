@@ -169,6 +169,10 @@ class ExecResult:
     # what it built, so only a worker of this release is believed to carry it
     # as this API does.
     toolchain: str | None = None
+    # A request measuring several solids apart only, ``None`` for any other:
+    # what the worker said of each, in the order they were sent, as it sent it.
+    # Each is read as a measurement's result is before anything is believed.
+    measured: list[dict] | None = None
 
     def __post_init__(self) -> None:
         # What a failed build says reaches the person who asked for it, by every
@@ -310,10 +314,15 @@ def _records(value: object) -> list[dict] | None:
 _KEY = re.compile(r"[0-9a-f]{64}")
 
 
-def _leaves_reported(value: object, release: object = None) -> list[dict] | None:
+def _leaves_reported(
+    value: object, release: object = None, *, again: bool = False
+) -> list[dict] | None:
     """The leaves a closure's build reports, each ``{"key", "hit", "error", "toolchain"}``,
     or ``None``. ``release`` is the engine release the reply names; where it is
-    not this API's, no leaf's toolchain is read, so none is stored.
+    not this API's, no leaf's toolchain is read, so none is stored. ``again``
+    reads, for the reply to leaves built side by side, why a leaf not built is
+    worth sending once more (one of :data:`AGAIN`, else ``None``) and the most
+    memory it held, in bytes.
 
     ``None`` for the whole list where any entry is not one: an entry read as
     something else would put a leaf's outcome under another's key. What it
@@ -342,7 +351,21 @@ def _leaves_reported(value: object, release: object = None) -> list[dict] | None
                 "toolchain": named if believed and is_toolchain(named) else None,
             }
         )
+        if again:
+            why = entry.get("again")
+            read[-1]["again"] = why if isinstance(why, str) and why in AGAIN else None
+            read[-1]["peak"] = _count(entry.get("peak"))
     return read
+
+
+#: Why a leaf not built in a request of several is worth sending once more: it
+#: ended at a limit on its memory while others were built beside it, or under
+#: the smaller budget leaves share; it was cut by the one clock they share; its
+#: solid did not fit what the request's leaves may send together; or the
+#: request ended before it was started. All but the last are sent alone, where
+#: a leaf has the whole budget, clock and room: so no kit that builds a leaf at
+#: a time fails for being built several at a time.
+AGAIN = ("memory", "clock", "room", "later")
 
 
 #: How many characters of what is said of one leaf the worker sends and the API
@@ -854,6 +877,112 @@ def run_items(
     )
 
 
+def run_leaves(
+    leaves: list[dict],
+    *,
+    export_dir: str,
+    config: Settings | None = None,
+    wall: float | None = None,
+    lasting: float | None = None,
+    alone: bool = False,
+) -> ExecResult:
+    """Send ``leaves`` to the worker to build side by side, and take back each it built.
+
+    ``leaves``, ``lasting`` and ``alone`` as :func:`build_leaves_locally` reads
+    them; each leaf built is taken into ``export_dir`` under
+    :func:`~cadless.artifact_kinds.leaf_file`, and the result's ``solids`` say
+    what became of each. ``wall`` is the one clock for the request. One of a
+    kit's requests, as :func:`run_items` sends with ``kit``: a build that finds
+    it ahead waits it out and goes before the kit's next.
+
+    Only ever on a worker: with no worker address it answers unavailable, as it
+    does where the worker is of a release that builds no leaves so.
+    """
+    cfg = config or settings
+    if not cfg.worker_url:
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error="building a kit's leaves needs a worker: it never runs beside the API",
+        )
+    body: dict = {"leaves": leaves, "alone": alone}
+    if lasting is not None:
+        body["lasting"] = lasting
+    wall = cfg.exec_timeout_secs if wall is None else wall
+    return _delegate("/leaves", body, export_dir, cfg, wall, kit=True)
+
+
+def measure_each(
+    solids: list[bytes],
+    part: dict,
+    *,
+    into: list[int],
+    scale: float = 1.0,
+    levels: bool = False,
+    config: Settings | None = None,
+    wall: float | None = None,
+    kit: bool = False,
+) -> list[ExecResult]:
+    """Measure each of ``solids`` on the worker in one request, side by side, where no
+    code runs, and take each one's files into its own directory of ``into``.
+
+    Each solid is measured as a kit of the one part ``part`` put together at
+    ``scale``, as :func:`measure_each_locally` says, and its files are taken
+    into the directory the descriptor at its place in ``into`` holds open, as
+    a measurement's are, each named there by its name alone. One result a
+    solid, in the order sent: a solid that did not measure fails alone, and
+    where the request itself brought nothing back every result says so.
+    ``kit`` marks the request as one of a kit's, as :func:`run_items` reads it.
+    """
+    cfg = config or settings
+    if not cfg.worker_url:
+        nowhere = ExecResult(
+            ok=False,
+            unavailable=True,
+            error="measuring a stored solid needs a worker: it never runs beside the API",
+        )
+        return [nowhere] * len(solids)
+    size = sum(len(data) for data in solids)
+    if size > cfg.worker_measure_max_bytes:
+        past = ExecResult(
+            ok=False,
+            error=f"the solids are {size} bytes, past the cap of {cfg.worker_measure_max_bytes}",
+        )
+        return [past] * len(solids)
+    body = {
+        "solids": [base64.b64encode(data).decode("ascii") for data in solids],
+        "part": part,
+        "scale": scale,
+        "levels": levels,
+    }
+    asked = CheckRequest(order=[0])
+    read: list[ExecResult] = []
+
+    def taken(result: ExecResult, run_dir: Path) -> ExecResult:
+        said = result.measured
+        if said is None or len(said) != len(solids):
+            return result
+        for n, record in enumerate(said):
+            one = _read_result(record, None, levels=levels)
+            if one.ok:
+                one = _taken(one, run_dir / str(n), into[n], cfg)
+            read.append(_held_to_its_order(one, asked))
+        return result
+
+    wall = cfg.assembly_exec_timeout_secs if wall is None else wall
+    whole = _delegate("/measures", body, into[0], cfg, wall, kit=kit, taken=taken)
+    if len(read) == len(solids):
+        return read
+    nothing = ExecResult(
+        ok=False,
+        unavailable=whole.unavailable,
+        busy=whole.busy,
+        timed_out=whole.timed_out,
+        error=whole.error or "the worker did not say what it measured of each solid",
+    )
+    return [nothing] * len(solids)
+
+
 def measure_locally(
     kit: dict,
     *,
@@ -1068,6 +1197,206 @@ def build_items_locally(
     return replace(result, solids=reported)
 
 
+def build_leaves_locally(
+    leaves: list[dict],
+    *,
+    export_dir: str | None,
+    config: Settings,
+    settle: Callable[[], None] | None = None,
+    alone: bool = False,
+    lasting: float | None = None,
+) -> ExecResult:
+    """Build each of ``leaves`` in a child of its own, side by side, and put nothing together.
+
+    Each of ``leaves`` is ``{"key", "recipe", "params"}``, gated and built as
+    :func:`build_items_locally` builds a leaf, as many side by side as
+    :func:`_leaf_shares` plans, each holding itself to the budget it gives:
+    a leaf's whole budget where that many fit the worker's memory at it, a
+    smaller share where only that fits. On the one clock ``config`` gives the
+    request. Past ``lasting`` seconds no further leaf is started, though as
+    many as are built side by side are started whatever it is, so every
+    request builds something. Each leaf built is written into ``export_dir``
+    under :func:`~cadless.artifact_kinds.leaf_file` once no leaf's child is
+    running, for the api to store.
+
+    ``solids`` in the result names each leaf with what became of it, and, for
+    one not built that another try could build, why in ``again``
+    (:data:`AGAIN`): ended at a limit on its memory while others ran beside it
+    or under a share of the budget; cut by the clock it shared; its solid past
+    what was left of the bytes the request's leaves may send together; or not
+    started. A leaf built under a share of the budget is kept only where it
+    stayed well inside it (:data:`_SHARED_KEPT_PER_MILLE`), and is otherwise
+    named to be built again. ``alone`` builds one at a time at the whole
+    budget, and a request of one leaf is always so: there nothing is worth
+    another try, and what is said of the leaf is final.
+
+    Raises ``RuntimeError`` where ``config`` names a worker.
+    """
+    if config.worker_url:
+        raise RuntimeError("leaves are built on the worker, never in the API's process")
+    started = time.monotonic()
+    deadline = started + config.exec_timeout_secs
+    start_by = deadline if lasting is None else min(deadline, started + lasting)
+    full = config.worker_leaf_memory_bytes
+    several = len(leaves) > 1
+    slots, budget = _leaf_shares(config, len(leaves)) if several and not alone else (1, full)
+    room = _Room(config.worker_measure_max_bytes)
+    children = _Children(settle)
+
+    def leaf(n: int) -> tuple[bytes | str, bool, dict]:
+        seen: dict = {}
+        made_of, timed_out = _build_leaf(
+            leaves[n]["recipe"],
+            leaves[n]["params"],
+            deadline=deadline,
+            room=room,
+            children=children,
+            config=config,
+            budget=budget,
+            seen=seen,
+        )
+        return made_of, timed_out, seen
+
+    made: dict[int, tuple[bytes | str, bool, dict]] = {}
+    waiting = iter(range(len(leaves)))
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        running: dict[Future, int] = {}
+
+        def hand_over(whatever_the_time: bool = False) -> None:
+            if not whatever_the_time and time.monotonic() >= start_by:
+                return
+            n = next(waiting, None)
+            if n is not None:
+                running[pool.submit(leaf, n)] = n
+
+        for _ in range(slots):
+            hand_over(whatever_the_time=True)
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                made[running.pop(future)] = future.result()
+                hand_over()
+    reported, built, ran_out = [], {}, False
+    named: dict[frozenset[str], str] = {}
+    for n, sent in enumerate(leaves):
+        entry = {"key": sent["key"], "hit": False, "error": None, "toolchain": None}
+        entry |= {"again": None, "peak": None}
+        reported.append(entry)
+        if n not in made:
+            entry["error"], entry["again"] = (
+                "this request ended before the leaf was started",
+                "later",
+            )
+            continue
+        made_of, timed_out, seen = made[n]
+        entry["peak"] = seen.get("peak")
+        if isinstance(made_of, bytes):
+            if budget < full and _close_to(seen.get("peak"), budget):
+                entry["error"] = (
+                    "built beside other leaves, on a share of a leaf's memory it came close to"
+                )
+                entry["again"] = "memory"
+                continue
+            built[n] = made_of
+            entry["toolchain"] = built_on(sent["recipe"], named)
+            continue
+        entry["error"] = made_of[:_SAID_OF_A_LEAF]
+        if seen.get("memory") and slots > 1:
+            entry["again"] = "memory"
+        elif seen.get("room") and several:
+            entry["again"] = "room"
+        elif timed_out and several:
+            entry["again"] = "clock"
+        else:
+            ran_out = ran_out or timed_out
+    if export_dir:
+        _write_leaves(export_dir, built, reported)
+    failed = [entry for entry in reported if entry["error"] is not None]
+    if not failed:
+        return ExecResult(ok=True, solids=reported)
+    return ExecResult(
+        ok=False,
+        error=f"{len(failed)} of the request's {len(leaves)} leaves were not built",
+        timed_out=ran_out,
+        solids=reported,
+    )
+
+
+def _close_to(peak: int | None, share: int) -> bool:
+    """Whether a leaf built under ``share`` bytes of a leaf's budget held, at its most,
+    close enough to it that its solid is not kept. One whose holder said no
+    peak is taken to have."""
+    return peak is None or (peak - _KERNEL_BYTES) * 1000 >= share * _SHARED_KEPT_PER_MILLE
+
+
+def measure_each_locally(
+    solids: list[str],
+    part: dict,
+    *,
+    export_dir: str,
+    scale: float,
+    levels: bool,
+    config: Settings,
+) -> ExecResult:
+    """Measure each of ``solids`` as a kit of the one part ``part``, side by side, each in a
+    child of its own that runs no code, into a directory of its own.
+
+    ``solids`` are each a solid's bytes in base64; ``part`` places the one
+    solid of each kit. Each is measured as :func:`measure_locally` measures a
+    kit of one, put together at ``scale``, its STEP and its mesh written, its
+    coarser meshes too where ``levels`` asks, into the directory named by its
+    place among them inside ``export_dir``, made here. As many side by side as
+    the worker's memory holds of a measurement's, each holding itself to
+    ``worker_measure_memory_bytes`` as one alone does, all on the one clock
+    ``config`` gives the request. ``measured`` in the result is each one's
+    own result, in the order sent: one that failed fails only itself.
+
+    Raises ``RuntimeError`` where ``config`` names a worker.
+    """
+    if config.worker_url:
+        raise RuntimeError("solids are measured on the worker, never in the API's process")
+    deadline = time.monotonic() + config.exec_timeout_secs
+    try:
+        held = hold_dir(export_dir)
+        try:
+            for n in range(len(solids)):
+                os.mkdir(str(n), dir_fd=held)
+        finally:
+            os.close(held)
+    except OSError as refused:
+        return ExecResult(ok=False, error=f"no directory could be made for each solid: {refused}")
+    slots = _leaf_plan(
+        config.model_copy(update={"worker_leaf_memory_bytes": config.worker_measure_memory_bytes}),
+        len(solids),
+    )
+
+    def one(n: int) -> ExecResult:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return ExecResult(
+                ok=False, timed_out=True, error="the clock ran out before this solid was measured"
+            )
+        return measure_locally(
+            {"name": "", "solids": [solids[n]], "parts": [part]},
+            export_dir=os.path.join(export_dir, str(n)),
+            scale=scale,
+            export_scale=scale,
+            check=CheckRequest(order=[0]),
+            kinds=("glb", "step"),
+            config=config.model_copy(update={"exec_timeout_secs": left}),
+            levels=levels,
+        )
+
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        results = list(pool.map(one, range(len(solids))))
+    failed = sum(1 for result in results if not result.ok)
+    return ExecResult(
+        ok=not failed,
+        error=f"{failed} of the {len(solids)} solids were not measured" if failed else None,
+        measured=[asdict(result) for result in results],
+    )
+
+
 def _write_leaves(export_dir: str, built: dict[int, bytes], reported: list[dict]) -> None:
     """Write each built leaf's solid into ``export_dir`` for the api, or say why not.
 
@@ -1140,8 +1469,45 @@ def _leaf_plan(
     descendant, since a leaf is reachable so between its start and its making
     itself undumpable, and one leaf could then take another over.
     """
+    return _leaf_shares(config, wanted, root, own, ptrace_scope, meminfo, whole=True)[0]
+
+
+#: The least a leaf's budget may be cut to for leaves to be built side by side
+#: where they cannot be at a leaf's whole budget. Below it most leaves that
+#: build alone would not build beside another, and each would be built twice.
+_SHARED_LEAST_BYTES = 512 * 1024 * 1024
+
+#: How much of a cut budget a leaf may have held, past its loaded kernel, and
+#: its solid still be kept; closer to it, the leaf is built again alone. A
+#: recipe can meet its limit and go on, to another solid than it builds with
+#: the memory a leaf alone has, and its key names one solid.
+_SHARED_KEPT_PER_MILLE = 750
+
+
+def _leaf_shares(
+    config: Settings,
+    wanted: int,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+    ptrace_scope: str = _PTRACE_SCOPE,
+    meminfo: str = "/proc/meminfo",
+    *,
+    whole: bool = False,
+) -> tuple[int, int]:
+    """How many of ``wanted`` leaves are built side by side, and the budget each holds
+    itself to past its kernel.
+
+    As :func:`_leaf_plan` counts them at a leaf's whole budget, where that is
+    two or more or ``whole`` asks for no other. Where the worker's memory has
+    room for one such slot only, as many as its processors and processes allow
+    at the largest budget its room gives each of them, where that is at least
+    :data:`_SHARED_LEAST_BYTES`: never more together than fits, each child
+    holding itself to that share. A leaf that needs more is one the caller
+    builds again alone, at the whole budget.
+    """
+    full = config.worker_leaf_memory_bytes
     if not _HOLDS:
-        return 1
+        return 1, full
     where = _own_cgroup(root, own)
     processors = _processors(os.path.join(where, "cpu.max"))
     slots = min(processors, wanted)
@@ -1151,20 +1517,26 @@ def _leaf_plan(
         free = pids - (held if isinstance(held, int) else 0)
         slots = min(slots, free // (processors + 3))
     if _traceable(ptrace_scope):
-        return 1
+        return 1, full
     room = _memory_room(where, root)
     if room == "max":
         room = _available(meminfo)
     if not isinstance(room, int):
-        return 1  # memory that cannot be told is not taken to be there
-    slot = (
+        return 1, full  # memory that cannot be told is not taken to be there
+    fixed = (
         _KERNEL_BYTES
         + _KERNEL_BYTES_PER_PROCESSOR * processors
-        + config.worker_leaf_memory_bytes
         + _LEAF_FILES * config.worker_file_max_bytes
         + _HOLDER_BYTES
     )
-    return max(1, min(slots, room // slot))
+    at_full = max(1, min(slots, room // (fixed + full)))
+    if whole or at_full > 1:
+        return at_full, full
+    for beside in range(slots, 1, -1):
+        share = room // beside - fixed
+        if share >= _SHARED_LEAST_BYTES:
+            return beside, min(share, full)
+    return 1, full
 
 
 def _memory_room(where: str, root: str) -> int | str | None:
@@ -1428,8 +1800,14 @@ def _build_leaf(
     children: _Children,
     config: Settings | None = None,
     budget: int | None = None,
+    seen: dict | None = None,
 ) -> tuple[bytes | str, bool]:
     """Build one leaf, as ``(its solid's bytes, False)`` or ``(why it was not built, timed out)``.
+
+    ``seen``, given, is told what the caller cannot read from either: the most
+    memory the child held (``peak``, where its holder said it), and whether it
+    ended at a limit on its memory (``memory``) or left a solid that could not
+    be read within ``room`` (``room``).
 
     Its params written into its literal, then gated by the closed-recipe rules
     as the child will run it -- a param is text the recipe writes too -- run as
@@ -1456,7 +1834,7 @@ def _build_leaf(
         return str(refused), False
     tmp = tempfile.mkdtemp(prefix="leaf-")
     try:
-        made = _built(code, tmp, deadline, room, children, config, budget)
+        made = _built(code, tmp, deadline, room, children, config, budget, seen)
     finally:
         try:
             shutil.rmtree(tmp)
@@ -1473,8 +1851,10 @@ def _built(
     children: _Children,
     config: Settings | None,
     budget: int | None,
+    seen: dict | None = None,
 ) -> tuple[bytes | str, bool]:
     """:func:`_build_leaf` once the recipe is gated, in the directory ``tmp``."""
+    seen = {} if seen is None else seen
     out = os.path.join(tmp, "out")
     os.mkdir(out)
     try:
@@ -1500,6 +1880,8 @@ def _built(
                 leaf_memory=budget if channel is not None else None,
                 channel=channel,
             )
+        if channel is not None:
+            seen["peak"] = channel.peak
         if not ran.ok:
             said = ran.error or "the leaf did not build"
             # A leaf at its limit ends either way, by which allocation met it:
@@ -1507,6 +1889,7 @@ def _built(
             # interpreter's, which raises. Both are told with the same numbers.
             out_of_memory = channel is not None and (channel.signalled or _OUT_OF_MEMORY in said)
             if out_of_memory and not ran.timed_out:
+                seen["memory"] = True
                 said += _memory_said(channel.peak, budget)
             return said, ran.timed_out
         try:
@@ -1532,6 +1915,7 @@ def _built(
         # The child could reach its own output, so what it left there may be
         # gone or unreadable: that fails this leaf, not the closure.
         except (StagingRefused, OSError) as refused:
+            seen["room"] = True
             return f"its solid cannot be sent with the closure: {refused}", False
         if ran.part_count != 1:
             return f"a leaf leaves exactly one solid; this one left {ran.part_count}", False
@@ -1873,11 +2257,21 @@ _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
 #: The routes a worker of an earlier release does not have. Asked of one, it
 #: answers that it has no such route, which says nothing of the job: there is
 #: no worker here to do it. Every worker has ``/run``, so a build is not one.
-_LATER_ROUTES = frozenset({"/measure", "/items"})
+_LATER_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
+
+#: How the answer opens where the worker has no such route.
+_EARLIER_RELEASE = "the worker is of a release that cannot do this"
+
+
+def of_an_earlier_release(result: ExecResult) -> bool:
+    """Whether ``result`` is what came of asking a worker for a route it does not have:
+    a worker of a release from before the route, which no waiting changes."""
+    return result.unavailable and (result.error or "").startswith(_EARLIER_RELEASE)
+
 
 #: The routes whose requests carry solids, a measurement's and a closure's: the
 #: worker reads no more of one than :func:`solids_request_cap`.
-SOLIDS_ROUTES = frozenset({"/measure", "/items"})
+SOLIDS_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
 
 
 def solids_request_cap(cfg: Settings) -> int:
@@ -1906,8 +2300,8 @@ class _TurnSlots:
     """``size`` slots, each handed to whoever has waited longest.
 
     In the order they asked, where a plain semaphore hands a freed slot to
-    whichever thread runs first: an import sends the worker a job a leaf, one
-    after another from one thread, and would take the slot back each time
+    whichever thread runs first: an import sends the worker request after
+    request of leaves from one thread, and would take the slot back each time
     ahead of a build that had waited through the job before. In turn, a build
     waits behind at most the one job running when it asked, and behind those
     that asked before it.
@@ -2016,8 +2410,13 @@ def _delegate(
     wall: float,
     *,
     kit: bool = False,
+    taken: Callable[[ExecResult, Path], ExecResult] | None = None,
 ) -> ExecResult:
     """Hand the job at ``route`` to the worker once one of its slots is free, and the worker with it.
+
+    ``taken``, given, takes what the worker wrote out of the request's staging
+    directory in place of the one taking a build's files into ``export_dir``,
+    for a request whose files are several directories'.
 
     The wait is taken here, before the request is made, so time spent waiting
     never counts against how long the request may take. It lasts at most the
@@ -2028,10 +2427,10 @@ def _delegate(
 
     ``kit`` marks one of a kit's requests, which holds its slot for up to
     :func:`_kit_holds`. A build that is not one, and finds such a request
-    ahead of it, waits that much longer than its own clock: for the leaf to
-    end, and then its turn comes before the kit's next request, which asks
-    after it. So a build sent during an import is slowed by one leaf and not
-    refused for it.
+    ahead of it, waits that much longer than its own clock: for the request
+    to end, and then its turn comes before the kit's next request, which asks
+    after it. So a build sent during an import is slowed by one of its
+    requests and not refused for it.
 
     A request to a route in :data:`SOLIDS_ROUTES` already larger than the
     worker reads, before its directory and clock are added, is refused without
@@ -2043,6 +2442,8 @@ def _delegate(
         if refused is not None:
             return refused
     arrived = time.monotonic()
+    # Named only where there is one: a build's own files are taken as they always were.
+    taking = {} if taken is None else {"taken": taken}
     # A socket names one worker, which runs one build at a time: a second request
     # sent while one runs could only be answered by something a build left at
     # the socket's path, so over a socket the cap is one whatever is set. For
@@ -2050,7 +2451,7 @@ def _delegate(
     # longer (``_settle``).
     size = 1 if cfg.worker_url.startswith(_SOCKET) else cfg.worker_max_builds
     if size <= 0:
-        return _run_remote(route, body, export_dir, cfg, wall, waits_until=arrived + wall)
+        return _run_remote(route, body, export_dir, cfg, wall, waits_until=arrived + wall, **taking)
     gate = _slots(size)
     behind = gate.take(wall, lasting=_kit_holds(wall) if kit else None)
     if behind is None:
@@ -2062,7 +2463,9 @@ def _delegate(
             error=f"every build slot stayed busy for {waited:.3g}s, so this build never started",
         )
     try:
-        return _run_remote(route, body, export_dir, cfg, wall, waits_until=arrived + wall + behind)
+        return _run_remote(
+            route, body, export_dir, cfg, wall, waits_until=arrived + wall + behind, **taking
+        )
     finally:
         gate.release()
 
@@ -2094,6 +2497,7 @@ def _run_remote(
     wall: float,
     *,
     waits_until: float,
+    taken: Callable[[ExecResult, Path], ExecResult] | None = None,
 ) -> ExecResult:
     """Send ``body`` to the worker's ``route`` and take back what it wrote.
 
@@ -2159,6 +2563,8 @@ def _run_remote(
         if not answered:
             _settle(cfg)
             return result
+        if taken is not None:
+            return taken(result, run_dir)
         return _taken(result, run_dir, export_dir, cfg, real)
     finally:
         if run_dir is not None:
@@ -2396,7 +2802,7 @@ def _exchanged(
                 ExecResult(
                     ok=False,
                     unavailable=True,
-                    error=f"the worker is of a release that cannot do this: {exc}",
+                    error=f"{_EARLIER_RELEASE}: {exc}",
                 ),
                 False,
             )
@@ -2410,6 +2816,20 @@ def _exchanged(
         return (
             ExecResult(ok=False, unavailable=True, error="the worker's reply is not a result"),
             False,
+        )
+    if route in ("/leaves", "/measures"):
+        failed = data.get("ok") is not True
+        return (
+            ExecResult(
+                ok=not failed,
+                error=(_text(data.get("error")) or "unknown error") if failed else None,
+                timed_out=data.get("timed_out") is True,
+                solids=_leaves_reported(data.get("solids"), data.get("release"), again=True)
+                if route == "/leaves"
+                else None,
+                measured=_records(data.get("measured")) if route == "/measures" else None,
+            ),
+            True,
         )
     rc = data.get("repair_context")
     result = _read_result(

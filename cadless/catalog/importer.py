@@ -15,6 +15,7 @@ is half-written is a catalog item that is half-there.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -102,7 +103,7 @@ from cadless.catalog.thumbnail import (
     render_item_thumbnail,
 )
 from cadless.config import Settings, settings
-from cadless.held_files import create, held_dir, write_new
+from cadless.held_files import create, held_dir, open_to_append, write_new
 from cadless.identity import LOCAL
 from cadless.item_key import ItemKeyError, typed_params
 from cadless.plain_file import open_plain
@@ -268,9 +269,25 @@ def may_change(caller: str, item_dir: Path) -> bool:
     return installer == caller if installer is not None else caller == LOCAL.key
 
 
+#: What opens the directory name of an id that folds to none, and how many hex
+#: digits of the id's digest follow it.
+_UNFOLDED, _UNFOLDED_HEX = "id-", 16
+
+
 def _dir_name(item_id: str) -> str:
-    """The directory an import of ``item_id`` lands in, empty when the id has none."""
-    return _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+    """The directory an import of ``item_id`` lands in, empty when the id has none.
+
+    The id's ASCII letters and digits, lowered, with every run of anything else
+    a hyphen. An id whose letters and digits are all of another script folds
+    to nothing that way; it is named by a digest of the id instead, which is
+    as fixed for the id as its fold would be. So an id written in one script
+    alone has a directory, and every id that had one keeps the one it had.
+    Empty for an id with no letter or digit of any script.
+    """
+    folded = _DIR_NAME_SHAPE.sub("-", item_id.lower()).strip("-")
+    if folded or not any(character.isalnum() for character in item_id):
+        return folded
+    return _UNFOLDED + hashlib.sha256(item_id.encode("utf-8")).hexdigest()[:_UNFOLDED_HEX]
 
 
 # How a provenance sentence opens, for an arrival that writes one. The prefix
@@ -2071,6 +2088,99 @@ def kit_directory() -> Path:
     a crash leaves is removed as any staged import's is, once it is as old as
     no kit's rebuild can be (:func:`leftover_age`)."""
     return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=KIT_PREFIX))
+
+
+#: The file in the data directory whose lock is the turn at rebuilding a kit.
+KIT_TURN_FILE = "kit-rebuild.lock"
+
+
+def _kit_turn():
+    """Take the turn at rebuilding a kit among every process that shares the data
+    directory, and return the open file that holds it: closing it gives the
+    turn back, and so does the process ending. ``None`` where there is no
+    lock to take, on a system or a filesystem without one.
+
+    An API holds its own kits to one at a time by itself; a second process --
+    the command line beside a running API, or another API on the same data --
+    knows nothing of that, and each would find the store without the leaf the
+    other was building, build it too, and hold the worker's memory beside it.
+    A lock on a file of its own, never replaced, as the ledger's is. Not waited
+    for: a rebuild takes hours. Raises :class:`CatalogImportNoBuilder`, to be
+    tried again, where another process holds it.
+    """
+    try:
+        import fcntl  # noqa: PLC0415 - POSIX only, and only a kit's rebuild takes it
+    except ImportError:  # pragma: no cover - this project ships and tests on Linux
+        return None
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with held_dir(settings.data_dir.resolve()) as held:
+        handle = open_to_append(held, KIT_TURN_FILE)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise CatalogImportNoBuilder(
+            "this package was not imported: another process on this machine is rebuilding "
+            "a kit, and kits are rebuilt one at a time; send this one again once that "
+            "import has finished",
+            transient=True,
+        ) from None
+    except OSError:
+        # No locking on this mount: nobody can take the turn, so nobody is refused it.
+        logger.warning(
+            "no file locking under %s; kits are not held to one at a time across processes",
+            settings.data_dir,
+        )
+        handle.close()
+        return None
+    return handle
+
+
+async def rebuilt_kit(plan, *, store, progress=None, closing=None):
+    """Rebuild the kit ``plan`` leaf by leaf, into a directory of its own, and return
+    what was built (:func:`cadless.catalog.leafwise.rebuild_kit`).
+
+    What every import of a closure does with its plan (:func:`kit_plan`),
+    whichever way the package arrived, so each rebuilds the kit the same way,
+    with this engine's settings and solid store, and refuses in the same
+    words. ``store`` is the engine's store, which records the leaves;
+    ``progress`` and ``closing`` are the rebuild's. The caller hands the
+    result's ``rebuild`` to :func:`stage_package` or :func:`import_package` in
+    place of a run of the kit's script, and removes its ``directory`` once the
+    import has ended. One kit at a time among the processes sharing the data
+    directory (:func:`_kit_turn`), for as long as its leaves are built.
+
+    Where the rebuild stops, the directory is removed here and the refusal is
+    raised as an import's: :class:`CatalogImportNoBuilder` where the worker
+    gave nothing, :class:`CatalogImportTooLarge` or :class:`CatalogImportError`
+    where a leaf or the kit was refused.
+    """
+    import asyncio  # noqa: PLC0415 - only a kit's rebuild awaits anything here
+
+    from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
+    from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
+
+    turn = await asyncio.to_thread(_kit_turn)
+    try:
+        directory = await asyncio.to_thread(kit_directory)
+        try:
+            return await leafwise.rebuild_kit(
+                plan,
+                directory,
+                store=store,
+                solids=SolidStore.for_settings(settings),
+                settings=settings,
+                progress=progress,
+                closing=closing,
+            )
+        except BaseException as stopped:
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+            if isinstance(stopped, RebuildRefused | RebuildUnavailable):
+                raise rebuild_refusal(stopped) from stopped
+            raise
+    finally:
+        if turn is not None:
+            turn.close()
 
 
 def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:

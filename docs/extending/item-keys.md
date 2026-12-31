@@ -332,6 +332,7 @@ with one line ending everywhere.
 | 3.3.0, 3.4.0 | `3afb72eb1f95028218e33fb7ab67ff25a74a4c2390b759a3679995812a702886` | |
 | 3.5.0 | `f976b993bdf5e8c155dac47a11088c14b331492889be2edfa379d3b4480c322b` | prompt wording in `api_subset.py`, and two lines of `_worker_child.py` handing a declared pose to the check; no build changed |
 | after 3.5.0 | `9c603412f03560a8e3597b504352c65ddb5bc70c2b6c0c1d90b0f1f91b1ade50` | the prompt text and the asking of the check moved out of the keyed files, as above, and the child hands the check its parts as a tuple: every leaf key moves once more, for the last time for either reason; no build changed |
+| after 3.7.2 | `da6506561d7a26bda2298bf439c7203e6fa64b2c83ecc4f15bf4288fb018974c` | `_worker_child.py`: one part written at a scale has every shape it holds scaled with it, each kept where the shape that holds it places it. One stored solid put together in other units than millimetres had its STEP written unscaled beside an STL and measurements at the scale, and so did a build of one named part, its GLB too; a build in millimetres is written as it was. Every leaf key moves |
 
 ## Leaf keys
 

@@ -43,8 +43,10 @@ from cadless.item_key import HELPER_SOURCES, ItemKeyError, toolchain_identity
 from cadless.worker import (
     SOLIDS_ROUTES,
     build_items_locally,
+    build_leaves_locally,
     built_on,
     engine_release,
+    measure_each_locally,
     measure_locally,
     run_code,
     solids_request_cap,
@@ -496,6 +498,87 @@ class ItemsRequest(BaseModel):
     timeout: float | None = None
     check: Any = None
     kinds: Any = None
+
+
+class LeavesRequest(BaseModel):
+    """Leaves to build side by side and hand back, with nothing put together."""
+
+    # Each as a closure's solid to build is sent: its key, its recipe, its params.
+    leaves: Annotated[list[ItemSolid], Field(min_length=1, max_length=MAX_PARTS)]
+    export_dir: str | None = None
+    timeout: float | None = None
+    # The seconds past which no further leaf is started.
+    lasting: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    # One at a time, each at a leaf's whole budget.
+    alone: bool = False
+
+    @model_validator(mode="after")
+    def _all_recipes(self) -> LeavesRequest:
+        if any(leaf.recipe is None for leaf in self.leaves):
+            raise ValueError("a leaf to build is sent as its recipe")
+        return self
+
+
+class MeasuresRequest(BaseModel):
+    """Solids to measure apart, each as a kit of the one part sent, with no code to run."""
+
+    solids: Annotated[list[str], Field(min_length=1, max_length=MAX_PARTS)]
+    part: MeasuredPart
+    export_dir: str
+    scale: Annotated[float, Field(gt=0, le=MOST_MM_PER_UNIT, allow_inf_nan=False)] = 1.0
+    levels: bool = False
+    timeout: float | None = None
+
+
+@app.post("/leaves")
+def leaves(req: LeavesRequest, request: Request) -> dict:
+    """Build the leaves sent, each in a child of its own, side by side as the worker's
+    memory holds them, and put nothing together.
+
+    Behind every guard a build is. The reply names the engine release this
+    worker runs, as a closure's does.
+    """
+    reply = _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg, settle: build_leaves_locally(
+            [
+                {"key": leaf.key, "recipe": leaf.recipe, "params": leaf.params}
+                for leaf in req.leaves
+            ],
+            export_dir=export_dir,
+            config=cfg,
+            settle=settle,
+            alone=req.alone,
+            lasting=req.lasting,
+        ),
+    )
+    reply["release"] = engine_release()
+    return reply
+
+
+@app.post("/measures")
+def measures(req: MeasuresRequest, request: Request) -> dict:
+    """Measure each solid sent apart and write its files into a directory of its own
+    (ADR-0011 rule 3), side by side as the worker's memory holds them.
+
+    Behind every guard a build is, as one measurement is: no code runs here,
+    and none is running while these are written.
+    """
+    return _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg, _settle: measure_each_locally(
+            req.solids,
+            req.part.model_dump(),
+            export_dir=export_dir,
+            scale=req.scale,
+            levels=req.levels,
+            config=cfg,
+        ),
+    )
 
 
 @app.post("/measure")

@@ -32,6 +32,7 @@ Run: python -m cadless._worker_child <code_file> [<export_dir>] [<export_scale>]
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import json
 import math
@@ -356,8 +357,85 @@ def _parts_to_export(result, tree, scale: float) -> list:
     one in the same order.
     """
     if len(tree.parts) < 2:
-        return [result if scale == 1.0 else result.scale(scale, about=(0, 0, 0))]
+        return [result if scale == 1.0 else _scaled(result, scale)]
     return [part.solid for part in tree.parts]
+
+
+#: The deepest a shape may hold shapes and still be written at a scale: far past
+#: any build's nesting, and short of where the writers, which walk the same
+#: shapes by recursion, run out of stack.
+MOST_HELD_DEEP = 64
+
+
+def _scaled(shape, scale: float):
+    """``shape`` scaled about the world origin, and every shape it holds with it.
+
+    A writer reads a shape two ways: its own geometry, and the shapes it holds,
+    each placed by its Location under the one that holds it. So every shape of
+    the tree is scaled on its own, and the same way: what it is at no Location
+    is scaled about the origin, and it is put back at its Location with the
+    move scaled and the turn kept -- which is the shape scaled about the world
+    origin wherever it sits, under whatever holds it. Its files are then those
+    of the build at no scale with every length multiplied.
+
+    Rejected: build123d's ``scale`` on the whole, which leaves the shapes it
+    holds as they were, so a writer that walks them writes them at no scale;
+    and handing a scaled copy its scaled children, which makes the Compound
+    anew from them at no Location, so a holder that was moved or turned is
+    written where it was before.
+
+    A geometry two shapes place is scaled once and placed twice, so a file that
+    held it once still does. The copy's shapes are its own and ``shape`` is
+    left as it was: what a build keeps is read from it afterwards. Raises
+    ``ValueError`` for a tree deeper than :data:`MOST_HELD_DEEP`, and for one
+    that reaches a shape twice or whose copy shares a shape with it: a walk of
+    the first two need not end, and the last would scale the build's own.
+    """
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform  # noqa: PLC0415 - lazy, as the tree is
+    from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec  # noqa: PLC0415 - lazy, as the tree is
+    from OCP.TopAbs import TopAbs_Orientation  # noqa: PLC0415 - lazy, as the tree is
+    from OCP.TopLoc import TopLoc_Location  # noqa: PLC0415 - lazy, as the tree is
+
+    about_origin = gp_Trsf()
+    about_origin.SetScale(gp_Pnt(0, 0, 0), scale)
+    made: dict[int, list] = {}  # each geometry met with its scaled one, by its hash
+
+    def at_scale(wrapped):
+        bare = wrapped.Located(TopLoc_Location()).Oriented(TopAbs_Orientation.TopAbs_FORWARD)
+        known = made.setdefault(hash(bare), [])
+        built = next((kept for met, kept in known if met.IsSame(bare)), None)
+        if built is None:
+            built = BRepBuilderAPI_Transform(bare, about_origin, True).Shape()
+            known.append((bare, built))
+        built = built.Oriented(wrapped.Orientation())
+        if wrapped.Location().IsIdentity():
+            # Left with no Location, as it was: one of no move is still one to a writer.
+            return built
+        placed = wrapped.Location().Transformation()
+        placed.SetTranslationPart(gp_Vec(placed.TranslationPart().Multiplied(scale)))
+        return built.Located(TopLoc_Location(placed))
+
+    scaled = copy.copy(shape)
+    walked: set[int] = set()
+    ahead = [(shape, scaled, 0)]
+    while ahead:
+        node, twin, depth = ahead.pop()
+        if depth > MOST_HELD_DEEP:
+            raise ValueError(
+                f"the result holds shapes more than {MOST_HELD_DEEP} deep, "
+                "which is not written at a scale"
+            )
+        for one in (node, twin):
+            if id(one) in walked:
+                raise ValueError(
+                    "the result holds one shape in two places, which is not written at a scale"
+                )
+            walked.add(id(one))
+        twin.wrapped = at_scale(node.wrapped)
+        held = getattr(node, "children", ()) or ()
+        copies = getattr(twin, "children", ()) or ()
+        ahead.extend((a, b, depth + 1) for a, b in zip(held, copies, strict=True))
+    return scaled
 
 
 def _clear_previous(export_dir: str, kind: str) -> None:
