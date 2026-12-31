@@ -9,7 +9,10 @@ built, held to each other; and an import cut short, sent again.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import subprocess
+import sys
 import threading
 import time
 
@@ -21,7 +24,7 @@ from backend.routers import packages
 from cadless import reaper, worker
 from cadless.catalog import importer, leafwise
 from cadless.catalog.cli import main as cli_main
-from cadless.catalog.importer import imported_catalog_root
+from cadless.catalog.importer import CatalogImportNoBuilder, imported_catalog_root
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.pack import pack_closure
 from cadless.catalog.rebuild import RebuildRefused, RebuildUnavailable
@@ -613,6 +616,65 @@ def test_the_command_line_rebuilds_a_kit_leaf_by_leaf_as_the_api_does(at_the_com
     (step,) = json.loads((item / "manifest.json").read_text())["steps"]
     assert [placed["solid"] for placed in step["placements"]] == [0, 0]
     assert len(rebuilds) == 1 and not rebuilds[0].exists()
+
+
+@contextlib.contextmanager
+def _another_process_rebuilding_a_kit():
+    """Another process holding the turn at rebuilding a kit in this data directory."""
+    script = (
+        "import fcntl, sys\n"
+        "held = open(sys.argv[1], 'a')\n"
+        "try:\n"
+        "    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    print('held', flush=True)\n"
+        "except BlockingIOError:\n"
+        "    print('taken', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    other = subprocess.Popen(
+        [sys.executable, "-c", script, str(settings.data_dir / importer.KIT_TURN_FILE)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert other.stdout.readline() == b"held\n"
+        yield
+    finally:
+        other.communicate(b"", timeout=30)
+
+
+def test_the_command_line_rebuilds_no_kit_while_another_process_rebuilds_one(
+    at_the_command_line, capsys
+):
+    # The API holds itself to one kit at a time by a flag of its own, which a
+    # second process never saw: each built the leaves the other was building,
+    # two kits' worth of the worker's memory at once.
+    run, rebuilds = at_the_command_line
+
+    with _another_process_rebuilding_a_kit():
+        code = run(stand())
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "another process on this machine is rebuilding a kit" in out
+    assert rebuilds == []
+    assert not list(imported_catalog_root().glob("*/stand"))
+    # Given back with that process's end, and by a rebuild once it is over.
+    assert run(stand()) == 0, capsys.readouterr().out
+    assert len(rebuilds) == 1
+    with _another_process_rebuilding_a_kit():
+        pass
+
+
+def test_a_kit_s_rebuild_holds_the_turn_only_while_it_runs_and_refuses_to_be_tried_again(
+    at_the_command_line,
+):
+    _run, rebuilds = at_the_command_line
+
+    with _another_process_rebuilding_a_kit(), pytest.raises(CatalogImportNoBuilder) as refused:
+        asyncio.run(importer.rebuilt_kit("a plan", store=None))
+
+    assert refused.value.transient and rebuilds == []
 
 
 @pytest.mark.parametrize(

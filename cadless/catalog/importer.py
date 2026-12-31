@@ -103,7 +103,7 @@ from cadless.catalog.thumbnail import (
     render_item_thumbnail,
 )
 from cadless.config import Settings, settings
-from cadless.held_files import create, held_dir, write_new
+from cadless.held_files import create, held_dir, open_to_append, write_new
 from cadless.identity import LOCAL
 from cadless.item_key import ItemKeyError, typed_params
 from cadless.plain_file import open_plain
@@ -2090,6 +2090,52 @@ def kit_directory() -> Path:
     return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=KIT_PREFIX))
 
 
+#: The file in the data directory whose lock is the turn at rebuilding a kit.
+KIT_TURN_FILE = "kit-rebuild.lock"
+
+
+def _kit_turn():
+    """Take the turn at rebuilding a kit among every process that shares the data
+    directory, and return the open file that holds it: closing it gives the
+    turn back, and so does the process ending. ``None`` where there is no
+    lock to take, on a system or a filesystem without one.
+
+    An API holds its own kits to one at a time by itself; a second process --
+    the command line beside a running API, or another API on the same data --
+    knows nothing of that, and each would find the store without the leaf the
+    other was building, build it too, and hold the worker's memory beside it.
+    A lock on a file of its own, never replaced, as the ledger's is. Not waited
+    for: a rebuild takes hours. Raises :class:`CatalogImportNoBuilder`, to be
+    tried again, where another process holds it.
+    """
+    try:
+        import fcntl  # noqa: PLC0415 - POSIX only, and only a kit's rebuild takes it
+    except ImportError:  # pragma: no cover - this project ships and tests on Linux
+        return None
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with held_dir(settings.data_dir.resolve()) as held:
+        handle = open_to_append(held, KIT_TURN_FILE)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise CatalogImportNoBuilder(
+            "this package was not imported: another process on this machine is rebuilding "
+            "a kit, and kits are rebuilt one at a time; send this one again once that "
+            "import has finished",
+            transient=True,
+        ) from None
+    except OSError:
+        # No locking on this mount: nobody can take the turn, so nobody is refused it.
+        logger.warning(
+            "no file locking under %s; kits are not held to one at a time across processes",
+            settings.data_dir,
+        )
+        handle.close()
+        return None
+    return handle
+
+
 async def rebuilt_kit(plan, *, store, progress=None, closing=None):
     """Rebuild the kit ``plan`` leaf by leaf, into a directory of its own, and return
     what was built (:func:`cadless.catalog.leafwise.rebuild_kit`).
@@ -2101,7 +2147,8 @@ async def rebuilt_kit(plan, *, store, progress=None, closing=None):
     ``progress`` and ``closing`` are the rebuild's. The caller hands the
     result's ``rebuild`` to :func:`stage_package` or :func:`import_package` in
     place of a run of the kit's script, and removes its ``directory`` once the
-    import has ended.
+    import has ended. One kit at a time among the processes sharing the data
+    directory (:func:`_kit_turn`), for as long as its leaves are built.
 
     Where the rebuild stops, the directory is removed here and the refusal is
     raised as an import's: :class:`CatalogImportNoBuilder` where the worker
@@ -2113,22 +2160,27 @@ async def rebuilt_kit(plan, *, store, progress=None, closing=None):
     from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
     from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
 
-    directory = await asyncio.to_thread(kit_directory)
+    turn = await asyncio.to_thread(_kit_turn)
     try:
-        return await leafwise.rebuild_kit(
-            plan,
-            directory,
-            store=store,
-            solids=SolidStore.for_settings(settings),
-            settings=settings,
-            progress=progress,
-            closing=closing,
-        )
-    except BaseException as stopped:
-        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
-        if isinstance(stopped, RebuildRefused | RebuildUnavailable):
-            raise rebuild_refusal(stopped) from stopped
-        raise
+        directory = await asyncio.to_thread(kit_directory)
+        try:
+            return await leafwise.rebuild_kit(
+                plan,
+                directory,
+                store=store,
+                solids=SolidStore.for_settings(settings),
+                settings=settings,
+                progress=progress,
+                closing=closing,
+            )
+        except BaseException as stopped:
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+            if isinstance(stopped, RebuildRefused | RebuildUnavailable):
+                raise rebuild_refusal(stopped) from stopped
+            raise
+    finally:
+        if turn is not None:
+            turn.close()
 
 
 def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:

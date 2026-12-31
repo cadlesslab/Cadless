@@ -550,9 +550,15 @@ def test_a_build_sent_while_a_kit_s_leaves_are_in_flight_goes_before_its_next_re
     gate = worker._slots(1)
     build = threading.Thread(target=lambda: built.append(run_code("r = 1", config=cfg)))
     build.start()
-    while not gate._waiting:
+    asked_by = time.monotonic() + 10
+    while not gate._waiting and time.monotonic() < asked_by:
         time.sleep(0.01)
-    time.sleep(0.5)  # past the build's own clock
+    assert gate._waiting, "the build never asked for a slot"
+    # Held past the build's own clock, by the clock itself and not by a sleep
+    # that a loaded machine could cut close: it has waited since before now.
+    waiting_since = time.monotonic()
+    while time.monotonic() - waiting_since <= 2 * cfg.exec_timeout_secs:
+        time.sleep(0.01)
     release.set()
     rebuilding.join(timeout=10)
     build.join(timeout=10)

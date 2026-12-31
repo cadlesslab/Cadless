@@ -502,15 +502,57 @@ def _measurement(got: ExecResult) -> Measurement:
         raise SolidRefused(f"the worker's measurement is not a solid's: {unread}") from None
 
 
+#: A STEP as the writer here opens one, up to the time its header says it was
+#: written, which is the group. Anchored at the file's first byte and spelt out
+#: to the time, so nothing but that one field of that one header is ever taken
+#: for it. A name is a STEP string: any characters, a quote in it written twice.
+_STEP_WRITTEN_AT = re.compile(
+    rb"\AISO-10303-21;\s*HEADER;\s*"
+    rb"FILE_DESCRIPTION\(\('Open CASCADE Model'\),'2;1'\);\s*"
+    rb"FILE_NAME\('(?:[^']|'')*','(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})',"
+)
+#: The time a stored STEP's header states in place of the one it was written at.
+_STEP_NO_TIME = b"1970-01-01T00:00:00"
+
+
+def _undated(step: bytes) -> bytes:
+    """``step`` with the time its header says it was written at replaced by one that says
+    nothing, byte for byte the same everywhere else.
+
+    A stored solid's STEP is copied into every kit that places the solid, for
+    as long as the store keeps it: with the worker's clock in it, the same
+    solid stored twice is two files, and each tells its reader when this
+    store first measured it. A file that does not open as the writer's does
+    is kept as it is and said in the log: its time is not found by guessing.
+    """
+    found = _STEP_WRITTEN_AT.match(step)
+    if found is None:
+        logger.warning("a stored STEP's header is not the writer's; its time is left in it")
+        return step
+    start, end = found.span(1)
+    return step[:start] + _STEP_NO_TIME + step[end:]
+
+
 def each_on_the_worker(config: Settings | None = None) -> MeasureEach:
     """A :data:`MeasureEach` that sends the stored solids to the worker in one request,
     which measures each apart, side by side, as :func:`on_the_worker` has one
     measured: the same kit of one part, the same files, each into its own
     directory. A solid past what a measurement may send is refused alone,
-    before the rest are sent; where the request brings nothing back, every
-    solid is refused with what it said.
+    before the rest are sent; where no worker took the request, every solid
+    is refused with what it said.
+
+    A solid the worker did not measure in company is sent once more alone,
+    and what is said of it then is its answer. The solids of a request share
+    its clock and the worker's processors, so one cut by the clock, or never
+    started on it, says nothing of the solid; alone it has the clock one
+    stored by itself has, and is refused only for what refuses it there.
     """
     cfg = config or settings
+
+    def sent_to_the_worker(solids: list[bytes], into: list[int]) -> list[ExecResult]:
+        return measure_each(
+            solids, kit_of(b"")["parts"][0], into=into, levels=True, config=cfg, kit=True
+        )
 
     def measure(asked: list[tuple[bytes, int]]) -> list[Measurement | SolidRefused]:
         answers: list[Measurement | SolidRefused | None] = [None] * len(asked)
@@ -522,15 +564,10 @@ def each_on_the_worker(config: Settings | None = None) -> MeasureEach:
                 )
         sent = [n for n, answer in enumerate(answers) if answer is None]
         if sent:
-            got = measure_each(
-                [asked[n][0] for n in sent],
-                kit_of(b"")["parts"][0],
-                into=[asked[n][1] for n in sent],
-                levels=True,
-                config=cfg,
-                kit=True,
-            )
+            got = sent_to_the_worker([asked[n][0] for n in sent], [asked[n][1] for n in sent])
             for n, one in zip(sent, got, strict=True):
+                if not one.ok and not one.unavailable and len(sent) > 1:
+                    [one] = sent_to_the_worker([asked[n][0]], [asked[n][1]])
                 try:
                     answers[n] = _measurement(one)
                 except SolidRefused as refused:
@@ -893,6 +930,24 @@ class SolidStore:
                     sorted((*(f for f in files if f.name != STEP), step), key=lambda f: f.name)
                 )
             return (files, measured, meshes), str(meta["toolchain"])
+        finally:
+            os.close(entry)
+
+    def _standing(self, prefix: int, key: str) -> tuple[_Recorded, str] | None:
+        """The entry under ``key`` as it stands, each file found as its record states, and
+        the toolchain it records; ``None`` where it is gone.
+
+        Through ``prefix``, under the key's lock. Raises :class:`EntryDamaged`
+        where the entry is damaged.
+        """
+        try:
+            entry = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=prefix)
+        except FileNotFoundError:
+            return None
+        try:
+            recorded = _kept_held(entry, key)
+            meta = json.loads(_record_bytes(entry, key).decode("utf-8"))
+            return recorded, str(meta["toolchain"])
         finally:
             os.close(entry)
 
@@ -1278,7 +1333,9 @@ class SolidStore:
             if box is not None and STEP in os.listdir(made):
                 try:
                     staging.check_held(made, [STEP], self.cap)
-                    step = StoredFile(STEP, *staging.copy_file(made, STEP, claim, self.cap))
+                    written = _undated(staging.read_file(made, STEP, self.cap))
+                    held_files.write_new(claim, STEP, written, 0o644)
+                    step = StoredFile(STEP, len(written), hashlib.sha256(written).hexdigest())
                 except StagingRefused as refused:
                     raise SolidRefused(f"the solid's STEP cannot be stored: {refused}") from None
                 taken = (*taken, step)
@@ -1947,7 +2004,8 @@ async def complete_solid(
     solid on the worker, and they are put beside it, its record replaced whole
     and its rows made to match, under the key's lock: the solid, its meshes and
     what was measured of it stay as they were first written. One that keeps
-    them already is left alone. ``False`` where no entry stands under ``key``,
+    them already is left alone, but for its rows, which are made to match its
+    files. ``False`` where no entry stands under ``key``,
     where it is damaged -- which a put of the leaf replaces -- or was retired
     or replaced meanwhile, and where the measurement made no STEP of it.
 
@@ -1978,28 +2036,42 @@ async def _completed(
     except (StagingRefused, OSError) as unread:
         logger.warning("the entry stored under %s cannot be read: %s", key, unread)
         return False
-    if isinstance(lacking, bool):
-        return lacking
+    if lacking is False:
+        return False
+
+    async def recorded_as(stands: tuple[_Recorded, str] | None) -> bool:
+        if stands is None:
+            return False
+        (files, _measured, meshes), toolchain = stands
+        recorded = await asyncio.to_thread(_recorded_recipe, recipe, params, types, toolchain, key)
+        await store.record_solid_node(
+            key,
+            doc={"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
+            recipe=recorded,
+            params={"values": dict(params), "types": dict(types)},
+            blobs=blobs(key, files, meshes),
+        )
+        return True
+
+    if lacking is True:
+        # The entry keeps both; its rows may not say so. A completion cut short
+        # once the record was replaced and before the rows were written left
+        # the STEP with no row, and every completion after it found nothing
+        # lacking: so the rows are made to match here, as a put makes them.
+        async with _locked(solids, key) as lock:
+            try:
+                return await recorded_as(
+                    await _in_thread(lock, solids._standing, key, at_lock=True)
+                )
+            except EntryDamaged:
+                return False
     try:
         async with _locked(solids, key) as lock:
             try:
                 filled = await _in_thread(lock, solids._filled, lacking, at_lock=True)
             except EntryDamaged:
                 return False
-            if filled is None:
-                return False
-            (files, _measured, meshes), toolchain = filled
-            recorded = await asyncio.to_thread(
-                _recorded_recipe, recipe, params, types, toolchain, key
-            )
-            await store.record_solid_node(
-                key,
-                doc={"definitions": DEFINITIONS_VERSION, "kind": "solid", "toolchain": toolchain},
-                recipe=recorded,
-                params={"values": dict(params), "types": dict(types)},
-                blobs=blobs(key, files, meshes),
-            )
-            return True
+            return await recorded_as(filled)
     finally:
         left = lacking.unclaim()
         if left is not None:
@@ -2261,8 +2333,13 @@ async def store_solids(
     measure, or one solid, each is stored by :func:`store_solid` in turn.
 
     One answer a put, in order: what was stored, or what refused it, which
-    refuses that solid alone. Holds the store's turn among its puts for all of
-    them, waiting for it however long it takes.
+    refuses that solid alone. Stored together, they take no turn among the
+    store's puts: that turn is for a put that holds a thread of the loop's while
+    its solid is measured, and these are measured in threads of their own, in a
+    request that may first wait for the worker. Held for it, the turn would keep
+    every other put at the gate past what one waits there, and a build saved
+    meanwhile would have its solid refused. Each is put in place under its
+    key's lock, as any put's is.
     """
     if solids.measure_each is None or len(puts) < 2:
         kept: list[Stored | Exception] = []
@@ -2281,12 +2358,7 @@ async def store_solids(
             except Exception as refused:  # noqa: BLE001 - this solid's answer; the rest go on
                 kept.append(refused)
         return kept
-    gate = _one_at_a_time()
-    await gate.acquire()
-    try:
-        return await _to_its_end(_stored_together(store, solids, puts, toolchains))
-    finally:
-        gate.release()
+    return await _to_its_end(_stored_together(store, solids, puts, toolchains))
 
 
 def _asked(put: Mapping[str, Any]) -> dict[str, Any]:

@@ -978,6 +978,99 @@ def test_a_kit_in_other_units_has_each_stored_solid_s_files_written_at_its_scale
     assert kit.bbox == pytest.approx((1.0, 1.0, 1.0))
 
 
+def test_a_solid_whose_files_were_not_written_in_company_has_them_written_alone(
+    stood_in, monkeypatch
+):
+    # The solids of one request share its clock: the one it cut is no solid
+    # that cannot be written, and refused the import of a kit each of whose
+    # solids is written well within the clock by itself.
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 0)
+    monkeypatch.setattr(leafwise, "ROUND_MOST", 16)
+    plan = dataclasses.replace(_plan(3), scale=25.4)
+    for resolved, solid in zip(plan.leaves, (b"one", b"slow", b"two"), strict=True):
+        stood_in.kept.solids[resolved.key] = solid
+    requests = []
+
+    def measure_each(solids, part, *, into, scale, config, wall, kit):
+        requests.append(list(solids))
+        results = []
+        for solid, held in zip(solids, into, strict=True):
+            if solid == b"slow" and len(solids) > 1:
+                cut = "the clock ran out before this solid was measured"
+                results.append(worker.ExecResult(ok=False, timed_out=True, error=cut))
+                continue
+            for name, data in (("model.glb", _mesh()), ("model.step", b"a step\n")):
+                with open(os.open(name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=held), "wb") as out:
+                    out.write(data)
+            measured = SimpleNamespace(placed_boxes=[[0.0, 0.0, 0.0, 25.4, 25.4, 25.4]])
+            results.append(worker.ExecResult(ok=True, volume=1.0, assembly=measured))
+        return results
+
+    monkeypatch.setattr(leafwise, "measure_each", measure_each)
+
+    kit = stood_in(plan)
+
+    assert requests == [[b"one", b"slow", b"two"], [b"slow"]]
+    assert kit.volume == 3.0
+
+
+def test_a_kit_in_other_units_counts_each_leaf_as_it_is_kept(stood_in, monkeypatch):
+    # Its leaves were counted only as their files were written at its scale,
+    # once every one had been built: for all the hours of building, the job
+    # said none was done, and a kit cut short said none was kept.
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 0)
+    monkeypatch.setattr(leafwise, "ROUND_MOST", 2)
+    plan = dataclasses.replace(_plan(5), scale=25.4)
+    stood_in.kept.solids[plan.leaves[0].key] = b"stored before"
+    progress, seen = Progress(), []
+    stood_in.worker.during = lambda: seen.append(progress.view())
+
+    def measure_each(solids, part, *, into, scale, config, wall, kit):
+        seen.append(progress.view())
+        for held in into:
+            for name, data in (("model.glb", _mesh()), ("model.step", b"a step\n")):
+                with open(os.open(name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=held), "wb") as out:
+                    out.write(data)
+        measured = SimpleNamespace(placed_boxes=[[0.0, 0.0, 0.0, 25.4, 25.4, 25.4]])
+        return [worker.ExecResult(ok=True, volume=1.0, assembly=measured) for _ in solids]
+
+    monkeypatch.setattr(leafwise, "measure_each", measure_each)
+
+    stood_in(plan, progress=progress)
+
+    # One found in the store; two rounds of two built; then their files, in three requests.
+    assert [(view["phase"], view["leaves_done"], view["leaves_built"]) for view in seen] == [
+        ("building", 1, 0),
+        ("building", 3, 2),
+        ("writing files", 5, 4),
+        ("writing files", 5, 4),
+        ("writing files", 5, 4),
+    ]
+
+
+@pytest.mark.parametrize("scale", [1.0, 25.4], ids=["millimetres", "other units"])
+def test_a_worker_of_an_earlier_release_is_named_as_what_keeps_a_kit_from_being_built(
+    stood_in, scale
+):
+    # Told only that the worker gave no result, an operator who had updated the
+    # API alone waited for a worker that would never build a leaf.
+    plan = dataclasses.replace(_plan(2), scale=scale)
+    no_route = "the worker is of a release that cannot do this: HTTP Error 404: Not Found"
+    stood_in.worker.answers[plan.leaves[0].key] = lambda result, said: worker.ExecResult(
+        ok=False, unavailable=True, error=no_route
+    )
+
+    with pytest.raises(RebuildUnavailable) as refused:
+        stood_in(plan)
+
+    assert str(refused.value) == (
+        "leaf 1 of 2 ('item-0') could not be built: the build worker runs an earlier release "
+        "than this API, one that cannot build a kit leaf by leaf: update the worker and the "
+        "API together"
+    )
+    assert not refused.value.transient
+
+
 def test_a_solid_whose_files_are_not_written_at_the_kit_s_scale_refuses_the_import(
     stood_in, monkeypatch
 ):

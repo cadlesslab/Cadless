@@ -104,6 +104,7 @@ from cadless.worker import (
     ToolchainUnnamed,
     measure_each,
     named_toolchain,
+    of_an_earlier_release,
     run_items,
     run_leaves,
 )
@@ -141,6 +142,25 @@ ROUND_MOST = 16
 #: leaves built in it. Short enough for both, long enough that the worker's
 #: slots are seldom idle at a request's end.
 ROUND_SECS = 30.0
+
+#: What is said where the worker has no route for a kit's requests.
+_EARLIER_WORKER = (
+    "the build worker runs an earlier release than this API, one that cannot build a "
+    "kit leaf by leaf: update the worker and the API together"
+)
+
+
+def _no_result(what: str, done: str, result) -> RebuildUnavailable:
+    """Why ``what`` was not ``done`` (``built``, ``written``), of a request no worker took."""
+    if of_an_earlier_release(result):
+        return RebuildUnavailable(f"{what} could not be {done}: {_EARLIER_WORKER}")
+    if result.busy:
+        return RebuildUnavailable(
+            f"{what} could not be {done} now: the build worker was busy with other builds",
+            transient=True,
+        )
+    return RebuildUnavailable(f"{what} could not be {done}: the build worker gave no result")
+
 
 #: The name the one part of a leaf's own kit goes by, in the files written of it.
 PART = "solid"
@@ -188,9 +208,9 @@ class Progress:
     started: float = field(default_factory=time.monotonic)
 
     def view(self) -> dict:
-        """What a reader of the job is told: the leaves had of the kit's, how many of
-        them were built rather than read from the store, the leaf being worked
-        on by its number and its item's id, and the seconds gone."""
+        """What a reader of the job is told: the leaves of the kit's that are kept, built
+        or found in the store, how many of them were built, the leaf being
+        worked on by its number and its item's id, and the seconds gone."""
         said: dict = {
             "phase": self.phase,
             "leaves": self.total,
@@ -542,12 +562,7 @@ class _Rebuild:
         )
         if result.unavailable:
             logger.warning("%s could not be sent to the worker: %s", what, result.error)
-            raise RebuildUnavailable(
-                f"{what} could not be built now: the build worker was busy with other builds"
-                if result.busy
-                else f"{what} could not be built: the build worker gave no result for it",
-                transient=result.busy,
-            )
+            raise _no_result(what, "built", result)
         return result
 
     async def leaves(self) -> list[Placed]:
@@ -606,11 +621,15 @@ class _Rebuild:
                 waiting.append(number)
             else:
                 await self._used(number)
+                self.progress.done += 1
 
         async def stored(number: int) -> None:
-            return None
+            self.progress.done += 1
 
         await self._rounds(waiting, stored)
+        # Every leaf is kept by now, which is what is counted; what is left is
+        # each one's files, written in the kit's millimetres.
+        self.progress.phase = "writing files"
         cap = self.settings.worker_measure_max_bytes
         batch: list[tuple[int, bytes]] = []
         for number in range(len(had)):
@@ -630,7 +649,18 @@ class _Rebuild:
     ) -> None:
         """Have the worker write the files of the stored solids in ``batch`` at the kit's
         scale, in one request, and keep them as the kit's; what places each goes
-        into ``had``."""
+        into ``had``. A solid whose files were not written in company is sent
+        once more alone, and refuses the import only for what is said of it
+        then: the solids of a request share its clock."""
+        for again in await self._written_together(batch, had):
+            await self._written_together([again], had)
+
+    async def _written_together(
+        self, batch: list[tuple[int, bytes]], had: list[Placed | None]
+    ) -> list[tuple[int, bytes]]:
+        """:meth:`_written_at_scale` for one request: the solids of ``batch`` it sent in
+        company whose files the worker did not write."""
+        again: list[tuple[int, bytes]] = []
         first = self._named(batch[0][0])
         wall = self._wall(f"the files of {first} were written")
         self.progress.index, self.progress.id = batch[0][0] + 1, self.plan.ids[batch[0][0]]
@@ -650,19 +680,15 @@ class _Rebuild:
                 wall=wall,
                 kit=True,
             )
-            for (number, _), out, result in zip(batch, outs, results, strict=True):
+            for (number, solid), out, result in zip(batch, outs, results, strict=True):
                 named = self._named(number)
                 if result.unavailable:
                     logger.warning("the files of %s were not written: %s", named, result.error)
-                    raise RebuildUnavailable(
-                        f"the files of {named} could not be written now: the build worker was "
-                        "busy with other builds"
-                        if result.busy
-                        else f"the files of {named} could not be written: the build worker "
-                        "gave no result for them",
-                        transient=result.busy,
-                    )
+                    raise _no_result(f"the files of {named}", "written", result)
                 if not result.ok:
+                    if len(batch) > 1:
+                        again.append((number, solid))
+                        continue
                     if result.timed_out:
                         raise self._late(named, wall)
                     raise RebuildRefused(
@@ -673,12 +699,12 @@ class _Rebuild:
                     raise RebuildRefused(f"the worker measured nothing of {named}")
                 await self._keep(number, out)
                 had[number] = Placed(result.volume, box)
-                self.progress.done += 1
         finally:
             for descriptor in held:
                 os.close(descriptor)
             for out in outs:
                 await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+        return again
 
     async def _rounds(self, waiting: list[int], stored) -> None:
         """Build and store the leaves ``waiting``, a round of them a request, and await
@@ -814,12 +840,7 @@ class _Rebuild:
             )
             if result.unavailable:
                 logger.warning("%s could not be sent to the worker: %s", first, result.error)
-                raise RebuildUnavailable(
-                    f"{first} could not be built now: the build worker was busy with other builds"
-                    if result.busy
-                    else f"{first} could not be built: the build worker gave no result for it",
-                    transient=result.busy,
-                )
+                raise _no_result(first, "built", result)
             said = result.solids
             if (
                 said is None

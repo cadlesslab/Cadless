@@ -2259,6 +2259,16 @@ _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
 #: no worker here to do it. Every worker has ``/run``, so a build is not one.
 _LATER_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
 
+#: How the answer opens where the worker has no such route.
+_EARLIER_RELEASE = "the worker is of a release that cannot do this"
+
+
+def of_an_earlier_release(result: ExecResult) -> bool:
+    """Whether ``result`` is what came of asking a worker for a route it does not have:
+    a worker of a release from before the route, which no waiting changes."""
+    return result.unavailable and (result.error or "").startswith(_EARLIER_RELEASE)
+
+
 #: The routes whose requests carry solids, a measurement's and a closure's: the
 #: worker reads no more of one than :func:`solids_request_cap`.
 SOLIDS_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
@@ -2290,8 +2300,8 @@ class _TurnSlots:
     """``size`` slots, each handed to whoever has waited longest.
 
     In the order they asked, where a plain semaphore hands a freed slot to
-    whichever thread runs first: an import sends the worker a job a leaf, one
-    after another from one thread, and would take the slot back each time
+    whichever thread runs first: an import sends the worker request after
+    request of leaves from one thread, and would take the slot back each time
     ahead of a build that had waited through the job before. In turn, a build
     waits behind at most the one job running when it asked, and behind those
     that asked before it.
@@ -2417,10 +2427,10 @@ def _delegate(
 
     ``kit`` marks one of a kit's requests, which holds its slot for up to
     :func:`_kit_holds`. A build that is not one, and finds such a request
-    ahead of it, waits that much longer than its own clock: for the leaf to
-    end, and then its turn comes before the kit's next request, which asks
-    after it. So a build sent during an import is slowed by one leaf and not
-    refused for it.
+    ahead of it, waits that much longer than its own clock: for the request
+    to end, and then its turn comes before the kit's next request, which asks
+    after it. So a build sent during an import is slowed by one of its
+    requests and not refused for it.
 
     A request to a route in :data:`SOLIDS_ROUTES` already larger than the
     worker reads, before its directory and clock are added, is refused without
@@ -2792,7 +2802,7 @@ def _exchanged(
                 ExecResult(
                     ok=False,
                     unavailable=True,
-                    error=f"the worker is of a release that cannot do this: {exc}",
+                    error=f"{_EARLIER_RELEASE}: {exc}",
                 ),
                 False,
             )

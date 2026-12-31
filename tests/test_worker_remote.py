@@ -1419,6 +1419,50 @@ def test_a_worker_without_the_measure_route_leaves_a_measurement_unavailable(soc
     assert asked == ["/measure"]
 
 
+def test_a_worker_without_a_kit_s_routes_is_told_apart_as_one_of_an_earlier_release(
+    sockets, tmp_path
+):
+    # Both routes came with building a kit leaf by leaf: a worker without them
+    # took nothing, and it is not one that was busy or away for a while.
+    path = sockets / "worker.sock"
+    cfg = Settings(worker_url=f"unix:{path}", data_dir=tmp_path / "data")
+    cfg.worker_staging_root.mkdir(parents=True)
+    missing = json.dumps({"detail": "Not Found"}).encode()
+    leaf = {"key": "a" * 64, "recipe": "result = 1", "params": {}}
+    into = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with _worker_answering(path, lambda handler: _answer(handler, 404, missing)) as asked:
+            built = worker.run_leaves([leaf], export_dir="", config=cfg, wall=5.0)
+            [measured] = worker.measure_each([b"a solid"], {}, into=[into], config=cfg, wall=5.0)
+            run = run_code("result = 1", config=cfg)
+    finally:
+        os.close(into)
+
+    assert asked == ["/leaves", "/measures", "/run"]
+    for result in (built, measured):
+        assert not result.ok and result.unavailable
+        assert worker.of_an_earlier_release(result)
+    assert not worker.of_an_earlier_release(run)
+    away = worker.ExecResult(ok=False, unavailable=True, error="worker unreachable: no")
+    assert not worker.of_an_earlier_release(away)
+
+
+def test_solids_past_the_cap_together_are_refused_before_any_is_sent(monkeypatch):
+    # Each within the cap, and their request within what the worker reads of
+    # one: only their sum says the measurement would hold more than it may.
+    sent = []
+    monkeypatch.setattr(worker, "_delegate", lambda *a, **k: sent.append(a))
+    cfg = _remote().model_copy(update={"worker_measure_max_bytes": 100})
+    assert worker.solids_request_cap(cfg) > 10 * 120
+
+    results = worker.measure_each([b"a" * 60, b"b" * 60], {}, into=[0, 0], config=cfg)
+
+    assert [(one.ok, one.error) for one in results] == [
+        (False, "the solids are 120 bytes, past the cap of 100")
+    ] * 2
+    assert sent == []
+
+
 def test_a_worker_under_a_path_of_its_own_without_the_route_leaves_it_unavailable():
     # Its address names a path the routes go under, so the route is not the
     # whole of the path a request is sent to.
