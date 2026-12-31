@@ -20,8 +20,11 @@ from backend.app import create_app
 from backend.routers import packages
 from cadless import reaper, worker
 from cadless.catalog import importer, leafwise
+from cadless.catalog.cli import main as cli_main
 from cadless.catalog.importer import imported_catalog_root
+from cadless.catalog.ledger import Ledger
 from cadless.catalog.pack import pack_closure
+from cadless.catalog.rebuild import RebuildRefused, RebuildUnavailable
 from cadless.config import settings
 from cadless.store import Store
 from tests.item_fixtures import assembly, leaf, member
@@ -547,3 +550,94 @@ def test_builds_sent_while_a_kit_s_leaves_are_in_flight_are_all_served_before_it
     # next request, the measuring of what they built: slowed by one request,
     # no more, and none refused.
     assert events[:7] == ["leaf", "leaf", "leaf", "build", "build", "build", "measured"]
+
+
+# ---- the command line ---------------------------------------------------------
+
+
+@pytest.fixture
+def at_the_command_line(tmp_path, monkeypatch):
+    """An engine with no worker and no kernel, whose kit rebuilds are stood in for, and a
+    call that imports a package file at its command line: ``(run, rebuilds)``, each
+    rebuild listed by the directory it was given. ``run.refuses`` set, the rebuild
+    is refused with it."""
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    monkeypatch.setattr(settings, "worker_url", "http://127.0.0.1:9")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(
+        importer, "kit_plan", lambda package, root: "a plan" if len(package.closure()) > 1 else None
+    )
+    rebuilds = []
+
+    async def rebuilt(plan, directory, *, store, solids, progress, closing, **_):
+        rebuilds.append(directory)
+        assert (plan, isinstance(store, Store)) == ("a plan", True)
+        if run.refuses is not None:
+            raise run.refuses
+        for name in ("solid_0.glb", "solid_0.step", "assembly.glb"):
+            (directory / name).write_bytes(b"stood in\n")
+        unturned = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        parts = [
+            {"index": n, "name": name, "solid": 0, "location": unturned}
+            for n, name in enumerate(("base", "top"))
+        ]
+        said = {"by": "leaf", "leaves": 3, "leaves_built": 2}
+        return leafwise.KitBuilt(directory, parts, 2.0, (1.0, 1.0, 1.0), None, said)
+
+    monkeypatch.setattr(leafwise, "rebuild_kit", rebuilt)
+
+    def run(payload: bytes) -> int:
+        path = tmp_path / "stand.cls"
+        path.write_bytes(payload)
+        store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+        return cli_main(["import", str(path)], store=store, ledger=Ledger(tmp_path / "ledger"))
+
+    run.refuses = None
+    return run, rebuilds
+
+
+def test_the_command_line_rebuilds_a_kit_leaf_by_leaf_as_the_api_does(at_the_command_line, capsys):
+    run, rebuilds = at_the_command_line
+
+    code = run(stand())
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "stand: rebuilt leaf by leaf, 2 of 3 leaves built" in out
+    # The kit's files are the step's, its script kept and not run; and the
+    # directory they were built in is gone.
+    item = next(imported_catalog_root().glob("*/stand"))
+    kept_files = sorted(p.name for p in (item / "artifacts").rglob("*") if p.is_file())
+    assert {"solid_0.glb", "solid_0.step", "assembly.glb"} <= set(kept_files)
+    (step,) = json.loads((item / "manifest.json").read_text())["steps"]
+    assert [placed["solid"] for placed in step["placements"]] == [0, 0]
+    assert len(rebuilds) == 1 and not rebuilds[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "said"),
+    [
+        (
+            RebuildRefused("leaf 2 of 3 ('tab') was not built: no"),
+            "refused: this package was not imported: leaf 2 of 3 ('tab') was not built: no",
+        ),
+        (
+            RebuildUnavailable("leaf 1 of 3 ('box') could not be built now", transient=True),
+            "refused: this package was not imported: leaf 1 of 3 ('box') could not be built now",
+        ),
+    ],
+    ids=["a leaf refused", "no worker answered"],
+)
+def test_the_command_line_refuses_a_kit_in_the_words_the_api_does_and_keeps_nothing(
+    at_the_command_line, capsys, refusal, said
+):
+    run, rebuilds = at_the_command_line
+    run.refuses = refusal
+
+    code = run(stand())
+
+    out = capsys.readouterr().out
+    assert code == 1 and said in out
+    assert not list(imported_catalog_root().glob("*/stand"))
+    assert len(rebuilds) == 1 and not rebuilds[0].exists()

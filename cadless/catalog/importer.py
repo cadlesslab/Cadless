@@ -2090,6 +2090,47 @@ def kit_directory() -> Path:
     return Path(tempfile.mkdtemp(dir=_staging_root(), prefix=KIT_PREFIX))
 
 
+async def rebuilt_kit(plan, *, store, progress=None, closing=None):
+    """Rebuild the kit ``plan`` leaf by leaf, into a directory of its own, and return
+    what was built (:func:`cadless.catalog.leafwise.rebuild_kit`).
+
+    What every import of a closure does with its plan (:func:`kit_plan`),
+    whichever way the package arrived, so each rebuilds the kit the same way,
+    with this engine's settings and solid store, and refuses in the same
+    words. ``store`` is the engine's store, which records the leaves;
+    ``progress`` and ``closing`` are the rebuild's. The caller hands the
+    result's ``rebuild`` to :func:`stage_package` or :func:`import_package` in
+    place of a run of the kit's script, and removes its ``directory`` once the
+    import has ended.
+
+    Where the rebuild stops, the directory is removed here and the refusal is
+    raised as an import's: :class:`CatalogImportNoBuilder` where the worker
+    gave nothing, :class:`CatalogImportTooLarge` or :class:`CatalogImportError`
+    where a leaf or the kit was refused.
+    """
+    import asyncio  # noqa: PLC0415 - only a kit's rebuild awaits anything here
+
+    from cadless.catalog import leafwise  # noqa: PLC0415 - it imports the closure's builder
+    from cadless.solid_store import SolidStore  # noqa: PLC0415 - as above
+
+    directory = await asyncio.to_thread(kit_directory)
+    try:
+        return await leafwise.rebuild_kit(
+            plan,
+            directory,
+            store=store,
+            solids=SolidStore.for_settings(settings),
+            settings=settings,
+            progress=progress,
+            closing=closing,
+        )
+    except BaseException as stopped:
+        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+        if isinstance(stopped, RebuildRefused | RebuildUnavailable):
+            raise rebuild_refusal(stopped) from stopped
+        raise
+
+
 def rebuild_refusal(exc: RebuildRefused | RebuildUnavailable) -> CatalogImportError:
     """The refusal of an import that ``exc``, a rebuild's, comes to."""
     said = f"this package was not imported: {exc}"
