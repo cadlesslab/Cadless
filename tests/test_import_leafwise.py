@@ -15,6 +15,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -39,6 +40,7 @@ from cadless.catalog.rebuild import (
     IMPORT_BUDGET_SECS,
     MOST_KIT_KEPT_BYTES,
     MOST_PARTS,
+    MOST_PLACED_PARTS,
     RebuildRefused,
     RebuildUnavailable,
 )
@@ -170,7 +172,7 @@ def built(tmp_path, monkeypatch):
     solids = SolidStore.for_settings(cfg)
     made = iter(range(100))
 
-    def both(items, root, progress=None, scale=1.0):
+    def both(items, root, progress=None, scale=1.0, **given):
         out = tmp_path / f"script-{next(made)}"
         out.mkdir()
         # As an import's one step runs it: built, measured and its motion written.
@@ -184,8 +186,9 @@ def built(tmp_path, monkeypatch):
         kit = tmp_path / f"kit-{next(made)}"
         kit.mkdir()
         plan = plan_of(items, root, solids, scale)
+        mine = cfg.model_copy(update=given)
         leaves = asyncio.run(
-            rebuild_kit(plan, kit, store=store, solids=solids, settings=cfg, progress=progress)
+            rebuild_kit(plan, kit, store=store, solids=solids, settings=mine, progress=progress)
         )
         return (script, out), (leaves, kit)
 
@@ -296,19 +299,105 @@ def test_a_kit_placing_a_schema_1_item_built_leaf_by_leaf_is_its_script_s_build(
 
 
 @measures
-def test_a_kit_past_what_one_process_puts_together_is_measured_part_by_part(built, monkeypatch):
-    # The same kit, held to be too many parts for one process: no whole STEP, and
-    # the whole's box from each part's, the turned ones each measured turned.
+def test_a_kit_past_what_one_process_measures_has_its_whole_step_written_of_its_stored_solids(
+    built, monkeypatch
+):
+    # The same kit, held to be too many parts for one process to measure: the
+    # whole's box from each part's, the turned ones each measured turned, and
+    # its STEP written of the stored solids, each once.
     monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
     items, root = nested_kit()
 
     script, (kit, kit_dir) = built(items, root)
 
     _held_to_the_script(script, (kit, kit_dir))
-    assert kit.said["assembly_step"] is False
-    assert "no STEP of the whole" in kit.said["note"]
-    assert not (kit_dir / "assembly.step").exists()
+    assert kit.said["assembly_step"] is True
+    (low, high), volume = _read_back(kit_dir / "assembly.step")
+    (its_low, its_high), its_volume = _read_back(script[1] / "assembly.step")
+    assert (*low, *high) == pytest.approx((*its_low, *its_high), abs=1e-6)
+    assert volume == pytest.approx(its_volume, rel=1e-9)
+    text = (kit_dir / "assembly.step").read_text()
+    assert text.count("MANIFOLD_SOLID_BREP(") == kit.said["leaves"] == 4
+    assert len(kit.parts) > 4
+    # Named as the script's whole names its products, groups and parts alike.
+    theirs = (script[1] / "assembly.step").read_text()
+    assert _products(text) == _products(theirs)
+    # Its motion is not measured, and the answer says so and why.
     assert not (kit_dir / "assembly.json").exists()
+    assert "no STEP of the whole" not in kit.said["note"]
+    assert f"It places {len(kit.parts)} parts, more than the 3" in kit.said["note"]
+    assert "so no measured motion is kept" in kit.said["note"]
+
+
+def _products(step: str) -> list[str]:
+    """The names of a STEP file's products, sorted."""
+    return sorted(re.findall(r"PRODUCT\('((?:[^']|'')*)'", step))
+
+
+@measures
+def test_a_kit_past_the_parts_the_operator_set_keeps_no_whole_step_and_says_so(built, monkeypatch):
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
+    items, root = helpers_kit()
+
+    _script, (kit, kit_dir) = built(items, root, import_kit_whole_max_parts=3)
+
+    assert kit.said["assembly_step"] is False
+    assert not (kit_dir / "assembly.step").exists()
+    assert (
+        f"It places {len(kit.parts)} parts, more than the 3 a whole STEP is written of "
+        "(CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS), so no STEP of the whole is kept"
+    ) in kit.said["note"]
+
+
+@measures
+def test_a_whole_step_past_the_cap_on_one_file_leaves_the_kit_imported_without_it(
+    built, monkeypatch
+):
+    # The worker's cap on one file, lowered only once the kit's own files are
+    # written: the whole's process is held to it, which costs the kit its whole
+    # STEP and nothing else.
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
+    real = leafwise.write_whole
+
+    def under_a_small_cap(kit, **given):
+        monkeypatch.setenv("CADLESS_WORKER_FILE_MAX_BYTES", "4096")
+        return real(kit, **given)
+
+    monkeypatch.setattr(leafwise, "write_whole", under_a_small_cap)
+    items, root = helpers_kit()
+
+    script, (kit, kit_dir) = built(items, root)
+
+    _held_to_the_script(script, (kit, kit_dir))
+    assert kit.said["assembly_step"] is False
+    assert not (kit_dir / "assembly.step").exists()
+    assert (
+        "Its whole STEP could not be written (the whole's STEP was not written: assembly.step "
+        "passed the cap of 4096 bytes on one file), so no STEP of the whole is kept; each "
+        "solid's STEP is."
+    ) in kit.said["note"]
+    assert [path.name for path in kit_dir.iterdir() if path.is_dir()] == []
+
+
+@measures
+def test_a_whole_step_that_would_take_the_kit_past_what_an_import_keeps_is_not_kept(
+    built, monkeypatch
+):
+    monkeypatch.setattr(leafwise, "WHOLE_MOST_PARTS", 3)
+    items, root = helpers_kit()
+    _script, (kit, kit_dir) = built(items, root)
+    assert kit.said["assembly_step"] is True
+    kept = sum(path.stat().st_size for path in kit_dir.iterdir())
+    whole = (kit_dir / "assembly.step").stat().st_size
+    # Room for everything but the last byte of the whole STEP.
+    monkeypatch.setattr(leafwise, "MOST_KIT_KEPT_BYTES", kept - 1)
+
+    _script, (again, again_dir) = built(items, root)
+
+    assert again.said["assembly_step"] is False
+    assert not (again_dir / "assembly.step").exists()
+    assert f"Its whole STEP of {whole} bytes" in again.said["note"]
+    assert f"the {kept - 1} bytes an import keeps of a kit" in again.said["note"]
 
 
 @measures
@@ -326,14 +415,15 @@ def test_a_kit_authored_in_metres_built_leaf_by_leaf_is_its_script_s_build(
 
     _held_to_the_script(script, (kit, kit_dir), scale=1000.0)
     assert kit.said["leaves"] == kit.said["leaves_built"] == 4
-    assert kit.said["assembly_step"] is (whole_most == WHOLE_MOST_PARTS)
-    if whole_most == WHOLE_MOST_PARTS:
-        # The whole's STEP is in millimetres too, as the script's is.
-        (low, high), volume = _read_back(kit_dir / "assembly.step")
-        (its_low, its_high), its_volume = _read_back(script[1] / "assembly.step")
-        assert (*low, *high) == pytest.approx((*its_low, *its_high), abs=1e-3)
-        assert volume == pytest.approx(its_volume, rel=1e-9)
-        assert high[0] - low[0] > 10000.0
+    # The whole's STEP is in millimetres too, as the script's is, whether one
+    # process measured the whole or it was written of the stored solids.
+    assert kit.said["assembly_step"] is True
+    (low, high), volume = _read_back(kit_dir / "assembly.step")
+    (its_low, its_high), its_volume = _read_back(script[1] / "assembly.step")
+    assert (*low, *high) == pytest.approx((*its_low, *its_high), abs=1e-3)
+    assert volume == pytest.approx(its_volume, rel=1e-9)
+    assert high[0] - low[0] > 10000.0
+    assert (kit_dir / "assembly.json").exists() is (whole_most == WHOLE_MOST_PARTS)
     # The first solid is the box, ten of the kit's units wide: its STEP, read
     # back, stands ten thousand millimetres wide where its leaf stands.
     (low, high), volume = _read_back(kit_dir / "solid_0.step")
@@ -636,6 +726,14 @@ def test_the_budgets_an_import_rebuilds_a_kit_under():
     # of each part. Higher, every import of a large kit starts a process it
     # cannot finish.
     assert WHOLE_MOST_PARTS == MOST_PARTS == 64
+    # policy lock. A whole STEP is written from stored solids for every part a
+    # kit may place, of no more solid bytes a request than four measurements
+    # carry: the larger measured kit's solids are within it. Lower, that kit
+    # keeps no whole STEP until an operator raises it; higher, one import's
+    # request holds more of the api's memory and the worker's while it is sent.
+    limits = Settings(_env_file=None)
+    assert limits.import_kit_whole_max_parts == MOST_PLACED_PARTS == 2000
+    assert limits.worker_whole_max_bytes == 4 * limits.worker_measure_max_bytes == 64 * 1024**2
     # policy lock. A kit's files are held to a ceiling of their own, eight
     # times what a package may bring: the larger measured kit keeps more than a
     # package's 128 MiB. Lower, that kit is refused once built; higher, one
@@ -807,6 +905,8 @@ class _Worker:
         #: what the worker says of it, and nothing is written of one with an error.
         self.fate: dict[str, list[dict]] = {}
         self.during = lambda: None
+        #: What a request for the whole's STEP is answered, where it is not written.
+        self.whole: worker.ExecResult | None = None
 
     def run_leaves(self, leaves, *, export_dir, config, wall, lasting, alone):
         """One request of leaves to build: each written as a worker writes it, unless
@@ -830,6 +930,18 @@ class _Worker:
             every.append(said)
         self.during()
         return worker.ExecResult(ok=all(said["error"] is None for said in every), solids=every)
+
+    def write_whole(self, kit, *, export_dir, scale, config, wall):
+        """The whole's STEP written as a worker writes it, unless ``whole`` is what it
+        answers instead."""
+        self.asked.append(
+            {"whole": [len(data) for data in kit["solids"]], "parts": len(kit["parts"])}
+            | {"wall": wall, "scale": scale, "built": False, "key": None, "kit": True}
+        )
+        if self.whole is not None:
+            return self.whole
+        (Path(export_dir) / ASSEMBLY_FILES["assembly_step"]).write_bytes(b"the whole\n")
+        return worker.ExecResult(ok=True)
 
     def run_items(self, build, *, export_dir, kinds, check, config, wall, kit):
         key = build["solids"][0]["key"]
@@ -877,6 +989,7 @@ def stood_in(tmp_path, monkeypatch):
 
     monkeypatch.setattr(leafwise, "run_items", stand_in.run_items)
     monkeypatch.setattr(leafwise, "run_leaves", stand_in.run_leaves)
+    monkeypatch.setattr(leafwise, "write_whole", stand_in.write_whole)
     monkeypatch.setattr(leafwise, "_stored_all", stored_all)
     # A leaf a request, as these read what is asked and answered of each.
     monkeypatch.setattr(leafwise, "ROUND_MOST", 1)
@@ -1382,22 +1495,114 @@ def test_a_leaf_the_store_let_go_of_before_the_whole_is_built_again_not_refused(
     ("parts", "cap", "why"),
     [
         (3, 16 * 1024 * 1024, None),
-        (WHOLE_MOST_PARTS + 1, 16 * 1024 * 1024, "It places 65 parts, more than the 64"),
+        (
+            WHOLE_MOST_PARTS + 1,
+            16 * 1024 * 1024,
+            "It places 65 parts, more than the 64 one process measures the motion between",
+        ),
         (3, 16, "Its solids hold more than the 16 bytes one measurement carries"),
     ],
     ids=["small", "too many parts", "too many bytes"],
 )
-def test_the_note_says_why_no_whole_step_is_kept(stood_in, parts, cap, why):
+def test_the_note_says_why_no_motion_is_measured_and_the_whole_step_is_still_kept(
+    stood_in, parts, cap, why
+):
     stood_in.worker.brep = b"s" * 8
 
     kit = stood_in(_plan(parts), worker_measure_max_bytes=cap)
 
-    assert kit.said["assembly_step"] is (why is None)
+    wholes = [asked for asked in stood_in.worker.asked if "whole" in asked]
+    assert kit.said["assembly_step"] is True
+    assert "no STEP of the whole" not in kit.said["note"]
     if why is None:
-        assert "no STEP of the whole" not in kit.said["note"]
+        assert "no measured motion" not in kit.said["note"]
+        assert wholes == []
     else:
-        assert f"{why}" in kit.said["note"]
-        assert "so no STEP of the whole and no measured motion is kept" in kit.said["note"]
+        assert f"{why}, so no measured motion is kept" in kit.said["note"]
+        assert "its whole STEP is written from its stored solids" in kit.said["note"]
+        # One request, of each distinct solid once, on the clock a leaf has.
+        assert [(asked["whole"], asked["parts"]) for asked in wholes] == [([8] * parts, parts)]
+        assert wholes[0]["wall"] == 300.0 and wholes[0]["scale"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("limits", "why"),
+    [
+        (
+            {"import_kit_whole_max_parts": 64},
+            "It places 65 parts, more than the 64 a whole STEP is written of "
+            "(CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS)",
+        ),
+        (
+            {"worker_whole_max_bytes": 519},
+            "Its solids hold more than the 519 bytes a whole STEP is written from "
+            "(CADLESS_WORKER_WHOLE_MAX_BYTES, set on the API and the worker alike)",
+        ),
+    ],
+    ids=["parts", "bytes"],
+)
+def test_a_kit_past_what_the_operator_set_for_a_whole_keeps_none_and_asks_no_worker(
+    stood_in, limits, why
+):
+    stood_in.worker.brep = b"s" * 8
+
+    kit = stood_in(_plan(WHOLE_MOST_PARTS + 1), **limits)
+
+    assert kit.said["assembly_step"] is False
+    assert f"{why}, so no STEP of the whole is kept; each solid's STEP is." in kit.said["note"]
+    assert not any("whole" in asked for asked in stood_in.worker.asked)
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (
+            worker.ExecResult(
+                ok=False, error="ended on SIGSEGV: a crash, or past its memory limit"
+            ),
+            "Its whole STEP could not be written (ended on SIGSEGV: a crash, or past its "
+            "memory limit)",
+        ),
+        (
+            worker.ExecResult(ok=False, timed_out=True, error="execution exceeded 300s"),
+            "Its whole STEP was not written within 300 s",
+        ),
+        (worker.ExecResult(ok=True), "Its whole STEP could not be written (the worker left none)"),
+    ],
+    ids=["failed", "late", "nothing written"],
+)
+def test_a_whole_step_the_worker_did_not_write_leaves_the_kit_imported_without_it(
+    stood_in, answer, why
+):
+    stood_in.worker.whole = answer
+
+    kit = stood_in(_plan(WHOLE_MOST_PARTS + 1))
+
+    assert kit.said["assembly_step"] is False
+    assert f"{why}, so no STEP of the whole is kept; each solid's STEP is." in kit.said["note"]
+    assert len(kit.parts) == WHOLE_MOST_PARTS + 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "transient"),
+    [
+        (worker.ExecResult(ok=False, unavailable=True, busy=True, error="busy"), True),
+        (worker.ExecResult(ok=False, unavailable=True, error="worker unreachable"), False),
+    ],
+    ids=["busy", "away"],
+)
+def test_a_whole_step_no_worker_took_stops_the_import_as_any_request_of_it_does(
+    stood_in, answer, transient
+):
+    # Its leaves are kept, so sending the package again goes on from the whole:
+    # answered as imported, the kit would be without the file for good.
+    stood_in.worker.whole = answer
+
+    with pytest.raises(RebuildUnavailable) as stopped:
+        stood_in(_plan(WHOLE_MOST_PARTS + 1))
+
+    assert stopped.value.transient is transient
+    assert "the kit's whole STEP could not be written" in str(stopped.value)
 
 
 def test_a_whole_that_did_not_finish_is_said_so_not_said_to_be_too_many_parts(
@@ -1415,8 +1620,11 @@ def test_a_whole_that_did_not_finish_is_said_so_not_said_to_be_too_many_parts(
 
     kit = stood_in(plan)
 
-    assert kit.said["assembly_step"] is False
-    assert "The process putting its whole together did not finish, so no STEP" in kit.said["note"]
+    # Not measured; its STEP is then written of the stored solids all the same.
+    assert kit.said["assembly_step"] is True
+    assert (
+        "The process putting its whole together did not finish, so no measured motion is kept"
+    ) in kit.said["note"]
     assert "more than" not in kit.said["note"]
 
 

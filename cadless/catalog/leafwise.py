@@ -35,10 +35,25 @@ Three things differ, and none changes what a reader draws or measures:
 - A solid's STEP holds the solid as the one part of a product, as a stored
   solid's file is written, where a script run writes the bare solid.
 - The whole GLB is put together here from the solids' own meshes
-  (:func:`cadless.scene_mesh.write_instanced`), with no kernel. The whole STEP,
-  and the motion measured between the parts, need every solid in one process:
-  they are made only for a kit of at most :data:`WHOLE_MOST_PARTS` parts whose
-  solids one measurement may carry, and a larger kit keeps neither.
+  (:func:`cadless.scene_mesh.write_instanced`), with no kernel. The motion
+  measured between the parts needs every part in one process, which measures
+  them and writes the whole STEP on its way: that is done only for a kit of at
+  most :data:`WHOLE_MOST_PARTS` parts whose solids one measurement may carry.
+  A larger kit keeps no measured motion, and its whole STEP is written from
+  its stored solids by a process that measures nothing, each solid in the file
+  once however many parts place it, within what the operator set for one.
+
+Rejected: measuring the motion of a larger kit. The measurement is made by the
+process a build's is made by, so that a verdict made again is made as the
+build's was, and that process holds a copy of every part where it stands and
+writes a file of each: its cost goes by the parts, where everything else kept
+of a kit goes by its distinct solids. Past the parts the measurement's table of
+pairs is held to it measures no pair and looks for no order, and the travel a
+motion plays is read from no more part files than :data:`WHOLE_MOST_PARTS`.
+Short of that table's bound, whether an order is found inside the
+measurement's own budget is not known before the worker has been held for it,
+on every import of the kit. So a kit past :data:`WHOLE_MOST_PARTS` keeps the
+motion it was authored with, or none, and its import says why.
 
 A kit that places one part is not rebuilt here: it is one leaf, which one
 process builds, so its script is run and it is kept as a run keeps one part.
@@ -107,6 +122,7 @@ from cadless.worker import (
     of_an_earlier_release,
     run_items,
     run_leaves,
+    write_whole,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,13 +137,14 @@ logger = logging.getLogger(__name__)
 #: where a time recorded leaves nothing to take back.
 _FRESH_PER_GRACE = 4
 
-#: The most parts of a kit whose whole is also put together in one process, for
-#: the whole STEP and the motion measured between its parts. That process holds
-#: every solid at once and writes a file of each part on its way, so it is
-#: bounded by the parts as a step kept in part files is
+#: The most parts of a kit whose whole is also put together and measured in one
+#: process, for the motion measured between its parts and, on its way, the
+#: whole STEP. That process holds every part at once and writes a file of each
+#: part, so it is bounded by the parts as a step kept in part files is
 #: (:data:`cadless.catalog.rebuild.MOST_PARTS`), and by the bytes one
 #: measurement may carry. A policy, held by a test: raising it has an import
-#: try a process a large kit cannot finish, on every import of it.
+#: try a process a large kit cannot finish, on every import of it. A kit past
+#: it has its whole STEP written with nothing measured (:meth:`_Rebuild.whole_step`).
 WHOLE_MOST_PARTS = 64
 
 #: The most leaves one request to the worker carries. The worker builds them
@@ -417,6 +434,7 @@ async def _rebuilt(
         for at, (part, location) in enumerate(zip(plan.parts, placed, strict=True))
     ]
     whole = await rebuild.whole(parts)
+    no_step = None
     if not isinstance(whole, str):
         volume, bbox = whole
     else:
@@ -441,6 +459,10 @@ async def _rebuilt(
         raise RebuildRefused(
             "the kit's whole could not be put together from its solids' meshes"
         ) from None
+    if isinstance(whole, str):
+        # After the whole's mesh, which the kit cannot do without: the STEP is
+        # then kept only where the kit's files have room for it.
+        no_step = await rebuild.whole_step()
     return KitBuilt(
         directory=directory,
         parts=parts,
@@ -453,9 +475,9 @@ async def _rebuilt(
             "leaves": len(plan.leaves),
             "leaves_built": progress.built,
             "parts": len(parts),
-            "assembly_step": not isinstance(whole, str),
+            "assembly_step": no_step is None,
             "seconds": round(clock() - (deadline - settings.import_kit_budget_secs), 1),
-            "note": _NOTE if not isinstance(whole, str) else f"{_NOTE} {whole}, {_NO_WHOLE}",
+            "note": _note(whole, no_step),
         },
     )
 
@@ -464,7 +486,20 @@ _NOTE = (
     "This kit was rebuilt leaf by leaf: each distinct solid in a process of its own, "
     "stored under its key. Its script is kept and keyed as the item's step, and was not run."
 )
-_NO_WHOLE = "so no STEP of the whole and no measured motion is kept; each solid's STEP is."
+_NO_MOTION = "so no measured motion is kept"
+_WHOLE_WRITTEN = "its whole STEP is written from its stored solids."
+_NO_WHOLE = "so no STEP of the whole is kept; each solid's STEP is."
+
+
+def _note(whole: object, unwritten: str | None) -> str:
+    """What the import's answer says of the rebuild: ``whole`` is, where it is text, why
+    the kit's whole was not measured in one process, and ``unwritten`` why its
+    STEP was then not written of its stored solids, ``None`` where it was."""
+    if not isinstance(whole, str):
+        return _NOTE
+    if unwritten is None:
+        return f"{_NOTE} {whole}, {_NO_MOTION}; {_WHOLE_WRITTEN}"
+    return f"{_NOTE} {whole}, {_NO_MOTION}. {unwritten}, {_NO_WHOLE}"
 
 
 def _script_toolchain(plan: KitPlan, settings: Settings) -> str | None:
@@ -922,16 +957,17 @@ class _Rebuild:
         )
 
     async def whole(self, parts: list[dict]) -> tuple[float, tuple[float, float, float]] | str:
-        """Put the whole kit together in one process, where it is small enough to:
-        its STEP, and the motion measured between its parts, written beside its
-        solids. The whole's volume and box, in the kit's units; or, where the
-        kit is past what one process is asked or that process did not finish,
-        a clause saying which, the kit then being kept without either file."""
+        """Put the whole kit together and measure it in one process, where it is small
+        enough to: its STEP, and the motion measured between its parts, written
+        beside its solids. The whole's volume and box, in the kit's units; or,
+        where the kit is past what one process is asked or that process did
+        not finish, a clause saying which, the kit then being kept without its
+        measured motion, and with the STEP :meth:`whole_step` writes."""
         plan = self.plan
         if len(plan.parts) > WHOLE_MOST_PARTS:
             return (
-                f"It places {len(plan.parts)} parts, more than the {WHOLE_MOST_PARTS} put "
-                "together in one process"
+                f"It places {len(plan.parts)} parts, more than the {WHOLE_MOST_PARTS} one "
+                "process measures the motion between"
             )
         cap = self.settings.worker_measure_max_bytes
         sent: list[bytes] = []
@@ -965,6 +1001,82 @@ class _Rebuild:
             if len(parts) > 1:
                 await asyncio.to_thread(_write_motion, result, parts, self.directory)
             return result.volume, tuple(result.bbox)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
+
+    async def whole_step(self) -> str | None:
+        """Write the whole's STEP from the kit's stored solids, with nothing measured, for
+        a kit whose whole no one process measured: ``None`` once it is kept
+        beside the kit's files, or a clause saying why it is not.
+
+        One request to the worker, of each distinct solid once and every part's
+        placement: the process there runs no code, holds a solid once however
+        many parts place it, and is held to a measurement's memory and to the
+        cap on one file, on the clock a leaf has or what is left of the kit's
+        budget. So it is asked only of a kit within the parts and the solid
+        bytes the operator set for a whole, and a kit past either is not sent.
+        Called once the kit's other files are written: a STEP that would take
+        them past what an import keeps of a kit is dropped, and the kit kept
+        without it.
+
+        The kit is imported without the file wherever the worker took the
+        request and did not write it. Raises
+        :class:`~cadless.catalog.rebuild.RebuildUnavailable` where no worker
+        took it, as for any request of the kit's: sent again, the import goes
+        on from its stored leaves.
+        """
+        plan, settings = self.plan, self.settings
+        most = settings.import_kit_whole_max_parts
+        if len(plan.parts) > most:
+            return (
+                f"It places {len(plan.parts)} parts, more than the {most} a whole STEP is "
+                "written of (CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS)"
+            )
+        cap = settings.worker_whole_max_bytes
+        sent: list[bytes] = []
+        for number in range(len(plan.leaves)):
+            sent.append(await self._kept(number))
+            if sum(map(len, sent)) > cap:
+                return (
+                    f"Its solids hold more than the {cap} bytes a whole STEP is written from "
+                    "(CADLESS_WORKER_WHOLE_MAX_BYTES, set on the API and the worker alike)"
+                )
+        what = "the kit's whole STEP"
+        wall = self._wall("its whole STEP was written")
+        out = self.directory / "whole"
+        await asyncio.to_thread(out.mkdir)
+        try:
+            kit = {"name": "", "solids": sent, "parts": list(plan.parts)}
+            del sent
+            result = await asyncio.to_thread(
+                write_whole,
+                kit,
+                export_dir=str(out),
+                scale=plan.scale,
+                config=settings,
+                wall=wall,
+            )
+            del kit
+            if result.unavailable:
+                logger.warning("%s could not be sent to the worker: %s", what, result.error)
+                raise _no_result(what, "written", result)
+            if result.timed_out:
+                return f"Its whole STEP was not written within {wall:g} s"
+            written = out / ASSEMBLY_FILES["assembly_step"]
+            if not result.ok:
+                logger.info("a kit's whole STEP was not written: %r", result.error)
+                return f"Its whole STEP could not be written ({_said(result.error)})"
+            if not written.is_file() or written.is_symlink():
+                return "Its whole STEP could not be written (the worker left none)"
+            size = written.stat().st_size
+            kept = await asyncio.to_thread(_files_bytes, self.directory)
+            if kept + size > MOST_KIT_KEPT_BYTES:
+                return (
+                    f"Its whole STEP of {size} bytes would take the kit's files past the "
+                    f"{MOST_KIT_KEPT_BYTES} bytes an import keeps of a kit"
+                )
+            written.rename(self.directory / written.name)
+            return None
         finally:
             await asyncio.to_thread(shutil.rmtree, out, ignore_errors=True)
 
@@ -1112,6 +1224,15 @@ def _said(error: str | None, otherwise: str = "the worker did not say why") -> s
     character a terminal or a log would act on is written as its escape,
     first, so the length told is the length kept."""
     return told(shown(error)) if error else otherwise
+
+
+def _files_bytes(directory: Path) -> int:
+    """The bytes of the files directly in ``directory``, links not followed."""
+    return sum(
+        entry.stat(follow_symlinks=False).st_size
+        for entry in os.scandir(directory)
+        if entry.is_file(follow_symlinks=False)
+    )
 
 
 def _size_of(path: Path) -> int | None:
