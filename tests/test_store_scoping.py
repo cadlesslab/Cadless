@@ -677,3 +677,16 @@ def test_a_clone_of_the_catalogue_does_not_copy_the_owner(two_owners):
     mine = run(go())
     assert mine is not None
     assert mine.owner != SYSTEM_KEY
+
+
+def test_a_principal_s_own_catalogue_row_answers_before_the_build_s(tmp_path):
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    asyncio.run(store.init())
+    shared = asyncio.run(store.create_project("kit", catalog_item_id="kit", owner=SYSTEM_KEY))
+    own = asyncio.run(store.create_project("kit", catalog_item_id="kit", owner="platform:alice"))
+    assert asyncio.run(store.project_id_for_catalog_item("kit", owner="platform:alice")) == own.id
+    assert asyncio.run(store.project_id_for_catalog_item("kit", owner="platform:bob")) == shared.id
+    assert (
+        asyncio.run(store.project_id_for_catalog_item("kit", owner="platform:bob", own=True))
+        is None
+    )

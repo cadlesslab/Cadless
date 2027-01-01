@@ -947,7 +947,7 @@ class Store:
             )
 
     async def project_id_for_catalog_item(
-        self, item_id: str, *, owner: Owner = UNSCOPED
+        self, item_id: str, *, owner: Owner = UNSCOPED, own: bool = False
     ) -> int | None:
         """The project this catalog item was loaded as, or ``None`` if it is not.
 
@@ -958,25 +958,34 @@ class Store:
 
         Scoped, and it has to be: unscoped, the second person to import an item
         would be told it was already held and handed the first person's project.
+
+        A principal can hold an item of an id the build holds too; its own copy
+        is the answer, as it is the one its received catalogue loads. ``own``
+        asks for that copy alone, which is what loading one holder's catalogue
+        asks: the build's copy is not that holder's to replace or clear.
         """
-        pred, params = _owner_sql(owner)
+        pred, params = _owner_sql(owner, write=own)
+        mine_first, first = ("", ()) if owner is UNSCOPED else ("owner != ?, ", (owner,))
         async with self._connect() as db:
             row = await (
                 await db.execute(
                     f"SELECT id FROM projects WHERE catalog_item_id=? AND {pred} "
-                    "ORDER BY id LIMIT 1",
-                    (item_id, *params),
+                    f"ORDER BY {mine_first}id LIMIT 1",
+                    (item_id, *params, *first),
                 )
             ).fetchone()
         return row["id"] if row else None
 
-    async def catalog_item_ids(self, *, owner: Owner = UNSCOPED) -> dict[int, str]:
-        """``project_id -> catalog item id`` for every catalog project.
+    async def catalog_item_ids(
+        self, *, owner: Owner = UNSCOPED, own: bool = False
+    ) -> dict[int, str]:
+        """``project_id -> catalog item id`` for every catalog project ``owner``
+        reads, or with ``own`` for every one it owns.
 
         One query for a whole response: the project list needs to mark each row
         and would otherwise ask per project.
         """
-        pred, params = _owner_sql(owner)
+        pred, params = _owner_sql(owner, write=own)
         async with self._connect() as db:
             rows = await (
                 await db.execute(
@@ -1067,15 +1076,19 @@ class Store:
             await db.commit()
         return EarlierLoads(found, [row["id"] for row in named if row["id"] not in found])
 
-    async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
+    async def set_catalog_item_id(
+        self, project_id: int, item_id: str | None, *, owner: str = SYSTEM_KEY
+    ) -> None:
         """Point an existing project row at a catalog item (or clear it).
 
-        Only the legacy ledger back-fill needs this; loading sets the column at
-        insert. Marking a row as a catalogue item also files it under the build,
-        because that is what a catalogue item is — shared, read-only, nobody's in
-        particular. Leaving the owner alone would let a legacy database end up
-        holding catalogue items belonging to one person, which the loader would
-        not recognise as loaded and would import a second time beside them.
+        The legacy ledger back-fill needs this, and so does a load setting a
+        loaded copy aside for its replacement; loading sets the column at
+        insert. Marking a row as a catalogue item also files it under ``owner``,
+        the holder whose catalogue the item is in: the build for the shared
+        catalogue, which is all a legacy database holds. Leaving the owner alone
+        would let a legacy database end up holding catalogue items belonging to
+        one person, which the loader would not recognise as loaded and would
+        import a second time beside them.
 
         Unscoped, and deliberately absent from the request-facing view: it is a
         migration helper, and a route that could call it could hand its own
@@ -1089,7 +1102,7 @@ class Store:
             else:
                 await db.execute(
                     "UPDATE projects SET catalog_item_id=?, owner=? WHERE id=?",
-                    (item_id, SYSTEM_KEY, project_id),
+                    (item_id, owner, project_id),
                 )
             await db.commit()
 

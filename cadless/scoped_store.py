@@ -128,11 +128,11 @@ class ScopedStore:
     async def branch_project(self, version_id: int, *, name: str | None = None) -> Project | None:
         return await self._store.branch_project(version_id, name=name, owner=self._owner)
 
-    async def project_id_for_catalog_item(self, item_id: str) -> int | None:
-        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner)
+    async def project_id_for_catalog_item(self, item_id: str, *, own: bool = False) -> int | None:
+        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner, own=own)
 
-    async def catalog_item_ids(self) -> dict[int, str]:
-        return await self._store.catalog_item_ids(owner=self._owner)
+    async def catalog_item_ids(self, *, own: bool = False) -> dict[int, str]:
+        return await self._store.catalog_item_ids(owner=self._owner, own=own)
 
     # ---- the format-2 store's holds ---------------------------------------
     async def hold_imported(self, sizes: Mapping[str, int]) -> list[str]:
@@ -477,7 +477,15 @@ class BuildStore(ScopedStore):
         )
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
-        return await self._store.set_catalog_item_id(project_id, item_id)
+        return await self._store.set_catalog_item_id(project_id, item_id, owner=self._owner)
+
+    # A holder's catalogue is loaded, cleared and set aside by its own rows
+    # alone: the build's copy of an id is not a principal's to replace.
+    async def project_id_for_catalog_item(self, item_id: str, *, own: bool = True) -> int | None:
+        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner, own=own)
+
+    async def catalog_item_ids(self, *, own: bool = True) -> dict[int, str]:
+        return await self._store.catalog_item_ids(owner=self._owner, own=own)
 
     async def take_earlier_load(
         self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
@@ -528,3 +536,20 @@ def system_view(store: AnyStore) -> BuildStore:
     """
     raw = store._store if isinstance(store, ScopedStore) else store
     return BuildStore(raw, SYSTEM)
+
+
+def catalogue_view(store: AnyStore, holder: str) -> BuildStore:
+    """The store as the holder of a received catalogue, for the rows its items
+    are loaded as.
+
+    The shared catalogue's holder is the build (:func:`system_view`). A
+    principal's is that principal: what it received is its own, read by it
+    alone and read-only to it like every catalogue item, because the routes
+    that change a project refuse a catalogue item whoever owns it. A widening
+    all the same — it can make catalogue rows, which no route can — and
+    refused to a route for the reason :func:`system_view` is.
+    """
+    if holder == SYSTEM_KEY:
+        return system_view(store)
+    raw = store._store if isinstance(store, ScopedStore) else store
+    return BuildStore(raw, Principal(holder, ""))
