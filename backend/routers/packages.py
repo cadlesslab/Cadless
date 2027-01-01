@@ -36,6 +36,7 @@ from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog import importer, leafwise
 from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
     MOST_HELD_ITEMS_PER_SOURCE,
@@ -472,7 +473,7 @@ async def _check_unread(store: ScopedStore, package: ClsPackage) -> None:
     """
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
-        await _answered(check_unread, package, already_loaded=already_loaded)
+        await _answered(check_unread, package, already_loaded=already_loaded, holder=SHARED)
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -482,7 +483,9 @@ async def _check_now(store: ScopedStore, package: ClsPackage, verify: Verifier) 
     by ``verify``. The caller holds the import gate."""
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
-        await _answered(check_package, package, already_loaded=already_loaded, verify=verify)
+        await _answered(
+            check_package, package, already_loaded=already_loaded, verify=verify, holder=SHARED
+        )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1013,6 +1016,7 @@ async def _write_in(
             recorded=recorded,
             already_loaded=None if overwrite else already_loaded,
             installed_by=store.principal.key,
+            holder=SHARED,
             motion=motion,
             verify=verify,
             rebuild=rebuild,
@@ -1201,7 +1205,7 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
     # Through `_answered`: finding what the package would displace checks its
     # manifest, and on the replace path that check comes before staging, so a
     # refusal there is answered like any other.
-    in_the_way = await _answered(occupants_of, package, already_loaded)
+    in_the_way = await _answered(occupants_of, package, already_loaded, holder=SHARED)
 
     bundled = [seen for seen in in_the_way if seen.is_bundled()]
     if bundled:

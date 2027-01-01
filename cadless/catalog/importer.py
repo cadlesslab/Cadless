@@ -42,7 +42,13 @@ from cadless.catalog.flatten import MOST_OPENING_SECONDS, Flattened, FlattenRefu
 from cadless.catalog.holders import (
     IMPORTED_DIRNAME as IMPORTED_DIRNAME,  # where the shared received root has always been
 )
-from cadless.catalog.holders import SHARED, is_received, received_root, received_roots_seen_by
+from cadless.catalog.holders import (
+    SHARED,
+    claim_root,
+    is_received,
+    received_root,
+    received_roots_seen_by,
+)
 from cadless.catalog.item import ItemV2, SolidBody, item_from_document
 from cadless.catalog.manifest import (
     MIN_DRAWN_PARTS,
@@ -457,6 +463,16 @@ def imported_item_dir(item_id: str, *, holder: str) -> Path | None:
     return None
 
 
+def _received_dir_seen_by(item_id: str, holder: str) -> Path | None:
+    """Where the received item of this id that ``holder`` sees lives, its own
+    copy first, or ``None``."""
+    for root in received_roots_seen_by(holder):
+        for existing, item_dir in _received_items_under(root):
+            if existing == item_id:
+                return item_dir
+    return None
+
+
 @dataclass(frozen=True)
 class RootScan:
     """What one walk of a catalog root found, and how much of it the walk saw.
@@ -798,6 +814,7 @@ def import_package(
     installed_by: str | None = None,
     motion: bytes | None = None,
     verify: Verifier | None = None,
+    holder: str = SHARED,
 ) -> ImportResult:
     """Write a package into the catalog, or refuse to: :func:`stage_package`,
     then :func:`place_staged`.
@@ -854,6 +871,7 @@ def import_package(
         rebuild=rebuild,
         config=config,
         installed_by=installed_by,
+        holder=holder,
         motion=motion,
         verify=verify,
     )
@@ -878,6 +896,7 @@ class StagedImport:
     item_dir: Path
     package: ClsPackage
     manifest: CatalogManifest
+    holder: str
 
 
 def stage_package(
@@ -891,6 +910,7 @@ def stage_package(
     installed_by: str | None = None,
     motion: bytes | None = None,
     verify: Verifier | None = None,
+    holder: str,
 ) -> StagedImport:
     """Check a package and rebuild it, or take it on a trusted signature, into a
     staging directory, or refuse it and leave nothing behind.
@@ -898,10 +918,11 @@ def stage_package(
     The arguments are :func:`import_package`'s. ``already_loaded``, given, also
     refuses a package whose id is taken, before anything is built; a caller that
     may replace what is there leaves it out and learns of the conflict from
-    :func:`place_staged`.
+    :func:`place_staged`. ``holder`` is whose received catalogue it is placed in,
+    and what it is refused by is what that holder sees.
     """
     manifest, item_dir, signed = _checked(
-        package, recorded, already_loaded, rebuild, config, verify or verify_steps
+        package, recorded, already_loaded, rebuild, config, verify or verify_steps, holder
     )
     staging = Path(tempfile.mkdtemp(dir=_staging_root(), prefix=STAGED_PREFIX))
     try:
@@ -920,7 +941,9 @@ def stage_package(
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return StagedImport(staging=staging, item_dir=item_dir, package=package, manifest=manifest)
+    return StagedImport(
+        staging=staging, item_dir=item_dir, package=package, manifest=manifest, holder=holder
+    )
 
 
 def check_package(
@@ -931,6 +954,7 @@ def check_package(
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
     verify: Verifier | None = None,
+    holder: str,
 ) -> None:
     """Make every refusal :func:`stage_package` makes before it builds anything,
     and write nothing. The arguments are :func:`stage_package`'s.
@@ -941,7 +965,7 @@ def check_package(
     job its sender is waiting on. Staging checks it all again, since what is
     loaded can change in between; a pass here is not a claim on the id.
     """
-    _checked(package, recorded, already_loaded, rebuild, config, verify or verify_steps)
+    _checked(package, recorded, already_loaded, rebuild, config, verify or verify_steps, holder)
 
 
 def check_unread(
@@ -951,6 +975,7 @@ def check_unread(
     already_loaded: Collection[str] | None = None,
     rebuild: Rebuilder | None = None,
     config: Settings | None = None,
+    holder: str,
 ) -> None:
     """Make every refusal :func:`check_package` makes without reading a line of the
     package's code, and write nothing.
@@ -969,7 +994,7 @@ def check_unread(
         if already_loaded is not None and root_id in already_loaded:
             raise CatalogImportConflict(_loaded_already(root_id), occupant=root_id)
         return
-    _checked(package, recorded, already_loaded, rebuild, config, None)
+    _checked(package, recorded, already_loaded, rebuild, config, None, holder)
 
 
 def _claimed_root_id(package: ClsPackage) -> str | None:
@@ -1001,6 +1026,7 @@ def _checked(
     rebuild: Rebuilder | None,
     config: Settings | None,
     verify: Verifier | None,
+    holder: str,
 ) -> tuple[CatalogManifest, Path, Accepted | None]:
     """The refusals made before staging, in their order, and what staging needs
     from them: the manifest, where the item will go and the signature it
@@ -1022,7 +1048,7 @@ def _checked(
     # code, and a package past the step or code caps, or carrying step code no
     # step names, is refused before the gate parses code that would never be
     # built.
-    manifest, item_dir = _placement(package)
+    manifest, item_dir = _placement(package, holder=holder)
 
     # Before anything is written. The gate is the reason this import exists: the
     # publisher's gate may have seen the package once, and a package that
@@ -1034,10 +1060,11 @@ def _checked(
     _serialised(manifest)
     item_id = manifest.id
 
+    _claim(holder)
     _ensure_writable(item_dir.parent)
     if already_loaded is not None:
         # Before anything is built: a package refused for its name costs nothing.
-        _reject_taken(item_id, item_dir, already_loaded)
+        _reject_taken(item_id, item_dir, already_loaded, holder=holder)
 
     # Before staging, like every other refusal of what the package carries.
     signed = _signature(package, manifest, config or settings)
@@ -1061,7 +1088,7 @@ def place_staged(staged: StagedImport, *, already_loaded: Collection[str] = ()) 
     can place it again. :func:`discard_staged` removes it once the caller is
     done, which after a placement finds nothing to remove.
     """
-    _reject_taken(staged.manifest.id, staged.item_dir, already_loaded)
+    _reject_taken(staged.manifest.id, staged.item_dir, already_loaded, holder=staged.holder)
     try:
         staged.staging.rename(staged.item_dir)
     except OSError as exc:
@@ -1758,8 +1785,18 @@ def _ensure_writable(target: Path) -> None:
         raise CatalogImportUnavailable("the imported catalog directory is not writable") from exc
 
 
-def _placement(package: ClsPackage) -> tuple[CatalogManifest, Path]:
-    """The manifest as checked, and the directory the item would occupy.
+def _claim(holder: str) -> None:
+    """Make ``holder``'s received root theirs before anything is written in it."""
+    try:
+        claim_root(holder)
+    except (OSError, ValueError) as exc:
+        logger.exception("could not claim the received catalog of a principal")
+        raise CatalogImportUnavailable("the imported catalog directory is not writable") from exc
+
+
+def _placement(package: ClsPackage, *, holder: str) -> tuple[CatalogManifest, Path]:
+    """The manifest as checked, and the directory the item would occupy in
+    ``holder``'s received catalogue.
 
     Split out because deciding whether to replace what is already there has to
     ask the same question the import asks, and asking it a second way is how the
@@ -1767,7 +1804,7 @@ def _placement(package: ClsPackage) -> tuple[CatalogManifest, Path]:
     """
     manifest = _checked_manifest(package)
     try:
-        target = imported_domain_dir(manifest.domain, holder=SHARED)
+        target = imported_domain_dir(manifest.domain, holder=holder)
     except ValueError as exc:
         raise CatalogImportError(
             f"this package declares an unknown domain: {manifest.domain!r}"
@@ -1781,7 +1818,9 @@ def _placement(package: ClsPackage) -> tuple[CatalogManifest, Path]:
     return manifest, target / dir_name
 
 
-def occupants_of(package: ClsPackage, already_loaded: Collection[str] = ()) -> list[Occupation]:
+def occupants_of(
+    package: ClsPackage, already_loaded: Collection[str] = (), *, holder: str
+) -> list[Occupation]:
     """Everything standing where this package would go, without moving any of it.
 
     The import refuses at the first one it meets, which is the right answer when
@@ -1790,9 +1829,9 @@ def occupants_of(package: ClsPackage, already_loaded: Collection[str] = ()) -> l
     next one, having already taken something away. This reports all of them, so
     that decision can be made before anything is removed.
     """
-    manifest, item_dir = _placement(package)
+    manifest, item_dir = _placement(package, holder=holder)
     seen: dict[tuple[str, Path | None], Occupation] = {}
-    for occupation in _occupations(manifest.id, item_dir, already_loaded):
+    for occupation in _occupations(manifest.id, item_dir, already_loaded, holder=holder):
         # Keyed on where as well as who. One id can be answered to twice — a
         # received item and a bundled sample both called `l-bracket` — and
         # folding those together by name would hide the one that cannot be
@@ -1802,7 +1841,7 @@ def occupants_of(package: ClsPackage, already_loaded: Collection[str] = ()) -> l
 
 
 def _occupations(
-    item_id: str, item_dir: Path, already_loaded: Collection[str]
+    item_id: str, item_dir: Path, already_loaded: Collection[str], *, holder: str
 ) -> Iterator[Occupation]:
     """Each way something already here answers to a package's name.
 
@@ -1827,7 +1866,7 @@ def _occupations(
             # the store records, so it is looked up: a bundled sample and a
             # received item can both answer to one, and only one of them is
             # ours to take away.
-            where=imported_item_dir(item_id, holder=SHARED),
+            where=_received_dir_seen_by(item_id, holder),
             message=_loaded_already(item_id),
         )
     if item_dir.exists():
@@ -1848,7 +1887,9 @@ def _occupations(
                 "is already there; importing would replace it"
             ),
         )
-    for root in (settings.catalog_root, imported_catalog_root()):
+    # Another principal's received catalogue is not among them: what they hold
+    # is theirs, and is neither shown to this holder nor in its way.
+    for root in (settings.catalog_root, *received_roots_seen_by(holder)):
         for existing, existing_dir in _items_under(root):
             if existing == item_id:
                 yield Occupation(
@@ -1861,9 +1902,11 @@ def _occupations(
                 )
 
 
-def _reject_taken(item_id: str, item_dir: Path, already_loaded: Collection[str]) -> None:
+def _reject_taken(
+    item_id: str, item_dir: Path, already_loaded: Collection[str], *, holder: str
+) -> None:
     """Refuse an id — or a directory — something already here answers to."""
-    for occupation in _occupations(item_id, item_dir, already_loaded):
+    for occupation in _occupations(item_id, item_dir, already_loaded, holder=holder):
         if occupation.where is not None:
             # Where it sits is this machine's and goes to the log; the id is
             # theirs and is told.

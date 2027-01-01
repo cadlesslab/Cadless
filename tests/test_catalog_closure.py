@@ -17,6 +17,7 @@ import zipfile
 import pytest
 
 from cadless.catalog import rebuild
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportError,
     CatalogImportTooLarge,
@@ -639,7 +640,7 @@ def test_an_offer_through_a_copy_of_a_pattern_reads_the_patterns_item():
 
 def test_a_closure_is_not_staged_as_a_catalog_item():
     with pytest.raises(CatalogImportError, match="format 2"):
-        stage_package(read_cls(packed_kit()), origin="a file")
+        stage_package(read_cls(packed_kit()), origin="a file", holder=SHARED)
 
 
 # --- what holds a key, and two imports of one key at once ------------------- #

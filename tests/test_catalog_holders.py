@@ -15,10 +15,12 @@ from cadless.catalog.holders import (
     received_root,
     received_roots_seen_by,
 )
-from cadless.catalog.importer import imported_catalog_root
+from cadless.catalog.importer import CatalogImportConflict, import_package, imported_catalog_root
 from cadless.catalog.ledger import Ledger
 from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY
+from tests.cls_fixtures import rebuild_without_a_worker
+from tests.test_catalog_import import package
 
 
 def test_this_machine_and_the_build_hold_the_shared_catalogue_where_it_always_was():
@@ -97,3 +99,31 @@ def test_each_holder_keeps_a_ledger_of_its_own_beside_the_shared_one(tmp_path):
     assert len({shared.path, alice.path, bob.path}) == 3
     alice.record("bracket", 1, name="Alice's")
     assert shared.get("bracket") is None and bob.get("bracket") is None
+
+
+@pytest.fixture
+def importing(monkeypatch, tmp_path):
+    """Imports rebuilt by a stand-in, beside no bundled catalogue."""
+    rebuild_without_a_worker(monkeypatch)
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "bundled")
+
+
+def test_two_principals_each_receive_an_item_of_one_id_into_their_own_roots(importing, tmp_path):
+    alice = import_package(package(tmp_path), origin="a file", holder="platform:alice")
+    bob = import_package(package(tmp_path), origin="a file", holder="platform:bob")
+    assert alice.item_dir.is_relative_to(received_root("platform:alice"))
+    assert bob.item_dir.is_relative_to(received_root("platform:bob"))
+    assert dict(holder_roots()).keys() >= {"platform:alice", "platform:bob"}
+    assert not imported_catalog_root().exists() or not any(imported_catalog_root().iterdir())
+
+
+def test_a_principal_is_refused_an_id_the_shared_catalogue_holds(importing, tmp_path):
+    import_package(package(tmp_path), origin="a file")
+    with pytest.raises(CatalogImportConflict):
+        import_package(package(tmp_path), origin="a file", holder="platform:alice")
+
+
+def test_the_shared_catalogue_is_not_refused_an_id_a_principal_holds(importing, tmp_path):
+    import_package(package(tmp_path), origin="a file", holder="platform:alice")
+    shared = import_package(package(tmp_path), origin="a file")
+    assert shared.item_dir.is_relative_to(imported_catalog_root())
