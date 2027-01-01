@@ -1072,7 +1072,7 @@ def test_an_item_file_held_only_by_a_catalog_preview_is_not_served_by_key(
 
     version = _kept(store, solids, tmp_path, A)
     asyncio.run(_mark_catalog(store, version, "old-kit"))
-    monkeypatch.setattr(catalog_state, "preview_items", lambda ids: set(ids))
+    monkeypatch.setattr(catalog_state, "preview_items", lambda ids, **_: set(ids))
     (_body, wheel), _built = _keys(solids)
 
     with TestClient(create_app(store=store)) as client:

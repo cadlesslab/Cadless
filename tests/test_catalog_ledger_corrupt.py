@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import _autoload_catalog, create_app
 from cadless.catalog.cli import main as catalog_cli
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_domain_dir
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.catalog.loader import (
@@ -261,7 +262,7 @@ def test_the_listing_prefers_the_received_copy_of_an_id_both_roots_hold(client, 
     """One id, two directories: a sample in the startup catalog and a package
     received earlier. Only the received copy is this app's to take away, so the
     panel has to offer the removal — and the route would perform it."""
-    load_catalog_item(store, imported_domain_dir("house"))
+    load_catalog_item(store, imported_domain_dir("house", holder=SHARED))
     # The same id in the startup catalog, written rather than loaded: one id can
     # only be one project, so the second copy is a directory the loader passes
     # over, not a second item.
@@ -815,7 +816,7 @@ def test_a_received_item_shaped_as_its_owner_s_project_leaves_the_project_theirs
 
     pid = asyncio.run(theirs())
     _sql(store, "UPDATE projects SET owner = ? WHERE id = ?", LOCAL.key, pid)
-    write_package_item(imported_domain_dir("mechanical"))
+    write_package_item(imported_domain_dir("mechanical", holder=SHARED))
 
     _start(store)
 

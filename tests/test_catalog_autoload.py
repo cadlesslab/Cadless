@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_domain_dir
 from cadless.config import settings
 from cadless.store import Store
@@ -107,7 +108,7 @@ def test_startup_autoloads_what_was_received(tmp_path, empty_roots):
     # Imports do not land with the bundled catalog — that ships with the image
     # and the deployment mounts it read-only. A startup that walked only the
     # bundled root would drop every imported item at the next boot.
-    _write_received_item(imported_domain_dir("mechanical"))
+    _write_received_item(imported_domain_dir("mechanical", holder=SHARED))
 
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     with TestClient(create_app(store=store)) as client:
@@ -121,7 +122,7 @@ def test_one_unreadable_item_does_not_hide_the_rest_of_its_root(tmp_path, empty_
     # had no per-item guard — so one item this version cannot read took every
     # other item in that directory down with it. That was survivable while every
     # item was authored here; an imported one is written by whoever sent it.
-    received = imported_domain_dir("mechanical")
+    received = imported_domain_dir("mechanical", holder=SHARED)
     _write_received_item(received, "good")
     (received / "broken").mkdir(parents=True)
     (received / "broken" / "manifest.json").write_text("{")
@@ -139,7 +140,7 @@ def test_a_broken_bundled_item_does_not_cost_the_received_ones(tmp_path, empty_r
     # data, and losing them to someone else's broken file is not a trade.
     (settings.catalog_root / "mech-catalog" / "broken").mkdir(parents=True)
     (settings.catalog_root / "mech-catalog" / "broken" / "manifest.json").write_text("{")
-    _write_received_item(imported_domain_dir("mechanical"))
+    _write_received_item(imported_domain_dir("mechanical", holder=SHARED))
 
     store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "arts")
     with TestClient(create_app(store=store)) as client:

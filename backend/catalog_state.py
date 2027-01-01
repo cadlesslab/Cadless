@@ -22,11 +22,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from functools import partial
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from cadless.catalog.domains import MM_PER_UNIT, find_domain
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import preview_items
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.scoped_store import ScopedStore
@@ -303,7 +305,9 @@ async def is_preview(store: ScopedStore, project_id: int) -> bool:
     project = await store.get_project(project_id)
     if project is None or project.catalog_item_id is None:
         return False
-    return bool(await asyncio.to_thread(preview_items, [project.catalog_item_id]))
+    return bool(
+        await asyncio.to_thread(partial(preview_items, [project.catalog_item_id], holder=SHARED))
+    )
 
 
 #: What a version marked as a copy is refused, and what ends it. "May": a version

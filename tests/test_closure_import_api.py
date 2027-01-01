@@ -30,6 +30,7 @@ from cadless.catalog import cli as cli_module
 from cadless.catalog import confined, importer
 from cadless.catalog.cli import main
 from cadless.catalog.flatten import Flattened, flatten
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_catalog_root, imported_item_store
 from cadless.catalog.item import item_from_document
 from cadless.catalog.ledger import Ledger
@@ -805,7 +806,7 @@ def test_place_package_checks_a_format_2_digest_and_records_the_callers_provenan
 
     assert (result["digest"], result["digest_confirmed"]) == (digest, True)
     assert refused.value.status_code == 400, refused.value.detail
-    source = read_source_json(importer.imported_item_dir("fixture-plate"))
+    source = read_source_json(importer.imported_item_dir("fixture-plate", holder=SHARED))
     assert source["depot"] == {"catalog_id": "listing-1"}
     assert source["closure"] == {"root": docs["root"]["key"], "digest": digest}
     assert source["installed_by"] == "alice"
@@ -931,7 +932,7 @@ def test_an_item_recording_no_installer_is_replaced_only_by_this_machines_own_us
     request, alice = _placing(store, "alice")
     _place(request, alice, payload)
     # As an item placed before installers were recorded has it.
-    source_path = importer.imported_item_dir("l-bracket") / "source.json"
+    source_path = importer.imported_item_dir("l-bracket", holder=SHARED) / "source.json"
     source = json.loads(source_path.read_text())
     del source["installed_by"]
     source_path.write_text(json.dumps(source))
@@ -943,7 +944,10 @@ def test_an_item_recording_no_installer_is_replaced_only_by_this_machines_own_us
 
     assert refused.value.status_code == 403, refused.value.detail
     assert replaced["id"] == "l-bracket"
-    assert read_source_json(importer.imported_item_dir("l-bracket"))["installed_by"] == LOCAL.key
+    assert (
+        read_source_json(importer.imported_item_dir("l-bracket", holder=SHARED))["installed_by"]
+        == LOCAL.key
+    )
 
 
 def test_place_package_refuses_a_taken_id_before_writing_any_of_the_closure(
@@ -1097,7 +1101,7 @@ def test_place_package_refuses_a_recorded_it_cannot_keep(store, rebuilt, tmp_pat
 
 def _forget_installer(item_id: str) -> None:
     """Make the item read as one placed before installers were recorded."""
-    source_path = importer.imported_item_dir(item_id) / "source.json"
+    source_path = importer.imported_item_dir(item_id, holder=SHARED) / "source.json"
     source = json.loads(source_path.read_text())
     del source["installed_by"]
     source_path.write_text(json.dumps(source))
@@ -1112,11 +1116,11 @@ def test_a_received_item_is_removed_only_by_the_caller_who_installed_it(client, 
     assert refused.status_code == 403, refused.text
     assert "alice" not in refused.json()["detail"]
     assert "Nothing was removed" in refused.json()["detail"]
-    assert importer.imported_item_dir("fixture-plate") is not None
+    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is not None
     assert "fixture-plate" in client.portal.call(client.app.state.store.catalog_item_ids).values()
     removed = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
     assert removed.status_code == 204, removed.text
-    assert importer.imported_item_dir("fixture-plate") is None
+    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is None
 
 
 def test_an_item_recording_no_installer_is_not_removed_by_a_named_caller(client, two_callers):
@@ -1127,7 +1131,7 @@ def test_an_item_recording_no_installer_is_not_removed_by_a_named_caller(client,
     refused = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
 
     assert refused.status_code == 403, refused.text
-    assert importer.imported_item_dir("fixture-plate") is not None
+    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is not None
 
 
 def test_an_item_recording_no_installer_is_removed_by_this_machines_own_user(client):
@@ -1138,7 +1142,7 @@ def test_an_item_recording_no_installer_is_removed_by_this_machines_own_user(cli
     removed = client.delete("/catalog/fixture-plate")
 
     assert removed.status_code == 204, removed.text
-    assert importer.imported_item_dir("fixture-plate") is None
+    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is None
 
 
 def test_a_removal_gives_up_its_wait_for_the_gate_at_its_deadline(client, monkeypatch):
@@ -1155,7 +1159,7 @@ def test_a_removal_gives_up_its_wait_for_the_gate_at_its_deadline(client, monkey
     assert refused.status_code == 503, refused.text
     assert "Retry-After" in refused.headers
     assert "Nothing was" in refused.json()["detail"]
-    assert importer.imported_item_dir("fixture-plate") is not None
+    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is not None
 
 
 def test_one_caller_holds_at_most_one_place_among_the_packages_arriving(

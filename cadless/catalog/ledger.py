@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
+from cadless.catalog.holders import SHARED, holder_dir_name
 from cadless.config import Settings, settings
 from cadless.held_files import held_dir, open_to_append, replace
 
@@ -324,6 +325,18 @@ class Ledger:
 
     def entries(self) -> dict:
         return self._read()
+
+    def for_holder(self, holder: str) -> Ledger:
+        """The ledger of ``holder``'s received items: this one for the shared
+        catalogue, and one of its own beside it for each principal.
+
+        One file per holder rather than one keyed by holder as well as id: an
+        entry is keyed by the item's id, and two principals may each hold an
+        item of the same id.
+        """
+        if holder == SHARED:
+            return self
+        return Ledger(self.path.parent / "catalog-ledgers" / f"{holder_dir_name(holder)}.json")
 
 
 def default_ledger(config: Settings | None = None) -> Ledger:

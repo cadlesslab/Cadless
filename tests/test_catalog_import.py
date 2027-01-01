@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportConflict,
     CatalogImportError,
@@ -111,7 +112,7 @@ def test_imported_items_land_beside_the_user_s_data_not_in_the_bundled_catalog(t
 
     assert settings.data_dir in result.item_dir.parents
     assert settings.catalog_root not in result.item_dir.parents
-    assert result.item_dir.parent == imported_domain_dir("mechanical")
+    assert result.item_dir.parent == imported_domain_dir("mechanical", holder=SHARED)
 
 
 def test_where_it_came_from_is_recorded_beside_it(tmp_path):
@@ -165,8 +166,8 @@ def test_code_the_gate_refuses_is_never_written_to_disk(tmp_path):
         import_package(package(tmp_path, step=BANNED_STEP), origin="a file")
 
     assert "steps/01.py" in str(raised.value)
-    assert not imported_domain_dir("mechanical").exists() or not list(
-        imported_domain_dir("mechanical").iterdir()
+    assert not imported_domain_dir("mechanical", holder=SHARED).exists() or not list(
+        imported_domain_dir("mechanical", holder=SHARED).iterdir()
     )
 
 
@@ -201,8 +202,8 @@ def test_a_received_item_is_found_by_the_id_it_declares(tmp_path):
     which root the directory sits under answers both."""
     result = import_package(package(tmp_path), origin="a file")
 
-    assert imported_item_dir("l-bracket") == result.item_dir
-    assert set(received_origins()) == {"l-bracket"}
+    assert imported_item_dir("l-bracket", holder=SHARED) == result.item_dir
+    assert set(received_origins(holder=SHARED)) == {"l-bracket"}
 
 
 def test_a_bundled_item_is_not_one_of_ours(tmp_path):
@@ -212,8 +213,8 @@ def test_a_bundled_item_is_not_one_of_ours(tmp_path):
     bundled.mkdir(parents=True)
     write_item(bundled)
 
-    assert imported_item_dir("l-bracket") is None
-    assert received_origins() == {}
+    assert imported_item_dir("l-bracket", holder=SHARED) is None
+    assert received_origins(holder=SHARED) == {}
 
 
 def test_the_startup_catalog_names_the_ids_it_would_load_again(tmp_path):
@@ -227,7 +228,7 @@ def test_the_startup_catalog_names_the_ids_it_would_load_again(tmp_path):
     bundled = settings.catalog_root / "mech-catalog"
     bundled.mkdir(parents=True)
     write_item(bundled)
-    write_item(imported_domain_dir("mechanical"), item_id="received-1")
+    write_item(imported_domain_dir("mechanical", holder=SHARED), item_id="received-1")
 
     scan = scan_startup_catalog()
 
@@ -302,20 +303,26 @@ def test_a_directory_holding_an_id_s_place_and_claiming_nothing_is_found(tmp_pat
     An item lands in a directory named by a fold of its id, and a directory there
     blocks the import whether or not anything can read what is inside it.
     """
-    write_item(imported_domain_dir("mechanical"), item_id="l-bracket")
-    (imported_domain_dir("mechanical") / "l-bracket" / "manifest.json").write_text("{ no")
+    write_item(imported_domain_dir("mechanical", holder=SHARED), item_id="l-bracket")
+    (imported_domain_dir("mechanical", holder=SHARED) / "l-bracket" / "manifest.json").write_text(
+        "{ no"
+    )
 
-    assert unclaimed_places_of("l-bracket") == [imported_domain_dir("mechanical") / "l-bracket"]
-    assert unclaimed_places_of("l bracket") == [imported_domain_dir("mechanical") / "l-bracket"]
-    assert unclaimed_places_of("something-else") == []
+    assert unclaimed_places_of("l-bracket", holder=SHARED) == [
+        imported_domain_dir("mechanical", holder=SHARED) / "l-bracket"
+    ]
+    assert unclaimed_places_of("l bracket", holder=SHARED) == [
+        imported_domain_dir("mechanical", holder=SHARED) / "l-bracket"
+    ]
+    assert unclaimed_places_of("something-else", holder=SHARED) == []
 
 
 def test_a_directory_that_claims_another_id_is_not_reported_as_a_free_place(tmp_path):
     """Ids fold onto directory names lossily, so the directory in one id's place
     can be another item — which is not the caller's to take away."""
-    write_item(imported_domain_dir("mechanical"), item_id="l-bracket")
+    write_item(imported_domain_dir("mechanical", holder=SHARED), item_id="l-bracket")
 
-    assert unclaimed_places_of("l-bracket") == []
+    assert unclaimed_places_of("l-bracket", holder=SHARED) == []
 
 
 def test_every_domain_holding_the_place_is_reported_not_the_first(tmp_path):
@@ -323,25 +330,25 @@ def test_every_domain_holding_the_place_is_reported_not_the_first(tmp_path):
     and the import lands in the one the package names. Reporting only the first
     would leave the other standing, with the promise still false for it."""
     for domain in ("mechanical", "house"):
-        place = imported_domain_dir(domain) / "l-bracket"
+        place = imported_domain_dir(domain, holder=SHARED) / "l-bracket"
         place.mkdir(parents=True)
         (place / "manifest.json").write_text("{ not json")
 
-    assert unclaimed_places_of("l-bracket") == [
-        imported_domain_dir("house") / "l-bracket",
-        imported_domain_dir("mechanical") / "l-bracket",
+    assert unclaimed_places_of("l-bracket", holder=SHARED) == [
+        imported_domain_dir("house", holder=SHARED) / "l-bracket",
+        imported_domain_dir("mechanical", holder=SHARED) / "l-bracket",
     ]
 
 
 def test_a_place_whose_manifest_cannot_be_read_is_not_reported_as_claiming_nothing(tmp_path):
     """What this answers gets deleted, so "claims no id" has to mean the file
     said so — not that it would not open."""
-    place = imported_domain_dir("mechanical") / "l-bracket"
+    place = imported_domain_dir("mechanical", holder=SHARED) / "l-bracket"
     place.mkdir(parents=True)
     (place / "manifest.json").write_text('{"id": "l-bracket"}')
     (place / "manifest.json").chmod(0o000)
     try:
-        assert unclaimed_places_of("l-bracket") == []
+        assert unclaimed_places_of("l-bracket", holder=SHARED) == []
     finally:
         (place / "manifest.json").chmod(0o644)
 
@@ -352,10 +359,10 @@ def test_a_linked_place_is_left_alone(tmp_path):
     outside = tmp_path / "somebody-elses"
     outside.mkdir()
     (outside / "manifest.json").write_text("{ not json")
-    imported_domain_dir("mechanical").mkdir(parents=True)
-    (imported_domain_dir("mechanical") / "l-bracket").symlink_to(outside)
+    imported_domain_dir("mechanical", holder=SHARED).mkdir(parents=True)
+    (imported_domain_dir("mechanical", holder=SHARED) / "l-bracket").symlink_to(outside)
 
-    assert unclaimed_places_of("l-bracket") == []
+    assert unclaimed_places_of("l-bracket", holder=SHARED) == []
     assert (outside / "manifest.json").exists()
 
 
@@ -386,7 +393,7 @@ def test_an_arrival_cannot_record_a_key_the_import_witnessed(tmp_path):
             package(tmp_path), origin="the depot", recorded={"license": "not yours to say"}
         )
     # And nothing was written on the way to refusing.
-    assert received_origins() == {}
+    assert received_origins(holder=SHARED) == {}
 
 
 def test_a_package_handed_over_directly_reads_as_a_file(tmp_path):
@@ -394,7 +401,7 @@ def test_a_package_handed_over_directly_reads_as_a_file(tmp_path):
     to offer to check for updates."""
     import_package(package(tmp_path), origin="the file from-a-colleague.cls")
 
-    assert received_origins()["l-bracket"].kind == "file"
+    assert received_origins(holder=SHARED)["l-bracket"].kind == "file"
 
 
 def test_an_item_whose_provenance_cannot_be_read_is_not_called_anything(tmp_path):
@@ -403,7 +410,7 @@ def test_an_item_whose_provenance_cannot_be_read_is_not_called_anything(tmp_path
     result = import_package(package(tmp_path), origin="the file from-a-colleague.cls")
     (result.item_dir / "source.json").unlink()
 
-    origin = received_origins()["l-bracket"]
+    origin = received_origins(holder=SHARED)["l-bracket"]
 
     assert origin.kind == "unknown"
     assert origin.catalog_id is None
@@ -417,7 +424,7 @@ def test_an_item_that_never_arrived_here_is_not_in_the_walk_at_all(tmp_path):
     bundled.mkdir(parents=True)
     write_item(bundled)
 
-    assert received_origins() == {}
+    assert received_origins(holder=SHARED) == {}
 
 
 def test_removing_a_received_item_takes_its_project_entry_and_files(tmp_path):
@@ -469,8 +476,8 @@ def test_one_unreadable_directory_does_not_take_the_listing_down(tmp_path):
     blocked.mkdir(parents=True)
     blocked.chmod(0o000)
     try:
-        assert set(received_origins()) == {"l-bracket"}
-        assert imported_item_dir("l-bracket") == good.item_dir
+        assert set(received_origins(holder=SHARED)) == {"l-bracket"}
+        assert imported_item_dir("l-bracket", holder=SHARED) == good.item_dir
     finally:
         blocked.chmod(0o755)  # so tmp_path can be cleaned up
 
@@ -483,8 +490,8 @@ def test_an_unreadable_received_root_reads_as_empty_rather_than_failing(tmp_path
     root = imported_catalog_root()
     root.chmod(0o000)
     try:
-        assert received_origins() == {}
-        assert imported_item_dir("l-bracket") is None
+        assert received_origins(holder=SHARED) == {}
+        assert imported_item_dir("l-bracket", holder=SHARED) is None
     finally:
         root.chmod(0o755)  # so tmp_path can be cleaned up
 
@@ -497,12 +504,12 @@ def test_a_directory_linking_out_of_the_root_is_not_an_item_here(tmp_path):
     """
     store, ledger = _seed(tmp_path)
     outside = write_item(tmp_path / "elsewhere")
-    domain_dir = imported_domain_dir("mechanical")
+    domain_dir = imported_domain_dir("mechanical", holder=SHARED)
     domain_dir.mkdir(parents=True)
     (domain_dir / "l-bracket").symlink_to(outside, target_is_directory=True)
 
-    assert imported_item_dir("l-bracket") is None
-    assert received_origins() == {}
+    assert imported_item_dir("l-bracket", holder=SHARED) is None
+    assert received_origins(holder=SHARED) == {}
     assert asyncio.run(remove_imported_house(store, ledger, "l-bracket")) is False
     assert (outside / "manifest.json").exists()  # nothing outside the root was touched
 
@@ -551,7 +558,7 @@ def test_a_removal_that_cannot_delete_the_files_still_frees_the_id(tmp_path):
         assert asyncio.run(go()) is True
 
     assert not first.item_dir.exists()
-    assert imported_item_dir("l-bracket") is None
+    assert imported_item_dir("l-bracket", holder=SHARED) is None
     again = import_package(package(tmp_path), origin="second")
     assert again.item_dir.exists()
 
@@ -573,7 +580,7 @@ def test_the_same_item_can_be_received_again_once_it_is_removed(tmp_path):
 
     again = import_package(package(tmp_path), origin="second")
     assert again.item_dir.exists()
-    assert imported_item_dir("l-bracket") == again.item_dir
+    assert imported_item_dir("l-bracket", holder=SHARED) == again.item_dir
 
 
 def test_a_catalog_that_cannot_be_written_says_so_before_anything_is_unpacked(tmp_path):
@@ -684,7 +691,7 @@ def a_manifest(**patch) -> dict:
 
 
 def nothing_imported() -> bool:
-    root = imported_domain_dir("mechanical")
+    root = imported_domain_dir("mechanical", holder=SHARED)
     return not root.exists() or not list(root.iterdir())
 
 

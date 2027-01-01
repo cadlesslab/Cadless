@@ -16,6 +16,7 @@ import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import entry_points
 
 from fastapi import APIRouter, FastAPI, Request
@@ -146,6 +147,7 @@ async def _settle_copies(store: Store) -> None:
     service.
     """
     from backend.catalog_state import ledger_for
+    from cadless.catalog.holders import SHARED
     from cadless.catalog.importer import preview_items
     from cadless.catalog.ledger import LedgerUnreadable
     from cadless.catalog.loader import backfill_catalog_item_ids
@@ -160,7 +162,7 @@ async def _settle_copies(store: Store) -> None:
                     "ledger cannot be read, so which projects are items is not known"
                 )
                 return
-        marked = await store.settle_copies(preview_items)
+        marked = await store.settle_copies(partial(preview_items, holder=SHARED))
     except Exception:  # left unsettled, so read as unverified
         logger.exception("could not settle the versions earlier releases copied")
         return
@@ -288,6 +290,7 @@ async def _autoload_catalog(store: Store) -> None:
     """
     from backend.catalog_state import ledger_for
     from cadless.catalog.domains import all_domains
+    from cadless.catalog.holders import SHARED
     from cadless.catalog.importer import imported_domain_dir
     from cadless.catalog.ledger import LedgerUnreadable
     from cadless.catalog.loader import backfill_catalog_item_ids, load_all, settle_set_aside
@@ -326,7 +329,7 @@ async def _autoload_catalog(store: Store) -> None:
         # were marked is loaded beside that load instead, which leaves it editable.
         for catalog_dir, adopt_earlier in (
             (settings.domain_catalog_dir(domain.key), True),
-            (imported_domain_dir(domain.key), False),
+            (imported_domain_dir(domain.key, holder=SHARED), False),
         ):
             if not catalog_dir.is_dir():
                 continue

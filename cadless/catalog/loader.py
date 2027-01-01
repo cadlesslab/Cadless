@@ -15,6 +15,7 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from cadless import exporters
@@ -25,6 +26,7 @@ from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportUnavailable,
     discard_item_dir,
@@ -844,7 +846,7 @@ async def remove_imported_house(store: AnyStore, ledger: Ledger, house_id: str) 
     trying to delete it, so a failure cannot leave a half-deleted item sitting
     where the next import would refuse to write.
     """
-    item_dir = await asyncio.to_thread(imported_item_dir, house_id)
+    item_dir = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=SHARED))
     if item_dir is None:
         return False
     await clear_house(store, ledger, house_id)  # ignore bool: the entry may already be gone

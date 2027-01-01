@@ -22,6 +22,7 @@ import asyncio
 import logging
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from backend.gate import RETRY_AFTER_SECS, turn
 from backend.unstoppable import to_completion
 from cadless.catalog.aside import listed
 from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     RootScan,
     discard_item_dir,
@@ -134,10 +136,11 @@ class DiskView:
         return item_id not in self.arrived and not self.startup.claims(item_id)
 
 
-def _disk_view() -> DiskView:
-    """Walk both catalog roots once each. Off the loop — see `_live_items`."""
+def _disk_view(holder: str) -> DiskView:
+    """Walk the catalog roots ``holder`` sees once each. Off the loop — see
+    `_live_items`."""
     unread: list[Path] = []
-    arrived = received_origins(unread)
+    arrived = received_origins(unread, holder=holder)
     startup = scan_startup_catalog()
     return DiskView(arrived=arrived, startup=startup, complete=not unread and startup.complete)
 
@@ -342,9 +345,9 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     # not read what it walked: a root that went unread leaves every item under it
     # looking like a record with no files, and the panel would offer to clear
     # items that are sitting right there.
-    disk = await asyncio.to_thread(_disk_view)
+    disk = await asyncio.to_thread(_disk_view, SHARED)
     origins = disk.arrived
-    previews = await asyncio.to_thread(preview_items, loaded.values())
+    previews = await asyncio.to_thread(partial(preview_items, loaded.values(), holder=SHARED))
     items: list[CatalogItem] = []
     for pid, house_id in loaded.items():
         entry = entries.get(house_id) or {}
@@ -547,7 +550,7 @@ async def get_held_origins(kind: str, store: ScopedStore = Depends(get_store)) -
     if find_origin(kind) is None:
         raise HTTPException(status_code=404, detail=f"no origin registered as {kind!r}")
     loaded = set((await store.catalog_item_ids()).values())
-    origins = await asyncio.to_thread(received_origins)
+    origins = await asyncio.to_thread(partial(received_origins, holder=SHARED))
     return HeldOriginsOut(
         items=[
             HeldOrigin(
@@ -646,7 +649,7 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
     # what another installed. Asked under the gate, which no import or other
     # removal holds meanwhile, so the item asked about is the one removed. Who
     # installed it is never said.
-    received = await asyncio.to_thread(imported_item_dir, house_id)
+    received = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=SHARED))
     if received is not None and not await asyncio.to_thread(
         may_change, store.principal.key, received
     ):
@@ -658,7 +661,7 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
     # Asked here rather than inside the loader: `_make_room` reads that
     # function's ``False`` as "no id answers to this directory" and discards
     # the directory itself, so an id cleared in there would strand one.
-    disk = await asyncio.to_thread(_disk_view)
+    disk = await asyncio.to_thread(_disk_view, SHARED)
     if disk.startup.claims(house_id):
         raise HTTPException(status_code=403, detail=BUNDLED_REFUSAL)
     if not disk.nowhere(house_id):
@@ -671,7 +674,9 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
     # of it would take — one whose manifest is not json, or which has none —
     # and leaving that would make "you can receive it again" untrue.
     try:
-        for stranded in await asyncio.to_thread(unclaimed_places_of, house_id):
+        for stranded in await asyncio.to_thread(
+            partial(unclaimed_places_of, house_id, holder=SHARED)
+        ):
             await asyncio.to_thread(discard_item_dir, stranded)
     except OSError as exc:
         # Nothing has been cleared yet, so the item is exactly as it was and
