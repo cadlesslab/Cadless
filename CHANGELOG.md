@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.8.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.3...backend-v3.8.0) (2027-01-01)
+
+
+### Features
+
+* keep the whole STEP of a kit of more than 64 parts, written from its stored solids ([#257](https://github.com/cadlesslab/Cadless/issues/257)) ([9f77f21](https://github.com/cadlesslab/Cadless/commit/9f77f21a860da32f527e9646722679cf65691b10))
+
 ## [3.7.3](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.2...backend-v3.7.3) (2026-12-31)
 
 
