@@ -26,11 +26,10 @@ from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
-from cadless.catalog.holders import SHARED
+from cadless.catalog.holders import SHARED, holder_of, holder_roots, is_received
 from cadless.catalog.importer import (
     CatalogImportUnavailable,
     discard_item_dir,
-    imported_catalog_root,
     imported_item_dir,
     stored_closure,
     stored_roots_named,
@@ -52,7 +51,7 @@ from cadless.catalog.manifest import (
 )
 from cadless.held_files import copy_new, held_dir
 from cadless.params import extract_params, unrecordable
-from cadless.scoped_store import AnyStore, BuildStore, system_view
+from cadless.scoped_store import AnyStore, BuildStore, catalogue_view, system_view
 from cadless.store import Store
 
 logger = logging.getLogger(__name__)
@@ -275,12 +274,15 @@ async def load_house(
     has its versions' sizes set in place instead of being reloaded: a reload
     makes a new project, and every copy of the old one would lose its source.
 
-    Loaded as the build regardless of who is asking. A catalogue item lives in a
-    shared directory and is read-only, so it belongs to the installation rather
-    than to whoever triggered the load — and normalising here rather than at each
-    of the four call sites is what stops the same item being private when it
-    arrived one way and shared when it arrived another. What a user makes *from*
-    one is theirs, because customising is a clone.
+    Loaded as the holder of the directory it sits in, regardless of who is
+    asking: the build for the catalogue that shipped and the shared received
+    one, and a principal for their own received catalogue
+    (:mod:`cadless.catalog.holders`), with that holder's ledger in place of
+    ``ledger``. Where the files are decides whose the item is, so normalising
+    here rather than at each call site is what stops the same item being
+    private when it arrived one way and shared when it arrived another. It is
+    read-only either way. What a user makes *from* one is theirs, because
+    customising is a clone.
 
     ``adopt_earlier`` marks the project a database from before catalog items were
     marked loaded the item as, rather than adding a second
@@ -290,8 +292,10 @@ async def load_house(
     start's load of an item received, which the person's own project, published
     and imported back, is shaped exactly as a load of.
     """
-    store = system_view(store)
     house_dir = Path(house_dir)
+    holder = await asyncio.to_thread(holder_of, house_dir) or SHARED
+    store = catalogue_view(store, holder)
+    ledger = ledger.for_holder(holder)
     # Reading the manifest, hashing every step and copying what was baked is far
     # more filesystem work than an event loop should do inline — an import runs
     # while the api service is answering other requests, the worker's among
@@ -309,7 +313,8 @@ async def load_house(
     # import the whole catalog again, leaving the first copy behind as an ordinary
     # editable project.
     loaded_as = await store.project_id_for_catalog_item(manifest.id)
-    if loaded_as is None and adopt_earlier:
+    # Only ever the build's: an earlier load is taken from the catalog that ships.
+    if loaded_as is None and adopt_earlier and holder == SHARED:
         loaded_as = await _take_earlier_load(store, manifest)
     content_hash: str | None = None
     if loaded_as is not None and not reload:
@@ -540,7 +545,7 @@ async def _load(
                 # copy listed with no catalog details.
                 await store.delete_project(project.id)
             else:
-                await clear_house(store, ledger, manifest.id)
+                await _clear(store, ledger, manifest.id)
         except Exception:
             logger.exception("could not take back the part-loaded row of %r", manifest.id)
         raise
@@ -597,6 +602,13 @@ async def _put_back(store: BuildStore, ledger: Ledger, aside: _Aside) -> None:
 
 
 async def settle_set_aside(store: AnyStore, ledger: Ledger) -> None:
+    """Settle what a process stopped while replacing a loaded item left set aside,
+    in every holder's catalogue (:func:`_settle_set_aside`)."""
+    for holder, _ in await asyncio.to_thread(lambda: list(holder_roots())):
+        await _settle_set_aside(catalogue_view(store, holder), ledger.for_holder(holder))
+
+
+async def _settle_set_aside(store: BuildStore, ledger: Ledger) -> None:
     """Settle what a process stopped while replacing a loaded item left set aside.
 
     For a start, before the catalog is loaded. Where nothing answers to the
@@ -606,7 +618,6 @@ async def settle_set_aside(store: AnyStore, ledger: Ledger) -> None:
     the replacement is loaded, or the entry it would be compared by is gone and
     the item is loaded afresh.
     """
-    store = system_view(store)
     for project_id, marked in (await store.catalog_item_ids()).items():
         if not marked.startswith(_SET_ASIDE):
             continue
@@ -705,7 +716,7 @@ def _node_of(
 def _received(house_dir: Path) -> bool:
     """Whether ``house_dir`` is an item imported to this machine, not one bundled."""
     try:
-        return Path(house_dir).resolve().is_relative_to(imported_catalog_root().resolve())
+        return is_received(house_dir)
     except OSError:
         return False
 
@@ -766,7 +777,7 @@ def _stored_content_hash(ledger: Ledger, house_id: str) -> str | None:
     return entry.get("content_hash") if entry else None
 
 
-async def clear_house(store: AnyStore, ledger: Ledger, house_id: str) -> bool:
+async def clear_house(store: AnyStore, ledger: Ledger, house_id: str, *, holder: str) -> bool:
     """Delete a catalog house's project and its ledger entry. Self-heals either half.
 
     Which project to delete comes from the db, where the ledger used to be asked —
@@ -785,12 +796,17 @@ async def clear_house(store: AnyStore, ledger: Ledger, house_id: str) -> bool:
     skips for good. The item would sit there read-only and detail-less until
     somebody reloaded it by hand, which is not something the app offers a way to
     ask for.
-    Cleared as the build, matching :func:`load_house`. A catalogue item is the
-    installation's, so clearing one reaches the installation's row and stops
-    there — a user's own project is not a catalogue item and is not this
-    function's to delete, whichever store it was handed.
+    Cleared as ``holder``, matching :func:`load_house`: its row and its ledger's
+    entry, and nobody else's. A holder's catalogue item is the holder's, so
+    clearing one reaches that row and stops there — a user's own project is not
+    a catalogue item and is not this function's to delete, whichever store it
+    was handed, and neither is another holder's copy of the same id.
     """
-    store = system_view(store)
+    return await _clear(catalogue_view(store, holder), ledger.for_holder(holder), house_id)
+
+
+async def _clear(store: BuildStore, ledger: Ledger, house_id: str) -> bool:
+    """:func:`clear_house`, in a holder's own view and ledger."""
     project_id = await store.project_id_for_catalog_item(house_id)
     if project_id is not None:
         await store.delete_project(project_id)  # ignore bool: may already be gone
@@ -823,8 +839,14 @@ def _forget(ledger: Ledger, house_id: str) -> bool:
     return True
 
 
-async def remove_imported_house(store: AnyStore, ledger: Ledger, house_id: str) -> bool:
-    """Take a received item off this machine: project, ledger entry, and files.
+async def remove_imported_house(
+    store: AnyStore, ledger: Ledger, house_id: str, *, holder: str
+) -> bool:
+    """Take ``holder``'s received item off this machine: project, ledger entry,
+    and files.
+
+    Only ``holder``'s own: an item of this id another holder received, the
+    shared catalogue's among them, is left as it is.
 
     ``False`` for an id no received item answers to — a bundled one among them.
     Those ship with the image on a read-only mount, and clearing one would last
@@ -846,10 +868,11 @@ async def remove_imported_house(store: AnyStore, ledger: Ledger, house_id: str) 
     trying to delete it, so a failure cannot leave a half-deleted item sitting
     where the next import would refuse to write.
     """
-    item_dir = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=SHARED))
+    item_dir = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=holder))
     if item_dir is None:
         return False
-    await clear_house(store, ledger, house_id)  # ignore bool: the entry may already be gone
+    # ignore bool: the entry may already be gone
+    await clear_house(store, ledger, house_id, holder=holder)
     await asyncio.to_thread(discard_item_dir, item_dir)
     return True
 
@@ -888,7 +911,10 @@ async def load_all(
 
 
 async def clear_all(store: AnyStore, ledger: Ledger) -> list[str]:
-    """Clear every loaded catalog item.
+    """Clear every loaded item of the shared catalog.
+
+    The shared catalogue's alone: a principal's received items are theirs, and
+    this is the command line's, run as this machine's own user.
 
     What is loaded comes from the db, so clearing still works — and still reaches
     everything — when the ledger cannot be read. Ledger-only ids are swept too:
@@ -896,8 +922,8 @@ async def clear_all(store: AnyStore, ledger: Ledger) -> list[str]:
     that walked one source would leave whichever half the other knew about.
     """
     cleared: list[str] = []
-    for house_id in sorted(await _clearable_ids(store, ledger)):
-        if await clear_house(store, ledger, house_id):
+    for house_id in sorted(await _clearable_ids(system_view(store), ledger)):
+        if await clear_house(store, ledger, house_id, holder=SHARED):
             cleared.append(house_id)
     return cleared
 
@@ -959,7 +985,9 @@ async def list_state(store: AnyStore, catalog_dir: Path) -> list[dict]:
     loaded: dict[str, int] = {}
     if Path(store.db_path).exists():
         await store.init()
-        loaded = {house_id: pid for pid, house_id in (await store.catalog_item_ids()).items()}
+        loaded = {
+            house_id: pid for pid, house_id in (await system_view(store).catalog_item_ids()).items()
+        }
     return [
         {"id": house_id, "loaded": house_id in loaded, "project_id": loaded.get(house_id)}
         for house_id in discover_houses(catalog_dir)

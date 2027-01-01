@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from cadless.catalog import ledger as ledger_module
+from cadless.catalog.holders import SHARED
 from cadless.catalog.ledger import Ledger, LedgerBusy
 from cadless.catalog.loader import (
     clear_all,
@@ -115,7 +116,7 @@ def test_clear_removes_only_catalog_projects(tmp_path):
         pid = await load_house(s, led, house)
         mine = await s.create_project("my own project")
 
-        assert await clear_house(s, led, "h1") is True
+        assert await clear_house(s, led, "h1", holder=SHARED) is True
         assert await s.get_project(pid) is None
         assert led.get("h1") is None
         # artifact dir for a removed version is gone
@@ -135,7 +136,7 @@ def test_clear_self_heals_stale_ledger(tmp_path):
         house = _write_house(tmp_path / "cat", "h1", 1)
         pid = await load_house(s, led, house)
         await s.delete_project(pid)  # project gone behind the ledger's back
-        assert await clear_house(s, led, "h1") is True
+        assert await clear_house(s, led, "h1", holder=SHARED) is True
         assert led.get("h1") is None
 
     run(go())
@@ -573,7 +574,7 @@ def test_clear_interrupted_before_it_forgets_the_entry_is_rebuilt_next_load(tmp_
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(led, "remove", boom)
             with pytest.raises(RuntimeError):
-                await clear_house(s, led, "h1")
+                await clear_house(s, led, "h1", holder=SHARED)
             assert await s.project_id_for_catalog_item("h1") is None
             assert led.get("h1") is not None  # the stale half the next load repairs
 
@@ -641,7 +642,7 @@ def test_clear_interrupted_before_it_deletes_the_project_leaves_the_item_whole(
 
         monkeypatch.setattr(s, "delete_project", boom)
         with pytest.raises(RuntimeError):
-            await clear_house(s, led, "h1")
+            await clear_house(s, led, "h1", holder=SHARED)
 
         assert await s.project_id_for_catalog_item("h1") == pid
         assert led.get("h1") == entry
@@ -737,7 +738,9 @@ def test_a_clear_still_clears_when_another_process_holds_the_ledger(tmp_path, mo
     assert pid is not None and led.get("h1") is not None
 
     async def clear(s):
-        return await clear_house(s, led, "h1"), await s.project_id_for_catalog_item("h1")
+        return await clear_house(s, led, "h1", holder=SHARED), await s.project_id_for_catalog_item(
+            "h1"
+        )
 
     with open(led.lock_path, "a") as holder:
         ledger_module.fcntl.flock(holder, ledger_module.fcntl.LOCK_EX)

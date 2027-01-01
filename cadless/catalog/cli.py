@@ -27,6 +27,7 @@ from pathlib import Path
 
 from cadless.catalog import importer
 from cadless.catalog.confined import opened
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportError,
     discard_item_dir,
@@ -162,7 +163,7 @@ async def _run_clear(args: argparse.Namespace, store: Store, ledger: Ledger) -> 
         print("error: specify --all or --house/--part ID")
         return 2
     for hid in ids:
-        ok = await clear_house(store, ledger, hid)
+        ok = await clear_house(store, ledger, hid, holder=SHARED)
         print(f"{hid}: {'cleared' if ok else 'not loaded'}")
     return 0
 

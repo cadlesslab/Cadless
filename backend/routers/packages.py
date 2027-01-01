@@ -1310,7 +1310,7 @@ async def _restore(store: ScopedStore, ledger: Ledger, placed: _Placed) -> None:
         if seen.where is None or seen.where in returned:
             continue
         try:
-            await clear_house(store, ledger, seen.occupant)
+            await clear_house(store, ledger, seen.occupant, holder=SHARED)
         except Exception:
             logger.exception("could not clear the record of %s, which is not back", seen.occupant)
 
@@ -1326,7 +1326,7 @@ async def _clear_replaced(store: ScopedStore, ledger: Ledger, in_the_way: list[O
     """
     for seen in in_the_way:
         try:
-            await clear_house(store, ledger, seen.occupant)
+            await clear_house(store, ledger, seen.occupant, holder=SHARED)
         except OSError:
             logger.exception(
                 "replaced %r but could not clear its record; a start clears it", seen.occupant

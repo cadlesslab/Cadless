@@ -656,7 +656,7 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
         raise HTTPException(status_code=403, detail=_not_yours(house_id))
     # One walk decides "did this arrive here" and does the removal, so nothing
     # can change underneath between asking and acting.
-    if await remove_imported_house(store, ledger, house_id):
+    if await remove_imported_house(store, ledger, house_id, holder=SHARED):
         return
     # Asked here rather than inside the loader: `_make_room` reads that
     # function's ``False`` as "no id answers to this directory" and discards
@@ -684,4 +684,4 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
         # when it cannot take away what is in the way.
         logger.exception("could not take away what stands in place of %s", house_id)
         raise HTTPException(status_code=503, detail=CANNOT_TELL) from exc
-    await clear_house(store, ledger, house_id)
+    await clear_house(store, ledger, house_id, holder=SHARED)

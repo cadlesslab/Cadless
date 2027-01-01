@@ -319,7 +319,7 @@ def test_clearing_an_item_works_when_the_ledger_cannot_be_read(store, tmp_path):
     pid = load_catalog_item(store, tmp_path / "cat")
     corrupt_ledger(store)
 
-    cleared = asyncio.run(clear_house(store, Ledger(ledger_path(store)), "cat-1"))
+    cleared = asyncio.run(clear_house(store, Ledger(ledger_path(store)), "cat-1", holder=SHARED))
 
     assert cleared is True
     assert asyncio.run(store.get_project(pid)) is None

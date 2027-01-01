@@ -437,7 +437,7 @@ def test_removing_a_received_item_takes_its_project_entry_and_files(tmp_path):
     async def go():
         await store.init()
         pid = await load_house(store, ledger, result.item_dir)
-        return pid, await remove_imported_house(store, ledger, "l-bracket")
+        return pid, await remove_imported_house(store, ledger, "l-bracket", holder=SHARED)
 
     pid, removed = asyncio.run(go())
 
@@ -456,7 +456,7 @@ def test_removing_a_bundled_item_is_refused_and_leaves_it_alone(tmp_path):
     async def go():
         await store.init()
         pid = await load_house(store, ledger, item)
-        return pid, await remove_imported_house(store, ledger, "l-bracket")
+        return pid, await remove_imported_house(store, ledger, "l-bracket", holder=SHARED)
 
     pid, removed = asyncio.run(go())
 
@@ -510,7 +510,7 @@ def test_a_directory_linking_out_of_the_root_is_not_an_item_here(tmp_path):
 
     assert imported_item_dir("l-bracket", holder=SHARED) is None
     assert received_origins(holder=SHARED) == {}
-    assert asyncio.run(remove_imported_house(store, ledger, "l-bracket")) is False
+    assert asyncio.run(remove_imported_house(store, ledger, "l-bracket", holder=SHARED)) is False
     assert (outside / "manifest.json").exists()  # nothing outside the root was touched
 
 
@@ -543,7 +543,7 @@ def test_a_removal_that_cannot_delete_the_files_still_frees_the_id(tmp_path):
     async def go():
         await store.init()
         await load_house(store, ledger, first.item_dir)
-        return await remove_imported_house(store, ledger, "l-bracket")
+        return await remove_imported_house(store, ledger, "l-bracket", holder=SHARED)
 
     # Fail only the staging delete — the store's own artifact cleanup uses the
     # same call, and breaking that would be testing a different thing.
@@ -574,7 +574,7 @@ def test_the_same_item_can_be_received_again_once_it_is_removed(tmp_path):
     async def go():
         await store.init()
         await load_house(store, ledger, first.item_dir)
-        return await remove_imported_house(store, ledger, "l-bracket")
+        return await remove_imported_house(store, ledger, "l-bracket", holder=SHARED)
 
     assert asyncio.run(go()) is True
 
