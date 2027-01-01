@@ -42,6 +42,7 @@ from cadless.config import Settings, refuse_file_caps_past_the_limit
 from cadless.item_key import HELPER_SOURCES, ItemKeyError, toolchain_identity
 from cadless.worker import (
     SOLIDS_ROUTES,
+    WHOLE_ROUTE,
     build_items_locally,
     build_leaves_locally,
     built_on,
@@ -50,6 +51,7 @@ from cadless.worker import (
     measure_locally,
     run_code,
     solids_request_cap,
+    write_whole_locally,
 )
 
 
@@ -96,8 +98,9 @@ class _Bounded:
     """Refuse a request that can carry solids past the cap, reading no more of it than the cap.
 
     A measurement, or a closure's build, which carries its stored solids: one
-    cap for both, since each is solids sent with their parts. A question of the
-    toolchain is held to a cap of its own, sized from every helper's name.
+    cap for both, since each is solids sent with their parts. A kit's whole,
+    which carries every distinct solid of the kit, is held to a cap of its own,
+    and so is a question of the toolchain, sized from every helper's name.
 
     The body is parsed whole before the route sees it, so a cap there would come
     after the memory was spent. A length it declares past the cap is refused
@@ -116,7 +119,7 @@ class _Bounded:
         if scope["path"] == "/toolchain":
             cap, carrying = _TOOLCHAIN_REQUEST_MAX, "naming helpers"
         else:
-            cap, carrying = solids_request_cap(Settings()), "carrying solids"
+            cap, carrying = solids_request_cap(Settings(), scope["path"]), "carrying solids"
         refused = JSONResponse(
             {"detail": f"a request {carrying} is at most {cap} bytes"}, status_code=413
         )
@@ -528,6 +531,48 @@ class MeasuresRequest(BaseModel):
     scale: Annotated[float, Field(gt=0, le=MOST_MM_PER_UNIT, allow_inf_nan=False)] = 1.0
     levels: bool = False
     timeout: float | None = None
+
+
+class WholeRequest(BaseModel):
+    """A kit's distinct solids and the parts that place them, to write its whole STEP
+    from, with no code to run and nothing to measure."""
+
+    name: Annotated[str, Field(max_length=NAME_MAX)] = ""
+    # Each solid's bytes in base64, in the kit's own units, as the store keeps them.
+    solids: Annotated[list[str], Field(min_length=1, max_length=MAX_PARTS)]
+    # A whole is of several parts: one part's own files are already its whole.
+    parts: Annotated[list[MeasuredPart], Field(min_length=2, max_length=MAX_PARTS)]
+    export_dir: str
+    # The kit's units -> mm, which the file is written in.
+    scale: Annotated[float, Field(gt=0, le=MOST_MM_PER_UNIT, allow_inf_nan=False)] = 1.0
+    timeout: float | None = None
+
+
+@app.post(WHOLE_ROUTE)
+def whole(req: WholeRequest, request: Request) -> dict:
+    """Write the whole STEP of the kit sent, each solid in it once, in a child that runs
+    no code and measures nothing.
+
+    Behind every guard a build is, as a measurement is: no build is running
+    while the solids of a kit are in this worker's hands, and the child is held
+    to the memory a whole is given, the request's clock and the caps on a build's
+    files.
+    """
+    return _guarded(
+        req.export_dir,
+        req.timeout,
+        request,
+        lambda export_dir, cfg, _settle: write_whole_locally(
+            {
+                "name": req.name,
+                "solids": req.solids,
+                "parts": [part.model_dump() for part in req.parts],
+                "scale": req.scale,
+            },
+            export_dir=export_dir,
+            config=cfg,
+        ),
+    )
 
 
 @app.post("/leaves")

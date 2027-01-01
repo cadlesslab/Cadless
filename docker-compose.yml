@@ -40,6 +40,10 @@ services:
       CADLESS_BAKE_EXEC_TIMEOUT_SECS: ${CADLESS_BAKE_EXEC_TIMEOUT_SECS:-300}
       # Passed through only when set, as on the api, so both hold the same cap.
       CADLESS_WORKER_MEASURE_MAX_BYTES:
+      # The same for the request a kit's whole STEP is written from.
+      CADLESS_WORKER_WHOLE_MAX_BYTES:
+      # Passed through only when set; only the worker writes a kit's whole STEP.
+      CADLESS_WORKER_WHOLE_MEMORY_BYTES:
       # Passed through only when set; only the worker measures, so only it reads it.
       CADLESS_WORKER_MEASURE_MEMORY_BYTES:
       # Passed through only when set; only the worker builds a closure's leaves.
@@ -128,6 +132,8 @@ services:
       CADLESS_WORKER_FILE_MAX_BYTES:
       CADLESS_WORKER_RUN_MAX_BYTES:
       CADLESS_WORKER_MEASURE_MAX_BYTES:
+      CADLESS_WORKER_WHOLE_MAX_BYTES:
+      CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS:
       CADLESS_SLICER_MAX_BYTES:
       CADLESS_SOLID_STORE_GRACE_SECS:
       CADLESS_SOLID_STORE_UNHELD_MAX_BYTES:

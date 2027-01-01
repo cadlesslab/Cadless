@@ -221,8 +221,17 @@ are not recalled, and the operator retires those.
   spent budget, send the package again soon and only the missing leaves are
   built; sent later, some are built again. While an import runs its leaves are
   kept in use, so the store collects none of them under it. A kit of more
-  than 64 parts keeps no whole STEP file and no measured motion, and the
-  answer's `rebuilt.note` says which limit left it without. A kit
+  than 64 parts keeps no measured motion, and the answer's `rebuilt.note`
+  says so; its whole STEP file is written from its stored solids by a worker
+  process that runs no code, for a kit of at most
+  `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` parts (2,000) whose solids come to at
+  most `CADLESS_WORKER_WHOLE_MAX_BYTES` (16 MiB; set on the API and the worker
+  alike). That process has `CADLESS_WORKER_WHOLE_MEMORY_BYTES` of memory
+  (512 MiB) and writes no file past `CADLESS_WORKER_FILE_MAX_BYTES`: a kit
+  whose whole needs more is imported without the file, and the note says
+  which limit it met; raise the limit and send the package again, and only
+  the whole is redone. To host a kit of about 550 parts, see "A kit of many
+  parts keeps its whole STEP" under [Upgrading](#upgrading). A kit
   that places one part is still rebuilt whole, as its script, within the 900 s
   above. A kit authored in other units than millimetres is rebuilt leaf by
   leaf as any other; the store keeps its solids in their own units, so its
@@ -292,6 +301,69 @@ are not recalled, and the operator retires those.
   the package again.
 
 ## Upgrading
+
+### A kit of many parts keeps its whole STEP
+From the release that writes a kit's whole STEP from its stored solids:
+
+- A kit of more than 64 parts now has its `assembly.step` (see "A kit is
+  rebuilt a leaf at a time" under [Importing packages](#importing-packages));
+  it still has no measured motion, and `rebuilt.note` says so. A kit imported
+  before this release gets the file when its package is sent again: its
+  leaves are stored, so only the whole is made.
+- The worker answers one more route for it, `POST /whole`; the API and the
+  worker must be of one release, as before.
+- Three settings bound it, all new: `CADLESS_IMPORT_KIT_WHOLE_MAX_PARTS` on
+  the API (2,000; `0` writes no such file), `CADLESS_WORKER_WHOLE_MAX_BYTES`
+  on the API and the worker alike (16 MiB of solids a request), and
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES` on the worker (512 MiB). Both defaults
+  are fixed numbers, the ones the measurement's settings have; neither
+  follows `CADLESS_WORKER_MEASURE_MAX_BYTES` or
+  `CADLESS_WORKER_MEASURE_MEMORY_BYTES` where those are changed. The second
+  is the memory the process that writes the
+  file may take, a setting of its own so that hosting a large kit gives no
+  measurement a larger budget. That process also writes no file past
+  `CADLESS_WORKER_FILE_MAX_BYTES`. A kit past any of them is imported
+  without the file, its note naming the one it met.
+- The worker runs one job at a time, so nothing runs beside that process. It
+  is started only where the worker's memory cap has room for its kernel, its
+  memory, the solids sent, the largest file a build may write and a holder;
+  otherwise the kit is imported without the file, the note names the
+  setting, and the worker's log says how much room it had and how much the
+  process may take. The check is what keeps that process from taking the
+  worker down with it: neither it nor a measuring process raises its own
+  `oom_score_adj`, so under a cap the kernel is as likely to end the
+  worker's service as the process past it. Where the worker's cgroup is of
+  version 1, or its cap cannot be read, nothing is checked, and the cap on
+  the worker's container is the only bound.
+- A whole past its memory is usually said as that, naming
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES`, whether its process says so itself or
+  ends on a signal. A kernel with no memory left can also stay inside a call
+  until the request's clock ends it; the note then says the whole STEP was
+  not written within that clock.
+- A worker of the release before this one has no `POST /whole`: an import
+  of a kit of more than 64 parts stops there, once its leaves are built and
+  stored, saying the worker is an earlier release without that route. Update
+  both and send the package again; only the whole is then made.
+- The whole's STEP states no time it was written at, as a stored solid's
+  states none: the same kit imported twice keeps the same bytes. The whole
+  STEP of a kit of at most 64 parts is written by the measuring process as
+  before, and still states the time.
+- Measured on a worker of two processors and 4,096 MiB, with two real kits.
+  The kit of 151 solids and 204 parts keeps its whole STEP at the defaults:
+  7.9 MB of solids sent, a file of 31.7 MB, written in 12 s by a process that
+  reached 724 MiB resident. The kit of 291 solids and 549 parts does not: its
+  solids come to 44 MB, past the 16 MiB a request carries by default, so it
+  is imported without the file and nothing is sent.
+- **To host a kit of about 550 parts**, set
+  `CADLESS_WORKER_WHOLE_MEMORY_BYTES` to 2,304 MiB (`2415919104`) on the
+  worker, and `CADLESS_WORKER_FILE_MAX_BYTES` to 320 MiB (`335544320`) and
+  `CADLESS_WORKER_WHOLE_MAX_BYTES` to 64 MiB (`67108864`) on the API and the
+  worker alike, on a worker of at least 4,096 MiB. Measured so: that kit's
+  whole is a file of 269.2 MB, 0.8 MB past the default cap on one file; its
+  process needs 2,176 MiB of memory (2,112 MiB is not enough), reaches
+  2,571 MiB resident and takes 73 s on two processors; and while its 44 MB
+  of solids are sent the API holds about 285 MiB more than before, and the
+  worker's service about 160 MiB more.
 
 ### A node edit may answer 202
 From backend 3.7.2:

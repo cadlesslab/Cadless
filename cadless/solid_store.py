@@ -533,6 +533,33 @@ def _undated(step: bytes) -> bytes:
     return step[:start] + _STEP_NO_TIME + step[end:]
 
 
+#: The most of a STEP file read to find its header's time: the header's first
+#: lines, with a name as long as a kit's may be.
+_STEP_HEAD_BYTES = 4096
+
+
+def undate_step_file(path: Path) -> bool:
+    """Replace, in the STEP file at ``path``, the time its header says it was written at
+    by the one a stored solid's states, as :func:`_undated` does of a file's
+    bytes; whether it was found and replaced.
+
+    In place, reading only the file's head: a kit's whole STEP is hundreds of
+    megabytes, and the time is as many bytes as what replaces it. The file is
+    opened without following a link. One that does not open as the writer's
+    does is left as it is and said in the log, as a stored solid's is.
+    """
+    held = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        found = _STEP_WRITTEN_AT.match(os.pread(held, _STEP_HEAD_BYTES, 0))
+        if found is None:
+            logger.warning("a whole STEP's header is not the writer's; its time is left in it")
+            return False
+        os.pwrite(held, _STEP_NO_TIME, found.start(1))
+        return True
+    finally:
+        os.close(held)
+
+
 def each_on_the_worker(config: Settings | None = None) -> MeasureEach:
     """A :data:`MeasureEach` that sends the stored solids to the worker in one request,
     which measures each apart, side by side, as :func:`on_the_worker` has one

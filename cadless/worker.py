@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 import cadless
-from cadless import _held, reaper
+from cadless import _held, _whole_child, reaper
 from cadless._worker_child import LEAF_SOLID, MEASURE, SEALED, SENTINEL, _processors
 from cadless.artifact_kinds import ASSEMBLY_FILES, PART_KINDS, SOLID_FILE, SOLID_KINDS, leaf_file
 from cadless.assembly_check import (
@@ -438,6 +438,11 @@ _ENDED_FROM_OUTSIDE = {
 }
 
 
+#: How the report of a child that held itself to a memory limit, and ended on a
+#: signal, closes: which of the two it was cannot be told.
+_OR_ITS_MEMORY = "a crash, or past its memory limit"
+
+
 def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[str, bool]:
     """What a child a signal ended, ``-returncode``, is reported as, and whether it ran out of time.
 
@@ -459,7 +464,7 @@ def ended_on_signal(returncode: int, *, memory_limited: bool = False) -> tuple[s
     except ValueError:
         name = f"signal {number}"
     if memory_limited:
-        return f"ended on {name}: a crash, or past its memory limit", False
+        return f"ended on {name}: {_OR_ITS_MEMORY}", False
     return f"crashed ({name})", False
 
 
@@ -981,6 +986,203 @@ def measure_each(
         error=whole.error or "the worker did not say what it measured of each solid",
     )
     return [nothing] * len(solids)
+
+
+def write_whole(
+    kit: dict,
+    *,
+    export_dir: str,
+    scale: float = 1.0,
+    config: Settings | None = None,
+    wall: float | None = None,
+) -> ExecResult:
+    """Have the worker write a kit's whole STEP from its solids, where no code runs, and
+    take the one file into ``export_dir``.
+
+    ``kit`` is ``{"name", "solids", "parts"}``: each distinct solid's bytes
+    once, in the kit's own units as the solid store keeps them, and the parts
+    that place them, in those units; ``scale`` is the millimetres one of them
+    is, which the file is written in. Nothing is measured and no file of a part
+    is written (:func:`write_whole_locally`), so the result names the file and
+    nothing else: ``assembly_step_path``.
+
+    ``wall`` is the clock the request runs on there, the bake clock where none
+    is given. One of a kit's requests, as :func:`run_items` sends with ``kit``:
+    a build that finds it ahead waits it out and goes before the kit's next.
+    Solids past ``worker_whole_max_bytes`` are refused with nothing sent.
+
+    Only ever on a worker: with no worker address it answers unavailable, as it
+    does where the worker is of a release without the route.
+    """
+    cfg = config or settings
+    if not cfg.worker_url:
+        return ExecResult(
+            ok=False,
+            unavailable=True,
+            error="writing a kit's whole needs a worker: it never runs beside the API",
+        )
+    size = sum(len(data) for data in kit["solids"])
+    if size > cfg.worker_whole_max_bytes:
+        return ExecResult(
+            ok=False,
+            error=f"the solids are {size} bytes, past the cap of {cfg.worker_whole_max_bytes}",
+        )
+    body = {
+        "name": kit["name"],
+        "solids": [base64.b64encode(data).decode("ascii") for data in kit["solids"]],
+        "parts": kit["parts"],
+        "scale": scale,
+    }
+    wall = cfg.bake_exec_timeout_secs if wall is None else wall
+    return _delegate(WHOLE_ROUTE, body, export_dir, cfg, wall, kit=True)
+
+
+def _whole_room(
+    config: Settings, sent: int, root: str, own: str, meminfo: str
+) -> tuple[int, int] | None:
+    """The memory this worker has room for and what a whole's process may take of
+    it, where the first is less; ``None`` where there is room, or none can be
+    told.
+
+    A worker runs one job at a time, so the process that writes a whole has no
+    leaf or measurement beside it: nothing is shared out, and what is asked is
+    only whether the worker's own cap holds one such process. That is the
+    kernel it loads, ``worker_whole_memory_bytes`` past it, the ``sent`` bytes
+    of solids in its temporary files and the largest file a build may write,
+    a worker's files being as a rule held in memory, and its holder. The room
+    is read as a leaf's is (:func:`_memory_room`), with what this worker's
+    own cgroup holds as files it has read counted as room: an import has just
+    read and written hundreds of them, and that memory is given up when asked
+    for. Where no cgroup has a cap the host's available memory is the room;
+    where neither reads, nothing is refused, as nothing is for a measurement.
+    """
+    where = _own_cgroup(root, own)
+    room = _memory_room(where, root)
+    if room == "max":
+        room = _available(meminfo)
+    elif isinstance(room, int):
+        room += _file_cache(where)
+    if not isinstance(room, int):
+        return None
+    processors = _processors(os.path.join(where, "cpu.max"))
+    needed = (
+        _KERNEL_BYTES
+        + _KERNEL_BYTES_PER_PROCESSOR * processors
+        + config.worker_whole_memory_bytes
+        + config.worker_file_max_bytes
+        + _HOLDER_BYTES
+        + sent
+    )
+    return None if room >= needed else (room, needed)
+
+
+def _file_cache(where: str) -> int:
+    """The bytes the cgroup ``where`` holds as files read or written, which it gives up
+    under pressure; none where its statistics do not read."""
+    try:
+        with open(os.path.join(where, "memory.stat"), encoding="ascii") as fh:
+            return sum(
+                int(line.split()[1])
+                for line in fh
+                if line.startswith(("inactive_file ", "active_file "))
+            )
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        return 0
+
+
+def write_whole_locally(
+    kit: dict,
+    *,
+    export_dir: str | None,
+    config: Settings,
+    root: str = "/sys/fs/cgroup",
+    own: str = "/proc/self/cgroup",
+    meminfo: str = "/proc/meminfo",
+) -> ExecResult:
+    """Write the whole STEP of the kit a request sent, in a child of this process that
+    runs no code (:mod:`cadless._whole_child`).
+
+    ``kit`` as :func:`write_whole` sends it, ``{"name", "solids", "parts",
+    "scale"}`` with each solid's bytes in base64. Each solid is written to a
+    file of its own in a directory only this job has, so the child reads one at
+    a time and never holds the request. The child is held as a measurement's
+    is, to a memory of its own: to ``worker_whole_memory_bytes`` past its
+    loaded kernel, to the clock ``config`` gives the job, and to the caps on
+    one file and on a run's files while it writes. It is started only where
+    this worker's memory has room for it (:func:`_whole_room`), read from the
+    cgroup under ``root`` that ``own`` names; refused there, nothing is
+    started. What it wrote is removed where it did not finish.
+
+    Raises ``RuntimeError`` where ``config`` names a worker: like a
+    measurement, a whole is only ever written on one.
+    """
+    if config.worker_url:
+        raise RuntimeError("a kit's whole is written on the worker, never in the API's process")
+    if not export_dir:
+        return ExecResult(ok=False, error="a whole is written into a directory, and none was named")
+    with tempfile.TemporaryDirectory() as tmp:
+        sent = 0
+        for place, data in enumerate(kit["solids"]):
+            try:
+                solid = base64.b64decode(data, validate=True)
+            except (ValueError, TypeError):
+                return ExecResult(ok=False, error=f"solid {place} is not a solid's bytes in base64")
+            with open(os.path.join(tmp, _whole_child.solid_name(place)), "wb") as fh:
+                fh.write(solid)
+            sent += len(solid)
+            del solid
+        short = _whole_room(config, sent, root, own, meminfo) if _HOLDS else None
+        if short is not None:
+            # How much room this worker has is its operator's to read, here.
+            logger.warning(
+                "a kit's whole was not started: this worker has room for %d bytes and the "
+                "whole's process may take %d (CADLESS_WORKER_WHOLE_MEMORY_BYTES)",
+                *short,
+            )
+            return ExecResult(
+                ok=False,
+                error=(
+                    "the worker has no room for the memory a whole's process is given "
+                    "(CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+                ),
+            )
+        kit_file = os.path.join(tmp, _whole_child.KIT)
+        with open(kit_file, "w", encoding="utf-8") as fh:
+            json.dump({**kit, "solids": len(kit["solids"])}, fh)
+        try:
+            before = build_files_in(export_dir)
+        except OSError as unread:
+            return ExecResult(ok=False, error=f"the export directory cannot be listed: {unread}")
+        ran = _run_child(
+            [kit_file, export_dir, str(config.worker_whole_memory_bytes)],
+            wall=config.exec_timeout_secs,
+            check=None,
+            kinds=None,
+            tmp=tmp,
+            config=config,
+            memory_limited=True,
+            module=_whole_child.MODULE,
+        )
+        if not ran.ok:
+            remove_written_since(export_dir, before)
+            if (ran.error or "").endswith(_OR_ITS_MEMORY):
+                # Ended on a signal, as the kernel often does at its limit:
+                # the limit is named, as the child names it where it can.
+                named = f"{ran.error} (CADLESS_WORKER_WHOLE_MEMORY_BYTES)"
+                ran = replace(ran, error=named)
+        return ran
+
+
+def _whole_read(payload: dict) -> ExecResult:
+    """What the child that writes a whole printed, or the worker sent of it: whether the
+    file was written and under what name, and nothing a build's result holds."""
+    if payload.get("ok") is not True:
+        return ExecResult(
+            ok=False,
+            error=_text(payload.get("error")) or "unknown error",
+            timed_out=payload.get("timed_out") is True,
+        )
+    return ExecResult(ok=True, assembly_step_path=_text(payload.get("assembly_step_path")))
 
 
 def measure_locally(
@@ -1991,8 +2193,13 @@ def _run_child(
     memory_limited: bool = False,
     leaf_memory: int | None = None,
     channel: _LeafChannel | None = None,
+    module: str | None = None,
 ) -> ExecResult:
     """Run the child with ``args`` on the clock ``wall``, under the limits every run has.
+
+    ``module`` names another module of the engine to run in the build child's
+    place, one that runs no code and reports as :func:`_whole_read` reads: it
+    is started with ``args`` and the clock, held and limited as the child is.
 
     The check request and the kinds asked for follow ``args`` wherever the
     child's mode reads them, and the request's file is written into ``tmp``.
@@ -2012,7 +2219,10 @@ def _run_child(
     """
     memory_limited = memory_limited or leaf_memory is not None
     cpu = _cpu_secs(wall)
-    cmd = child_command([*args, str(wall)], held_leaf=channel is not None)
+    if module is None:
+        cmd = child_command([*args, str(wall)], held_leaf=channel is not None)
+    else:
+        cmd = [sys.executable, "-m", module, *args, str(wall)]
     if check is not None:
         # A file rather than an argument: a request grows with the number of
         # parts, and how long one argument may be is the system's to set.
@@ -2096,6 +2306,8 @@ def _run_child(
         else:
             said = f"the build's process reported success, then ended: {ended[0]}"
         return ExecResult(ok=False, error=said, timed_out=ended is not None and ended[1])
+    if module is not None:
+        return _whole_read(payload)
     return _read_result(payload, _repair_context_from_payload(payload))
 
 
@@ -2257,7 +2469,7 @@ _NO_ANSWER_STATUSES = frozenset({502, 503, 504})
 #: The routes a worker of an earlier release does not have. Asked of one, it
 #: answers that it has no such route, which says nothing of the job: there is
 #: no worker here to do it. Every worker has ``/run``, so a build is not one.
-_LATER_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
+_LATER_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures", "/whole"})
 
 #: How the answer opens where the worker has no such route.
 _EARLIER_RELEASE = "the worker is of a release that cannot do this"
@@ -2271,11 +2483,18 @@ def of_an_earlier_release(result: ExecResult) -> bool:
 
 #: The routes whose requests carry solids, a measurement's and a closure's: the
 #: worker reads no more of one than :func:`solids_request_cap`.
-SOLIDS_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures"})
+SOLIDS_ROUTES = frozenset({"/measure", "/items", "/leaves", "/measures", "/whole"})
+
+#: The route a kit's whole STEP is written by, of the solids its request carries.
+WHOLE_ROUTE = "/whole"
 
 
-def solids_request_cap(cfg: Settings) -> int:
+def solids_request_cap(cfg: Settings, route: str | None = None) -> int:
     """The most bytes of a request carrying solids the worker reads, and the api sends.
+
+    ``route`` is the route asked: a whole's request (:data:`WHOLE_ROUTE`)
+    carries every distinct solid of a kit, and is read to a cap of its own,
+    ``worker_whole_max_bytes``; every other to a measurement's.
 
     The cap's solid bytes in base64, a third larger, and a kilobyte a part, for
     as many parts as a build may have, for each part's names, groups, colour and
@@ -2283,7 +2502,8 @@ def solids_request_cap(cfg: Settings) -> int:
     parts take more on average, written out, is refused, and so is one whose
     recipes or params take what its solids leave.
     """
-    return cfg.worker_measure_max_bytes * 4 // 3 + MAX_PARTS * 1024
+    solids = cfg.worker_whole_max_bytes if route == WHOLE_ROUTE else cfg.worker_measure_max_bytes
+    return solids * 4 // 3 + MAX_PARTS * 1024
 
 
 class _Turn:
@@ -2438,7 +2658,7 @@ def _delegate(
     out would read as a busy worker.
     """
     if route in SOLIDS_ROUTES:
-        refused = _too_large(len(_request(body, None, wall)), cfg)
+        refused = _too_large(len(_request(body, None, wall)), cfg, route)
         if refused is not None:
             return refused
     arrived = time.monotonic()
@@ -2536,7 +2756,7 @@ def _run_remote(
             )
     try:
         payload = _request(body, run_dir, wall)
-        refused = _too_large(len(payload), cfg) if route in SOLIDS_ROUTES else None
+        refused = _too_large(len(payload), cfg, route) if route in SOLIDS_ROUTES else None
         if refused is not None:
             return refused
         while True:
@@ -2724,9 +2944,10 @@ def _read_bounded(resp, deadline: float, most: int) -> bytes:
     return b"".join(chunks)
 
 
-def _too_large(size: int, cfg: Settings) -> ExecResult | None:
-    """The refusal of a request carrying solids of ``size`` bytes, or ``None`` where the worker reads it."""
-    cap = solids_request_cap(cfg)
+def _too_large(size: int, cfg: Settings, route: str | None = None) -> ExecResult | None:
+    """The refusal of a request carrying solids of ``size`` bytes to ``route``, or ``None``
+    where the worker reads it."""
+    cap = solids_request_cap(cfg, route)
     if size <= cap:
         return None
     return ExecResult(
@@ -2831,6 +3052,8 @@ def _exchanged(
             ),
             True,
         )
+    if route == WHOLE_ROUTE:
+        return _whole_read(data), True
     rc = data.get("repair_context")
     result = _read_result(
         data,

@@ -270,6 +270,38 @@ class Settings(BaseSettings):
     # costs most, and that goes by the solid's surface, not its bytes: a solid
     # whose mesh needs more than this is not written here.
     worker_measure_memory_bytes: int = 512 * 1024 * 1024
+    # The most solid bytes the request for a kit's whole STEP may send the
+    # worker: the kit's distinct solids, as the store keeps them, sent once
+    # each. A cap of its own, since the whole of a kit of hundreds of solids
+    # holds more than one measurement carries; the api holds a request of this
+    # many bytes, a third larger as base64 and again as it is written, and the
+    # worker as much while it reads one, so it is what one kit's import may
+    # take of each for the moment it is sent. A kit past it keeps no whole
+    # STEP, and its import says so. A default of its own, 16 MiB, the number
+    # a measurement's cap has and no setting that follows it: changing the
+    # measurement's leaves this where it is. It is about what the whole's
+    # memory below writes a file of: raised alone, a kit past that memory is
+    # sent all the same, for a file it does not get. Set on the api and the
+    # worker alike.
+    worker_whole_max_bytes: int = Field(16 * 1024 * 1024, gt=0)
+    # The memory the process that writes a kit's whole STEP may take past the
+    # kernel it loads, and that process is held to it. A setting of its own,
+    # with a default of its own, 512 MiB: the number a measurement's memory
+    # has, which it does not follow where that one is changed. So hosting one
+    # large kit does not give every measurement the worker makes a larger
+    # budget. The
+    # worker starts that process only where its memory cap has room for this,
+    # the process's kernel, the solids sent, the largest file a build may
+    # write and a holder, and it runs no other job beside it. Only the worker
+    # reads it.
+    worker_whole_memory_bytes: int = Field(512 * 1024 * 1024, gt=0)
+    # The most parts of a kit rebuilt a leaf at a time whose whole STEP is
+    # written from its stored solids. The file grows with the distinct solids,
+    # not the parts, each of which adds a placement, so the default is every
+    # part a kit may place; lower, a kit of more parts keeps no whole STEP and
+    # its import says so, and at zero none is written for any kit past the
+    # parts one process measures. Operator-only.
+    import_kit_whole_max_parts: int = Field(default=2000, ge=0)
     # The private data one leaf of a closure may map past the kernel it loads,
     # on Linux: past it the leaf's own allocations fail. The same whether the
     # leaf is built alone or beside others, so how many share the worker never
