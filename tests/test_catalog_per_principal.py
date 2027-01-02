@@ -264,7 +264,11 @@ def test_an_item_of_the_shared_catalogue_is_everyones_and_none_of_theirs_to_chan
     assert refused.status_code == 403, refused.text
     for who in (ALICE, BOB):
         item = listed(client, who)["l-bracket"]
-        assert (item["project_id"], item["removable"]) == (shared_pid, False)
+        assert (item["project_id"], item["removable"], item["unverified"]) == (
+            shared_pid,
+            False,
+            False,
+        )
     assert asyncio.run(store.get_project(shared_pid)).owner == SYSTEM_KEY
     assert importer.imported_item_dir("l-bracket", holder=SHARED) is not None
     assert received_root(SHARED) == settings.data_dir / "imported-catalog"
@@ -334,6 +338,8 @@ def test_a_principal_removes_their_own_copy_whose_files_are_gone_beside_a_shared
     removed = client.delete("/catalog/l-bracket", headers=as_(ALICE))
 
     assert (row["project_id"], row["files_missing"], row["removable"]) == (own, True, True)
+    # Nothing of theirs is left to vouch for it, whatever the shared one is.
+    assert row["unverified"] is True
     assert removed.status_code == 204, removed.text
     assert listed(client, ALICE)["l-bracket"]["project_id"] == shared_pid
 

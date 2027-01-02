@@ -383,7 +383,14 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     # looking like a record with no files, and the panel would offer to clear
     # items that are sitting right there.
     disk = await asyncio.to_thread(_disk_view, holder)
-    previews = await asyncio.to_thread(partial(preview_items, list(shown), holder=holder))
+    # Each item is vouched for by its own holder's catalogue; `shown` holds one
+    # item per id, so the answers can be pooled.
+    by_holder: dict[str, list[str]] = defaultdict(list)
+    for house_id, project in shown.items():
+        by_holder[holder_for(project.owner)].append(house_id)
+    previews: set[str] = set()
+    for owner, ids in by_holder.items():
+        previews |= await asyncio.to_thread(partial(preview_items, ids, holder=owner))
     items: list[CatalogItem] = []
     for house_id, project in shown.items():
         pid = project.id

@@ -727,8 +727,8 @@ def _remember[W: (_ReceivedWalk, RootScan)](root: Path, walk: Callable[[Path], W
 
 
 def preview_items(item_ids: Iterable[str], *, holder: str) -> frozenset[str]:
-    """Which of these catalog ids, as ``holder`` sees them, may be shown only as an
-    unverified preview.
+    """Which of these catalog ids, as items of ``holder``'s catalogue, may be
+    shown only as an unverified preview.
 
     ADR-0011 rule 2: a package's own files are served only as a preview until
     the engine has rebuilt them or a trusted signer's signature stood in for the
@@ -744,9 +744,9 @@ def preview_items(item_ids: Iterable[str], *, holder: str) -> frozenset[str]:
     An id that neither root can be shown to hold has nothing to vouch for the
     files loaded under it.
 
-    The received roots ``holder`` sees are asked in turn, its own first, as
-    their copies win when loaded; an id one of them could not be shown not to
-    hold is decided there, as a preview, and not handed on to the next.
+    Only ``holder``'s own received root is asked before the bundled one: a
+    principal's own item and a shared one may share an id, and the files of
+    one vouch nothing for the other's.
 
     One walk of each root for the whole batch, so a listing asks once, and the
     walk is remembered until a root's items change (`_remember`), so asking for
@@ -756,30 +756,30 @@ def preview_items(item_ids: Iterable[str], *, holder: str) -> frozenset[str]:
     if not wanted:
         return frozenset()
     previews: set[str] = set()
-    for root in received_roots_seen_by(holder):
-        received = _remember(root, _received_walk)
-        for item_id in wanted & received.items.keys():
-            item_dir = received.items[item_id]
-            source = read_source_json(item_dir)
-            # TECH-DEBT: copies made from a signed item are not recalled when its
-            # signer's key is withdrawn / record the vouching key on a copy's
-            # versions and re-check it
-            if not was_rebuilt(source, _manifest_document(item_dir), settings.trusted_signers):
-                previews.add(item_id)
-        wanted -= received.items.keys()
-        # An unread path two levels down is one item's directory; anything higher
-        # is a root or a domain that could have held any id.
-        unread_items = {path.name for path in received.unread if path.parent.parent == root}
-        blind = any(path.parent.parent != root for path in received.unread)
-        unknown = {
-            item_id
-            for item_id in wanted
-            if blind or _dir_name(item_id) in unread_items or _unclaimed_places_under(root, item_id)
-        }
-        previews |= unknown
-        wanted -= unknown
-        if not wanted:
-            return frozenset(previews)
+    root = received_root(holder)
+    received = _remember(root, _received_walk)
+    for item_id in wanted & received.items.keys():
+        item_dir = received.items[item_id]
+        source = read_source_json(item_dir)
+        # TECH-DEBT: copies made from a signed item are not recalled when its
+        # signer's key is withdrawn / record the vouching key on a copy's
+        # versions and re-check it
+        if not was_rebuilt(source, _manifest_document(item_dir), settings.trusted_signers):
+            previews.add(item_id)
+    wanted -= received.items.keys()
+    # An unread path two levels down is one item's directory; anything higher
+    # is a root or a domain that could have held any id.
+    unread_items = {path.name for path in received.unread if path.parent.parent == root}
+    blind = any(path.parent.parent != root for path in received.unread)
+    unknown = {
+        item_id
+        for item_id in wanted
+        if blind or _dir_name(item_id) in unread_items or _unclaimed_places_under(root, item_id)
+    }
+    previews |= unknown
+    wanted -= unknown
+    if not wanted:
+        return frozenset(previews)
     startup = _remember(settings.catalog_root, scan_root)
     previews |= {item_id for item_id in wanted if not startup.claims(item_id)}
     return frozenset(previews)

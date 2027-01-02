@@ -375,3 +375,56 @@ def test_a_holder_s_ledger_is_found_from_the_shared_one_only(tmp_path):
 
     with pytest.raises(ValueError):
         alices.for_holder("platform:bob")
+
+
+def _busy_once(monkeypatch):
+    """Make the next removal of a ledger entry find the ledger busy."""
+    removes = Ledger.remove
+    calls = 0
+
+    def busy_once(self, house_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LedgerBusy("another writer")
+        removes(self, house_id)
+
+    monkeypatch.setattr(Ledger, "remove", busy_once)
+
+
+def test_an_item_whose_project_is_given_stays_given_though_its_entry_cannot_be_cleared(
+    importing, tmp_path, monkeypatch
+):
+    store, ledger, pids = _as_before(tmp_path)
+    _busy_once(monkeypatch)
+
+    asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert importer.imported_item_dir("alices", holder="platform:alice") is not None
+    assert importer.imported_item_dir("alices", holder=SHARED) is None
+    assert asyncio.run(loader.move_received_to_holders(store, ledger)) == ["alices"]
+    assert asyncio.run(store.get_project(pids["alices"])).owner == "platform:alice"
+    assert ledger.get("alices") is None
+    assert sorted(asyncio.run(store.catalog_item_ids())) == sorted(pids.values())
+
+
+def test_a_principal_s_own_item_behind_a_stale_shared_entry_is_never_made_shared(
+    importing, tmp_path, monkeypatch
+):
+    """An earlier removal left the shared entry of an id the principal has
+    since received for themselves."""
+    store, ledger = _store(tmp_path), Ledger(tmp_path / "catalog-ledger.json")
+    placed = import_package(
+        read_cls(packed(write_item(tmp_path / "authored", "kit"))),
+        origin="a file",
+        holder="platform:alice",
+    )
+    pid = asyncio.run(load_house(store, ledger, placed.item_dir))
+    ledger.put_back("kit", {"step_count": 1, "source": {importer.INSTALLED_BY: "platform:alice"}})
+    _busy_once(monkeypatch)
+
+    asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert importer.imported_item_dir("kit", holder="platform:alice") == placed.item_dir
+    assert importer.imported_item_dir("kit", holder=SHARED) is None
+    assert asyncio.run(store.get_project(pid)).owner == "platform:alice"

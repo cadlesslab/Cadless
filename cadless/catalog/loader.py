@@ -1035,8 +1035,8 @@ async def _refile_moved(store: AnyStore, ledger: Ledger, entries: dict) -> list[
     installer in its copy of ``source.json``, the installer's root holds the
     id, and the shared root no longer does. That entry is removed last, so a
     process stopped partway leaves it, and the next start finishes the rest.
-    An item that cannot be filed is put back (:func:`_move_back`), to be
-    given at a later start.
+    An item that cannot be filed while the build's project still stands for
+    it is put back (:func:`_move_back`), to be given at a later start.
     """
     build = system_view(store)
     shared = {item_id for item_id, _ in await asyncio.to_thread(received_items_of, SHARED)}
@@ -1058,7 +1058,12 @@ async def _refile_moved(store: AnyStore, ledger: Ledger, entries: dict) -> list[
             await _refile(build, catalogue_view(store, holder), ledger, item_id, entry, holder)
         except (LedgerBusy, LedgerUnreadable, OSError, sqlite3.Error):
             logger.exception("could not give %s to the principal who placed it", item_id)
-            await asyncio.to_thread(_move_back, item_id, holder)
+            # Only while the build's project still stands for the files: once it
+            # is the principal's, the item is theirs, and the entry left behind
+            # is removed by a later start. Nor are files put back that no start
+            # moved, behind an entry an earlier removal could not clear.
+            if await build.project_id_for_catalog_item(item_id) is not None:
+                await asyncio.to_thread(_move_back, item_id, holder)
             continue
         filed.append(item_id)
     return filed
