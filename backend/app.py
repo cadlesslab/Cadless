@@ -283,17 +283,23 @@ async def _autoload_catalog(store: Store) -> None:
     the roots hold no domain directories, so environments without a catalog
     (most tests) are unaffected.
 
-    Two roots, not one. Bundled items ship with the image and the deployment
-    mounts them read-only, so what a user receives is written under the data
-    directory instead — and this is the only thing that reads either off disk.
-    A root left out here is a root whose items vanish at the next restart.
+    Two kinds of root, not one. Bundled items ship with the image and the
+    deployment mounts them read-only, so what a user receives is written under
+    the data directory instead: the shared catalogue's root, and each
+    principal's own — and this is the only thing that reads any of them off
+    disk. A root left out here is a root whose items vanish at the next restart.
     """
     from backend.catalog_state import ledger_for
     from cadless.catalog.domains import all_domains
-    from cadless.catalog.holders import SHARED
+    from cadless.catalog.holders import holder_roots
     from cadless.catalog.importer import imported_domain_dir
     from cadless.catalog.ledger import LedgerUnreadable
-    from cadless.catalog.loader import backfill_catalog_item_ids, load_all, settle_set_aside
+    from cadless.catalog.loader import (
+        backfill_catalog_item_ids,
+        load_all,
+        move_received_to_holders,
+        settle_set_aside,
+    )
 
     ledger = ledger_for(store)
     # First: a process stopped while it replaced a loaded item left that
@@ -321,6 +327,15 @@ async def _autoload_catalog(store: Store) -> None:
         # record of the mapping was the file just set aside, or one that never
         # loaded an item -- loading finds the project each item was loaded as,
         # as every start does, rather than adding a second beside it.
+    # Before the loads, which load each holder's items from its own root.
+    try:
+        given = await move_received_to_holders(store, ledger)
+    except Exception:  # left shared, as they were, and tried again at the next start
+        logger.exception("could not give principals the items placed for them")
+    else:
+        if given:
+            logger.info("gave %d received item(s) to the principals who placed them", len(given))
+    holders = [holder for holder, _ in await asyncio.to_thread(lambda: list(holder_roots()))]
     for domain in all_domains():
         # An earlier load is taken from the catalog the app ships, and never for
         # an item received: a person's own project, published and imported back,
@@ -329,7 +344,7 @@ async def _autoload_catalog(store: Store) -> None:
         # were marked is loaded beside that load instead, which leaves it editable.
         for catalog_dir, adopt_earlier in (
             (settings.domain_catalog_dir(domain.key), True),
-            (imported_domain_dir(domain.key, holder=SHARED), False),
+            *((imported_domain_dir(domain.key, holder=holder), False) for holder in holders),
         ):
             if not catalog_dir.is_dir():
                 continue

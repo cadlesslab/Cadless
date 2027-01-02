@@ -416,6 +416,11 @@ def _received_items(unread: list[Path] | None = None, *, holder: str) -> Iterato
     return _received_items_under(received_root(holder), unread)
 
 
+def received_items_of(holder: str) -> list[tuple[str, Path]]:
+    """``holder``'s received items, each id and its directory."""
+    return list(_received_items(holder=holder))
+
+
 def _received_items_under(
     root: Path, unread: list[Path] | None = None
 ) -> Iterator[tuple[str, Path]]:

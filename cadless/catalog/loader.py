@@ -26,11 +26,22 @@ from cadless.catalog.catalog_node import CatalogNode, item_node, ladder_node
 from cadless.catalog.confined import flatten
 from cadless.catalog.domains import get_domain
 from cadless.catalog.flatten import MOST_LOAD_SECONDS, FlattenRefused
-from cadless.catalog.holders import SHARED, holder_of, holder_roots, is_received
+from cadless.catalog.holders import (
+    SHARED,
+    claim_root,
+    holder_for,
+    holder_of,
+    holder_roots,
+    is_received,
+    received_root,
+)
 from cadless.catalog.importer import (
+    INSTALLED_BY,
     CatalogImportUnavailable,
     discard_item_dir,
     imported_item_dir,
+    installer_of,
+    received_items_of,
     stored_closure,
     stored_roots_named,
 )
@@ -936,6 +947,94 @@ async def _clearable_ids(store: AnyStore, ledger: Ledger) -> set[str]:
     except LedgerUnreadable:
         logger.warning("catalog ledger unreadable; clearing only what the db records")
     return ids
+
+
+def _move_to_installers() -> list[str]:
+    """Move each item of the shared received root whose ``source.json`` names a
+    principal other than this machine's own user into that principal's root,
+    where it sits as it sat; the ids moved.
+
+    One rename each, within the data directory, so an item is in one root or
+    the other and never in both or neither. One that cannot be moved, or whose
+    place is taken, stays shared, logged.
+    """
+    shared = received_root(SHARED)
+    moved: list[str] = []
+    for item_id, item_dir in received_items_of(SHARED):
+        installer = installer_of(item_dir)
+        holder = holder_for(installer) if installer is not None else SHARED
+        if holder == SHARED:
+            continue
+        try:
+            target = claim_root(holder) / item_dir.relative_to(shared)
+            if target.exists():
+                logger.warning(
+                    "left %s shared: its place in its installer's catalogue is taken", item_dir
+                )
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(item_dir, target)
+        except (OSError, ValueError):
+            logger.exception("could not move %s into its installer's catalogue", item_dir)
+            continue
+        moved.append(item_id)
+    return moved
+
+
+async def _refile_moved(store: AnyStore, ledger: Ledger) -> list[str]:
+    """File under its holder what was loaded of each item :func:`_move_to_installers`
+    moved: its project and its ledger entry. The ids filed.
+
+    What says an entry is a moved item's is the entry itself: it names the
+    installer in its copy of ``source.json``, the installer's root holds the
+    id, and the shared root no longer does. That entry is removed last, so a
+    process stopped partway leaves it, and the next start finishes the rest.
+    A row the installer's start loaded meanwhile is theirs already, and the
+    build's copy beside it is a duplicate of nothing anyone else holds.
+    """
+    build = system_view(store)
+    filed: list[str] = []
+    for item_id, entry in (await asyncio.to_thread(ledger.entries)).items():
+        source = entry.get("source") if isinstance(entry, dict) else None
+        installer = source.get(INSTALLED_BY) if isinstance(source, dict) else None
+        if not isinstance(installer, str) or holder_for(installer) == SHARED:
+            continue
+        holder = holder_for(installer)
+        if await asyncio.to_thread(partial(imported_item_dir, item_id, holder=SHARED)):
+            continue
+        if not await asyncio.to_thread(partial(imported_item_dir, item_id, holder=holder)):
+            continue
+        own = catalogue_view(store, holder)
+        theirs = ledger.for_holder(holder)
+        if await asyncio.to_thread(theirs.get, item_id) is None:
+            await asyncio.to_thread(theirs.put_back, item_id, entry)
+        shared_row = await build.project_id_for_catalog_item(item_id)
+        if shared_row is not None:
+            if await own.project_id_for_catalog_item(item_id) is None:
+                await own.set_catalog_item_id(shared_row, item_id)
+            else:
+                await build.delete_project(shared_row)
+        await asyncio.to_thread(ledger.remove, item_id)
+        filed.append(item_id)
+    return filed
+
+
+async def move_received_to_holders(store: AnyStore, ledger: Ledger) -> list[str]:
+    """Give each principal the received items an earlier release placed in the
+    shared catalogue for them; the ids given.
+
+    Before every principal had a catalogue of their own, what anyone received
+    was placed in the shared one, recording who placed it. Each such item
+    moves to that principal, files, project and ledger entry, so it is theirs
+    as what they receive now is. An item recording this machine's own user, or
+    nobody (one placed before placers were recorded), stays shared.
+
+    Run at a start, before the loads: it is idempotent, and a start after one
+    stopped partway finishes what that one began.
+    """
+    moved = await asyncio.to_thread(_move_to_installers)
+    filed = await _refile_moved(store, ledger)
+    return sorted(set(moved) | set(filed))
 
 
 async def backfill_catalog_item_ids(store: Store, ledger: Ledger) -> int:

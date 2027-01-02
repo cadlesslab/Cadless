@@ -318,3 +318,32 @@ def test_a_principal_s_own_catalogue_item_is_read_only_to_them(hosted, method, p
         answer = client.request(method.upper(), url, headers=as_(ALICE))
     assert answer.status_code == 403, answer.text
     assert "read-only" in answer.json()["detail"]
+
+
+def test_a_start_loads_each_principal_s_items_under_them_and_gives_them_theirs(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    rebuild_without_a_worker(monkeypatch)
+    # On disk before the start: one item in alice's own catalogue, and one an
+    # earlier release placed in the shared catalogue for bob.
+    import_package(read_cls(_bracket(tmp_path)), origin="a file", holder=ALICE)
+    shared = write_item(tmp_path / "authored-shared", "bobs-kit")
+    import_package(read_cls(packed(shared)), origin="a file", installed_by=BOB)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    register_principal_resolver(_by_header)
+    try:
+        with TestClient(create_app(store=store)) as client:
+            seen = {who: listed(client, who) for who in (ALICE, BOB, "platform:carol")}
+    finally:
+        _unregister()
+
+    assert sorted(seen[ALICE]) == ["l-bracket"]
+    assert sorted(seen[BOB]) == ["bobs-kit"]
+    assert seen["platform:carol"] == {}
+    owners = {
+        item: asyncio.run(store.get_project(pid)).owner
+        for pid, item in asyncio.run(store.catalog_item_ids()).items()
+    }
+    assert owners == {"l-bracket": ALICE, "bobs-kit": BOB}

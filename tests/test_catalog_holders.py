@@ -6,7 +6,7 @@ import logging
 
 import pytest
 
-from cadless.catalog import holders, loader
+from cadless.catalog import holders, importer, loader
 from cadless.catalog.holders import (
     SHARED,
     claim_root,
@@ -16,13 +16,18 @@ from cadless.catalog.holders import (
     received_root,
     received_roots_seen_by,
 )
-from cadless.catalog.importer import CatalogImportConflict, import_package, imported_catalog_root
+from cadless.catalog.importer import (
+    CatalogImportConflict,
+    import_package,
+    imported_catalog_root,
+    read_cls,
+)
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house, remove_imported_house
 from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY
 from cadless.store import Store
-from tests.cls_fixtures import rebuild_without_a_worker
+from tests.cls_fixtures import packed, rebuild_without_a_worker, write_item
 from tests.test_catalog_import import package
 
 
@@ -204,3 +209,76 @@ def test_a_principal_s_copy_loads_beside_a_shared_one_of_its_id(importing, tmp_p
     assert alice_pid != shared_pid
     assert asyncio.run(store.get_project(alice_pid)).owner == "platform:alice"
     assert asyncio.run(store.get_project(shared_pid)).owner == SYSTEM_KEY
+
+
+def _placed_before(tmp_path, name: str, installed_by: str | None):
+    """An item an earlier release placed in the shared catalogue and loaded there."""
+    return import_package(
+        read_cls(packed(write_item(tmp_path / f"authored-{name}", name))),
+        origin="a file",
+        installed_by=installed_by,
+    )
+
+
+def _as_before(tmp_path):
+    """Three items an earlier release placed: for a principal, for this machine's
+    own user, and before placers were recorded; all shared, all loaded."""
+    store, ledger = _store(tmp_path), Ledger(tmp_path / "catalog-ledger.json")
+    placed = {
+        "alices": _placed_before(tmp_path, "alices", "platform:alice"),
+        "locals": _placed_before(tmp_path, "locals", LOCAL.key),
+        "nobodys": _placed_before(tmp_path, "nobodys", None),
+    }
+    pids = {name: asyncio.run(load_house(store, ledger, p.item_dir)) for name, p in placed.items()}
+    return store, ledger, pids
+
+
+def test_a_start_gives_a_principal_what_an_earlier_release_placed_for_them(importing, tmp_path):
+    store, ledger, pids = _as_before(tmp_path)
+
+    given = asyncio.run(loader.move_received_to_holders(store, ledger))
+    again = asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert (given, again) == (["alices"], [])
+    owners = {name: asyncio.run(store.get_project(pid)).owner for name, pid in pids.items()}
+    assert owners == {"alices": "platform:alice", "locals": SYSTEM_KEY, "nobodys": SYSTEM_KEY}
+    assert importer.imported_item_dir("alices", holder="platform:alice") is not None
+    assert importer.imported_item_dir("alices", holder=SHARED) is None
+    assert sorted(ledger.entries()) == ["locals", "nobodys"]
+    assert ledger.for_holder("platform:alice").get("alices") is not None
+    # A start's load of it finds it loaded, as it was, under its principal.
+    moved = importer.imported_item_dir("alices", holder="platform:alice")
+    assert asyncio.run(load_house(store, ledger, moved)) is None
+    assert sorted(asyncio.run(store.catalog_item_ids())) == sorted(pids.values())
+
+
+def test_a_start_finishes_giving_what_a_stopped_one_only_moved(importing, tmp_path):
+    store, ledger, pids = _as_before(tmp_path)
+    assert loader._move_to_installers() == ["alices"]  # and then the process stopped
+
+    given = asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert given == ["alices"]
+    assert asyncio.run(store.get_project(pids["alices"])).owner == "platform:alice"
+    assert ledger.get("alices") is None
+    assert ledger.for_holder("platform:alice").get("alices") is not None
+
+
+def test_a_start_drops_the_builds_copy_of_what_a_principal_loaded_meanwhile(importing, tmp_path):
+    """A start moved the item and then could not file its rows: its loads made the
+    principal a project of their own, beside the build's."""
+    store, ledger, pids = _as_before(tmp_path)
+    loader._move_to_installers()
+    theirs = asyncio.run(
+        load_house(store, ledger, importer.imported_item_dir("alices", holder="platform:alice"))
+    )
+
+    asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert asyncio.run(store.get_project(pids["alices"])) is None
+    assert asyncio.run(store.catalog_item_ids()) == {
+        theirs: "alices",
+        pids["locals"]: "locals",
+        pids["nobodys"]: "nobodys",
+    }
+    assert ledger.get("alices") is None
