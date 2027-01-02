@@ -1,5 +1,6 @@
 """Catalog CLI tests (Phase 1)."""
 
+import asyncio
 import errno
 import json
 import os
@@ -550,3 +551,99 @@ def test_toolchain_says_a_server_s_answer_could_not_be_read_and_never_fails_on_i
     with pytest.raises(toolchain_report.ReportUnreadable) as refused:
         toolchain_report.expected(f"{address}/t.json")
     assert said in str(refused.value) and "\x1b" not in str(refused.value)
+
+
+# --- remove: the shared catalog's received items, as this machine's own user ---
+
+
+@pytest.fixture
+def received(tmp_path, monkeypatch):
+    """A store, a ledger and somewhere to receive items, with nothing bundled."""
+    from cadless.config import settings
+    from tests.cls_fixtures import rebuild_without_a_worker
+
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    rebuild_without_a_worker(monkeypatch)
+    store = _store(tmp_path)
+    asyncio.run(store.init())
+    return store, Ledger(tmp_path / "catalog-ledger.json")
+
+
+def _placed(tmp_path: Path, store: Store, ledger: Ledger, *, holder: str, installed_by=None):
+    from cadless.catalog.importer import import_package, read_cls
+    from cadless.catalog.loader import load_house
+    from tests.cls_fixtures import packed, write_item
+
+    authored = write_item(tmp_path / f"authored-{len(list(tmp_path.iterdir()))}")
+    placed = import_package(
+        read_cls(packed(authored)), origin="a file", installed_by=installed_by, holder=holder
+    )
+    return asyncio.run(load_house(store, ledger, placed.item_dir))
+
+
+def test_remove_takes_a_shared_received_item_that_names_nobody_off_this_machine(
+    received, tmp_path, capsys
+):
+    from cadless.catalog.holders import SHARED
+    from cadless.catalog.importer import imported_item_dir
+
+    store, ledger = received
+    _placed(tmp_path, store, ledger, holder=SHARED)
+
+    code = main(["remove", "--id", "l-bracket"], store=store, ledger=ledger)
+
+    assert code == 0, capsys.readouterr().out
+    assert imported_item_dir("l-bracket", holder=SHARED) is None
+    assert asyncio.run(store.catalog_item_ids()) == {}
+    assert ledger.get("l-bracket") is None
+
+
+def test_remove_refuses_a_bundled_item_and_removes_nothing(received, tmp_path, capsys):
+    from cadless.catalog.loader import load_house
+    from cadless.config import settings
+    from tests.cls_fixtures import write_item
+
+    store, ledger = received
+    pid = asyncio.run(
+        load_house(store, ledger, write_item(settings.domain_catalog_dir("mechanical")))
+    )
+
+    code = main(["remove", "--id", "l-bracket"], store=store, ledger=ledger)
+
+    assert code == 1
+    assert "startup" in capsys.readouterr().out
+    assert asyncio.run(store.catalog_item_ids()) == {pid: "l-bracket"}
+
+
+@pytest.mark.parametrize("held", ["by nobody", "by a principal"])
+def test_remove_refuses_an_id_the_shared_catalog_has_no_received_item_of(
+    received, tmp_path, capsys, held
+):
+    store, ledger = received
+    if held == "by a principal":
+        _placed(tmp_path, store, ledger, holder="platform:alice", installed_by="platform:alice")
+    before = asyncio.run(store.catalog_item_ids())
+
+    code = main(["remove", "--id", "l-bracket"], store=store, ledger=ledger)
+
+    assert code == 1
+    assert "no received item" in capsys.readouterr().out
+    assert asyncio.run(store.catalog_item_ids()) == before
+
+
+def test_import_places_an_id_a_principal_holds_in_the_shared_catalog(received, tmp_path, capsys):
+    from cadless.catalog.holders import SHARED
+    from cadless.catalog.importer import imported_item_dir
+    from tests.cls_fixtures import packed, write_item
+
+    store, ledger = received
+    _placed(tmp_path, store, ledger, holder="platform:alice", installed_by="platform:alice")
+    cls = tmp_path / "bracket.cls"
+    cls.write_bytes(packed(write_item(tmp_path / "operator")))
+
+    code = main(["import", str(cls)], store=store, ledger=ledger)
+
+    assert code == 0, capsys.readouterr().out
+    assert imported_item_dir("l-bracket", holder=SHARED) is not None
+    assert imported_item_dir("l-bracket", holder="platform:alice") is not None
