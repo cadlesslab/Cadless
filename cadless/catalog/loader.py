@@ -949,7 +949,7 @@ async def _clearable_ids(store: AnyStore, ledger: Ledger) -> set[str]:
     return ids
 
 
-def _move_to_installers() -> list[str]:
+def _move_to_installers(ledger: Ledger) -> list[str]:
     """Move each item of the shared received root whose ``source.json`` names a
     principal other than this machine's own user into that principal's root,
     where it sits as it sat; the ids moved.
@@ -957,6 +957,12 @@ def _move_to_installers() -> list[str]:
     One rename each, within the data directory, so an item is in one root or
     the other and never in both or neither. One that cannot be moved, or whose
     place is taken, stays shared, logged.
+
+    The installer is written into the item's shared ledger entry before the
+    rename, and an item whose entry cannot be written stays shared: that entry
+    is all :func:`_refile_moved` has to find the build's row of a moved item
+    by, and a row it never finds stays the build's, read by everybody, while
+    the files are the principal's alone.
     """
     shared = received_root(SHARED)
     moved: list[str] = []
@@ -972,13 +978,27 @@ def _move_to_installers() -> list[str]:
                     "left %s shared: its place in its installer's catalogue is taken", item_dir
                 )
                 continue
+            _write_installer(ledger, item_id, item_dir, installer)
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(item_dir, target)
-        except (OSError, ValueError):
+        except (OSError, ValueError, LedgerBusy, LedgerUnreadable):
             logger.exception("could not move %s into its installer's catalogue", item_dir)
             continue
         moved.append(item_id)
     return moved
+
+
+def _write_installer(ledger: Ledger, item_id: str, item_dir: Path, installer: str) -> None:
+    """Make ``item_id``'s shared ledger entry name ``installer``, carrying the
+    item's ``source.json`` as a load records it; an entry that already does is
+    left as it is. An entry the ledger had lost becomes one of nothing else,
+    so no details are claimed for it."""
+    entry = ledger.get(item_id)
+    entry = entry if isinstance(entry, dict) else {}
+    source = entry.get("source")
+    if isinstance(source, dict) and source.get(INSTALLED_BY) == installer:
+        return
+    ledger.put_back(item_id, {**entry, "source": read_source_json(item_dir)})
 
 
 async def _refile_moved(store: AnyStore, ledger: Ledger) -> list[str]:
@@ -1006,7 +1026,10 @@ async def _refile_moved(store: AnyStore, ledger: Ledger) -> list[str]:
             continue
         own = catalogue_view(store, holder)
         theirs = ledger.for_holder(holder)
-        if await asyncio.to_thread(theirs.get, item_id) is None:
+        # Details only where a load recorded them: an entry that is the
+        # installer alone (:func:`_write_installer`) would have the listing
+        # claim details it does not have.
+        if "step_count" in entry and await asyncio.to_thread(theirs.get, item_id) is None:
             await asyncio.to_thread(theirs.put_back, item_id, entry)
         shared_row = await build.project_id_for_catalog_item(item_id)
         if shared_row is not None:
@@ -1032,7 +1055,7 @@ async def move_received_to_holders(store: AnyStore, ledger: Ledger) -> list[str]
     Run at a start, before the loads: it is idempotent, and a start after one
     stopped partway finishes what that one began.
     """
-    moved = await asyncio.to_thread(_move_to_installers)
+    moved = await asyncio.to_thread(_move_to_installers, ledger)
     filed = await _refile_moved(store, ledger)
     return sorted(set(moved) | set(filed))
 

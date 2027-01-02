@@ -22,7 +22,7 @@ from cadless.catalog.importer import (
     imported_catalog_root,
     read_cls,
 )
-from cadless.catalog.ledger import Ledger
+from cadless.catalog.ledger import Ledger, LedgerBusy
 from cadless.catalog.loader import load_house, remove_imported_house
 from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY
@@ -254,7 +254,7 @@ def test_a_start_gives_a_principal_what_an_earlier_release_placed_for_them(impor
 
 def test_a_start_finishes_giving_what_a_stopped_one_only_moved(importing, tmp_path):
     store, ledger, pids = _as_before(tmp_path)
-    assert loader._move_to_installers() == ["alices"]  # and then the process stopped
+    assert loader._move_to_installers(ledger) == ["alices"]  # and then the process stopped
 
     given = asyncio.run(loader.move_received_to_holders(store, ledger))
 
@@ -268,7 +268,7 @@ def test_a_start_drops_the_builds_copy_of_what_a_principal_loaded_meanwhile(impo
     """A start moved the item and then could not file its rows: its loads made the
     principal a project of their own, beside the build's."""
     store, ledger, pids = _as_before(tmp_path)
-    loader._move_to_installers()
+    loader._move_to_installers(ledger)
     theirs = asyncio.run(
         load_house(store, ledger, importer.imported_item_dir("alices", holder="platform:alice"))
     )
@@ -282,3 +282,40 @@ def test_a_start_drops_the_builds_copy_of_what_a_principal_loaded_meanwhile(impo
         pids["nobodys"]: "nobodys",
     }
     assert ledger.get("alices") is None
+
+
+def test_a_start_gives_a_principal_their_item_though_its_ledger_entry_was_lost(importing, tmp_path):
+    """The ledger lost the entry (a write that failed, a ledger moved aside):
+    what says whose the build's row is comes from the item's own files."""
+    store, ledger, pids = _as_before(tmp_path)
+    ledger.remove("alices")
+
+    given = asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert given == ["alices"]
+    assert asyncio.run(store.get_project(pids["alices"])).owner == "platform:alice"
+    assert ledger.get("alices") is None
+    # Its details went with the entry, so none are claimed for it.
+    assert ledger.for_holder("platform:alice").get("alices") is None
+    moved = importer.imported_item_dir("alices", holder="platform:alice")
+    assert asyncio.run(load_house(store, ledger, moved)) is None
+    assert sorted(asyncio.run(store.catalog_item_ids())) == sorted(pids.values())
+
+
+def test_an_item_whose_installer_cannot_be_written_down_stays_shared(
+    importing, tmp_path, monkeypatch
+):
+    store, ledger, pids = _as_before(tmp_path)
+    ledger.remove("alices")
+
+    def busy(self, house_id, entry):
+        raise LedgerBusy("another writer")
+
+    monkeypatch.setattr(Ledger, "put_back", busy)
+
+    given = asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert given == []
+    assert importer.imported_item_dir("alices", holder=SHARED) is not None
+    assert importer.imported_item_dir("alices", holder="platform:alice") is None
+    assert asyncio.run(store.get_project(pids["alices"])).owner == SYSTEM_KEY

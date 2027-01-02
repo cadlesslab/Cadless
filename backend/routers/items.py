@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
@@ -29,6 +28,7 @@ from backend.catalog_state import preview_refusal
 from backend.deps import get_store
 from backend.routers.artifacts import SQLITE_MAX_INT, VersionId, derived_response
 from cadless import exporters, print_plate
+from cadless.catalog.holders import holder_for
 from cadless.catalog.pack import KEY_SHAPE
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -70,6 +70,21 @@ async def _derived(kind: str, mesh: str, name: str) -> Response:
     )
 
 
+def _only_previews(holding: list[tuple[str, str | None]]) -> bool:
+    """Whether every project holding a file is a catalog item shown only as a
+    preview, each judged in its owner's catalogue: a caller's own item and a
+    shared one may share an id, and one's files vouch nothing for the other's."""
+    by_holder: dict[str, set[str]] = {}
+    for owner, item in holding:
+        if item is None:
+            return False
+        by_holder.setdefault(holder_for(owner), set()).add(item)
+    return all(
+        items <= catalog_state.preview_items(items, holder=holder)
+        for holder, items in by_holder.items()
+    )
+
+
 @router.get("/items/{key}/file/{kind}")
 async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_store)):
     """The stored solid of ``key`` as an STL or 3MF written from its mesh. 404 alike
@@ -79,10 +94,8 @@ async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_st
     found = await store.downloadable_mesh(key, _KEY_MESH)
     if found is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    blob, items = found
-    if None not in items and not set(items) - await asyncio.to_thread(
-        partial(catalog_state.preview_items, items, holder=catalog_state.caller_holder(store))
-    ):
+    blob, holding = found
+    if await asyncio.to_thread(_only_previews, holding):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     # Refused by its row before a byte is read: a file past what a derive reads is
     # one no file is written from.

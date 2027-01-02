@@ -1096,6 +1096,24 @@ def test_an_item_file_held_by_the_callers_own_catalogue_item_is_vouched_for_by_t
         assert client.get(f"/items/{wheel}/file/stl", headers={"x-who": A}).status_code == 200
 
 
+def test_an_item_file_held_by_a_shared_preview_is_judged_by_the_shared_catalogue(
+    store, solids, tmp_path, monkeypatch
+):
+    """The caller's own catalogue holding a rebuilt item of the same id vouches
+    for their copy's files, not for the shared item's."""
+    from backend import catalog_state
+
+    version = _kept(store, solids, tmp_path, A)
+    asyncio.run(_mark_catalog(store, version, "kit"))
+    monkeypatch.setattr(
+        catalog_state, "preview_items", lambda ids, *, holder: set() if holder == B else set(ids)
+    )
+    (_body, wheel), _built = _keys(solids)
+
+    with TestClient(create_app(store=store)) as client:
+        assert client.get(f"/items/{wheel}/file/stl", headers={"x-who": B}).status_code == 404
+
+
 def test_an_item_file_past_the_bytes_one_is_written_from_is_refused_unread(
     store, solids, tmp_path, monkeypatch
 ):

@@ -348,7 +348,10 @@ async def _autoload_catalog(store: Store) -> None:
         ):
             if not catalog_dir.is_dir():
                 continue
-            marked = await store.catalog_item_ids()
+            # Read only where an earlier load can be taken: one read of every
+            # marked item for each principal's root would make a start's cost
+            # grow with the principals times the catalogue.
+            marked = await store.catalog_item_ids() if adopt_earlier else {}
             try:
                 # `load_all` already carries on past an item it cannot read, so
                 # what this catch is left with is a root that cannot be walked at
@@ -365,6 +368,8 @@ async def _autoload_catalog(store: Store) -> None:
             fresh = [hid for hid, pid in loaded.items() if pid is not None]
             if fresh:
                 logger.info("autoloaded %d catalog item(s) from %s", len(fresh), catalog_dir)
+            if not adopt_earlier:
+                continue
             taken = sorted(
                 item
                 for pid, item in (await store.catalog_item_ids()).items()

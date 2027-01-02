@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
@@ -27,7 +28,12 @@ from cadless.catalog.importer import import_package, read_cls
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house
 from cadless.config import settings
-from cadless.identity import SYSTEM_KEY, Principal, register_principal_resolver
+from cadless.identity import (
+    SYSTEM_KEY,
+    UNSCOPED,
+    Principal,
+    register_principal_resolver,
+)
 from cadless.identity import unregister_principal_resolver as _unregister
 from cadless.scoped_store import ScopedStore
 from cadless.store import Store
@@ -261,6 +267,36 @@ def test_an_item_of_the_shared_catalogue_is_everyones_and_none_of_theirs_to_chan
     assert received_root(SHARED) == settings.data_dir / "imported-catalog"
 
 
+def test_a_shared_item_naming_a_principal_as_installer_is_not_theirs_to_replace(hosted, tmp_path):
+    """One an earlier release placed for them and a start could not move: it is
+    read by everyone, so replacing it is not theirs, as removing it is not."""
+    client, store = hosted
+    placed = import_package(
+        read_cls(_bracket(tmp_path, size=8)), origin="a file", installed_by=ALICE
+    )
+    ledger = Ledger(Path(store.db_path).parent / "catalog-ledger.json")
+    shared_pid = client.portal.call(load_house, store, ledger, placed.item_dir)
+    request, scoped = _placing(store, ALICE)
+
+    with pytest.raises(HTTPException) as refused:
+        client.portal.call(
+            partial(
+                packages_router.place_package,
+                request,
+                scoped,
+                _bracket(tmp_path, size=14),
+                origin="a listing",
+                expected_digest=None,
+                overwrite=True,
+            )
+        )
+
+    assert refused.value.status_code == 403
+    assert importer.imported_item_dir("l-bracket", holder=SHARED) == placed.item_dir
+    assert importer.imported_item_dir("l-bracket", holder=ALICE) is None
+    assert listed(client, BOB)["l-bracket"]["project_id"] == shared_pid
+
+
 def test_a_principal_s_own_copy_is_the_one_listed_beside_a_bundled_one_of_its_id(hosted, tmp_path):
     """A later image ships an item of an id a visitor already received."""
     client, store = hosted
@@ -347,3 +383,39 @@ def test_a_start_loads_each_principal_s_items_under_them_and_gives_them_theirs(
         for pid, item in asyncio.run(store.catalog_item_ids()).items()
     }
     assert owners == {"l-bracket": ALICE, "bobs-kit": BOB}
+
+
+def _start_counting_marks(tmp_path: Path, monkeypatch, principals: list[str]) -> int:
+    """How often a start reads every catalog item the store marks, whoever's,
+    with each of ``principals`` holding an item of their own. A read of one
+    holder's rows is not counted: those grow with what that holder holds."""
+    monkeypatch.setattr(settings, "catalog_root", tmp_path / "catalog")
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
+    payload = _bracket(tmp_path)
+    for who in principals:
+        import_package(read_cls(payload), origin="a file", holder=who)
+    store = Store(db_path=tmp_path / "db.sqlite", artifacts_dir=tmp_path / "artifacts")
+    reads = 0
+    marks = Store.catalog_item_ids
+
+    async def counted(self, *args, **kwargs):
+        nonlocal reads
+        reads += kwargs.get("owner", UNSCOPED) is UNSCOPED
+        return await marks(self, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "catalog_item_ids", counted)
+    with TestClient(create_app(store=store)):
+        pass
+    monkeypatch.setattr(Store, "catalog_item_ids", marks)
+    assert len(asyncio.run(store.catalog_item_ids())) == len(principals)
+    return reads
+
+
+def test_a_start_reads_the_marked_items_no_more_often_for_more_principals(tmp_path, monkeypatch):
+    """Whoever can make accounts can make principals: a start's cost in reads
+    of the whole catalog must not grow with them."""
+    rebuild_without_a_worker(monkeypatch)
+    one = _start_counting_marks(tmp_path / "one", monkeypatch, [ALICE])
+    three = _start_counting_marks(tmp_path / "three", monkeypatch, [ALICE, BOB, "platform:carol"])
+
+    assert three == one

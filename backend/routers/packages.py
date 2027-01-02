@@ -36,6 +36,7 @@ from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog import importer, leafwise
 from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
+from cadless.catalog.holders import received_root
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
     MOST_HELD_ITEMS_PER_SOURCE,
@@ -1225,12 +1226,19 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
     # A received item is its installer's to replace, and nobody else's: the
     # shared catalogue is read by every caller, so a replacement by anyone would
     # let one caller put their code in place of what another installed. Who installed it is never
-    # said, so a refusal cannot be used to learn whose an item is.
+    # said, so a refusal cannot be used to learn whose an item is. And only in
+    # the caller's own catalogue: a shared item that names a principal as its
+    # installer (one a start could not give them) is still read by everybody.
     caller = store.principal.key
+    mine = received_root(caller_holder(store))
     others = [
         seen
         for seen in in_the_way
-        if seen.where is not None and not await asyncio.to_thread(may_change, caller, seen.where)
+        if seen.where is not None
+        and (
+            not seen.where.is_relative_to(mine)
+            or not await asyncio.to_thread(may_change, caller, seen.where)
+        )
     ]
     if others:
         named = ", ".join(repr(seen.occupant) for seen in others)
