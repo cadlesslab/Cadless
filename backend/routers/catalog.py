@@ -29,13 +29,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
-from backend.catalog_state import catalog_metadata, ledger_for
+from backend.catalog_state import CatalogDetails, caller_holder, catalog_metadata, ledger_for
 from backend.deps import get_store
 from backend.gate import RETRY_AFTER_SECS, turn
 from backend.unstoppable import to_completion
 from cadless.catalog.aside import listed
 from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
-from cadless.catalog.holders import SHARED
+from cadless.catalog.holders import holder_for
 from cadless.catalog.importer import (
     RootScan,
     discard_item_dir,
@@ -58,6 +58,7 @@ from cadless.find_item import (
     interface_query,
 )
 from cadless.scoped_store import ScopedStore
+from cadless.store import Project
 
 logger = logging.getLogger(__name__)
 
@@ -304,8 +305,33 @@ def _matches(item: CatalogItem, needle: str) -> bool:
     return bool(item.description and needle in item.description.lower())
 
 
+def _mine(project: Project, holder: str) -> bool:
+    """Whether the catalog item ``project`` is is in ``holder``'s catalogue."""
+    return holder_for(project.owner) == holder
+
+
+async def _shown(store: ScopedStore, loaded: dict[int, str], holder: str) -> dict[str, Project]:
+    """The project each loaded id is listed as, by id.
+
+    One per id. A caller can hold an item of an id the shared catalogue holds
+    too — the shared one arriving after its own — and its own is the one it
+    reads: the copy its lookups of the id answer with, and the one a removal of
+    it takes.
+    """
+    shown: dict[str, Project] = {}
+    for pid, house_id in loaded.items():
+        project = await store.get_project(pid)
+        if project is None:
+            continue  # raced with a delete
+        held = shown.get(house_id)
+        if held is None or (_mine(project, holder) and not _mine(held, holder)):
+            shown[house_id] = project
+    return shown
+
+
 async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
-    """Every loaded catalog item in stable UI order, and whether details are missing.
+    """Every loaded catalog item the caller reads, in stable UI order, and
+    whether details are missing: the shared catalogue's and the caller's own.
 
     Which projects are catalog items comes from the db, and only what the panel
     *displays* comes from the ledger. So a ledger nobody can parse
@@ -313,24 +339,25 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     still list, under the names their projects carry. It used to cost the whole
     response a 500, along with every other route that read the same file.
     """
+    holder = caller_holder(store)
     # project_id -> house_id; a copy set aside while its replacement loads is no item.
-    loaded = listed(await store.catalog_item_ids())
+    shown = await _shown(store, listed(await store.catalog_item_ids()), holder)
     try:
-        entries = await catalog_metadata(store)
+        details = await catalog_metadata(store)
     except LedgerUnreadable:
         logger.exception("catalog metadata unreadable; listing items without details")
-        entries = {}
+        details = CatalogDetails({})
     # Whether details are missing is answered by what actually arrived, not by
     # whether reading threw: the file may equally have been moved aside at startup,
     # or be a stale one that has lost entries. Either way the panel should say the
     # listing is names only rather than present it as the whole catalog.
-    details_ok = all(hid in entries for hid in loaded.values())
+    details_ok = all(details.of(project) is not None for project in shown.values())
     # The thumbnail is baked onto one specific version, so ask the artifact table
     # which one rather than assuming it is still the current version — moving
     # current used to leave the URL pointing at a version that never had it.
     # One batched lookup, so the list does not gain a query per item.
     thumbnail_versions = await store.thumbnail_version_ids(
-        [pid for pid, hid in loaded.items() if (entries.get(hid) or {}).get("thumbnail")]
+        [p.id for p in shown.values() if (details.of(p) or {}).get("thumbnail")]
     )
     # Which items arrived here — and, for each, what it says about where it came
     # from — is one walk of the received root, asked once for the whole response
@@ -345,15 +372,13 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     # not read what it walked: a root that went unread leaves every item under it
     # looking like a record with no files, and the panel would offer to clear
     # items that are sitting right there.
-    disk = await asyncio.to_thread(_disk_view, SHARED)
+    disk = await asyncio.to_thread(_disk_view, holder)
     origins = disk.arrived
-    previews = await asyncio.to_thread(partial(preview_items, loaded.values(), holder=SHARED))
+    previews = await asyncio.to_thread(partial(preview_items, list(shown), holder=holder))
     items: list[CatalogItem] = []
-    for pid, house_id in loaded.items():
-        entry = entries.get(house_id) or {}
-        project = await store.get_project(pid)
-        if project is None:
-            continue  # raced with a delete
+    for house_id, project in shown.items():
+        pid = project.id
+        entry = details.of(project) or {}
         cvid = project.current_version_id
         # Both roots can answer to one id — a bundled sample and a received item
         # of the same name — and the received copy is the one a removal takes,
@@ -378,7 +403,9 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
                 tags=list(entry.get("tags") or []),
                 description=entry.get("description"),
                 thumbnail_url=thumbnail_url,
-                removable=arrived or files_missing,
+                # Another holder's item is not the caller's to remove, whatever is
+                # left of it: the shared catalogue's, to a principal.
+                removable=_mine(project, holder) and (arrived or files_missing),
                 files_missing=files_missing,
                 source=_source_of(origins.get(house_id), on_disk=not files_missing),
                 unverified=unverified,
@@ -550,7 +577,7 @@ async def get_held_origins(kind: str, store: ScopedStore = Depends(get_store)) -
     if find_origin(kind) is None:
         raise HTTPException(status_code=404, detail=f"no origin registered as {kind!r}")
     loaded = set((await store.catalog_item_ids()).values())
-    origins = await asyncio.to_thread(partial(received_origins, holder=SHARED))
+    origins = await asyncio.to_thread(partial(received_origins, holder=caller_holder(store)))
     return HeldOriginsOut(
         items=[
             HeldOrigin(
@@ -642,28 +669,43 @@ async def remove_catalog_item(
     await to_completion(guarded())
 
 
+async def _holds(store: ScopedStore, house_id: str, holder: str) -> bool:
+    """Whether the item ``house_id`` the caller reads is in ``holder``'s catalogue."""
+    project_id = await store.project_id_for_catalog_item(house_id)
+    project = await store.get_project(project_id) if project_id is not None else None
+    return project is not None and _mine(project, holder)
+
+
 async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: str) -> None:
-    """The removal itself, which must finish once it starts. The caller holds the gate."""
-    # A received item is its installer's to remove, and nobody else's: the
-    # catalog is shared, so a removal by anyone would let one caller take away
-    # what another installed. Asked under the gate, which no import or other
-    # removal holds meanwhile, so the item asked about is the one removed. Who
-    # installed it is never said.
-    received = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=SHARED))
+    """The removal itself, which must finish once it starts. The caller holds the gate.
+
+    Only in the caller's own catalogue: the shared catalogue's for this
+    machine's own user, a principal's own received items for a principal.
+    """
+    holder = caller_holder(store)
+    # A received item is its installer's to remove, and nobody else's: a
+    # removal by anyone would let one caller take away what another installed.
+    # Asked under the gate, which no import or other removal holds meanwhile,
+    # so the item asked about is the one removed. Who installed it is never said.
+    received = await asyncio.to_thread(partial(imported_item_dir, house_id, holder=holder))
     if received is not None and not await asyncio.to_thread(
         may_change, store.principal.key, received
     ):
         raise HTTPException(status_code=403, detail=_not_yours(house_id))
     # One walk decides "did this arrive here" and does the removal, so nothing
     # can change underneath between asking and acting.
-    if await remove_imported_house(store, ledger, house_id, holder=SHARED):
+    if await remove_imported_house(store, ledger, house_id, holder=holder):
         return
     # Asked here rather than inside the loader: `_make_room` reads that
     # function's ``False`` as "no id answers to this directory" and discards
     # the directory itself, so an id cleared in there would strand one.
-    disk = await asyncio.to_thread(_disk_view, SHARED)
+    disk = await asyncio.to_thread(_disk_view, holder)
     if disk.startup.claims(house_id):
         raise HTTPException(status_code=403, detail=BUNDLED_REFUSAL)
+    # Asked before whether anything is left of it: the shared catalogue's
+    # record with no files behind it is still not a principal's to clear.
+    if not await _holds(store, house_id, holder):
+        raise HTTPException(status_code=403, detail=_not_yours(house_id))
     if not disk.nowhere(house_id):
         # A root went unread, the startup catalog is not there to be read at
         # all, or the received root holds this id after the removal above
@@ -675,7 +717,7 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
     # and leaving that would make "you can receive it again" untrue.
     try:
         for stranded in await asyncio.to_thread(
-            partial(unclaimed_places_of, house_id, holder=SHARED)
+            partial(unclaimed_places_of, house_id, holder=holder)
         ):
             await asyncio.to_thread(discard_item_dir, stranded)
     except OSError as exc:
@@ -684,4 +726,4 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
         # when it cannot take away what is in the way.
         logger.exception("could not take away what stands in place of %s", house_id)
         raise HTTPException(status_code=503, detail=CANNOT_TELL) from exc
-    await clear_house(store, ledger, house_id, holder=SHARED)
+    await clear_house(store, ledger, house_id, holder=holder)

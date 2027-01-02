@@ -29,7 +29,6 @@ from backend.catalog_state import preview_refusal
 from backend.deps import get_store
 from backend.routers.artifacts import SQLITE_MAX_INT, VersionId, derived_response
 from cadless import exporters, print_plate
-from cadless.catalog.holders import SHARED
 from cadless.catalog.pack import KEY_SHAPE
 from cadless.config import settings
 from cadless.scoped_store import ScopedStore
@@ -82,7 +81,7 @@ async def get_item_file(key: str, kind: str, store: ScopedStore = Depends(get_st
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     blob, items = found
     if None not in items and not set(items) - await asyncio.to_thread(
-        partial(catalog_state.preview_items, items, holder=SHARED)
+        partial(catalog_state.preview_items, items, holder=catalog_state.caller_holder(store))
     ):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     # Refused by its row before a byte is read: a file past what a derive reads is

@@ -29,14 +29,13 @@ from typing import Any, BinaryIO, NamedTuple
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 
-from backend.catalog_state import ledger_for
+from backend.catalog_state import caller_holder, ledger_for
 from backend.deps import get_principal, get_store
 from backend.gate import turn
 from backend.jobs import Jobs, JobsFull
 from backend.unstoppable import to_completion
 from cadless.catalog import importer, leafwise
 from cadless.catalog.confined import ReadingBusy, ReadingUnsupported, gated_once, opened
-from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     MOST_HELD_BYTES_PER_SOURCE,
     MOST_HELD_ITEMS_PER_SOURCE,
@@ -473,7 +472,9 @@ async def _check_unread(store: ScopedStore, package: ClsPackage) -> None:
     """
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
-        await _answered(check_unread, package, already_loaded=already_loaded, holder=SHARED)
+        await _answered(
+            check_unread, package, already_loaded=already_loaded, holder=caller_holder(store)
+        )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -484,7 +485,11 @@ async def _check_now(store: ScopedStore, package: ClsPackage, verify: Verifier) 
     already_loaded = set((await store.catalog_item_ids()).values())
     try:
         await _answered(
-            check_package, package, already_loaded=already_loaded, verify=verify, holder=SHARED
+            check_package,
+            package,
+            already_loaded=already_loaded,
+            verify=verify,
+            holder=caller_holder(store),
         )
     except CatalogImportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1016,7 +1021,7 @@ async def _write_in(
             recorded=recorded,
             already_loaded=None if overwrite else already_loaded,
             installed_by=store.principal.key,
-            holder=SHARED,
+            holder=caller_holder(store),
             motion=motion,
             verify=verify,
             rebuild=rebuild,
@@ -1205,7 +1210,7 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
     # Through `_answered`: finding what the package would displace checks its
     # manifest, and on the replace path that check comes before staging, so a
     # refusal there is answered like any other.
-    in_the_way = await _answered(occupants_of, package, already_loaded, holder=SHARED)
+    in_the_way = await _answered(occupants_of, package, already_loaded, holder=caller_holder(store))
 
     bundled = [seen for seen in in_the_way if seen.is_bundled()]
     if bundled:
@@ -1218,8 +1223,8 @@ async def _replaceable(store: ScopedStore, package: ClsPackage) -> list[Occupati
             ),
         )
     # A received item is its installer's to replace, and nobody else's: the
-    # catalog is shared, so a replacement by anyone would let one caller put
-    # their code in place of what another installed. Who installed it is never
+    # shared catalogue is read by every caller, so a replacement by anyone would
+    # let one caller put their code in place of what another installed. Who installed it is never
     # said, so a refusal cannot be used to learn whose an item is.
     caller = store.principal.key
     others = [
@@ -1310,7 +1315,7 @@ async def _restore(store: ScopedStore, ledger: Ledger, placed: _Placed) -> None:
         if seen.where is None or seen.where in returned:
             continue
         try:
-            await clear_house(store, ledger, seen.occupant, holder=SHARED)
+            await clear_house(store, ledger, seen.occupant, holder=caller_holder(store))
         except Exception:
             logger.exception("could not clear the record of %s, which is not back", seen.occupant)
 
@@ -1326,7 +1331,7 @@ async def _clear_replaced(store: ScopedStore, ledger: Ledger, in_the_way: list[O
     """
     for seen in in_the_way:
         try:
-            await clear_house(store, ledger, seen.occupant, holder=SHARED)
+            await clear_house(store, ledger, seen.occupant, holder=caller_holder(store))
         except OSError:
             logger.exception(
                 "replaced %r but could not clear its record; a start clears it", seen.occupant

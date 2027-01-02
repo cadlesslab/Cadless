@@ -30,7 +30,7 @@ from cadless.catalog import cli as cli_module
 from cadless.catalog import confined, importer
 from cadless.catalog.cli import main
 from cadless.catalog.flatten import Flattened, flatten
-from cadless.catalog.holders import SHARED
+from cadless.catalog.holders import SHARED, received_root
 from cadless.catalog.importer import imported_catalog_root, imported_item_store
 from cadless.catalog.item import item_from_document
 from cadless.catalog.ledger import Ledger
@@ -806,7 +806,7 @@ def test_place_package_checks_a_format_2_digest_and_records_the_callers_provenan
 
     assert (result["digest"], result["digest_confirmed"]) == (digest, True)
     assert refused.value.status_code == 400, refused.value.detail
-    source = read_source_json(importer.imported_item_dir("fixture-plate", holder=SHARED))
+    source = read_source_json(importer.imported_item_dir("fixture-plate", holder="alice"))
     assert source["depot"] == {"catalog_id": "listing-1"}
     assert source["closure"] == {"root": docs["root"]["key"], "digest": digest}
     assert source["installed_by"] == "alice"
@@ -896,7 +896,7 @@ def _counting_closure_writes(monkeypatch) -> list[int]:
 
 
 @pytest.mark.parametrize("fmt", [1, 2])
-def test_place_package_lets_only_the_caller_who_installed_an_item_replace_it(
+def test_place_package_replaces_only_the_callers_own_copy_of_an_id(
     store, rebuilt, tmp_path, monkeypatch, fmt
 ):
     if fmt == 1:
@@ -909,20 +909,22 @@ def test_place_package_lets_only_the_caller_who_installed_an_item_replace_it(
     request, alice = _placing(store, "alice")
     bob = ScopedStore(store, Principal("bob", "Bob"))
     placed = _place(request, alice, first)
-    writes = _counting_closure_writes(monkeypatch)
 
-    with pytest.raises(HTTPException) as refused:
-        _place(request, bob, newer, overwrite=True)
-
-    assert refused.value.status_code == 403, refused.value.detail
-    assert "alice" not in refused.value.detail
-    assert "Nothing was removed" in refused.value.detail
-    assert writes == []
-    assert asyncio.run(bob.imported_held()) == {}
-    assert asyncio.run(store.catalog_item_ids()) == {placed["project_id"]: item_id}
+    # Bob's copy of the id is his own, beside alice's: nothing of hers is his
+    # to replace, and nothing of hers stands in his way.
+    theirs = _place(request, bob, newer, overwrite=True)
     again = _place(request, alice, newer, overwrite=True)
-    assert again["id"] == item_id
-    assert len(list(imported_catalog_root().glob(f"*/{item_id}"))) == 1
+
+    assert theirs["id"] == again["id"] == item_id
+    assert asyncio.run(store.get_project(placed["project_id"])) is None
+    owners = {
+        asyncio.run(store.get_project(pid)).owner: pid
+        for pid in asyncio.run(store.catalog_item_ids())
+    }
+    assert owners == {"alice": again["project_id"], "bob": theirs["project_id"]}
+    for who in ("alice", "bob"):
+        assert len(list(received_root(who).glob(f"*/{item_id}"))) == 1
+    assert not list(imported_catalog_root().glob(f"*/{item_id}"))
 
 
 def test_an_item_recording_no_installer_is_replaced_only_by_this_machines_own_user(
@@ -930,13 +932,13 @@ def test_an_item_recording_no_installer_is_replaced_only_by_this_machines_own_us
 ):
     payload = _format_one(tmp_path)
     request, alice = _placing(store, "alice")
-    _place(request, alice, payload)
-    # As an item placed before installers were recorded has it.
+    local = ScopedStore(store, LOCAL)
+    _place(request, local, payload)
+    # As an item placed in the shared catalogue before installers were recorded has it.
     source_path = importer.imported_item_dir("l-bracket", holder=SHARED) / "source.json"
     source = json.loads(source_path.read_text())
     del source["installed_by"]
     source_path.write_text(json.dumps(source))
-    local = ScopedStore(store, LOCAL)
 
     with pytest.raises(HTTPException) as refused:
         _place(request, alice, payload, overwrite=True)
@@ -1111,24 +1113,27 @@ def test_a_received_item_is_removed_only_by_the_caller_who_installed_it(client, 
     payload, _ = fixture_plate()
     assert send(client, payload).status_code == 200  # placed by alice
 
+    # Not bob's to see, so not his to remove: the same answer as an id nobody holds.
     refused = client.delete("/catalog/fixture-plate", headers=as_user("bob"))
 
-    assert refused.status_code == 403, refused.text
+    assert refused.status_code == 404, refused.text
     assert "alice" not in refused.json()["detail"]
-    assert "Nothing was removed" in refused.json()["detail"]
-    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is not None
+    assert importer.imported_item_dir("fixture-plate", holder="alice") is not None
     assert "fixture-plate" in client.portal.call(client.app.state.store.catalog_item_ids).values()
     removed = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
     assert removed.status_code == 204, removed.text
-    assert importer.imported_item_dir("fixture-plate", holder=SHARED) is None
+    assert importer.imported_item_dir("fixture-plate", holder="alice") is None
 
 
-def test_an_item_recording_no_installer_is_not_removed_by_a_named_caller(client, two_callers):
+def test_an_item_recording_no_installer_is_not_removed_by_a_named_caller(client):
     payload, _ = fixture_plate()
-    assert send(client, payload).status_code == 200
+    assert send(client, payload).status_code == 200  # by this machine's own user: shared
     _forget_installer("fixture-plate")
-
-    refused = client.delete("/catalog/fixture-plate", headers=as_user("alice"))
+    register_principal_resolver(lambda request: Principal("alice", "Test user"))
+    try:
+        refused = client.delete("/catalog/fixture-plate")
+    finally:
+        unregister_principal_resolver()
 
     assert refused.status_code == 403, refused.text
     assert importer.imported_item_dir("fixture-plate", holder=SHARED) is not None
