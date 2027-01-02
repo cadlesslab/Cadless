@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.9.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.8.0...backend-v3.9.0) (2027-01-02)
+
+
+### Features
+
+* give each principal their own received catalogue ([#259](https://github.com/cadlesslab/Cadless/issues/259)) ([08a867f](https://github.com/cadlesslab/Cadless/commit/08a867f795b8507a94d31685c183f050de9303c6))
+
 ## [3.8.0](https://github.com/cadlesslab/Cadless/compare/backend-v3.7.3...backend-v3.8.0) (2027-01-01)
 
 
