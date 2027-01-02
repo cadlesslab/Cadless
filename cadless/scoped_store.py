@@ -462,8 +462,8 @@ class BuildStore(ScopedStore):
 
     ``create_project`` and ``set_catalog_item_id`` make a catalogue row: the
     installation's, read by every principal, as ``take_earlier_load`` makes a
-    project it finds, or through :func:`catalogue_view` the principal's own. None of them belongs on :class:`ScopedStore`: a route that could
-    reach them could hand its own project to everybody, or mint a project that refuses
+    project it finds, or through :func:`catalogue_view` the principal's own.
+    None of them belongs on :class:`ScopedStore`: a route that could reach them could hand its own project to everybody, or mint a project that refuses
     every mutation, cannot be deleted through the project route, and cannot be reached
     through the catalogue route either. ``set_catalog_geometry`` rewrites such rows,
     which a route could otherwise use to change what everybody reads.

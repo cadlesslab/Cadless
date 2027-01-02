@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -949,10 +950,10 @@ async def _clearable_ids(store: AnyStore, ledger: Ledger) -> set[str]:
     return ids
 
 
-def _move_to_installers(ledger: Ledger) -> list[str]:
+def _move_to_installers(ledger: Ledger) -> list[tuple[str, str]]:
     """Move each item of the shared received root whose ``source.json`` names a
     principal other than this machine's own user into that principal's root,
-    where it sits as it sat; the ids moved.
+    where it sits as it sat; each id moved, and whose root it went to.
 
     One rename each, within the data directory, so an item is in one root or
     the other and never in both or neither. One that cannot be moved, or whose
@@ -965,7 +966,7 @@ def _move_to_installers(ledger: Ledger) -> list[str]:
     the files are the principal's alone.
     """
     shared = received_root(SHARED)
-    moved: list[str] = []
+    moved: list[tuple[str, str]] = []
     for item_id, item_dir in received_items_of(SHARED):
         installer = installer_of(item_dir)
         holder = holder_for(installer) if installer is not None else SHARED
@@ -984,7 +985,7 @@ def _move_to_installers(ledger: Ledger) -> list[str]:
         except (OSError, ValueError, LedgerBusy, LedgerUnreadable):
             logger.exception("could not move %s into its installer's catalogue", item_dir)
             continue
-        moved.append(item_id)
+        moved.append((item_id, holder))
     return moved
 
 
@@ -1001,7 +1002,32 @@ def _write_installer(ledger: Ledger, item_id: str, item_dir: Path, installer: st
     ledger.put_back(item_id, {**entry, "source": read_source_json(item_dir)})
 
 
-async def _refile_moved(store: AnyStore, ledger: Ledger) -> list[str]:
+def _move_back(item_id: str, holder: str) -> None:
+    """Put ``item_id``'s files back from ``holder``'s root in the shared one, where
+    :func:`_move_to_installers` found them, so the item is as an earlier release
+    left it until a start can give it whole.
+
+    Otherwise a load of the principal's root would make them a project of their
+    own beside the build's, which a later start could file only by dropping one
+    of the two, and with it the link every copy made from that one holds.
+    """
+    item_dir = imported_item_dir(item_id, holder=holder)
+    if item_dir is None:
+        return
+    try:
+        target = received_root(SHARED) / item_dir.relative_to(received_root(holder))
+        if target.exists():
+            logger.error(
+                "could not put %s back: its place in the shared catalogue is taken", item_dir
+            )
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(item_dir, target)
+    except (OSError, ValueError):
+        logger.exception("could not put %s back in the shared catalogue", item_dir)
+
+
+async def _refile_moved(store: AnyStore, ledger: Ledger, entries: dict) -> list[str]:
     """File under its holder what was loaded of each item :func:`_move_to_installers`
     moved: its project and its ledger entry. The ids filed.
 
@@ -1009,37 +1035,58 @@ async def _refile_moved(store: AnyStore, ledger: Ledger) -> list[str]:
     installer in its copy of ``source.json``, the installer's root holds the
     id, and the shared root no longer does. That entry is removed last, so a
     process stopped partway leaves it, and the next start finishes the rest.
-    A row the installer's start loaded meanwhile is theirs already, and the
-    build's copy beside it is a duplicate of nothing anyone else holds.
+    An item that cannot be filed is put back (:func:`_move_back`), to be
+    given at a later start.
     """
     build = system_view(store)
+    shared = {item_id for item_id, _ in await asyncio.to_thread(received_items_of, SHARED)}
+    held: dict[str, set[str]] = {}
     filed: list[str] = []
-    for item_id, entry in (await asyncio.to_thread(ledger.entries)).items():
+    for item_id, entry in entries.items():
         source = entry.get("source") if isinstance(entry, dict) else None
         installer = source.get(INSTALLED_BY) if isinstance(source, dict) else None
         if not isinstance(installer, str) or holder_for(installer) == SHARED:
             continue
         holder = holder_for(installer)
-        if await asyncio.to_thread(partial(imported_item_dir, item_id, holder=SHARED)):
+        if item_id in shared:
             continue
-        if not await asyncio.to_thread(partial(imported_item_dir, item_id, holder=holder)):
+        if holder not in held:
+            held[holder] = {i for i, _ in await asyncio.to_thread(received_items_of, holder)}
+        if item_id not in held[holder]:
             continue
-        own = catalogue_view(store, holder)
-        theirs = ledger.for_holder(holder)
-        # Details only where a load recorded them: an entry that is the
-        # installer alone (:func:`_write_installer`) would have the listing
-        # claim details it does not have.
-        if "step_count" in entry and await asyncio.to_thread(theirs.get, item_id) is None:
-            await asyncio.to_thread(theirs.put_back, item_id, entry)
-        shared_row = await build.project_id_for_catalog_item(item_id)
-        if shared_row is not None:
-            if await own.project_id_for_catalog_item(item_id) is None:
-                await own.set_catalog_item_id(shared_row, item_id)
-            else:
-                await build.delete_project(shared_row)
-        await asyncio.to_thread(ledger.remove, item_id)
+        try:
+            await _refile(build, catalogue_view(store, holder), ledger, item_id, entry, holder)
+        except (LedgerBusy, LedgerUnreadable, OSError, sqlite3.Error):
+            logger.exception("could not give %s to the principal who placed it", item_id)
+            await asyncio.to_thread(_move_back, item_id, holder)
+            continue
         filed.append(item_id)
     return filed
+
+
+async def _refile(
+    build: BuildStore, own: BuildStore, ledger: Ledger, item_id: str, entry: dict, holder: str
+) -> None:
+    """File one moved item under ``holder``: its ledger entry, then its project,
+    then the shared entry's removal.
+
+    The build's project is the one kept: it is the item as it was loaded, and
+    every copy made of it links to it. A project the principal's own load made
+    of it meanwhile goes, as a copy of nothing anyone else holds.
+    """
+    theirs = ledger.for_holder(holder)
+    # Details only where a load recorded them: an entry that is the installer
+    # alone (:func:`_write_installer`) would have the listing claim details it
+    # does not have.
+    if "step_count" in entry and await asyncio.to_thread(theirs.get, item_id) is None:
+        await asyncio.to_thread(theirs.put_back, item_id, entry)
+    shared_row = await build.project_id_for_catalog_item(item_id)
+    if shared_row is not None:
+        own_row = await own.project_id_for_catalog_item(item_id)
+        if own_row is not None:
+            await own.delete_project(own_row)
+        await own.set_catalog_item_id(shared_row, item_id)
+    await asyncio.to_thread(ledger.remove, item_id)
 
 
 async def move_received_to_holders(store: AnyStore, ledger: Ledger) -> list[str]:
@@ -1053,11 +1100,17 @@ async def move_received_to_holders(store: AnyStore, ledger: Ledger) -> list[str]
     nobody (one placed before placers were recorded), stays shared.
 
     Run at a start, before the loads: it is idempotent, and a start after one
-    stopped partway finishes what that one began.
+    stopped partway finishes what that one began. An item that cannot be
+    given whole stays shared, as it was.
     """
     moved = await asyncio.to_thread(_move_to_installers, ledger)
-    filed = await _refile_moved(store, ledger)
-    return sorted(set(moved) | set(filed))
+    try:
+        entries = await asyncio.to_thread(ledger.entries)
+    except (LedgerBusy, LedgerUnreadable, OSError):
+        for item_id, holder in moved:
+            await asyncio.to_thread(_move_back, item_id, holder)
+        raise
+    return sorted(await _refile_moved(store, ledger, entries))
 
 
 async def backfill_catalog_item_ids(store: Store, ledger: Ledger) -> int:

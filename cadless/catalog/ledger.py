@@ -174,6 +174,10 @@ def _held(handle: IO[str], lock_path: Path, timeout: float) -> bool:
             return False
 
 
+#: Where each principal's ledger is kept, beside the shared catalogue's.
+_HOLDERS_LEDGERS = "catalog-ledgers"
+
+
 class Ledger:
     """A tiny JSON map: ``house_id -> {step_count, loaded_at, ...display fields}``."""
 
@@ -334,9 +338,11 @@ class Ledger:
         entry is keyed by the item's id, and two principals may each hold an
         item of the same id.
         """
+        if self.path.parent.name == _HOLDERS_LEDGERS:
+            raise ValueError("a holder's ledger is found from the shared catalogue's")
         if holder == SHARED:
             return self
-        return Ledger(self.path.parent / "catalog-ledgers" / f"{holder_dir_name(holder)}.json")
+        return Ledger(self.path.parent / _HOLDERS_LEDGERS / f"{holder_dir_name(holder)}.json")
 
 
 def default_ledger(config: Settings | None = None) -> Ledger:

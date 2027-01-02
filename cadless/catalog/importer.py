@@ -46,6 +46,7 @@ from cadless.catalog.holders import (
     SHARED,
     claim_root,
     is_received,
+    principals_root,
     received_root,
     received_roots_seen_by,
 )
@@ -801,11 +802,17 @@ def received_origins(unread: list[Path] | None = None, *, holder: str) -> dict[s
     """
     origins: dict[str, ItemOrigin] = {}
     for root in reversed(received_roots_seen_by(holder)):
-        origins.update(
-            (item_id, origin_of(read_source_json(item_dir)))
-            for item_id, item_dir in _received_items_under(root, unread)
-        )
+        origins.update(origins_under(root, unread))
     return origins
+
+
+def origins_under(root: Path, unread: list[Path] | None = None) -> dict[str, ItemOrigin]:
+    """Every received item under the one received ``root``, its id and where it
+    came from; ``unread`` as :func:`received_origins` takes it."""
+    return {
+        item_id: origin_of(read_source_json(item_dir))
+        for item_id, item_dir in _received_items_under(root, unread)
+    }
 
 
 def import_package(
@@ -962,7 +969,9 @@ def check_package(
     holder: str,
 ) -> None:
     """Make every refusal :func:`stage_package` makes before it builds anything,
-    and write nothing. The arguments are :func:`stage_package`'s.
+    and write nothing of the package: at most the caller's received catalogue
+    and the directory the item would go in are made, empty, to find out they
+    can be written. The arguments are :func:`stage_package`'s.
 
     For a caller that answers at once and stages later: everything a package
     can be refused for without its rebuild is refused here, in the time it
@@ -983,7 +992,7 @@ def check_unread(
     holder: str,
 ) -> None:
     """Make every refusal :func:`check_package` makes without reading a line of the
-    package's code, and write nothing.
+    package's code, and write nothing of the package, as it does.
 
     For a caller that answers before the code is read: what the manifest, the
     entries' names and their lengths already say -- a cap passed, a step no
@@ -1465,9 +1474,11 @@ def remove_import_leftovers() -> list[Path]:
             if not removable:
                 logger.warning(
                     "kept %s: it holds a catalog item a replacement moved aside, which may "
-                    "be that item's only copy; move it back under %s or delete it",
+                    "be that item's only copy; move it back under the received catalog it "
+                    "came from (%s, or a principal's folder under %s) or delete it",
                     entry,
                     imported_catalog_root(),
+                    principals_root(),
                 )
                 continue
             shutil.rmtree(entry)

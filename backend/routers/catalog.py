@@ -35,12 +35,13 @@ from backend.gate import RETRY_AFTER_SECS, turn
 from backend.unstoppable import to_completion
 from cadless.catalog.aside import listed
 from cadless.catalog.domains import all_domains, domain_label, domain_sort_key
-from cadless.catalog.holders import holder_for
+from cadless.catalog.holders import SHARED, holder_for, received_root
 from cadless.catalog.importer import (
     RootScan,
     discard_item_dir,
     imported_item_dir,
     may_change,
+    origins_under,
     preview_items,
     received_origins,
     scan_startup_catalog,
@@ -109,18 +110,26 @@ CANNOT_TELL = (
 class DiskView:
     """Where each id's files are, from one walk of each root.
 
-    ``arrived`` doubles as the received root's answer and as what each item there
-    says about its provenance, which is why that walk reads a second small file
-    per item — asking twice would be two walks. ``complete`` is both roots'
-    together: an id is only shown to be nowhere if both walks read what they
-    walked.
+    ``held`` is each received root the caller sees, by its holder, and doubles
+    as that root's answer and as what each item there says about its
+    provenance, which is why that walk reads a second small file per item —
+    asking twice would be two walks. An id is asked of the root of the holder
+    whose item it is: a principal's own item and a shared one may share an id,
+    and the files of one say nothing of the other. ``complete`` is every
+    root's together: an id is only shown to be nowhere if every walk read what
+    it walked.
     """
 
-    arrived: dict[str, ItemOrigin]
+    held: dict[str, dict[str, ItemOrigin]]
     startup: RootScan
     complete: bool
 
-    def nowhere(self, item_id: str) -> bool:
+    def origin(self, item_id: str, holder: str) -> ItemOrigin | None:
+        """What ``holder``'s root says of where ``item_id`` came from, or ``None``
+        where that root does not hold it."""
+        return self.held.get(holder, {}).get(item_id)
+
+    def nowhere(self, item_id: str, holder: str) -> bool:
         """Whether this id has been *shown* to have nothing left on disk.
 
         Not there and not shown to be not there are different answers, and only
@@ -132,18 +141,19 @@ class DiskView:
         has been received, and somebody removing all of it is the very case this
         is asked for, so its absence is an answer.
         """
-        if not (self.complete and self.startup.present):
+        if not (self.complete and self.startup.present) or holder not in self.held:
             return False
-        return item_id not in self.arrived and not self.startup.claims(item_id)
+        return item_id not in self.held[holder] and not self.startup.claims(item_id)
 
 
 def _disk_view(holder: str) -> DiskView:
     """Walk the catalog roots ``holder`` sees once each. Off the loop — see
     `_live_items`."""
     unread: list[Path] = []
-    arrived = received_origins(unread, holder=holder)
+    seen = (holder,) if holder == SHARED else (holder, SHARED)
+    held = {who: origins_under(received_root(who), unread) for who in seen}
     startup = scan_startup_catalog()
-    return DiskView(arrived=arrived, startup=startup, complete=not unread and startup.complete)
+    return DiskView(held=held, startup=startup, complete=not unread and startup.complete)
 
 
 class CatalogItem(BaseModel):
@@ -373,7 +383,6 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
     # looking like a record with no files, and the panel would offer to clear
     # items that are sitting right there.
     disk = await asyncio.to_thread(_disk_view, holder)
-    origins = disk.arrived
     previews = await asyncio.to_thread(partial(preview_items, list(shown), holder=holder))
     items: list[CatalogItem] = []
     for house_id, project in shown.items():
@@ -383,8 +392,9 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
         # Both roots can answer to one id — a bundled sample and a received item
         # of the same name — and the received copy is the one a removal takes,
         # so arriving here wins over being in the startup catalog.
-        arrived = house_id in origins
-        files_missing = disk.nowhere(house_id)
+        origin = disk.origin(house_id, holder_for(project.owner))
+        arrived = origin is not None
+        files_missing = disk.nowhere(house_id, holder_for(project.owner))
         thumbnail_vid = thumbnail_versions.get(pid) if entry.get("thumbnail") else None
         unverified = house_id in previews
         route = "preview" if unverified else "artifacts"
@@ -407,7 +417,7 @@ async def _live_items(store: ScopedStore) -> tuple[list[CatalogItem], bool]:
                 # left of it: the shared catalogue's, to a principal.
                 removable=_mine(project, holder) and (arrived or files_missing),
                 files_missing=files_missing,
-                source=_source_of(origins.get(house_id), on_disk=not files_missing),
+                source=_source_of(origin, on_disk=not files_missing),
                 unverified=unverified,
             )
         )
@@ -706,7 +716,7 @@ async def _remove_under_the_gate(store: ScopedStore, ledger: Ledger, house_id: s
     # record with no files behind it is still not a principal's to clear.
     if not await _holds(store, house_id, holder):
         raise HTTPException(status_code=403, detail=_not_yours(house_id))
-    if not disk.nowhere(house_id):
+    if not disk.nowhere(house_id, holder):
         # A root went unread, the startup catalog is not there to be read at
         # all, or the received root holds this id after the removal above
         # said it does not. None of them is anything about the item, so this

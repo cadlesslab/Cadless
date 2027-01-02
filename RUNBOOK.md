@@ -332,7 +332,9 @@ From the release that gives every principal a catalog of their own:
   shared catalog for a principal, its `source.json` naming them as
   `installed_by`, into that principal's catalog: its folder, project and
   details. It logs `gave <n> received item(s) to the principals who placed
-  them`, and a start stopped partway is finished by the next. An item naming
+  them`, and a start stopped partway is finished by the next; an item a start
+  could not give whole is put back in the shared catalogue, logged (`could not
+  give <id> to the principal who placed it`), and tried again. An item naming
   this machine's own user, or nobody (one placed before installers were
   recorded), stays shared; `python -m cadless.catalog remove --id <id>`
   removes such an item.

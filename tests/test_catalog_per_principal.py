@@ -10,6 +10,7 @@ registered the way an add-on registers one.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
 from functools import partial
 from pathlib import Path
@@ -124,6 +125,8 @@ def test_a_principal_s_received_item_is_listed_and_found_for_them_alone(hosted, 
 
     assert "l-bracket" in listed(client, ALICE)
     assert "l-bracket" not in listed(client, BOB)
+    # With the details their own ledger keeps of it.
+    assert listed(client, ALICE)["l-bracket"]["steps"] == 1
     for who, expected in ((ALICE, 1), (BOB, 0)):
         searched = client.get("/catalog", params={"q": "bracket"}, headers=as_(who)).json()
         assert len(searched["items"]) == expected
@@ -314,6 +317,25 @@ def test_a_principal_s_own_copy_is_the_one_listed_beside_a_bundled_one_of_its_id
     ]
     assert removed.status_code == 204, removed.text
     assert (after["project_id"], after["removable"]) == (bundled_pid, False)
+
+
+def test_a_principal_removes_their_own_copy_whose_files_are_gone_beside_a_shared_one(
+    hosted, tmp_path
+):
+    """What is left of their own copy is judged by their own catalogue: the
+    shared one holding an item of the id says nothing of it."""
+    client, store = hosted
+    settings.catalog_root.mkdir()  # the catalog the app ships, there to be read
+    own = place(client, _bracket(tmp_path), ALICE).json()["project_id"]
+    shared_pid = _shared(client, store, tmp_path)
+    shutil.rmtree(importer.imported_item_dir("l-bracket", holder=ALICE))
+
+    row = listed(client, ALICE)["l-bracket"]
+    removed = client.delete("/catalog/l-bracket", headers=as_(ALICE))
+
+    assert (row["project_id"], row["files_missing"], row["removable"]) == (own, True, True)
+    assert removed.status_code == 204, removed.text
+    assert listed(client, ALICE)["l-bracket"]["project_id"] == shared_pid
 
 
 def _own_catalogue_item(store: Store, owner: str) -> tuple[int, int]:

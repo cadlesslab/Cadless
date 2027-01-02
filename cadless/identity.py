@@ -24,12 +24,10 @@ Three owner values are not principals and cannot be produced by a resolver:
     that entry.
 
     Something still writes them, or the catalogue could never be loaded: the
-    loader widens to the build's own view by name. A route asks for it only
-    for this machine's own user, which no resolver can answer as: what a
-    principal receives is placed in a catalogue of their own and loaded as
-    rows they own, read-only to them as every catalogue item is. What a
-    hosted build still has to decide is who may spend what an import costs;
-    see ADR-0006.
+    loader widens to the build's own view by name. Because no resolver can
+    answer as this machine's own user, the rows everybody reads can be
+    written for that user alone, while what a principal receives can be rows
+    of their own; see ADR-0006.
 ``LOCAL``
     The single user of an unhosted build. It carries a reserved key so that a
     hosted build cannot mint a principal that collides with rows a local build

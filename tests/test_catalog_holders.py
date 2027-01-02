@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 
 import pytest
 
@@ -22,10 +23,11 @@ from cadless.catalog.importer import (
     imported_catalog_root,
     read_cls,
 )
-from cadless.catalog.ledger import Ledger, LedgerBusy
+from cadless.catalog.ledger import Ledger, LedgerBusy, LedgerUnreadable
 from cadless.catalog.loader import load_house, remove_imported_house
 from cadless.config import settings
 from cadless.identity import LOCAL, SYSTEM_KEY
+from cadless.scoped_store import BuildStore
 from cadless.store import Store
 from tests.cls_fixtures import packed, rebuild_without_a_worker, write_item
 from tests.test_catalog_import import package
@@ -254,7 +256,8 @@ def test_a_start_gives_a_principal_what_an_earlier_release_placed_for_them(impor
 
 def test_a_start_finishes_giving_what_a_stopped_one_only_moved(importing, tmp_path):
     store, ledger, pids = _as_before(tmp_path)
-    assert loader._move_to_installers(ledger) == ["alices"]  # and then the process stopped
+    moved = loader._move_to_installers(ledger)  # and then the process stopped
+    assert moved == [("alices", "platform:alice")]
 
     given = asyncio.run(loader.move_received_to_holders(store, ledger))
 
@@ -264,9 +267,12 @@ def test_a_start_finishes_giving_what_a_stopped_one_only_moved(importing, tmp_pa
     assert ledger.for_holder("platform:alice").get("alices") is not None
 
 
-def test_a_start_drops_the_builds_copy_of_what_a_principal_loaded_meanwhile(importing, tmp_path):
-    """A start moved the item and then could not file its rows: its loads made the
-    principal a project of their own, beside the build's."""
+def test_a_start_keeps_the_builds_project_over_one_a_principal_loaded_meanwhile(
+    importing, tmp_path
+):
+    """A start moved the item and could neither file its rows nor put it back:
+    its loads made the principal a project of their own, beside the build's,
+    which every copy made of the item links to."""
     store, ledger, pids = _as_before(tmp_path)
     loader._move_to_installers(ledger)
     theirs = asyncio.run(
@@ -275,13 +281,38 @@ def test_a_start_drops_the_builds_copy_of_what_a_principal_loaded_meanwhile(impo
 
     asyncio.run(loader.move_received_to_holders(store, ledger))
 
-    assert asyncio.run(store.get_project(pids["alices"])) is None
+    assert asyncio.run(store.get_project(theirs)) is None
+    assert asyncio.run(store.get_project(pids["alices"])).owner == "platform:alice"
     assert asyncio.run(store.catalog_item_ids()) == {
-        theirs: "alices",
+        pids["alices"]: "alices",
         pids["locals"]: "locals",
         pids["nobodys"]: "nobodys",
     }
     assert ledger.get("alices") is None
+
+
+def test_an_item_that_cannot_be_filed_is_put_back_and_given_at_a_later_start(
+    importing, tmp_path, monkeypatch
+):
+    store, ledger, pids = _as_before(tmp_path)
+    refiles = BuildStore.set_catalog_item_id
+
+    async def full(self, project_id, item_id):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(BuildStore, "set_catalog_item_id", full)
+    given = asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert given == []
+    assert importer.imported_item_dir("alices", holder=SHARED) is not None
+    assert importer.imported_item_dir("alices", holder="platform:alice") is None
+    assert asyncio.run(store.get_project(pids["alices"])).owner == SYSTEM_KEY
+    # Its shared entry goes last, so what finds the build's row is still there.
+    assert ledger.get("alices")["step_count"] >= 1
+
+    monkeypatch.setattr(BuildStore, "set_catalog_item_id", refiles)
+    assert asyncio.run(loader.move_received_to_holders(store, ledger)) == ["alices"]
+    assert asyncio.run(store.get_project(pids["alices"])).owner == "platform:alice"
 
 
 def test_a_start_gives_a_principal_their_item_though_its_ledger_entry_was_lost(importing, tmp_path):
@@ -319,3 +350,28 @@ def test_an_item_whose_installer_cannot_be_written_down_stays_shared(
     assert importer.imported_item_dir("alices", holder=SHARED) is not None
     assert importer.imported_item_dir("alices", holder="platform:alice") is None
     assert asyncio.run(store.get_project(pids["alices"])).owner == SYSTEM_KEY
+
+
+def test_what_a_start_moved_goes_back_when_the_ledger_cannot_be_read(
+    importing, tmp_path, monkeypatch
+):
+    store, ledger, pids = _as_before(tmp_path)
+
+    def unreadable(self):
+        raise LedgerUnreadable("not json")
+
+    monkeypatch.setattr(Ledger, "entries", unreadable)
+    with pytest.raises(LedgerUnreadable):
+        asyncio.run(loader.move_received_to_holders(store, ledger))
+
+    assert importer.imported_item_dir("alices", holder=SHARED) is not None
+    assert importer.imported_item_dir("alices", holder="platform:alice") is None
+    assert asyncio.run(store.get_project(pids["alices"])).owner == SYSTEM_KEY
+
+
+def test_a_holder_s_ledger_is_found_from_the_shared_one_only(tmp_path):
+    """Found from a principal's own, it would be a ledger nobody reads."""
+    alices = Ledger(tmp_path / "catalog-ledger.json").for_holder("platform:alice")
+
+    with pytest.raises(ValueError):
+        alices.for_holder("platform:bob")
