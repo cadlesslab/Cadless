@@ -22,6 +22,7 @@ from cadless.catalog.cli import (
     _selected_houses,
     main,
 )
+from cadless.catalog.holders import SHARED
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import clear_house, load_house
 from cadless.catalog.manifest import discover_houses, load_manifest
@@ -125,7 +126,7 @@ def test_load_records_mechanical_domain_and_is_idempotent(tmp_path):
         # reload replaces; clear removes only this project
         pid2 = await load_house(s, led, part, reload=True)
         assert pid2 is not None and pid2 != pid
-        assert await clear_house(s, led, "flanged-shaft") is True
+        assert await clear_house(s, led, "flanged-shaft", holder=SHARED) is True
         assert led.get("flanged-shaft") is None
 
     run(go())

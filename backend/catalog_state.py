@@ -22,11 +22,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from cadless.catalog.domains import MM_PER_UNIT, find_domain
+from cadless.catalog.holders import SHARED, holder_for, holder_roots
 from cadless.catalog.importer import preview_items
 from cadless.catalog.ledger import Ledger, LedgerUnreadable
 from cadless.scoped_store import ScopedStore
@@ -35,25 +38,70 @@ from cadless.store import Project, ScriptVersion, Store
 logger = logging.getLogger(__name__)
 
 
-def ledger_for(store: ScopedStore) -> Ledger:
-    """The catalog ledger that sits beside the active store's database."""
+def ledger_for(store: ScopedStore | Store) -> Ledger:
+    """The shared catalog's ledger, which sits beside the active store's database;
+    each principal's sits beside it (:meth:`Ledger.for_holder`)."""
     return Ledger(Path(store.db_path).parent / "catalog-ledger.json")
 
 
-async def catalog_metadata(store: ScopedStore) -> dict[str, dict]:
-    """The catalog's display metadata, read off the event loop.
+def caller_holder(store: ScopedStore) -> str:
+    """The holder of the received catalogue ``store``'s caller places into and
+    changes: the caller's own, or the shared one for this machine's own user."""
+    return holder_for(store.principal.key)
+
+
+def _holders_read_by(store: ScopedStore | Store) -> list[str]:
+    """The holders whose catalogue ``store`` reads: the shared one and its
+    caller's own, or every holder through the unscoped store."""
+    if isinstance(store, ScopedStore):
+        return list(dict.fromkeys((SHARED, caller_holder(store))))
+    return [holder for holder, _ in holder_roots()]
+
+
+@dataclass(frozen=True)
+class CatalogDetails:
+    """The catalog ledgers' entries, each holder's apart.
+
+    Apart because an id is not one item: a principal can hold an item of an id
+    the shared catalogue holds too, each with its own details, and which is
+    meant is told by whose the project is.
+    """
+
+    held: Mapping[str, Mapping[str, dict]]
+
+    def of(self, item: Project) -> dict | None:
+        """The details of the catalog item ``item`` is, from its holder's ledger."""
+        if item.catalog_item_id is None:
+            return None
+        entry = self.held.get(holder_for(item.owner), {}).get(item.catalog_item_id)
+        return entry if isinstance(entry, dict) else None
+
+    def names_any(self) -> bool:
+        """Whether any ledger read names an item."""
+        return any(self.held.values())
+
+
+async def catalog_metadata(store: ScopedStore | Store) -> CatalogDetails:
+    """The display metadata of the catalogs ``store`` reads, read off the event loop.
 
     The catalog pages need this, and so does :func:`authoring_units` for a
     project descending from a catalog item. Routes deciding whether a project is
     read-only must not call it — that is what put a JSON parse on the path of
-    every write. Raises ``LedgerUnreadable`` if the file is damaged; its callers
-    degrade to what the db knows rather than failing the request.
+    every write. Raises ``LedgerUnreadable`` if a ledger it reads is damaged;
+    its callers degrade to what the db knows rather than failing the request.
     """
-    return await asyncio.to_thread(ledger_for(store).entries)
+    ledger = ledger_for(store)
+
+    def read() -> CatalogDetails:
+        return CatalogDetails(
+            {holder: ledger.for_holder(holder).entries() for holder in _holders_read_by(store)}
+        )
+
+    return await asyncio.to_thread(read)
 
 
-async def read_catalog(store: ScopedStore | Store) -> dict[str, dict] | None:
-    """The catalog ledger's entries, or ``None``, logged, where it cannot be read."""
+async def read_catalog(store: ScopedStore | Store) -> CatalogDetails | None:
+    """The catalog ledgers' entries, or ``None``, logged, where one cannot be read."""
     try:
         return await catalog_metadata(store)
     except (LedgerUnreadable, OSError, ValueError):
@@ -105,7 +153,7 @@ async def holds_its_items_code(
 
 
 async def authoring_units(
-    store: ScopedStore | Store, project: Project, *, catalog: Mapping[str, dict] | None = None
+    store: ScopedStore | Store, project: Project, *, catalog: CatalogDetails | None = None
 ) -> str | None:
     """The unit ``project``'s scripts are written in, or ``None`` where it cannot be read.
 
@@ -134,8 +182,8 @@ async def authoring_units(
     entries = catalog if catalog is not None else await read_catalog(store)
     if entries is None:
         return None
-    entry = entries.get(end.catalog_item_id)
-    key = entry.get("domain") if isinstance(entry, dict) else None
+    entry = entries.of(end)
+    key = entry.get("domain") if entry is not None else None
     domain = find_domain(key) if isinstance(key, str) else None
     return domain.authoring_units if domain is not None else None
 
@@ -155,7 +203,7 @@ async def built_scale(
     project: Project,
     version: ScriptVersion,
     *,
-    catalog: Mapping[str, dict] | None = None,
+    catalog: CatalogDetails | None = None,
 ) -> float | None:
     """The scale a build of ``version``'s script is made at, script unit to
     millimetres: the scale its files were exported at, unless an earlier release
@@ -245,7 +293,7 @@ async def settle_scales(store: ScopedStore | Store, projects: Iterable[Project])
     the one its files are at.
     """
     catalog = await read_catalog(store)
-    if catalog is None or not (catalog or await store.catalog_item_ids()):
+    if catalog is None or not (catalog.names_any() or await store.catalog_item_ids()):
         return 0
     scales: dict[int, float] = {}
     for project in projects:
@@ -303,7 +351,10 @@ async def is_preview(store: ScopedStore, project_id: int) -> bool:
     project = await store.get_project(project_id)
     if project is None or project.catalog_item_id is None:
         return False
-    return bool(await asyncio.to_thread(preview_items, [project.catalog_item_id]))
+    holder = holder_for(project.owner)
+    return bool(
+        await asyncio.to_thread(partial(preview_items, [project.catalog_item_id], holder=holder))
+    )
 
 
 #: What a version marked as a copy is refused, and what ends it. "May": a version

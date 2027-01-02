@@ -22,6 +22,7 @@ from cadless.catalog import confined, importer, loader
 from cadless.catalog import flatten as flatten_module
 from cadless.catalog import rebuild as caps
 from cadless.catalog.flatten import FlattenRefused, flatten, flatten_closure
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     OPENED_STEP,
     CatalogImportError,
@@ -229,12 +230,12 @@ def test_the_step_that_opens_a_closure_is_held_to_the_script_s_ceiling_only_as_t
     opening = closure_as_item(read_cls(_tagged_kit(300 * KIB)))
     assert 512 * KIB < len(opening.package.entries[OPENED_STEP]) < 1280 * KIB
 
-    check_package(opening.package, rebuild=FakeRebuild())
+    check_package(opening.package, rebuild=FakeRebuild(), holder=SHARED)
 
     sent = read_cls(archive(opening.package.entries.items()))
     assert sent.meta["closure"] == opening.package.meta["closure"]
     with pytest.raises(CatalogImportTooLarge, match="at most 524288 bytes of code a step"):
-        check_package(sent, rebuild=FakeRebuild())
+        check_package(sent, rebuild=FakeRebuild(), holder=SHARED)
 
 
 def test_the_engine_s_own_opening_is_rebuilt_whole_past_a_step_s_cap():

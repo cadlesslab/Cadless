@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from backend.routers import packages as packages_router
 from cadless.catalog import importer, loader
 from cadless.catalog.confined import ReadingBusy
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_catalog_root, imported_domain_dir
 from cadless.catalog.ledger import Ledger
 from cadless.config import settings
@@ -94,7 +95,9 @@ def _on_disk() -> dict[str, tuple[str, bool]]:
 
 
 def _where(domain: str) -> str:
-    return str((imported_domain_dir(domain) / "kit").relative_to(imported_catalog_root()))
+    return str(
+        (imported_domain_dir(domain, holder=SHARED) / "kit").relative_to(imported_catalog_root())
+    )
 
 
 def _set_aside() -> list[str]:
@@ -541,7 +544,7 @@ def test_an_item_on_disk_whose_id_reads_as_a_copy_set_aside_is_not_loaded(tmp_pa
 
     async def steps(store, place):
         placed = await place(_package("kit"))
-        where = imported_domain_dir("mechanical") / "kit"
+        where = imported_domain_dir("mechanical", holder=SHARED) / "kit"
         manifest = json.loads((where / "manifest.json").read_text())
         manifest["id"] = loader._SET_ASIDE + "kit"
         (where / "manifest.json").write_text(json.dumps(manifest))
@@ -564,8 +567,8 @@ def test_a_record_that_cannot_be_cleared_once_the_replacement_loaded_does_not_re
     an import that landed."""
     clear = packages_router.clear_house
 
-    async def fails(store, ledger, house_id):
-        await clear(store, ledger, house_id)
+    async def fails(store, ledger, house_id, *, holder):
+        await clear(store, ledger, house_id, holder=holder)
         raise OSError("the disk said no")
 
     async def steps(store, place):

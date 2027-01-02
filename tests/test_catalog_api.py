@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.routers import catalog as catalog_router
 from cadless.catalog.domains import all_domains
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_domain_dir
 from cadless.catalog.ledger import Ledger
 from cadless.catalog.loader import load_house
@@ -124,14 +125,16 @@ def with_received(populated):
     and that is the only thing that marks one as removable.
     """
     store, ledger = populated
-    house = _write_house(imported_domain_dir("house"), "recv-1", "house", "Received One")
+    house = _write_house(
+        imported_domain_dir("house", holder=SHARED), "recv-1", "house", "Received One"
+    )
     asyncio.run(load_house(store, ledger, house))
     return store, ledger, house
 
 
 def _received(store, ledger, house_id: str, name: str, provenance: dict | None) -> None:
     """One item under the received root, carrying the provenance it arrived with."""
-    house = _write_house(imported_domain_dir("house"), house_id, "house", name)
+    house = _write_house(imported_domain_dir("house", holder=SHARED), house_id, "house", name)
     if provenance is not None:
         (house / "source.json").write_text(json.dumps(provenance))
     asyncio.run(load_house(store, ledger, house))
@@ -313,7 +316,11 @@ def test_an_item_imported_before_imports_were_rebuilt_is_listed_as_a_preview(pop
         ("new-kit", {"rebuilt": {"steps": [{"index": 1, "key": "k"}]}}),
     ):
         house = _write_house(
-            imported_domain_dir("house"), item_id, "house", item_id, thumbnail="thumbnail.png"
+            imported_domain_dir("house", holder=SHARED),
+            item_id,
+            "house",
+            item_id,
+            thumbnail="thumbnail.png",
         )
         (house / "thumbnail.png").write_bytes(png())
         if source is not None:

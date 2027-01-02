@@ -15,6 +15,7 @@ import os
 import sqlite3
 import struct
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from backend.catalog_state import (
 from backend.routers import chat as chat_routes
 from backend.routers import printing as printing_routes
 from cadless import user_settings
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import imported_domain_dir, preview_items
 from cadless.config import settings
 from cadless.pipeline import GenerationResult
@@ -71,7 +73,7 @@ def _item_dir(directory: Path, item_id: str, source: dict | None = None) -> None
 
 
 def _received(item_id: str, source: dict | None = None) -> None:
-    _item_dir(imported_domain_dir("house"), item_id, source)
+    _item_dir(imported_domain_dir("house", holder=SHARED), item_id, source)
 
 
 def _bundled(item_id: str) -> None:
@@ -133,7 +135,7 @@ def _copy(store: Store, item_id: str) -> int:
 
 
 def _settle(store: Store) -> int:
-    return run(store.settle_copies(preview_items))
+    return run(store.settle_copies(partial(preview_items, holder=SHARED)))
 
 
 # --- which versions are settled as unverified --------------------------------
@@ -549,7 +551,7 @@ def test_a_chat_turn_on_a_marked_version_starts_from_no_size(store, marked, monk
         return "mm"
 
     monkeypatch.setattr(chat_routes, "authoring_units", millimetres)
-    run(store.settle_copies(preview_items))
+    run(store.settle_copies(partial(preview_items, holder=SHARED)))
     project = run(store.get_version(marked)).project_id
     run(store.set_current_version(project, marked))
 

@@ -28,6 +28,7 @@ from backend.app import create_app
 from backend.routers import packages as packages_router
 from cadless import worker as worker_client
 from cadless.catalog import importer
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportConflict,
     CatalogImportError,
@@ -783,8 +784,8 @@ def test_a_replacement_that_cannot_move_everything_aside_puts_back_what_it_moved
     tmp_path, monkeypatch
 ):
     """Two directories answer to the kit's id; the second will not move."""
-    first = importer.imported_domain_dir("mechanical") / "kit"
-    other = importer.imported_domain_dir("house") / "kit-again"
+    first = importer.imported_domain_dir("mechanical", holder=SHARED) / "kit"
+    other = importer.imported_domain_dir("house", holder=SHARED) / "kit-again"
 
     def another_answering_to_the_id():
         other.mkdir(parents=True)
@@ -835,7 +836,7 @@ def test_what_a_replacement_could_not_delete_of_the_copy_it_replaced_is_left_to_
 ):
     """The new copy is in place, so the old one is no longer its item's only copy:
     what is left of it is a leftover a start removes, not a copy a start keeps."""
-    locked = importer.imported_domain_dir("mechanical") / "kit" / "locked"
+    locked = importer.imported_domain_dir("mechanical", holder=SHARED) / "kit" / "locked"
 
     def lock():
         locked.mkdir()

@@ -279,7 +279,7 @@ def test_a_module_behind_a_route_does_not_import_the_unscoped_store(path):
         # Widening a view back to the build. Legitimate inside the catalogue
         # loader, where an item genuinely belongs to the installation; from a
         # route it is a way to read and write rows every principal shares.
-        "cadless.scoped_store": {"system_view", "SYSTEM"},
+        "cadless.scoped_store": {"system_view", "catalogue_view", "BuildStore", "SYSTEM"},
     }
     for node in _imports(path):
         taken = {alias.name for alias in node.names} & forbidden.get(node.module, set())

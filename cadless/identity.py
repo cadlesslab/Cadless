@@ -17,18 +17,17 @@ answers the security question twice and uses whichever answer registered last.
 Three owner values are not principals and cannot be produced by a resolver:
 
 ``SYSTEM_KEY``
-    Rows the build itself owns rather than any person — the bundled catalogue,
-    everything loaded before a request has ever arrived. Every principal *reads*
-    them; no principal writes them, because :func:`writable_owners` is narrower
-    than :func:`visible_owners` by exactly that entry.
+    Rows the build itself owns rather than any person — the bundled catalogue
+    and the shared received one, everything loaded before a request has ever
+    arrived. Every principal *reads* them; no principal writes them, because
+    :func:`writable_owners` is narrower than :func:`visible_owners` by exactly
+    that entry.
 
     Something still writes them, or the catalogue could never be loaded: the
-    loader widens to the build's own view by name. What that leaves open is not
-    which rows can be written but **who may ask for the widening** — the three
-    routes that receive or remove a catalogue item do so on behalf of whoever
-    called them, and this engine has no notion of privilege to tell one caller
-    from another. A hosted build that admits untrusted callers must gate or
-    replace those routes; see ADR-0006.
+    loader widens to the build's own view by name. Because no resolver can
+    answer as this machine's own user, the rows everybody reads can be
+    written for that user alone, while what a principal receives can be rows
+    of their own; see ADR-0006.
 ``LOCAL``
     The single user of an unhosted build. It carries a reserved key so that a
     hosted build cannot mint a principal that collides with rows a local build

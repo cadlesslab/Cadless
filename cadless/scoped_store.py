@@ -128,11 +128,11 @@ class ScopedStore:
     async def branch_project(self, version_id: int, *, name: str | None = None) -> Project | None:
         return await self._store.branch_project(version_id, name=name, owner=self._owner)
 
-    async def project_id_for_catalog_item(self, item_id: str) -> int | None:
-        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner)
+    async def project_id_for_catalog_item(self, item_id: str, *, own: bool = False) -> int | None:
+        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner, own=own)
 
-    async def catalog_item_ids(self) -> dict[int, str]:
-        return await self._store.catalog_item_ids(owner=self._owner)
+    async def catalog_item_ids(self, *, own: bool = False) -> dict[int, str]:
+        return await self._store.catalog_item_ids(owner=self._owner, own=own)
 
     # ---- the format-2 store's holds ---------------------------------------
     async def hold_imported(self, sizes: Mapping[str, int]) -> list[str]:
@@ -214,7 +214,9 @@ class ScopedStore:
     async def readable_mesh(self, key: str, file: str) -> Blob | None:
         return await self._store.readable_mesh(key, file, owner=self._owner)
 
-    async def downloadable_mesh(self, key: str, file: str) -> tuple[Blob, list[str | None]] | None:
+    async def downloadable_mesh(
+        self, key: str, file: str
+    ) -> tuple[Blob, list[tuple[str, str | None]]] | None:
         return await self._store.downloadable_mesh(key, file, owner=self._owner)
 
     async def list_candidate_versions(self, winner_version_id: int) -> list[ScriptVersion]:
@@ -458,10 +460,11 @@ SYSTEM = Principal(SYSTEM_KEY, "This build")
 class BuildStore(ScopedStore):
     """The store as the build itself, with the powers a request must not have.
 
-    ``create_project`` and ``set_catalog_item_id`` make a row that belongs to the
-    installation and is read by every principal, as ``take_earlier_load`` does to a
-    project it finds. None of them belongs on :class:`ScopedStore`: a route that could
-    reach them could hand its own project to everybody, or mint a project that refuses
+    ``create_project`` and ``set_catalog_item_id`` make a catalogue row: the
+    installation's, read by every principal, as ``take_earlier_load`` makes a
+    project it finds, or through :func:`catalogue_view` the principal's own.
+    None of them belongs on :class:`ScopedStore`: a route that could reach them
+    could hand its own project to everybody, or mint a project that refuses
     every mutation, cannot be deleted through the project route, and cannot be reached
     through the catalogue route either. ``set_catalog_geometry`` rewrites such rows,
     which a route could otherwise use to change what everybody reads.
@@ -477,7 +480,15 @@ class BuildStore(ScopedStore):
         )
 
     async def set_catalog_item_id(self, project_id: int, item_id: str | None) -> None:
-        return await self._store.set_catalog_item_id(project_id, item_id)
+        return await self._store.set_catalog_item_id(project_id, item_id, owner=self._owner)
+
+    # A holder's catalogue is loaded, cleared and set aside by its own rows
+    # alone: the build's copy of an id is not a principal's to replace.
+    async def project_id_for_catalog_item(self, item_id: str, *, own: bool = True) -> int | None:
+        return await self._store.project_id_for_catalog_item(item_id, owner=self._owner, own=own)
+
+    async def catalog_item_ids(self, *, own: bool = True) -> dict[int, str]:
+        return await self._store.catalog_item_ids(owner=self._owner, own=own)
 
     async def take_earlier_load(
         self, name: str, steps: Sequence[tuple[str, str, str]], item_id: str
@@ -507,24 +518,37 @@ class BuildStore(ScopedStore):
 def system_view(store: AnyStore) -> BuildStore:
     """The store as the build itself, for the rows that belong to nobody.
 
-    A catalogue item is the case, and it is the only one. Both roots the loader
-    walks are shared directories — what shipped in the image, and what has been
-    received into the data directory — so an item in either is there for
-    everybody. Filing it under whoever happened to trigger the load would make
-    ownership depend on which caller ran — startup, the CLI, `POST
-    /packages/import`, `DELETE /catalog/{house_id}`, and whatever a build
-    outside this tree adds — and the same item would be private or shared
-    according to how it arrived.
+    A catalogue item is the case, and it is the only one: one that shipped in
+    the image, or was received into the shared catalogue, is there for
+    everybody. Its owner is told by where its files are, never by who
+    triggered the load — startup, the CLI, `POST /packages/import`,
+    `DELETE /catalog/{house_id}`, and whatever a build outside this tree adds —
+    or the same item would be private or shared according to how it arrived.
+    What a principal received is in their own folder, and loaded as theirs
+    (:func:`catalogue_view`).
 
     Accepts a view as well as a store so the loader can normalise whatever it
     was handed. Reaching through a view to the store underneath is a widening of
     scope, which is why this is a named function rather than a property: it is
     greppable, and `tests/test_store_surface.py` refuses it to a route and to the
     modules a route hands its view to.
-
-    Per-principal catalogue storage is a different question and is not this
-    seam's — it needs the directories split as well as the rows, which is the
-    same shape as the artifact blob layout and belongs with it.
     """
     raw = store._store if isinstance(store, ScopedStore) else store
     return BuildStore(raw, SYSTEM)
+
+
+def catalogue_view(store: AnyStore, holder: str) -> BuildStore:
+    """The store as the holder of a received catalogue, for the rows its items
+    are loaded as.
+
+    The shared catalogue's holder is the build (:func:`system_view`). A
+    principal's is that principal: what it received is its own, read by it
+    alone and read-only to it like every catalogue item, because the routes
+    that change a project refuse a catalogue item whoever owns it. A widening
+    all the same — it can make catalogue rows, which no route can — and
+    refused to a route for the reason :func:`system_view` is.
+    """
+    if holder == SYSTEM_KEY:
+        return system_view(store)
+    raw = store._store if isinstance(store, ScopedStore) else store
+    return BuildStore(raw, Principal(holder, ""))

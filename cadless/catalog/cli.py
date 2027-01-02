@@ -5,10 +5,13 @@ list and their flags; ``--house`` and ``--part`` are interchangeable id
 selectors.
 
 Every verb here reads catalog content and writes only to the live database,
-except ``import``, which takes a `.cls` into this machine's imported catalog as
+except ``import``, which takes a `.cls` into this machine's shared catalog as
 the app's import route does (format 2 kept by key and its root opened as one
-item), held by this machine's own principal. It does not take the app's import
-gate: run it with the app stopped, or with no import arriving through it.
+item), held by this machine's own principal, and ``remove``, which takes a
+received item of the shared catalog off this machine. Neither takes the app's
+import gate: run them with the app stopped, or with no import arriving
+through it. What a principal of a build serving several people received is in
+their own catalog, and neither reaches it.
 Authoring — turning source material into catalog items — is not part of this
 tool; it runs in a private pipeline. See ``README.md`` beside this file.
 
@@ -27,6 +30,7 @@ from pathlib import Path
 
 from cadless.catalog import importer
 from cadless.catalog.confined import opened
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportError,
     discard_item_dir,
@@ -36,6 +40,7 @@ from cadless.catalog.importer import (
     refuse_past_source_quota,
     refuse_past_store_caps,
     remove_stored_item,
+    scan_startup_catalog,
 )
 from cadless.catalog.ledger import Ledger, default_ledger
 from cadless.catalog.loader import (
@@ -43,12 +48,14 @@ from cadless.catalog.loader import (
     clear_house,
     list_state,
     load_house,
+    remove_imported_house,
 )
 from cadless.catalog.manifest import discover_houses, load_manifest, openable
 from cadless.catalog.pack import CLOSURE_FORMAT, ClsError, read_cls
 from cadless.config import settings
 from cadless.identity import LOCAL
 from cadless.item_key import ItemKeyError
+from cadless.scoped_store import system_view
 from cadless.store import Store
 from cadless.toolchain_report import (
     ReportUnreadable,
@@ -85,6 +92,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ip = sub.add_parser("import")
     ip.add_argument("file", help="the .cls to import")
     ip.add_argument("--digest", default="", help="the digest it was published under")
+    rp = sub.add_parser(
+        "remove", help="take a received item of the shared catalog off this machine"
+    )
+    rp.add_argument("--id", dest="item_id", required=True, help="the item's catalog id")
     lp = sub.add_parser("list")
     lp.add_argument("--catalog-dir", default=DEFAULT_CATALOG_DIR)
     tp = sub.add_parser("toolchain", help="print what this installation keys a leaf by, as JSON")
@@ -162,9 +173,35 @@ async def _run_clear(args: argparse.Namespace, store: Store, ledger: Ledger) -> 
         print("error: specify --all or --house/--part ID")
         return 2
     for hid in ids:
-        ok = await clear_house(store, ledger, hid)
+        ok = await clear_house(store, ledger, hid, holder=SHARED)
         print(f"{hid}: {'cleared' if ok else 'not loaded'}")
     return 0
+
+
+async def _run_remove(args: argparse.Namespace, store: Store, ledger: Ledger) -> int:
+    """Take a received item of the shared catalog off this machine: its files, its
+    project and its ledger entry, as the app's removal takes one.
+
+    Whoever placed it, recorded or not. The app lets only whoever placed an item
+    remove it, and on a build serving several people an item that names nobody,
+    or names someone gone, is removed by nobody there; this machine's own user
+    is who is left. A bundled item is refused, as the app refuses it: it would
+    be back at the next start. So is an id no received item of the shared
+    catalog has, with nothing removed either way.
+    """
+    await store.init()
+    item_id = args.item_id
+    if await remove_imported_house(store, ledger, item_id, holder=SHARED):
+        print(f"{item_id}: removed")
+        return 0
+    if (await asyncio.to_thread(scan_startup_catalog)).claims(item_id):
+        print(
+            f"{item_id}: refused: it is in the catalog this app loads at startup, "
+            "so removing it would not outlast the next start"
+        )
+    else:
+        print(f"{item_id}: refused: no received item of the shared catalog has this id")
+    return 1
 
 
 async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) -> int:
@@ -202,7 +239,9 @@ async def _run_import(args: argparse.Namespace, store: Store, ledger: Ledger) ->
             if plan is not None:
                 kit = await importer.rebuilt_kit(plan, store=store)
             package, motion = opening.package, opening.motion
-        already = set((await store.catalog_item_ids()).values())
+        # The shared catalog's, which this places into: another holder's item of
+        # an id is not in its way.
+        already = set((await system_view(store).catalog_item_ids()).values())
         result = import_package(
             package,
             origin=f"the file {path.name}",
@@ -290,4 +329,6 @@ def main(
         return asyncio.run(_run_clear(args, store, ledger))
     if args.command == "import":
         return asyncio.run(_run_import(args, store, ledger))
+    if args.command == "remove":
+        return asyncio.run(_run_remove(args, store, ledger))
     return 2

@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from cadless.catalog import signing
+from cadless.catalog.holders import SHARED
 from cadless.catalog.importer import (
     CatalogImportError,
     import_package,
@@ -151,7 +152,7 @@ def test_a_package_signed_by_a_trusted_signer_is_kept_as_signed_without_a_rebuil
     # file imported here rather than one some other arrival wrote.
     assert origin_of(source).kind == "file"
     # Accepted on the signature, the item is no preview.
-    assert preview_items(["bar"]) == frozenset()
+    assert preview_items(["bar"], holder=SHARED) == frozenset()
 
 
 def test_an_unsigned_package_is_rebuilt(private_key):
@@ -437,11 +438,11 @@ def test_a_signer_withdrawn_from_the_configuration_leaves_its_items_previews(
         rebuild=FakeRebuild(),
         config=config,
     )
-    assert preview_items(["bar"]) == frozenset()
+    assert preview_items(["bar"], holder=SHARED) == frozenset()
 
     monkeypatch.setattr(settings, "trusted_signers", {})
 
-    assert preview_items(["bar"]) == frozenset({"bar"})
+    assert preview_items(["bar"], holder=SHARED) == frozenset({"bar"})
 
 
 def test_an_arrival_cannot_record_a_signature_it_did_not_witness(private_key):
@@ -560,12 +561,12 @@ def test_a_signer_s_key_rotated_under_the_same_name_leaves_the_old_key_s_items_p
         rebuild=FakeRebuild(),
         config=config,
     )
-    assert preview_items(["bar"]) == frozenset()
+    assert preview_items(["bar"], holder=SHARED) == frozenset()
 
     rotated = trusting(Ed25519PrivateKey.generate())
     monkeypatch.setattr(settings, "trusted_signers", rotated.trusted_signers)
 
-    assert preview_items(["bar"]) == frozenset({"bar"})
+    assert preview_items(["bar"], holder=SHARED) == frozenset({"bar"})
 
 
 @pytest.mark.parametrize(
@@ -606,7 +607,7 @@ def test_a_signed_record_whose_signer_is_not_text_vouches_for_nothing(private_ke
     source["signed"]["signer"] = [SIGNER]
     source_path.write_text(json.dumps(source))
 
-    assert preview_items(["bar"]) == frozenset({"bar"})
+    assert preview_items(["bar"], holder=SHARED) == frozenset({"bar"})
 
 
 def test_a_signed_package_is_imported_through_the_route_with_no_build_worker(
