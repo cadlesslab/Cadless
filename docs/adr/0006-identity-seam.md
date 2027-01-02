@@ -101,3 +101,12 @@ here even though the plug is fitted elsewhere.
      safe from ordinary requests: only the named widening reaches them.
 - Per-principal catalogue storage would need the directories split as well as
   the rows, and is the same piece of work as the blob layout.
+
+  *Amended:* the catalogue is split. What a principal receives is placed in a
+  folder of their own, with a ledger of their own, and loaded as rows they own
+  (`cadless/catalog/holders.py`, `catalogue_view`); only they read it, and it
+  is read-only to them as every catalogue item is. The shared catalogue, read
+  by everyone, is written only as this machine's own user, which no resolver
+  can answer as, so point 3 above is now about what an import spends rather
+  than about who curates what everyone reads. The blob layout, the solid store
+  and the store-wide caps are still shared.

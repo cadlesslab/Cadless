@@ -291,16 +291,54 @@ are not recalled, and the operator retires those.
   since what stands in its place is not it. Either can be the only copy of its
   item, so no start removes them; each start logs those older than an hour.
   Move the item directory inside back under its domain's directory in
-  `$CADLESS_DATA_DIR/imported-catalog/` and restart, or delete it. A record
+  `$CADLESS_DATA_DIR/imported-catalog/` (for a principal's item, in their
+  folder under `$CADLESS_DATA_DIR/imported-by-principal/`) and restart, or
+  delete it. A record
   of another id the replacement answered to that cannot be cleared once the
   new one is loaded is logged (`could not clear its record`), not refused.
 - **A failed load left in place.** A package whose load fails after it is
   placed is taken back out. Where that fails too, the log says `could not take
   back the received files of <name>`, and that directory under
-  `$CADLESS_DATA_DIR/imported-catalog/` is in no listing: delete it and import
-  the package again.
+  `$CADLESS_DATA_DIR/imported-catalog/` (or a principal's folder) is in no
+  listing: delete it and import the package again.
+- **Whose catalog an item is in.** What this machine's own user imports (the
+  catalog CLI, an unhosted build) is in the shared catalog,
+  `$CADLESS_DATA_DIR/imported-catalog/`, with its details in
+  `catalog-ledger.json` beside the database; every principal reads it. What a
+  principal a build serving several people names receives is in their own,
+  `$CADLESS_DATA_DIR/imported-by-principal/p-<digest>/`, the digest being of
+  their key, which the folder's `owner.json` names; its details are in
+  `catalog-ledgers/p-<digest>.json` beside the database, and only they read it.
+  A folder whose `owner.json` does not name the key its name is the digest of
+  is loaded by no start, which logs `passed over <folder>`.
+- **An item of the shared catalog nobody may remove.** The app lets only
+  whoever placed an item remove it, so on a build serving several people an
+  item of the shared catalog that names nobody, or names someone gone, is
+  removed by nobody there. With the app stopped,
+  `python -m cadless.catalog remove --id <id>` removes it as this machine's own
+  user: its files, project and details. A bundled item, and an id the shared
+  catalog has no received item of, are refused, and it exits 1.
 
 ## Upgrading
+
+### Each principal's received items are their own
+From the release that gives every principal a catalog of their own:
+
+- On a build serving several people, what a principal receives is theirs: it
+  is listed, found and removed for them alone, and another principal may hold
+  an item of the same id. What this machine's own user imports stays in the
+  shared catalog, read by everyone, as before. An unhosted build is unchanged.
+- The first start moves each received item an earlier release placed in the
+  shared catalog for a principal, its `source.json` naming them as
+  `installed_by`, into that principal's catalog: its folder, project and
+  details. It logs `gave <n> received item(s) to the principals who placed
+  them`, and a start stopped partway is finished by the next. An item naming
+  this machine's own user, or nobody (one placed before installers were
+  recorded), stays shared; `python -m cadless.catalog remove --id <id>`
+  removes such an item.
+- Nothing to set. Back up the data directory and the database first, as for
+  any upgrade: an earlier release reads no principal's folder, so going back
+  leaves their items unlisted until this one starts again.
 
 ### A kit of many parts keeps its whole STEP
 From the release that writes a kit's whole STEP from its stored solids:

@@ -334,13 +334,21 @@ already here (never a default). It takes both package formats:
   `digest` is the format-2 package's, the one your `expected_digest` is
   checked against.
 
-Either way the item is a shared, read-only catalog item, as every placed
-package is; a person edits a copy. Its `source.json` records who placed it
-(`installed_by`, a key of this engine's own), and only they may replace or
-remove it: an `overwrite`, or a `DELETE /catalog/{id}`, of an item someone else
-placed is refused (403) without saying whose it is, and an item placed before
-installers were recorded is replaced or removed only by this machine's own
-user, which no resolver can answer as. A call holds a place
+Either way the item is a read-only catalog item, as every placed package is;
+a person edits a copy. It lands in the caller's own catalog. A principal your
+resolver names has one of their own, which only they read, as a local
+install's catalog is its user's: a folder, a ledger and rows of theirs. This
+machine's own user (the catalog CLI, an unhosted build) places into the shared
+one, which every principal reads. So two principals may each hold an item of
+one id, while an id the bundled or the shared catalog holds is taken for
+everyone (409). Its `source.json` records who placed it (`installed_by`, a key
+of this engine's own), and only they may replace or remove it: an `overwrite`
+of an item someone else placed is refused (403) without saying whose it is, a
+`DELETE /catalog/{id}` of a shared item by a principal is refused (403), and
+another principal's item is not there to remove (404). An item placed in the
+shared catalog before installers were recorded is replaced or removed only by
+this machine's own user, which no resolver can answer as
+(`python -m cadless.catalog remove --id <id>`). A call holds a place
 among the packages arriving and waits for its turn at the import gate no
 longer than the route's jobs do, nor past the app's shutdown. A refusal is an
 `HTTPException` with the status the route would answer:
@@ -554,13 +562,16 @@ offers Forge while `CADLESS_FORGE_ENABLED` is on and Assembly while
 `CADLESS_ASSEMBLY_ENABLED` is on.
 
 The last one needs a decision from you if you host untrusted callers.
-`POST /packages/import` and `DELETE /catalog/{id}` act for the installation,
-because that is what a catalogue item belongs to. This engine has no notion of
-privilege and will not invent one, so it cannot tell a caller who may curate
-from one who may not — **gate or replace those two routes**, and any curating
-route your own build adds (a received item is replaced or removed only by
-whoever placed it, but anyone may import), which this seam lets you do without editing this
-tree. An import answers with a job, and `GET /packages/import/{job_id}` reads it
+`POST /packages/import` and `DELETE /catalog/{id}` act in the caller's own
+catalog: what a principal receives is theirs alone, and the shared catalog
+every principal reads is written only as this machine's own user, which no
+resolver can answer as (the catalog CLI's `import` and `remove --id` on the
+server). What an import spends is still shared: the build worker's time, and
+the store's caps, counted over every caller. This engine has no notion of
+privilege and will not invent one, so it cannot tell a caller who may spend
+that from one who may not — **gate or replace those two routes** where that is
+yours to decide, and any curating route your own build adds, which this seam
+lets you do without editing this tree. An import answers with a job, and `GET /packages/import/{job_id}` reads it
 only for the principal your resolver named when it was started, so that read
 needs no gate of its own for access. It is still a route the engine serves: a
 gate that rules on every route, and refuses to start, or refuses requests,

@@ -34,13 +34,21 @@ Items that arrived as `.cls` packages do not go here. That root ships with the
 image and the deployment mounts it read-only, which is right — it is a product
 asset, not somewhere downloads accumulate. An import lands under the data
 directory instead, beside the settings and the store, in the same
-`{domain-key}-catalog` layout:
+`{domain-key}-catalog` layout: in the shared catalog, which every principal
+reads, where this machine's own user imports it, and in a folder of the
+principal's own, which only they read, where a build serving several people
+names the caller:
 
 ```
 $CADLESS_DATA_DIR/
   imported-catalog/
     mech-catalog/
       l-bracket/
+  imported-by-principal/
+    p-<digest of the principal's key>/
+      owner.json
+      mech-catalog/
+        l-bracket/
 ```
 
 What lands is the engine's own rebuild: every step's code is run again on the

@@ -10,7 +10,8 @@ point `CADLESS_CATALOG_ROOT` elsewhere to read your own content.
 |---|---|
 | `load`, `reload` | Read item directories and write them into the live database; a manifest naming a path outside its item is refused |
 | `clear` | Remove loaded items from that database |
-| `import` | Import a `.cls` (format 1, or a format-2 closure opened as one item) as the app's import route does |
+| `import` | Import a `.cls` (format 1, or a format-2 closure opened as one item) into the shared catalog, as the app's import route does |
+| `remove --id ID` | Take a received item of the shared catalog off this machine, whoever placed it; a bundled item is refused |
 | `list` | Show which discovered items are loaded |
 
 **Authoring is not here.** Turning source material into a catalog item —
@@ -25,8 +26,10 @@ to the data volume the api owns, never to the `:ro` mount:
 
 - `POST /packages/import` takes a received `.cls` into the catalog, as a job
   that `GET /packages/import/{id}` reads, under
-  `$CADLESS_DATA_DIR/imported-catalog/`. What a user receives is their own data
-  and lands with the rest of it.
+  `$CADLESS_DATA_DIR/imported-catalog/`, or, for a principal a build serving
+  several people names, under their own folder in
+  `$CADLESS_DATA_DIR/imported-by-principal/`. What a user receives is their own
+  data and lands with the rest of it.
 
 Loading the bundled mechanical catalog into a running stack:
 

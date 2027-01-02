@@ -458,9 +458,9 @@ SYSTEM = Principal(SYSTEM_KEY, "This build")
 class BuildStore(ScopedStore):
     """The store as the build itself, with the powers a request must not have.
 
-    ``create_project`` and ``set_catalog_item_id`` make a row that belongs to the
-    installation and is read by every principal, as ``take_earlier_load`` does to a
-    project it finds. None of them belongs on :class:`ScopedStore`: a route that could
+    ``create_project`` and ``set_catalog_item_id`` make a catalogue row: the
+    installation's, read by every principal, as ``take_earlier_load`` makes a
+    project it finds, or through :func:`catalogue_view` the principal's own. None of them belongs on :class:`ScopedStore`: a route that could
     reach them could hand its own project to everybody, or mint a project that refuses
     every mutation, cannot be deleted through the project route, and cannot be reached
     through the catalogue route either. ``set_catalog_geometry`` rewrites such rows,
@@ -515,24 +515,20 @@ class BuildStore(ScopedStore):
 def system_view(store: AnyStore) -> BuildStore:
     """The store as the build itself, for the rows that belong to nobody.
 
-    A catalogue item is the case, and it is the only one. Both roots the loader
-    walks are shared directories — what shipped in the image, and what has been
-    received into the data directory — so an item in either is there for
-    everybody. Filing it under whoever happened to trigger the load would make
-    ownership depend on which caller ran — startup, the CLI, `POST
-    /packages/import`, `DELETE /catalog/{house_id}`, and whatever a build
-    outside this tree adds — and the same item would be private or shared
-    according to how it arrived.
+    A catalogue item is the case, and it is the only one: one that shipped in
+    the image, or was received into the shared catalogue, is there for
+    everybody. Its owner is told by where its files are, never by who
+    triggered the load — startup, the CLI, `POST /packages/import`,
+    `DELETE /catalog/{house_id}`, and whatever a build outside this tree adds —
+    or the same item would be private or shared according to how it arrived.
+    What a principal received is in their own folder, and loaded as theirs
+    (:func:`catalogue_view`).
 
     Accepts a view as well as a store so the loader can normalise whatever it
     was handed. Reaching through a view to the store underneath is a widening of
     scope, which is why this is a named function rather than a property: it is
     greppable, and `tests/test_store_surface.py` refuses it to a route and to the
     modules a route hands its view to.
-
-    Per-principal catalogue storage is a different question and is not this
-    seam's — it needs the directories split as well as the rows, which is the
-    same shape as the artifact blob layout and belongs with it.
     """
     raw = store._store if isinstance(store, ScopedStore) else store
     return BuildStore(raw, SYSTEM)
